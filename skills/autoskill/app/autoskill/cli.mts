@@ -3,43 +3,50 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import * as browserConfig from './browser-config.mts';
-import * as candidatePublication from './candidate-publication.mts';
-import * as casePlans from './case-plans.mts';
 import * as cliArguments from './cli-arguments.mts';
 import * as commandInput from './command-input.mts';
-import * as contextService from './context-service.mts';
-import * as coverage from './coverage.mts';
-import * as dataStore from './data-store.mts';
-import * as database from './database.mts';
-import { doctor, verify } from './diagnostics-core.mts';
 import { isFile } from './files.mts';
-import * as knowledgeFiles from './knowledge.mts';
 import { maintenancePath, namedLockPath } from './locking.mts';
 import { tryLock } from './native-locks.mts';
 import * as paths from './paths.mts';
-import * as plan from './plan.mts';
-import * as planExecution from './plan-execution.mts';
-import * as projects from './projects.mts';
-import * as qaCli from './qa-cli.mts';
-import * as agent from './recorder/agent.mts';
-import * as session from './recorder/session.mts';
-import * as ir from './replay/ir.mts';
-import * as postman from './replay/postman.mts';
-import { StepError } from './replay/ui.mts';
-import { runSummary, settledExitCode, settleRuns, waitForRun } from './run-settlement.mts';
-import * as runner from './runner.mts';
 import * as runtimeLog from './runtime-log.mts';
-import * as secrets from './secrets.mts';
 import * as taskContext from './task-context.mts';
-import * as taskReports from './task-reports.mts';
 import { createCliTelemetryRecorder } from './telemetry.mts';
-import {
-  assertFormalRecordingStop,
-  assertNoPostHocDesign,
-} from './testing/index.mts';
 
-export { doctor, runSummary, settledExitCode, settleRuns, verify, waitForRun };
+function lazyModule<T>(load: () => Promise<T>): () => Promise<T> {
+  let cached: Promise<T> | undefined;
+  return () => (cached ??= load());
+}
+
+let sessionLoaded = false;
+
+const loadBrowserConfig = lazyModule(() => import('./browser-config.mts'));
+const loadCandidatePublication = lazyModule(() => import('./candidate-publication.mts'));
+const loadCasePlans = lazyModule(() => import('./case-plans.mts'));
+const loadContextService = lazyModule(() => import('./context-service.mts'));
+const loadCoverage = lazyModule(() => import('./coverage.mts'));
+const loadDataStore = lazyModule(() => import('./data-store.mts'));
+const loadDatabase = lazyModule(() => import('./database.mts'));
+const loadDiagnosticsCore = lazyModule(() => import('./diagnostics-core.mts'));
+const loadIr = lazyModule(() => import('./replay/ir.mts'));
+const loadKnowledgeFiles = lazyModule(() => import('./knowledge.mts'));
+const loadPlan = lazyModule(() => import('./plan.mts'));
+const loadPlanExecution = lazyModule(() => import('./plan-execution.mts'));
+const loadPostman = lazyModule(() => import('./replay/postman.mts'));
+const loadProjects = lazyModule(() => import('./projects.mts'));
+const loadQaCli = lazyModule(() => {
+  sessionLoaded = true;
+  return import('./qa-cli.mts');
+});
+const loadRunSettlement = lazyModule(() => import('./run-settlement.mts'));
+const loadRunner = lazyModule(() => import('./runner.mts'));
+const loadSecrets = lazyModule(() => import('./secrets.mts'));
+const loadSession = lazyModule(() => {
+  sessionLoaded = true;
+  return import('./recorder/session.mts');
+});
+const loadTaskReports = lazyModule(() => import('./task-reports.mts'));
+const loadTesting = lazyModule(() => import('./testing/index.mts'));
 
 type Rec = Record<string, unknown>;
 type CliArgs = Rec & {
@@ -137,7 +144,8 @@ function readSecretValue(args: CliArgs): string {
   return line;
 }
 
-export function exportPostman(projectId: string, out: string | null = null): Rec {
+export async function exportPostman(projectId: string, out: string | null = null): Promise<Rec> {
+  const [projects, runner, postman] = await Promise.all([loadProjects(), loadRunner(), loadPostman()]);
   const cases = Object.fromEntries((projects.cases(projectId) as Rec[]).map((c) => [String(c.id), c]));
   const apiIds = Object.entries(cases).filter(([, c]) => c.kind === 'api').map(([cid]) => cid);
   if (!apiIds.length) throw new Error('项目里还没有接口用例；先录制一条');
@@ -189,7 +197,8 @@ function parseBatchSteps(args: CliArgs, fileArg: string | null | undefined, inli
   return payload;
 }
 
-function dispatchProject(args: CliArgs): CliResult {
+async function dispatchProject(args: CliArgs): Promise<CliResult> {
+  const projects = await loadProjects();
   const action = args.action ?? null;
   if (action === 'create') {
     let created = projects.createProject(String(args.name ?? ''), String(args.url ?? ''), args.category as Parameters<typeof projects.createProject>[2], (args.id ?? null) as Parameters<typeof projects.createProject>[3]) as Rec;
@@ -209,11 +218,13 @@ function dispatchProject(args: CliArgs): CliResult {
     if (args[argKey] !== undefined && args[argKey] !== null) fields[fieldKey] = args[argKey];
   }
   if (args.environments) fields.environments = commandInput.readJsonInput(String(args.environments), args as Parameters<typeof commandInput.readJsonInput>[1], readAllStdin);
+  if (args.page_guards) fields.page_guards = commandInput.readJsonInput(String(args.page_guards), args as Parameters<typeof commandInput.readJsonInput>[1], readAllStdin);
   if (args.insecure_tls !== undefined && args.insecure_tls !== null) fields.ignore_https_errors = args.insecure_tls === 'on';
   return [projects.updateProject(String(args.project ?? ''), fields), 0];
 }
 
-function dispatchContext(args: CliArgs): CliResult {
+async function dispatchContext(args: CliArgs): Promise<CliResult> {
+  const contextService = await loadContextService();
   const rawPrd = (args.source_doc ?? args.prd ?? null) as string | null;
   const prdPath = rawPrd ? commandInput.resolveInput(rawPrd, commandInput.baseDirectory(args as Parameters<typeof commandInput.baseDirectory>[0])) : null;
   return [contextService.resolveContext(String(args.project ?? ''), {
@@ -247,12 +258,14 @@ async function dispatchCase(args: CliArgs): Promise<CliResult> {
     updateExpected: Boolean(args.update_expected),
     headed: args.headless ? false : (args.headed ? true : null),
     waitSeconds: null,
+    deferPlanSync: args.wait !== null && args.wait !== undefined,
   } as Parameters<typeof caseSubmission.submit>[2]) as Rec;
-  const code = args.wait !== null && args.wait !== undefined ? await settleRuns(result, args.wait) : 0;
+  const code = args.wait !== null && args.wait !== undefined ? await (await loadRunSettlement()).settleRuns(result, args.wait) : 0;
   return [result, code];
 }
 
-function dispatchCases(args: CliArgs): CliResult {
+async function dispatchCases(args: CliArgs): Promise<CliResult> {
+  const contextService = await loadContextService();
   if (args.case_id) return [contextService.getCase(String(args.project ?? ''), String(args.case_id)), 0];
   return [contextService.cases(String(args.project ?? ''), {
     limit: args.limit,
@@ -279,9 +292,11 @@ async function dispatchDelete(args: CliArgs): Promise<CliResult> {
 async function dispatchKnowledge(args: CliArgs): Promise<CliResult> {
   const projectId = String(args.project ?? '');
   if (args.action === 'toc') {
+    const knowledgeFiles = await loadKnowledgeFiles();
     return [knowledgeFiles.toc(projectId, (args.file ?? null) as Parameters<typeof knowledgeFiles.toc>[1]), 0];
   }
   if (args.action === 'read') {
+    const contextService = await loadContextService();
     return [contextService.readKnowledge(projectId, String(args.file ?? ''), {
       offset: args.offset,
       length: args.length,
@@ -292,6 +307,7 @@ async function dispatchKnowledge(args: CliArgs): Promise<CliResult> {
     } as Parameters<typeof contextService.readKnowledge>[2]), 0];
   }
   if (args.action === 'list') {
+    const contextService = await loadContextService();
     return [contextService.knowledge(projectId, {
       limit: args.limit,
       cursor: (args.cursor ?? null) as string | null,
@@ -300,6 +316,7 @@ async function dispatchKnowledge(args: CliArgs): Promise<CliResult> {
     } as Parameters<typeof contextService.knowledge>[1]), 0];
   }
   if (args.action === 'write') {
+    const [knowledgeFiles, contextService] = await Promise.all([loadKnowledgeFiles(), loadContextService()]);
     const content = args.file === '-'
       ? readAllStdin()
       : commandInput.readTextAuto(commandInput.resolveInput(String(args.file ?? ''), commandInput.baseDirectory(args as Parameters<typeof commandInput.baseDirectory>[0])));
@@ -310,6 +327,7 @@ async function dispatchKnowledge(args: CliArgs): Promise<CliResult> {
     }
     return [await knowledgeFiles.write(projectId, path, content, revision as Parameters<typeof knowledgeFiles.write>[3]), 0];
   }
+  const knowledgeFiles = await loadKnowledgeFiles();
   return [knowledgeFiles.search(projectId, String(args.keyword ?? ''), { limit: args.limit }), 0];
 }
 
@@ -351,7 +369,8 @@ async function dispatchSchedule(args: CliArgs): Promise<CliResult> {
   return [scheduler.get(String(args.task ?? '')), 0];
 }
 
-function dispatchData(args: CliArgs): CliResult {
+async function dispatchData(args: CliArgs): Promise<CliResult> {
+  const dataStore = await loadDataStore();
   const base = commandInput.baseDirectory(args as Parameters<typeof commandInput.baseDirectory>[0]);
   if (args.action === 'status') return [dataStore.status(), 0];
   if (args.action === 'import') {
@@ -364,7 +383,8 @@ function dispatchData(args: CliArgs): CliResult {
   return [dataStore.exportData((args.destination ? resolve(base, paths.expandHome(String(args.destination))) : null) as Parameters<typeof dataStore.exportData>[0]), 0];
 }
 
-function dispatchSecret(args: CliArgs): CliResult {
+async function dispatchSecret(args: CliArgs): Promise<CliResult> {
+  const secrets = await loadSecrets();
   if (args.action === 'set') {
     secrets.setSecret(String(args.name ?? ''), readSecretValue(args));
     return [{ saved: args.name, note: '已明文保存在本机；普通分享包仅在选择携带凭据时包含，完整包会包含凭据与保存的登录态' }, 0];
@@ -380,6 +400,7 @@ async function dispatchReport(args: CliArgs): Promise<CliResult> {
   const reporting = await import('./reporting.mts');
   let sheet: unknown = null;
   if (args.full) {
+    const plan = await loadPlan();
     try { sheet = plan.show({ projectId: String(args.project ?? '') }); }
     catch (error) {
       if (!errMsg(error).includes('还没有用例表')) throw error;
@@ -395,6 +416,7 @@ async function dispatchReport(args: CliArgs): Promise<CliResult> {
 }
 
 async function dispatchTaskReport(args: CliArgs): Promise<CliResult> {
+  const taskReports = await loadTaskReports();
   const reportId = String(args.report_id ?? '');
   const result = (args.retry ? taskReports.retry(reportId) : taskReports.get(reportId)) as Rec;
   const deliveryDir = (args.deliver_to || paths.deliveryDir()) as string | null | undefined;
@@ -423,10 +445,12 @@ async function dispatchSettings(args: CliArgs): Promise<CliResult> {
     const ws = await import('./workspace-settings.mts');
     ws.saveSettings({ browser: String(args.browser) });
   }
+  const browserConfig = await loadBrowserConfig();
   return [{ browser: browserConfig.browserInfo() }, 0];
 }
 
 async function dispatchQa(args: CliArgs): Promise<CliResult> {
+  const qaCli = await loadQaCli();
   if (args.action === 'start') {
     return [await qaCli.start(String(args.project ?? ''), {
       planCase: (args.plan ?? null) as string | null,
@@ -469,7 +493,7 @@ async function dispatchQa(args: CliArgs): Promise<CliResult> {
       wait: Boolean(args.wait),
     } as Parameters<typeof qaCli.finish>[0]) as Rec;
     const code = args.wait
-      ? settledExitCode(summary.runs, summary.publication ?? summary, Boolean(summary.timed_out))
+      ? (await loadRunSettlement()).settledExitCode(summary.runs, summary.publication ?? summary, Boolean(summary.timed_out))
       : 0;
     return [summary, code];
   }
@@ -477,13 +501,15 @@ async function dispatchQa(args: CliArgs): Promise<CliResult> {
 }
 
 async function dispatchPlan(args: CliArgs): Promise<CliResult> {
+  const plan = await loadPlan();
   const action = args.action ?? null;
   if (action === 'write') {
+    const coverage = await loadCoverage();
     const payload = inputJson(args);
     const normalized = coverage.normalizeDesign(payload as Parameters<typeof coverage.normalizeDesign>[0], { strictStructure: true }) as unknown as Rec;
     if (args.expected_cases !== null && args.expected_cases !== undefined) {
       plan.validateCaseCount(normalized.cases as Parameters<typeof plan.validateCaseCount>[0], args.expected_cases);
-      initializeWorkspace();
+      await initializeWorkspace();
     }
     const rawSourceDoc = (args.source_doc ?? args.prd ?? null) as string | null;
     const sourceDoc = rawSourceDoc
@@ -526,6 +552,19 @@ async function dispatchPlan(args: CliArgs): Promise<CliResult> {
           deliveryDir,
         } as unknown as Parameters<typeof deliverables.planReceipt>[1]);
       }
+      let rows: Rec[] = [];
+      try {
+        const shown = plan.show({ recording: true }) as Rec | null | undefined;
+        rows = Array.isArray(shown?.cases) ? (shown.cases as Rec[]) : [];
+      } catch {
+        rows = [];
+      }
+      const caseIds = rows.map((row) => String(row.id));
+      const firstId = caseIds[0] || '';
+      written.case_ids = caseIds;
+      written.next_command = firstId
+        ? `autoskill --session "${taskContext.sessionId()}" record start ${String(args.project ?? '')} --plan ${firstId}`
+        : '';
     }
     return [written, 0];
   }
@@ -555,6 +594,7 @@ async function dispatchPlan(args: CliArgs): Promise<CliResult> {
     return [appended, 0];
   }
   if (action === 'retest') {
+    const [projects, planExecution] = await Promise.all([loadProjects(), loadPlanExecution()]);
     const projId = String((projects.getProject(String(args.project ?? '')) as Rec).id ?? '');
     return [planExecution.retest(projId, {
       taskId: (args.task_id ?? null) as string | null,
@@ -563,10 +603,12 @@ async function dispatchPlan(args: CliArgs): Promise<CliResult> {
     }), 0];
   }
   if (action === 'mark') {
+    const projects = await loadProjects();
     const proj = args.project ? String((projects.getProject(String(args.project)) as Rec).id ?? '') : null;
     return [plan.mark(String(args.case ?? ''), String(args.status ?? ''), String(args.note || ''), { manual: Boolean(args.manual), projectId: proj } as Parameters<typeof plan.mark>[3]), 0];
   }
   if (action === 'link') {
+    const casePlans = await loadCasePlans();
     const shown = plan.show() as Rec;
     const shownProject = String(shown.project ?? '');
     const view = casePlans.get(shownProject, String(taskContext.sessionId() || ''));
@@ -588,6 +630,7 @@ async function dispatchPlan(args: CliArgs): Promise<CliResult> {
   }
   if (action === 'sync') return [plan.sync(), 0];
   if (action === 'coverage') {
+    const projects = await loadProjects();
     const proj = args.project ? String((projects.getProject(String(args.project)) as Rec).id ?? '') : null;
     const raw = plan.checkCoverage(proj as Parameters<typeof plan.checkCoverage>[0]) as Rec;
     if (!args.brief) return [raw, 0];
@@ -655,6 +698,7 @@ async function dispatchPlan(args: CliArgs): Promise<CliResult> {
       warnings,
     }, 0];
   }
+  const projects = await loadProjects();
   const proj = args.project ? String((projects.getProject(String(args.project)) as Rec).id ?? '') : null;
   const shown = plan.show({ projectId: proj, taskId: (args.task_id ?? null) as string | null } as Parameters<typeof plan.show>[0]) as Rec;
   return [shown, args.strict && !shown.can_claim_done ? 1 : 0];
@@ -688,11 +732,13 @@ async function dispatchDemo(args: CliArgs): Promise<CliResult> {
 }
 
 async function dispatchDoctor(args: CliArgs): Promise<CliResult> {
+  const { doctor } = await loadDiagnosticsCore();
   const report = await doctor(Boolean(args.launch));
   return [report, report.ok ? 0 : 1];
 }
 
-function dispatchVerify(): CliResult {
+async function dispatchVerify(): Promise<CliResult> {
+  const { verify } = await loadDiagnosticsCore();
   const report = verify();
   return [report, report.ok ? 0 : 1];
 }
@@ -705,7 +751,7 @@ async function dispatchCaptcha(args: CliArgs): Promise<CliResult> {
 }
 
 async function dispatchExport(args: CliArgs): Promise<CliResult> {
-  if (args.action === 'postman') return [exportPostman(String(args.project ?? ''), (args.out ?? null) as string | null), 0];
+  if (args.action === 'postman') return [await exportPostman(String(args.project ?? ''), (args.out ?? null) as string | null), 0];
   const codegen = await import('./replay/codegen.mts');
   return [await codegen.exportScripts(String(args.project ?? ''), (args.out ?? null) as string | null), 0];
 }
@@ -718,6 +764,7 @@ async function dispatchDashboard(args: CliArgs): Promise<CliResult> {
 
 async function dispatchCandidateRun(args: CliArgs): Promise<CliResult> {
   if (args.mode || args.pool || args.parallel != null) throw new Error('候选验真使用已录制路径，入库后可选择回放模式和账号池');
+  const candidatePublication = await loadCandidatePublication();
   const task = candidatePublication.read(String(args.candidate ?? '')) as Rec;
   if (task.project_id !== args.project) throw new Error('候选任务属于其他项目');
   const taskCases = Array.isArray(task.cases) ? (task.cases as Rec[]) : [];
@@ -744,6 +791,7 @@ async function dispatchCandidateRun(args: CliArgs): Promise<CliResult> {
   const completed: Rec[] = [];
   const queuedRunIds = Array.isArray(queued.run_ids) ? (queued.run_ids as string[]) : [];
   for (const runId of queuedRunIds) completed.push(await executeOrAwaitRun(runId));
+  const { runSummary, settledExitCode } = await loadRunSettlement();
   const result: Rec = { ...queued, runs: completed.map((run) => runSummary(run)) };
   if (completed.length) {
     const last = completed[completed.length - 1] as Rec;
@@ -754,12 +802,14 @@ async function dispatchCandidateRun(args: CliArgs): Promise<CliResult> {
 }
 
 async function executeOrAwaitRun(runId: string, forceLogin = false): Promise<Rec> {
+  const runner = await loadRunner();
   try {
     return await runner.execute(runId, forceLogin) as Rec;
   } catch (error: unknown) {
     // Another executor (e.g., background jobs worker) already holds exec-<runId>.lock; wait for it to finish.
     if (!/正在执行中/.test(errMsg(error))) throw error;
     const waitSeconds = Math.max(10, Number(process.env.AUTOSKILL_RUN_WAIT_SECONDS) || 600);
+    const { waitForRun } = await loadRunSettlement();
     const [settled] = await waitForRun(runId, performance.now() + waitSeconds * 1000);
     return await runner.publicRun(settled as Parameters<typeof runner.publicRun>[0]) as Rec;
   }
@@ -767,6 +817,7 @@ async function executeOrAwaitRun(runId: string, forceLogin = false): Promise<Rec
 
 async function dispatchExecution(args: CliArgs): Promise<CliResult> {
   if (args.command === 'run' && args.candidate) return dispatchCandidateRun(args);
+  const [projects, runner] = await Promise.all([loadProjects(), loadRunner()]);
   let run: Rec;
   let finalRun: Rec;
   const projectId = String(args.project ?? '');
@@ -782,6 +833,7 @@ async function dispatchExecution(args: CliArgs): Promise<CliResult> {
     const argCases = Array.isArray(args.cases) ? (args.cases as string[]) : null;
     let chosen: string[] | null = argCases;
     if (args.kind) {
+      const ir = await loadIr();
       const cases = projects.cases(projectId) as Rec[];
       const activeIds = new Set(cases.map((c) => String(c.id)));
       const missing = (argCases ?? []).filter((id) => !activeIds.has(id));
@@ -825,8 +877,10 @@ async function dispatchExecution(args: CliArgs): Promise<CliResult> {
     }
     finalRun = await executeOrAwaitRun(String(run.id));
   }
+  const { runSummary } = await loadRunSettlement();
   const summary = runSummary(finalRun);
   if (args.command === 'run') {
+    const plan = await loadPlan();
     const written = plan.sync({ quiet: true, runId: String(run.id) });
     if (written) summary.plan = written;
   }
@@ -834,6 +888,7 @@ async function dispatchExecution(args: CliArgs): Promise<CliResult> {
 }
 
 export async function runStatus(runId: string, { wait = null, brief = false, ensureReport = false }: { wait?: number | null; brief?: boolean; ensureReport?: boolean } = {}): Promise<Rec> {
+  const [database, runner, taskReports, { runSummary, waitForRun }] = await Promise.all([loadDatabase(), loadRunner(), loadTaskReports(), loadRunSettlement()]);
   let timedOut = false;
   let run: Rec | null | undefined;
   if (wait !== null && wait !== undefined) {
@@ -859,7 +914,7 @@ async function dispatchRunStatus(args: CliArgs): Promise<CliResult> {
   const wait = args.wait ?? null;
   const summary = await runStatus(String(args.run_id ?? ''), { wait, brief: Boolean(args.brief) });
   const code = wait !== null
-    ? settledExitCode([summary], summary.publication, Boolean(summary.timed_out))
+    ? (await loadRunSettlement()).settledExitCode([summary], summary.publication, Boolean(summary.timed_out))
     : 0;
   return [summary, code];
 }
@@ -918,6 +973,7 @@ async function dispatchRecording(args: CliArgs): Promise<CliResult> {
   const command = args.command;
   const action = args.action ?? null;
   if (command === 'record') {
+    const session = await loadSession();
     if (action === 'start') {
       return [await session.start(String(args.project ?? ''), {
         login: !args.no_login,
@@ -930,6 +986,7 @@ async function dispatchRecording(args: CliArgs): Promise<CliResult> {
     if (action === 'stop') {
       if (args.design !== undefined && args.design !== null) {
         try {
+          const { assertNoPostHocDesign } = await loadTesting();
           assertNoPostHocDesign(args.design);
         } catch (err) {
           throw new session.RecordError(errMsg(err), { code: errCode(err) || 'POST_HOC_DESIGN_FORBIDDEN' });
@@ -938,6 +995,7 @@ async function dispatchRecording(args: CliArgs): Promise<CliResult> {
       const curRec = session.current(false) as Rec | null;
       if (curRec && !curRec.as_login) {
         try {
+          const { assertFormalRecordingStop } = await loadTesting();
           assertFormalRecordingStop({
             rec: curRec,
             startBoundCase: (curRec.plan_case_id || curRec.planned_case || null) as string | null,
@@ -954,7 +1012,7 @@ async function dispatchRecording(args: CliArgs): Promise<CliResult> {
         planCase: (args.plan ?? null) as string | null,
       } as Parameters<typeof session.stop>[1]) as Rec;
       const code = args.wait !== null && args.wait !== undefined
-        ? await settleRuns(summary, args.wait, { assignAll: true })
+        ? await (await loadRunSettlement()).settleRuns(summary, args.wait, { assignAll: true })
         : 0;
       return [summary, code];
     }
@@ -971,6 +1029,7 @@ async function dispatchRecording(args: CliArgs): Promise<CliResult> {
     if (nonFlagArgs.length === 2 && nonFlagArgs[0] === 'diag' && nonFlagArgs[1] === '--help') {
       return [{ help: 'browser diag [--recent <N>]' }, 0];
     }
+    const session = await loadSession();
     if (nonFlagArgs[0] === 'diag') {
       const diagArgs = [...rawArgs];
       if (args.recent !== null && args.recent !== undefined && !diagArgs.includes('--recent') && !diagArgs.some((t) => String(t).startsWith('--recent='))) {
@@ -984,6 +1043,7 @@ async function dispatchRecording(args: CliArgs): Promise<CliResult> {
     }
     return [await session.browser(rawArgs), 0];
   }
+  const session = await loadSession();
   const options: Rec = {
     ...(args.timeout !== null && args.timeout !== undefined ? { timeoutSeconds: args.timeout } : {}),
     ...(args.stable_for !== null && args.stable_for !== undefined ? { stableForSeconds: args.stable_for } : {}),
@@ -1098,7 +1158,8 @@ async function delegate(
   return Number(reply.exit ?? 2);
 }
 
-function initializeWorkspace(): void {
+async function initializeWorkspace(): Promise<void> {
+  const [dataStore, database] = await Promise.all([loadDataStore(), loadDatabase()]);
   dataStore.ensureInitialized();
   database.init();
 }
@@ -1213,7 +1274,7 @@ async function runMain(args: CliArgs, argv: string[]): Promise<number> {
     const countedPlan = args.command === 'plan' && args.action === 'write'
       && args.expected_cases !== null && args.expected_cases !== undefined;
     if (args.command !== 'data' && args.command !== 'dashboard' && args.command !== 'captcha' && !countedPlan) {
-      initializeWorkspace();
+      await initializeWorkspace();
     }
     if (args.command !== 'dashboard') {
       process.stdout.write = ((chunk: unknown, encoding?: unknown, cb?: unknown) => process.stderr.write(chunk as string, encoding as BufferEncoding, cb as (err?: Error | null) => void)) as typeof process.stdout.write;
@@ -1226,9 +1287,9 @@ async function runMain(args: CliArgs, argv: string[]): Promise<number> {
   } catch (error) {
     process.stdout.write = originalStdoutWrite;
     const name = errName(error);
-    const isExpected = error instanceof session.RecordError
-      || error instanceof agent.AgentError
-      || error instanceof StepError
+    const isExpected = name === 'RecordError'
+      || name === 'AgentError'
+      || name === 'StepError'
       || Boolean(errProp(error, 'isUserError'))
       || [
         'ScreenshotError', 'DataError', 'MissingVariablesError', 'ExecutionRequestError',
@@ -1253,6 +1314,11 @@ async function runMain(args: CliArgs, argv: string[]): Promise<number> {
       ? `${reason ? `读写 autoSkill 数据失败（${reason}）` : '读写 autoSkill 数据失败'}：${name}: ${errMsg(error)}`
       : `autoSkill 内部错误：${name}: ${errMsg(error)}（详细信息在标准错误输出里）`;
     return recordEmit({ error: message.slice(0, 600) }, 2, error);
+  } finally {
+    process.stdout.write = originalStdoutWrite;
+    if (args.command !== 'dashboard' && sessionLoaded) {
+      await (await import('./recorder/context.mts')).closeAllCachedCdpBrowsers().catch(() => undefined);
+    }
   }
   logCli(args, argv, code, started, { payload: result });
   return recordEmit(result, code);
@@ -1277,8 +1343,6 @@ export async function main(argv: string[] | null = null): Promise<number> {
   const identity = args.session !== undefined && args.session !== null ? String(args.session) : taskContext.sessionId();
   return (await taskContext.withSession(identity, () => runMain(args, rawArgv))) as number;
 }
-
-export const run_summary = runSummary;
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   process.exitCode = await main();

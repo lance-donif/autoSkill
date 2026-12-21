@@ -194,21 +194,14 @@ function collectPlanSyncFolders(run: RunnerRecord): Set<string> {
 }
 
 async function completeCandidateForSync(run: RunnerRecord): Promise<void> {
-  const pubMod = candidatePublication as {
-    completeRun?: (r: RunnerRecord) => Promise<unknown>;
-    complete_run?: (r: RunnerRecord) => Promise<unknown>;
-    noteCompletionFailure?: (id: string) => unknown;
-    note_completion_failure?: (id: string) => unknown;
-  };
   try {
-    const fn = pubMod.completeRun ?? pubMod.complete_run;
-    const publication = typeof fn === 'function' ? await fn(run) : null;
+    const pubMod = await import('./candidate-publication.mts');
+    const publication = await pubMod.completeRun(run);
     if (publication !== null && publication !== undefined) {
       run.publication = publication as { complete?: boolean } & JsonRecord;
     }
   } catch (error) {
-    const noteFn = pubMod.noteCompletionFailure ?? pubMod.note_completion_failure;
-    if (typeof noteFn === 'function') noteFn(run.id);
+    candidatePublication.noteCompletionFailure(run.id);
     run.publication_error = asErrorLike(error).message ?? String(error);
     runtimeLog.warn('report', 'sync_plan.failed', { exc: asErrorLike(error), run_id: run.id, project_id: run.project_id });
   }

@@ -23,40 +23,7 @@ interface PythonProbeResult {
   readonly version: string;
 }
 
-const REQUIRED_COMPANION_SHEETS = [
-  '覆盖率矩阵',
-  '未覆盖缺口',
-  '执行证据',
-  '需求偏差',
-  '组件等价类边界',
-] as const;
-
-const DEVIATION_SHEET_HEADERS = [
-  'case_id',
-  'display_id',
-  'req_id',
-  'deviation_flag',
-  'deviation_type',
-  'requirement_expected',
-  'observed_actual',
-  'evidence_ref',
-  'source',
-  'resolution_status',
-] as const;
-
-const COMPONENT_SHEET_HEADERS = [
-  'component_id',
-  'page_url',
-  'component_label',
-  'control_kind',
-  'dimension_type',
-  'partition_or_bound_id',
-  'expected_behavior',
-  'case_id',
-  'display_id',
-  'execution_status',
-  'evidence_complete',
-] as const;
+const EXPECTED_SHEETS = ['概览', '功能测试用例'] as const;
 
 function probePythonOpenpyxl(): PythonProbeResult | null {
   const candidates = process.platform === 'win32'
@@ -79,7 +46,7 @@ function probePythonOpenpyxl(): PythonProbeResult | null {
 const PYTHON_ORACLE = probePythonOpenpyxl();
 
 const OPENPYXL_AUDIT_SCRIPT = String.raw`
-import json, sys, zipfile
+import re, json, sys, zipfile
 import openpyxl
 
 xlsx_path = sys.argv[1]
@@ -88,6 +55,7 @@ expect = json.loads(open(expect_path, encoding='utf-8').read())
 
 errors = []
 FORMULA_ERRORS = {'#REF!', '#DIV/0!', '#VALUE!', '#NAME?', '#N/A', '#NUM!'}
+DANGLING_REF_RE = re.compile(r'全文见[「『]长文本[」』]|按[「『]测试数据[」』]')
 
 with zipfile.ZipFile(xlsx_path, 'r') as zf:
     bad = zf.testzip()
@@ -97,11 +65,13 @@ with zipfile.ZipFile(xlsx_path, 'r') as zf:
 wb = openpyxl.load_workbook(xlsx_path, data_only=False)
 names = wb.sheetnames
 
-for req in expect['required_sheets']:
-    if req not in names:
-        errors.append(f'Missing required sheet: {req}')
+expected_sheets = expect['expected_sheets']
+if names != expected_sheets:
+    errors.append(f'Workbook sheets mismatch: {names!r} != {expected_sheets!r}')
+if wb.active.title != '概览':
+    errors.append(f'Active sheet mismatch: {wb.active.title!r} != 概览')
 
-# Check 宋体 font on every non-empty cell across every sheet & zero formula errors
+# Check 宋体 font on every non-empty cell across every sheet, zero formula errors, and zero dangling companion-sheet pointers
 for sname in names:
     ws = wb[sname]
     for row in ws.iter_rows():
@@ -111,24 +81,18 @@ for sname in names:
                 fname = cell.font.name if cell.font else None
                 if fname != '宋体':
                     errors.append(f'Font mismatch at {sname}!{cell.coordinate}: {fname!r} != 宋体')
-                if isinstance(val, str) and val.strip() in FORMULA_ERRORS:
-                    errors.append(f'Formula error at {sname}!{cell.coordinate}: {val}')
+                if isinstance(val, str):
+                    if val.strip() in FORMULA_ERRORS:
+                        errors.append(f'Formula error at {sname}!{cell.coordinate}: {val}')
+                    if DANGLING_REF_RE.search(val):
+                        errors.append(f'Dangling companion-sheet pointer at {sname}!{cell.coordinate}: {val[:80]!r}')
 
-# Dereference 长文本 helper
-long_map = {}
-if '长文本' in names:
-    lt_ws = wb['长文本']
-    for r in lt_ws.iter_rows(min_row=2, values_only=True):
-        if r and r[0] is not None:
-            long_map[str(r[0])] = '' if r[1] is None else str(r[1])
-
-def deref(v):
-    if v is None:
-        return ''
-    s = str(v)
-    return long_map.get(s, s)
-
-# 14-column main sheet verification
+# 14-column main sheet verification & 1:1 FT-* <-> case_id bijection via Col A comment / Col M remarks
+main_conclusions = {}
+main_actuals = {}
+main_notes = {}
+disp_to_orig = {}
+orig_to_disp = {}
 if '功能测试用例' in names:
     main = wb['功能测试用例']
     hdrs = [main.cell(1, c).value for c in range(1, 15)]
@@ -137,38 +101,27 @@ if '功能测试用例' in names:
     if main.max_column != 14:
         errors.append(f'Main max_column={main.max_column} != 14')
 
-# 1:1 FT-* <-> case_id bijection via 编号映射
-disp_to_orig = {}
-orig_to_disp = {}
-if '编号映射' in names:
-    mp = wb['编号映射']
-    for r in mp.iter_rows(min_row=2, values_only=True):
-        if not r or r[0] is None:
+    for row_idx in range(2, main.max_row + 1):
+        disp_val = main.cell(row_idx, 1).value
+        if disp_val is None or str(disp_val).strip() == '':
             continue
-        d, o = str(r[0]), str(r[1])
-        if d in disp_to_orig:
-            errors.append(f'Duplicate display_id in 编号映射: {d}')
-        if o in orig_to_disp:
-            errors.append(f'Duplicate case_id in 编号映射: {o}')
-        disp_to_orig[d] = o
-        orig_to_disp[o] = d
-
-# Main sheet conclusions & deviation markers
-main_conclusions = {}
-main_actuals = {}
-main_notes = {}
-if '功能测试用例' in names:
-    main = wb['功能测试用例']
-    for r in main.iter_rows(min_row=2, values_only=True):
-        if not r or not r[0]:
+        disp = str(disp_val).strip()
+        comment_text = main.cell(row_idx, 1).comment.text if main.cell(row_idx, 1).comment else ''
+        remarks_text = '' if main.cell(row_idx, 13).value is None else str(main.cell(row_idx, 13).value)
+        m_comment = re.search(r'原始用例标识：([^\r\n]+)', comment_text or '')
+        m_remarks = re.search(r'原始标识：([^；;\r\n]+)', remarks_text)
+        cid = m_comment.group(1).strip() if m_comment else (m_remarks.group(1).strip() if m_remarks else None)
+        if not cid:
             continue
-        disp = str(r[0])
-        if disp not in disp_to_orig:
-            continue
-        cid = disp_to_orig[disp]
-        main_actuals[cid] = deref(r[8])
-        main_conclusions[cid] = str(r[9] or '')
-        main_notes[cid] = deref(r[12])
+        if disp in disp_to_orig:
+            errors.append(f'Duplicate display_id in 功能测试用例: {disp}')
+        if cid in orig_to_disp:
+            errors.append(f'Duplicate case_id in 功能测试用例: {cid}')
+        disp_to_orig[disp] = cid
+        orig_to_disp[cid] = disp
+        main_actuals[cid] = '' if main.cell(row_idx, 9).value is None else str(main.cell(row_idx, 9).value)
+        main_conclusions[cid] = '' if main.cell(row_idx, 10).value is None else str(main.cell(row_idx, 10).value)
+        main_notes[cid] = remarks_text
 
 for cid, exp in expect.get('case_checks', {}).items():
     actual_conc = main_conclusions.get(cid)
@@ -182,45 +135,7 @@ for cid, exp in expect.get('case_checks', {}).items():
         if '需求偏差：是' not in main_notes.get(cid, ''):
             errors.append(f'{cid}: Col 13 missing 需求偏差：是 marker: {main_notes.get(cid, "")!r}')
     if 'contains_actual' in exp and exp['contains_actual'] not in main_actuals.get(cid, ''):
-        errors.append(f'{cid}: deref actual missing {exp["contains_actual"]!r}')
-
-# Check 需求偏差 10-col header & count
-if '需求偏差' in names:
-    dv = wb['需求偏差']
-    dv_hdrs = [dv.cell(1, c).value for c in range(1, 11)]
-    if dv_hdrs != expect['deviation_headers']:
-        errors.append(f'需求偏差 headers mismatch: {dv_hdrs!r}')
-    dv_rows = [r for r in dv.iter_rows(min_row=2, values_only=True) if r and any(x is not None and x != '' for x in r)]
-    if 'deviation_rows' in expect and len(dv_rows) != expect['deviation_rows']:
-        errors.append(f'需求偏差 rows={len(dv_rows)} != {expect["deviation_rows"]}')
-
-# Check 组件等价类边界 11-col header & empty-inventory honesty
-if '组件等价类边界' in names:
-    cp = wb['组件等价类边界']
-    cp_hdrs = [cp.cell(1, c).value for c in range(1, 12)]
-    if cp_hdrs != expect['component_headers']:
-        errors.append(f'组件等价类边界 headers mismatch: {cp_hdrs!r}')
-    cp_rows = [r for r in cp.iter_rows(min_row=2, values_only=True) if r and any(x is not None and x != '' for x in r)]
-    if expect.get('expect_empty_components') and len(cp_rows) != 0:
-        errors.append(f'组件等价类边界 must be header-only when 0 inventory pages, got {len(cp_rows)} rows')
-
-# Check 覆盖率矩阵 zero-denominator honesty
-if '覆盖率矩阵' in names:
-    mx = wb['覆盖率矩阵']
-    for r in mx.iter_rows(min_row=2, values_only=True):
-        if r and r[1] == 'boundary_coverage' and expect.get('expect_unknown_boundary'):
-            if str(r[5]) != '未知':
-                errors.append(f'boundary_coverage must be 未知 on 0 denom, got {r[5]!r}')
-
-# Check 执行证据 9-col header & row parity
-if '执行证据' in names:
-    ev = wb['执行证据']
-    ev_hdrs = [ev.cell(1, c).value for c in range(1, 10)]
-    if ev_hdrs != expect['evidence_headers']:
-        errors.append(f'执行证据 headers mismatch: {ev_hdrs!r}')
-    ev_rows = [r for r in ev.iter_rows(min_row=2, values_only=True) if r and r[0]]
-    if len(ev_rows) != len(main_conclusions):
-        errors.append(f'执行证据 count={len(ev_rows)} != main count={len(main_conclusions)}')
+        errors.append(f'{cid}: inline actual missing {exp["contains_actual"]!r}')
 
 print(json.dumps({
     'ok': len(errors) == 0,
@@ -270,7 +185,7 @@ function runOpenpyxlAudit(xlsxPath: string, expected: Record<string, unknown>, w
 
 describe('Independent Python openpyxl 3.1.5 Differential Workbook Oracle (R1/R2)', () => {
   (PYTHON_ORACLE ? it : it.skip)(
-    'validates 5 companion sheets, 宋体 fonts everywhere, 14-col deviation markers, 1:1 ID bijection, and zero-denom honesty',
+    'validates strictly 2 sheets (概览 + 功能测试用例), 宋体 fonts everywhere, 14-col deviation markers, inline long text, and 1:1 ID bijection via comments',
     async () => {
       await withTempWorkspace('as-xlsx-oracle-', async (root) => {
         const srv = await startHttpServer((_req, res) => {
@@ -404,23 +319,14 @@ describe('Independent Python openpyxl 3.1.5 Differential Workbook Oracle (R1/R2)
           const xlsxPath = join(root, 'independent-verify.xlsx');
           const receipt = reporting.writeTask(snapshot, xlsxPath);
           assert.equal(receipt.cases, 3);
-          assert.deepEqual(
-            receipt.validation.companion_sheets,
-            [...REQUIRED_COMPANION_SHEETS],
-            'verify().companion_sheets must include all 5 companion sheets (SPEC.md Q3)',
-          );
+          assert.equal('companion_sheets' in receipt.validation, false);
+          assert.deepEqual([...taskWorkbook.EXPECTED_SHEET_NAMES], [...EXPECTED_SHEETS]);
 
           runOpenpyxlAudit(
             xlsxPath,
             {
-              required_sheets: ['概览', '功能测试用例', '编号映射', ...REQUIRED_COMPANION_SHEETS],
+              expected_sheets: [...EXPECTED_SHEETS],
               main_headers: [...taskWorkbook.HEADERS],
-              evidence_headers: [...taskWorkbook.EVIDENCE_COLUMNS.map(([, label]) => label)],
-              deviation_headers: [...DEVIATION_SHEET_HEADERS],
-              component_headers: [...COMPONENT_SHEET_HEADERS],
-              deviation_rows: 1,
-              expect_empty_components: true,
-              expect_unknown_boundary: true,
               case_checks: {
                 'TC-API-PASS': { conclusion: '通过', contains_actual: '200' },
                 'TC-UI-DEV': { deviation: true, contains_actual: 'cheese' },

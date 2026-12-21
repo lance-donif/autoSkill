@@ -190,6 +190,7 @@ export function evaluateCoverageEngine({
     obligations,
     matrixResult,
     gaps,
+    cases: caseList,
     thresholds: designThresholds,
   });
   const completionGate = evaluateCompletionCoverageGate({

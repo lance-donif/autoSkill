@@ -634,23 +634,23 @@ export interface WorkbookComparisonResult {
   diff_details: WorkbookDiffDetails;
 }
 
+function extractOriginalIdFromCommentOrRemarks(commentText: string, remarks: string, fallbackId: string): string {
+  const commentMatch = commentText.match(/原始用例标识：([^\r\n]+)/);
+  if (commentMatch?.[1]?.trim()) return commentMatch[1].trim();
+  const remarkMatch = remarks.match(/原始标识：([^；;\r\n]+)/);
+  if (remarkMatch?.[1]?.trim()) return remarkMatch[1].trim();
+  return fallbackId;
+}
+
 function extractWorkbookCases(file: string): ExtractedWorkbookCase[] {
   const book = loadWorkbook(String(file));
   try {
-    const mapping = new Map<string, string>();
-    if (book.has('编号映射')) {
-      for (const row of book.getSheet('编号映射').iter_rows({ min_row: 2, values_only: true })) {
-        if (row?.[0] && row.length > 1 && row[1]) {
-          mapping.set(String(row[0]).trim(), String(row[1]).trim());
-        }
-      }
-    }
     const sheet = book.has('功能测试用例') ? book.getSheet('功能测试用例') : book.worksheets[0];
     if (!sheet) return [];
-    const rowsIter = sheet.iter_rows({ values_only: true });
+    const rowsIter = sheet.iter_rows();
     const headerNext = rowsIter.next();
     if (headerNext.done || !headerNext.value) return [];
-    const headers = headerNext.value.map((c) => String(c ?? '').trim());
+    const headers = headerNext.value.map((c) => String(c.value ?? '').trim());
     const colMap = {
       id: findCol(headers, ['用例标识', '用例编号', '编号']),
       name: findCol(headers, ['用例名称']),
@@ -664,13 +664,17 @@ function extractWorkbookCases(file: string): ExtractedWorkbookCase[] {
       remarks: findCol(headers, ['备注']),
     };
     const cases: ExtractedWorkbookCase[] = [];
-    for (const raw of rowsIter) {
+    for (const rawCells of rowsIter) {
+      const raw = rawCells.map((c) => c.value);
       const caseId = cellText(raw, colMap.id);
       const title = cellText(raw, colMap.title);
       const steps = cellText(raw, colMap.steps);
       const expected = cellText(raw, colMap.expected);
       if (!caseId || (!title && !steps && !expected)) continue;
-      const originalId = mapping.get(caseId) || caseId;
+      const remarks = cellText(raw, colMap.remarks);
+      const idCell = colMap.id !== null && colMap.id >= 0 ? rawCells[colMap.id] : undefined;
+      const commentText = typeof idCell?.comment?.text === 'string' ? idCell.comment.text : '';
+      const originalId = extractOriginalIdFromCommentOrRemarks(commentText, remarks, caseId);
       cases.push({
         key: originalId,
         id: caseId,
@@ -683,7 +687,7 @@ function extractWorkbookCases(file: string): ExtractedWorkbookCase[] {
         author: cellText(raw, colMap.author),
         actual: cellText(raw, colMap.actual),
         conclusion: cellText(raw, colMap.conclusion),
-        remarks: cellText(raw, colMap.remarks),
+        remarks,
       });
     }
     return cases;

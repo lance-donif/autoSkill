@@ -2,7 +2,7 @@
 // Strictly blocks "full coverage / complete" claims when known features or mandatory boundaries
 // remain untested/unverified unless explicitly marked out_of_scope with a valid reason.
 
-import { isValidOutOfScopeReason } from './obligations.mts';
+import { collectUnmatchedWriteOutOfScopeWarnings, isValidOutOfScopeReason } from './obligations.mts';
 import type { CollectEvidenceResult, PassRateSummary } from './evidence.mts';
 import type { ClassifyGapsResult } from './gaps.mts';
 import type { BuildCoverageMatrixResult, MatrixMetrics, MetricEntry } from './matrix.mts';
@@ -53,6 +53,7 @@ export interface EvaluateDesignCoverageGateInput {
   obligations: DeriveObligationsResult;
   matrixResult: BuildCoverageMatrixResult;
   gaps?: ClassifyGapsResult;
+  cases?: readonly unknown[] | null;
   thresholds?: DesignGateThresholds;
 }
 
@@ -185,10 +186,198 @@ function collectKindConflicts(obligations: DeriveObligationsResult): FeatureKind
   return conflicts;
 }
 
+const CRUD_CREATE_RE = /(?:新增|添加|创建|新建|发布)/;
+const CRUD_UPDATE_RE = /(?:编辑|修改|更新|改名)/;
+const CRUD_DELETE_RE = /(?:删除|移至回收站|彻底删除)/;
+const WRITE_FEATURE_NAME_RE = /(?:发布|新增|添加|创建|编辑|修改|更新|删除|保存|提交|回复)/;
+const WRITE_CONTROL_RE = /(?:保存|提交|确定|发布商品|新增|添加|创建|编辑|修改|删除)/;
+const PURE_READ_FEATURE_NAME_RE = /(?:查询|搜索|筛选|分页|展开|折叠|查看|展示|浏览|导出)/;
+const CANCEL_OR_PREVIEW_ONLY_RE = /(?:点(?:击)?取消|取消关闭|取消删除|取消保留|核对回显并取消|未被修改|未被删除|未被移走|保留原记录|仍保持.{0,8}待回复|不修改原|仅预览)/;
+const REAL_WRITE_OUTCOME_RE = /(?:保存成功|添加成功|新增成功|创建成功|修改成功|编辑成功|更新成功|更新为|删除成功|提交成功|发布成功|回复成功|已回复|已保存|已添加|已新增|已修改|已更新|已删除|已清除|已恢复|已下架|已上架|持久化|刷新后|切换为|变更为|从列表移除|仍存在|不再存在|恢复.{0,6}空状态)/;
+
+function extractTextLines(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw
+      .map((line) => String(line ?? '').trim())
+      .filter((line) => line.length > 0);
+  }
+  if (typeof raw === 'string') {
+    return raw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+  }
+  return [];
+}
+
+function asPlainRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function extractCaseScenarioIds(item: Record<string, unknown>): string[] {
+  const ids: string[] = [];
+  if (Array.isArray(item.covers)) {
+    for (const entry of item.covers) {
+      if (typeof entry === 'string' && entry.trim()) ids.push(entry.trim());
+    }
+  } else if (typeof item.scenario === 'string' && item.scenario.trim()) {
+    ids.push(item.scenario.trim());
+  } else if (typeof item.scenario_id === 'string' && item.scenario_id.trim()) {
+    ids.push(item.scenario_id.trim());
+  }
+  return ids;
+}
+
+export function isRealWritePersistenceCase(item: Record<string, unknown>): boolean {
+  const title = String(item.title ?? '');
+  const stepsText = extractTextLines(item.steps).join('\n');
+  const expectedText = extractTextLines(item.expected).join('\n');
+  const fullText = `${title}\n${stepsText}\n${expectedText}`;
+  if (CANCEL_OR_PREVIEW_ONLY_RE.test(fullText)) return false;
+  return REAL_WRITE_OUTCOME_RE.test(expectedText);
+}
+
+function collectWriteFeatureSemanticBlockers(
+  obligations: DeriveObligationsResult,
+  cases: readonly unknown[] | null | undefined,
+): string[] {
+  if (!Array.isArray(cases) || cases.length === 0) return [];
+  const scenarioFeatureById = new Map<string, string>();
+  const positiveScenarioIdsByFeature = new Map<string, Set<string>>();
+  for (const sc of obligations.scenarios || []) {
+    if (!sc.scenario_id || !sc.feature_id) continue;
+    scenarioFeatureById.set(sc.scenario_id, sc.feature_id);
+    if (!sc.out_of_scope && (sc.scenario_type === '正常' || sc.scenario_type === '成功')) {
+      let bucket = positiveScenarioIdsByFeature.get(sc.feature_id);
+      if (!bucket) {
+        bucket = new Set<string>();
+        positiveScenarioIdsByFeature.set(sc.feature_id, bucket);
+      }
+      bucket.add(sc.scenario_id);
+    }
+  }
+  const casesByFeature = new Map<string, Record<string, unknown>[]>();
+  const casesByScenario = new Map<string, Record<string, unknown>[]>();
+  for (const rawCase of cases) {
+    const item = asPlainRecord(rawCase);
+    if (!item) continue;
+    const scIds = extractCaseScenarioIds(item);
+    const linkedFeatures = new Set<string>();
+    if (typeof item.feature_id === 'string' && item.feature_id.trim()) linkedFeatures.add(item.feature_id.trim());
+    for (const sid of scIds) {
+      let scCases = casesByScenario.get(sid);
+      if (!scCases) {
+        scCases = [];
+        casesByScenario.set(sid, scCases);
+      }
+      scCases.push(item);
+      const fid = scenarioFeatureById.get(sid);
+      if (fid) linkedFeatures.add(fid);
+    }
+    for (const fid of linkedFeatures) {
+      let featCases = casesByFeature.get(fid);
+      if (!featCases) {
+        featCases = [];
+        casesByFeature.set(fid, featCases);
+      }
+      featCases.push(item);
+    }
+  }
+  const blockers: string[] = [];
+  for (const feat of obligations.features || []) {
+    if (feat.out_of_scope) continue;
+    const name = feat.name || '';
+    const controls = Array.isArray(feat.controls) ? feat.controls : [];
+    const hasWriteName = WRITE_FEATURE_NAME_RE.test(name);
+    const hasWriteControl = controls.some((ctrl) => WRITE_CONTROL_RE.test(ctrl));
+    if (feat.kind === 'enum' && hasWriteName && hasWriteControl) {
+      const linked = casesByFeature.get(feat.feature_id) || [];
+      if (!linked.some((item) => isRealWritePersistenceCase(item))) {
+        blockers.push(
+          `WRITE_FEATURE_ENUM_DOWNGRADE: 功能点 ${feat.feature_id}（${name}）含写操作语义与提交控件却被降格为 enum 且缺少真实写提交持久化用例；请改为 action/flow/input 并补齐正向持久化验收`,
+        );
+      }
+      continue;
+    }
+    if (feat.kind !== 'action' && feat.kind !== 'flow' && feat.kind !== 'input') continue;
+    const isWriteFeature = hasWriteName || (hasWriteControl && !PURE_READ_FEATURE_NAME_RE.test(name));
+    if (!isWriteFeature) continue;
+    const positiveScIds = positiveScenarioIdsByFeature.get(feat.feature_id);
+    if (!positiveScIds || positiveScIds.size === 0) continue;
+    const positiveCases: Record<string, unknown>[] = [];
+    const seenCases = new Set<Record<string, unknown>>();
+    for (const sid of positiveScIds) {
+      for (const item of casesByScenario.get(sid) || []) {
+        if (!seenCases.has(item)) {
+          seenCases.add(item);
+          positiveCases.push(item);
+        }
+      }
+    }
+    if (positiveCases.length > 0 && !positiveCases.some((item) => isRealWritePersistenceCase(item))) {
+      blockers.push(
+        `PSEUDO_POSITIVE_WRITE_SCENARIO: 写型功能点 ${feat.feature_id}（${name}）的全部正向成功用例均为纯预览/切 Tab/取消操作，缺少真实写后持久化结果验收；请保留取消用例的同时补齐至少 1 条真实写提交持久化正例`,
+      );
+    }
+  }
+  return blockers;
+}
+
+export function detectCrudLifecycleBundle(
+  item: Record<string, unknown>,
+  scenarioNames?: readonly string[],
+): string | null {
+  const stepLines = extractTextLines(item.steps);
+  if (stepLines.length < 3) return null;
+  const parts: string[] = [
+    String(item.title ?? ''),
+    stepLines.join('\n'),
+  ];
+  if (scenarioNames && scenarioNames.length === 1) {
+    parts.push(String(scenarioNames[0] ?? ''));
+  }
+  const text = parts.join('\n');
+  const hasCreate = CRUD_CREATE_RE.test(text);
+  const hasUpdate = CRUD_UPDATE_RE.test(text);
+  const hasDelete = CRUD_DELETE_RE.test(text);
+  if (!(hasCreate && hasUpdate && hasDelete)) return null;
+  return `CRUD_LIFECYCLE_BUNDLED: 用例 ${String(item.id || '')}（${String(item.title || '')}）将「新增 + 编辑 + 删除」完整生命周期混塞进单条用例；请按可独立验收目标拆分为独立用例（如新增持久化、编辑持久化、取消/确认删除）`;
+}
+
+function resolveCaseScenarioNames(
+  item: Record<string, unknown>,
+  scenarioNameById: Map<string, string>,
+): string[] | undefined {
+  const rawIds: string[] = [];
+  if (Array.isArray(item.covers)) {
+    for (const entry of item.covers) {
+      if (typeof entry === 'string' && entry.trim()) rawIds.push(entry.trim());
+    }
+  } else if (typeof item.scenario === 'string' && item.scenario.trim()) {
+    rawIds.push(item.scenario.trim());
+  } else if (typeof item.scenario_id === 'string' && item.scenario_id.trim()) {
+    rawIds.push(item.scenario_id.trim());
+  }
+  if (rawIds.length === 1) {
+    const name = scenarioNameById.get(rawIds[0]!) || (typeof item.scenario_name === 'string' ? item.scenario_name : '');
+    return name ? [name] : undefined;
+  }
+  if (rawIds.length > 1) {
+    return rawIds.map((id) => scenarioNameById.get(id) ?? '');
+  }
+  if (typeof item.scenario_name === 'string' && item.scenario_name.trim()) {
+    return [item.scenario_name.trim()];
+  }
+  return undefined;
+}
+
 export function evaluateDesignCoverageGate({
   obligations,
   matrixResult,
   gaps,
+  cases = null,
   thresholds = {},
 }: EvaluateDesignCoverageGateInput): DesignCoverageGateResult {
   const minFeatureDesign = thresholds.feature_design_coverage ?? 1;
@@ -237,6 +426,28 @@ export function evaluateDesignCoverageGate({
     blockers.push(`${conflict.code}: ${conflict.feature_id} inventory_kind=${conflict.inventory_kind} declared_kind=${conflict.declared_kind} missing_scenarios=[${missing}]`);
     warnings.push(conflict.message);
   }
+
+  if (Array.isArray(cases) && cases.length > 0) {
+    const scenarioNameById = new Map<string, string>();
+    for (const sc of obligations.scenarios || []) {
+      if (sc.scenario_id && sc.name) scenarioNameById.set(sc.scenario_id, sc.name);
+    }
+    for (const rawCase of cases) {
+      const item = asPlainRecord(rawCase);
+      if (!item) continue;
+      const reason = detectCrudLifecycleBundle(item, resolveCaseScenarioNames(item, scenarioNameById));
+      if (reason) blockers.push(reason);
+    }
+    blockers.push(...collectWriteFeatureSemanticBlockers(obligations, cases));
+  }
+
+  warnings.push(
+    ...collectUnmatchedWriteOutOfScopeWarnings(
+      obligations.out_of_scope || [],
+      obligations.features || [],
+      obligations.scenarios || [],
+    ),
+  );
 
   const unknownConstraints = gaps?.by_category?.unknown_constraints || [];
   if (unknownConstraints.length > 0) {

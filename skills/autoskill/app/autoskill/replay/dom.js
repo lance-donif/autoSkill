@@ -16,12 +16,22 @@
     TABLE: 'table', TR: 'row', TD: 'cell', OPTION: 'option', IMG: 'img',
     DIALOG: 'dialog', PROGRESS: 'progressbar', FORM: 'form', ARTICLE: 'article',
   };
+  const DIALOG_OVERLAY_SELECTOR = '[aria-modal="true"],.layui-layer-dialog:not(.layui-layer-msg),.layui-layer-page,.layui-layer-iframe,.el-dialog,.el-drawer,.el-message-box,.ant-modal,.ant-drawer,.modal.show';
+  const DIALOG_CONTAINER_SELECTOR = '[role="dialog"],dialog[open],' + DIALOG_OVERLAY_SELECTOR;
+  const DIALOG_BUTTON_SELECTOR = '.layui-layer-btn a,.layui-layer-close,.el-dialog__headerbtn,.el-message-box__headerbtn,.ant-modal-close';
   function role(el) {
     const explicit = (el.getAttribute('role') || '').trim().split(/\s+/)[0];
     if (explicit) return explicit;
     if (el.tagName === 'TH') {
       const scope = (el.getAttribute('scope') || '').toLowerCase();
       return scope === 'row' || scope === 'rowgroup' ? 'rowheader' : 'columnheader';
+    }
+    if (el.matches?.(DIALOG_OVERLAY_SELECTOR) && el.localName !== 'dialog') return 'dialog';
+    if (
+      el.matches?.(DIALOG_BUTTON_SELECTOR)
+      || (el.tagName === 'A' && !el.hasAttribute('href') && el.closest?.(DIALOG_CONTAINER_SELECTOR))
+    ) {
+      return 'button';
     }
     if (el.tagName === 'A') return el.hasAttribute('href') ? 'link' : null;
     if (el.tagName === 'INPUT') {
@@ -129,9 +139,9 @@
       case 'css': {
         const match = /^(.*):has-text\((["'])(.*?)\2\)$/.exec(value);
         if (!match) return Array.from(root.querySelectorAll(value));
-        const needle = norm(match[3]).toLowerCase();
+        const needle = stripPua(match[3]).toLowerCase();
         if (!needle || !match[1]) throw new Error('请使用 标签:has-text("文字") 或 check contains <目标> <文字>');
-        return Array.from(root.querySelectorAll(match[1])).filter(el => norm(el.textContent).toLowerCase().includes(needle));
+        return Array.from(root.querySelectorAll(match[1])).filter(el => stripPua(el.textContent).toLowerCase().includes(needle));
       }
       case 'xpath':
         return xpath(locator);
@@ -145,8 +155,8 @@
         return matches;
       }
       case 'text': {
-        const wanted = norm(value);
-        const own = (el) => !/^(SCRIPT|STYLE|NOSCRIPT)$/.test(el.tagName) && norm(el.textContent) === wanted;
+        const wanted = stripPua(value);
+        const own = (el) => !/^(SCRIPT|STYLE|NOSCRIPT)$/.test(el.tagName) && stripPua(el.textContent) === wanted;
         return all().filter((el) => own(el) && rendered(el) && !Array.from(el.children).some(own));
       }
       case 'role': {
@@ -650,7 +660,10 @@
     if (spec.locator && spec.locator.nth == null && matches.length > 1 && !spec.only) {
       if (spec.preferTop) {
         const top = layer();
-        pick = matches.find(reachable) || (top && matches.find((el) => top.el.contains(el))) || pick;
+        pick = (top && matches.find((el) => top.el.contains(el) && reachable(el)))
+          || (top && matches.find((el) => top.el.contains(el)))
+          || matches.find(reachable)
+          || pick;
       }
       if (pick && !(rendered(pick) && getComputedStyle(pick).visibility !== 'hidden')) {
         const vis = matches.find((el) => rendered(el) && getComputedStyle(el).visibility !== 'hidden');

@@ -1,4 +1,5 @@
 import { isRecord } from './files.mts';
+import { normalizePageGuards, type PageGuardRule } from './page-guards.mts';
 import { ACCOUNT_ID, AUTH_MODES, cleanVariables, getAccount, getPlatform, resolveAccounts } from './platform-accounts.mts';
 import { _check_locator, check_origin, origin_of } from './replay/ir.mts';
 import { workspace } from './paths.mts';
@@ -17,6 +18,7 @@ export interface EnvironmentRecord extends Rec {
   entry?: Rec;
   account_ids?: string[];
   default_account_id?: string;
+  page_guards?: PageGuardRule[];
 }
 interface ProjectConfigLike extends Rec {
   environments?: unknown[];
@@ -91,7 +93,10 @@ function normalize(item: unknown, number: number): EnvironmentRecord {
   const where = '环境「' + name + '」';
   return { id, name, base_url: url ? originAddress(url, where + '的地址') : '',
     variables: cleanVariables(item.variables, '环境') as Rec, is_default: Boolean(item.is_default),
-    ...(EXTENDED.some((key) => Object.hasOwn(item, key)) ? extended(item, where) : {}) };
+    ...(EXTENDED.some((key) => Object.hasOwn(item, key)) ? extended(item, where) : {}),
+    ...(Object.hasOwn(item, 'page_guards')
+      ? { page_guards: item.page_guards == null ? [] : normalizePageGuards(item.page_guards, where + '的页面守卫') }
+      : {}) };
 }
 
 export function normalizeEnvironments(value: unknown): EnvironmentRecord[] {
@@ -159,6 +164,7 @@ export function environmentView(
     login_required: login, auth_mode: environment.auth_mode || (login ? 'account_password' : 'none'),
     platform_id: id, platform_name: label, entry: entry(environment.entry, '环境「' + (environment.name || environment.id) + '」'),
     account_ids: ids, default_account_id: String(environment.default_account_id || ''),
+    page_guards: Array.isArray(environment.page_guards) ? structuredClone(environment.page_guards) : [],
     accounts: resolveAccounts(ids, { includePassword, includeShared, platformName: label, environmentName: environment.name, root }) };
 }
 
@@ -197,7 +203,7 @@ export function withEnvironment(config: ProjectConfigLike, environment: Environm
     recorded_base_url: config.base_url || '',
     recorded_origins: recordedOrigins,
   };
-  for (const key of ['login_required', 'auth_mode', 'platform_id', 'platform_name', 'entry']) {
+  for (const key of ['login_required', 'auth_mode', 'platform_id', 'platform_name', 'entry', 'page_guards']) {
     if (Object.hasOwn(environment, key)) envPayload[key] = structuredClone(environment[key]);
   }
   selected._environment = envPayload;

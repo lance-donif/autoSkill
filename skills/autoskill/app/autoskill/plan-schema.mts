@@ -347,9 +347,8 @@ description: autoSkill 内部读取的测试用例表（Excel），由同一技�
 正在使用命名会话时，下面每条命令都继续使用相同的 \`--session\` 标识；不要切换到另一个任务的录制。以下示例省略了该全局前缀。
 
 1. \`autoskill plan show\` 读出全部用例及初版报告编号。首份正式表按该回执的 SHA-256 核对，先交付独立的初版 Excel，再执行各行。
-2. 按用例逐条执行：\`autoskill record start <项目>\` → 按「操作步骤」操作页面 → 用 \`autoskill check\` 写上「预期结果」→
-   \`autoskill record stop --title <用例标题> --plan <用例编号>\`。
-3. 普通 \`record stop --plan\` 会安排候选验证；用 \`autoskill run-status <运行ID>\` 等待实际结果。正式14列 Excel 与内部结果同步回填，失败不因未入库而消失。
+2. 按用例逐条执行：\`autoskill record start <项目> --plan <用例编号>\` → 按「操作步骤」操作页面 → 用 \`autoskill check\` 写上「预期结果」→ \`autoskill record stop --title <用例标题> --wait\`。
+3. 普通 \`record start --plan ... / record stop --wait\` 会安排候选验证；用 \`autoskill run-status <运行ID>\` 等待实际结果。正式14列 Excel 与内部结果同步回填，失败不因未入库而消失。
 4. 无法自动执行的用例：\`autoskill plan mark <用例编号> 未执行 --note <原因>\`。
 `;
 
@@ -494,7 +493,8 @@ export function deliveryNextMessage(report: unknown): string {
   const rec = isPlainRecord(report) ? report : {};
   if (rec.status === 'ready') {
     return '请先按本次报告的 sha256 核对初版正式 14 列 Excel，用 initial_excel 交付独立副本。'
-      + '宿主交付成功后沿用本次会话，按 autoskill plan show 逐条执行，录制结束时加 --plan <用例编号>。';
+      + '宿主交付成功后沿用本次会话，按 autoskill plan show 逐条执行：启动录制时必须绑定 autoskill record start <项目> --plan <用例编号>，'
+      + '用 check 断言预期后执行 record stop --title <标题> --wait（或用 case submit <项目> --file - --wait 提交声明式回放用例）。';
   }
   const recovery = rec.code === 'delivery_conflict'
     ? '保留手工修改的 Excel，按回执核对 report_artifacts 中的冻结原件，处理文件冲突后'

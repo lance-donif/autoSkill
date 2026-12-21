@@ -474,20 +474,11 @@ function mapExpected(declaredExpected: string, mapping: Record<number, number>, 
 
 function formatNumbered(
   values: Record<number, string>,
-  identity: string,
-  field: string,
-  data: WorkbookDataFragment[],
 ): string {
   const lines: string[] = [];
   for (const [number, originalValue] of Object.entries(values)) {
-    let value = originalValue;
-    if (value.includes('\n') || value.includes('\r') || value.length > 4000) {
-      const reference = `${identity}/${field}/${number}`;
-      data.push({ id: reference, value });
-      const firstLine = value.split(/\r?\n|\r/)[0] ?? '';
-      value = `${firstLine.slice(0, 160)}（完整原文见「测试数据」：${reference}）`;
-    }
-    lines.push(`${number}. ${value}`);
+    const normalized = originalValue.replace(/\r?\n|\r/g, '；').trim();
+    lines.push(`${number}. ${normalized}`);
   }
   return lines.join('\n');
 }
@@ -495,8 +486,8 @@ function formatNumbered(
 function buildProcedure(
   caseObj: CaseDefinition,
   identity: string,
-  gaps: string[],
-  data: WorkbookDataFragment[],
+  _gaps: string[],
+  _data: WorkbookDataFragment[],
   findCase: FindCaseFn,
 ): [string, string, Record<number, number>] {
   const caseId = caseObj?.id || identity;
@@ -528,14 +519,8 @@ function buildProcedure(
   for (let idx = 0; idx < steps.length; idx += 1) {
     numberedSteps[idx + 1] = steps[idx]!;
   }
-  let stepText = formatNumbered(numberedSteps, identity, '步骤', data);
-  let expectedText = formatNumbered(expected, identity, '预期', data);
-  if (displayLines(stepText, 52) > 20 || displayLines(expectedText, 52) > 20) {
-    data.push({ id: `${identity}/完整步骤`, value: stepText }, { id: `${identity}/完整预期`, value: expectedText });
-    gaps.push('完整操作链超过主表可读行高，原编号与对应关系保留在「测试数据」，没有删减步骤或预期。');
-    stepText = `1. 按「测试数据」${identity}/完整步骤 执行本用例的完整操作链。`;
-    expectedText = `1. 按「测试数据」${identity}/完整预期 核对对应步骤的原始判据。`;
-  }
+  const stepText = formatNumbered(numberedSteps);
+  const expectedText = formatNumbered(expected);
   return [stepText, expectedText, mapping];
 }
 
@@ -584,7 +569,7 @@ function buildActual(group: LogicalCaseGroup, deviation: RequirementDeviationRec
       const detail = res.detail || {};
       let value: unknown = res.actual;
       if (value === null || value === undefined || value === '') {
-        value = detail.assertions || res.reason || '详见执行明细';
+        value = detail.assertions || res.reason || '无详细断言输出';
       }
       const conclusionKey = String(taskReportData.observationConclusionStatus(item as unknown as Parameters<typeof taskReportData.observationConclusionStatus>[0]));
       results.push(`${item.run_id || ''}：${CONCLUSION_LABELS[conclusionKey] || '未验证'}；${text(value)}`);
@@ -773,7 +758,7 @@ function buildRow(
   for (const item of group.items) {
     if (item.note) remarks.push(String(item.note));
   }
-  remarks.push('本表每个冻结定义一行；全部轮次、重试和证据引用见「执行明细」与「执行证据」。');
+  remarks.push('本表每个冻结定义一行；保留完整步骤、预期与实际执行结论。');
   if (group.items.length > 1) {
     remarks.push(
       '各轮结论：'

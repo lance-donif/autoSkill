@@ -17,6 +17,7 @@ const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 export const DOM_JS: string = readFileSync(join(THIS_DIR, 'dom.js'), 'utf-8');
 
 export const FIXED_OVERLAY_SELECTOR = '.layui-table-fixed-r,.layui-table-fixed-l,.el-table__fixed-right,.el-table__fixed,.ant-table-cell-fix-right,.ant-table-cell-fix-left';
+export const INTERACTION_OCCLUDING_OVERLAY_SELECTOR = `${FIXED_OVERLAY_SELECTOR},.layui-layer-shade,.layui-layer:not(.layui-layer-msg):not(.layui-layer-tips),[role="dialog"],[aria-modal="true"],dialog[open],.el-overlay,.el-dialog__wrapper,.el-message-box__wrapper,.ant-modal-wrap,.ant-modal-mask,.modal-backdrop,.modal.show`;
 export const FRAME_SETTLE_MS = 10000;
 export const FRAME_SETTLE_RESERVE_MS = 3000;
 export const ACTIONABILITY_BUDGET_MS = 3500;

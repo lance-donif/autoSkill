@@ -43,9 +43,9 @@ import {
   DOM_FOCUS_HINT_FN,
   DOM_JS,
   ensureNodeActionable,
-  FIXED_OVERLAY_SELECTOR,
   FRAME_SETTLE_MS,
   FRAME_SETTLE_RESERVE_MS,
+  INTERACTION_OCCLUDING_OVERLAY_SELECTOR,
   isElementRenderedVisible,
   isFrameHostVisible,
   MAX_AGGREGATED_TEXT_CHARS,
@@ -451,6 +451,8 @@ export class PlaywrightDriver {
   private _networkSeq: number;
   private _networkEntries: NetworkEntry[];
   private _inFlightRequests: Set<Request>;
+  private _inFlightScripts: Set<Request>;
+  private _pageSawAsyncResources: WeakSet<Page>;
   private _trackedPages: WeakSet<Page>;
   private _pendingDialogs: PendingDialog[] = [];
   private _dialogHistory: ObservedDialogEvent[] = [];
@@ -484,6 +486,8 @@ export class PlaywrightDriver {
     this._networkSeq = 0;
     this._networkEntries = [];
     this._inFlightRequests = new Set();
+    this._inFlightScripts = new Set();
+    this._pageSawAsyncResources = new WeakSet();
     this._trackedPages = new WeakSet();
   }
 
@@ -562,7 +566,12 @@ export class PlaywrightDriver {
     this._trackedPages.add(page);
     page.on('request', (req) => {
       const rType = req.resourceType?.() || '';
-      if (rType === 'xhr' || rType === 'fetch') {
+      if (rType === 'script' || rType === 'xhr' || rType === 'fetch') {
+        this._pageSawAsyncResources.add(page);
+      }
+      if (rType === 'script') {
+        this._inFlightScripts.add(req);
+      } else if (rType === 'xhr' || rType === 'fetch') {
         const headers = req.headers?.() || {};
         if (!String(headers.accept || '').includes('text/event-stream')) {
           this._inFlightRequests.add(req);
@@ -572,8 +581,12 @@ export class PlaywrightDriver {
     const clearReq = (req: Request): void => {
       this._inFlightRequests.delete(req);
     };
-    page.on('requestfinished', clearReq);
-    page.on('requestfailed', clearReq);
+    const clearFinishedReq = (req: Request): void => {
+      this._inFlightRequests.delete(req);
+      this._inFlightScripts.delete(req);
+    };
+    page.on('requestfinished', clearFinishedReq);
+    page.on('requestfailed', clearFinishedReq);
     page.on('response', async (res) => {
       const req = res.request();
       clearReq(req);
@@ -800,6 +813,7 @@ export class PlaywrightDriver {
     this._networkSeq = 0;
     this._networkEntries = [];
     this._inFlightRequests.clear();
+    this._inFlightScripts.clear();
     this.page = await this.context.newPage();
     this._bindPageNetwork(this.page);
     if (typeof this.page.on === 'function') {
@@ -888,25 +902,38 @@ export class PlaywrightDriver {
     return new PlaywrightAction(this.page, this.tabs, step?.tabs);
   }
 
+  private async _settleMainNavigation(page: Page): Promise<void> {
+    await page.waitForLoadState('load', { timeout: Math.min(this.loadMs, 5000) }).catch(() => undefined);
+    if (!this._pageSawAsyncResources.has(page)) return;
+    await page.waitForLoadState('networkidle', { timeout: Math.min(this.loadMs, 3000) }).catch(() => undefined);
+  }
+
   async goto(url: string): Promise<void> {
     const page = this._requirePage();
     this._frameStack = [];
+    this._pageSawAsyncResources.delete(page);
     try {
       await page.goto(String(toBrowserLoopbackUrl(url)), { waitUntil: 'domcontentloaded', timeout: this.loadMs });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('ERR_ABORTED')) {
         await page.waitForLoadState('domcontentloaded', { timeout: Math.min(this.loadMs, 5000) }).catch(() => undefined);
-        if (page.url() && page.url() !== 'about:blank') return;
+        if (page.url() && page.url() !== 'about:blank') {
+          await this._settleMainNavigation(page);
+          return;
+        }
       }
       throw err;
     }
+    await this._settleMainNavigation(page);
   }
 
   async reload(): Promise<void> {
     const page = this._requirePage();
     this._frameStack = [];
+    this._pageSawAsyncResources.delete(page);
     await page.reload({ waitUntil: 'domcontentloaded', timeout: this.loadMs });
+    await this._settleMainNavigation(page);
   }
 
   url(): string {
@@ -1262,14 +1289,48 @@ export class PlaywrightDriver {
     return [];
   }
 
+  private async _filterUnoccludedVisible(visibleNodes: ElementHandle[]): Promise<{
+    nodes: ElementHandle[];
+    droppedByOverlay: boolean;
+  }> {
+    if (visibleNodes.length < 2) {
+      return { nodes: visibleNodes, droppedByOverlay: false };
+    }
+    const unoccluded: ElementHandle[] = [];
+    let droppedByOverlay = false;
+    for (const item of visibleNodes) {
+      const coveredByOverlay = await item.evaluate((el, overlaySel) => {
+        const domEl = el as unknown as DomElementLike;
+        const doc: DomDocumentLike | undefined = domEl.ownerDocument;
+        const win = doc?.defaultView;
+        if (!win || !doc || typeof doc.elementFromPoint !== 'function') return false;
+        const r = domEl.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        if (cx < 0 || cy < 0 || cx >= win.innerWidth || cy >= win.innerHeight) return false;
+        const hit = doc.elementFromPoint(cx, cy);
+        if (!hit || hit === domEl || domEl.contains(hit) || hit.contains(domEl)) return false;
+        return Boolean(hit.closest?.(overlaySel));
+      }, INTERACTION_OCCLUDING_OVERLAY_SELECTOR).catch(() => false);
+      if (coveredByOverlay) droppedByOverlay = true;
+      else unoccluded.push(item);
+    }
+    if (droppedByOverlay && unoccluded.length >= 1) {
+      return { nodes: unoccluded, droppedByOverlay: true };
+    }
+    return { nodes: visibleNodes, droppedByOverlay: false };
+  }
+
   async visibleCount(locator: LocatorSpec): Promise<number> {
     const found = await this._all(locator);
-    let visible = 0;
     try {
+      const visibleNodes: ElementHandle[] = [];
       for (const node of found) {
-        if (await isElementRenderedVisible(node)) visible += 1;
+        if (await isElementRenderedVisible(node)) visibleNodes.push(node);
       }
-      return visible;
+      const { nodes } = await this._filterUnoccludedVisible(visibleNodes);
+      return nodes.length;
     } finally {
       for (const node of found) await node.dispose();
     }
@@ -1284,28 +1345,9 @@ export class PlaywrightDriver {
         if (await isElementRenderedVisible(item)) visibleNodes.push(item);
       }
       if (visibleNodes.length >= 2) {
-        const unoccluded: ElementHandle[] = [];
-        let droppedByFixedOverlay = false;
-        for (const item of visibleNodes) {
-          const coveredByFixed = await item.evaluate((el, fixedSel) => {
-            const domEl = el as unknown as DomElementLike;
-            const doc: DomDocumentLike | undefined = domEl.ownerDocument;
-            const win = doc?.defaultView;
-            if (!win || !doc || typeof doc.elementFromPoint !== 'function') return false;
-            const r = domEl.getBoundingClientRect();
-            if (r.width <= 0 || r.height <= 0) return false;
-            const cx = r.left + r.width / 2;
-            const cy = r.top + r.height / 2;
-            if (cx < 0 || cy < 0 || cx >= win.innerWidth || cy >= win.innerHeight) return false;
-            const hit = doc.elementFromPoint(cx, cy);
-            if (!hit || hit === domEl || domEl.contains(hit) || hit.contains(domEl)) return false;
-            return Boolean(hit.closest?.(fixedSel));
-          }, FIXED_OVERLAY_SELECTOR).catch(() => false);
-          if (coveredByFixed) droppedByFixedOverlay = true;
-          else unoccluded.push(item);
-        }
-        if (droppedByFixedOverlay && unoccluded.length === 1 && unoccluded[0]) {
-          const chosen = unoccluded[0];
+        const { nodes: activeVisible } = await this._filterUnoccludedVisible(visibleNodes);
+        if (activeVisible.length === 1 && activeVisible[0]) {
+          const chosen = activeVisible[0];
           for (const item of found) {
             if (item !== chosen) await item.dispose();
           }
@@ -1314,7 +1356,7 @@ export class PlaywrightDriver {
         for (const item of found) await item.dispose();
         throw new StepError(
           TARGET_AMBIGUOUS,
-          `目标不唯一（target_ambiguous）：定位器「${ir.describe_locator(locator)}」匹配到 ${visibleNodes.length} 个可见可交互元素，拒绝盲点操作`,
+          `目标不唯一（target_ambiguous）：定位器「${ir.describe_locator(locator)}」匹配到 ${activeVisible.length} 个可见可交互元素，拒绝盲点操作`,
         );
       }
       if (visibleNodes.length === 1 && visibleNodes[0]) {

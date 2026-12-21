@@ -1825,7 +1825,6 @@ function slimReportBuildPayload(dataRec: JsonRecord): JsonRecord {
         ...(taskId !== undefined ? { task_id: taskId } : {}),
         ...(reportRec.status !== undefined ? { status: reportRec.status } : {}),
         ...(reportRec.summary !== undefined ? { summary: slimCompactValue(reportRec.summary, 0) } : {}),
-        ...(reportRec.companion_sheets !== undefined ? { companion_sheets: reportRec.companion_sheets } : {}),
         ...(reportRec.requirement_deviations !== undefined ? { requirement_deviations: slimCompactValue(reportRec.requirement_deviations, 0) } : {}),
         ...(reportRec.delivery !== undefined ? { delivery: slimCompactValue(reportRec.delivery, 0) } : {}),
       }

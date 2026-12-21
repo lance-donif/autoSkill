@@ -23,6 +23,8 @@ export const DEFAULT_STATIC_DENOMINATOR_FLOORS = Object.freeze({
   httpRouteCount: 55,
 });
 
+export const EXPECTED_SHEET_NAMES = Object.freeze(['概览', '功能测试用例'] as const);
+
 export const EXPECTED_MAIN_HEADERS = Object.freeze([
   '用例标识', '用例名称', '功能需求追踪', '测试说明', '前置条件',
   '测试步骤', '预期结果', '用例编制人', '实际结果', '测试结论',
@@ -95,17 +97,6 @@ function parseJsonObject(raw: unknown): JsonRecord | null {
     return isPlainObject(parsed) ? parsed : null;
   } catch {
     return null;
-  }
-}
-
-function parseJsonValue(raw: unknown, fallback: unknown = null): unknown {
-  if (typeof raw !== 'string') return raw ?? fallback;
-  const trimmed = raw.trim();
-  if (!trimmed) return fallback;
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    return fallback;
   }
 }
 
@@ -1736,60 +1727,16 @@ function collectMergedRowsSet(sheet: Worksheet): Set<number> {
   return grouped;
 }
 
-function loadLongTextFragments(book: Workbook): Map<string, string> {
-  const map = new Map<string, string>();
-  if (!book.has('长文本')) return map;
-  const sheet = book.getSheet('长文本');
-  const buckets = new Map<string, Array<{ idx: number; part: string }>>();
-  for (const row of sheet.iter_rows({ min_row: 2, values_only: true })) {
-    const ref = cleanText(row[0]);
-    const idx = toFiniteNumber(row[1]) ?? 0;
-    const part = String(row[2] ?? '');
-    if (!ref) continue;
-    if (!buckets.has(ref)) buckets.set(ref, []);
-    buckets.get(ref)!.push({ idx, part });
-  }
-  for (const [ref, list] of buckets.entries()) {
-    list.sort((a, b) => a.idx - b.idx);
-    map.set(ref, list.map((item) => item.part).join(''));
-  }
-  return map;
-}
-
-function expandTruncatedCellText(rawText: unknown, longTextMap: Map<string, string>): string {
-  const text = String(rawText ?? '');
-  const match = /全文见「长文本」：([^\s]+)/.exec(text);
-  if (!match?.[1]) return text;
-  return longTextMap.get(match[1].trim()) ?? text;
-}
-
-function parseIdMappingSheet(book: Workbook): { displayToOriginal: Map<string, string>; runsByCaseId: Map<string, string[]> } {
-  const displayToOriginal = new Map<string, string>();
-  const runsByCaseId = new Map<string, string[]>();
-  if (!book.has('编号映射')) return { displayToOriginal, runsByCaseId };
-  const mapSheet = book.getSheet('编号映射');
-  for (const row of mapSheet.iter_rows({ min_row: 2, values_only: true })) {
-    const displayId = cleanText(row[0]);
-    const originalId = cleanText(row[1]);
-    if (!displayId || !originalId) continue;
-    displayToOriginal.set(displayId, originalId);
-    const parsedRuns = parseJsonValue(row[6], row[6]);
-    const runList = Array.isArray(parsedRuns)
-      ? parsedRuns.map(cleanText).filter(Boolean)
-      : (cleanText(parsedRuns) ? [cleanText(parsedRuns)] : []);
-    runsByCaseId.set(originalId, runList);
-  }
-  return { displayToOriginal, runsByCaseId };
-}
-
 function extractOriginalIdFromCommentOrRemarks(sheet: Worksheet, rowNum: number, displayId: string, remarksText: string): string {
   const commentText = cleanText(sheet.cell(rowNum, 1)?.comment?.text);
   const fromComment = /原始用例标识：([^\r\n]+)/.exec(commentText);
   if (fromComment) return cleanText(fromComment[1]);
-  const fromRemarks = /原始标识：([^；\r\n]+)/.exec(remarksText);
+  const fromRemarks = /原始标识：([^；;\r\n]+)/.exec(remarksText);
   if (fromRemarks) return cleanText(fromRemarks[1]);
   return displayId;
 }
+
+const DANGLING_COMPANION_REF_RE = /全文见[「『]长文本[」』]|按[「『]测试数据[」』]/;
 
 function extractScreenshotPathsFromCell(cellText: unknown): string[] {
   const paths: string[] = [];
@@ -1893,91 +1840,101 @@ function expectedEvidenceStatusFromSqlRow(sqlRow: JsonRecord | null): string[] {
   return ['not_run', 'unverified'];
 }
 
-function verifyWorkbookRunIdMention(caseId: string, evRow: JsonRecord, mainRow: JsonRecord | undefined, runId: string, mappedRuns: string[], mismatches: Violation[]): void {
-  const actualText = mainRow?.actual ?? '';
-  const screenshotText = mainRow?.screenshotsText ?? '';
-  const evRunId = cleanText(evRow.run_id);
-  const mentionsOtherRunOnly = Boolean(
-    (evRunId && evRunId !== runId)
-    || (mappedRuns.length > 0 && !mappedRuns.some((r) => r.includes(runId))),
-  );
-  const hasRunMentionInCells = cleanText(actualText).includes(runId) || cleanText(screenshotText).includes(runId) || evRunId === runId;
-  if (mentionsOtherRunOnly && !hasRunMentionInCells) {
-    mismatches.push({
-      code: 'WORKBOOK_RUN_ID_MISMATCH',
-      caseId,
-      expectedRunId: runId,
-      mappedRuns,
-      evidenceRunId: evRunId || null,
-      message: `Workbook evidence for "${caseId}" does not match target runId "${runId}"`,
-    });
-  }
+interface MainSheetCaseEntry {
+  displayId: string;
+  caseId: string;
+  steps: string;
+  expected: string;
+  actual: string;
+  conclusion: string;
+  remarks: string;
+  screenshotsText: string;
 }
 
-function verifyEvidenceRowAgainstSql(caseId: string, evRow: JsonRecord, mainRow: JsonRecord | undefined, sqlRow: JsonRecord | null, runId: string | null, mappedRuns: string[], mismatches: Violation[]): void {
-  const allowedExec = expectedEvidenceStatusFromSqlRow(sqlRow);
-  const actualExec = cleanText(evRow.execution).toLowerCase();
-
-  if (actualExec === 'passed') {
+function verifyMainRowAgainstSql(
+  caseId: string,
+  mainRow: MainSheetCaseEntry,
+  sqlRow: JsonRecord | null,
+  runId: string | null,
+  mismatches: Violation[],
+): void {
+  const conclusion = mainRow.conclusion;
+  if (conclusion === '通过') {
     if (!sqlRow || normalizeStatusLabel(sqlRow.status) !== 'Pass') {
       mismatches.push({
         code: 'EVIDENCE_PASS_WITHOUT_SQLITE_PASS',
         caseId,
-        workbookExecution: actualExec,
+        conclusion,
         sqliteStatus: sqlRow?.status ?? 'MISSING',
-        message: `Workbook claims case "${caseId}" passed, but SQLite status is ${sqlRow?.status ?? 'MISSING'}`,
+        message: `Workbook claims case "${caseId}" passed (通过), but SQLite status is ${sqlRow?.status ?? 'MISSING'}`,
       });
+    } else {
+      const detail = parseJsonObject(sqlRow.detail) ?? {};
+      const weakReason = detectWeakOrStaleOracle(null, sqlRow, detail);
+      if (weakReason) {
+        mismatches.push({
+          code: 'EVIDENCE_PASS_WITHOUT_ASSERTIONS',
+          caseId,
+          reason: weakReason,
+          message: `Workbook claims case "${caseId}" passed (通过) without valid assertions: ${weakReason}`,
+        });
+      }
     }
-    const total = toFiniteNumber(evRow.assertions_total) ?? 0;
-    const passed = toFiniteNumber(evRow.assertions_passed) ?? 0;
-    if (total <= 0 || passed < total) {
+  } else if (sqlRow) {
+    const allowedExec = expectedEvidenceStatusFromSqlRow(sqlRow);
+    const actualExec = conclusion === '失败'
+      ? 'failed'
+      : (conclusion === '受阻'
+        ? 'blocked'
+        : (conclusion === '未验证' ? 'unverified' : 'not_run'));
+    if (!allowedExec.includes(actualExec)) {
       mismatches.push({
-        code: 'EVIDENCE_PASS_WITHOUT_ASSERTIONS',
+        code: 'EVIDENCE_STATUS_MISMATCH_SQLITE',
         caseId,
-        assertionsTotal: total,
-        assertionsPassed: passed,
-        message: `Workbook claims case "${caseId}" passed with assertions ${passed}/${total}`,
+        expectedOneOf: allowedExec,
+        workbookConclusion: conclusion,
+        sqliteStatus: sqlRow.status ?? 'NotRun',
+        message: `Case "${caseId}" workbook conclusion "${conclusion}" mismatches SQLite status "${sqlRow.status ?? 'NotRun'}"`,
       });
     }
-  } else if (!allowedExec.includes(actualExec)) {
-    mismatches.push({
-      code: 'EVIDENCE_STATUS_MISMATCH_SQLITE',
-      caseId,
-      expectedOneOf: allowedExec,
-      workbookExecution: actualExec,
-      sqliteStatus: sqlRow?.status ?? 'NotRun',
-      message: `Case "${caseId}" workbook execution "${actualExec}" mismatches SQLite status "${sqlRow?.status ?? 'NotRun'}"`,
-    });
-  }
-
-  if (mainRow && mainRow.conclusion === '通过' && actualExec !== 'passed') {
-    mismatches.push({
-      code: 'MAIN_SHEET_CONCLUSION_CONTRADICTS_EVIDENCE',
-      caseId,
-      conclusion: mainRow.conclusion,
-      evidenceExecution: actualExec,
-      message: `Main sheet marks "${caseId}" as 通过 while evidence sheet is "${actualExec}"`,
-    });
   }
 
   if (runId && sqlRow) {
-    verifyWorkbookRunIdMention(caseId, evRow, mainRow, runId, mappedRuns, mismatches);
+    const hasRunMentionInCells = cleanText(mainRow.actual).includes(runId)
+      || cleanText(mainRow.screenshotsText).includes(runId)
+      || cleanText(mainRow.remarks).includes(runId);
+    if (!hasRunMentionInCells) {
+      mismatches.push({
+        code: 'WORKBOOK_RUN_ID_MISMATCH',
+        caseId,
+        expectedRunId: runId,
+        message: `Workbook cells for "${caseId}" do not reference target runId "${runId}"`,
+      });
+    }
   }
 }
 
 function verifyWorkbookCoreSheets(book: Workbook, violations: Violation[]): string[] {
-  const requiredSheets = ['功能测试用例', '覆盖率矩阵', '未覆盖缺口', '执行证据'];
-  const present: string[] = [];
-  for (const name of requiredSheets) {
-    if (book.has(name)) {
-      present.push(name);
-    } else {
+  const actualSheets = book.sheetnames;
+  const expectedSheets: readonly string[] = EXPECTED_SHEET_NAMES;
+  for (const name of expectedSheets) {
+    if (!book.has(name)) {
       violations.push({
         code: 'MISSING_REQUIRED_WORKSHEET',
         sheet: name,
         message: `Workbook is missing required worksheet "${name}"`,
       });
     }
+  }
+  const extraSheets = actualSheets.filter((name) => !expectedSheets.includes(name));
+  if (extraSheets.length > 0 || actualSheets.length !== expectedSheets.length || actualSheets.some((name, idx) => name !== expectedSheets[idx])) {
+    violations.push({
+      code: 'UNEXPECTED_WORKSHEET_SET',
+      actualSheets,
+      expectedSheets: [...expectedSheets],
+      extraSheets,
+      message: `Workbook sheets must strictly equal ${JSON.stringify(expectedSheets)}, got ${JSON.stringify(actualSheets)}`,
+    });
   }
   if (book.has('功能测试用例')) {
     const main = book.getSheet('功能测试用例');
@@ -1990,60 +1947,47 @@ function verifyWorkbookCoreSheets(book: Workbook, violations: Violation[]): stri
       });
     }
   }
-  if (book.has('执行证据')) {
-    const ev = book.getSheet('执行证据');
-    const headers = ev.row(1).slice(0, EXPECTED_EVIDENCE_HEADERS.length).map((c) => cleanText(c.value));
-    if (headers.some((h, idx) => h !== EXPECTED_EVIDENCE_HEADERS[idx])) {
-      violations.push({
-        code: 'INVALID_EVIDENCE_HEADERS',
-        actualHeaders: headers,
-        message: '执行证据 header row does not match the 9-column structured evidence contract',
-      });
-    }
-  }
-  return present;
+  return [...actualSheets];
 }
 
-function parseMainSheetCases(book: Workbook, displayToOriginal: Map<string, string>, longTextMap: Map<string, string>): Map<string, { displayId: string; caseId: string; actual: string; conclusion: string; remarks: string; screenshotsText: string }> {
+function parseMainSheetCases(book: Workbook, violations: Violation[]): Map<string, MainSheetCaseEntry> {
   const mainSheet = book.getSheet('功能测试用例');
   const groupedRows = collectMergedRowsSet(mainSheet);
-  const casesById = new Map<string, { displayId: string; caseId: string; actual: string; conclusion: string; remarks: string; screenshotsText: string }>();
+  const casesById = new Map<string, MainSheetCaseEntry>();
   let rowNum = 2;
   for (const row of mainSheet.iter_rows({ min_row: 2, values_only: true })) {
     const displayId = cleanText(row[0]);
     if (!groupedRows.has(rowNum) && displayId) {
-      const remarks = expandTruncatedCellText(row[12], longTextMap);
-      const origId = displayToOriginal.get(displayId)
-        || extractOriginalIdFromCommentOrRemarks(mainSheet, rowNum, displayId, remarks);
+      const steps = String(row[5] ?? '');
+      const expected = String(row[6] ?? '');
+      const actual = String(row[8] ?? '');
+      const remarks = String(row[12] ?? '');
+      const screenshotsText = String(row[13] ?? '');
+      const origId = extractOriginalIdFromCommentOrRemarks(mainSheet, rowNum, displayId, remarks);
+      for (const [colLabel, content] of [['测试步骤', steps], ['预期结果', expected], ['实际结果', actual], ['备注', remarks], ['截图', screenshotsText]] as const) {
+        if (DANGLING_COMPANION_REF_RE.test(content)) {
+          violations.push({
+            code: 'DANGLING_COMPANION_SHEET_REFERENCE',
+            caseId: origId,
+            column: colLabel,
+            message: `Main sheet cell ${colLabel} for "${origId}" contains removed companion-sheet placeholder`,
+          });
+        }
+      }
       casesById.set(origId, {
         displayId,
         caseId: origId,
-        actual: expandTruncatedCellText(row[8], longTextMap),
+        steps,
+        expected,
+        actual,
         conclusion: cleanText(row[9]),
         remarks,
-        screenshotsText: expandTruncatedCellText(row[13], longTextMap),
+        screenshotsText,
       });
     }
     rowNum += 1;
   }
   return casesById;
-}
-
-function parseEvidenceSheetRows(book: Workbook): Map<string, JsonRecord> {
-  const evSheet = book.getSheet('执行证据');
-  const headerNames = evSheet.row(1).map((c) => cleanText(c.value));
-  const byCaseId = new Map<string, JsonRecord>();
-  for (const values of evSheet.iter_rows({ min_row: 2, values_only: true })) {
-    const cid = cleanText(values[0]);
-    if (!cid) continue;
-    const obj: JsonRecord = {};
-    for (let i = 0; i < headerNames.length; i += 1) {
-      const h = headerNames[i];
-      if (h) obj[h] = values[i];
-    }
-    byCaseId.set(cid, obj);
-  }
-  return byCaseId;
 }
 
 function makeFailedWorkbookResult(workbookPath: string | null | undefined, sheetsVerified: string[], violations: Violation[]) {
@@ -2060,7 +2004,7 @@ function makeFailedWorkbookResult(workbookPath: string | null | undefined, sheet
   };
 }
 
-function verifySqlScopeParity(sqlScope: ReturnType<typeof loadSqliteResultsScope>, evidenceRows: Map<string, JsonRecord>, workspaceRoot: string | null | undefined, runId: string | null, violations: Violation[], mismatches: Violation[]): void {
+function verifySqlScopeParity(sqlScope: ReturnType<typeof loadSqliteResultsScope>, mainCases: Map<string, MainSheetCaseEntry>, workspaceRoot: string | null | undefined, runId: string | null, violations: Violation[], mismatches: Violation[]): void {
   if (!sqlScope.foundDb) {
     violations.push({
       code: 'SQLITE_DB_NOT_FOUND',
@@ -2076,21 +2020,21 @@ function verifySqlScopeParity(sqlScope: ReturnType<typeof loadSqliteResultsScope
       message: `Target runId "${runId}" does not exist in SQLite runs/results`,
     });
   }
-  if (runId === null && sqlScope.activeCaseCount !== null && sqlScope.activeCaseCount > 0 && evidenceRows.size !== sqlScope.activeCaseCount) {
+  if (runId === null && sqlScope.activeCaseCount !== null && sqlScope.activeCaseCount > 0 && mainCases.size !== sqlScope.activeCaseCount) {
     mismatches.push({
       code: 'SQLITE_ACTIVE_CASE_COUNT_MISMATCH',
-      workbookCases: evidenceRows.size,
+      workbookCases: mainCases.size,
       sqliteActiveCases: sqlScope.activeCaseCount,
-      message: `Workbook case count (${evidenceRows.size}) !== SQLite active cases (${sqlScope.activeCaseCount})`,
+      message: `Workbook case count (${mainCases.size}) !== SQLite active cases (${sqlScope.activeCaseCount})`,
     });
   }
   for (const [cid, sqlRow] of sqlScope.latestByCase.entries()) {
-    if (!evidenceRows.has(cid)) {
+    if (!mainCases.has(cid)) {
       mismatches.push({
         code: 'MISSING_SQLITE_RESULT_IN_WORKBOOK',
         caseId: cid,
         runId: sqlRow.run_id,
-        message: `Executed SQLite case "${cid}" (run ${sqlRow.run_id}) is missing from workbook 执行证据`,
+        message: `Executed SQLite case "${cid}" (run ${sqlRow.run_id}) is missing from workbook 功能测试用例`,
       });
     }
   }
@@ -2129,30 +2073,17 @@ export function verifyWorkbookEvidenceParity({
   }
 
   const mismatches: Violation[] = [];
-  const longTextMap = loadLongTextFragments(book);
-  const { displayToOriginal, runsByCaseId } = parseIdMappingSheet(book);
-  const mainCases = parseMainSheetCases(book, displayToOriginal, longTextMap);
-  const evidenceRows = parseEvidenceSheetRows(book);
-
-  if (mainCases.size !== evidenceRows.size) {
-    mismatches.push({
-      code: 'WORKBOOK_CASE_COUNT_MISMATCH',
-      mainSheetCases: mainCases.size,
-      evidenceSheetCases: evidenceRows.size,
-      message: `Main sheet case count (${mainCases.size}) !== 执行证据 row count (${evidenceRows.size})`,
-    });
-  }
+  const mainCases = parseMainSheetCases(book, violations);
 
   const sqlScope = loadSqliteResultsScope(workspaceRoot, projectId, runId);
-  verifySqlScopeParity(sqlScope, evidenceRows, workspaceRoot, runId, violations, mismatches);
+  verifySqlScopeParity(sqlScope, mainCases, workspaceRoot, runId, violations, mismatches);
 
   const screenshotRefs: Array<{ caseId: string; source: string; ref: string }> = [];
-  for (const [cid, evRow] of evidenceRows.entries()) {
-    const mainRow = mainCases.get(cid);
+  for (const [cid, mainRow] of mainCases.entries()) {
     const sqlRow = sqlScope.latestByCase.get(cid) ?? null;
-    verifyEvidenceRowAgainstSql(cid, evRow, mainRow, sqlRow, runId, runsByCaseId.get(cid) ?? [], mismatches);
+    verifyMainRowAgainstSql(cid, mainRow, sqlRow, runId, mismatches);
 
-    for (const ref of extractScreenshotPathsFromCell(mainRow?.screenshotsText)) {
+    for (const ref of extractScreenshotPathsFromCell(mainRow.screenshotsText)) {
       screenshotRefs.push({ caseId: cid, source: 'workbook', ref });
     }
     for (const ref of extractScreenshotPathsFromResultDetail(parseJsonObject(sqlRow?.detail))) {
@@ -2190,7 +2121,7 @@ export function verifyWorkbookEvidenceParity({
     ok: allViolations.length === 0,
     workbookPath,
     sheetsVerified,
-    caseCount: evidenceRows.size,
+    caseCount: mainCases.size,
     sqlResultCount: sqlScope.latestByCase.size,
     checkedScreenshots: screenshotRefs.length,
     missingOrEmptyScreenshots,

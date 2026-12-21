@@ -293,7 +293,7 @@ function issueLines(issue: ObservedIssue): string[] {
     `- 实际：${formatText(devActual ?? (actual.length ? actual : (reasons.length ? reasons : '未记录')))}`,
     `- 复现线索：${formatText(issueReproduction(issue))}`,
     `- 执行历史：${issue.verdicts.map((v) => LABELS_MAP[v] ?? v).join(' → ')}`,
-    `- 证据：运行 ${formatText(issue.run_ids.join('、'))}；详细步骤、检查和证据引用见同轮 Excel 的执行明细`,
+    `- 证据：运行 ${formatText(issue.run_ids.join('、'))}；详细步骤、检查和结果见同轮 Excel 的功能测试用例`,
   ];
   const screenshots = [...new Set(issue.observations.flatMap((i) => i.screenshots.map((p) => String(p))))];
   if (screenshots.length) lines.push(`- 截图引用：${formatText(screenshots.join('、'))}`);

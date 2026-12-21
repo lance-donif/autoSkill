@@ -104,6 +104,7 @@ async function verifyAndPublish(
     isBatch,
     headed,
     waitSeconds,
+    deferPlanSync = false,
     allowInProcessFallback,
     reusedExistingTask = false,
     existingQueued = null,
@@ -117,6 +118,7 @@ async function verifyAndPublish(
     isBatch: boolean;
     headed: boolean | null;
     waitSeconds: number | string | null;
+    deferPlanSync?: boolean;
     allowInProcessFallback: boolean;
     reusedExistingTask?: boolean;
     existingQueued?: QueuedRunState | null;
@@ -169,10 +171,12 @@ async function verifyAndPublish(
     }
   }
 
+  const willAwaitRun = waitSeconds !== null && waitSeconds !== undefined && Number(waitSeconds) > 0;
   const queued = existingQueued ?? await pubQueue(task.id, {
     headed: headed === null ? false : headed,
     planCase: !isBatch && firstEntry?.plan_folder_path ? firstEntry.plan_case : null,
     planPath: isBatch ? (planFolders[0] ?? null) : (firstEntry?.plan_folder_path ?? null),
+    deferPlanSync: Boolean(deferPlanSync || willAwaitRun),
     runner,
     jobs,
     planMod,
@@ -191,7 +195,7 @@ async function verifyAndPublish(
   let runsOut: RunSummary[] | null = null;
   let diagnostics: WaitDiagnostic[] = [];
   let timedOut = false;
-  if (waitSeconds !== null && waitSeconds !== undefined && Number(waitSeconds) > 0 && queued.run_ids?.length) {
+  if (willAwaitRun && queued.run_ids?.length) {
     const awaited = await awaitCandidateRuns(queued.run_ids, waitSeconds, {
       workerStatus: queued.worker_status ?? 'running',
       allowInProcessFallback,
@@ -249,7 +253,7 @@ async function verifyAndPublish(
   if (timedOut) receipt.timed_out = true;
   const planProgress = await readPlanProgressSafe(projectId, {
     folder: planFolders[0] ?? firstEntry?.plan_folder_path ?? null,
-    sync: runsOut !== null && !timedOut && entries.length <= 50,
+    sync: (runsOut !== null || (willAwaitRun && timedOut)) && entries.length <= 50,
     runId: queued.run_ids?.[queued.run_ids.length - 1] ?? null,
     planMod,
     root,
@@ -274,6 +278,7 @@ export interface SubmitOptions {
   updateExpected?: boolean;
   headed?: boolean | null;
   waitSeconds?: number | string | null;
+  deferPlanSync?: boolean;
   allowInProcessFallback?: boolean;
   deferVerify?: boolean;
   idempotencyKey?: string | null;
@@ -305,6 +310,7 @@ async function submitKernel(
     updateExpected = false,
     headed = null,
     waitSeconds = null,
+    deferPlanSync = false,
     allowInProcessFallback = false,
     deferVerify = false,
     idempotencyKey = null,
@@ -402,7 +408,7 @@ async function submitKernel(
       });
       const existingQueued = findInFlightQueuedState(existingTask, root);
       return verifyAndPublish(projectId, existingTask, reusedEntries, reusedFolders, [], {
-        isBatch, headed, waitSeconds, allowInProcessFallback,
+        isBatch, headed, waitSeconds, deferPlanSync, allowInProcessFallback,
         reusedExistingTask: true, existingQueued,
         runner, jobs, planMod, cliMod, started, root,
       });
@@ -585,7 +591,7 @@ async function submitKernel(
     });
     const existingQueued = findInFlightQueuedState(settledRace, root);
     return verifyAndPublish(projectId, settledRace, raceEntries, raceFolders, [], {
-      isBatch, headed, waitSeconds, allowInProcessFallback,
+      isBatch, headed, waitSeconds, deferPlanSync, allowInProcessFallback,
       reusedExistingTask: true, existingQueued,
       runner, jobs, planMod, cliMod, started, root,
     });
@@ -643,7 +649,7 @@ async function submitKernel(
   }
 
   return verifyAndPublish(projectId, stagedTask, entries, planFolders, preflightWarnings, {
-    isBatch, headed, waitSeconds, allowInProcessFallback,
+    isBatch, headed, waitSeconds, deferPlanSync, allowInProcessFallback,
     runner, jobs, planMod, cliMod, started, root,
   });
 }

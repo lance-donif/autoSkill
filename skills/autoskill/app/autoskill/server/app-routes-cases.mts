@@ -241,7 +241,7 @@ export function submitVerdict(
 export function verdictNote(verdict: SubmitVerdictResult, { redo = false }: { redo?: boolean } = {}): JsonRecord {
   const why = verdict.reason ? `（${String(verdict.reason).slice(0, 300)}）` : '';
   if (verdict.kind === 'pass') return { result: 'passed', message: '已回放通过并入用例库' };
-  if (verdict.kind === 'deviation') return { result: 'deviation', message: `已作为需求偏差记录（保留期望与实际观测证据），会写进 需求偏差 表与 Bug 清单${why}；继续测下一条` };
+  if (verdict.kind === 'deviation') return { result: 'deviation', message: `已作为需求偏差记录（保留期望与实际观测证据），会写进功能测试用例备注与 Bug 清单${why}；继续测下一条` };
   if (verdict.kind === 'bug') return { result: 'bug', message: `已作为产品缺陷记录，会写进 Bug 清单${why}；继续测下一条` };
   if (verdict.kind === 'prereq') return { result: 'blocked', message: `已保存；回放被它前面的用例挡住${why}，出报告时再验证；继续测下一条` };
   if (verdict.kind === 'pending') return { result: 'pending', message: `已保存；回放还没有结果${why}，出报告时再验证；继续测下一条` };
@@ -1532,7 +1532,7 @@ export function registerDeletionRoutes(app: RouteApp): void {
       defer_verify: deferVerifyCount,
       deferred_pending: deferredPending.map((item) => item.case_id),
       needs_fix: needsFixIds,
-      message: `已入用例库 ${inLibrary} 条（可重复回放）；需求偏差 ${deviationIds.length} 条${deviationIds.length ? '（见 需求偏差 表与 Bug 清单）' : ''}；产品缺陷 ${productBugIds.length} 条${productBugIds.length ? '（见 Bug 清单）' : ''}；待验真/延后回放 ${deferVerifyCount} 条${deferredPending.length ? `（${deferredPending.map((item) => item.case_id).join('、')}，尚未执行回放，不计为失败）` : ''}；没通过回放的用例 ${needsFixIds.length} 条${needsFixIds.length ? `（${needsFixIds.join('、')}，不是产品缺陷，原因见测试报告）` : ''}。向用户汇报时照这组数字说${needsFixIds.length || deviationIds.length || productBugIds.length ? '，不要说成全部通过' : ''}。`,
+      message: `已入用例库 ${inLibrary} 条（可重复回放）；需求偏差 ${deviationIds.length} 条${deviationIds.length ? '（见功能测试用例备注与 Bug 清单）' : ''}；产品缺陷 ${productBugIds.length} 条${productBugIds.length ? '（见 Bug 清单）' : ''}；待验真/延后回放 ${deferVerifyCount} 条${deferredPending.length ? `（${deferredPending.map((item) => item.case_id).join('、')}，尚未执行回放，不计为失败）` : ''}；没通过回放的用例 ${needsFixIds.length} 条${needsFixIds.length ? `（${needsFixIds.join('、')}，不是产品缺陷，原因见测试报告）` : ''}。向用户汇报时照这组数字说${needsFixIds.length || deviationIds.length || productBugIds.length ? '，不要说成全部通过' : ''}。`,
     };
     if (stepStatus && leftovers.length) stepStatus = { ...stepStatus, unpublished_cases: leftovers.length };
     return {

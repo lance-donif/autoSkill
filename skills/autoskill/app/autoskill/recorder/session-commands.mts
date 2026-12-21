@@ -141,6 +141,40 @@ export async function runRecordedCommand(
     return batch ? { result } : after(rec, { result });
   }
 
+  if (
+    ['fill', 'type', 'select', 'check', 'uncheck', 'upload'].includes(command)
+    && !rec.plan_case_id
+    && !rec.planned_case
+    && !rec.as_login
+    && !rec.explore
+  ) {
+    let activeSheet: { project?: unknown; cases?: Array<{ id?: unknown }> } | null = null;
+    try {
+      const plan = await import('../plan.mts');
+      const shown = plan.show({ recording: true }) as unknown;
+      if (isRecord(shown)) {
+        activeSheet = {
+          project: shown.project,
+          cases: Array.isArray(shown.cases) ? (shown.cases as Array<{ id?: unknown }>) : undefined,
+        };
+      }
+    } catch {
+      activeSheet = null;
+    }
+    if (
+      activeSheet
+      && activeSheet.project === rec.project_id
+      && Array.isArray(activeSheet.cases)
+      && activeSheet.cases.length > 0
+    ) {
+      const firstId = String(activeSheet.cases[0]?.id || '<TC-编号>');
+      throw new RecordError(
+        `当前会话已冻结项目 ${rec.project_id} 的 ${activeSheet.cases.length} 条测试计划，禁止在未绑定 --plan 的录制中执行表单写操作（${command}）；请直接运行 record start ${rec.project_id} --plan ${firstId} 绑定正式用例后执行（纯探页请加 --explore）`,
+        { code: 'MISSING_DESIGN_BINDING' },
+      );
+    }
+  }
+
   const [step, earlyChange, recognized] = await browserAction(rec, command, rest, args, config);
   if (step === null) {
     const result = agent.call(sessionName(), args);

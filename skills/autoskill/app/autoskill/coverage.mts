@@ -15,6 +15,7 @@ import {
 } from './coverage/index.mts';
 import {
   applyControlAttributionToCompletionGate,
+  detectCrudLifecycleBundle,
   type CompletionCoverageGateResult,
 } from './coverage/gate.mts';
 import {
@@ -626,10 +627,28 @@ function collectGranularityWarnings(design: NormalizedDesign): GranularityWarnin
     } else if (linkedScenarios.length > 1 && !(usesCovers && linkedScenarios.length <= 8) && !isFlowType) {
       warnings.push({ case: item.id, reason: `一条用例同时关联 ${linkedScenarios.length} 个场景（${linkedScenarios.join(', ')}），建议按 1 用例 = 1 场景拆分` });
     }
+    const singleScenarioName = linkedScenarios.length === 1
+      ? (design.scenarioMap.get(linkedScenarios[0]!)?.name ?? '')
+      : '';
+    const crudBundleReason = detectCrudLifecycleBundle(
+      item,
+      linkedScenarios.length === 1 ? [singleScenarioName] : undefined,
+    );
+    if (crudBundleReason) {
+      warnings.push({ case: item.id, reason: crudBundleReason });
+    }
     const title = String(item.title || '');
     const feature = item.feature_id ? design.featureMap.get(item.feature_id) : undefined;
-    if (feature && feature.kind !== 'enum' && (title.split('/').length >= 3 || title.split('、').length >= 3)) {
-      warnings.push({ case: item.id, reason: `用例标题「${title}」疑似捆绑多个子条件，建议拆成独立用例` });
+    if (feature && feature.kind !== 'enum') {
+      if (title.split('/').length >= 3 || title.split('、').length >= 3) {
+        warnings.push({ case: item.id, reason: `用例标题「${title}」疑似捆绑多个子条件，建议拆成独立用例` });
+      }
+      if (
+        linkedScenarios.length === 1
+        && (singleScenarioName.split('/').length >= 3 || singleScenarioName.split('、').length >= 3)
+      ) {
+        warnings.push({ case: item.id, reason: `关联场景「${singleScenarioName}」疑似捆绑多个子条件，建议拆成独立用例` });
+      }
     }
   }
   for (const feat of design.features) {

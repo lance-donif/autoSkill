@@ -28,6 +28,7 @@ const ALLOWED_PATCH_EXACT = new Set([
   'autoskill/SKILL.md',
   'autoskill/autoskill',
   'autoskill/autoskill.cmd',
+  'autoskill/autoskill.ps1',
 ]);
 
 interface ProgramLayout {

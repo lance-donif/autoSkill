@@ -4,6 +4,12 @@ import { resolve } from 'node:path';
 import * as browserConfig from '../browser-config.mts';
 import { sleepMs } from '../core/async.mts';
 import { splitChainedShadowTarget } from '../core/target-semantics.mts';
+import {
+  APPLY_PAGE_GUARD_DISMISS_FN,
+  DETECT_RELOGIN_GUARD_FN,
+  resolveEffectivePageGuards,
+  type PageGuardApplied,
+} from '../page-guards.mts';
 import * as projects from '../projects.mts';
 import * as ir from '../replay/ir.mts';
 import * as ui from '../replay/ui.mts';
@@ -177,23 +183,71 @@ async function elementPng(locator: LocatorDef, rec: RecordingState | null = null
   }
 }
 
-export async function settlePostLoginModals(skipToken = ''): Promise<number> {
-  const hints: string[] = [];
-  const raw = String(skipToken || '').trim();
-  if (raw) {
-    const eq = raw.indexOf('=');
-    hints.push(eq >= 0 ? raw.slice(eq + 1).trim() : raw);
+function isPageGuardApplied(value: unknown): value is PageGuardApplied {
+  return isRecord(value)
+    && (value.kind === 'page_guard_dismiss' || value.kind === 'page_guard_notice' || value.kind === 'page_guard_relogin')
+    && typeof value.guard_id === 'string'
+    && typeof value.label === 'string'
+    && typeof value.action === 'string'
+    && (value.phase === 'on_open' || value.phase === 'on_occluded' || value.phase === 'session_check')
+    && typeof value.url === 'string';
+}
+
+export async function applyRecorderPageGuards(
+  config: ProjectConfig | null | undefined,
+  {
+    skipToken = '',
+    includeGenericNotice = false,
+    phase = 'on_open',
+    url = '',
+  }: {
+    skipToken?: string;
+    includeGenericNotice?: boolean;
+    phase?: 'on_open' | 'on_occluded';
+    url?: string;
+  } = {},
+): Promise<PageGuardApplied[]> {
+  const rules = resolveEffectivePageGuards(config).filter(
+    (rule) => rule.kind === 'dismiss_modal' && (rule.trigger === 'both' || rule.trigger === phase),
+  );
+  if (!rules.length && !includeGenericNotice) return [];
+  const skipHints: string[] = [];
+  const rawSkip = String(skipToken || '').trim();
+  if (rawSkip) {
+    const eq = rawSkip.indexOf('=');
+    skipHints.push(eq >= 0 ? rawSkip.slice(eq + 1).trim() : rawSkip);
   }
-  const script = `(${ui.DISMISS_POST_LOGIN_NOTICE_FN.toString()})(${JSON.stringify(hints)})`;
-  let total = 0;
+  const script = `(${APPLY_PAGE_GUARD_DISMISS_FN.toString()})(${JSON.stringify({ rules, skipHints, includeGenericNotice, phase, url })})`;
+  const applied: PageGuardApplied[] = [];
   for (let pass = 0; pass < 2; pass += 1) {
     const out = (agent.call(sessionName(), ['eval', '--stdin'], { stdinText: script, check: false, timeout: 5 }) as BrowserReply | null)?.result;
-    const count = Number(out) || 0;
-    if (!count) break;
-    total += count;
-    await sleepMs(100);
+    if (!Array.isArray(out)) break;
+    const batch = out.filter(isPageGuardApplied);
+    if (!batch.length) break;
+    applied.push(...batch);
+    if (pass === 0) await sleepMs(100);
   }
-  return total;
+  return applied;
+}
+
+export function detectRecorderReloginGuard(
+  config: ProjectConfig | null | undefined,
+  url = '',
+): PageGuardApplied | null {
+  const rules = resolveEffectivePageGuards(config).filter((rule) => rule.kind === 'relogin');
+  if (!rules.length) return null;
+  const script = `(${DETECT_RELOGIN_GUARD_FN.toString()})(${JSON.stringify({ rules, url })})`;
+  const out = (agent.call(sessionName(), ['eval', '--stdin'], { stdinText: script, check: false, timeout: 5 }) as BrowserReply | null)?.result;
+  return isPageGuardApplied(out) && out.kind === 'page_guard_relogin' ? out : null;
+}
+
+export async function settlePostLoginModals(skipToken = ''): Promise<number> {
+  const applied = await applyRecorderPageGuards(null, {
+    skipToken,
+    includeGenericNotice: true,
+    phase: 'on_open',
+  });
+  return applied.length;
 }
 
 export const richTarget = (token: string): boolean => ['xpath', 'css', 'testid', 'text', 'label', 'placeholder', 'role'].includes(token.split('=', 1)[0] ?? '');
@@ -258,12 +312,64 @@ async function performScopedUpload(rec: RecordingState, uploadLocator: LocatorDe
   return activeId && change?.closed.includes(activeId) ? change : null;
 }
 
+async function tryDismissOccludedGuard(
+  rec: RecordingState,
+  {
+    config = null,
+    skipToken = '',
+    url = '',
+    captureMeta = null,
+  }: {
+    config?: ProjectConfig | null;
+    skipToken?: string;
+    url?: string;
+    captureMeta?: JsonRecord | null;
+  },
+): Promise<boolean> {
+  let effectiveConfig = config;
+  if (!effectiveConfig && rec.project_id) {
+    try {
+      effectiveConfig = projects.config(rec.project_id) as ProjectConfig;
+    } catch {
+      effectiveConfig = null;
+    }
+  }
+  const hasOccludedGuard = resolveEffectivePageGuards(effectiveConfig).some(
+    (rule) => rule.kind === 'dismiss_modal' && (rule.trigger === 'both' || rule.trigger === 'on_occluded'),
+  );
+  if (!hasOccludedGuard) return false;
+  const applied = await applyRecorderPageGuards(effectiveConfig, {
+    skipToken,
+    includeGenericNotice: false,
+    phase: 'on_occluded',
+    url: url || activeTabUrl(rec),
+  });
+  if (!applied.length) return false;
+  if (captureMeta) {
+    const prev = Array.isArray(captureMeta.guards_applied) ? captureMeta.guards_applied : [];
+    captureMeta.guards_applied = [...prev, ...applied];
+  }
+  return true;
+}
+
 async function scopedAct(
   rec: RecordingState,
   command: string,
   locator: LocatorDef,
   value: string | null = null,
-  { captureMeta = null }: { captureMeta?: JsonRecord | null } = {},
+  {
+    captureMeta = null,
+    config = null,
+    skipToken = '',
+    url = '',
+    retriedGuard = false,
+  }: {
+    captureMeta?: JsonRecord | null;
+    config?: ProjectConfig | null;
+    skipToken?: string;
+    url?: string;
+    retriedGuard?: boolean;
+  } = {},
 ): Promise<TabChange | null> {
   const active = rec.active_tab;
   try {
@@ -283,9 +389,23 @@ async function scopedAct(
     const occBy = errorOccludedBy(error);
     const occSuffix = occBy ? `（遮挡元素：${occBy}）` : '';
     if (lowered.includes('intercepts pointer events') || lowered.includes('subtree intercepts')) {
-      throw new RecordError(`元素被遮挡${occSuffix}，无法执行 ${command}（可先滚动页面或关闭遮挡弹窗）：${summary}`, {
+      const occludedError = new RecordError(`元素被遮挡${occSuffix}，无法执行 ${command}（可先滚动页面或关闭遮挡弹窗）：${summary}`, {
         details: occBy ? { occluded_by: occBy } : {},
       });
+      if (!retriedGuard && await tryDismissOccludedGuard(rec, { config, skipToken, url, captureMeta })) {
+        try {
+          return await scopedAct(rec, command, locator, value, {
+            captureMeta,
+            config,
+            skipToken,
+            url,
+            retriedGuard: true,
+          });
+        } catch {
+          throw occludedError;
+        }
+      }
+      throw occludedError;
     }
     throw new RecordError(`执行 ${command} 失败${occSuffix}：${summary}`, {
       details: occBy ? { occluded_by: occBy } : {},
@@ -498,7 +618,11 @@ async function targetedStep(
   if (rec.used_login && !rec.as_login && rec.steps.length === 0 && (command === 'click' || command === 'dblclick') && !effectiveRec.context?.length) {
     await settlePostLoginModals(effectiveTarget);
   }
-  const found = await resolveTarget(effectiveRec, effectiveTarget, true);
+  const found = await resolveTarget(effectiveRec, effectiveTarget, true, { preferTop: true });
+  const actionContext = found.context?.length
+    ? [...(effectiveRec.context ?? []), ...found.context]
+    : (effectiveRec.context ?? []);
+  const actionRec = actionContext.length ? { ...effectiveRec, context: actionContext } : effectiveRec;
   const what = `${found.role || found.tag}「${found.name ?? ''}」`;
   if ((command === 'fill' || command === 'type') && !found.editable) {
     throw new RecordError(`${target} 是 ${what}，不能输入文字；编号可能来自旧的 snapshot，请用最近一次返回的 snapshot 重新确认`);
@@ -510,7 +634,7 @@ async function targetedStep(
     throw new RecordError(`${target} 是 ${what}，不是复选框或单选框；请用最近一次返回的 snapshot 重新确认`);
   }
   const step: RecordingStep = { action: command, locators: found.locators };
-  if (effectiveRec.context?.length) step.context = structuredClone(effectiveRec.context);
+  if (actionContext.length > 0) step.context = structuredClone(actionContext);
   let send = [...argv];
   if (effectiveTarget !== rest[0] && send.length > 1) send[1] = effectiveTarget;
   if (command === 'fill' || command === 'type' || command === 'select') {
@@ -524,7 +648,7 @@ async function targetedStep(
   if (rec.approved_entry && (command === 'click' || command === 'dblclick')) {
     const destination = typeof found.href === 'string'
       ? found.href
-      : await (AttachedPage.open(sessionName(), effectiveRec, async (attached: AttachedActionPage) => {
+      : await (AttachedPage.open(sessionName(), actionRec, async (attached: AttachedActionPage) => {
         const node = await attached.element(locator);
         try {
           return await node.evaluate((el) => {
@@ -539,28 +663,52 @@ async function targetedStep(
   }
   let earlyChange: TabChange | null;
   const captureMeta: JsonRecord = {};
-  if (effectiveRec.context?.length || richTarget(effectiveTarget) || locator.unique) {
-    earlyChange = await scopedAct(effectiveRec, command, locator, send.length > 2 ? (send[2] ?? null) : null, { captureMeta });
+  if (actionContext.length > 0 || richTarget(effectiveTarget) || locator.unique) {
+    earlyChange = await scopedAct(
+      actionRec,
+      command,
+      locator,
+      send.length > 2 ? (send[2] ?? null) : null,
+      { captureMeta, skipToken: effectiveTarget, url: activeTabUrl(actionRec) },
+    );
   } else {
     try {
       earlyChange = await dispatch(rec, send, { captureMeta });
     } catch (error: unknown) {
-      if (!(error instanceof agent.AgentError) || !error.message.toLowerCase().includes('outside the viewport')) {
-        if (error instanceof agent.AgentError) {
+      if (error instanceof agent.AgentError) {
+        const lowered = error.message.toLowerCase();
+        if (lowered.includes('outside the viewport')) {
+          agent.call(sessionName(), ['scrollintoview', effectiveTarget], { check: false });
+          earlyChange = await dispatch(rec, send, { captureMeta });
+        } else if (
+          (lowered.includes('intercepts pointer events') || lowered.includes('subtree intercepts'))
+          && await tryDismissOccludedGuard(rec, { skipToken: effectiveTarget, url: activeTabUrl(rec), captureMeta })
+        ) {
+          try {
+            earlyChange = await dispatch(rec, send, { captureMeta });
+          } catch {
+            throw new RecordError(stripAnsi(error.message), { code: error.code });
+          }
+        } else {
           throw new RecordError(stripAnsi(error.message), { code: error.code });
         }
+      } else {
         throw error;
       }
-      agent.call(sessionName(), ['scrollintoview', effectiveTarget], { check: false });
-      earlyChange = await dispatch(rec, send, { captureMeta });
     }
   }
   const stateDiff = isRecord(captureMeta.state_diff) ? captureMeta.state_diff : null;
   if (stateDiff && Array.isArray(stateDiff.resolved_locators) && stateDiff.resolved_locators.length > 0) {
     step.locators = stateDiff.resolved_locators as LocatorDef[];
   }
-  const publicDiff = stateDiff
-    ? Object.fromEntries(Object.entries(stateDiff).filter(([k]) => k !== 'resolved_locators'))
+  const guardsApplied = Array.isArray(captureMeta.guards_applied) && captureMeta.guards_applied.length > 0
+    ? captureMeta.guards_applied
+    : null;
+  const publicDiff = stateDiff || guardsApplied
+    ? {
+        ...(stateDiff ? Object.fromEntries(Object.entries(stateDiff).filter(([k]) => k !== 'resolved_locators')) : {}),
+        ...(guardsApplied ? { guards_applied: guardsApplied } : {}),
+      }
     : null;
   return [step, earlyChange, publicDiff];
 }
@@ -614,13 +762,21 @@ async function executeCaptchaStep(
   const picLoc = picture.locators[0];
   const fieldLoc = field.locators[0];
   if (!picLoc || !fieldLoc) throw new RecordError('验证码图片或输入框定位器缺失', { code: 'locator_not_found' });
-  const recognized = String(await captcha.solve(await elementPng(picLoc, rec)));
-  const useScoped = Boolean(rec.context?.length || richTarget(inputArg) || !String(inputArg).startsWith('@'));
+  const pictureContext = picture.context?.length
+    ? [...(rec.context ?? []), ...picture.context]
+    : (rec.context ?? []);
+  const pictureRec = pictureContext.length ? { ...rec, context: pictureContext } : rec;
+  const fieldContext = field.context?.length
+    ? [...(rec.context ?? []), ...field.context]
+    : (rec.context ?? []);
+  const fieldRec = fieldContext.length ? { ...rec, context: fieldContext } : rec;
+  const recognized = String(await captcha.solve(await elementPng(picLoc, pictureRec)));
+  const useScoped = Boolean(fieldContext.length > 0 || richTarget(inputArg) || !String(inputArg).startsWith('@'));
   const earlyChange = useScoped
-    ? await scopedAct(rec, 'fill', fieldLoc, recognized)
+    ? await scopedAct(fieldRec, 'fill', fieldLoc, recognized)
     : await dispatch(rec, ['fill', inputArg, recognized]);
   const step: RecordingStep = { action: 'captcha', locators: field.locators, image: picture.locators };
-  if (rec.context?.length) step.context = structuredClone(rec.context);
+  if (fieldContext.length > 0) step.context = structuredClone(fieldContext);
   return [step, earlyChange, recognized];
 }
 
@@ -697,17 +853,21 @@ export async function browserAction(
     const effectiveRec = chained ? chained.effectiveRec : rec;
     const effectiveTarget = chained ? chained.leafToken : targetArg;
     const field = await resolveTarget(effectiveRec, effectiveTarget, true);
+    const uploadContext = field.context?.length
+      ? [...(effectiveRec.context ?? []), ...field.context]
+      : (effectiveRec.context ?? []);
+    const uploadRec = uploadContext.length ? { ...effectiveRec, context: uploadContext } : effectiveRec;
     const uploadLocator = field.locators[0];
-    if (effectiveRec.context?.length || richTarget(effectiveTarget) || uploadLocator?.unique) {
+    if (uploadContext.length > 0 || richTarget(effectiveTarget) || uploadLocator?.unique) {
       if (!uploadLocator) throw new RecordError(`目标 ${targetArg} 缺少可用定位器`, { code: 'locator_not_found' });
-      earlyChange = await performScopedUpload(effectiveRec, uploadLocator, resolvedFiles);
+      earlyChange = await performScopedUpload(uploadRec, uploadLocator, resolvedFiles);
     } else {
       try {
         earlyChange = await dispatch(rec, ['upload', effectiveTarget, ...resolvedFiles]);
       } catch (err: unknown) {
         const msg = stripAnsi(errorMessage(err));
         if (uploadLocator && /not an HTMLInputElement|not an <input>/i.test(msg)) {
-          earlyChange = await performScopedUpload(effectiveRec, uploadLocator, resolvedFiles);
+          earlyChange = await performScopedUpload(uploadRec, uploadLocator, resolvedFiles);
         } else if (err instanceof agent.AgentError) {
           throw new RecordError(msg, { code: err.code });
         } else {
@@ -716,7 +876,7 @@ export async function browserAction(
       }
     }
     step = { action: 'upload', locators: field.locators, files: resolvedFiles };
-    if (effectiveRec.context?.length) step.context = structuredClone(effectiveRec.context);
+    if (uploadContext.length > 0) step.context = structuredClone(uploadContext);
   } else if (command === 'dialog') {
     const response = String(rest[0] || '').toLowerCase();
     if (!['accept', 'dismiss'].includes(response)) {

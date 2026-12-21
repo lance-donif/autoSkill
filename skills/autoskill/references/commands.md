@@ -1,11 +1,11 @@
 # CLI 命令速查
 
-`./autoskill`（Win `autoskill.cmd`），固定 `AUTOSKILL_SESSION` 或 `--session <ID>`（勿放 `browser` 后），沿用 `--runtime-context`/`--host-session`/`--input-base`。全量参数见[多环境手册](environments-and-accounts.md)。
+`./autoskill`（Win `autoskill.ps1`/`cmd`），固定 `AUTOSKILL_SESSION` 或 `--session <ID>`（勿放 `browser` 后），沿用 `--runtime-context`/`--host-session`/`--input-base`。见[多环境手册](environments-and-accounts.md)。
 
 ## 项目、多环境与盘点
 
 - `project list` · `project show` · `project create --name <名> --url <网址>`。
-- `project update <项目> --environments <JSON> --active-environment <env>`（含 `--allow-origin --approve --timeout --page-load --insecure-tls`；新增仿真环境禁改 `--url`）。
+- `project update <项目> --environments <JSON> --active-environment <env>`（含 `--page-guards --allow-origin --approve --timeout --page-load --insecure-tls`；禁改 `--url`）。
 - 查 `context <项目>`、`cases <项目> --kind ui`（`--limit --cursor`）、`plan retest <项目> --task-id <ID>`（见[回归](replay-and-assets.md)）。
 - 知识库：`knowledge list` · `knowledge toc` · `knowledge search` · `knowledge read`（`--section/--heading`） · `knowledge write`。
 - 无 `--plan` 的 `record start <项目>` 仅短探（`--url`），用 `browser snapshot|discover|diag --recent 20`，`record status`、`record cancel`；禁外部脚本与截图验态。[录制](browser-recording.md) `--as-login` 与 `--plan` 互斥。
@@ -16,14 +16,17 @@
 
 ```sh
 autoskill --session qa1 plan write shop --file - <<'EOF'
-{"features":[{"id":"F1","name":"搜订单","module":"订单","kind":"action","controls":["search"],"scenarios":[{"id":"S1","type":"成功","name":"命中"},{"id":"S2","type":"失败","name":"空词"}]}],
-"cases":[{"id":"TC-001","scenario":"S1","module":"订单","title":"搜索订单","preconditions":"有订单","steps":["1. 填词点搜索"],"expected":["1. 列表含订单A"]},{"id":"TC-002","scenario":"S2","module":"订单","title":"空词拦截","preconditions":"首页","steps":["1. 空词点搜索"],"expected":["1. 提示填词"]}],"out_of_scope":[]}
+{"features":[{"id":"F1","name":"新建标签","module":"商品","kind":"action","controls":["新增"],"scenarios":[{"id":"S1","type":"成功","name":"有效保存"},{"id":"S2","type":"失败","name":"空名拦截"}]}],
+"cases":[{"id":"TC-001","scenario":"S1","module":"商品","title":"新建标签并刷新持久化","preconditions":"在标签列表页","steps":["1. 点击【新增】打开弹窗","2. 在名称框输入“热销”","3. 点击【确定】提交","4. 刷新页面核对列表"],"expected":["1. 弹出新增标签表单","3. 弹窗关闭且列表显示“热销”","4. 刷新后“热销”仍存在"]},
+{"id":"TC-002","scenario":"S2","module":"商品","title":"新建标签空名提交拦截","preconditions":"在标签列表页","steps":["1. 点击【新增】打开弹窗","2. 保持名称为空点击【确定】"],"expected":["1. 弹出新增标签表单","2. 提示必填且弹窗未关闭、未新增记录"]}],"out_of_scope":[]}
 EOF
 autoskill --session qa1 record start shop --plan TC-001 --no-login
-autoskill --session qa1 browser fill testid=keyword 订单A
-autoskill --session qa1 browser click testid=search
-autoskill --session qa1 check contains testid=result-list 订单A
-autoskill --session qa1 record stop --title 搜索订单 --wait
+autoskill --session qa1 browser click role=button:新增
+autoskill --session qa1 browser fill placeholder=请输入名称 热销
+autoskill --session qa1 browser click role=button:确定
+autoskill --session qa1 browser reload
+autoskill --session qa1 check contains testid=tag-table 热销
+autoskill --session qa1 record stop --title 新建标签并刷新持久化 --wait
 ```
 
 读[三级设计](test-cases/SKILL.md)，增量 `plan append <项目> --file -`，`plan link`/`mark`/`sync`。
@@ -31,8 +34,6 @@ autoskill --session qa1 record stop --title 搜索订单 --wait
 
 ## 回放与运维
 
-- 钻取(`compact=true`,禁`full=true`):L0`coverage.status`→`tree[]`；L1`node_id|route|feature_id`→`coverage.gaps`；L2`inventory.next`→`ep_bva_card`(核`remaining_pages`/`can_complete`)；L3`read(run)`。
-- 门禁：`batch_only`/`full_gate_passed:false`禁收工；压缩带`remaining_pages,blocked_reason`；`coverage_incomplete`逐页附`blocked_reason`。
 - `run <项目> --case <ID> [--environment <env> --account <acc> --inputs <JSON>] --headless --async`，`run-status <ID> --brief --wait`。
 - `failure-context <项目> --run <run_id> --execution-attempt <execution_attempt_id> --case <case_id>`[取证](diagnosis-knowledge.md)。
 - `plan coverage <项目>`→`plan show <项目> --strict`→`report <项目> --full`(`--allow-partial`)，`task-report <ID> --deliver-to <目录>`(`--retry`)。

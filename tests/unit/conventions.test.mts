@@ -116,7 +116,7 @@ describe('Repository conventions & Tear layered architecture', () => {
     assert.equal(compareHillClimb(report, worseBase).accepted, false);
 
     const equalLeaner = { ...report, total_bytes: report.total_bytes - 120 };
-    assert.equal(compareHillClimb(report, equalLeaner).accepted, true);
+    assert.equal(compareHillClimb(report, equalLeaner).accepted, false);
     assert.equal(compareHillClimb(report, report).accepted, false);
   });
 

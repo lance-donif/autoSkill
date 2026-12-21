@@ -299,6 +299,37 @@ export const MARK_CLICKABLES_JS = `(() => {
     el.onclick = noop;
     marked += 1;
   }
+  const DIALOG_SEL = '[role="dialog"],[aria-modal="true"],dialog[open],.layui-layer-dialog:not(.layui-layer-msg),.layui-layer-page,.layui-layer-iframe,.el-dialog,.el-message-box,.ant-modal,.modal.show';
+  const DIALOG_BTN_SEL = 'a:not([href]),.layui-layer-btn a,.layui-layer-close,.el-dialog__headerbtn,.el-message-box__headerbtn,.ant-modal-close';
+  const isOverlayVis = (doc, el) => {
+    if (!el || !el.getClientRects || !el.getClientRects().length) return false;
+    const win = doc.defaultView || window;
+    const st = win && typeof win.getComputedStyle === 'function' ? win.getComputedStyle(el) : null;
+    if (st && (st.display === 'none' || st.visibility === 'hidden' || Number.parseFloat(st.opacity || '1') <= 0)) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  for (const doc of docs) {
+    if (marked >= 300) break;
+    for (const dlg of doc.querySelectorAll(DIALOG_SEL)) {
+      if (marked >= 300) break;
+      if (!isOverlayVis(doc, dlg)) continue;
+      if ((!dlg.getAttribute || !dlg.getAttribute('role')) && dlg.localName !== 'dialog' && typeof dlg.setAttribute === 'function') {
+        dlg.setAttribute('role', 'dialog');
+        marked += 1;
+      }
+      for (const el of dlg.querySelectorAll(DIALOG_BTN_SEL)) {
+        if (marked >= 300) break;
+        if (!isOverlayVis(doc, el)) continue;
+        const needClick = !el.onclick;
+        const needRole = (!el.getAttribute || !el.getAttribute('role')) && el.localName !== 'button';
+        if (!needClick && !needRole) continue;
+        if (needClick) el.onclick = noop;
+        if (needRole && typeof el.setAttribute === 'function') el.setAttribute('role', 'button');
+        marked += 1;
+      }
+    }
+  }
   return marked;
 })()`;
 

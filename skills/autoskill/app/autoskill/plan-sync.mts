@@ -290,10 +290,9 @@ function syncInternal(
         const executionRaw: unknown = planExecution._read({ root });
         const execution = isPlainRecord(executionRaw) ? executionRaw : null;
         const execBindings = Array.isArray(execution?.bindings) ? execution.bindings : [];
-        const designedRows: Record<string, PlanRow> = execution
-          ? Object.fromEntries(
-            ((Array.isArray(show({ root }).cases) ? show({ root }).cases : []) as PlanRow[]).map((r) => [r.id, r]),
-          )
+        const shownCases = execution ? show({ root }).cases : null;
+        const designedRows: Record<string, PlanRow> = Array.isArray(shownCases)
+          ? Object.fromEntries((shownCases as PlanRow[]).map((r) => [r.id, r]))
           : {};
         if (
           runId

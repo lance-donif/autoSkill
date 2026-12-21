@@ -492,6 +492,40 @@ function parseOutOfScopeItem(item: unknown): OutOfScopeEntry | null {
   };
 }
 
+const CORE_WRITE_VERB_RE = /(?:发布|新增|添加|创建|编辑|修改|更新|删除|保存|提交|回复|移至回收站|彻底删除)/;
+
+export function collectUnmatchedWriteOutOfScopeWarnings(
+  outOfScope: readonly OutOfScopeEntry[],
+  features: readonly FeatureObligation[],
+  scenarios: readonly ScenarioObligation[],
+): string[] {
+  if (!outOfScope.length) return [];
+  const knownTargets = new Set<string>();
+  for (const feat of features) {
+    if (feat.feature_id) knownTargets.add(feat.feature_id.trim().toLowerCase());
+    if (feat.name) knownTargets.add(feat.name.trim().toLowerCase());
+    for (const ctrl of feat.controls || []) {
+      const clean = ctrl.trim().toLowerCase();
+      if (clean) knownTargets.add(clean);
+    }
+  }
+  for (const sc of scenarios) {
+    if (sc.scenario_id) knownTargets.add(sc.scenario_id.trim().toLowerCase());
+    if (sc.name) knownTargets.add(sc.name.trim().toLowerCase());
+  }
+  const warnings: string[] = [];
+  for (const entry of outOfScope) {
+    const target = cleanText(entry.target);
+    if (!target || knownTargets.has(target.toLowerCase())) continue;
+    if (hasStructuredExclusionEvidence(entry.evidence)) continue;
+    if (!CORE_WRITE_VERB_RE.test(target)) continue;
+    warnings.push(
+      `UNMATCHED_WRITE_OUT_OF_SCOPE: 自由文本 out_of_scope「${target}」未匹配任何 feature_id/scenario_id/控件且缺少结构化 evidence，禁止凭口头说明免检核心写操作路径`,
+    );
+  }
+  return warnings;
+}
+
 export function normalizeOutOfScopeList(...lists: unknown[]): OutOfScopeEntry[] {
   const merged: OutOfScopeEntry[] = [];
   const seen = new Set<string>();

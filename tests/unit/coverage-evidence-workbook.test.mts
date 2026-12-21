@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { startHttpServer } from '../support/http-harness.mts';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -16,6 +16,7 @@ import {
 } from '../../skills/autoskill/app/autoskill/coverage/index.mts';
 import { handleDesignAppend } from '../../skills/autoskill/app/autoskill/server/coverage-routes.mts';
 import * as db from '../../skills/autoskill/app/autoskill/database.mts';
+import { compareWorkbooks } from '../../skills/autoskill/app/autoskill/delivery-layout.mts';
 import { sha256, stableJson } from '../../skills/autoskill/app/autoskill/files.mts';
 import * as executionInputs from '../../skills/autoskill/app/autoskill/execution-inputs.mts';
 import { queueFlow } from '../../skills/autoskill/app/autoskill/flow.mts';
@@ -24,6 +25,7 @@ import * as runner from '../../skills/autoskill/app/autoskill/runner.mts';
 import { isStalePublishedResult, latestPublishedResults } from '../../skills/autoskill/app/autoskill/published-case-results.mts';
 import * as reporting from '../../skills/autoskill/app/autoskill/reporting.mts';
 import * as taskReportData from '../../skills/autoskill/app/autoskill/task-report-data.mts';
+import * as taskReports from '../../skills/autoskill/app/autoskill/task-reports.mts';
 import * as taskWorkbook from '../../skills/autoskill/app/autoskill/task-workbook.mts';
 import { loadWorkbook } from '../../skills/autoskill/app/autoskill/xlsx.mts';
 import { openZip } from '../../skills/autoskill/app/autoskill/zip.mts';
@@ -401,7 +403,7 @@ test('失败用例计入执行覆盖率但不计入通过率，受阻/未知/未
   assert.ok(report.excluded.count >= 2); // F-REFUND + TC-OOS-1
 });
 
-test('正式 14 列 Excel 解包包含覆盖率矩阵/未覆盖缺口/执行证据三张新表，且严格拦截四类质量违规', () => withTempWorkspace(async (root) => {
+test('正式 14 列 Excel 仅包含 概览/功能测试用例 双 Sheet，长文本直留主表，无编号映射冲突检测与内存证据门禁生效', () => withTempWorkspace(async (root) => {
   const apiServer = await startHttpServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end('{"amount":"¥99.00","ok":true}');
@@ -474,50 +476,81 @@ test('正式 14 列 Excel 解包包含覆盖率矩阵/未覆盖缺口/执行证�
   assert.equal(receipt.cases, 3);
   assert.equal(receipt.validation.case_rows, 3);
 
-  // Unpack real .xlsx ZIP archive to verify OOXML workbook manifest
+  // Unpack real .xlsx ZIP archive to verify OOXML workbook manifest has strictly 2 sheets
   const zip = openZip(readFileSync(xlsxPath));
   const workbookXml = zip.readText('xl/workbook.xml');
-  for (const sheetName of ['概览', '功能测试用例', '覆盖率矩阵', '未覆盖缺口', '执行证据']) {
-    assert.ok(workbookXml.includes(`name="${sheetName}"`), `xl/workbook.xml 缺少工作表 ${sheetName}`);
-  }
+  const xmlSheetNames = [...workbookXml.matchAll(/<sheet\b[^>]*\bname="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(xmlSheetNames, ['概览', '功能测试用例']);
 
   const wb = loadWorkbook(xlsxPath);
+  assert.deepEqual(wb.sheetnames, ['概览', '功能测试用例']);
+  assert.equal(wb.active?.title, '概览');
   const mainSheet = wb.getSheet('功能测试用例');
   assert.equal(mainSheet.max_column, 14);
   assert.deepEqual(mainSheet.row(1).slice(0, 14).map((c) => c.value), taskWorkbook.HEADERS);
 
-  // Check conclusions in main 14-column sheet: TC-UI-001 -> 通过, TC-UI-002 (bare Pass) -> 未验证, TC-UI-003 -> 未执行
-  const displayToOriginal = new Map(
-    [...wb.getSheet('编号映射').iter_rows({ min_row: 2, values_only: true })].map((r) => [String(r[0]), String(r[1])]),
-  );
-  const conclusionsByCaseId = new Map();
-  for (const row of mainSheet.iter_rows({ min_row: 2, values_only: true })) {
-    const orig = displayToOriginal.get(String(row[0]));
-    if (orig) conclusionsByCaseId.set(orig, String(row[9]));
+  // Extract original case_id from col 1 comment / col 13 remarks (no 编号映射 sheet)
+  const conclusionsByCaseId = new Map<string, string>();
+  for (let rowNum = 2; rowNum <= mainSheet.max_row; rowNum += 1) {
+    const displayId = String(mainSheet.cell(rowNum, 1).value ?? '').trim();
+    if (!displayId) continue;
+    const commentText = String(mainSheet.cell(rowNum, 1).comment?.text ?? '');
+    const remarksText = String(mainSheet.cell(rowNum, 13).value ?? '');
+    const orig = /原始用例标识：([^\r\n]+)/.exec(commentText)?.[1]?.trim()
+      ?? /原始标识：([^；;\r\n]+)/.exec(remarksText)?.[1]?.trim();
+    if (!orig) continue;
+    conclusionsByCaseId.set(orig, String(mainSheet.cell(rowNum, 10).value ?? ''));
   }
   assert.equal(conclusionsByCaseId.get('TC-API-001'), '通过');
   assert.equal(conclusionsByCaseId.get('TC-UI-002'), '未验证');
   assert.equal(conclusionsByCaseId.get('TC-UI-003'), '未执行');
 
-  // Check 9-column 执行证据 sheet
-  const evSheet = wb.getSheet('执行证据');
-  assert.deepEqual(
-    evSheet.row(1).slice(0, 9).map((c) => c.value),
-    ['case_id', 'design_version', 'execution', 'actions_total', 'actions_verified', 'assertions_total', 'assertions_passed', 'cold_replay', 'evidence_complete'],
-  );
-  const evRows = new Map([...evSheet.iter_rows({ min_row: 2, values_only: true })].map((r) => [r[0], r]));
-  assert.equal(evRows.get('TC-API-001')?.[2], 'passed');
-  assert.equal(evRows.get('TC-API-001')?.[7], true);
-  assert.equal(evRows.get('TC-API-001')?.[8], true);
-  assert.equal(evRows.get('TC-UI-002')?.[2], 'unverified');
-  assert.equal(evRows.get('TC-UI-002')?.[8], false);
-  assert.equal(evRows.get('TC-UI-003')?.[2], 'not_run');
-  assert.equal(evRows.get('TC-UI-003')?.[8], false);
+  // Regression (a): Long steps & expected prose stay directly inline in 功能测试用例 with zero dangling companion-sheet pointers
+  const longDetail = '长步骤校验明细'.repeat(160);
+  const longSnap = structuredClone(snapshot);
+  const longCase = longSnap.cases[2];
+  assert.ok(longCase);
+  longCase.definition.steps = [`进入商品结算页核对字段：${longDetail}`, '点击「提交订单」按钮'];
+  longCase.definition.expected = [`订单金额与说明完整展示：${longDetail}`];
+  const longXlsxPath = join(root, 'long-text-inline.xlsx');
+  reporting.writeTask(longSnap, longXlsxPath);
+  const longWb = loadWorkbook(longXlsxPath);
+  try {
+    assert.deepEqual(longWb.sheetnames, ['概览', '功能测试用例']);
+    const longMain = longWb.getSheet('功能测试用例');
+    let sawLongStep = false;
+    let sawLongExpected = false;
+    for (let r = 2; r <= longMain.max_row; r += 1) {
+      const stepsVal = String(longMain.cell(r, 6).value ?? '');
+      const expectedVal = String(longMain.cell(r, 7).value ?? '');
+      assert.doesNotMatch(stepsVal, /全文见[「『]长文本[」』]|按[「『]测试数据[」』]/);
+      assert.doesNotMatch(expectedVal, /全文见[「『]长文本[」』]|按[「『]测试数据[」』]/);
+      if (stepsVal.includes(longDetail)) sawLongStep = true;
+      if (expectedVal.includes(longDetail)) sawLongExpected = true;
+    }
+    assert.equal(sawLongStep, true, '长步骤正文必须直接保留在 功能测试用例');
+    assert.equal(sawLongExpected, true, '长预期正文必须直接保留在 功能测试用例');
 
-  // Check 覆盖率矩阵 never writes 100% for unknown/0 denominators (e.g. boundary_coverage when no inventory file exists)
-  const matrixSheetRows = [...wb.getSheet('覆盖率矩阵').iter_rows({ min_row: 2, values_only: true })];
-  const boundaryMetricRow = matrixSheetRows.find((r) => r[1] === 'boundary_coverage');
-  assert.equal(boundaryMetricRow?.[5], '未知');
+    // Regression (b): Manual edit conflict detection works 100% via col 1 comment / col 13 remarks with NO 编号映射 sheet
+    let editedRowNum = 0;
+    for (let r = 2; r <= longMain.max_row; r += 1) {
+      if (String(longMain.cell(r, 1).comment?.text ?? '').includes('TC-UI-003')) {
+        editedRowNum = r;
+        break;
+      }
+    }
+    assert.ok(editedRowNum >= 2);
+    longMain.cell(editedRowNum, 7).value = '人工修改后的预期金额 ¥100.00';
+    const editedPath = join(root, 'manual-edited.xlsx');
+    await longWb.save(editedPath);
+    const diff = compareWorkbooks(editedPath, xlsxPath);
+    assert.equal(diff.modified, true);
+    assert.equal(diff.manual_edits, true);
+    assert.ok(diff.diff_details.edited.some((e) => e.original_id === 'TC-UI-003'));
+  } finally {
+    longWb.close();
+  }
+  wb.close();
 
   // Quality Gate 1: Reject 未分组 business cases
   const ungroupedSnap = structuredClone(snapshot);
@@ -930,5 +963,42 @@ test('first publication preserves pending cases, reads nested bindings and isola
     assert.equal(result.gaps.items.filter((g) => g.category === 'missing_scenario').length, 0);
   } finally {
     await server.close();
+  }
+}));
+
+test('旧 ready receipt.json 缺少 workbook_layout 时，taskReports.retry 自动失效缓存并重渲为双 Sheet', () => withTempWorkspace(async (root) => {
+  const projectId = 'legacy-cache-proj';
+  projects.createProject('旧缓存失效项目', 'https://legacy.example.test', '电商', projectId, root);
+  const c1 = makeFormalUiCase('TC-UI-LEGACY', { title: '旧缓存重渲用例' }) as unknown as Parameters<typeof taskReports.forRecording>[2][number];
+  const initial = taskReports.forRecording(projectId, { started_at: '2026-12-21T00:00:00Z' }, [c1], { root });
+  assert.equal(initial.status, 'ready');
+  assert.equal(initial.workbook_layout, 'dual-sheet-v1');
+
+  const reportFolder = taskReports._folder(initial.report_id, root);
+  const receiptPath = join(reportFolder, 'receipt.json');
+  const legacyReceipt = JSON.parse(readFileSync(receiptPath, 'utf8')) as Record<string, unknown>;
+  delete legacyReceipt.workbook_layout;
+  writeFileSync(receiptPath, JSON.stringify(legacyReceipt, null, 2), 'utf8');
+
+  const excelPath = join(reportFolder, String(initial.excel ?? '').split(/[\\/]/).pop() ?? '');
+  assert.ok(existsSync(excelPath));
+  const staleWb = loadWorkbook(excelPath);
+  staleWb.create_sheet('覆盖率矩阵');
+  await staleWb.save(excelPath);
+  staleWb.close();
+  assert.equal(loadWorkbook(excelPath).sheetnames.includes('覆盖率矩阵'), true);
+
+  const refreshed = taskReports.retry(initial.report_id, { root });
+  assert.equal(refreshed.status, 'ready');
+  assert.equal(refreshed.workbook_layout, 'dual-sheet-v1');
+  const savedReceipt = JSON.parse(readFileSync(receiptPath, 'utf8')) as Record<string, unknown>;
+  assert.equal(savedReceipt.workbook_layout, 'dual-sheet-v1');
+
+  const refreshedWb = loadWorkbook(excelPath);
+  try {
+    assert.deepEqual(refreshedWb.sheetnames, ['概览', '功能测试用例']);
+    assert.equal(refreshedWb.active?.title, '概览');
+  } finally {
+    refreshedWb.close();
   }
 }));

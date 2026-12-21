@@ -5,6 +5,12 @@ import { sleepMs } from '../core/async.mts';
 import * as executionInputs from '../execution-inputs.mts';
 import * as inPageAsserter from '../in-page-asserter.mts';
 import * as knowledgeSync from '../knowledge-sync.mts';
+import {
+  APPLY_PAGE_GUARD_DISMISS_FN,
+  isForbiddenAutoDismissText,
+  resolveEffectivePageGuards,
+  type PageGuardApplied,
+} from '../page-guards.mts';
 import { scrubText } from '../runtime-log.mts';
 import * as secrets from '../secrets.mts';
 import {
@@ -146,8 +152,101 @@ async function waitOverlayCleared(driver: UiDriver, selector: string, maxWaitMs 
   }
 }
 
+function isPageGuardApplied(value: unknown): value is PageGuardApplied {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const rec = value as Record<string, unknown>;
+  const kind = rec.kind;
+  const phase = rec.phase;
+  return (kind === 'page_guard_dismiss' || kind === 'page_guard_notice' || kind === 'page_guard_relogin')
+    && typeof rec.guard_id === 'string' && rec.guard_id.length > 0
+    && typeof rec.label === 'string'
+    && typeof rec.action === 'string'
+    && (phase === 'on_open' || phase === 'on_occluded' || phase === 'session_check')
+    && typeof rec.url === 'string'
+    && (rec.matched_text === undefined || typeof rec.matched_text === 'string');
+}
+
+export async function applyPageGuards(
+  driver: UiDriver,
+  config: UiConfig | null | undefined,
+  {
+    skipFlow = null,
+    includeGenericNotice = false,
+    phase = 'on_open',
+  }: {
+    skipFlow?: UiAutomation | { actions?: UiStep[] } | null;
+    includeGenericNotice?: boolean;
+    phase?: 'on_open' | 'on_occluded';
+  } = {},
+): Promise<PageGuardApplied[]> {
+  const rules = resolveEffectivePageGuards(config).filter(
+    (rule) => rule.kind === 'dismiss_modal' && (rule.trigger === 'both' || rule.trigger === phase),
+  );
+  if (!rules.length && !includeGenericNotice) return [];
+  const page = driver?.page;
+  if (!page || typeof page.evaluate !== 'function') return [];
+  const skipHints = extractFlowModalSkipHints(skipFlow);
+  const applied: PageGuardApplied[] = [];
+  for (let pass = 0; pass < 2; pass += 1) {
+    const url = String((await Promise.resolve().then(() => driver.url?.()).catch(() => '')) || '');
+    let raw: unknown;
+    try {
+      raw = await page.evaluate(APPLY_PAGE_GUARD_DISMISS_FN, {
+        rules,
+        skipHints,
+        includeGenericNotice,
+        phase,
+        url,
+      });
+    } catch {
+      break;
+    }
+    const round = Array.isArray(raw) ? raw.filter(isPageGuardApplied) : [];
+    if (!round.length) break;
+    applied.push(...round);
+    if (pass < 1) await sleepMs(80);
+  }
+  return applied;
+}
+
+async function applyNavigationOpenGuards(driver: UiDriver, kbContext: UiKbContext | null): Promise<void> {
+  const hasOpenRule = resolveEffectivePageGuards(kbContext?.config).some(
+    (rule) => rule.kind === 'dismiss_modal' && (rule.trigger === 'both' || rule.trigger === 'on_open'),
+  );
+  if (!hasOpenRule) return;
+  const applied = await applyPageGuards(driver, kbContext?.config, {
+    includeGenericNotice: false,
+    phase: 'on_open',
+  });
+  if (!applied.length) return;
+  if (Array.isArray(kbContext?.guardsApplied)) kbContext.guardsApplied.push(...applied);
+  if (Array.isArray(kbContext?.applied)) {
+    for (const item of applied) {
+      kbContext.applied.push({ kind: item.kind, key: item.guard_id, action: item.action });
+    }
+  }
+}
+
 async function tryKbModalDismiss(driver: UiDriver, error: unknown, kbContext: UiKbContext | null): Promise<UiKbApplied | null> {
   if (!(error instanceof StepError) || stepErrorCategory(error) !== TARGET_OCCLUDED) return null;
+  const hasOccludedRule = resolveEffectivePageGuards(kbContext?.config).some(
+    (rule) => rule.kind === 'dismiss_modal' && (rule.trigger === 'both' || rule.trigger === 'on_occluded'),
+  );
+  if (hasOccludedRule) {
+    const guardApplied = await applyPageGuards(driver, kbContext?.config, {
+      includeGenericNotice: false,
+      phase: 'on_occluded',
+    });
+    const first = guardApplied[0];
+    if (first) {
+      if (Array.isArray(kbContext?.guardsApplied)) kbContext.guardsApplied.push(...guardApplied);
+      return {
+        kind: first.kind,
+        key: first.guard_id,
+        action: first.action,
+      };
+    }
+  }
   const lookupFn = kbContext?.lookupRuntimeRules
     ?? (typeof knowledgeSync.lookupRuntimeRules === 'function' ? knowledgeSync.lookupRuntimeRules : null);
   const projectId = String(kbContext?.projectId || '').trim();
@@ -173,18 +272,21 @@ async function tryKbModalDismiss(driver: UiDriver, error: unknown, kbContext: Ui
       }
     }
     if (!overlayPresent) continue;
-    const registeredTitle = String(rule.title || '').trim();
-    if (registeredTitle && rule.overlay_selector) {
-      let observedText = '';
+    let observedText = '';
+    if (rule.overlay_selector) {
       try {
         observedText = String((await driver.read({ by: 'css', value: rule.overlay_selector }, 'text')) || '');
       } catch {
         observedText = '';
       }
+    }
+    const registeredTitle = String(rule.title || '').trim();
+    if (registeredTitle && rule.overlay_selector) {
       const normText = (s: string): string => String(s || '').replace(/\s+/g, '');
       const observedNorm = normText(observedText);
       if (observedNorm && !observedNorm.includes(normText(registeredTitle))) continue;
     }
+    if (observedText && isForbiddenAutoDismissText(observedText)) continue;
     const dismissLocs = buildRuleDismissLocators(rule);
     for (const loc of dismissLocs) {
       try {
@@ -291,10 +393,12 @@ export async function perform(
     ));
     ir.check_origin(url, allowed);
     await navigate((u: string) => driver.goto(u), url);
+    await applyNavigationOpenGuards(driver, kbContext);
     return false;
   }
   if (op === 'reload') {
     await navigate(() => driver.reload());
+    await applyNavigationOpenGuards(driver, kbContext);
     return false;
   }
   if (op === 'dialog') {
@@ -780,7 +884,7 @@ export const DISMISS_POST_LOGIN_NOTICE_FN = (skipHints: readonly string[] = []):
     return st.display !== 'none' && st.visibility !== 'hidden' && Number.parseFloat(st.opacity || '1') > 0;
   };
   const modalSel = '.layui-layer-dialog:not(.layui-layer-msg),.layui-layer-page,.el-message-box,.el-dialog,.ant-modal,[role="dialog"],[aria-modal="true"],dialog[open]';
-  const destructiveRe = /删除|移除|注销|清空|撤销|卸载|作废|解绑|停用|禁用账号|确认支付|确认下单|delete|remove|destroy|uninstall|revoke/i;
+  const destructiveRe = /删除|移除|注销|清空|撤销|卸载|作废|解绑|停用|禁用账号|确认支付|确认下单|delete|remove|destroy|uninstall|revoke|操作失败|保存失败|提交失败|请求失败|系统异常|服务器错误|权限不足|无权访问|余额不足|校验不通过|不能为空|请填写|请输入|operation failed|permission denied|access denied|forbidden|validation failed/i;
   const ackRe = /^(知道了|我知道了|确定|确认|好的|好|关闭|明白|已阅|了解|跳过|不再提示|got\s*it|ok|okay|close|dismiss|i\s*understand|acknowledge)$/i;
   const cancelRe = /^(取消|拒绝|暂不|稍后|cancel|no|reject|later)$/i;
   const noticeTitleRe = /^(提示|温馨提示|系统提示|公告|系统公告|通知|声明|欢迎|说明|notice|announcement|welcome|tip|info)$/i;
@@ -911,6 +1015,7 @@ export async function prepareEntryAndEnter(
     postEnterActions = null,
     autoDismissLoginModal = false,
     skipModalFlow = null,
+    guardsApplied = null,
   }: {
     keepPage: boolean;
     stopOnFailedCheck: boolean;
@@ -918,6 +1023,7 @@ export async function prepareEntryAndEnter(
     postEnterActions?: UiStep[] | null;
     autoDismissLoginModal?: boolean;
     skipModalFlow?: UiAutomation | { actions?: UiStep[] } | null;
+    guardsApplied?: PageGuardApplied[] | null;
   },
 ): Promise<boolean> {
   const allowed = [...(config.allowed_origins ?? [])];
@@ -936,8 +1042,15 @@ export async function prepareEntryAndEnter(
   if (!effectiveKeepPage && postEnterActions?.length) {
     await dismissPostEnterActions(driver, postEnterActions);
   }
-  if (!effectiveKeepPage && autoDismissLoginModal) {
-    await dismissPostLoginModals(driver, { skipFlow: skipModalFlow });
+  if (!effectiveKeepPage) {
+    const applied = await applyPageGuards(driver, config, {
+      skipFlow: skipModalFlow,
+      includeGenericNotice: autoDismissLoginModal,
+      phase: 'on_open',
+    });
+    if (applied.length && Array.isArray(guardsApplied)) {
+      guardsApplied.push(...applied);
+    }
   }
   if (activeEntry && entryMode === 'direct' && !activeEntry.target_url) {
     captureShot = true;

@@ -384,6 +384,7 @@ export function registerProjectRoutes(app: RouteApp, state: DemoSiteStateLike): 
     for (const key of [
       'name', 'category', 'base_url', 'environments', 'active_environment_id', 'active_account_id',
       'allowed_origins', 'approvals', 'timeout_seconds', 'page_load_seconds', 'ignore_https_errors',
+      'page_guards',
     ]) {
       if (Object.hasOwn(body, key)) fields[key] = body[key];
     }

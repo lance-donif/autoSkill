@@ -79,6 +79,9 @@ function checkSteps(values, caseId, errors, warnings) {
   if (/^\d+\.\s*等待/m.test(String(values[5] ?? ''))) {
     warnings.push(`${caseId} 含单列被动等待，请核对必要时点并改成检查动作`);
   }
+  if (steps.length >= 3 && expected.length === 1) {
+    warnings.push(`${caseId} 包含 ${steps.length} 个步骤但仅写 1 条预期结果，建议为关键中间步骤与最终持久化步骤分别编号写明预期`);
+  }
   if (/点击(?:搜索|新增|提交)(?:按钮)?(?=$|[，。；、\s])/.test(String(values[5] ?? ''))) {
     errors.push(`${caseId} 已知按钮名称须使用【界面原文】`);
   }

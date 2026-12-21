@@ -272,7 +272,18 @@ function extractSnapshotSliceMeta(source: unknown): SnapshotMeta {
   for (const key of ['total_lines', 'matched_count', 'grep', 'offset', 'limit', 'has_more', 'next_offset']) {
     if (Object.hasOwn(source, key)) out[key] = source[key];
   }
+  if (Array.isArray(source.blocking_overlays) && source.blocking_overlays.length > 0) {
+    out.blocking_overlays = source.blocking_overlays;
+  }
   return out;
+}
+
+function updateLastBlockingOverlays(rec: RecordingState, source: unknown, parsed: Partial<ParsedSnapshotArgs>): void {
+  if (isRecord(source) && Array.isArray(source.blocking_overlays) && source.blocking_overlays.length > 0) {
+    rec.last_blocking_overlays = source.blocking_overlays;
+  } else if (!parsed.selector) {
+    Reflect.deleteProperty(rec, 'last_blocking_overlays');
+  }
 }
 
 function snapshotTreeText(data: BrowserReply): string {
@@ -289,6 +300,7 @@ function finishSnapshot(rec: RecordingState, data: BrowserReply, parsed: ParsedS
   }
   mergeDeltaRefs(rec, data, parsed);
   browserDraft.syncExposedRefs(rec, data, parsed as unknown as Record<string, unknown>, { silent, url: (typeof data.origin === 'string' ? data.origin : '') || activeTabUrl(rec) || '' });
+  updateLastBlockingOverlays(rec, data, parsed);
   setLastSnapshotMeta(rec, extractSnapshotSliceMeta(data));
 }
 

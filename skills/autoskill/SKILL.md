@@ -51,13 +51,13 @@ description: 网页/接口测试、多环境免重录回归；复用资产，冻
 ### 4. 执行
 
 - 钻取(`compact=true`,禁`full=true`):L0`coverage.status`→`tree[]`→L1`node_id`/`route`/`feature_id`查`coverage.gaps`→L2`inventory.next`→`ep_bva_card`→L3`read(run)`仅`failed_or_blocked`。
-- 每例`["open","<网址>","--plan","TC-001"]`绑号，乱`["restart"]`。新增(`{{random}}`/`{{random_head:N}}`/`{{RAND}}`/`{{VAR}}`)→查→改→状态→异常/取消删除→确删，刷新核落库。
+- 每例`["open","<网址>","--plan","TC-001"]`绑号，乱`["restart"]`。按独立用例分拆：新增(`{{random}}`/`{{random_head:N}}`/`{{RAND}}`/`{{VAR}}`)→查→改→状态→异常/取消删除→确删，写后刷新核落库（禁增删改塞单条）。
 - 首选(≥2步):`autoskill_browser({args:["steps"],stdin:'[["open","<网址>","--plan","TC-001"],["fill","@e1","值"],["click","@e2"],["assert","contains","@e3","预期"]]'})`。
 - 多例:`autoskill_browser({args:["run-cases"],stdin:'[{"case_id":"TC-001","start_url":"<网址>","no_login":true,"browser_steps":[...],"case_steps":["1. 查前态","2. 提交","3. 验后态"],"expected":["3. 成功"]}]'})`。
 - 整句`["assert","contains","text=预期","预期"]`，局部`["assert","contains","@eN","预期"]`，值`["assert","value","@eN","abc"]`，跳转`["assert","url_contains","/done"]`。
 - 对话`["wait","ai","arm",".assistant",".done"]`→发→`["wait","ai","3600"]`→`["assert","reply_contains","预期"]`。
 - 步骤写控件名，禁`css=`/`xpath=`/`actions`/`assertions`：
-  `autoskill_task({operation:"case.submit",request_id:"s1",payload:{case_id:"TC-001",feature_id:"F01",scenario_id:"S01",module:"订单",title:"验支付",steps:["1. 查初态","2. 提交","3. 核后态"],expected:["3. 已支付"]}})`
+  `autoskill_task({operation:"case.submit",request_id:"s1",payload:{case_id:"TC-001",feature_id:"F01",scenario_id:"S01",module:"订单",title:"验支付",steps:["1. 查初态","2. 提交","3. 核后态"],expected:["2. 提示支付成功","3. 刷新后仍为已支付"]}})`
   清单`item:1`；不测登录但需登录`as_login:true`，登录前/公开页`no_login:true`。缺陷`"bug":"现象"`，留预期。
   偏差填`deviation:true`+`deviation_type`(`requirement_mismatch`/`constraint_conflict`/`unimplemented_requirement`/`undocumented_behavior`)+`req_id`/`req_expected`/`observed_actual`/`evidence_ref`。
 - 核`[回放]`/`published_ids`（空列表勿报通过），[排障](references/troubleshooting.md)。续`inventory.next`至清零。
@@ -71,7 +71,7 @@ description: 网页/接口测试、多环境免重录回归；复用资产，冻
 
 ## 非 DSH 终端
 
-[CLI](references/commands.md)定`--session`；登录`record start <项目> --as-login`；业务`plan write`→`record start <项目> --plan <TC-编号>`→`check`→`record stop --title <名> --wait`，禁`--design`。
+[CLI](references/commands.md)定`--session`；登录`record start <项目> --as-login`；探页后`plan write`→逐条`record start <项目> --plan <TC-编号>`→`browser`/`check`→`record stop --title <名> --wait`（或`case submit --wait`），禁无`--plan`写操作与`--design`。
 
 ## 按需读取
 

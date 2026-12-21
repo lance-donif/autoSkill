@@ -8,6 +8,7 @@ import { databasePath, now, storage, transaction } from './database.mts';
 import { accountOf, environmentList, environmentOf, environmentView, originAddress, updateEnvironmentSelection, withEnvironment } from './environments.mts';
 import { canonicalPath, hexId, isDirectory, isFile, isInside, isRecord, sha256, stableJson } from './files.mts';
 import { withNamedLock } from './locking.mts';
+import { normalizePageGuards } from './page-guards.mts';
 import { workspace } from './paths.mts';
 import { sharedProjects } from './platform-accounts.mts';
 import { publishExports, readRequirementRecords, seedProject } from './project-files.mts';
@@ -71,6 +72,7 @@ interface UpdateProjectFields extends JsonRecord {
   ignore_https_errors?: unknown;
   page_load_seconds?: unknown;
   timeout_seconds?: unknown;
+  page_guards?: unknown;
 }
 
 interface CaseSaveState {
@@ -303,6 +305,7 @@ function buildProjectView(
     active_environment_id: config.active_environment_id || environment?.id || '', active_account_id: account?.id || '',
     environment, account, timeout_seconds: config.timeout_seconds ?? 20, page_load_seconds: config.page_load_seconds ?? 90,
     ignore_https_errors: ignore_https_errors(withEnvironment(config, selected as unknown as Parameters<typeof withEnvironment>[1])), cases: caseCounts,
+    page_guards: Array.isArray(config.page_guards) ? structuredClone(config.page_guards) : [],
     login: { ui_case: auth.ui_case ?? null, api_case: auth.api_case ?? null }, missing_secrets: missing };
 }
 
@@ -467,6 +470,10 @@ export function updateProject(id: string, fields: UpdateProjectFields, root: str
       if (fields.base_url != null) documents.metadata.start_url = String(fields.base_url).trim();
       updateEnvironmentSelection(documents.config, fields, root);
       updateTimeouts(documents.config, fields);
+      if (fields.page_guards !== undefined) {
+        if (fields.page_guards === null) Reflect.deleteProperty(documents.config, 'page_guards');
+        else documents.config.page_guards = normalizePageGuards(fields.page_guards, '项目页面守卫');
+      }
       return documents;
     });
     const updated = getProject(id, { root });

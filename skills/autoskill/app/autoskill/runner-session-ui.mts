@@ -1,6 +1,11 @@
 // UI replay, login-probe, modal dismissal, and variable extraction helpers for Session.
 
 import * as executionInputs from './execution-inputs.mts';
+import {
+  DETECT_RELOGIN_GUARD_FN,
+  resolveEffectivePageGuards,
+  type PageGuardApplied,
+} from './page-guards.mts';
 import * as ir from './replay/ir.mts';
 import type { UiAutomation, UiCase, UiDriver, UiStep } from './replay/ui-locator.mts';
 import * as ui from './replay/ui.mts';
@@ -87,16 +92,51 @@ export async function hasVisibleLoginInput(
   return false;
 }
 
+function isReloginGuardApplied(value: unknown): value is PageGuardApplied {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const rec = value as Record<string, unknown>;
+  return rec.kind === 'page_guard_relogin'
+    && typeof rec.guard_id === 'string' && rec.guard_id.length > 0
+    && typeof rec.label === 'string'
+    && typeof rec.action === 'string'
+    && rec.phase === 'session_check'
+    && typeof rec.url === 'string'
+    && (rec.matched_text === undefined || typeof rec.matched_text === 'string');
+}
+
+export async function detectUiReloginGuard(
+  driver: RunnerDriver | null,
+  config: RunnerConfig | null | undefined,
+): Promise<PageGuardApplied | null> {
+  const rules = resolveEffectivePageGuards(config).filter((rule) => rule.kind === 'relogin');
+  if (!rules.length) return null;
+  const page = driver?.page as { evaluate?: unknown } | null | undefined;
+  if (!page || typeof page.evaluate !== 'function') return null;
+  const url = String(await Promise.resolve().then(() => driver?.url?.() ?? '').catch(() => ''));
+  try {
+    const raw = await (page.evaluate as (fn: unknown, arg?: unknown) => Promise<unknown>)(
+      DETECT_RELOGIN_GUARD_FN,
+      { rules, url },
+    );
+    return isReloginGuardApplied(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function checkUiSessionExpired(
   driver: RunnerDriver | null,
   caseObj: RunnerCase,
   loginCase: RunnerCase | null | undefined,
   monitor: UiWriteAndAuthMonitor,
+  config: RunnerConfig | null = null,
 ): Promise<boolean> {
   if (monitor.sawAuthFailure()) return true;
   const curUrl = await Promise.resolve().then(() => driver?.url?.() ?? '').catch(() => '');
   if (isRedirectedToLoginUrl(curUrl, loginCase, caseObj)) return true;
-  return hasVisibleLoginInput(driver, loginCase);
+  if (await hasVisibleLoginInput(driver, loginCase)) return true;
+  if (config) return Boolean(await detectUiReloginGuard(driver, config));
+  return false;
 }
 
 export async function dismissLoginTailModals(

@@ -453,7 +453,7 @@ function retainedArtifacts(
 ): Partial<ReportReceipt> | null {
   if (!receipt || !digest) return null;
   const candidate: Partial<ReportReceipt> = receipt._retained_artifacts || receipt._retained_excel || receipt;
-  if (candidate.source_hash !== digest || !isAvailable(candidate, 'excel', root)) return null;
+  if (candidate.source_hash !== digest || !isCurrentWorkbookLayout(candidate) || !isAvailable(candidate, 'excel', root)) return null;
   const retained: Partial<ReportReceipt> = {};
   for (const key of ['report_id', 'source_hash', 'excel', 'sha256', 'size', 'renderer', 'template_id', 'validation', 'cases', 'execution_rows']) {
     if (key in candidate) retained[key] = candidate[key];
@@ -491,12 +491,12 @@ function loadFrozenSnapshot(base: ReportReceipt, saved: ReportReceipt, root: str
 }
 
 const FORMULA_ERROR_TOKENS = new Set(['#REF!', '#DIV/0!', '#VALUE!', '#NAME?', '#N/A', '#NUM!']);
-const VERIFY_REQUIRED_SHEETS = [
-  '概览',
-  '功能测试用例',
-  ...taskWorkbook.REQUIRED_COMPANION_SHEETS,
-  '编号映射',
-] as const;
+const EXPECTED_SHEET_NAMES = ['概览', '功能测试用例'] as const;
+const WORKBOOK_LAYOUT_VERSION = 'dual-sheet-v1';
+
+function isCurrentWorkbookLayout(receipt: Partial<ReportReceipt> | null | undefined): boolean {
+  return receipt?.workbook_layout === WORKBOOK_LAYOUT_VERSION;
+}
 
 function verifySheetHeaderRow(
   sheet: ReturnType<ReturnType<typeof loadWorkbook>['getSheet']>,
@@ -509,12 +509,18 @@ function verifySheetHeaderRow(
   }
 }
 
-function countNonEmptyKeyRows(sheet: ReturnType<ReturnType<typeof loadWorkbook>['getSheet']>): number {
+function countMainSheetCaseRows(sheet: ReturnType<ReturnType<typeof loadWorkbook>['getSheet']>): number {
+  const grouped = new Set<number>();
+  for (const merged of sheet.merged_cells.ranges) {
+    for (let r = merged.min_row; r <= merged.max_row; r += 1) grouped.add(r);
+  }
   let count = 0;
+  let rowNum = 2;
   for (const row of sheet.iter_rows({ min_row: 2, max_col: 1, values_only: true })) {
-    if (row[0] !== null && row[0] !== undefined && String(row[0]).trim() !== '') {
+    if (!grouped.has(rowNum) && row[0] !== null && row[0] !== undefined && String(row[0]).trim() !== '') {
       count += 1;
     }
+    rowNum += 1;
   }
   return count;
 }
@@ -522,29 +528,24 @@ function countNonEmptyKeyRows(sheet: ReturnType<ReturnType<typeof loadWorkbook>[
 function readWorkbookVerify(file: string | URL): void {
   const book = loadWorkbook(String(file));
   try {
-    if (!book.worksheets.length) throw new Error('Excel 缺少工作表，未交付文件');
-    for (const requiredSheet of VERIFY_REQUIRED_SHEETS) {
-      if (!book.has(requiredSheet)) {
-        throw new Error(`Excel 缺少必需工作表「${requiredSheet}」，未交付文件`);
-      }
+    const names = book.sheetnames;
+    if (
+      names.length !== EXPECTED_SHEET_NAMES.length
+      || names[0] !== EXPECTED_SHEET_NAMES[0]
+      || names[1] !== EXPECTED_SHEET_NAMES[1]
+    ) {
+      throw new Error(`Excel 必须仅包含工作表「${EXPECTED_SHEET_NAMES.join('」、「')}」，实际为：${names.join('、')}`);
     }
     const mainSheet = book.getSheet('功能测试用例');
     if (mainSheet.max_column !== taskWorkbook.HEADERS.length) {
       throw new Error('工作表「功能测试用例」列数不是 14 列，未交付文件');
     }
     verifySheetHeaderRow(mainSheet, taskWorkbook.HEADERS, '功能测试用例');
-    verifySheetHeaderRow(book.getSheet('执行证据'), taskWorkbook.EVIDENCE_COLUMNS.map(([, label]) => label), '执行证据');
-    verifySheetHeaderRow(book.getSheet('需求偏差'), taskWorkbook.DEVIATION_COLUMNS.map(([, label]) => label), '需求偏差');
-    verifySheetHeaderRow(book.getSheet('组件等价类边界'), taskWorkbook.COMPONENT_COLUMNS.map(([, label]) => label), '组件等价类边界');
 
-    const mappedCount = countNonEmptyKeyRows(book.getSheet('编号映射'));
-    const evidenceCount = countNonEmptyKeyRows(book.getSheet('执行证据'));
-    if (mappedCount !== evidenceCount) {
-      throw new Error(`工作表「执行证据」行数（${evidenceCount}）与「编号映射」（${mappedCount}）不一致，未交付文件`);
-    }
+    const caseCount = countMainSheetCaseRows(mainSheet);
     const overviewTotal = book.getSheet('概览').getCell('A8').value;
-    if (overviewTotal !== mappedCount) {
-      throw new Error(`工作表「概览」总数（${String(overviewTotal)}）与「编号映射」（${mappedCount}）不一致，未交付文件`);
+    if (overviewTotal !== caseCount) {
+      throw new Error(`工作表「概览」总数（${String(overviewTotal)}）与「功能测试用例」用例数（${caseCount}）不一致，未交付文件`);
     }
     for (const sheet of book.worksheets) {
       for (const row of sheet.iter_rows({ values_only: true })) {
@@ -636,11 +637,16 @@ function restoreDesignArtifact(receipt: ReportReceipt, root: string = workspace(
   }
 }
 
-function publishDesignCopy(receipt: ReportReceipt, file: string, root: string = workspace()): Record<string, unknown> {
+function publishDesignCopy(
+  receipt: ReportReceipt,
+  file: string,
+  root: string = workspace(),
+  previousInitialSha256: string | null = null,
+): Record<string, unknown> {
   const digest = String(receipt.sha256 ?? '');
   if (receipt.initial_excel) {
     reporting.reportStage('design_initial', () => {
-      copyWorkbook(file, dataRefs.resolvePlanPath(String(receipt.initial_excel), root), digest);
+      copyWorkbook(file, dataRefs.resolvePlanPath(String(receipt.initial_excel), root), digest, previousInitialSha256);
     });
   }
   if (!receipt.delivery_excel) return {};
@@ -648,7 +654,8 @@ function publishDesignCopy(receipt: ReportReceipt, file: string, root: string = 
     const head = dataRefs.resolvePlanPath(String(receipt.delivery_head ?? ''), root);
     const selected = _design_head(head);
     if (selected.report_id !== receipt.report_id) return { delivery_updated: false };
-    copyWorkbook(file, dataRefs.resolvePlanPath(String(receipt.delivery_excel), root), digest, selected.delivered_sha256 ?? null);
+    const previousDeliverySha = selected.delivered_sha256 ?? previousInitialSha256 ?? null;
+    copyWorkbook(file, dataRefs.resolvePlanPath(String(receipt.delivery_excel), root), digest, previousDeliverySha);
     if (selected.delivered_sha256 !== digest) {
       executionInputs.writeJson(head, { ...selected, delivered_sha256: digest });
     }
@@ -722,6 +729,7 @@ function renderReport(
   generation: unknown,
   existing: Partial<ReportReceipt> | null = null,
   root: string = workspace(),
+  previousInitialSha256: string | null = null,
 ): ReportReceipt {
   const base: ReportReceipt = {
     ...baseInput,
@@ -744,12 +752,13 @@ function renderReport(
     generation,
     source_hash: digest,
     snapshot_required: true,
+    workbook_layout: WORKBOOK_LAYOUT_VERSION,
   };
   const receiptPath = join(folder, 'receipt.json');
   executionInputs.writeJson(receiptPath, partial);
   let file = join(folder, `测试用例-${digest.slice(0, 16)}.xlsx`);
   let built: Record<string, unknown>;
-  if (existing && existing.source_hash === digest && isAvailable(existing, 'excel', root)) {
+  if (existing && existing.source_hash === digest && isCurrentWorkbookLayout(existing) && isAvailable(existing, 'excel', root)) {
     file = dataRefs.resolve(String(existing.excel ?? ''), root);
     built = {};
     for (const k of ['renderer', 'template_id', 'validation', 'cases', 'execution_rows']) {
@@ -799,12 +808,13 @@ function renderReport(
     ...built,
     ...brief,
     ...issueStats,
+    workbook_layout: WORKBOOK_LAYOUT_VERSION,
     validation: { ...builtValidation, workbook_readable: true, markdown_readable: true, bugs_readable: true },
   };
   if (base.kind === 'design') {
     Object.assign(partial, bugsMeta);
     executionInputs.writeJson(receiptPath, partial);
-    Object.assign(receipt, publishDesignCopy(receipt, file, root));
+    Object.assign(receipt, publishDesignCopy(receipt, file, root, previousInitialSha256));
   }
   executionInputs.writeJson(receiptPath, receipt);
   return receipt;
@@ -816,6 +826,9 @@ function reuseReport(
   selectedDesign: boolean,
   root: string = workspace(),
 ): ReportReceipt | null {
+  if (saved.status === 'ready' && !isCurrentWorkbookLayout(saved)) {
+    return null;
+  }
   if (saved.kind === 'design' && saved.status === 'ready' && (retryFlag || selectedDesign)) {
     if (retryFlag) {
       reporting.reportStage('snapshot', () => loadFrozenSnapshot(saved, saved, root));
@@ -917,7 +930,10 @@ function ensureReport(
         failureBase = { ...base, source_hash: executionInputs.contentHash(snapshot) };
         const retained = sameGeneration && saved ? retainedArtifacts(saved, failureBase.source_hash, root) : null;
         if (retained) failureBase._retained_artifacts = retained;
-        return logReportResult(base, started, _validate(renderReport(base, snapshot, generation, retained, root), { root }));
+        const previousInitialSha = saved && !isCurrentWorkbookLayout(saved) && typeof saved.sha256 === 'string'
+          ? saved.sha256
+          : null;
+        return logReportResult(base, started, _validate(renderReport(base, snapshot, generation, retained, root, previousInitialSha), { root }));
       } catch (error: unknown) {
         return logReportResult(base, started, failedExport(failureBase, error, generation, root), error);
       }

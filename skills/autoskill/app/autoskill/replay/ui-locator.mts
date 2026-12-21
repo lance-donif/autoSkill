@@ -9,6 +9,7 @@ import {
   TARGET_OCCLUDED,
   TIMEOUT,
 } from './action-contract.mts';
+import type { PageGuardApplied } from '../page-guards.mts';
 import * as ir from './ir.mts';
 
 export {
@@ -177,6 +178,8 @@ export interface UiKbContext {
   lookupRuntimeRules?: ((projectId: string, ctx: { url: string; route: string; overlaySelector: string }) => unknown) | null;
   applied?: UiKbApplied[];
   clearWaitMs?: number;
+  config?: UiConfig | null;
+  guardsApplied?: PageGuardApplied[] | null;
 }
 
 export interface UiAssertionRow {
@@ -246,6 +249,7 @@ export interface UiOutcome {
   target_started?: boolean;
   steps?: UiStepRow[];
   kb_applied?: UiKbApplied[];
+  guards_applied?: PageGuardApplied[];
   assertions?: UiAssertionRow[];
   action_evidence?: Array<Record<string, unknown>>;
   actions_total?: number;

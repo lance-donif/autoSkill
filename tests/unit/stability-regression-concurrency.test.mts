@@ -1054,7 +1054,7 @@ describe('Agent 06 — 用例稳定性分级准入、增量回归真实 Worker �
       assert.equal(uiEval.structured.cold_replay, true);
       assert.equal(uiEval.structured.evidence_complete, true);
 
-      // 4) Export 14-column Excel + 执行证据 sheet via Agent 05 reporting.writeTask
+      // 4) Export strictly dual-sheet 14-column Excel (概览 + 功能测试用例) via Agent 05 reporting.writeTask
       const runRow = db.one('SELECT * FROM runs WHERE id = ?', [run.id], root);
       assert.ok(runRow);
       const snapshot = taskReportData.runSnapshot(runRow as unknown as Parameters<typeof taskReportData.runSnapshot>[0], { root });
@@ -1062,28 +1062,35 @@ describe('Agent 06 — 用例稳定性分级准入、增量回归真实 Worker �
       reporting.writeTask(snapshot, xlsxPath);
       const wb = loadWorkbook(xlsxPath);
       try {
-        const idMap = new Map(
-          [...wb.getSheet('编号映射').iter_rows({ min_row: 2, values_only: true })].map((r) => [String(r[0]), String(r[1])]),
-        );
+        assert.deepEqual(wb.sheetnames, ['概览', '功能测试用例']);
+        assert.equal(wb.active?.title, '概览');
+        const mainSheet = wb.getSheet('功能测试用例');
         const conclusions = new Map<string, string>();
-        for (const r of wb.getSheet('功能测试用例').iter_rows({ min_row: 2, values_only: true })) {
-          const orig = idMap.get(String(r[0]));
-          if (orig) conclusions.set(orig, String(r[9]));
+        for (let rowNum = 2; rowNum <= mainSheet.max_row; rowNum += 1) {
+          const displayId = String(mainSheet.cell(rowNum, 1).value ?? '').trim();
+          if (!displayId) continue;
+          const commentText = String(mainSheet.cell(rowNum, 1).comment?.text ?? '');
+          const remarksText = String(mainSheet.cell(rowNum, 13).value ?? '');
+          const orig = /原始用例标识：([^\r\n]+)/.exec(commentText)?.[1]?.trim()
+            ?? /原始标识：([^；;\r\n]+)/.exec(remarksText)?.[1]?.trim();
+          if (orig) conclusions.set(orig, String(mainSheet.cell(rowNum, 10).value ?? ''));
         }
         assert.equal(conclusions.get('TC-API-MULTI'), '通过');
         assert.equal(conclusions.get('TC-UI-PAY'), '通过');
         assert.equal(conclusions.get('TC-API-FAIL'), '失败');
         assert.equal(conclusions.get('TC-API-BLK'), '受阻');
 
-        const evMap = new Map(
-          [...wb.getSheet('执行证据').iter_rows({ min_row: 2, values_only: true })].map((r) => [String(r[0]), r]),
-        );
-        assert.deepEqual(evMap.get('TC-API-MULTI')?.slice(2, 9), ['passed', 1, 1, 6, 6, true, true]);
-        assert.deepEqual(evMap.get('TC-UI-PAY')?.slice(2, 9), ['passed', 1, 1, 1, 1, true, true]);
-        assert.equal(evMap.get('TC-API-FAIL')?.[2], 'failed');
-        assert.equal(evMap.get('TC-API-FAIL')?.[8], false);
-        assert.equal(evMap.get('TC-API-BLK')?.[2], 'blocked');
-        assert.equal(evMap.get('TC-API-BLK')?.[8], false);
+        const failRow = byCase.get(apiFail.id);
+        assert.ok(failRow);
+        const failEval = buildStructuredEvidence(apiFail, failRow);
+        assert.equal(failEval.structured.execution, 'failed');
+        assert.equal(failEval.structured.evidence_complete, false);
+
+        const blkRow = byCase.get(apiBlocked.id);
+        assert.ok(blkRow);
+        const blkEval = buildStructuredEvidence(apiBlocked, blkRow);
+        assert.equal(blkEval.structured.execution, 'blocked');
+        assert.equal(blkEval.structured.evidence_complete, false);
       } finally {
         wb.close();
       }

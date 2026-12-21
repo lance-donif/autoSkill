@@ -147,8 +147,12 @@ export async function settleRuns(target: Rec, waitSeconds: unknown, { assignAll 
     timedOut = timedOut || oneTimeout;
     if (!oneTimeout && run && database.FINISHED.includes(String(run.status))) {
       try {
+        const folders = new Set<string>();
         for (const [, , folder] of candidatePublication.designBindings(run as Parameters<typeof candidatePublication.designBindings>[0])) {
-          if (folder) plan.sync({ quiet: true, folder: String(folder), runId: String(run.id) });
+          if (folder) folders.add(String(folder));
+        }
+        for (const folder of folders) {
+          plan.sync({ quiet: true, folder, runId: String(run.id) });
         }
       } catch {
         // Worker sync handles non-plan runs; ignore unmapped folders.

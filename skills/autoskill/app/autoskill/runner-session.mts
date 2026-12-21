@@ -54,6 +54,7 @@ import {
 import {
   checkUiSessionExpired,
   checkStillSignedIn,
+  detectUiReloginGuard,
   probeSavedUiLogin,
   verifyCommittedUiWrite,
   dismissLoginTailModals,
@@ -478,7 +479,7 @@ export class Session {
     loginCase: RunnerCase | null | undefined,
     monitor: UiWriteAndAuthMonitor,
   ): Promise<boolean> {
-    return checkUiSessionExpired(this.driver, caseObj, loginCase, monitor);
+    return checkUiSessionExpired(this.driver, caseObj, loginCase, monitor, this.config);
   }
 
   async _executeSingleUiAttempt(
@@ -515,10 +516,17 @@ export class Session {
       result.extracted = extracted;
     }
     if (result.status === 'Fail' && monitor && !this.cancelRequested()) {
-      if (await this._checkUiSessionExpired(caseObj, login, monitor)) {
+      const reloginGuard = await detectUiReloginGuard(this.driver, this.config);
+      if (reloginGuard || await this._checkUiSessionExpired(caseObj, login, monitor)) {
+        if (reloginGuard) {
+          const existing = Array.isArray(result.guards_applied) ? result.guards_applied : [];
+          result.guards_applied = [...existing, reloginGuard];
+        }
         result.status = 'Blocked';
         result.category = 'session_expired';
-        result.reason = '会话已过期，等待前置登录自动恢复';
+        result.reason = reloginGuard
+          ? `会话已过期（命中守卫「${reloginGuard.label || reloginGuard.guard_id}」），等待前置登录自动恢复`
+          : '会话已过期，等待前置登录自动恢复';
         result.write_committed = monitor.writeCommitted();
       }
     }

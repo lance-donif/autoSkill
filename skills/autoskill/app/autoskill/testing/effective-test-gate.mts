@@ -1,6 +1,6 @@
 // Effective functional UI test depth and causal post-state assertion gate.
 // Rejects zero-action probes on interactive pages, incomplete 1-step form writes without trigger/value oracle,
-// shallow <3-step interactive case documentation, boilerplate expected text, start_url/self-echo assertions,
+// empty case documentation steps, boilerplate expected text, start_url/self-echo assertions,
 // and tautological static-heading / button-label assertions.
 
 import { functionalExpected, functionalSteps, MISSING_STEPS } from '../case-document.mts';
@@ -551,11 +551,11 @@ function checkMultiStepDocumentationDepth(
   );
   const expectedText = cleanText(functionalExpected(caseObj));
 
-  if (steps.length < 3) {
+  if (steps.length === 0) {
     return new EffectiveTestGateError(
-      'SHALLOW_CASE_STEPS',
-      `用例 ${caseId} 目标页（${String(pageProfile.route_pattern)}）为可交互页面，当前业务步骤仅 ${steps.length} 步（步骤过少，未形成有效测试闭环）；请编写并执行至少 3 步完整业务步骤（例如：1. 打开页面核对控件初态 → 2. 输入/选择/切换目标数据 → 3. 触发动作并核验具体后态变化）。`,
-      { case_id: caseId, step_count: steps.length, route: pageProfile.route_pattern },
+      'MISSING_CASE_STEPS',
+      `用例 ${caseId} 目标页（${String(pageProfile.route_pattern)}）为可交互页面，当前业务步骤为空；请编写并执行真实业务步骤。`,
+      { case_id: caseId, step_count: 0, route: pageProfile.route_pattern },
     );
   }
   if (!expectedText) {

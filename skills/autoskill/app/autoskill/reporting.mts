@@ -20,7 +20,7 @@ import * as taskWorkbook from './task-workbook.mts';
 import * as taskWorkbookData from './task-workbook-data.mts';
 import * as workbookOverview from './workbook-overview.mts';
 import { caseSkill } from './workspace-settings.mts';
-import { Alignment, Font, PatternFill, Workbook, loadWorkbook, sameWorkbook, stableWorkbook } from './xlsx.mts';
+import { Workbook, loadWorkbook, sameWorkbook, stableWorkbook } from './xlsx.mts';
 
 export const STATUS = Object.freeze({
   NotRun: '未执行',
@@ -46,7 +46,7 @@ const EIGHT_METRIC_LABELS = Object.freeze([
 ] as const);
 
 export type ColumnSpec = [key: string, label: string, width: number];
-export type LongTextEntry = [ref: string, part: number, text: string];
+const EXCEL_MAX_CELL_CHARS = 32767;
 
 export interface ProjectCaseRow {
   id: string;
@@ -848,219 +848,26 @@ function taskRow(item: taskReportData.ReportCaseItem): TaskCaseRow {
 
 type SheetLike = ReturnType<Workbook['create_sheet']>;
 
-export function _append_cells(sheet: SheetLike, values: unknown[], longText: LongTextEntry[]): void {
+export function _append_cells(sheet: SheetLike, values: unknown[]): void {
   const clean: Array<string | number | boolean | null | undefined> = [];
-  const extended: Array<[number, string]> = [];
   for (let idx = 0; idx < values.length; idx += 1) {
     const original = values[idx];
-    const index = idx + 1;
     let value: unknown = Array.isArray(original) || isRecord(original) ? JSON.stringify(original) : original;
     if (typeof value === 'string') {
       value = value.replace(BAD_CHARS, '');
-      if (typeof value === 'string' && value.length > 32000) {
-        extended.push([index, value]);
-        value = '';
+      if (typeof value === 'string' && value.length > EXCEL_MAX_CELL_CHARS) {
+        value = value.slice(0, EXCEL_MAX_CELL_CHARS);
       }
     }
     clean.push(value as string | number | boolean | null | undefined);
   }
   sheet.append(clean);
-  for (const [index, value] of extended) {
-    const reference = `${sheet.title}!R${sheet.max_row}C${index}`;
-    const fragments = taskWorkbookData.textFragments(value);
-    for (let part = 0; part < fragments.length; part += 1) {
-      longText.push([reference, part + 1, fragments[part] ?? '']);
-    }
-    const c = sheet.cell(sheet.max_row, index, `全文见「长文本」：${reference}\n${value.slice(0, 1000)}`);
-    c.data_type = 's';
-    c.literalString = true;
-  }
   for (const cell of sheet.row(sheet.max_row)) {
     if (typeof cell.value === 'string') {
       cell.data_type = 's';
       cell.literalString = true;
     }
   }
-}
-
-function tableValues(
-  sheet: SheetLike,
-  row: Record<string, unknown>,
-  columns: ColumnSpec[],
-  longText: LongTextEntry[],
-): unknown[] {
-  const values: unknown[] = [];
-  const identityKeys = new Set(['id', 'case_id', 'run_id', 'display', 'original', 'version', 'ref', 'part']);
-  for (let idx = 0; idx < columns.length; idx += 1) {
-    const col = columns[idx];
-    if (!col) continue;
-    const [key, , width] = col;
-    const index = idx + 1;
-    const original = row[key] ?? '';
-    let value: unknown = Array.isArray(original) || isRecord(original) ? JSON.stringify(original) : original;
-    if (typeof value === 'string' && !identityKeys.has(key) && taskWorkbookData.displayLines(value, width) > 20) {
-      const reference = `${sheet.title}!R${sheet.max_row + 1}C${index}`;
-      const fragments = taskWorkbookData.textFragments(value);
-      for (let part = 0; part < fragments.length; part += 1) {
-        longText.push([reference, part + 1, fragments[part] ?? '']);
-      }
-      const previewLen = key === 'actual' ? 400 : 160;
-      value = `${value.slice(0, previewLen)}\n全文见「长文本」：${reference}`;
-    }
-    values.push(value);
-  }
-  return values;
-}
-
-export function _table(
-  book: Workbook,
-  title: string,
-  columns: ColumnSpec[],
-  rows: Array<object>,
-  longText: LongTextEntry[],
-): SheetLike {
-  const sheet = book.create_sheet(title);
-  _append_cells(sheet, columns.map(([, label]) => label), longText);
-  for (const row of rows) {
-    _append_cells(sheet, tableValues(sheet, row as Record<string, unknown>, columns, longText), longText);
-  }
-  for (let idx = 0; idx < columns.length; idx += 1) {
-    const col = columns[idx];
-    if (!col) continue;
-    const [, , width] = col;
-    const cell = sheet.cell(1, idx + 1);
-    cell.font = new Font({ name: '宋体', size: 11, color: 'FFFFFF', bold: true });
-    cell.fill = new PatternFill('solid', '1C5CAB');
-    const colDim = sheet.column_dimensions[cell.column_letter];
-    if (colDim) colDim.width = width;
-  }
-  const align = new Alignment({ vertical: 'top', wrap_text: true });
-  const bodyFont = new Font({ name: '宋体', size: 11 });
-  for (let r = 1; r <= sheet.max_row; r += 1) {
-    let height = 1;
-    for (const cell of sheet.row(r)) {
-      if (cell.row > 1) cell.font = bodyFont;
-      cell.alignment = align;
-      const col = columns[cell.column - 1];
-      if (col) {
-        height = Math.max(height, taskWorkbookData.displayLines(String(cell.value ?? ''), col[2]));
-      }
-    }
-    const rowDim = sheet.row_dimensions[r];
-    if (rowDim) rowDim.height = Math.min(409, Math.max(28, height * 16 + 8));
-  }
-  sheet.freeze_panes = 'B2';
-  sheet.auto_filter.ref = sheet.dimensions;
-  return sheet;
-}
-
-interface TurnRow {
-  case_id: string;
-  run_id: string;
-  turn: unknown;
-  question: unknown;
-  answer: unknown;
-  status: string;
-  business: unknown;
-  checks: unknown;
-  performance: unknown;
-  timings: unknown;
-  judgement: unknown;
-  reason: string;
-}
-
-function turnRows(snapshot: taskReportData.ReportSnapshot): TurnRow[] {
-  const rows: TurnRow[] = [];
-  for (const result of snapshot.results || []) {
-    const detail = (isRecord(result.detail) ? result.detail : {}) as Record<string, unknown>;
-    const turns = Array.isArray(detail.turns) ? detail.turns : [];
-    for (const rawTurn of turns) {
-      if (!isRecord(rawTurn)) continue;
-      const turnStatus = String(rawTurn.status ?? '');
-      rows.push({
-        case_id: result.case_id,
-        run_id: result.run_id,
-        turn: rawTurn.turn,
-        question: rawTurn.question,
-        answer: rawTurn.answer,
-        status: (STATUS as Record<string, string>)[turnStatus] ?? turnStatus,
-        business: rawTurn.business_status,
-        checks: rawTurn.assertions || [],
-        performance: rawTurn.performance_assertions || [],
-        timings: rawTurn.timings || {},
-        judgement: rawTurn.judgement,
-        reason: String(rawTurn.reason || ''),
-      });
-    }
-  }
-  return rows;
-}
-
-function addTaskSheets(
-  book: Workbook,
-  snapshot: taskReportData.ReportSnapshot,
-  rows: TaskCaseRow[],
-  longText: LongTextEntry[],
-): void {
-  const columns: ColumnSpec[] = [
-    ...COLUMNS.map(([key, label, width]): ColumnSpec => [key, key === 'status_text' ? '本次结果' : label, width]),
-    ['run_id', '运行标识', 26],
-    ['business', '业务判断', 16],
-    ['round', '验证轮次', 10],
-    ['scenarios', '关联场景', 24],
-    ['actual', '实际结果', 48],
-  ];
-  _table(book, '用例与结果', columns, rows, longText);
-
-  const rowKey = (row: Partial<taskReportData.ResultRow>): string => `${row.run_id ?? ''}\0${row.case_id ?? ''}\0${row.id ?? ''}`;
-  const byResult = new Map<string, taskReportData.ReportCaseItem>();
-  for (const item of snapshot.cases || []) {
-    if (item.result) byResult.set(rowKey(item.result), item);
-  }
-  const details = (snapshot.results || []).map((result) => {
-    const item = byResult.get(rowKey(result)) ?? {
-      definition: { id: result.case_id },
-      result,
-      evidence_valid: Boolean(result.evidence_valid),
-    };
-    const conclusion = taskReportData.observationConclusionStatus(item);
-    return { ...result, status: statusText(conclusion) };
-  });
-  _table(book, '执行明细', [
-    ['run_id', '运行标识', 26],
-    ['case_id', '用例编号', 24],
-    ['prerequisite', '自动前置', 10],
-    ['status', '执行结果', 14],
-    ['reason', '原因', 42],
-    ['detail', '原始结果与证据引用', 90],
-  ], details, longText);
-
-  const turns = turnRows(snapshot);
-  if (turns.length) {
-    _table(book, '多轮对话', [
-      ['case_id', '所属用例', 24],
-      ['run_id', '运行标识', 26],
-      ['turn', '轮次', 8],
-      ['question', '提问', 42],
-      ['answer', '实际回答', 55],
-      ['status', '结果', 14],
-      ['business', '业务判断', 16],
-      ['checks', '独立预期与断言', 60],
-      ['performance', '性能断言', 38],
-      ['timings', '响应时延', 38],
-      ['judgement', '独立语义判断', 60],
-      ['reason', '原因', 42],
-    ], turns, longText);
-  }
-
-  const facts: Array<{ key: string; value: unknown }> = Object.entries(snapshot.sources || {}).map(([key, value]) => ({ key, value }));
-  for (const item of snapshot.cases || []) {
-    facts.push({ key: `用例定义：${item.definition.id}`, value: item.definition });
-  }
-  _table(book, '来源与冻结定义', [
-    ['key', '来源', 32],
-    ['value', '内容或证据引用', 110],
-  ], facts, longText);
 }
 
 export function _same_workbook(first: string | URL, second: string | URL): boolean {
@@ -1089,38 +896,40 @@ export function _verify_task_workbook(
 ): Record<string, unknown> {
   const check = loadWorkbook(String(file));
   try {
-    const sheet = check.getSheet('用例与结果');
-    const actual: unknown[] = [];
-    for (const row of sheet.iter_rows({ min_row: 2, max_col: 1, values_only: true })) {
-      actual.push(row[0]);
+    const names = check.sheetnames;
+    if (
+      names.length !== taskWorkbook.EXPECTED_SHEET_NAMES.length
+      || names[0] !== taskWorkbook.EXPECTED_SHEET_NAMES[0]
+      || names[1] !== taskWorkbook.EXPECTED_SHEET_NAMES[1]
+    ) {
+      throw new Error(`生成后的 Excel 必须仅包含「${taskWorkbook.EXPECTED_SHEET_NAMES.join('」、「')}」，实际为：${names.join('、')}`);
     }
-    const expIds = expected.map((r) => r.id);
-    if (actual.length !== expIds.length || actual.some((v, i) => v !== expIds[i])) {
+    const sheet = check.getSheet('功能测试用例');
+    const grouped = new Set<number>();
+    for (const merged of sheet.merged_cells.ranges) {
+      for (let r = merged.min_row; r <= merged.max_row; r += 1) grouped.add(r);
+    }
+    let caseCount = 0;
+    let rowNum = 2;
+    for (const row of sheet.iter_rows({ min_row: 2, max_col: 1, values_only: true })) {
+      if (!grouped.has(rowNum) && row[0] !== null && row[0] !== undefined && String(row[0]).trim() !== '') {
+        caseCount += 1;
+      }
+      rowNum += 1;
+    }
+    if (caseCount !== functional.length) {
       throw new Error('生成后的 Excel 用例范围核验失败，未交付文件');
     }
-    return { ...(taskWorkbook.verify(check as unknown as Parameters<typeof taskWorkbook.verify>[0], functional as unknown as Parameters<typeof taskWorkbook.verify>[1]) as Record<string, unknown>), execution_rows: actual.length };
+    return {
+      ...(taskWorkbook.verify(
+        check as unknown as Parameters<typeof taskWorkbook.verify>[0],
+        functional as unknown as Parameters<typeof taskWorkbook.verify>[1],
+      ) as Record<string, unknown>),
+      execution_rows: expected.length,
+    };
   } finally {
     check.close();
   }
-}
-
-function buildCoverageOverviewRows(snapshot: taskReportData.ReportSnapshot): Array<[string, string | number]> {
-  const rawCov = snapshot.coverage || snapshot.metadata?.coverage || taskReportData.evaluateSnapshotCoverage(snapshot);
-  const cov = isRecord(rawCov) ? rawCov as CoverageData : null;
-  if (!cov?.metrics) return [];
-  const rows: Array<[string, string | number]> = [];
-  for (const [key, label] of EIGHT_METRIC_LABELS) {
-    const rate = cov.metrics[key] ?? null;
-    rows.push([label, formatMetricRate(rate, cov.metric_details?.[key], '未知')]);
-  }
-  rows.push(['阻塞项数 (Blocked)', cov.blocked?.count ?? 0]);
-  rows.push(['未验证项数 (Unverified)', cov.unverified?.count ?? 0]);
-  rows.push(['未知范围项数 (Unknown Scope)', cov.unknown_scope?.count ?? 0]);
-  rows.push(['范围外排除项数 (Excluded)', cov.excluded?.count ?? 0]);
-  if (cov.gates?.completion?.verdict) {
-    rows.push(['完整覆盖结论', honestVerdictLabel(cov.gates.completion.verdict)]);
-  }
-  return rows;
 }
 
 export interface WriteTaskResult {
@@ -1135,47 +944,13 @@ export function writeTask(snapshot: taskReportData.ReportSnapshot, destination: 
   const dest = String(destination);
   const book = new Workbook();
   book.remove(book.active);
-  const longText: LongTextEntry[] = [];
   const rows = (snapshot.cases || []).map((item) => taskRow(item));
   const functional = taskWorkbook.render(
     book as unknown as Parameters<typeof taskWorkbook.render>[0],
     snapshot as unknown as Parameters<typeof taskWorkbook.render>[1],
     _append_cells as unknown as Parameters<typeof taskWorkbook.render>[2],
-    _table as unknown as Parameters<typeof taskWorkbook.render>[3],
-    longText,
   ) as unknown[];
   workbookOverview.render(book, snapshot, functional as Parameters<typeof workbookOverview.render>[2]);
-  const summary = taskReportData.taskSummary(snapshot);
-  const overviewEntries = [
-    ['任务类型', snapshot.kind],
-    ['任务标识', snapshot.task_id],
-    ['项目', snapshot.project?.name],
-    ['任务标题', snapshot.title],
-    ['任务状态', snapshot.status],
-    ['渲染模板', taskWorkbook.TEMPLATE_ID],
-    ['执行观察行数', summary.execution_rows],
-    ['冻结用例定义数', summary.cases],
-    ['通过', summary.istqb.passed],
-    ['失败', summary.istqb.failed],
-    ['受阻', summary.istqb.blocked],
-    ['未验证', summary.istqb.unverified ?? 0],
-    ['未执行', summary.istqb.strictly_not_run ?? summary.counts.NotRun],
-    ...buildCoverageOverviewRows(snapshot),
-    ['范围与说明', snapshot.notes],
-    ['任务元数据', snapshot.metadata],
-    ['统计口径', '仅本任务冻结范围。主表每个原始用例及冻结定义一行；缺少独立断言证据的通过记录降级为未验证。'],
-  ].map(([key, value]) => ({ key, value }));
-  _table(book, '任务概览', [['key', '项目', 24], ['value', '内容', 100]], overviewEntries, longText);
-  addTaskSheets(book, snapshot, rows, longText);
-  if (longText.length) {
-    _table(
-      book,
-      '长文本',
-      [['ref', '原单元格', 38], ['part', '片段顺序', 12], ['text', '全文片段', 110]],
-      longText.map(([ref, part, text]) => ({ ref, part, text })),
-      [],
-    );
-  }
   const temporary = join(dirname(dest), `.${basename(dest)}.${hexId()}.tmp`);
   let validation: Record<string, unknown>;
   try {

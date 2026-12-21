@@ -11,6 +11,7 @@ import {
   verifyPostActionAndBuildEvidence,
 } from './action-contract.mts';
 import { turnStates } from './ai-turn.mts';
+import { resolveEffectivePageGuards, type PageGuardApplied } from '../page-guards.mts';
 import * as ir from './ir.mts';
 import {
   applyEnsureReady,
@@ -208,6 +209,8 @@ export async function _runFlow(
   const actionEvidenceList: Array<Record<string, unknown>> = [];
   const locatorHeals: UiHealRecord[] = [];
   const kbAppliedAll: UiKbApplied[] = [];
+  const guardsApplied: PageGuardApplied[] = [];
+  const hasPageGuards = resolveEffectivePageGuards(config).length > 0;
   const outcome: UiOutcome = { status: 'Blocked', actual: '', reason: '', category: '', fallbacks: 0, screenshots: [] };
   const started = performance.now();
   let acted = false;
@@ -230,6 +233,7 @@ export async function _runFlow(
       postEnterActions,
       autoDismissLoginModal,
       skipModalFlow: skipModalFlow ?? automation ?? null,
+      guardsApplied,
     });
     acted = true;
 
@@ -304,8 +308,8 @@ export async function _runFlow(
 
         const stepHeals: UiHealRecord[] = [];
         const stepKbApplied: UiKbApplied[] = [];
-        const kbContext: UiKbContext | null = effectiveProjectId || lookupRuntimeRules
-          ? { projectId: effectiveProjectId, lookupRuntimeRules, applied: stepKbApplied }
+        const kbContext: UiKbContext | null = effectiveProjectId || lookupRuntimeRules || hasPageGuards
+          ? { projectId: effectiveProjectId, lookupRuntimeRules, applied: stepKbApplied, config, guardsApplied }
           : null;
         try {
           let didFallback = false;
@@ -495,6 +499,7 @@ export async function _runFlow(
   outcome.target_started = steps.some((step) => !step.entry);
   outcome.steps = steps;
   if (kbAppliedAll.length) outcome.kb_applied = kbAppliedAll;
+  if (guardsApplied.length) outcome.guards_applied = guardsApplied;
   outcome.assertions = assertions;
   outcome.action_evidence = actionEvidenceList;
   const evidenceSummary = summarizeFlowEvidence(

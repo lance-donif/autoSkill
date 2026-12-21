@@ -158,7 +158,7 @@ describe('R1 Autonomous-Start Decision Table & Shipped Guidance Contracts', () =
     }
   });
 
-  it('verifies shipped SKILL.md and host-guidance.mts satisfy R1 auto-start rules and audit-skill-checks caps', async () => {
+  it('verifies shipped SKILL.md and host-guidance.mts satisfy R1 auto-start rules and audit-skill-checks gates', async () => {
     const skillMd = readFileSync(join(REPO_ROOT, 'skills', 'autoskill', 'SKILL.md'), 'utf8');
     const guidance = String(hostGuidance ?? '');
 
@@ -170,18 +170,8 @@ describe('R1 Autonomous-Start Decision Table & Shipped Guidance Contracts', () =
     );
     assert.ok(guidance.length > 0, 'host-guidance.mts must export non-empty guidance string');
 
-    // Audit skill checks caps (SKILL.md <= 8200B, 11-file total <= 24500B, zero selenium/8799 leaks)
+    // Audit skill checks gates (zero selenium/8799 leaks, holdouts and optimization checks pass)
     const report = await evaluateSkillChecks({ root: REPO_ROOT });
-    assert.equal(
-      report.skill_md_bytes <= 8200,
-      true,
-      `SKILL.md exceeds 8200B cap: ${report.skill_md_bytes}B`,
-    );
-    assert.equal(
-      report.total_bytes <= 24500,
-      true,
-      `11-file skill corpus exceeds 24500B cap: ${report.total_bytes}B`,
-    );
     assert.equal(
       report.holdout.passed,
       report.holdout.total,

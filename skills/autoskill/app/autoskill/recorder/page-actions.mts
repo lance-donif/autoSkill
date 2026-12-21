@@ -141,27 +141,35 @@ export function filterSnapshotLines(
   const meta: SnapshotFilterMeta = { partial: true, full: false, total_lines: allLines.length };
 
   if (hasGrep) {
-    const terms = rawGrep.toLowerCase().split(/\s+/).filter(Boolean);
+    const branches = rawGrep
+      .toLowerCase()
+      .split('|')
+      .map((branch) => branch.split(/\s+/).filter(Boolean))
+      .filter((branch) => branch.length > 0);
     const hitIndices: number[] = [];
-    const stack: Array<{ indent: number; text: string }> = [];
-    for (let i = 0; i < allLines.length; i += 1) {
-      const line = allLines[i] ?? '';
-      if (!line.trim()) continue;
-      const indent = line.length - line.trimStart().length;
-      while (stack.length > 0) {
-        const top = stack[stack.length - 1];
-        if (!top || top.indent < indent) break;
-        stack.pop();
+    if (branches.length > 0) {
+      const stack: Array<{ indent: number; text: string }> = [];
+      for (let i = 0; i < allLines.length; i += 1) {
+        const line = allLines[i] ?? '';
+        if (!line.trim()) continue;
+        const indent = line.length - line.trimStart().length;
+        while (stack.length > 0) {
+          const top = stack[stack.length - 1];
+          if (!top || top.indent < indent) break;
+          stack.pop();
+        }
+        const lineLower = line.toLowerCase();
+        const directHit = branches.some((branch) => branch.every((term) => lineLower.includes(term)));
+        let contextHit = false;
+        if (!directHit && stack.length > 0) {
+          const chainLower = stack.map((item) => item.text).join(' ') + ' ' + lineLower;
+          contextHit = branches.some(
+            (branch) => branch.length > 1 && branch.some((term) => lineLower.includes(term)) && branch.every((term) => chainLower.includes(term)),
+          );
+        }
+        if (directHit || contextHit) hitIndices.push(i);
+        stack.push({ indent, text: lineLower });
       }
-      const lineLower = line.toLowerCase();
-      const directHit = terms.every((term) => lineLower.includes(term));
-      let contextHit = false;
-      if (!directHit && terms.length > 1 && stack.length > 0 && terms.some((term) => lineLower.includes(term))) {
-        const chainLower = stack.map((item) => item.text).join(' ') + ' ' + lineLower;
-        contextHit = terms.every((term) => chainLower.includes(term));
-      }
-      if (directHit || contextHit) hitIndices.push(i);
-      stack.push({ indent, text: lineLower });
     }
     const ctx = Math.max(0, Number.parseInt(String(context ?? 0), 10) || 0);
     const kept: string[] = [];
@@ -226,20 +234,47 @@ async function runWithDomNavigationFallback<T>(page: Page, actionFn: () => Promi
   }
 }
 
+export interface BlockingOverlayButton {
+  text: string;
+  selector: string;
+}
+
+export interface BlockingOverlay {
+  selector: string;
+  title: string;
+  text: string;
+  buttons: BlockingOverlayButton[];
+}
+
 export function parseAriaSnapshotRefs(tree: unknown, { interactive = false } = {}) {
   const refs: Record<string, { role: string; name: string }> = {};
   const fallbackRefs: Record<string, { role: string; name: string }> = {};
   const lines: string[] = [];
+  let dialogIndent: number | null = null;
   for (const line of String(tree || '').split('\n')) {
     const match = line.match(/^\s*- '?([\w-]+)(?: "((?:\\.|[^"\\])*)")?.*?\[ref=((?:f\d+)?e\d+)\]/);
     if (match && match[3] && match[1]) {
       fallbackRefs[match[3]] = { role: match[1], name: (match[2] || '').replaceAll('\\"', '"') };
     }
-    if (
-      interactive
-      && !(/- '?(button|link|textbox|searchbox|combobox|checkbox|radio|menuitem\w*|option|tab|switch|slider|spinbutton|treeitem|listbox|iframe|alert|alertdialog|status|log)\b|\[cursor=pointer\]/.test(line))
-    ) {
-      continue;
+    if (interactive) {
+      const trimmed = line.trim();
+      const indent = line.length - line.trimStart().length;
+      let inDialogSubtree = false;
+      if (trimmed) {
+        if (dialogIndent !== null && indent <= dialogIndent) {
+          dialogIndent = null;
+        }
+        if (dialogIndent !== null && indent > dialogIndent) {
+          inDialogSubtree = true;
+        } else if (/^\s*- '?(?:dialog|alertdialog)\b/.test(line)) {
+          dialogIndent = indent;
+          inDialogSubtree = true;
+        }
+      }
+      const isInteractiveLine = /- '?(button|link|textbox|searchbox|combobox|checkbox|radio|menuitem\w*|option|tab|switch|slider|spinbutton|treeitem|listbox|iframe|dialog|alert|alertdialog|status|log)\b|\[cursor=pointer\]/.test(line);
+      if (!inDialogSubtree && !isInteractiveLine) {
+        continue;
+      }
     }
     if (match && match[3]) {
       const entry = fallbackRefs[match[3]];
@@ -250,6 +285,104 @@ export function parseAriaSnapshotRefs(tree: unknown, { interactive = false } = {
   const fullText = lines.length ? lines.join('\n') : String(tree || '');
   const effectiveRefs = lines.length ? refs : fallbackRefs;
   return { fullText, refs: effectiveRefs };
+}
+
+async function detectBlockingOverlays(page: Page): Promise<BlockingOverlay[]> {
+  if (!page || typeof page.evaluate !== 'function') return [];
+  return page.evaluate((): BlockingOverlay[] => {
+    interface OverlayEl {
+      nodeType: number;
+      tagName: string;
+      localName?: string;
+      id?: string;
+      className?: string;
+      textContent: string | null;
+      innerText?: string;
+      parentElement: OverlayEl | null;
+      children?: ArrayLike<OverlayEl>;
+      getAttribute(name: string): string | null;
+      getClientRects(): ArrayLike<unknown>;
+      getBoundingClientRect(): { width: number; height: number };
+      querySelector(selector: string): OverlayEl | null;
+      querySelectorAll(selector: string): ArrayLike<OverlayEl>;
+    }
+    const g = globalThis as unknown as {
+      document: {
+        body?: OverlayEl | null;
+        querySelectorAll(selector: string): ArrayLike<OverlayEl>;
+      };
+      window: {
+        CSS?: { escape?: (s: string) => string };
+        getComputedStyle(el: OverlayEl): { display: string; visibility: string; opacity: string };
+      };
+    };
+    const norm = (v: unknown): string => String(v || '').replace(/\s+/g, ' ').trim();
+    const esc = (s: string): string => (g.window.CSS?.escape ? g.window.CSS.escape(s) : String(s).replace(/([^\w-])/g, '\\$1'));
+    const isVis = (el: OverlayEl | null | undefined): el is OverlayEl => {
+      if (!el || el.nodeType !== 1 || !el.getClientRects().length) return false;
+      const st = g.window.getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden' || Number.parseFloat(st.opacity || '1') <= 0) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+    const cssSel = (el: OverlayEl): string => {
+      const testid = el.getAttribute('data-testid');
+      if (testid) return `[data-testid="${esc(testid)}"]`;
+      if (el.id) {
+        const idSel = `#${esc(el.id)}`;
+        try {
+          if (g.document.querySelectorAll(idSel).length === 1) return idSel;
+        } catch { /* ignore */ }
+      }
+      const tag = (el.localName || el.tagName || '').toLowerCase();
+      const cls = typeof el.className === 'string' && el.className.trim()
+        ? '.' + el.className.trim().split(/\s+/).slice(0, 2).map(esc).join('.')
+        : '';
+      if (tag || cls) {
+        const candidate = `${tag}${cls}`;
+        try {
+          if (g.document.querySelectorAll(candidate).length === 1) return candidate;
+        } catch { /* ignore */ }
+      }
+      const parts: string[] = [];
+      let cur: OverlayEl | null = el;
+      let depth = 0;
+      while (cur && cur.nodeType === 1 && cur !== g.document.body && depth < 5) {
+        const curTag = (cur.localName || cur.tagName || '').toLowerCase();
+        const parent: OverlayEl | null = cur.parentElement;
+        if (!parent) {
+          parts.unshift(curTag);
+          break;
+        }
+        const siblings = Array.from(parent.children || []).filter((c) => c.tagName === cur?.tagName);
+        const idx = siblings.indexOf(cur) + 1;
+        parts.unshift(siblings.length > 1 ? `${curTag}:nth-of-type(${idx})` : curTag);
+        cur = parent;
+        depth += 1;
+      }
+      return parts.join(' > ');
+    };
+
+    const modalSel = '[role="dialog"],[aria-modal="true"],dialog[open],.layui-layer-dialog:not(.layui-layer-msg),.layui-layer-page,.layui-layer-iframe,.el-dialog,.el-message-box,.ant-modal,.modal.show';
+    const titleSel = '.layui-layer-title,.el-message-box__title,.el-dialog__title,.ant-modal-title,[role="heading"],h1,h2,h3,h4';
+    const btnSel = '.layui-layer-btn a,.el-message-box__btns button,.el-dialog__footer button,.ant-modal-footer button,button,[role="button"],a:not([href])';
+    const overlays: BlockingOverlay[] = [];
+    for (const el of Array.from(g.document.querySelectorAll(modalSel))) {
+      if (overlays.length >= 5) break;
+      if (!isVis(el)) continue;
+      const titleEl = el.querySelector(titleSel);
+      const title = norm(titleEl?.textContent || el.getAttribute('aria-label') || '').slice(0, 80);
+      const text = norm(el.innerText || el.textContent || '').slice(0, 160);
+      const buttons: BlockingOverlayButton[] = [];
+      for (const btn of Array.from(el.querySelectorAll(btnSel))) {
+        if (!isVis(btn)) continue;
+        const btnText = norm(btn.innerText || btn.textContent || btn.getAttribute('aria-label') || btn.getAttribute('title') || '').slice(0, 40);
+        buttons.push({ text: btnText, selector: cssSel(btn) });
+      }
+      overlays.push({ selector: cssSel(el), title, text, buttons });
+    }
+    return overlays;
+  }).catch(() => []);
 }
 
 function snapshotDiagCursor(state: ControllerDiagState): DiagCursor {
@@ -376,6 +509,8 @@ async function snapshot(state: ControllerDiagState, args: readonly string[]) {
   }
   const interactive = args.includes('-i') || args.includes('--interactive');
   const { fullText, refs: effectiveRefs } = parseAriaSnapshotRefs(tree, { interactive });
+  const blockingOverlays = !rawSelector ? await detectBlockingOverlays(page) : [];
+  const overlayField = blockingOverlays.length > 0 ? { blocking_overlays: blockingOverlays } : {};
   const hasFilter = grep !== undefined || offsetOpt !== undefined || limitOpt !== undefined;
   if (hasFilter) {
     const filtered = filterSnapshotLines(fullText, {
@@ -385,7 +520,7 @@ async function snapshot(state: ControllerDiagState, args: readonly string[]) {
       limit: limitOpt !== undefined ? Number(limitOpt) : null,
     });
     state.lastSnapshot = fullText;
-    return { origin: fromBrowserLoopbackUrl(page.url()), refs: effectiveRefs, ...filtered };
+    return { origin: fromBrowserLoopbackUrl(page.url()), refs: effectiveRefs, ...filtered, ...overlayField };
   }
   const hasSelector = Boolean(rawSelector);
   const forceFull = args.includes('--full') && !hasSelector;
@@ -397,6 +532,7 @@ async function snapshot(state: ControllerDiagState, args: readonly string[]) {
     ...(unchanged
       ? { unchanged }
       : { snapshot: fullText, full: !hasSelector, ...(hasSelector ? { partial: true } : {}) }),
+    ...overlayField,
   };
 }
 

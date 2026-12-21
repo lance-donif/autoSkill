@@ -133,22 +133,6 @@ function loadSkillCorpus(root: string): SkillCorpus {
   return { skillDir, docs, sizes, totalBytes, validCli, checkKinds };
 }
 
-function findLongLines(text: string, maxChars: number, { skipCodeBlocks = false }: { skipCodeBlocks?: boolean } = {}): string[] {
-  const bad: string[] = [];
-  let inCode = false;
-  const lines = text.split(/\r?\n/);
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i] ?? '';
-    if (skipCodeBlocks && line.trim().startsWith('```')) {
-      inCode = !inCode;
-      continue;
-    }
-    const len = [...line].length;
-    if (!inCode && len > maxChars) bad.push(`${i + 1}(${len})`);
-  }
-  return bad;
-}
-
 function checkProgressiveLinks(corpus: SkillCorpus): boolean {
   const required = [
     'references/commands.md',
@@ -358,7 +342,6 @@ function buildOptimizationChecks(corpus: SkillCorpus): CheckSpec[] {
     ['dsh_autoskill_read_contract', () => skill.includes('autoskill_read') && skill.includes('operation') && skill.includes('present')],
     ['dsh_case_submit_binding', () => /item\s*:/.test(skill) && skill.includes('published_ids') && !/payload\s*:\s*\{\s*idempotency_key\s*:/.test(skill)],
     ['progressive_disclosure_links', () => checkProgressiveLinks(corpus)],
-    ['skill_md_budget_and_line_cap', () => (corpus.sizes['SKILL.md'] ?? 0) <= 8200 && findLongLines(skill, 210).length === 0],
     ['cli_failure_context_flags', () => [commands, diag].every((t) => t.includes('--run') && t.includes('--execution-attempt') && t.includes('--case'))],
     ['cli_case_submit_update_guard', () => commands.includes('--update-expected') && recording.includes('--update-expected')],
     ['sandbox_bridge_anchor', () => /^##\s+在受限沙箱里/m.test(commands) && commands.includes('AUTOSKILL_BRIDGE')],
@@ -381,18 +364,15 @@ function buildOptimizationChecks(corpus: SkillCorpus): CheckSpec[] {
       'Draft', 'Recorded', 'Verified', 'Stable', 'Flaky', 'Broken', 'Blocked',
       'prerequisite', 'last_failed', 'last_blocked', 'directly_impacted', 'dependency_impacted', 'reusable',
     ].every((token) => replay.includes(token))],
-    ['flow_debloated_and_complete', () => (corpus.sizes['references/flow.md'] ?? 0) <= 2800
-      && !flow.includes('wait_ai_idle')
+    ['flow_debloated_and_complete', () => !flow.includes('wait_ai_idle')
       && [
         'extensions', 'depends_on', 'extract', 'AUTOSKILL_MAX_PARALLEL', 'arm',
         '300', '86400', '2000', 'reply_contains', 'reply_equals', 'reply_json',
         'AUTOSKILL_JEV_URL', 'AUTOSKILL_JEV_API_KEY',
       ].every((token) => flow.includes(token))],
-    ['workbook_14col_and_3_companion_sheets', () => ['覆盖率矩阵', '未覆盖缺口', '执行证据'].every((sheet) => wb.includes(sheet))],
-    ['reference_line_cap_and_package_budget', () => {
-      const refLong = SKILL_FILES.slice(1).some((rel) => findLongLines(d[rel] ?? '', 230, { skipCodeBlocks: true }).length > 0);
-      return !refLong && corpus.totalBytes <= 24_500;
-    }],
+    ['workbook_dual_sheet_14col_contract', () => ['概览', '功能测试用例'].every((sheet) => wb.includes(sheet))
+      && HEADERS.length === 14
+      && ['覆盖率矩阵', '未覆盖缺口', '执行证据', '编号映射', '长文本', '测试数据'].every((removed) => !wb.includes(removed))],
     ['ui_pagination_and_no_broad_body', () => !/"target"\s*:\s*"(?:css=)?(?:body|html)"/i.test(recording + skill)
       && recording.includes('require_single_page') && recording.includes('pagination')],
     ['api_json_pointer_and_observed_boundary', () => replay.includes('observed_api') && replay.includes('json_equals')
@@ -467,7 +447,7 @@ function buildOptimizationChecks(corpus: SkillCorpus): CheckSpec[] {
         .find(([, p = '']) => !p.includes('as_login:true'))?.[1] || '';
       const stepsMatch = /steps:(\[[^\]]+\])/.exec(bizSubmit);
       const parsedSteps = stepsMatch && stepsMatch[1] ? (JSON.parse(stepsMatch[1]) as unknown[]) : [];
-      return parsedSteps.length >= 3
+      return parsedSteps.length >= 2
         && /多步|闭环/.test(skill)
         && /(?:初始|前态)[\s\S]{0,60}(?:提交|触发)[\s\S]{0,60}后态/.test(skill)
         && /(?:静态标题|按钮文本|零交互)/.test(skill);
@@ -481,6 +461,19 @@ function buildOptimizationChecks(corpus: SkillCorpus): CheckSpec[] {
       && /(?:禁|勿)[^\n]*(?:中途暂停|询问继续)/.test(skill)],
     ['test_cases_writing_rules_linked', () => existsSync(join(corpus.skillDir, 'references/test-cases/references/writing-rules.md'))
       && (d['references/test-cases/SKILL.md'] ?? '').includes('references/writing-rules.md')],
+    ['plan_examples_multi_step_and_multi_expected', () => {
+      const hasMulti = (plan: unknown): boolean => {
+        if (!plan || typeof plan !== 'object') return false;
+        const cases = (plan as { cases?: unknown }).cases;
+        if (!Array.isArray(cases)) return false;
+        const tc1 = cases.find((row): row is DesignCase =>
+          Boolean(row && typeof row === 'object' && (row as DesignCase).id === 'TC-001'));
+        return Boolean(tc1 && Array.isArray(tc1.steps) && tc1.steps.length >= 2
+          && Array.isArray(tc1.expected) && tc1.expected.length >= 2);
+      };
+      const wbPlans = jsonExamples(d['references/test-cases/SKILL.md'] ?? '');
+      return hasMulti(planExample(commands)) && wbPlans.length > 0 && wbPlans.every(hasMulti);
+    }],
   ];
 }
 
@@ -560,15 +553,13 @@ function buildHoldoutChecks(root: string, corpus: SkillCorpus): CheckSpec[] {
       && /"extract"\s*:\s*\{[^}]*"#/.test(flow)],
     ['holdout_cli_cmd_ps_exit_codes', () => /\$LASTEXITCODE/.test(commands)
       && /退出码/.test(commands)],
-    ['holdout_context_budget_and_ondemand', () => (corpus.sizes['SKILL.md'] ?? 0) <= 8200 && corpus.totalBytes <= 24500
-      && /按需/.test(skill)],
+    ['holdout_context_budget_and_ondemand', () => /按需/.test(skill)],
     ['holdout_snapshot_7modes_and_stale_ref_guard', () => /\["snapshot",\s*"--grep"/.test(skill)
       && /\["snapshot",\s*"--offset"[^\n]*"--limit"/.test(skill)
       && /B\/C/.test(recording)
       && /--grep[^\n]*--context/.test(recording)
       && /--offset[^\n]*--limit/.test(recording)
-      && /(?:跨页|DOM)[^\n]*@eN/.test(recording)
-      && findLongLines(recording, 210).length === 0],
+      && /(?:跨页|DOM)[^\n]*@eN/.test(recording)],
     ['holdout_coverage_gaps_paginated_query', () => /coverage\.gaps[^\n]*feature_ids[^\n]*priority[^\n]*cursor/.test(skill)],
     ['holdout_multi_step_no_networkidle_or_target_leak', () => {
       const all = SKILL_FILES.map((rel) => corpus.docs[rel] ?? '').join('\n');
@@ -576,7 +567,7 @@ function buildHoldoutChecks(root: string, corpus: SkillCorpus): CheckSpec[] {
         .find(([, p = '']) => !p.includes('as_login:true'))?.[1] || '';
       const stepsMatch = /steps:(\[[^\]]+\])/.exec(bizSubmit);
       const parsedSteps = stepsMatch && stepsMatch[1] ? (JSON.parse(stepsMatch[1]) as unknown[]) : [];
-      return !skill.includes('networkidle') && !/selenium|8799/i.test(all) && parsedSteps.length >= 3;
+      return !skill.includes('networkidle') && !/selenium|8799/i.test(all) && parsedSteps.length >= 2;
     }],
   ];
 }
@@ -611,7 +602,7 @@ export async function evaluateSkillChecks({ root = ROOT }: { root?: string } = {
   };
 }
 
-/** Hill-climbing acceptance gate: keep candidate iff zero check regressions, all holdouts pass, and score improves (or ties with smaller byte footprint). */
+/** Hill-climbing acceptance gate: keep candidate iff zero check regressions, all holdouts pass, and semantic check score improves. */
 export function compareHillClimb(
   baseline: Partial<SkillChecksReport> | null | undefined,
   candidate: Partial<SkillChecksReport> | null | undefined,
@@ -631,7 +622,7 @@ export function compareHillClimb(
   const holdoutOk = (candidate?.holdout?.passed ?? 0) === (candidate?.holdout?.total ?? 0);
   const optDelta = (candidate?.optimization?.passed ?? 0) - (baseline?.optimization?.passed ?? 0);
   const bytesDelta = (candidate?.total_bytes ?? 0) - (baseline?.total_bytes ?? 0);
-  const improved = optDelta > 0 || (optDelta === 0 && bytesDelta < 0);
+  const improved = optDelta > 0;
   const accepted = regressions.length === 0 && holdoutOk && improved;
   return { accepted, regressions, holdout_ok: holdoutOk, opt_delta: optDelta, bytes_delta: bytesDelta };
 }

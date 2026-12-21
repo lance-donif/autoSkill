@@ -9,6 +9,7 @@ import * as dataRefs from '../data-refs.mts';
 import * as database from '../database.mts';
 import * as executionInputs from '../execution-inputs.mts';
 import { withProjectLock } from '../locking.mts';
+import type { PageGuardApplied } from '../page-guards.mts';
 import * as paths from '../paths.mts';
 import * as observedTestIds from '../observed-testids.mts';
 import * as projects from '../projects.mts';
@@ -28,7 +29,7 @@ import * as capture from './capture.mts';
 import * as compiler from './compile.mts';
 import { AttachedPage } from './context.mts';
 import * as networkEvidence from './network-evidence.mts';
-import { fitWindow, settlePostLoginModals } from './session-actions.mts';
+import { applyRecorderPageGuards, detectRecorderReloginGuard, fitWindow } from './session-actions.mts';
 import { PageProbe } from './session-locators.mts';
 import { compactReplaySteps } from './session-primitives.mts';
 export { compactReplaySteps };
@@ -435,6 +436,18 @@ export async function start(
   }
   const notes: string[] = [];
   await handlePreviousRecordingOnStart(projectId, { planCase, asLogin, isExplore }, notes);
+  if (
+    planAtStart
+    && planAtStart.project === projectId
+    && Array.isArray(planAtStart.cases)
+    && planAtStart.cases.length > 0
+    && !planCase
+    && !asLogin
+  ) {
+    notes.push(
+      `当前会话已冻结 ${planAtStart.cases.length} 条设计用例，本次未传 --plan 的录制不可保存入库；正式执行请直接运行 record start ${projectId} --plan ${planAtStart.cases[0]?.id ?? '<TC-编号>'}`,
+    );
+  }
 
   const info = projects.get(projectId) as JsonRecord;
   const config = projects.config(projectId) as ProjectConfig;
@@ -511,13 +524,20 @@ export async function start(
   ir.set_rand(rec.rand);
   ir.set_variables(rec.builtins);
   let page = await openRecording(rec, config, startUrl, stateFile);
-  if (reusedSavedLogin && !stages.length && page.password && managedLogin) {
-    await capture.stop(rec.network_capture as CaptureHandleLike);
-    rec.network_capture = null;
-    rec.start_url = relative(startUrl, config.base_url);
-    stateFile = await runManagedLogin(projectId, managedLogin, config, runnerMod);
-    page = await openRecording(rec, config, startUrl, stateFile);
-    note = `已保存登录态已失效，已用登录用例 ${managedLogin} 重新自动登录`;
+  const guardsApplied: PageGuardApplied[] = [];
+  if (reusedSavedLogin && !stages.length && managedLogin) {
+    const reloginGuard = detectRecorderReloginGuard(config, page.url);
+    if (page.password || reloginGuard) {
+      if (reloginGuard) guardsApplied.push(reloginGuard);
+      await capture.stop(rec.network_capture as CaptureHandleLike);
+      rec.network_capture = null;
+      rec.start_url = relative(startUrl, config.base_url);
+      stateFile = await runManagedLogin(projectId, managedLogin, config, runnerMod);
+      page = await openRecording(rec, config, startUrl, stateFile);
+      note = reloginGuard
+        ? `命中重登守卫「${reloginGuard.label}」，已用登录用例 ${managedLogin} 重新自动登录`
+        : `已保存登录态已失效，已用登录用例 ${managedLogin} 重新自动登录`;
+    }
   }
   if (stages.length) {
     rec.setup_status = 'ready';
@@ -525,12 +545,25 @@ export async function start(
   }
   await observeTabs(rec);
   if (rec.approved_entry) checkPageScope(rec, readCurrentBrowserUrl());
-  if ((usedLogin || stages.length) && !asLogin) {
-    await settlePostLoginModals();
-  }
+  const allowGenericNotice = Boolean((usedLogin || stages.length) && !asLogin);
+  const openGuards = await applyRecorderPageGuards(config, {
+    includeGenericNotice: allowGenericNotice,
+    phase: 'on_open',
+    url: page.url,
+  });
+  if (openGuards.length) guardsApplied.push(...openGuards);
+  Reflect.deleteProperty(rec, 'last_blocking_overlays');
   let tree = await settledSnapshot(rec);
-  if ((usedLogin || stages.length) && !asLogin && /\[occluded:[^\]]*(?:shade|layer|modal|dialog|overlay|mask)/i.test(tree)) {
-    if ((await settlePostLoginModals()) > 0) tree = await snapshot(rec);
+  if (/\[occluded:[^\]]*(?:shade|layer|modal|dialog|overlay|mask)/i.test(tree)) {
+    const occGuards = await applyRecorderPageGuards(config, {
+      includeGenericNotice: allowGenericNotice,
+      phase: 'on_occluded',
+      url: page.url,
+    });
+    if (occGuards.length > 0) {
+      guardsApplied.push(...occGuards);
+      tree = await snapshot(rec);
+    }
   }
   saveRec(rec);
   page = { ...page, ...pageState() };
@@ -546,6 +579,10 @@ export async function start(
         design_hash: rec.design_hash,
       },
     } : {}),
+    ...(guardsApplied.length ? { guards_applied: guardsApplied } : {}),
+    ...(Array.isArray(rec.last_blocking_overlays) && rec.last_blocking_overlays.length
+      ? { blocking_overlays: rec.last_blocking_overlays }
+      : {}),
     ...identity(rec), ...setupSummary(rec),
   };
   annotateStartResult(result, page, rec, config, stages, startUrl, asLogin, usedLogin, notes);
