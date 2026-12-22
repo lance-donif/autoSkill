@@ -345,7 +345,9 @@ export function estimateTokens(text: string): number {
   for (const ch of text) {
     const cp = ch.codePointAt(0) ?? 0;
     if (cp <= 0x7f) ascii += 1;
-    else nonAscii += 1;
+    else {
+      nonAscii += 1;
+    }
   }
   return (ascii > 0 ? Math.ceil(ascii / 4) : 0) + (nonAscii > 0 ? Math.ceil(nonAscii / 1.5) : 0);
 }
@@ -986,7 +988,9 @@ export function summarizeTelemetry(
     const opKey = `${ev.tool}:${ev.operation}`;
     const list = opOutputBytes[opKey];
     if (list) list.push(ev.output_bytes);
-    else opOutputBytes[opKey] = [ev.output_bytes];
+    else {
+      opOutputBytes[opKey] = [ev.output_bytes];
+    }
 
     const r = ev.round !== null && Number.isFinite(ev.round) ? ev.round : 0;
     const bucket = roundMap.get(r) ?? { calls: 0, input: 0, output: 0, cum: 0, hostTokens: null };

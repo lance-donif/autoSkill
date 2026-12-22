@@ -87,8 +87,8 @@ function enumerateDecisionRows(): StartDecisionInput[] {
   return rows;
 }
 
-describe('R1 Autonomous-Start Decision Table & Shipped Guidance Contracts', () => {
-  it('satisfies totality, mutual exclusion, auto-start, zero-info-only ask, and mid-run non-pause over all 2^7 boolean states', () => {
+void describe('R1 Autonomous-Start Decision Table & Shipped Guidance Contracts', () => {
+  void it('satisfies totality, mutual exclusion, auto-start, zero-info-only ask, and mid-run non-pause over all 2^7 boolean states', () => {
     const rows = enumerateDecisionRows();
     assert.ok(rows.length === 192, `Expected 192 reachable boolean states (64 closed + 128 open), got ${rows.length}`);
 
@@ -134,7 +134,7 @@ describe('R1 Autonomous-Start Decision Table & Shipped Guidance Contracts', () =
     }
   });
 
-  it('rejects short/placeholder out-of-scope reasons and requires >=6 non-whitespace chars to exit blocked state', () => {
+  void it('rejects short/placeholder out-of-scope reasons and requires >=6 non-whitespace chars to exit blocked state', () => {
     const invalidReasons: readonly string[] = ['', '   ', 'N/A', '跳过', '暂时不做', 'skip', 'todo', 'tbd'];
     for (const reason of invalidReasons) {
       assert.equal(
@@ -158,7 +158,7 @@ describe('R1 Autonomous-Start Decision Table & Shipped Guidance Contracts', () =
     }
   });
 
-  it('verifies shipped SKILL.md and host-guidance.mts satisfy R1 auto-start rules and audit-skill-checks gates', async () => {
+  void it('verifies shipped SKILL.md and host-guidance.mts satisfy R1 auto-start rules and audit-skill-checks gates', async () => {
     const skillMd = readFileSync(join(REPO_ROOT, 'skills', 'autoskill', 'SKILL.md'), 'utf8');
     const guidance = String(hostGuidance ?? '');
 

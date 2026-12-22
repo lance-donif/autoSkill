@@ -1,4 +1,5 @@
 // Read receipt-bound failures and validate complete host diagnoses without executing work.
+import { textOrEmpty } from './core/text.mts';
 import { existsSync, readdirSync } from 'node:fs';
 import { basename, extname, join, posix, resolve } from 'node:path';
 import { resolve as resolveDataRef } from './data-refs.mts';
@@ -305,7 +306,7 @@ function collectArtifacts(receipt: ReceiptRecord, root = workspace()): [Artifact
       sha256: artifact.sha256 ?? null,
     };
     try {
-      const rel = String(artifact.path ?? '');
+      const rel = textOrEmpty(artifact.path);
       const parts = rel.split('/');
       if (!rel || rel.startsWith('/') || parts.includes('..') || parts.some((p) => !p)) {
         throw new Error('附件引用不是运行目录内的相对路径');
@@ -524,7 +525,9 @@ function runTargets(projectId: string, summary: RunSummary, root = workspace()):
       targets.push(...receiptTargets(receipt));
     } catch (err) {
       if (err instanceof state.WorkflowError) targets.push(gapTarget(runId, ref.case_id, ref, run.input_hash));
-      else throw err;
+      else {
+        throw err;
+      }
     }
   }
   for (const ref of missing) {
@@ -548,7 +551,7 @@ function getOperation(projectId: string, operationId: string, root = workspace()
     if (operation.observation !== null && operation.observation !== undefined) parseObject(operation.observation);
     if (operation.kind === 'execute') {
       const item = one('SELECT * FROM workflow_items WHERE id = ?', [operation.item_id], root) as Record<string, unknown> | null;
-      const run = getRun(projectId, String(payload.run_id ?? ''), root);
+      const run = getRun(projectId, textOrEmpty(payload.run_id), root);
       if (
         item?.phase !== 'execute'
         || item.workflow_id !== operation.workflow_id

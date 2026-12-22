@@ -115,7 +115,9 @@ function parseArgs(argv: string[]): { output: string } {
   let output: string | null = null;
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--output') output = resolve(argv[++i] ?? '');
-    else throw new Error(`未知参数：${String(argv[i])}`);
+    else {
+      throw new Error(`未知参数：${String(argv[i])}`);
+    }
   }
   if (!output) throw new Error('必须指定 --output <zip路径>');
   return { output };

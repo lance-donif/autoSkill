@@ -97,8 +97,8 @@ const ALL_MODELED_EDGES = Object.freeze([
 
 const HOST_FILE = 'tests/mbt/mock-platform-concurrency.host.mts';
 
-describe('Layer 3 Tear MBT — Multi-Agent Account Lease Concurrency, 9-State Gate, Idempotent Submit & Compaction Recovery', () => {
-  it('passes 45 randomized traces, achieves 100% modeled transition edge coverage, and passes --twice deterministic check', () => {
+void describe('Layer 3 Tear MBT — Multi-Agent Account Lease Concurrency, 9-State Gate, Idempotent Submit & Compaction Recovery', () => {
+  void it('passes 45 randomized traces, achieves 100% modeled transition edge coverage, and passes --twice deterministic check', () => {
     const covDir = mkdtempSync(join(tmpdir(), 'autoskill-mbt-cov-'));
     const covFile = join(covDir, 'edges.log');
     try {
@@ -131,7 +131,7 @@ describe('Layer 3 Tear MBT — Multi-Agent Account Lease Concurrency, 9-State Ga
     }
   });
 
-  it('catches default --plant-bug (double-account-lease), replays --twice deterministically, and passes --fixed', () => {
+  void it('catches default --plant-bug (double-account-lease), replays --twice deterministically, and passes --fixed', () => {
     const buggy = runTearHost(HOST_FILE, { runs: 40, plantBug: true });
     const buggyReport = buggy.report as TearReport | null;
     assert.equal(buggy.status, 1, 'Expected planted double-account-lease bug to be caught by Tear');
@@ -160,7 +160,7 @@ describe('Layer 3 Tear MBT — Multi-Agent Account Lease Concurrency, 9-State Ga
     assert.equal(fixedReport?.status, 'pass');
   });
 
-  it('catches named --bug-name duplicate-submit-on-retry, replays --twice deterministically, and passes --fixed', () => {
+  void it('catches named --bug-name duplicate-submit-on-retry, replays --twice deterministically, and passes --fixed', () => {
     const buggy = runTearHostWithBugName(HOST_FILE, 'duplicate-submit-on-retry', { runs: 40 });
     assert.equal(buggy.status, 1, 'Expected planted duplicate-submit-on-retry bug to be caught by Tear');
     assert.equal(buggy.report?.failure?.kind?.name, 'idempotent-case-submit-invariant');

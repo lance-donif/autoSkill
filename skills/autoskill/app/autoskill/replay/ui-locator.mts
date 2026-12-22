@@ -1,4 +1,5 @@
 // Locator resolution, semantic fallback derivation, and shared strict types for UI replay.
+import { textOrEmpty } from '../core/text.mts';
 import { sleepMs } from '../core/async.mts';
 import {
   ASSERTION,
@@ -331,7 +332,7 @@ export interface FlowOptions {
 }
 
 export function stepErrorCategory(error: unknown): string {
-  return String((error as { category?: unknown } | null | undefined)?.category ?? '');
+  return textOrEmpty((error as { category?: unknown } | null | undefined)?.category);
 }
 
 export function _require_resolved<T>(value: T): T {
@@ -355,7 +356,7 @@ export function _recorded_field(candidates: readonly UiLocator[]): [UiLocator, U
   if (candidates.length < 3 || !first || !xpath || first.by !== 'label' || xpath.by !== 'xpath') {
     return null;
   }
-  const xpathVal = String(xpath.value ?? '');
+  const xpathVal = textOrEmpty(xpath.value);
   if (!(xpathVal.startsWith('.//*[@id=') || xpathVal.startsWith('.//*[@data-testid=')
     || (xpath.fragile && xpathVal.includes('local-name()')))) {
     return null;
@@ -365,7 +366,7 @@ export function _recorded_field(candidates: readonly UiLocator[]): [UiLocator, U
   if (!role || !css) return null;
   const guarded: UiLocator = { ...role, unique: true };
   Reflect.deleteProperty(guarded, 'nth');
-  const cssVal = String(css.value ?? '');
+  const cssVal = textOrEmpty(css.value);
   if (!css.nth && cssVal.startsWith('#') && !cssVal.includes(' > ')) {
     guarded.anchor = { by: 'css', value: cssVal };
   }
@@ -573,7 +574,7 @@ export function parseTargetLocator(spec: unknown, context: unknown[] | null = nu
     if (Array.isArray(context) && context.length && !loc.context) loc.context = context;
     return loc;
   }
-  const specStr = String(spec ?? '');
+  const specStr = textOrEmpty(spec);
   const raw = specStr.trim();
   const withCtx = (loc: UiLocator): UiLocator => (Array.isArray(context) && context.length ? { ...loc, context } : loc);
   const eqIdx = raw.indexOf('=');
@@ -612,7 +613,7 @@ export function toTargetLocators(target: unknown, context: unknown[] | null = nu
 }
 
 export function _same(expected: unknown, actual: unknown): boolean {
-  const norm = (val: unknown): string => String(val ?? '').trim().split(/\s+/).filter(Boolean).join(' ');
+  const norm = (val: unknown): string => textOrEmpty(val).trim().split(/\s+/).filter(Boolean).join(' ');
   return norm(expected) === norm(actual);
 }
 

@@ -1,4 +1,5 @@
 // Project Markdown files and their disposable SQLite search index.
+import { textOrEmpty } from './core/text.mts';
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { extname, join, posix, relative } from 'node:path';
 import * as dataRefs from './data-refs.mts';
@@ -270,7 +271,7 @@ export function buildToc(projectId: string, file: string | null = null) {
 
 export function readSection(projectId: string, file: string, sectionIdOrHeading: unknown) {
   const normalized = relativePath(String(file).startsWith('knowledge/') ? String(file).slice('knowledge/'.length) : String(file));
-  const target = String(sectionIdOrHeading ?? '').trim();
+  const target = textOrEmpty(sectionIdOrHeading).trim();
   if (!target) throw new Error('请提供章节标识或标题');
   return withProjectLock(projectId, () => {
     const { docsByPath } = loadProjectIndex(projectId);
@@ -305,7 +306,7 @@ export function readSection(projectId: string, file: string, sectionIdOrHeading:
 }
 
 export function search(projectId: string, query: unknown, { limit = 50 }: { limit?: number } = {}) {
-  const q = String(query ?? '').trim();
+  const q = textOrEmpty(query).trim();
   const length = Array.from(q).length;
   if (!length || length > 500 || q.includes('\0')) {
     throw new Error('请输入 1 到 500 个字符的知识关键词');
@@ -343,9 +344,9 @@ function normalizeHint(hint: unknown): RegressionHint {
     throw new Error('请提供有效的回归提示对象');
   }
   const rec = hint as Record<string, unknown>;
-  const feature = String(rec.feature ?? '').trim();
-  const route = String(rec.route ?? '').trim();
-  const moduleName = String(rec.module ?? '').trim();
+  const feature = textOrEmpty(rec.feature).trim();
+  const route = textOrEmpty(rec.route).trim();
+  const moduleName = textOrEmpty(rec.module).trim();
   if (!feature && !route && !moduleName) {
     throw new Error('回归提示至少需要包含 feature、route 或 module 之一');
   }
@@ -358,7 +359,7 @@ function normalizeHint(hint: unknown): RegressionHint {
     case_ids: normalizeStringList(rec.case_ids),
     replay_mode: String(rec.replay_mode ?? 'direct_replay').trim() || 'direct_replay',
     status: String(rec.status ?? 'verified').trim() || 'verified',
-    summary: String(rec.summary ?? '').trim(),
+    summary: textOrEmpty(rec.summary).trim(),
     tags: normalizeStringList(rec.tags),
     verified_at: String(rec.verified_at ?? new Date().toISOString()).trim(),
   };
@@ -433,19 +434,19 @@ export async function recordRegressionHint(
 }
 
 function matchesHintFilter(entry: RegressionHint, filters: RegressionHintFilters): boolean {
-  const feature = String(filters.feature ?? '').trim().toLowerCase();
+  const feature = textOrEmpty(filters.feature).trim().toLowerCase();
   if (feature && entry.feature.toLowerCase() !== feature) return false;
-  const moduleName = String(filters.module ?? '').trim().toLowerCase();
+  const moduleName = textOrEmpty(filters.module).trim().toLowerCase();
   if (moduleName && entry.module.toLowerCase() !== moduleName) return false;
-  const route = String(filters.route ?? '').trim().toLowerCase();
+  const route = textOrEmpty(filters.route).trim().toLowerCase();
   if (route && entry.route.toLowerCase() !== route) return false;
-  const status = String(filters.status ?? '').trim().toLowerCase();
+  const status = textOrEmpty(filters.status).trim().toLowerCase();
   if (status && entry.status.toLowerCase() !== status) return false;
-  const replayMode = String(filters.replay_mode ?? '').trim().toLowerCase();
+  const replayMode = textOrEmpty(filters.replay_mode).trim().toLowerCase();
   if (replayMode && entry.replay_mode.toLowerCase() !== replayMode) return false;
-  const caseId = String(filters.case_id ?? '').trim();
+  const caseId = textOrEmpty(filters.case_id).trim();
   if (caseId && !entry.case_ids.includes(caseId)) return false;
-  const query = String(filters.query ?? '').trim().toLowerCase();
+  const query = textOrEmpty(filters.query).trim().toLowerCase();
   if (query) {
     const haystack = [
       entry.key,

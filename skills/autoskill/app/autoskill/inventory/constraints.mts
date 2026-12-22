@@ -1,5 +1,6 @@
 // Extract, normalize, unwrap, and merge HTML/ARIA/framework field constraints with explicit provenance.
 // Preserves 0 and false as valid known values while never fabricating missing bounds or file attributes.
+import { textOrEmpty } from '../core/text.mts';
 import { isRecord } from '../files.mts';
 
 export const UNKNOWN_BOUND = 'unknown';
@@ -325,8 +326,8 @@ function normalizeOptionEntry(item: unknown): ControlOptionEntry | null {
   }
   if (isRecord(item)) {
     const rec = item as Record<string, unknown>;
-    const val = String(rec.value ?? rec.label ?? '').trim();
-    const label = String(rec.label ?? rec.text ?? rec.value ?? '').trim();
+    const val = textOrEmpty(rec.value ?? rec.label).trim();
+    const label = textOrEmpty(rec.label ?? rec.text ?? rec.value).trim();
     return val || label ? { value: val, label: label || val } : null;
   }
   return null;
@@ -615,7 +616,7 @@ export function isMultiselectControl(
   attrs: Record<string, unknown> | null = null,
 ): boolean {
   const resolvedAttrs = attrs ?? (isRecord(control.attributes) ? (control.attributes as Record<string, unknown>) : null);
-  const ariaMulti = String(control['aria-multiselectable'] ?? resolvedAttrs?.['aria-multiselectable'] ?? '').trim().toLowerCase();
+  const ariaMulti = textOrEmpty(control['aria-multiselectable'] ?? resolvedAttrs?.['aria-multiselectable']).trim().toLowerCase();
   if (ariaMulti === 'true') return true;
   const isMultiFlag = control.multiple === true || clean.multiple === true || resolvedAttrs?.multiple === true || resolvedAttrs?.multiple === '';
   return (tag === 'select' || role === 'listbox' || role === 'combobox') && isMultiFlag;

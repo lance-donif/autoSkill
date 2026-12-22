@@ -1,4 +1,5 @@
 // Compile a finished recording into one UI case and the API cases behind it.
+import { textOrEmpty } from '../core/text.mts';
 import * as builder from '../builder.mts';
 import * as candidatePublication from '../candidate-publication.mts';
 import * as executionInputs from '../execution-inputs.mts';
@@ -881,7 +882,7 @@ export function build(
 
   const compiler = new Compiler(projectId, rec, state, loginUi);
   const base = projects.config(projectId).base_url;
-  const [capturedRaw, notes] = harlib.entries(har, String(base ?? ''));
+  const [capturedRaw, notes] = harlib.entries(har, textOrEmpty(base));
   const captured = capturedRaw as unknown as HarEntryLike[];
   compiler.notes.push(...notes);
   const existing = new Map(

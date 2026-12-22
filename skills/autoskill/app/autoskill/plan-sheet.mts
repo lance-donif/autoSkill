@@ -1,4 +1,5 @@
 // Workbook I/O, folder scoping, locking, source metadata, and project plan folder resolution.
+import { textOrEmpty } from './core/text.mts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { chmodSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
@@ -111,7 +112,7 @@ export function _open(root: string = workspace()): [WorkbookLike, WorksheetLike,
   );
   const columns: PlanColumns = {};
   for (const cell of sheet.row(1)) {
-    const text = String(cell.value ?? '').trim();
+    const text = textOrEmpty(cell.value).trim();
     const key = labels.get(text) ?? ALIASES[text];
     if (key && !(key in columns)) columns[key] = cell.column;
   }
@@ -162,7 +163,7 @@ export function _rows(sheet: WorksheetLike, columns: PlanColumns): Array<[number
     if (sheet.cell(number, idCol).value) {
       const row: JsonRecord = {};
       for (const [key, column] of Object.entries(columns)) {
-        row[key] = String(sheet.cell(number, column).value ?? '');
+        row[key] = textOrEmpty(sheet.cell(number, column).value);
       }
       const status = String(row.status || '');
       if (!STATUS_VALUES.has(status)) {
@@ -225,7 +226,7 @@ export function sheetProjects(projectId: string | null, root: string = workspace
     const [book, sheet, columns] = _open(root);
     try {
       if (book.has('信息')) {
-        const infoPid = String(book.getSheet('信息').cell(1, 2).value ?? '');
+        const infoPid = textOrEmpty(book.getSheet('信息').cell(1, 2).value);
         if (infoPid) identities.add(infoPid);
       }
       for (const [, row] of _rows(sheet, columns)) {
@@ -391,7 +392,7 @@ export function readPreviousRows(
     const [book, sheet, columns] = _open(root);
     try {
       const meta = book.has('信息') ? book.getSheet('信息') : null;
-      const sheetProject = meta ? String(meta.cell(1, 2).value ?? '') : '';
+      const sheetProject = meta ? textOrEmpty(meta.cell(1, 2).value) : '';
       if (sheetProject && sheetProject !== projectId) return {};
       return Object.fromEntries(_rows(sheet, columns).map(([, row]) => [row.id, row]));
     } finally {
@@ -581,7 +582,7 @@ export function resolveSessionPlanFolder(
       const [book] = _open(root);
       try {
         const meta = book.has('信息') ? book.getSheet('信息') : null;
-        const metaProj = meta ? String(meta.cell(1, 2).value ?? '').trim() : '';
+        const metaProj = meta ? textOrEmpty(meta.cell(1, 2).value).trim() : '';
         projectOk = !metaProj || metaProj === projectId;
       } finally {
         book.close();
@@ -623,7 +624,7 @@ export function resolveProjectPlanFolder(
       const [book] = _open(root);
       try {
         const meta = book.has('信息') ? book.getSheet('信息') : null;
-        const metaProj = meta ? String(meta.cell(1, 2).value ?? '').trim() : '';
+        const metaProj = meta ? textOrEmpty(meta.cell(1, 2).value).trim() : '';
         projectOk = !metaProj || metaProj === projectId;
       } finally {
         book.close();

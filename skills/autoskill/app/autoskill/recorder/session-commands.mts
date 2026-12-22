@@ -238,7 +238,9 @@ export async function browser(
       snapOpts = { interactive: true, delta: true };
       args.shift();
     }
-    else break;
+    else {
+      break;
+    }
   }
   if (!args.length) throw new RecordError('缺少浏览器命令，例如：autoskill browser click @e3');
   const config = projects.config(rec.project_id) as ProjectConfig;

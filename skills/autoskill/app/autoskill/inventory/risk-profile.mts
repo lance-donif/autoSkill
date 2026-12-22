@@ -1,13 +1,14 @@
 // Derive page-level risk profile (risk_level, risk_tags, required_obligations, recommended_case_budget)
 // from DOM structure & risk signals during inventory.scan.
 // Downstream consumers (design/branch-quota.mjs and testing/qa-depth-audit.mjs) read this unified profile.
+import { textOrEmpty } from '../core/text.mts';
 import { uniqueStrings } from './shared.mts';
 
 const NEGATIVE_CATEGORIES = new Set(['negative', 'boundary', 'cancel_branch', 'disabled_state']);
 
 export interface RiskObligation {
   tag: string;
-  priority: 'P0' | 'P1' | string;
+  priority: string;
   category: string;
   obligation: string;
   targets?: string[];
@@ -100,7 +101,7 @@ export interface ScannedPageRiskSummaryInput {
 }
 
 function cleanStr(value: unknown): string {
-  return String(value ?? '').replace(/\s+/g, ' ').trim();
+  return textOrEmpty(value).replace(/\s+/g, ' ').trim();
 }
 
 function formatReadableTarget(raw: unknown): string {
@@ -155,7 +156,7 @@ function pushObligation(
     targets = [],
   }: {
     tag: string;
-    priority: 'P0' | 'P1' | string;
+    priority: string;
     category: string;
     obligation: string;
     targets?: string[];

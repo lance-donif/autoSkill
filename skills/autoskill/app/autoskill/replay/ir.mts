@@ -1,3 +1,4 @@
+import { textOrEmpty } from '../core/text.mts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
@@ -470,7 +471,7 @@ export function describe(step: UnknownRecord): string {
   const [target] = locators(step);
   const where = target ? describe_locator(target) : '';
   if (Object.hasOwn(step, 'action')) return describeActionStep(step, where);
-  const op = String(get(step, 'assertion') ?? '');
+  const op = textOrEmpty(get(step, 'assertion'));
   const text = display(get(ASSERTION_NAMES, op, op));
   if (['visible', 'hidden', 'enabled', 'disabled', 'appears', 'disappears'].includes(op)) {
     const label = where || display(get(step, 'text', get(step, 'expected', '')));
@@ -542,7 +543,7 @@ function checkContext(context: unknown, where: string): void {
 const SENSITIVE_UPLOAD_PATTERN = /(^|[\\/])(\.ssh|\.aws|\.gnupg|\.env(\..*)?|id_rsa|id_ed25519|secrets\.json|shadow|passwd)([\\/]|$)|[\\/]opt[\\/]antigravity[\\/]tokens([\\/]|$)/i;
 
 export function is_safe_upload_path(filePath: unknown): boolean {
-  const raw = String(filePath ?? '').trim();
+  const raw = textOrEmpty(filePath).trim();
   if (!raw || raw.includes('\0')) return false;
   return !SENSITIVE_UPLOAD_PATTERN.test(raw);
 }
@@ -882,7 +883,9 @@ export function validate(automation: unknown): void {
   for (const [index, step] of actions.entries()) {
     const where = `第 ${index + 1} 步`;
     if (isObject(step) && Object.hasOwn(step, 'assertion')) checkStep(step, ASSERTIONS as unknown as StepTable, 'assertion', where);
-    else checkStep(step, ACTIONS as unknown as StepTable, 'action', where);
+    else {
+      checkStep(step, ACTIONS as unknown as StepTable, 'action', where);
+    }
   }
   for (const [index, step] of assertions.entries()) {
     checkStep(step, ASSERTIONS as unknown as StepTable, 'assertion', `第 ${index + 1} 条断言`);
@@ -1176,7 +1179,7 @@ function ipv6Words(host: string): number[] {
 export function ignore_https_errors(config: UnknownRecord, url: string | null = null): boolean {
   const explicit = get(config, 'ignore_https_errors');
   if (explicit != null) return truthy(explicit);
-  const { scheme, authority } = splitUrl(url || String(config.base_url ?? ''));
+  const { scheme, authority } = splitUrl(url || textOrEmpty(config.base_url));
   const host = hostDetails(authority).hostname.replace(/\.+$/, '').toLowerCase();
   if (scheme !== 'https' || !host) return false;
   const version = ipVersion(host);

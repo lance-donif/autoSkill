@@ -3,6 +3,7 @@
 // empty case documentation steps, boilerplate expected text, start_url/self-echo assertions,
 // and tautological static-heading / button-label assertions.
 
+import { textOrEmpty } from '../core/text.mts';
 import { functionalExpected, functionalSteps, MISSING_STEPS } from '../case-document.mts';
 import { isRecord } from '../files.mts';
 import { getPageInventoryProfile } from '../inventory/batch-scanner.mts';
@@ -87,7 +88,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function cleanText(value: unknown): string {
-  return String(value ?? '').replace(/\s+/g, ' ').trim();
+  return textOrEmpty(value).replace(/\s+/g, ' ').trim();
 }
 
 function normLower(value: unknown): string {
@@ -169,7 +170,7 @@ function collectCaseActionsAndAssertions(automation: Record<string, unknown>): C
 }
 
 function extractExpectedLines(rawExpected: unknown): string[] {
-  return String(rawExpected ?? '')
+  return textOrEmpty(rawExpected)
     .split(/\r?\n/)
     .map((line) => line.trim().replace(/^\d+[.、)）]\s*/, '').replace(/[。.;；!！]+$/, '').trim())
     .filter(Boolean);

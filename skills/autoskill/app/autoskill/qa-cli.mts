@@ -1,4 +1,5 @@
 // High-level semantic QA CLI facade hiding low-level Playwright syntax while enforcing design-before-execution.
+import { textOrEmpty } from './core/text.mts';
 import * as browserConfig from './browser-config.mts';
 import * as projects from './projects.mts';
 import * as agent from './recorder/agent.mts';
@@ -87,7 +88,7 @@ function errorFields(error: unknown): { message: string; code: string } {
 }
 
 export function _normalize_target(raw: unknown): string {
-  const val = String(raw ?? '').trim();
+  const val = textOrEmpty(raw).trim();
   if (!val) throw new session.RecordError('目标不能为空');
   if (/^[@#./[]/.test(val) || val.includes('=') || BARE_TAGS.has(val.toLowerCase())) return val;
   return [...val].some((ch) => ch.charCodeAt(0) > 127) || val.includes(' ') ? `text=${val}` : val;
@@ -108,7 +109,7 @@ async function qaCall<T>(fn: () => Promise<T> | T): Promise<T> {
 }
 
 function isWholePageTarget(selector: unknown): boolean {
-  const trimmed = String(selector ?? '').trim().toLowerCase();
+  const trimmed = textOrEmpty(selector).trim().toLowerCase();
   const unprefixed = trimmed.startsWith('css=') ? trimmed.slice(4).trim() : trimmed;
   if (/^(?:html\s*(?:>\s*)?)?body$|^html$/.test(unprefixed)) return true;
   if (trimmed.startsWith('xpath=')) {
@@ -201,7 +202,7 @@ function extractBatchStepOp(step: unknown): string {
   if (Array.isArray(step)) return String(step[0] ?? '').trim().toLowerCase();
   if (step && typeof step === 'object') {
     const rec = step as Record<string, unknown>;
-    return String(rec.op ?? rec.action ?? rec.command ?? '').trim().toLowerCase();
+    return textOrEmpty(rec.op ?? rec.action ?? rec.command).trim().toLowerCase();
   }
   return '';
 }

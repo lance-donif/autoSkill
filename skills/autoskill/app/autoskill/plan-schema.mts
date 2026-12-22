@@ -1,4 +1,5 @@
 // Schema constants, shared types, and pure normalization/merge helpers for plan sheets.
+import { textOrEmpty } from './core/text.mts';
 import { resolve } from 'node:path';
 import { normalizeRoutePath } from './core/url.mts';
 import * as executionInputs from './execution-inputs.mts';
@@ -397,7 +398,7 @@ export function normalizePriority(value: unknown): string {
 }
 
 export function splitReplayRef(value: unknown): [string, string, string] {
-  const text = String(value ?? '').trim();
+  const text = textOrEmpty(value).trim();
   const slash = text.indexOf('/');
   return slash === -1 ? [text, '', text] : [text.slice(0, slash), text.slice(slash + 1), text.slice(slash + 1)];
 }
@@ -406,7 +407,7 @@ export function _source_hash(row: unknown): string {
   const rec = isPlainRecord(row) ? row : {};
   const picked: Record<string, string> = {};
   for (const [key] of COLUMNS.slice(0, 8)) {
-    picked[key] = String(rec[key] ?? '');
+    picked[key] = textOrEmpty(rec[key]);
   }
   return String(executionInputs.contentHash(picked));
 }
@@ -499,7 +500,7 @@ export function deliveryNextMessage(report: unknown): string {
   const recovery = rec.code === 'delivery_conflict'
     ? '保留手工修改的 Excel，按回执核对 report_artifacts 中的冻结原件，处理文件冲突后'
     : '请先按回执中的错误修复导出条件，再';
-  return `首份正式 14 列 Excel 尚待交付。${recovery}执行 autoskill task-report ${String(rec.report_id ?? '')} --retry，`
+  return `首份正式 14 列 Excel 尚待交付。${recovery}执行 autoskill task-report ${textOrEmpty(rec.report_id)} --retry，`
     + '从原任务快照恢复文件。回执为 ready 后核对 SHA-256 并交付初版，再继续执行本任务。';
 }
 
@@ -606,7 +607,7 @@ export function normalizeOutOfScopeItems(list: unknown): OutOfScopeItem[] {
     if (typeof item === 'string' && item.trim()) {
       out.push({ target: item.trim(), reason: '未说明原因' });
     } else if (isPlainRecord(item)) {
-      const target = String(item.target ?? item.name ?? item.id ?? '').trim();
+      const target = textOrEmpty(item.target ?? item.name ?? item.id).trim();
       if (target) {
         out.push({ target, reason: String(item.reason || '未说明原因').trim() || '未说明原因' });
       }

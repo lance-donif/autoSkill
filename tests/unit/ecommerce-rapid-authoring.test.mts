@@ -102,7 +102,7 @@ function makeDraftFixture(overrides: Partial<Draft> = {}): Draft {
   };
 }
 
-test('syncExposedRefs & validateActionRef: 电商多页面切换与重渲染漂移抛出对应 stale_ref', () => {
+void test('syncExposedRefs & validateActionRef: 电商多页面切换与重渲染漂移抛出对应 stale_ref', () => {
   const homeUrl = 'https://shop.example.com/';
   const detailUrl = 'https://shop.example.com/product/sku-1001';
   const payIframeUrl = 'https://pay.example.com/checkout/frame';
@@ -218,7 +218,7 @@ test('syncExposedRefs & validateActionRef: 电商多页面切换与重渲染漂�
   );
 });
 
-test('isModalDismissalStep & isWriteOperation: 电商弹窗关闭与读写动作分类', () => {
+void test('isModalDismissalStep & isWriteOperation: 电商弹窗关闭与读写动作分类', () => {
   // Modal dismissal: Element UI / Ant Design / Escape
   assert.equal(isModalDismissalStep('click', ['click', '.el-dialog__close']), true);
   assert.equal(isModalDismissalStep('click', ['click', '.ant-modal-close']), true);
@@ -242,7 +242,7 @@ test('isModalDismissalStep & isWriteOperation: 电商弹窗关闭与读写动作
   assert.equal(isWriteOperation('press', ['press', 'Escape']), false);
 });
 
-test('dragStep, looksLikeLoginDraft & gateOfDraft: 滑块/排序拖拽、登录识别与草稿门禁', () => {
+void test('dragStep, looksLikeLoginDraft & gateOfDraft: 滑块/排序拖拽、登录识别与草稿门禁', () => {
   const dragDraft = makeDraftFixture({
     last_url: 'https://shop.example.com/cart',
     refs: {
@@ -296,7 +296,7 @@ test('dragStep, looksLikeLoginDraft & gateOfDraft: 滑块/排序拖拽、登录�
   assert.equal(blockedGate.can_stop, true);
 });
 
-test('compileDraftSteps & compactReplaySteps: 剔除冗余导航与失败断言、折叠重复 fill/goto、提取尾部断言与空动作补 goto', () => {
+void test('compileDraftSteps & compactReplaySteps: 剔除冗余导航与失败断言、折叠重复 fill/goto、提取尾部断言与空动作补 goto', () => {
   const startUrl = 'https://shop.example.com/cart';
   const rawSteps: Record<string, unknown>[] = [
     { action: 'goto', url: startUrl, mode: 'execute' },
@@ -344,7 +344,7 @@ test('compileDraftSteps & compactReplaySteps: 剔除冗余导航与失败断言�
   assert.equal(assertOnly.assertions.length, 1);
 });
 
-test('appendStep: 主页面 → 支付 iframe → 主页面自动插入 frame_enter 与 frame_exit', () => {
+void test('appendStep: 主页面 → 支付 iframe → 主页面自动插入 frame_enter 与 frame_exit', () => {
   const root = makeTempRoot('autoskill-iframe-');
   try {
     const session = 'ecom-checkout-frame';
@@ -396,7 +396,7 @@ test('appendStep: 主页面 → 支付 iframe → 主页面自动插入 frame_en
   }
 });
 
-test('classifyEnvironmentBlocker: 区分三类环境阻塞并忽略 stale_ref / assertion_failed', () => {
+void test('classifyEnvironmentBlocker: 区分三类环境阻塞并忽略 stale_ref / assertion_failed', () => {
   const root = makeTempRoot('autoskill-blocker-');
   try {
     // 验证码失败
@@ -435,7 +435,7 @@ test('classifyEnvironmentBlocker: 区分三类环境阻塞并忽略 stale_ref / 
   }
 });
 
-test('capStringResult & MAX_RAW_OUTPUT_CHARS: 超长 DOM/HTML/文本返回被截断并标注元数据', () => {
+void test('capStringResult & MAX_RAW_OUTPUT_CHARS: 超长 DOM/HTML/文本返回被截断并标注元数据', () => {
   const normal = '<div>商品详情</div>';
   assert.deepEqual(capStringResult('html', normal), { html: normal });
 
@@ -453,7 +453,7 @@ test('capStringResult & MAX_RAW_OUTPUT_CHARS: 超长 DOM/HTML/文本返回被截
   assert.equal(customCapped.total_chars, 200);
 });
 
-test('host-tools 128k 预算: autoskill_browser diag 保留关键字段并限制 distilled_bugs <= 10', async () => {
+void test('host-tools 128k 预算: autoskill_browser diag 保留关键字段并限制 distilled_bugs <= 10', async () => {
   const { agent, ctx } = makeMockHostEnv({ contextWindow: 128_000, usedTokens: 10_000 });
   const mockDiag = {
     ok: true,
@@ -500,7 +500,7 @@ test('host-tools 128k 预算: autoskill_browser diag 保留关键字段并限制
   assert.deepEqual(parsed.data.active_dialog, { type: 'alert', message: '库存不足' });
 });
 
-test('host-tools 128k 与 minimalRecovery 预算: inventory.scan 与 coverage.gaps 严格不超过 budget.task', async () => {
+void test('host-tools 128k 与 minimalRecovery 预算: inventory.scan 与 coverage.gaps 严格不超过 budget.task', async () => {
   const bigScanned = Array.from({ length: 30 }, (_, i) => ({
     url: `https://shop.example.com/page-${i}`,
     title: `电商页面-${i}`,

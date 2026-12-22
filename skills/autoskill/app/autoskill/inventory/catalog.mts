@@ -1,4 +1,5 @@
 // CRUD and query APIs for project feature inventory (pages, features, controls, sources).
+import { textOrEmpty } from '../core/text.mts';
 import { init, newId, now, one, rows, transaction, withConnection } from '../database.mts';
 import { isRecord } from '../files.mts';
 import { workspace } from '../paths.mts';
@@ -58,7 +59,7 @@ function ensureInventoryControlScopeColumns(connection: SqliteConnectionLike): v
   if (typeof infoStmt.all !== 'function') return;
   const cols = new Set(
     infoStmt.all()
-      .map((entry) => (isRecord(entry) ? String(entry.name ?? '') : ''))
+      .map((entry) => (isRecord(entry) ? textOrEmpty(entry.name) : ''))
       .filter(Boolean),
   );
   if (cols.size === 0) return;
@@ -66,7 +67,9 @@ function ensureInventoryControlScopeColumns(connection: SqliteConnectionLike): v
     if (cols.has(col)) continue;
     const ddl = `ALTER TABLE "inventory_controls" ADD COLUMN "${col}" TEXT`;
     if (typeof connection.exec === 'function') connection.exec(ddl);
-    else connection.prepare(ddl).run();
+    else {
+      connection.prepare(ddl).run();
+    }
   }
 }
 
@@ -158,13 +161,13 @@ export function hydratePage(row: DbRow | null | undefined): DbRow | null {
   if (!row) return null;
   return {
     ...row,
-    metadata: parseInventoryJson(row.metadata, {}, `page:${String(row.page_id ?? '')}:metadata`),
+    metadata: parseInventoryJson(row.metadata, {}, `page:${textOrEmpty(row.page_id)}:metadata`),
   };
 }
 
 export function hydrateFeature(row: DbRow | null | undefined): DbRow | null {
   if (!row) return null;
-  const rawConstraints = parseInventoryJson(row.constraints_json, {}, `feature:${String(row.feature_id ?? '')}:constraints`);
+  const rawConstraints = parseInventoryJson(row.constraints_json, {}, `feature:${textOrEmpty(row.feature_id)}:constraints`);
   const constraintsMeta = normalizeConstraints(rawConstraints, String(row.source || 'dom'));
   const constraints = unwrapConstraints(constraintsMeta);
   const constraintSources = extractConstraintSources(constraintsMeta);
@@ -188,12 +191,12 @@ function resolveControlNames(record: DbRow): { label: string; name: string; fiel
 export function hydrateControl(row: DbRow | null | undefined): DbRow | null {
   if (!row) return null;
   const source = normalizeConstraintSource(row.source, 'dom');
-  const rawConstraints = parseInventoryJson(row.constraints_json, {}, `control:${String(row.control_id ?? '')}:constraints`);
+  const rawConstraints = parseInventoryJson(row.constraints_json, {}, `control:${textOrEmpty(row.control_id)}:constraints`);
   const constraintsMeta = normalizeConstraints(rawConstraints, source);
   const inputType = deriveInputType(row, constraintsMeta);
   const constraints = unwrapConstraints(constraintsMeta, { inputType }) as DbRow;
   const constraintSources = extractConstraintSources(constraintsMeta) as Record<string, unknown>;
-  const parsedLocator = parseInventoryJson(row.locator_json, {}, `control:${String(row.control_id ?? '')}:locator`);
+  const parsedLocator = parseInventoryJson(row.locator_json, {}, `control:${textOrEmpty(row.control_id)}:locator`);
   const framePath = normalizeScopeColumn(row.frame_path);
   const frameSelector = normalizeScopeColumn(row.frame_selector);
   const shadowPath = normalizeScopeColumn(row.shadow_path);
@@ -807,8 +810,8 @@ export function nextPendingFeature(projectId: unknown, opts: NextPendingFeatureO
   if (!row) return null;
   const feature = hydrateFeature(row);
   if (!feature) return null;
-  const featureId = String(feature.feature_id ?? '');
-  const pageId = String(feature.page_id ?? '');
+  const featureId = textOrEmpty(feature.feature_id);
+  const pageId = textOrEmpty(feature.page_id);
   const controls = listControls(cleanProjectId, { root, featureId });
   const page = pageId
     ? hydratePage(one('SELECT * FROM inventory_pages WHERE project_id = ? AND page_id = ?', [cleanProjectId, pageId] as never[], root) as DbRow | undefined)

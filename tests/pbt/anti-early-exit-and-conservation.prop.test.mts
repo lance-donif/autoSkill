@@ -390,15 +390,15 @@ function evaluateTrajectory(
   }
 }
 
-describe('Anti-Early-Exit & Conservation PBT / Fuzzing (ESCAPE-01..07)', () => {
-  test('detectCoverageMode classifies project-wide test prompts as full_coverage and targeted prompts as targeted', () => {
+void describe('Anti-Early-Exit & Conservation PBT / Fuzzing (ESCAPE-01..07)', () => {
+  void test('detectCoverageMode classifies project-wide test prompts as full_coverage and targeted prompts as targeted', () => {
     assert.equal(detectCoverageMode('帮我测试这个项目'), 'full_coverage');
     assert.equal(detectCoverageMode('把这个系统的所有模块功能都测一遍'), 'full_coverage');
     assert.equal(detectCoverageMode('全面验收系统'), 'full_coverage');
     assert.equal(detectCoverageMode('只测登录页'), 'targeted');
   });
 
-  test('ESCAPE-01: scope.set under full_coverage or existing inventory cannot shortcut freeze to READY', () => {
+  void test('ESCAPE-01: scope.set under full_coverage or existing inventory cannot shortcut freeze to READY', () => {
     const { root, projectId, cleanup } = makeTempProject('escape-01');
     try {
       paths.withWorkspace(root, () => {
@@ -425,7 +425,7 @@ describe('Anti-Early-Exit & Conservation PBT / Fuzzing (ESCAPE-01..07)', () => {
     }
   });
 
-  test('ESCAPE-02: self-reported visible_controls still populates entry_ledger and backfills interaction_profile', async () => {
+  void test('ESCAPE-02: self-reported visible_controls still populates entry_ledger and backfills interaction_profile', async () => {
     const { root, projectId, cleanup } = makeTempProject('escape-02');
     try {
       await paths.withWorkspace(root, async () => {
@@ -463,7 +463,7 @@ describe('Anti-Early-Exit & Conservation PBT / Fuzzing (ESCAPE-01..07)', () => {
     }
   });
 
-  test('ESCAPE-03: 0-interaction cases hiding behind defaults, onload_dialogs, or style-only assertions fail effective gate', () => {
+  void test('ESCAPE-03: 0-interaction cases hiding behind defaults, onload_dialogs, or style-only assertions fail effective gate', () => {
     const styleVerdict = evaluateEffectiveUiCase(
       'p-esc03',
       {
@@ -509,7 +509,7 @@ describe('Anti-Early-Exit & Conservation PBT / Fuzzing (ESCAPE-01..07)', () => {
     assert.equal(zeroActOnloadVerdict.ok, false, 'onload_dialogs must not exempt 0-interaction water cases');
   });
 
-  test('ESCAPE-04: computeGate blocks stopping even when published_cases > 0 if entries/frozen/scope remain incomplete', () => {
+  void test('ESCAPE-04: computeGate blocks stopping even when published_cases > 0 if entries/frozen/scope remain incomplete', () => {
     const cases = [
       { unscanned_entries: 1 },
       { frontier_remaining: 2 },
@@ -529,7 +529,7 @@ describe('Anti-Early-Exit & Conservation PBT / Fuzzing (ESCAPE-01..07)', () => {
     }
   });
 
-  test('ESCAPE-05: rolling micro-batch stays rolling_partial (full_gate_passed=false) and report.build with {reason} never emits complete', async () => {
+  void test('ESCAPE-05: rolling micro-batch stays rolling_partial (full_gate_passed=false) and report.build with {reason} never emits complete', async () => {
     const { root, projectId, cleanup } = makeTempProject('escape-05');
     try {
       await paths.withWorkspace(root, async () => {
@@ -592,7 +592,7 @@ describe('Anti-Early-Exit & Conservation PBT / Fuzzing (ESCAPE-01..07)', () => {
     }
   });
 
-  test('ESCAPE-06: unapproved or loose-substring out_of_scope entries cannot erase uncovered routes', async () => {
+  void test('ESCAPE-06: unapproved or loose-substring out_of_scope entries cannot erase uncovered routes', async () => {
     const { root, projectId, cleanup } = makeTempProject('escape-06');
     try {
       await paths.withWorkspace(root, async () => {
@@ -646,7 +646,7 @@ describe('Anti-Early-Exit & Conservation PBT / Fuzzing (ESCAPE-01..07)', () => {
     }
   });
 
-  test('ESCAPE-07: frontier accepts same-URL triggers, repeated CRUD buttons stay non-chrome, link role is interactive, and incomplete frontier/qa_depth blocks can_stop', () => {
+  void test('ESCAPE-07: frontier accepts same-URL triggers, repeated CRUD buttons stay non-chrome, link role is interactive, and incomplete frontier/qa_depth blocks can_stop', () => {
     // 1. Same-URL modal/drawer/tab triggers enqueue distinctly
     const frontier = new ExplorationFrontier({ origin: 'https://anti-escape.example.test', entryUrl: 'https://anti-escape.example.test/list' });
     const t1 = frontier.enqueue({ url: 'https://anti-escape.example.test/list', trigger: { selector: 'button:add', kind: 'dialog' } });
@@ -727,7 +727,7 @@ describe('Anti-Early-Exit & Conservation PBT / Fuzzing (ESCAPE-01..07)', () => {
     }
   });
 
-  test('200-run Mulberry32 lazy-agent trajectory fuzzing has 0% early-exit false positives (with ddmin shrinker)', (t) => {
+  void test('200-run Mulberry32 lazy-agent trajectory fuzzing has 0% early-exit false positives (with ddmin shrinker)', (t) => {
     const seed = resolveSeed();
     const rng = createMulberry32(seed);
     const runs = 200;

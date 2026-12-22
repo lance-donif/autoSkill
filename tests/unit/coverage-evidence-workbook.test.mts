@@ -121,7 +121,7 @@ function buildSampleInventoryAndDesign() {
   };
 }
 
-test('仅有 status=Pass 而无独立断言/冷启回放证据时严禁计入断言与回放覆盖率，升版后旧证据标记过期', () => {
+void test('仅有 status=Pass 而无独立断言/冷启回放证据时严禁计入断言与回放覆盖率，升版后旧证据标记过期', () => {
   const uiCase = makeFormalUiCase('TC-UI-001', { design_version: 2 });
 
   // 1. Bare Pass with static expected text and vague replay='pass', zero independent assertion records
@@ -215,7 +215,7 @@ test('仅有 status=Pass 而无独立断言/冷启回放证据时严禁计入断
   assert.equal(staleEval.structured.evidence_complete, false);
 });
 
-test('已入库用例修改定义导致 case_content_hash 变化时，旧执行结果被标记为 stale_evidence', () => withTempWorkspace(async (root) => {
+void test('已入库用例修改定义导致 case_content_hash 变化时，旧执行结果被标记为 stale_evidence', () => withTempWorkspace(async (root) => {
   const projectId = 'hash-guard-proj';
   projects.createProject('哈希防伪项目', 'https://guard.example.test', '电商', projectId, root);
   const initialCase = makeFormalUiCase('TC-UI-001', { expected: '显示旧版金额 ¥88.00' });
@@ -280,7 +280,7 @@ test('已入库用例修改定义导致 case_content_hash 变化时，旧执行�
   }
 }));
 
-test('分母为 0 或未知时八维覆盖率全部返回 null，严禁伪造 1 或 100%', () => {
+void test('分母为 0 或未知时八维覆盖率全部返回 null，严禁伪造 1 或 100%', () => {
   const emptyReport = evaluateCoverageEngine({});
   assert.equal(EIGHT_METRIC_KEYS.length, 8);
   for (const key of EIGHT_METRIC_KEYS) {
@@ -319,7 +319,7 @@ test('分母为 0 或未知时八维覆盖率全部返回 null，严禁伪造 1 
   assert.equal(allExcludedLegacy.scenario_coverage, null);
 });
 
-test('失败用例计入执行覆盖率但不计入通过率，受阻/未知/未验证/排除项独立统计', () => {
+void test('失败用例计入执行覆盖率但不计入通过率，受阻/未知/未验证/排除项独立统计', () => {
   const base = buildSampleInventoryAndDesign();
   const cPass = makeFormalUiCase('TC-PASS-1', { title: '有效金额提交成功' });
   const cFail = makeFormalUiCase('TC-FAIL-1', {
@@ -403,7 +403,7 @@ test('失败用例计入执行覆盖率但不计入通过率，受阻/未知/未
   assert.ok(report.excluded.count >= 2); // F-REFUND + TC-OOS-1
 });
 
-test('正式 14 列 Excel 仅包含 概览/功能测试用例 双 Sheet，长文本直留主表，无编号映射冲突检测与内存证据门禁生效', () => withTempWorkspace(async (root) => {
+void test('正式 14 列 Excel 仅包含 概览/功能测试用例 双 Sheet，长文本直留主表，无编号映射冲突检测与内存证据门禁生效', () => withTempWorkspace(async (root) => {
   const apiServer = await startHttpServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end('{"amount":"¥99.00","ok":true}');
@@ -588,7 +588,7 @@ test('正式 14 列 Excel 仅包含 概览/功能测试用例 双 Sheet，长文
   }
 }));
 
-test('真实无头 Chromium 打开 Dashboard 原版总览与 Coverage/Cases/Runs 验证覆盖率及顶栏回放设置', browserTest, () => withTempWorkspace(async (root) => {
+void test('真实无头 Chromium 打开 Dashboard 原版总览与 Coverage/Cases/Runs 验证覆盖率及顶栏回放设置', browserTest, () => withTempWorkspace(async (root) => {
   const projectId = 'dsh-ui-proj';
   projects.createProject('DSH 简洁工作台项目', 'https://dsh.example.test', '电商', projectId, root);
   const c1 = makeFormalUiCase('TC-UI-001', { title: '订单提交校验' });
@@ -675,7 +675,7 @@ test('真实无头 Chromium 打开 Dashboard 原版总览与 Coverage/Cases/Runs
   }
 }));
 
-test('计划行 TC-001 (kind=scenario) 绑定已发布用例 TC-UI-002 时按绑定哈希比对，不误判过期且严格拦截真实篡改', () => {
+void test('计划行 TC-001 (kind=scenario) 绑定已发布用例 TC-UI-002 时按绑定哈希比对，不误判过期且严格拦截真实篡改', () => {
   const publishedUiCase = makeFormalUiCase('TC-UI-002', {
     title: '登录后首页显示用户编号',
     module: '首页',
@@ -802,7 +802,7 @@ test('计划行 TC-001 (kind=scenario) 绑定已发布用例 TC-UI-002 时按绑
   assert.equal(staleRealEval.structured.evidence_complete, false);
 });
 
-test('精确兼容 Agent 06 runner.mjs 12 字段 detail（无 UI 动作的 API 用例与 Flow 后置验证混合用例）', () => {
+void test('精确兼容 Agent 06 runner.mjs 12 字段 detail（无 UI 动作的 API 用例与 Flow 后置验证混合用例）', () => {
   // 1. API case with empty rule placeholders (header_contains: {}) + status + body_contains + json_equals (3 actual checks)
   const apiCase = {
     ...builder.api_case(
@@ -918,7 +918,7 @@ test('精确兼容 Agent 06 runner.mjs 12 字段 detail（无 UI 动作的 API �
   assert.equal(flowEval.structured.evidence_complete, true);
 });
 
-test('first publication preserves pending cases, reads nested bindings and isolates other tasks', () => withTempWorkspace(async root => {
+void test('first publication preserves pending cases, reads nested bindings and isolates other tasks', () => withTempWorkspace(async root => {
   const server = await startTestServer(root);
   try {
     const project = 'publish-partial';
@@ -966,7 +966,7 @@ test('first publication preserves pending cases, reads nested bindings and isola
   }
 }));
 
-test('旧 ready receipt.json 缺少 workbook_layout 时，taskReports.retry 自动失效缓存并重渲为双 Sheet', () => withTempWorkspace(async (root) => {
+void test('旧 ready receipt.json 缺少 workbook_layout 时，taskReports.retry 自动失效缓存并重渲为双 Sheet', () => withTempWorkspace(async (root) => {
   const projectId = 'legacy-cache-proj';
   projects.createProject('旧缓存失效项目', 'https://legacy.example.test', '电商', projectId, root);
   const c1 = makeFormalUiCase('TC-UI-LEGACY', { title: '旧缓存重渲用例' }) as unknown as Parameters<typeof taskReports.forRecording>[2][number];

@@ -225,7 +225,7 @@ async function startUpgradeArena() {
   return { state, baseUrl, close };
 }
 
-describe('DSH Intelligence Upgrades 1-5', { concurrency: true }, () => {
+void describe('DSH Intelligence Upgrades 1-5', { concurrency: true }, () => {
   let site: Awaited<ReturnType<typeof startUpgradeArena>>;
 
   before(async () => {
@@ -236,7 +236,7 @@ describe('DSH Intelligence Upgrades 1-5', { concurrency: true }, () => {
     await site?.close();
   });
 
-  test('Upgrades 1, 2 & 4: zero-friction design.generate -> design.review(freeze), multi-agent lease claims, real published_cases count & single-case multi-scenario covers', browserTest, async () => {
+  void test('Upgrades 1, 2 & 4: zero-friction design.generate -> design.review(freeze), multi-agent lease claims, real published_cases count & single-case multi-scenario covers', browserTest, async () => {
   const workspace = mkdtempSync(join(tmpdir(), 'autoskill-upg-124-'));
   const harness = await startHarness({
     workspace,
@@ -397,7 +397,7 @@ describe('DSH Intelligence Upgrades 1-5', { concurrency: true }, () => {
   }
   });
 
-  test('Upgrades 3 & 5: cross-conversation navigation path auto-reuse, <frameset> + draggable icon discovery, css= drag, and replay locator self-healing promotion', browserTest, async () => {
+  void test('Upgrades 3 & 5: cross-conversation navigation path auto-reuse, <frameset> + draggable icon discovery, css= drag, and replay locator self-healing promotion', browserTest, async () => {
   const workspace = mkdtempSync(join(tmpdir(), 'autoskill-upg-35-'));
   const harness = await startHarness({
     workspace,
@@ -621,7 +621,7 @@ describe('DSH Intelligence Upgrades 1-5', { concurrency: true }, () => {
   }
   });
 
-  test('Regression (P1): compact discover preserves iframe_count and checkbox controls on large iframe forms (>16KB)', browserTest, async () => {
+  void test('Regression (P1): compact discover preserves iframe_count and checkbox controls on large iframe forms (>16KB)', browserTest, async () => {
     const manyInputs = Array.from({ length: 60 }, (_, i) => `<input type="text" id="field_${i}" name="field_${i}" value="val_${i}" />`).join('');
     const bigSite = await startHttpServer((req, res) => {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -686,7 +686,7 @@ describe('DSH Intelligence Upgrades 1-5', { concurrency: true }, () => {
     }
   });
 
-  test('Relay Leg 41: repeated unchanged snapshot returns compact unchanged:true receipt with hash while --full/--force and DOM changes return full snapshot', browserTest, async () => {
+  void test('Relay Leg 41: repeated unchanged snapshot returns compact unchanged:true receipt with hash while --full/--force and DOM changes return full snapshot', browserTest, async () => {
     const workspace = mkdtempSync(join(tmpdir(), 'autoskill-leg41-snap-'));
     const harness = await startHarness({
       workspace,

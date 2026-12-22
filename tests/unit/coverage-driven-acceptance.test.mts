@@ -31,8 +31,8 @@ async function withTempWorkspace<T>(fn: (root: string) => Promise<T> | T): Promi
   }
 }
 
-describe('Coverage-Driven Architecture — 12 Acceptance Criteria & E2E API Integration', () => {
-  it('AC#1 & AC#2: blocks formal execution without pre-existing design and rejects post-hoc --design bypass', async () => {
+void describe('Coverage-Driven Architecture — 12 Acceptance Criteria & E2E API Integration', () => {
+  void it('AC#1 & AC#2: blocks formal execution without pre-existing design and rejects post-hoc --design bypass', async () => {
     await withTempWorkspace((root) => {
       const proj = projects.create('shop-demo', 'https://shop.example.test', 'ecommerce', null, root);
       const lifecycle = testingMod.getLifecycle(proj.id, 'sess-1', { root });
@@ -57,7 +57,7 @@ describe('Coverage-Driven Architecture — 12 Acceptance Criteria & E2E API Inte
     });
   });
 
-  it('AC#3 & AC#4: blocks assertionless cases and empty business-step cases from submission/publication', async () => {
+  void it('AC#3 & AC#4: blocks assertionless cases and empty business-step cases from submission/publication', async () => {
     await withTempWorkspace(async (root) => {
       const proj = projects.create('shop-demo', 'https://shop.example.test', 'ecommerce', null, root);
       await assert.rejects(
@@ -91,7 +91,7 @@ describe('Coverage-Driven Architecture — 12 Acceptance Criteria & E2E API Inte
     });
   });
 
-  it('AC#5: deterministically generates all 9 boundary/equivalence scenarios for integer 0..999 and flags uncovered boundaries', () => {
+  void it('AC#5: deterministically generates all 9 boundary/equivalence scenarios for integer 0..999 and flags uncovered boundaries', () => {
     const stockControl = {
       feature_id: 'PRODUCT.STOCK',
       page_id: 'PRODUCT.CREATE',
@@ -140,7 +140,7 @@ describe('Coverage-Driven Architecture — 12 Acceptance Criteria & E2E API Inte
     assert.ok(cov.gaps.items.some((g) => g.category === 'missing_boundary' || g.category === 'unverified_boundary'));
   });
 
-  it('AC#6, AC#7 & AC#8: blocks full completion on untested known features, separates blocked/failed from pass rate, and blocks failing case publication', async () => {
+  void it('AC#6, AC#7 & AC#8: blocks full completion on untested known features, separates blocked/failed from pass rate, and blocks failing case publication', async () => {
     const evalResult = coverageEngine.evaluateCoverageEngine({
       inventory: {
         features: [
@@ -199,7 +199,7 @@ describe('Coverage-Driven Architecture — 12 Acceptance Criteria & E2E API Inte
     });
   });
 
-  it('AC#9: prioritizes last_failed -> last_blocked -> direct_impact -> remaining_replay and uses model_free_replay for passing cases', () => {
+  void it('AC#9: prioritizes last_failed -> last_blocked -> direct_impact -> remaining_replay and uses model_free_replay for passing cases', () => {
     const cases = [
       { id: 'TC-001', module: 'orders', priority: 'P1', replayable: true, feature_id: 'ORDER.LIST' },
       { id: 'TC-002', module: 'products', priority: 'P1', replayable: true, feature_id: 'PRODUCT.PRICE' },
@@ -227,7 +227,7 @@ describe('Coverage-Driven Architecture — 12 Acceptance Criteria & E2E API Inte
     assert.equal(tc1.execution_strategy, regression.EXECUTION_STRATEGIES.MODEL_FREE_REPLAY);
   });
 
-  it('AC#10: preserves lifecycle phase, design version, coverage progress, and next pending feature across compaction', () => {
+  void it('AC#10: preserves lifecycle phase, design version, coverage progress, and next pending feature across compaction', () => {
     const checkpoint = compaction.compactionCheckpoint({
       project_id: 'shop-demo',
       phase: 'EXECUTING',
@@ -247,7 +247,7 @@ describe('Coverage-Driven Architecture — 12 Acceptance Criteria & E2E API Inte
     assert.ok(hostOps.COVERAGE_OPERATIONS.includes('regression.prepare'));
   });
 
-  it('AC#11: saves and resumes exploration checkpoint without revisiting explored pages and blocks unsafe public writes', async () => {
+  void it('AC#11: saves and resumes exploration checkpoint without revisiting explored pages and blocks unsafe public writes', async () => {
     await withTempWorkspace((root) => {
       const frontier = new exploration.ExplorationFrontier({ origin: 'https://shop.example.test', maxPages: 10 });
       frontier.enqueue('https://shop.example.test/products/101');
@@ -278,7 +278,7 @@ describe('Coverage-Driven Architecture — 12 Acceptance Criteria & E2E API Inte
     });
   });
 
-  it('AC#12: deduplicates repeated inventory ingestion and deterministic scenarios idempotently', async () => {
+  void it('AC#12: deduplicates repeated inventory ingestion and deterministic scenarios idempotently', async () => {
     await withTempWorkspace((root) => {
       const proj = projects.create('idemp-demo', 'https://shop.example.test', 'ecommerce', null, root);
       const payload = {
@@ -303,7 +303,7 @@ describe('Coverage-Driven Architecture — 12 Acceptance Criteria & E2E API Inte
     });
   });
 
-  it('Multi-source reconciliation & P2 microservices contract/impact/consistency work end-to-end', () => {
+  void it('Multi-source reconciliation & P2 microservices contract/impact/consistency work end-to-end', () => {
     const reconciled = sourcesMod.reconcileSources({
       dom: { features: [{ feature_id: 'PRODUCT.STOCK', constraints: { max: 100 } }] },
       openapi: sourcesMod.parseOpenApiSpec({
@@ -346,7 +346,7 @@ describe('Coverage-Driven Architecture — 12 Acceptance Criteria & E2E API Inte
     assert.equal(diff.breaking_changes.length > 0, true);
   });
 
-  it('HTTP server exposes all coverage-driven routes (/inventory, /design, /coverage, /regression, /lifecycle, /services)', async () => {
+  void it('HTTP server exposes all coverage-driven routes (/inventory, /design, /coverage, /regression, /lifecycle, /services)', async () => {
     await withTempWorkspace(async (root) => {
       const proj = projects.create('http-cov-demo', 'https://shop.example.test', 'ecommerce', null, root);
       const app = appMod.createApp(0, { startWorker: false });

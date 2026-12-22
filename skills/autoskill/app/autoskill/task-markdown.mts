@@ -1,4 +1,5 @@
 // Render a short task summary from the same immutable facts as the workbook.
+import { textOrEmpty } from './core/text.mts';
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { hexId } from './files.mts';
@@ -179,11 +180,11 @@ function collectMarkdownDeviations(snapshot: TaskSnapshotLike): Array<{
       ?? (item.requirement_deviation && typeof item.requirement_deviation === 'object' ? item.requirement_deviation : null);
     if (!dev || dev.flagged !== true) continue;
     rows.push({
-      case_id: String(item.definition?.id ?? ''),
-      req_id: String(dev.req_id ?? ''),
+      case_id: textOrEmpty(item.definition?.id),
+      req_id: textOrEmpty(dev.req_id),
       type: String(dev.type ?? 'requirement_mismatch'),
-      expected: String(dev.requirement_expected ?? ''),
-      observed: String(dev.observed_actual ?? ''),
+      expected: textOrEmpty(dev.requirement_expected),
+      observed: textOrEmpty(dev.observed_actual),
       source: String(dev.source ?? 'runtime_observation'),
     });
   }
@@ -191,9 +192,9 @@ function collectMarkdownDeviations(snapshot: TaskSnapshotLike): Array<{
   for (const c of Array.isArray(reconcile?.conflicts) ? reconcile.conflicts : []) {
     rows.push({
       case_id: '',
-      req_id: String(c.field ?? c.id ?? ''),
+      req_id: textOrEmpty(c.field ?? c.id),
       type: 'constraint_conflict',
-      expected: String(c.message ?? ''),
+      expected: textOrEmpty(c.message),
       observed: JSON.stringify(c.values ?? {}),
       source: 'source_reconcile',
     });
@@ -201,10 +202,10 @@ function collectMarkdownDeviations(snapshot: TaskSnapshotLike): Array<{
   for (const u of Array.isArray(reconcile?.gaps?.unimplemented_requirements) ? reconcile.gaps.unimplemented_requirements : []) {
     rows.push({
       case_id: '',
-      req_id: String(u.id ?? u.req_id ?? ''),
+      req_id: textOrEmpty(u.id ?? u.req_id),
       type: 'unimplemented_requirement',
-      expected: String(u.title ?? ''),
-      observed: String(u.reason ?? ''),
+      expected: textOrEmpty(u.title),
+      observed: textOrEmpty(u.reason),
       source: 'source_reconcile',
     });
   }

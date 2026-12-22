@@ -23,7 +23,7 @@ const CHROMIUM_BIN = chrome();
 const REPO_ROOT = resolve(import.meta.dirname, '../..');
 
 interface ScenarioKeyInput {
-  input?: Record<string, unknown> | unknown;
+  input?: unknown;
   method?: string;
   partition_key?: string;
   expect_outcome?: string;
@@ -375,8 +375,8 @@ async function readPersistedDesignInFreshProcess(workspaceRoot: string, projectI
   return JSON.parse(stdout) as PersistedDesignSnapshot;
 }
 
-describe('Inventory Persistence Fidelity, Constraint Unwrapping, State Dedup & Requirement Path Consistency', { concurrency: true }, () => {
-  it('preserves numeric 0..999 spinbutton across SQLite persistence & process restart with all 11 scenarios and zero file upload pollution', async () => {
+void describe('Inventory Persistence Fidelity, Constraint Unwrapping, State Dedup & Requirement Path Consistency', { concurrency: true }, () => {
+  void it('preserves numeric 0..999 spinbutton across SQLite persistence & process restart with all 11 scenarios and zero file upload pollution', async () => {
     await withIsolatedWorkspace(async (root) => {
       const proj = projects.create('stock-num-demo', 'https://inventory.shop.test', 'ecommerce', null, root);
       const rawNumberControl = {
@@ -431,7 +431,7 @@ describe('Inventory Persistence Fidelity, Constraint Unwrapping, State Dedup & R
     });
   });
 
-  it('aligns all 12 control types 100% with designEngine & control-playbooks across SQLite persistence and process restart', async () => {
+  void it('aligns all 12 control types 100% with designEngine & control-playbooks across SQLite persistence and process restart', async () => {
     await withIsolatedWorkspace(async (root) => {
       const proj = projects.create('matrix-12-roundtrip', 'https://matrix.shop.test', 'erp', null, root);
       const matrixControls = buildFull12ControlMatrixFixture();
@@ -480,7 +480,7 @@ describe('Inventory Persistence Fidelity, Constraint Unwrapping, State Dedup & R
     });
   });
 
-  it('strictly distinguishes boolean false vs numeric 0 vs unknown and unwraps wrapped constraints idempotently', () => {
+  void it('strictly distinguishes boolean false vs numeric 0 vs unknown and unwraps wrapped constraints idempotently', () => {
     assert.equal(inventoryMod.unwrapConstraintValue({ value: 0, source: 'dom' }), 0);
     assert.equal(inventoryMod.unwrapConstraintValue({ value: false, source: 'dom' }), false);
     assert.equal(inventoryMod.unwrapConstraintValue({ value: 'unknown', source: 'dom' }), undefined);
@@ -526,7 +526,7 @@ describe('Inventory Persistence Fidelity, Constraint Unwrapping, State Dedup & R
     assert.equal(inventoryMod.unwrapConstraints(extractedTwice).min, 0);
   });
 
-  it('runs real headless Chromium E2E: HTML -> dom-discover -> SQLite -> process restart -> getInventory -> generateDeterministicScenarios', { skip: !CHROMIUM_BIN && 'Chromium required' }, async () => {
+  void it('runs real headless Chromium E2E: HTML -> dom-discover -> SQLite -> process restart -> getInventory -> generateDeterministicScenarios', { skip: !CHROMIUM_BIN && 'Chromium required' }, async () => {
     await withIsolatedWorkspace(async (root) => {
       const fixture = await startFixtureServer();
       const browser = await chromium.launch({
@@ -654,7 +654,7 @@ describe('Inventory Persistence Fidelity, Constraint Unwrapping, State Dedup & R
     });
   });
 
-  it('normalizes dynamic routes (/orders/1024, /products/prod_99, UUID), isolates tabs & business states, enforces source priority, diffs revisions, and rejects invalid inputs', async () => {
+  void it('normalizes dynamic routes (/orders/1024, /products/prod_99, UUID), isolates tabs & business states, enforces source priority, diffs revisions, and rejects invalid inputs', async () => {
     assert.equal(inventoryMod.normalizeRoutePattern('https://admin.shop.test/orders/1024?from=list'), '/orders/:id');
     assert.equal(inventoryMod.normalizeRoutePattern('https://admin.shop.test/products/prod_99'), '/products/:id');
     assert.equal(
@@ -748,7 +748,7 @@ describe('Inventory Persistence Fidelity, Constraint Unwrapping, State Dedup & R
     });
   });
 
-  it('resolves projectId in readRequirementRecords / ensureAnalysisFiles without polluting CWD and updates SKILL.md CLI guidance', async () => {
+  void it('resolves projectId in readRequirementRecords / ensureAnalysisFiles without polluting CWD and updates SKILL.md CLI guidance', async () => {
     await withIsolatedWorkspace((root) => {
       const proj = projects.create('req-path-shop', 'https://req.shop.test', 'ecommerce', null, root);
       const projId = String(proj.id);
@@ -781,7 +781,7 @@ describe('Inventory Persistence Fidelity, Constraint Unwrapping, State Dedup & R
   });
 });
 
-it('inventory.scan ingests page batches atomically and keeps each control on its own page', async () => {
+void it('inventory.scan ingests page batches atomically and keeps each control on its own page', async () => {
   await withIsolatedWorkspace((root) => {
     const id = 'batch-pages';
     projects.createProject('Batch', 'https://example.test', '', id, root);

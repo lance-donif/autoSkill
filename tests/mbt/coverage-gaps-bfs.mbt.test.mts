@@ -13,15 +13,15 @@ interface TearReport {
 
 const HOST_FILE = 'tests/mbt/coverage-gaps-bfs.host.mts';
 
-describe('Layer 3 Tear MBT — BFS Reachability (@dagrejs/graphlib Oracle) & coverage.gaps Closure FSM', () => {
-  it('passes 40 randomized BFS + gap-closure traces and deterministic --twice check', () => {
+void describe('Layer 3 Tear MBT — BFS Reachability (@dagrejs/graphlib Oracle) & coverage.gaps Closure FSM', () => {
+  void it('passes 40 randomized BFS + gap-closure traces and deterministic --twice check', () => {
     const res = runTearHost(HOST_FILE, { runs: 40 });
     const report = res.report as TearReport | null;
     assert.equal(res.status, 0, `BFS coverage.gaps MBT failed:\n${res.stdout}\n${res.stderr}`);
     assert.equal(report?.status, 'pass');
   });
 
-  it('catches default --plant-bug (skip-exclusion-reason-check), replays --twice deterministically, and passes --fixed', () => {
+  void it('catches default --plant-bug (skip-exclusion-reason-check), replays --twice deterministically, and passes --fixed', () => {
     const buggy = runTearHost(HOST_FILE, { runs: 40, plantBug: true });
     const buggyReport = buggy.report as TearReport | null;
     assert.equal(buggy.status, 1, 'Expected planted skip-exclusion-reason-check bug to be caught');
@@ -40,7 +40,7 @@ describe('Layer 3 Tear MBT — BFS Reachability (@dagrejs/graphlib Oracle) & cov
     assert.equal((fixed.report as TearReport | null)?.status, 'pass');
   });
 
-  it('catches --bug-name drop-shadow-dom-control-from-frontier, replays --twice, and passes --fixed', () => {
+  void it('catches --bug-name drop-shadow-dom-control-from-frontier, replays --twice, and passes --fixed', () => {
     const buggy = runTearHost(HOST_FILE, { runs: 40, plantBug: 'drop-shadow-dom-control-from-frontier' });
     const buggyReport = buggy.report as TearReport | null;
     assert.equal(buggy.status, 1, 'Expected planted drop-shadow-dom-control-from-frontier bug to be caught');
@@ -62,7 +62,7 @@ describe('Layer 3 Tear MBT — BFS Reachability (@dagrejs/graphlib Oracle) & cov
     assert.equal((fixed.report as TearReport | null)?.status, 'pass');
   });
 
-  it('catches --bug-name keep-stale-evidence-after-dom-mutation, replays --twice, and passes --fixed', () => {
+  void it('catches --bug-name keep-stale-evidence-after-dom-mutation, replays --twice, and passes --fixed', () => {
     const buggy = runTearHost(HOST_FILE, { runs: 40, plantBug: 'keep-stale-evidence-after-dom-mutation' });
     const buggyReport = buggy.report as TearReport | null;
     assert.equal(buggy.status, 1, 'Expected planted keep-stale-evidence-after-dom-mutation bug to be caught');

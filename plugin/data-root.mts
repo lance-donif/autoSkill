@@ -26,7 +26,7 @@ export function skillAppModuleUrl(modulePath: string, skillDir: string = SKILL_D
 
 export function defaultWorkspace(
   env: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform | string = process.platform,
+  platform: string = process.platform,
   home: string = homedir(),
 ): string {
   return resolve(env.AUTOSKILL_WORKSPACE || join(platform === 'win32' ? env.USERPROFILE || home : home, 'autoSkill-data'));

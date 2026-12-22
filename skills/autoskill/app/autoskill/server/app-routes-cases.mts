@@ -60,7 +60,6 @@ import {
 } from './app-browser-state.mts';
 import {
   SUBMIT_ENVELOPE_KEYS,
-  addBoundedSet,
   asRecord,
   callKnowledgeSync,
   chainStageAutomation,
@@ -869,7 +868,9 @@ export function registerDeletionRoutes(app: RouteApp): void {
           });
         }
         if (compactDiags.length) receipt.diagnostics = compactDiags;
-        else Reflect.deleteProperty(receipt, 'diagnostics');
+        else {
+          Reflect.deleteProperty(receipt, 'diagnostics');
+        }
         const submitQuirks = callKnowledgeSync('queryErrorQuirks', projectId, {
           route: submitRoute,
           errorCode: verdict.category || 'replay_failed',

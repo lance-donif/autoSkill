@@ -171,8 +171,8 @@ function findCycles(graph: Map<string, string[]>, seeds: string[]): string[][] {
   return cycles;
 }
 
-describe('Shop Demo Tear/API contract conformance', () => {
-  it('passes health check and captcha + login validation contracts (bugs=none)', async () => {
+void describe('Shop Demo Tear/API contract conformance', () => {
+  void it('passes health check and captcha + login validation contracts (bugs=none)', async () => {
     await withShopServer({ bugs: 'none' }, async ({ state, request, loginAs }) => {
       const health = await request('/api/health');
       assert.equal(health.status, 200);
@@ -227,7 +227,7 @@ describe('Shop Demo Tear/API contract conformance', () => {
     });
   });
 
-  it('completes buyer flow: products -> cart -> checkout preview -> order -> pay/cancel (bugs=none)', async () => {
+  void it('completes buyer flow: products -> cart -> checkout preview -> order -> pay/cancel (bugs=none)', async () => {
     await withShopServer({ bugs: 'none' }, async ({ request, loginAs }) => {
       const { token } = await loginAs('mock_buyer');
 
@@ -306,7 +306,7 @@ describe('Shop Demo Tear/API contract conformance', () => {
     });
   });
 
-  it('supports address CRUD with default fallback (bugs=none)', async () => {
+  void it('supports address CRUD with default fallback (bugs=none)', async () => {
     await withShopServer({ bugs: 'none' }, async ({ request, loginAs }) => {
       const { token } = await loginAs('mock_buyer');
       const created = await request('/api/addresses', {
@@ -353,7 +353,7 @@ describe('Shop Demo Tear/API contract conformance', () => {
     });
   });
 
-  it('supports admin product & coupon CRUD validation contracts (bugs=none)', async () => {
+  void it('supports admin product & coupon CRUD validation contracts (bugs=none)', async () => {
     await withShopServer({ bugs: 'none' }, async ({ request, loginAs }) => {
       const { token } = await loginAs('mock_vip');
 
@@ -435,7 +435,7 @@ describe('Shop Demo Tear/API contract conformance', () => {
     });
   });
 
-  it('denies mock_buyer (role: buyer) access to /api/admin/* endpoints with 403', async () => {
+  void it('denies mock_buyer (role: buyer) access to /api/admin/* endpoints with 403', async () => {
     await withShopServer({ bugs: 'none' }, async ({ request, loginAs }) => {
       const { token, user } = await loginAs('mock_buyer');
       assert.equal(user.role, 'buyer');
@@ -453,7 +453,7 @@ describe('Shop Demo Tear/API contract conformance', () => {
     });
   });
 
-  it('matches shop-demo README.md for default-enabled bug flags (--bugs default)', () => {
+  void it('matches shop-demo README.md for default-enabled bug flags (--bugs default)', () => {
     const readme = readFileSync(join(REPO_ROOT, 'skills/autoskill/examples/shop-demo/README.md'), 'utf8');
     const defaultMap = buildBugMap('default');
     const enabledByDefault = Object.entries(defaultMap)
@@ -469,8 +469,8 @@ describe('Shop Demo Tear/API contract conformance', () => {
   });
 });
 
-describe('Module boundary & architectural wiring conformance', () => {
-  it('has zero broken relative imports across core, coverage, recorder, replay, server, and plugin', () => {
+void describe('Module boundary & architectural wiring conformance', () => {
+  void it('has zero broken relative imports across core, coverage, recorder, replay, server, and plugin', () => {
     const files = TARGET_MODULE_DIRS.flatMap((dir) => collectJsFiles(dir));
     assert.ok(files.length > 0);
     const broken: Array<{ from: string; spec: string }> = [];
@@ -490,7 +490,7 @@ describe('Module boundary & architectural wiring conformance', () => {
     assert.deepEqual(broken, []);
   });
 
-  it('has zero direct circular imports within core, coverage, recorder, replay, server, and plugin', () => {
+  void it('has zero direct circular imports within core, coverage, recorder, replay, server, and plugin', () => {
     const files = TARGET_MODULE_DIRS.flatMap((dir) => collectJsFiles(dir));
     const fileSet = new Set(files);
     const graph = new Map<string, string[]>();
@@ -506,7 +506,7 @@ describe('Module boundary & architectural wiring conformance', () => {
     assert.deepEqual(findCycles(graph, files), []);
   });
 
-  it('has zero transitive static circular imports reachable from core, coverage, recorder, replay, server, and plugin', () => {
+  void it('has zero transitive static circular imports reachable from core, coverage, recorder, replay, server, and plugin', () => {
     const seeds = TARGET_MODULE_DIRS.flatMap((dir) => collectJsFiles(dir));
     const seen = new Set(seeds);
     const queue: string[] = [...seeds];
@@ -538,12 +538,12 @@ describe('Module boundary & architectural wiring conformance', () => {
     );
   });
 
-  it('keeps tests/unit mock/loopback-only with zero external domains', () => {
+  void it('keeps tests/unit mock/loopback-only with zero external domains', () => {
     const findings = mockOnly.run(REPO_ROOT).filter((f) => f.path.startsWith('tests/unit/'));
     assert.deepEqual(findings, []);
   });
 
-  it('enforces consistent formal recording stop gate between cli.mjs and qa-cli.mjs', () => {
+  void it('enforces consistent formal recording stop gate between cli.mjs and qa-cli.mjs', () => {
     const cliSrc = readFileSync(join(REPO_ROOT, 'skills/autoskill/app/autoskill/cli.mts'), 'utf8');
     const qaCliSrc = readFileSync(join(REPO_ROOT, 'skills/autoskill/app/autoskill/qa-cli.mts'), 'utf8');
 

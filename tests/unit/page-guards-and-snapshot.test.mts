@@ -135,7 +135,7 @@ function makeReloginRule(overrides: Partial<PageGuardRule> = {}): PageGuardRule 
   };
 }
 
-describe('Page guards contract, persistence, snapshot overlay detection & Windows ps1 forwarding', () => {
+void describe('Page guards contract, persistence, snapshot overlay detection & Windows ps1 forwarding', () => {
   let server: Server | undefined;
   let baseUrl = '';
   let browser: Browser | undefined;
@@ -431,7 +431,7 @@ describe('Page guards contract, persistence, snapshot overlay detection & Window
     if (server) await closeHttpServer(server);
   });
 
-  it('normalizes valid page guards idempotently with defaults and rejects invalid inputs', () => {
+  void it('normalizes valid page guards idempotently with defaults and rejects invalid inputs', () => {
     const raw = [
       {
         kind: 'dismiss_modal',
@@ -512,7 +512,7 @@ describe('Page guards contract, persistence, snapshot overlay detection & Window
     assert.throws(() => normalizePageGuards([{ id: 'r1', kind: 'relogin' }]), /url_pattern/);
   });
 
-  it('merges environment page_guards over project config by id and filters disabled rules', () => {
+  void it('merges environment page_guards over project config by id and filters disabled rules', () => {
     const projectGuard = makeNoticeRule({ id: 'shared', text_match: '项目级公告', enabled: true });
     const projectOnly = makeNoticeRule({ id: 'proj-only', text_match: '仅项目', enabled: true });
     const projectOff = makeReloginRule({ id: 'disabled-rel', enabled: false });
@@ -535,7 +535,7 @@ describe('Page guards contract, persistence, snapshot overlay detection & Window
     assert.deepEqual(resolveEffectivePageGuards(undefined), []);
   });
 
-  it('persists, overrides, reads, and clears project & environment page_guards via projects API', async () => {
+  void it('persists, overrides, reads, and clears project & environment page_guards via projects API', async () => {
     await withTempWorkspace((root: string) => {
       const created = projects.createProject('守卫持久化项目', 'https://guard.example.test', '测试', 'guard-proj', root);
       assert.equal(created.id, 'guard-proj');
@@ -570,7 +570,7 @@ describe('Page guards contract, persistence, snapshot overlay detection & Window
     });
   });
 
-  it('marks href-less Layui modal button, returns @ref in snapshot --grep, and exposes blocking_overlays', async (t) => {
+  void it('marks href-less Layui modal button, returns @ref in snapshot --grep, and exposes blocking_overlays', async (t) => {
     if (!browser) return t.skip('Chromium disabled or unavailable');
     const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
     const page = await context.newPage();
@@ -598,7 +598,7 @@ describe('Page guards contract, persistence, snapshot overlay detection & Window
     await context.close();
   });
 
-  it('APPLY_PAGE_GUARD_DISMISS_FN dismisses safe notice only and blocks destructive/error/form/skipHints modals', async (t) => {
+  void it('APPLY_PAGE_GUARD_DISMISS_FN dismisses safe notice only and blocks destructive/error/form/skipHints modals', async (t) => {
     if (!browser) return t.skip('Chromium disabled or unavailable');
     const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
     const page = await context.newPage();
@@ -673,7 +673,7 @@ describe('Page guards contract, persistence, snapshot overlay detection & Window
     await context.close();
   });
 
-  it('DETECT_RELOGIN_GUARD_FN identifies custom session-timeout modal without password field or URL redirect', async (t) => {
+  void it('DETECT_RELOGIN_GUARD_FN identifies custom session-timeout modal without password field or URL redirect', async (t) => {
     if (!browser) return t.skip('Chromium disabled or unavailable');
     const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
     const page = await context.newPage();
@@ -696,7 +696,7 @@ describe('Page guards contract, persistence, snapshot overlay detection & Window
     await context.close();
   });
 
-  it('integrates applyPageGuards, prepareEntryAndEnter, perform(on_occluded retry), and _runFlow outcome.guards_applied', async () => {
+  void it('integrates applyPageGuards, prepareEntryAndEnter, perform(on_occluded retry), and _runFlow outcome.guards_applied', async () => {
     const base = 'https://app.example.test';
     const openGuard = makeNoticeRule({ id: 'open-g', trigger: 'on_open' });
     const occludedGuard = makeNoticeRule({ id: 'occ-g', trigger: 'on_occluded' });
@@ -845,7 +845,7 @@ describe('Page guards contract, persistence, snapshot overlay detection & Window
     }
   });
 
-  it('forwards pipe-containing arguments safely through autoskill.ps1 on Windows', (t) => {
+  void it('forwards pipe-containing arguments safely through autoskill.ps1 on Windows', (t) => {
     if (process.platform !== 'win32') return t.skip('Windows-only PowerShell forwarding check');
     const psExe = spawnSync('pwsh', ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], { encoding: 'utf8' }).status === 0
       ? 'pwsh'
@@ -862,7 +862,7 @@ describe('Page guards contract, persistence, snapshot overlay detection & Window
     assert.ok(!combined.includes('不是内部或外部命令'), `unexpected cmd pipe truncation error:\n${combined}`);
   });
 
-  it('autoskill.ps1 forwards UTF-8 Chinese JSON via PowerShell pipeline without deadlock and supports non-pipe calls', async (t) => {
+  void it('autoskill.ps1 forwards UTF-8 Chinese JSON via PowerShell pipeline without deadlock and supports non-pipe calls', async (t) => {
     if (process.platform !== 'win32') return t.skip('Windows-only PowerShell UTF-8 pipeline check');
     const psExe = spawnSync('pwsh', ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], { encoding: 'utf8' }).status === 0
       ? 'pwsh'
@@ -913,7 +913,7 @@ ${payload}
     });
   });
 
-  it('PlaywrightDriver settles async scripts on goto/reload, disambiguates occluded bg button behind Layui iframe modal, and still rejects dual unoccluded modal buttons', async (t) => {
+  void it('PlaywrightDriver settles async scripts on goto/reload, disambiguates occluded bg button behind Layui iframe modal, and still rejects dual unoccluded modal buttons', async (t) => {
     if (!browser) return t.skip('Chromium disabled or unavailable');
     const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
     const page = await context.newPage();
@@ -957,7 +957,7 @@ ${payload}
     await context.close();
   });
 
-  it('PlaywrightDriver settles post-load cascading hop2 script injection without wait_visible before clicking role=button:确定', async (t) => {
+  void it('PlaywrightDriver settles post-load cascading hop2 script injection without wait_visible before clicking role=button:确定', async (t) => {
     if (!browser) return t.skip('Chromium disabled or unavailable');
     const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
     const page = await context.newPage();
@@ -989,7 +989,7 @@ ${payload}
     await context.close();
   });
 
-  it('filterSnapshotLines supports OR branches, AND within branch, ancestor contextHit, and empty branches', () => {
+  void it('filterSnapshotLines supports OR branches, AND within branch, ancestor contextHit, and empty branches', () => {
     const tree = [
       '- document [ref=e1]:',
       '  - region "订单列表" [ref=e2]:',
@@ -1034,7 +1034,7 @@ ${payload}
     assert.ok(paddedRes.snapshot.includes('新增会员'));
   });
 
-  it('marks .layui-layer-iframe as role=dialog, exposes 确定/取消 buttons with refs, and detects it in blocking_overlays', async (t) => {
+  void it('marks .layui-layer-iframe as role=dialog, exposes 确定/取消 buttons with refs, and detects it in blocking_overlays', async (t) => {
     if (!browser) return t.skip('Chromium disabled or unavailable');
     const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
     const page = await context.newPage();
@@ -1075,7 +1075,7 @@ ${payload}
     await context.close();
   });
 
-  it('replay/dom.js target({ preferTop: true }) prefers reachable modal button over reachable background pager button', async (t) => {
+  void it('replay/dom.js target({ preferTop: true }) prefers reachable modal button over reachable background pager button', async (t) => {
     if (!browser) return t.skip('Chromium disabled or unavailable');
     const domJsSource = readFileSync(join(REPO_ROOT, 'skills/autoskill/app/autoskill/replay/dom.js'), 'utf8');
     const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
@@ -1110,7 +1110,7 @@ ${payload}
     await context.close();
   });
 
-  it('preserves iframe context merging in targetedStep/executeCaptchaStep/upload and preferTop option', () => {
+  void it('preserves iframe context merging in targetedStep/executeCaptchaStep/upload and preferTop option', () => {
     const src = readFileSync(join(REPO_ROOT, 'skills/autoskill/app/autoskill/recorder/session-actions.mts'), 'utf8');
     assert.ok(
       src.includes('resolveTarget(effectiveRec, effectiveTarget, true, { preferTop: true })'),
@@ -1133,7 +1133,7 @@ ${payload}
     );
   });
 
-  it('cli.mts --help runs cleanly under 1000ms mean and closes cached CDP browsers only when sessionLoaded on non-dashboard commands', () => {
+  void it('cli.mts --help runs cleanly under 1000ms mean and closes cached CDP browsers only when sessionLoaded on non-dashboard commands', () => {
     const cliSrc = readFileSync(join(REPO_ROOT, 'skills/autoskill/app/autoskill/cli.mts'), 'utf8');
     assert.ok(cliSrc.includes('let sessionLoaded = false;'));
     assert.match(cliSrc, /loadQaCli\s*=\s*lazyModule\(\(\)\s*=>\s*\{[\s\S]*?sessionLoaded\s*=\s*true;[\s\S]*?import\('\.\/qa-cli\.mts'\)/);
@@ -1156,7 +1156,7 @@ ${payload}
     assert.ok(avg < 1000, `expected --help cold start mean < 1000ms, got ${avg.toFixed(1)}ms (samples=${samples.map((n) => n.toFixed(1)).join(',')})`);
   });
 
-  it('replay/dom.js find(text) and find(css :has-text) strip Layui BMP/supplementary PUA icon glyphs', async (t) => {
+  void it('replay/dom.js find(text) and find(css :has-text) strip Layui BMP/supplementary PUA icon glyphs', async (t) => {
     if (!browser) return t.skip('Chromium disabled or unavailable');
     const domJsSource = readFileSync(join(REPO_ROOT, 'skills/autoskill/app/autoskill/replay/dom.js'), 'utf8');
     const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });

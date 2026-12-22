@@ -1,4 +1,5 @@
 // Observe the recorder's existing CDP connection without issuing application requests.
+import { textOrEmpty } from '../core/text.mts';
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -410,7 +411,7 @@ export class Observer {
   }
 
   _attached(params: JsonRecord): void {
-    const session = String(params.sessionId ?? '');
+    const session = textOrEmpty(params.sessionId);
     const target = (params.targetInfo ?? {}) as CdpTargetInfo;
     this.targets.set(session, target);
     this.send(
@@ -423,7 +424,7 @@ export class Observer {
   }
 
   _request(session: string, params: JsonRecord): void {
-    const requestId = String(params.requestId ?? '');
+    const requestId = textOrEmpty(params.requestId);
     const key = `${session}\0${requestId}`;
     let hops = this.requests.get(key);
     if (!hops) {
@@ -441,7 +442,7 @@ export class Observer {
     const wallMs = wallTime ? wallTime * 1000 : Date.now();
     const entry: CapturedEntry = {
       _capture_source: 'cdp_network',
-      _resourceType: String(params.type ?? '').toLowerCase(),
+      _resourceType: textOrEmpty(params.type).toLowerCase(),
       _initiator: structuredClone(params.initiator ?? {}),
       _cdp: {
         session_id: session,
@@ -450,13 +451,13 @@ export class Observer {
         target_id: this.targets.get(session)?.targetId,
       },
       startedDateTime: new Date(wallMs).toISOString(),
-      request: { method: String(request.method ?? ''), url: String(request.url ?? ''), headers: hdrs },
+      request: { method: textOrEmpty(request.method), url: textOrEmpty(request.url), headers: hdrs },
       response: {},
       _loading_state: 'pending',
       _body_complete: false,
     };
     if (Object.hasOwn(request, 'postData')) {
-      entry.request.postData = { mimeType: findHeader(hdrs, 'content-type'), text: String(request.postData ?? '') };
+      entry.request.postData = { mimeType: findHeader(hdrs, 'content-type'), text: textOrEmpty(request.postData) };
     }
     if (Object.hasOwn(request, 'postDataEntries')) {
       entry.request.postDataEntries = structuredClone(request.postDataEntries);
@@ -501,22 +502,22 @@ export class Observer {
 
   _setResponse(entry: CapturedEntry, response: JsonRecord): void {
     entry.response.status = typeof response.status === 'number' ? response.status : undefined;
-    entry.response.statusText = String(response.statusText ?? '');
-    entry.response.content = { mimeType: String(response.mimeType ?? '') };
+    entry.response.statusText = textOrEmpty(response.statusText);
+    entry.response.content = { mimeType: textOrEmpty(response.mimeType) };
     if (!entry.response.headers) {
       entry.response.headers = formatHeaders(response.headers ?? {});
     }
   }
 
   _response(session: string, params: JsonRecord): void {
-    const requestId = String(params.requestId ?? '');
+    const requestId = textOrEmpty(params.requestId);
     const key = `${session}\0${requestId}`;
     const hops = this.requests.get(key);
     const entry = hops?.at(-1);
     if (!entry) return;
     const response = (params.response ?? {}) as JsonRecord;
     this._setResponse(entry, response);
-    if (String(response.mimeType ?? '').includes('text/event-stream')) {
+    if (textOrEmpty(response.mimeType).includes('text/event-stream')) {
       this.send('Network.streamResourceContent', { requestId }, session, entry);
     }
   }
@@ -550,7 +551,7 @@ export class Observer {
   }
 
   _finished(session: string, params: JsonRecord, failed: boolean): void {
-    const requestId = String(params.requestId ?? '');
+    const requestId = textOrEmpty(params.requestId);
     const hops = this.requests.get(`${session}\0${requestId}`);
     const entry = hops?.at(-1);
     if (!entry) return;
@@ -562,7 +563,7 @@ export class Observer {
   }
 
   _websocket(session: string, method: string, params: JsonRecord): void {
-    const requestId = String(params.requestId ?? '');
+    const requestId = textOrEmpty(params.requestId);
     const key = `${session}\0${requestId}`;
     let hops = this.requests.get(key);
     if (!hops) {
@@ -580,7 +581,7 @@ export class Observer {
           target_id: this.targets.get(session)?.targetId,
         },
         startedDateTime: new Date().toISOString(),
-        request: { method: 'GET', url: String(params.url ?? ''), headers: [] },
+        request: { method: 'GET', url: textOrEmpty(params.url), headers: [] },
         response: {},
         _loading_state: 'pending',
         _body_complete: false,
@@ -594,7 +595,7 @@ export class Observer {
     if (!entry._websocket) entry._websocket = { frames: [] };
     const details = entry._websocket;
     if (method === 'Network.webSocketCreated') {
-      entry.request.url = String(params.url ?? '');
+      entry.request.url = textOrEmpty(params.url);
       entry._initiator = structuredClone(params.initiator ?? {});
     } else if (method === 'Network.webSocketWillSendHandshakeRequest') {
       const req = params.request as JsonRecord | undefined;
@@ -647,7 +648,7 @@ export class Observer {
       if (!entry._capture_errors) entry._capture_errors = [];
       entry._capture_errors.push({ method, error: message.error?.message ?? '' });
     } else if (method === 'Network.getRequestPostData') {
-      const observed = String(result.postData ?? '');
+      const observed = textOrEmpty(result.postData);
       const existing = entry.request.postData?.text ?? '';
       const contentType = findHeader(entry.request.headers, 'content-type');
       entry.request.postData = {
@@ -660,9 +661,9 @@ export class Observer {
         entry._request_body_note = 'CDP 请求正文可能省略文件字节；保留实际可用内容，不推断为完整上传文件';
       }
     } else if (method === 'Network.streamResourceContent') {
-      this._data(entry, String(result.bufferedData ?? ''), { buffered: true });
+      this._data(entry, textOrEmpty(result.bufferedData), { buffered: true });
     } else if (method === 'Network.getResponseBody') {
-      const rawBody = String(result.body ?? '');
+      const rawBody = textOrEmpty(result.body);
       const body = result.base64Encoded
         ? Buffer.from(rawBody, 'base64')
         : Buffer.from(rawBody, 'utf-8');
@@ -687,7 +688,7 @@ export class Observer {
     const method = message.method;
     const params = message.params ?? {};
     const session = message.sessionId ?? '';
-    const key = `${session}\0${String(params.requestId ?? '')}`;
+    const key = `${session}\0${textOrEmpty(params.requestId)}`;
     if (method === 'Target.attachedToTarget') {
       this._attached(params);
     } else if (method === 'Network.requestWillBeSent') {
@@ -706,7 +707,7 @@ export class Observer {
     } else if (method === 'Network.responseReceived') {
       this._response(session, params);
     } else if (method === 'Network.dataReceived' && this.requests.has(key)) {
-      this._data(this.requests.get(key)?.at(-1), String(params.data ?? ''));
+      this._data(this.requests.get(key)?.at(-1), textOrEmpty(params.data));
     } else if (method === 'Network.loadingFinished' || method === 'Network.loadingFailed') {
       this._finished(session, params, method === 'Network.loadingFailed');
     }

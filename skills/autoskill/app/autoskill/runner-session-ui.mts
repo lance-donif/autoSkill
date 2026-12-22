@@ -1,5 +1,6 @@
 // UI replay, login-probe, modal dismissal, and variable extraction helpers for Session.
 
+import { textOrEmpty } from './core/text.mts';
 import * as executionInputs from './execution-inputs.mts';
 import {
   DETECT_RELOGIN_GUARD_FN,
@@ -56,7 +57,7 @@ export async function extractUiVariables(
     if (!driver) return blocked('浏览器未启动', 'environment');
     const loc = { by: 'css', value: ui._require_resolved(ir.expand(selector)) };
     if (await driver.count(loc) !== 1) return blocked('提取目标不唯一或不存在：' + name, 'missing_variable');
-    const value = String(await driver.read(loc, 'text') ?? '').trim();
+    const value = textOrEmpty(await driver.read(loc, 'text')).trim();
     if (!value) return blocked('页面没有返回：' + name, 'missing_variable');
     values[name] = value;
   }

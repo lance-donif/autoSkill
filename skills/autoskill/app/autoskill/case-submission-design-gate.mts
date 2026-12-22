@@ -1,4 +1,5 @@
 // Login prerequisites, plan sheet resolution, formal design gate, and candidate case construction.
+import { textOrEmpty } from './core/text.mts';
 import { dirname } from 'node:path';
 import * as builder from './builder.mts';
 import * as candidatePublication from './candidate-publication.mts';
@@ -182,7 +183,7 @@ export function validateCaseHeader(payload: unknown, index: number | null = null
   const prefix = index !== null ? `第 ${index} 条` : '';
   if (!isRecord(payload)) throw new Error(`${prefix}用例输入必须是 JSON 对象`);
   const rec = payload as JsonRecord;
-  const title = String(rec.title ?? '').trim();
+  const title = textOrEmpty(rec.title).trim();
   if (!title) throw new Error(`${prefix}用例缺少有效的 title`);
   const kind = String(rec.kind ?? 'ui').trim().toLowerCase();
   if (kind !== 'ui' && kind !== 'api') throw new Error(`${prefix}用例 kind 只能是 ui 或 api`);
@@ -424,20 +425,14 @@ function resolveSheetFrozen(projectId: string, loadedPlan: LoadedPlan | null): F
 function matchDesignEntry(frozen: FrozenDesign, payload: JsonRecord, planCase: string | null): JsonRecord | null {
   const norm = (s: unknown): string => String(s || '').trim().toLowerCase();
   const payloadBinding = getRec(payload.design_binding);
-  const explicitCase = String(
-    planCase
+  const explicitCase = textOrEmpty(planCase
       ?? payload.case_id
       ?? payload.design_id
       ?? payloadBinding.case_id
-      ?? payloadBinding.design_id
-      ?? '',
-  ).trim();
-  const explicitScenario = String(
-    payload.scenario_id
+      ?? payloadBinding.design_id).trim();
+  const explicitScenario = textOrEmpty(payload.scenario_id
       ?? payload.scenario
-      ?? payloadBinding.scenario_id
-      ?? '',
-  ).trim();
+      ?? payloadBinding.scenario_id).trim();
   const itemIdx = Number(payload.item);
   if (Number.isInteger(itemIdx) && itemIdx >= 1 && itemIdx <= frozen.cases.length) {
     return frozen.cases[itemIdx - 1] ?? null;
@@ -506,16 +501,13 @@ function enforceFormalCaseDesignGate(
     && String(declaredVer) !== String(frozen.design_version)
   ) {
     let unchangedInLineage = false;
-    const candidateCid = String(
-      planCase
+    const candidateCid = textOrEmpty(planCase
         ?? payload.case_id
         ?? payload.design_id
         ?? payloadBinding.case_id
         ?? payloadBinding.design_id
         ?? matched?.case_id
-        ?? matched?.id
-        ?? '',
-    ).trim();
+        ?? matched?.id).trim();
     const reqVerNum = Number(declaredVer);
     const curVerNum = Number(frozen.design_version);
     if (candidateCid && Number.isInteger(reqVerNum) && reqVerNum >= 1 && Number.isInteger(curVerNum) && reqVerNum <= curVerNum) {
@@ -536,7 +528,7 @@ function enforceFormalCaseDesignGate(
       );
     }
   }
-  const declaredHash = String(payload.design_hash ?? payloadBinding.design_hash ?? '').trim();
+  const declaredHash = textOrEmpty(payload.design_hash ?? payloadBinding.design_hash).trim();
   if (declaredHash && frozen.design_hash && declaredHash !== String(frozen.design_hash)) {
     throw makeCodedError(
       'DESIGN_HASH_MISMATCH',
@@ -544,24 +536,18 @@ function enforceFormalCaseDesignGate(
     );
   }
 
-  const explicitCaseId = String(
-    planCase
+  const explicitCaseId = textOrEmpty(planCase
       ?? payload.case_id
       ?? payload.design_id
       ?? payloadBinding.case_id
       ?? payloadBinding.design_id
       ?? matched?.case_id
-      ?? matched?.id
-      ?? '',
-  ).trim();
-  const explicitScenarioId = String(
-    payload.scenario_id
+      ?? matched?.id).trim();
+  const explicitScenarioId = textOrEmpty(payload.scenario_id
       ?? payload.scenario
       ?? payloadBinding.scenario_id
       ?? matched?.scenario_id
-      ?? matched?.scenario
-      ?? '',
-  ).trim();
+      ?? matched?.scenario).trim();
 
   if (frozen.cases.length > 0 && !matched && current === null) {
     throw makeCodedError(

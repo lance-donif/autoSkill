@@ -1,4 +1,5 @@
 // Initialize, inspect and transfer one complete external data root without replacing program files.
+import { textOrEmpty } from './core/text.mts';
 import { createHash } from 'node:crypto';
 import {
   copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, rmdirSync, statSync, unlinkSync,
@@ -144,7 +145,9 @@ function planSources(root: string, skill: string | null, { origin = null }: { or
     } catch (err) {
       if (err instanceof UnmappedPathError) {
         found.push(resolve(transportPath(process.env.AUTOSKILL_CASE_SKILL, origin)));
-      } else throw err;
+      } else {
+        throw err;
+      }
     }
   }
   const database = join(root, '.local/autoskill.db');
@@ -162,7 +165,9 @@ function planSources(root: string, skill: string | null, { origin = null }: { or
           } catch (err) {
             if (err instanceof UnmappedPathError) {
               found.push(transportPath(row.plan_path, origin));
-            } else throw err;
+            } else {
+              throw err;
+            }
           }
         }
       }
@@ -348,22 +353,24 @@ export function importData(
         metadata = newMetadata(dst, stageMeta, { legacy: !Object.keys(stageMeta).length });
       } else {
         const [actual, skill] = findSource(src);
-        manifest = withGate(actual, () => {
+        const imported = withGate(actual, () => {
           const snap = dataTransfer.snapshot(actual, stage);
           const origin: [string, string] | null = originalSource !== null ? [src, String(originalSource)] : null;
           const canonical = originalPath(actual, origin);
           const stageMeta = readMetadata(stage);
-          metadata = newMetadata(dst, stageMeta, { legacy: !Object.keys(stageMeta).length });
+          const metadata = newMetadata(dst, stageMeta, { legacy: !Object.keys(stageMeta).length });
           metadata.legacy_roots = [...new Set([...(metadata.legacy_roots ?? []), canonical])];
           dataTransfer.writeJson(join(stage, 'data-root.json'), metadata);
           collectPlans(stage, stage, metadata, skill, { origin });
           copyRuntimeSettings(skill, stage);
-          return snap;
+          return { snap, metadata };
         });
+        manifest = imported.snap;
+        metadata = imported.metadata;
       }
-      metadata!.legacy_roots = [...new Set([...(metadata!.legacy_roots ?? []), ...(metadata!.locations ?? [])])];
-      metadata!.locations = [...new Set([...(metadata!.locations ?? []), dst])];
-      dataTransfer.writeJson(join(stage, 'data-root.json'), metadata!);
+      metadata.legacy_roots = [...new Set([...(metadata.legacy_roots ?? []), ...(metadata.locations ?? [])])];
+      metadata.locations = [...new Set([...(metadata.locations ?? []), dst])];
+      dataTransfer.writeJson(join(stage, 'data-root.json'), metadata);
       dataRuntime.attach(stage, { force: true, locationRoot: dst });
       dataTransfer.writeJson(join(stage, '.local/data-import.json'), {
         source: String(originalSource || src),
@@ -393,7 +400,7 @@ export function importData(
       status: 'imported',
       source: String(originalSource || src),
       root: dst,
-      data_id: metadata!.data_id,
+      data_id: metadata.data_id,
       files: fileCount,
       requires_restart: dst !== workspace(),
       manifest: { files: fileCount, verified: true },
@@ -460,7 +467,7 @@ export function downloadFile(exportId: unknown, rootDir: string = workspace()): 
   if (!Object.keys(receipt).length || receipt.export_id !== exportId || !runtimeIdentity.isLocal(receipt.location, rootDir)) {
     throw new DataError('not_found', '当前数据位置没有可下载的这份导出，请重新导出');
   }
-  const file = String(receipt.archive ?? '');
+  const file = textOrEmpty(receipt.archive);
   if (!isFile(file) || statSync(file).size !== receipt.size || dataTransfer.digest(file) !== receipt.sha256) {
     throw new DataError('invalid_data', '导出文件不存在或已变化，不能交付为原数据包');
   }

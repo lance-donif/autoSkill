@@ -65,8 +65,8 @@ function loadSnapshotTableHelpers() {
   };
 }
 
-describe('lineage-contract: task-report-data page_url join & multi-page isolation', () => {
-  it('joins inventory.pages sample_url/route_pattern by page_id with zero cross-page leakage (PBT seed=202612201)', () => {
+void describe('lineage-contract: task-report-data page_url join & multi-page isolation', () => {
+  void it('joins inventory.pages sample_url/route_pattern by page_id with zero cross-page leakage (PBT seed=202612201)', () => {
     const { buildComponentTableForSnapshot } = loadSnapshotTableHelpers();
     const rng = createSeededRng(202612201);
     for (let iter = 0; iter < 50; iter += 1) {
@@ -125,8 +125,8 @@ describe('lineage-contract: task-report-data page_url join & multi-page isolatio
   });
 });
 
-describe('lineage-contract: REQ-RECORDED Plan B eradication', () => {
-  it('allows requirement_ids: [] in case.schema.json and emits [] from builder with no REQ-RECORDED injection', () => {
+void describe('lineage-contract: REQ-RECORDED Plan B eradication', () => {
+  void it('allows requirement_ids: [] in case.schema.json and emits [] from builder with no REQ-RECORDED injection', () => {
     const schema = JSON.parse(readFileSync(join(SKILL, 'references', 'case.schema.json'), 'utf8')) as {
       required?: string[];
       properties?: { requirement_ids?: { minItems?: number; uniqueItems?: boolean; items?: { minLength?: number } } };

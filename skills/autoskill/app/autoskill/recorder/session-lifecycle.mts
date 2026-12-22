@@ -59,7 +59,6 @@ import {
   type PlannedCaseRow,
   type ProjectConfig,
   type RecordingState,
-  type RecordingStep,
   type SetupResultItem,
   type TestCaseDocument,
 } from './session-state.mts';

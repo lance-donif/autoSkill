@@ -69,7 +69,7 @@ export function normalizeBareRefToken(
  * (e.g. a ref captured from a nested iframe rather than a native Playwright aria-ref).
  */
 export function isNestedRef(
-  refs: Record<string, RefMapEntry | unknown> | null | undefined,
+  refs: Record<string, unknown> | null | undefined,
   token: unknown,
 ): boolean {
   const raw = String(token ?? '').trim();

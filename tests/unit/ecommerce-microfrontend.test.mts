@@ -498,8 +498,8 @@ function createShadowRoot(ownerDoc: MockDocument, children: MockElement[] = []):
 // 1. MARK_CLICKABLES_JS（Vue 3 / React / Vue 2 + 过滤与上限 300 保护）
 // ---------------------------------------------------------------------------
 
-describe('MARK_CLICKABLES_JS 电商微前端点击标记', () => {
-  it('标记 Vue 3 (_vei)、React (__reactProps$)、Vue 2 (__vue__) 商品卡片/SKU 按钮，跳过非点击事件与原生按钮/异常尺寸', () => {
+void describe('MARK_CLICKABLES_JS 电商微前端点击标记', () => {
+  void it('标记 Vue 3 (_vei)、React (__reactProps$)、Vue 2 (__vue__) 商品卡片/SKU 按钮，跳过非点击事件与原生按钮/异常尺寸', () => {
     const { doc, win, body } = createMockDocument({ innerWidth: 1200, innerHeight: 800 });
 
     const vue3Sku = createMockElement('div', {
@@ -615,7 +615,7 @@ describe('MARK_CLICKABLES_JS 电商微前端点击标记', () => {
     assert.equal(hugeContainer.onclick, null);
   });
 
-  it('超过 300 个可标记微前端 SKU 节点时触发上限 300 保护', () => {
+  void it('超过 300 个可标记微前端 SKU 节点时触发上限 300 保护', () => {
     const { doc, win, body } = createMockDocument({ innerWidth: 1440, innerHeight: 900 });
     const nodes = [];
     for (let i = 0; i < 320; i += 1) {
@@ -645,7 +645,7 @@ describe('MARK_CLICKABLES_JS 电商微前端点击标记', () => {
 // 2. PAGE_FEED_JS（Element UI / Ant Design / Vant Toast 去重、截断、上限 10、排空）
 // ---------------------------------------------------------------------------
 
-describe('PAGE_FEED_JS 电商 Toast 提示队列', () => {
+void describe('PAGE_FEED_JS 电商 Toast 提示队列', () => {
   type MutationCallback = (records: Array<{ addedNodes: MockElement[]; target: MockElement }>) => void;
 
   function createFeedSandbox(doc: MockDocument, win: MockWindow) {
@@ -671,7 +671,7 @@ describe('PAGE_FEED_JS 电商 Toast 提示队列', () => {
     };
   }
 
-  it('捕获 Element UI / Ant Design / Vant toast，支持去重、120 字符截断、上限 10 条及排空后清空', () => {
+  void it('捕获 Element UI / Ant Design / Vant toast，支持去重、120 字符截断、上限 10 条及排空后清空', () => {
     const { doc, win, body } = createMockDocument();
 
     const elMsg = createMockElement('div', {
@@ -750,8 +750,8 @@ describe('PAGE_FEED_JS 电商 Toast 提示队列', () => {
 // 3. buildDiscoveryScript()(mockDoc) 复杂电商微前端发现配额、去重键与属性
 // ---------------------------------------------------------------------------
 
-describe('buildDiscoveryScript 复杂电商微前端发现', () => {
-  it('校验主区配额 80、侧边栏配额 25、结账弹窗豁免主区配额、Shadow DOM 与同源 iframe 统计', () => {
+void describe('buildDiscoveryScript 复杂电商微前端发现', () => {
+  void it('校验主区配额 80、侧边栏配额 25、结账弹窗豁免主区配额、Shadow DOM 与同源 iframe 统计', () => {
     const { doc, body } = createMockDocument({
       url: 'https://shop.example.com/checkout',
       title: '跨境电商收银台',
@@ -846,7 +846,7 @@ describe('buildDiscoveryScript 复杂电商微前端发现', () => {
     assert.equal(res.iframes[0]?.title, '同源支付');
   });
 
-  it('在未触顶配额时验证去重键、in_shadow、in_frame 与 depth>=6 阻断', () => {
+  void it('在未触顶配额时验证去重键、in_shadow、in_frame 与 depth>=6 阻断', () => {
     const { doc, body } = createMockDocument({ url: 'https://shop.example.com/detail' });
 
     // 同一页面两个完全相同 role/label/selector 的按钮 -> 去重为 1 条
@@ -955,8 +955,8 @@ describe('buildDiscoveryScript 复杂电商微前端发现', () => {
 // 4. DOM_SNAPSHOT_FN（SKU 表格 fixed 表头/右侧固定操作列遮挡 + frame/shadow + 过滤）
 // ---------------------------------------------------------------------------
 
-describe('DOM_SNAPSHOT_FN 遮挡判定与微前端标记', () => {
-  it('识别 fixed 表头与右侧固定操作列遮挡、frame/shadow 标记并过滤零尺寸/script 节点', () => {
+void describe('DOM_SNAPSHOT_FN 遮挡判定与微前端标记', () => {
+  void it('识别 fixed 表头与右侧固定操作列遮挡、frame/shadow 标记并过滤零尺寸/script 节点', () => {
     const fixedHeader = createMockElement('div', {
       id: 'sku-fixed-header',
       className: 'sku-header-bar',
@@ -1079,8 +1079,8 @@ describe('DOM_SNAPSHOT_FN 遮挡判定与微前端标记', () => {
 // 5. parseSnapshotArgs / mergeDeltaRefs（多页面/抽屉增量快照）
 // ---------------------------------------------------------------------------
 
-describe('session.mjs parseSnapshotArgs 与 mergeDeltaRefs', () => {
-  it('正确解析多页面/抽屉增量快照参数，并在 partial 切片时自动关闭 full', () => {
+void describe('session.mjs parseSnapshotArgs 与 mergeDeltaRefs', () => {
+  void it('正确解析多页面/抽屉增量快照参数，并在 partial 切片时自动关闭 full', () => {
     const parsedDelta = parseSnapshotArgs(['-i', '-c', '-u', '-d', '3', '-s', '.sku-drawer', '--delta', '--full']);
     assert.equal(parsedDelta.interactive, true);
     assert.equal(parsedDelta.compact, true);
@@ -1106,7 +1106,7 @@ describe('session.mjs parseSnapshotArgs 与 mergeDeltaRefs', () => {
     assert.equal(parsedCompactDefault.interactive, false);
   });
 
-  it('非法快照参数抛出错误', () => {
+  void it('非法快照参数抛出错误', () => {
     assert.throws(() => parseSnapshotArgs(['--unknown-flag']), /未知 snapshot 参数/);
     assert.throws(() => parseSnapshotArgs(['--depth', '0']), /正整数/);
     assert.throws(() => parseSnapshotArgs(['--limit=-5']), /正整数/);
@@ -1116,7 +1116,7 @@ describe('session.mjs parseSnapshotArgs 与 mergeDeltaRefs', () => {
     assert.throws(() => parseSnapshotArgs(['--grep', '']), /非空匹配关键词/);
   });
 
-  it('mergeDeltaRefs 支持 @ 前缀剥离、removedRefs 清理、unchanged 保留与 full 整表重置', () => {
+  void it('mergeDeltaRefs 支持 @ 前缀剥离、removedRefs 清理、unchanged 保留与 full 整表重置', () => {
     const rec: RecordingState = {
       project_id: 'ecom-demo',
       steps: [],

@@ -36,7 +36,7 @@ export interface DependencyGraph {
 
 export interface TraverseOptions {
   maxDepth?: number;
-  kind?: 'sync' | 'async' | string;
+  kind?: string;
 }
 
 export interface TraversalResult {

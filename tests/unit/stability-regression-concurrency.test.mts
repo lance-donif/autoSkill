@@ -259,7 +259,9 @@ function createFlakyServerHandler(counters: FlakyCounters): HttpHandler {
   return (req, res) => {
     const fn = routes[req.url ?? ''];
     if (fn) fn(res, counters);
-    else res.writeHead(404).end();
+    else {
+      res.writeHead(404).end();
+    }
   };
 }
 
@@ -340,7 +342,9 @@ function serveSubmitOrder(req: IncomingMessage, res: ServerResponse, state: Sess
 function serveHomePage(req: IncomingMessage, res: ServerResponse, state: SessionRecoveryState) {
   const { authed } = readCookieSession(req, state.validSessions);
   if (!authed) res.writeHead(302, { location: '/login' }).end();
-  else res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end('<div id="welcome">WELCOME_USER</div>');
+  else {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end('<div id="welcome">WELCOME_USER</div>');
+  }
 }
 
 function createSessionRecoveryHandler(state: SessionRecoveryState): HttpHandler {
@@ -357,12 +361,14 @@ function createSessionRecoveryHandler(state: SessionRecoveryState): HttpHandler 
   return (req, res) => {
     const fn = routes[`${req.method ?? ''} ${req.url ?? ''}`];
     if (fn) fn(req, res, state);
-    else res.writeHead(404).end();
+    else {
+      res.writeHead(404).end();
+    }
   };
 }
 
-describe('Agent 06 — 用例稳定性分级准入、增量回归真实 Worker 顺序与高并发故障恢复验收', () => {
-  test('1. 每3次失败1次与首次失败用例准确判定为 Flaky，绝不掩盖首次失败或误标为 Stable', browserTest, () => withTempWorkspace(async (root) => {
+void describe('Agent 06 — 用例稳定性分级准入、增量回归真实 Worker 顺序与高并发故障恢复验收', () => {
+  void test('1. 每3次失败1次与首次失败用例准确判定为 Flaky，绝不掩盖首次失败或误标为 Stable', browserTest, () => withTempWorkspace(async (root) => {
     const counters = { uiHits: 0, firstFailHits: 0, obsHits: 0 };
     await withHttpServer(createFlakyServerHandler(counters), async (baseUrl) => {
       const pid = 'flaky-detect-proj';
@@ -429,7 +435,7 @@ describe('Agent 06 — 用例稳定性分级准入、增量回归真实 Worker �
     });
   }));
 
-  test('2. 完整演进 Draft → Recorded → Verified → Stable（含 5次CI准入、20次连续观察0泄漏）及写用例脏数据防护', browserTest, () => withTempWorkspace(async (root) => {
+  void test('2. 完整演进 Draft → Recorded → Verified → Stable（含 5次CI准入、20次连续观察0泄漏）及写用例脏数据防护', browserTest, () => withTempWorkspace(async (root) => {
     const state: EvolutionState = { createdSkus: new Set<string>(), totalMutateCalls: 0 };
 
     await withHttpServer(createEvolutionServerHandler(state), async (baseUrl) => {
@@ -559,7 +565,7 @@ describe('Agent 06 — 用例稳定性分级准入、增量回归真实 Worker �
     });
   }));
 
-  test('3. 增量回归真实 Worker 执行顺序闭环：前置依赖 → 上次失败 → 上次受阻 → 直接受影响 → 上下游依赖 → 其他可复用', () => withTempWorkspace(async (root) => {
+  void test('3. 增量回归真实 Worker 执行顺序闭环：前置依赖 → 上次失败 → 上次受阻 → 直接受影响 → 上下游依赖 → 其他可复用', () => withTempWorkspace(async (root) => {
     const serverTimeline: string[] = [];
     await withHttpServer((req, res) => {
       serverTimeline.push(req.url ?? '');
@@ -678,7 +684,7 @@ describe('Agent 06 — 用例稳定性分级准入、增量回归真实 Worker �
     });
   }));
 
-  test('4. 并发双账号重叠、独立浏览器上下文零串扰、同账号互斥与环境变量隔离', browserTest, () => withTempWorkspace(async (root) => {
+  void test('4. 并发双账号重叠、独立浏览器上下文零串扰、同账号互斥与环境变量隔离', browserTest, () => withTempWorkspace(async (root) => {
     let activeParallel = 0;
     let peakParallel = 0;
     let activeBuyerA = 0;
@@ -795,7 +801,7 @@ describe('Agent 06 — 用例稳定性分级准入、增量回归真实 Worker �
     });
   }));
 
-  test('5. 登录失效自动重登恢复（UI 跳回登录页 & 写操作不重复提交）', browserTest, () => withTempWorkspace(async (root) => {
+  void test('5. 登录失效自动重登恢复（UI 跳回登录页 & 写操作不重复提交）', browserTest, () => withTempWorkspace(async (root) => {
     const state: SessionRecoveryState = {
       tokenSeq: 0,
       validSessions: new Set<string>(),
@@ -841,7 +847,7 @@ describe('Agent 06 — 用例稳定性分级准入、增量回归真实 Worker �
     });
   }));
 
-  test('6. 任务取消及时释放浏览器/临时目录/账号锁、孤儿 Worker PID (SIGKILL) 恢复与重复请求幂等', browserTest, () => withTempWorkspace(async (root) => {
+  void test('6. 任务取消及时释放浏览器/临时目录/账号锁、孤儿 Worker PID (SIGKILL) 恢复与重复请求幂等', browserTest, () => withTempWorkspace(async (root) => {
     let apiExecCount = 0;
     let slowRequestNotify: (() => void) | null = null;
 
@@ -964,7 +970,7 @@ describe('Agent 06 — 用例稳定性分级准入、增量回归真实 Worker �
     });
   }));
 
-  test('7. Agent 06 ↔ Agent 05 证据链闭环核查：UI / 多规则 API / 前置登录 / Fail / Blocked 贯通 coverage 与 14列 Excel', browserTest, () => withTempWorkspace(async (root) => {
+  void test('7. Agent 06 ↔ Agent 05 证据链闭环核查：UI / 多规则 API / 前置登录 / Fail / Blocked 贯通 coverage 与 14列 Excel', browserTest, () => withTempWorkspace(async (root) => {
     const closureRoutes: Record<string, (res: ServerResponse) => void> = {
       '/api/auth': (res) => { res.writeHead(200, { 'content-type': 'application/json' }).end('{"token":"EV_TOK","role":"vip"}'); },
       '/api/order-detail': (res) => {
@@ -980,7 +986,9 @@ describe('Agent 06 — 用例稳定性分级准入、增量回归真实 Worker �
     await withHttpServer((req, res) => {
       const fn = closureRoutes[req.url ?? ''];
       if (fn) fn(res);
-      else res.writeHead(404).end();
+      else {
+        res.writeHead(404).end();
+      }
     }, async (baseUrl) => {
       const pid = 'evidence-closure-proj';
       const apiLogin = makeApiCase('TC-API-AUTH', '前置鉴权接口登录', 'POST', '/api/auth', {

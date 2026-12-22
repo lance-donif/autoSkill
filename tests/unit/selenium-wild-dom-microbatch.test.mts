@@ -148,7 +148,7 @@ async function startWildDomServer() {
   };
 }
 
-test('DSH micro-batch freeze + wild DOM (slow subresource click, unnamed @eN pointer drag, zero-click display page, shadow heading ref, SVG :root, navigation_coverage split)', browserTest, async (t) => {
+void test('DSH micro-batch freeze + wild DOM (slow subresource click, unnamed @eN pointer drag, zero-click display page, shadow heading ref, SVG :root, navigation_coverage split)', browserTest, async (t) => {
   const workspace = mkdtempSync(join(tmpdir(), 'autoskill-wild-dom-'));
   t.after(() => rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   const site = await startWildDomServer();
@@ -385,7 +385,7 @@ test('DSH micro-batch freeze + wild DOM (slow subresource click, unnamed @eN poi
   assert.equal(saved.length, 4);
 });
 
-test('oversized links use the visible hit area and still respect overlays and offscreen bounds', browserTest, async (t) => {
+void test('oversized links use the visible hit area and still respect overlays and offscreen bounds', browserTest, async (t) => {
   const browser = await chromium.launch({ executablePath });
   t.after(() => browser.close());
   const driver = new PlaywrightDriver({ timeout_seconds: 1.5 }, true);

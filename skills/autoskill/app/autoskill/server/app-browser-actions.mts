@@ -1,3 +1,4 @@
+import { textOrEmpty } from '../core/text.mts';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import * as browserConfig from '../browser-config.mts';
@@ -142,7 +143,9 @@ export function parseBrowserRawRequest(body: unknown, request: ActionHttpRequest
   let browserSession;
   if (rawSession === null || rawSession === undefined) browserSession = sessionNameFallback();
   else if (typeof rawSession === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(rawSession)) browserSession = rawSession;
-  else throw new Error('session 名称无效');
+  else {
+    throw new Error('session 名称无效');
+  }
   const stdinText = body.stdin ?? null;
   if (stdinText !== null && typeof stdinText !== 'string') throw new Error('stdin 必须是字符串');
   if (args[0] === 'eval' && args.length === 1 && typeof stdinText === 'string' && stdinText.trim()) {
@@ -242,7 +245,7 @@ export function handleDraftCommand(browserSession: string, args: string[]): Json
 }
 
 export function isCheckboxTargetToken(token: unknown): boolean {
-  const trimmed = String(token ?? '').trim();
+  const trimmed = textOrEmpty(token).trim();
   if (!trimmed) return true;
   return (
     AT_REF_RE.test(trimmed) || BARE_REF_RE.test(trimmed)
@@ -359,7 +362,7 @@ export function validateInteractiveActionArgs(args: string[]): void {
 }
 
 export function parsePositiveSeconds(raw: unknown, flagName: string, allowZero = false): number {
-  const trimmed = String(raw ?? '').trim();
+  const trimmed = textOrEmpty(raw).trim();
   const num = Number(trimmed);
   const valid = trimmed.length > 0 && Number.isFinite(num) && (allowZero ? num >= 0 : num > 0);
   if (!valid) throw new RecordError(`${flagName} 参数必须是${allowZero ? '非负' : '大于 0 的'}秒数`);
@@ -448,7 +451,7 @@ export async function executeRawInlineAssertion(browserSession: string, args: st
   let iframeNote = '';
   const refId = typeof tgt === 'string' ? tgt.trim().replace(/^@/, '') : '';
   if (kind === 'contains' && /^e\d+$/.test(refId) && typeof expected === 'string' && expected
-    && String(draft.refs?.[refId]?.role ?? '').toLowerCase() === 'iframe') {
+    && textOrEmpty(draft.refs?.[refId]?.role).toLowerCase() === 'iframe') {
     iframeNote = `@${refId} 是整块 iframe，已改为在其中查找文字「${expected}」`;
     kind = 'visible';
     tgt = `text=${expected}`;

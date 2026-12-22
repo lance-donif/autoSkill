@@ -1,4 +1,5 @@
 // Coverage gap query parsing, filtering, cursor encoding/decoding, and TTL-bounded snapshot pagination.
+import { textOrEmpty } from '../core/text.mts';
 import { randomUUID } from 'node:crypto';
 import * as coverageEngine from '../coverage/index.mts';
 import { sha256, stableJson } from '../files.mts';
@@ -740,7 +741,7 @@ export function paginateCoverageGaps(
     filteredCount: filtered.length,
   });
   const currentRevision = computeGapRevision(cov, counts.total, filtered);
-  const projectId = String(cov.project_id ?? '');
+  const projectId = textOrEmpty(cov.project_id);
 
   let activeSnap: GapSnapshotEntry;
   let offset = 0;

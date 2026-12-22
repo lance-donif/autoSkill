@@ -1,4 +1,5 @@
 // Keep source-backed functional case prose separate from executable browser and HTTP data.
+import { textOrEmpty } from './core/text.mts';
 import { isRecord } from './files.mts';
 import * as ir from './replay/ir.mts';
 
@@ -42,7 +43,9 @@ export function extractSteps(value: unknown): string[] {
     const result: string[] = [];
     for (const line of lines) {
       if (NUMBERED.test(line) || !result.length) result.push(line);
-      else result[result.length - 1] = `${result[result.length - 1] ?? ''}\n${line}`;
+      else {
+        result[result.length - 1] = `${result[result.length - 1] ?? ''}\n${line}`;
+      }
     }
     return result;
   }
@@ -77,7 +80,7 @@ export function technicalSteps(caseObj: unknown, steps: string[]): boolean {
   if (isRecord(automation) && Object.keys(automation).length) {
     const actions = Array.isArray(automation.actions) ? automation.actions : [];
     const generated = [
-      `打开 ${String(automation.start_url ?? '')}`,
+      `打开 ${textOrEmpty(automation.start_url)}`,
       ...actions.map((step) => String(step.name || ir.describe(step))),
     ];
     if (lines.length === generated.length && lines.every((l, i) => l === generated[i])) return true;
@@ -116,7 +119,7 @@ export function setupSteps(caseObj: unknown, findCase: (caseId: string) => unkno
   const stages = rec?.extensions?.automation?.setup_cases;
   if (!Array.isArray(stages)) return [];
   return stages.filter(isRecord).map((stage) => {
-    const caseId = String(stage.case_id ?? '');
+    const caseId = textOrEmpty(stage.case_id);
     const found = caseId ? findCase(caseId) : null;
     if (isRecord(found)) {
       return { case_id: caseId, title: String(found.title ?? caseId), steps: functionalSteps(found), expected: functionalExpected(found) };
@@ -149,7 +152,7 @@ export function loginAccount(caseObj: unknown): string {
   const fills = actions
     .filter((step): step is StepLike => Boolean(step) && step.action === 'fill' && typeof step.value === 'string' && step.value.trim().length > 0 && !step.value.includes('${'));
   const named = fills.find((step) => !NOT_ACCOUNT_FIELD.test(JSON.stringify([step.name ?? '', step.target ?? '', step.locators ?? ''])));
-  return String((named ?? (fills.length > 1 ? fills[0] : null))?.value ?? '').trim();
+  return textOrEmpty((named ?? (fills.length > 1 ? fills[0] : null))?.value).trim();
 }
 
 export function functionalPreconditions(caseObj: unknown): string {
@@ -254,7 +257,7 @@ const STEPS_BOILERPLATE_SET = new Set([
 function normalizeProseLines(input: unknown): string[] {
   const rawList = Array.isArray(input)
     ? input.flatMap((item) => String(item ?? '').split(/\r?\n/))
-    : String(input ?? '').split(/\r?\n/);
+    : textOrEmpty(input).split(/\r?\n/);
   return rawList
     .map((line) => line.trim().replace(LEADING_LIST_PREFIX_RE, '').trim())
     .filter(Boolean);
@@ -325,10 +328,10 @@ export function findReadabilityIssues({
 } = {}): string[] {
   const issues: string[] = [];
   const stepList = Array.isArray(steps) ? steps : extractSteps(steps);
-  const expText = Array.isArray(expected) ? (proseText(expected) ?? '') : String(expected ?? '');
+  const expText = Array.isArray(expected) ? (proseText(expected) ?? '') : textOrEmpty(expected);
   const fields: Array<[string, string]> = [
-    ['用例标题', String(title ?? '')],
-    ['前置条件', String(preconditions ?? '')],
+    ['用例标题', textOrEmpty(title)],
+    ['前置条件', textOrEmpty(preconditions)],
     ['预期结果', expText],
     ...stepList.map((s, idx): [string, string] => [`第 ${idx + 1} 步`, String(s ?? '')]),
   ];

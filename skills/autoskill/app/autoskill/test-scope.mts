@@ -1,6 +1,7 @@
 // The list of things one task has to test, owned by the server: registered once, ticked off by saved cases.
 // Supports both simple title checklists and structured case_id/feature_id/scenario_id/page/source entries,
 // and synchronizes frozen design bindings with the task lifecycle engine.
+import { textOrEmpty } from './core/text.mts';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join } from 'node:path';
 import * as database from './database.mts';
@@ -100,9 +101,9 @@ export class ScopeError extends Error {
   }
 }
 
-const clean = (value: unknown): string => String(value ?? '').replace(/\s+/g, ' ').trim();
+const clean = (value: unknown): string => textOrEmpty(value).replace(/\s+/g, ' ').trim();
 const multiline = (value: unknown): string[] =>
-  String(value ?? '')
+  textOrEmpty(value)
     .replace(/\r\n?/g, '\n')
     .split('\n')
     .map((line) => line.trim())

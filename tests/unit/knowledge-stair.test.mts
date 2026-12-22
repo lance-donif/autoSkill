@@ -9,7 +9,7 @@ import * as knowledgeSync from '../../skills/autoskill/app/autoskill/knowledge-s
 import * as stair from '../../skills/autoskill/app/autoskill/knowledge-stair.mts';
 import * as projects from '../../skills/autoskill/app/autoskill/projects.mts';
 
-describe('STAIR structure-aware multi-format knowledge retrieval', () => {
+void describe('STAIR structure-aware multi-format knowledge retrieval', () => {
   let workDir = '';
   let prevWorkspace: string | undefined;
   const projectId = 'stair-unit-proj';
@@ -168,11 +168,13 @@ describe('STAIR structure-aware multi-format knowledge retrieval', () => {
 
   after(() => {
     if (prevWorkspace === undefined) delete process.env.AUTOSKILL_WORKSPACE;
-    else process.env.AUTOSKILL_WORKSPACE = prevWorkspace;
+    else {
+      process.env.AUTOSKILL_WORKSPACE = prevWorkspace;
+    }
     rmSync(workDir, { recursive: true, force: true });
   });
 
-  it('disambiguates duplicate sibling headings using full ancestor toc_path and ignores code-fence fake headers', () => {
+  void it('disambiguates duplicate sibling headings using full ancestor toc_path and ignores code-fence fake headers', () => {
     const tocRes = knowledge.toc(projectId, 'flows.md');
     const firstDoc = tocRes.documents[0];
     assert.ok(firstDoc);
@@ -191,7 +193,7 @@ describe('STAIR structure-aware multi-format knowledge retrieval', () => {
     assert.match(wmsRes.matches[0]?.excerpt ?? '', /DLQ_CARRIER_TRACK/);
   });
 
-  it('retrieves across all 8 file formats (yaml, yml, json, csv, xml, html, txt, md) and strips HTML script/style noise', () => {
+  void it('retrieves across all 8 file formats (yaml, yml, json, csv, xml, html, txt, md) and strips HTML script/style noise', () => {
     assert.equal(knowledge.search(projectId, 'IDEMPOTENCY_PAYLOAD_MISMATCH', { limit: 3 }).matches[0]?.path, 'openapi-orders.yaml');
     assert.equal(knowledge.search(projectId, 'P1_ONCALL failure_rate_threshold', { limit: 3 }).matches[0]?.path, 'gateway-rules.yml');
     assert.equal(knowledge.search(projectId, 'ROLE_PII_AUDITOR requires_mfa', { limit: 3 }).matches[0]?.path, 'rbac.json');
@@ -203,7 +205,7 @@ describe('STAIR structure-aware multi-format knowledge retrieval', () => {
     assert.equal(knowledge.search(projectId, 'FAKE_SCRIPT_TOKEN', { limit: 3 }).matches.length, 0);
   });
 
-  it('supports bilingual concept bridging, 1-edit typo tolerance, multi-hop promotion, and unanswerable rejection', () => {
+  void it('supports bilingual concept bridging, 1-edit typo tolerance, multi-hop promotion, and unanswerable rejection', () => {
     // Bilingual bridge: Chinese query -> English YAML/JSON content
     const biRes = knowledge.search(projectId, '熔断 告警 0.35', { limit: 5 });
     assert.equal(biRes.matches[0]?.path, 'gateway-rules.yml');
@@ -223,7 +225,7 @@ describe('STAIR structure-aware multi-format knowledge retrieval', () => {
     assert.equal(unansRes.matches.length, 0);
   });
 
-  it('injects global ToC outlines into truncated context previews and supports exact section reads', () => {
+  void it('injects global ToC outlines into truncated context previews and supports exact section reads', () => {
     const preview = contextService.knowledge(projectId, { previewChars: 1500 });
     const flowsRow = preview.knowledge.find((r) => r.file === 'knowledge/flows.md');
     assert.ok(flowsRow);
@@ -240,7 +242,7 @@ describe('STAIR structure-aware multi-format knowledge retrieval', () => {
     assert.match(sec.content, /DLQ_CARRIER_TRACK/);
   });
 
-  it('invalidates cached index immediately on file mutation and deletion', async () => {
+  void it('invalidates cached index immediately on file mutation and deletion', async () => {
     await knowledge.write(projectId, 'dynamic.md', '# 动态测试\n## 1 初始章节\n包含初始标记 INIT_TOKEN_ALPHA。\n');
     assert.equal(knowledge.search(projectId, 'INIT_TOKEN_ALPHA', { limit: 3 }).matches[0]?.path, 'dynamic.md');
 
@@ -251,7 +253,7 @@ describe('STAIR structure-aware multi-format knowledge retrieval', () => {
     unlinkSync(knowledge.filePath(projectId, 'dynamic.md'));
     assert.equal(knowledge.search(projectId, 'UPDATED_TOKEN_BETA', { limit: 3 }).matches.length, 0);
   });
-  it('folds oversized nested JSON record payloads into bounded leaves without leaf explosion', () => {
+  void it('folds oversized nested JSON record payloads into bounded leaves without leaf explosion', () => {
     const bigPayload = {
       collections: [
         {
@@ -274,7 +276,7 @@ describe('STAIR structure-aware multi-format knowledge retrieval', () => {
     assert.equal(hits[0]?.leaf_title, 'REC-05');
   });
 
-  it('normalizes snake_case, camelCase, and English plural schema tokens at index time', () => {
+  void it('normalizes snake_case, camelCase, and English plural schema tokens at index time', () => {
     const tokens = stair.tokenizeText('ecommerce_customers orderItems productCategories', { includeUnigrams: false });
     assert.ok(tokens.includes('customer'));
     assert.ok(tokens.includes('order'));
@@ -282,7 +284,7 @@ describe('STAIR structure-aware multi-format knowledge retrieval', () => {
     assert.ok(tokens.includes('category'));
   });
 
-  it('bridges Chinese phrase queries to English multi-table JSON schemas with document-level fusion and strict trap abstention', () => {
+  void it('bridges Chinese phrase queries to English multi-table JSON schemas with document-level fusion and strict trap abstention', () => {
     const schemas = [
       {
         path: 'schemas/cards.schema.json',
@@ -338,7 +340,7 @@ describe('STAIR structure-aware multi-format knowledge retrieval', () => {
     assert.equal(trapHits.length, 0);
   });
 
-  it('boosts ordered tight-window partial queries when punctuation is stripped and dampens generic attribute anchors in cross-lingual mode', () => {
+  void it('boosts ordered tight-window partial queries when punctuation is stripped and dampens generic attribute anchors in cross-lingual mode', () => {
     const docs = [
       {
         path: 'catalog/queries.json',
@@ -359,7 +361,7 @@ describe('STAIR structure-aware multi-format knowledge retrieval', () => {
     const hits = stair.searchCorpus(idx, '平均信用限额超过50000 并且关联交易信息后筛选出平均', { limit: 3 });
     assert.equal(hits[0]?.leaf_title, 'Q1');
   });
-  it('prunes boilerplate DDL/JSON metadata types from schema leaves and separates primary JSON record text from auxiliary payload', () => {
+  void it('prunes boilerplate DDL/JSON metadata types from schema leaves and separates primary JSON record text from auxiliary payload', () => {
     const schemaJson = JSON.stringify({
       format: 'table-schema-v1',
       tables: [
@@ -398,7 +400,7 @@ describe('STAIR structure-aware multi-format knowledge retrieval', () => {
     const recHits = stair.searchCorpus(recIdx, 'refund_settlement_window', { limit: 2 });
     assert.equal(recHits[0]?.leaf_title, 'R2');
   });
-  it('supports CN->EN cross-lingual retrieval in mixed-language projects with default Chinese starter files while rejecting traps', () => {
+  void it('supports CN->EN cross-lingual retrieval in mixed-language projects with default Chinese starter files while rejecting traps', () => {
     const mixedId = 'stair-mixed-lang-proj';
     projects.create('STAIR Mixed Project', 'http://127.0.0.1:4101', 'web', mixedId);
     const mixedKbDir = join(projects.projectPath(mixedId), 'knowledge');
@@ -430,7 +432,7 @@ describe('STAIR structure-aware multi-format knowledge retrieval', () => {
     assert.equal(trapRes.matches.length, 0);
   });
 
-  it('guards against stack overflow on deeply nested JSON (3000 levels) and deeply nested XML', () => {
+  void it('guards against stack overflow on deeply nested JSON (3000 levels) and deeply nested XML', () => {
     const deepJson = `${'{"a":'.repeat(3000)}1${'}'.repeat(3000)}`;
     const jsonLeaves = stair.extractDocumentLeaves('deep.json', deepJson, '.json');
     assert.ok(Array.isArray(jsonLeaves) && jsonLeaves.length >= 1);
@@ -440,7 +442,7 @@ describe('STAIR structure-aware multi-format knowledge retrieval', () => {
     assert.ok(Array.isArray(xmlLeaves) && xmlLeaves.length >= 1);
   });
 
-  it('includes yaml, yml, xml, and html files in summarizeProjectKnowledge() matching INDEXABLE_EXTENSIONS', () => {
+  void it('includes yaml, yml, xml, and html files in summarizeProjectKnowledge() matching INDEXABLE_EXTENSIONS', () => {
     const summary = knowledgeSync.summarizeProjectKnowledge(projectId);
     assert.ok(summary && typeof summary.total === 'number' && summary.total >= 6);
     const allFiles = knowledge.files(projectId)
@@ -455,7 +457,7 @@ describe('STAIR structure-aware multi-format knowledge retrieval', () => {
     assert.ok(listed.has('openapi-orders.yaml') || listed.has('gateway-rules.yml') || listed.has('settlement.xml') || listed.has('runbook.html'));
   });
 
-  it('hardens searchCorpus limit boundaries and strips unclosed HTML script/style blocks', () => {
+  void it('hardens searchCorpus limit boundaries and strips unclosed HTML script/style blocks', () => {
     const idx = stair.buildCorpusIndex([
       {
         path: 'unclosed.html',

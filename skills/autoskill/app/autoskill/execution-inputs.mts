@@ -23,7 +23,7 @@ import * as sessions from './sessions.mts';
 type JsonRecord = Record<string, unknown>;
 type FileStamp = readonly (string | number | null)[];
 type StampTable = Map<string, FileStamp> | Record<string, FileStamp>;
-type ObserveFn = (file: string) => FileStamp | unknown;
+type ObserveFn = (file: string) => unknown;
 type SourceCheckCache = Map<string, [unknown, Map<string, FileStamp>] | [string, boolean]>;
 
 interface PackageJsonShape {
@@ -371,7 +371,9 @@ function validateCandidates(items: CaseLike[]): void {
     if (seen.has(c.id)) throw new Error('候选用例编号重复');
     seen.add(c.id);
     if (c.kind === 'ui') ir.validate(c.extensions?.automation);
-    else store.validateSavedApiContract(c as unknown as Parameters<typeof store.validateSavedApiContract>[0]);
+    else {
+      store.validateSavedApiContract(c as unknown as Parameters<typeof store.validateSavedApiContract>[0]);
+    }
   }
 }
 

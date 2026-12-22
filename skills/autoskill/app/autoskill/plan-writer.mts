@@ -1,4 +1,5 @@
 // Plan reading, writing, incremental append, and initial/updated delivery orchestration.
+import { textOrEmpty } from './core/text.mts';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import * as commandInput from './command-input.mts';
@@ -278,9 +279,9 @@ export function readSheet(recording: boolean, root: string = workspace()): JsonR
   const [book, sheet, columns] = _open(root);
   try {
     const meta = book.has('信息') ? book.getSheet('信息') : null;
-    const project = meta ? String(meta.cell(1, 2).value ?? '') : '';
-    const sheetRequirement = meta && meta.max_row >= 4 && String(meta.cell(4, 1).value ?? '') === '需求'
-      ? String(meta.cell(4, 2).value ?? '').trim() || null
+    const project = meta ? textOrEmpty(meta.cell(1, 2).value) : '';
+    const sheetRequirement = meta && meta.max_row >= 4 && textOrEmpty(meta.cell(4, 1).value) === '需求'
+      ? textOrEmpty(meta.cell(4, 2).value).trim() || null
       : null;
     const rows = _rows(sheet, columns).map(([, row]) => row);
     const metadataFile = join(folder, 'design.json');

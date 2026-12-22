@@ -154,7 +154,7 @@ interface OccludedErrorLike {
   };
 }
 
-describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->HTTPS & sessionStorage', () => {
+void describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->HTTPS & sessionStorage', () => {
   let server: Server;
   let baseUrl: string;
   let browser: Browser | null = null;
@@ -367,7 +367,7 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
     rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it('allows HTTP->HTTPS same-host upgrade while blocking cross-origin and HTTPS->HTTP downgrade', () => {
+  void it('allows HTTP->HTTPS same-host upgrade while blocking cross-origin and HTTPS->HTTP downgrade', () => {
     for (const fn of [navSameOriginOrHttpsUpgrade, scannerSameOriginOrHttpsUpgrade]) {
       assert.equal(fn('https://shop.example.test/admin', 'http://shop.example.test'), true);
       assert.equal(fn('http://shop.example.test/admin', 'http://shop.example.test'), true);
@@ -377,7 +377,7 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
     }
   });
 
-  it('downgrades regular secure:true HTTPS cookies for same-host HTTP hop while preserving __Host-/__Secure- prefixes', () => {
+  void it('downgrades regular secure:true HTTPS cookies for same-host HTTP hop while preserving __Host-/__Secure- prefixes', () => {
     const raw = {
       cookies: [
         { name: 'PHPSESSID', value: 'sid-1', domain: 'shop.example.test', path: '/', secure: true, sameSite: 'None' },
@@ -400,14 +400,14 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
     assert.equal(cloned._session_storage['http://shop.example.test']?.tab_id, 't1');
   });
 
-  it('respects configured timeout_seconds in controller resolveActionTimeoutMs instead of 10s cap', () => {
+  void it('respects configured timeout_seconds in controller resolveActionTimeoutMs instead of 10s cap', () => {
     const now = 100_000;
     assert.equal(resolveActionTimeoutMs({ deadline: now + 30_200, timeout_seconds: 25 }, 0, now), 25_000);
     assert.equal(resolveActionTimeoutMs({ deadline: now + 30_200 }, 20_000, now), 20_000);
     assert.equal(resolveActionTimeoutMs({ deadline: now + 22_200 }, 0, now), 22_000);
   });
 
-  it('hardens replay/dom.js: dynamic IDs, transient classes, PUA stripping, Layui layer & src-first iframe locators', async (t) => {
+  void it('hardens replay/dom.js: dynamic IDs, transient classes, PUA stripping, Layui layer & src-first iframe locators', async (t) => {
     if (!browser || !sharedPage) return t.skip('Chromium disabled in fast mode');
     await sharedPage.goto(toBrowserLoopbackUrl(`${baseUrl}/dom-rules`), { waitUntil: 'load' });
 
@@ -456,7 +456,7 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
     );
   });
 
-  it('filters hidden iframes in PlaywrightDriver._all, resolves fixed-table twins, enriches TARGET_OCCLUDED, and pools warm browsers', async (t) => {
+  void it('filters hidden iframes in PlaywrightDriver._all, resolves fixed-table twins, enriches TARGET_OCCLUDED, and pools warm browsers', async (t) => {
     if (!browser) return t.skip('Chromium disabled in fast mode');
     const driver = await PlaywrightDriver.create(
       { base_url: baseUrl, timeout_seconds: 8, screenshot_masks: SCREENSHOT_MASKS },
@@ -529,7 +529,7 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
     }
   });
 
-  it('detects Layui shell/tabs/dialogs and skips hidden background iframes in recorder/dom-discover.mjs', async (t) => {
+  void it('detects Layui shell/tabs/dialogs and skips hidden background iframes in recorder/dom-discover.mjs', async (t) => {
     if (!browser || !sharedPage) return t.skip('Chromium disabled in fast mode');
     await sharedPage.goto(toBrowserLoopbackUrl(`${baseUrl}/multi-iframe`), { waitUntil: 'load' });
     const disc = await sharedPage.evaluate(buildDiscoveryScript()) as unknown as DiscoveryResult;
@@ -549,7 +549,7 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
     assert.ok(modalDisc.dialogs.some((d) => d.label === '系统提示'));
   });
 
-  it('captures & restores _session_storage and surfaces diag anomalies in page-actions state_diff', async (t) => {
+  void it('captures & restores _session_storage and surfaces diag anomalies in page-actions state_diff', async (t) => {
     if (!browser) return t.skip('Chromium disabled in fast mode');
     const stateFile = join(tempDir, 'saved-state.json');
 
@@ -618,7 +618,7 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
     await ctx2.close();
   });
 
-  it('applies authenticated storageState (with _session_storage) and visible active iframe selection in batch-scanner', async (t) => {
+  void it('applies authenticated storageState (with _session_storage) and visible active iframe selection in batch-scanner', async (t) => {
     if (!browser || !sharedPage) return t.skip('Chromium disabled in fast mode');
     const ws = join(tempDir, 'scanner-ws');
     const storageState = {
@@ -667,7 +667,7 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
     await nav.release();
   });
 
-  it('combines deduplicated screenshot_masks via .or() into a single mask locator in PlaywrightDriver.screenshot', async () => {
+  void it('combines deduplicated screenshot_masks via .or() into a single mask locator in PlaywrightDriver.screenshot', async () => {
     const locatorCalls: string[] = [];
     let capturedOptions: MockScreenshotOptions | null = null;
 

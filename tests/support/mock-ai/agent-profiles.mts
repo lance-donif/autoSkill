@@ -1713,7 +1713,7 @@ async function executeOneUiBusinessCase(ctx: AgentContext, caseOrdinal = 1): Pro
   await invokeTool(
     ctx,
     'autoskill_browser',
-    buildBrowserArgs(ctx, ['assert', 'contains', assertTarget!, assertExpected]),
+    buildBrowserArgs(ctx, ['assert', 'contains', assertTarget, assertExpected]),
     { note: `explicit positive assertion on ${assertTarget}` },
   );
 

@@ -57,7 +57,7 @@ type GuardRequestLike = HttpRequest;
 type GuardResponseLike = HttpResponse;
 
 interface CloseableLike {
-  close(): Promise<unknown> | unknown;
+  close(): unknown;
 }
 
 interface DraftSnapshotLike {

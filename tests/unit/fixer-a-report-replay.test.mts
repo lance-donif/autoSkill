@@ -110,7 +110,9 @@ function setupSelfHealedFixture(root: string, options: {
     [frozenRef, manifest] = executionInputs.freeze(projectId, chosen, 'playwright', { root });
   } finally {
     if (prevWs === undefined) delete process.env.AUTOSKILL_WORKSPACE;
-    else process.env.AUTOSKILL_WORKSPACE = prevWs;
+    else {
+      process.env.AUTOSKILL_WORKSPACE = prevWs;
+    }
   }
   const runId = 'run-heal-001';
   const caseId = String(options.caseObj.id);
@@ -270,8 +272,8 @@ function makeIframeCase(id: string, locators: LocatorItem[], extra: Record<strin
   };
 }
 
-describe('Fixer A regressions: self-healed evidence, failed draft gate, non-mutating contract tracker, relative iframe src', () => {
-  it('1. accepts cryptographically verified locator_healed promotion and rejects every unrecorded tamper', () => {
+void describe('Fixer A regressions: self-healed evidence, failed draft gate, non-mutating contract tracker, relative iframe src', () => {
+  void it('1. accepts cryptographically verified locator_healed promotion and rejects every unrecorded tamper', () => {
     const origLocs: LocatorItem[] = [
       { by: 'css', value: 'iframe[src*="/selenium/web/formPage.html"]' },
       { by: 'xpath', value: "//iframe[@id='iframe1']" },
@@ -361,7 +363,9 @@ describe('Fixer A regressions: self-healed evidence, failed draft gate, non-muta
           );
         } finally {
           if (prevTestWs === undefined) delete process.env.AUTOSKILL_WORKSPACE;
-          else process.env.AUTOSKILL_WORKSPACE = prevTestWs;
+          else {
+            process.env.AUTOSKILL_WORKSPACE = prevTestWs;
+          }
         }
         const conclusion = taskReportData.caseConclusionStatus(item);
         const hasHeal = tc.expectPass;
@@ -379,7 +383,7 @@ describe('Fixer A regressions: self-healed evidence, failed draft gate, non-muta
     }
   });
 
-  it('1b. property-based soundness across seeded locator permutations and single-field mutations', () => {
+  void it('1b. property-based soundness across seeded locator permutations and single-field mutations', () => {
     const rng = makeRng(20261220);
     const root = mkdtempSync(join(tmpdir(), 'as-fixer-a-pbt-'));
     try {
@@ -424,7 +428,9 @@ describe('Fixer A regressions: self-healed evidence, failed draft gate, non-muta
           );
         } finally {
           if (prevTestWs === undefined) delete process.env.AUTOSKILL_WORKSPACE;
-          else process.env.AUTOSKILL_WORKSPACE = prevTestWs;
+          else {
+            process.env.AUTOSKILL_WORKSPACE = prevTestWs;
+          }
         }
         assert.equal(item.stale_evidence, tamper, `trial ${trial} tamper=${tamper}`);
         assert.equal(taskReportData.caseConclusionStatus(item), tamper ? 'NotRun' : 'Pass', `trial ${trial}`);
@@ -434,7 +440,7 @@ describe('Fixer A regressions: self-healed evidence, failed draft gate, non-muta
     }
   });
 
-  it('2. blocks failing draft assertions (including body.plan) while allowing declared bug/deviation (REQ-05 / HTTP 405)', async () => {
+  void it('2. blocks failing draft assertions (including body.plan) while allowing declared bug/deviation (REQ-05 / HTTP 405)', async () => {
     const appRoutes = await import('../../skills/autoskill/app/autoskill/server/app-routes-cases.mts');
     const browserDraft = await import('../../skills/autoskill/app/autoskill/browser-draft.mts');
     const appCommon = await import('../../skills/autoskill/app/autoskill/server/app-common.mts');
@@ -591,12 +597,14 @@ describe('Fixer A regressions: self-healed evidence, failed draft gate, non-muta
       }
     } finally {
       if (prevWs === undefined) delete process.env.AUTOSKILL_WORKSPACE;
-      else process.env.AUTOSKILL_WORKSPACE = prevWs;
+      else {
+        process.env.AUTOSKILL_WORKSPACE = prevWs;
+      }
       rmSync(root, { recursive: true, force: true });
     }
   });
 
-  it('3. preserves tracker.lastMutation across frame_exit/frame_enter/wait_* so deletingFrame disappears passes immediately', async () => {
+  void it('3. preserves tracker.lastMutation across frame_exit/frame_enter/wait_* so deletingFrame disappears passes immediately', async () => {
     const state: TestDriverState = {
       visible: new Map([
         ['top:xpath://iframe[@id=\'iframe1\']', true],
@@ -690,7 +698,7 @@ describe('Fixer A regressions: self-healed evidence, failed draft gate, non-muta
     assert.match(String(ghostRes?.actual), /从未出现/);
   });
 
-  it('4. session-locators frameLocators prefers literal relative src and retains absolute pathname fallback', async () => {
+  void it('4. session-locators frameLocators prefers literal relative src and retains absolute pathname fallback', async () => {
     const { readFileSync } = await import('node:fs');
     const src = readFileSync(new URL('../../skills/autoskill/app/autoskill/recorder/session-locators.mts', import.meta.url), 'utf8');
     const match = /const frameLocators = [\s\S]*?\n    \};/.exec(src);

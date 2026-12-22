@@ -201,7 +201,9 @@ export function auditOrthogonalMatrix(): { count: number; failures: string[] } {
       }
     } finally {
       if (oldEnv === undefined) delete process.env.AUTOSKILL_HEADED;
-      else process.env.AUTOSKILL_HEADED = oldEnv;
+      else {
+        process.env.AUTOSKILL_HEADED = oldEnv;
+      }
     }
 
     const curUrl = `${baseUrl}/page-a`;
@@ -257,7 +259,9 @@ export function auditDbPragmasAndIndexes(): string[] {
       }, { root: td });
     } finally {
       if (oldWs === undefined) delete process.env.AUTOSKILL_WORKSPACE;
-      else process.env.AUTOSKILL_WORKSPACE = oldWs;
+      else {
+        process.env.AUTOSKILL_WORKSPACE = oldWs;
+      }
     }
   });
   return issues;

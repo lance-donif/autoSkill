@@ -74,8 +74,8 @@ function pick<T>(rng: () => number, items: readonly T[]): T {
   return items[idx] as T;
 }
 
-describe('overhaul-quality-gates: kind downgrade & out_of_scope abuse', () => {
-  it('flags interactive controls declared as display with FEATURE_KIND_DOWNGRADE_CONFLICT', () => {
+void describe('overhaul-quality-gates: kind downgrade & out_of_scope abuse', () => {
+  void it('flags interactive controls declared as display with FEATURE_KIND_DOWNGRADE_CONFLICT', () => {
     const features: FeatureObligation[] = [
       {
         feature_id: 'F-SAVE',
@@ -129,7 +129,7 @@ describe('overhaul-quality-gates: kind downgrade & out_of_scope abuse', () => {
     assert.ok(gate.blockers.some((b) => b.includes('FEATURE_KIND_DOWNGRADE_CONFLICT')));
   });
 
-  it('rejects fuzzy substring out_of_scope matching and accepts only exact or prefix: rules', () => {
+  void it('rejects fuzzy substring out_of_scope matching and accepts only exact or prefix: rules', () => {
     const outOfScope = normalizeOutOfScopeList([
       { target: 'auth', reason: '第三方单点登录接口不在本期测试范围' },
       { target: 'prefix:legacy_', reason: '历史归档模块已完成下线评审不再测试' },
@@ -142,7 +142,7 @@ describe('overhaul-quality-gates: kind downgrade & out_of_scope abuse', () => {
     assert.equal(findOutOfScopeMatch(outOfScope, ['new_legacy_report']), null);
   });
 
-  it('rejects short (< 6 non-ws chars) out_of_scope reasons and collects case-level invalid exclusions in gate', () => {
+  void it('rejects short (< 6 non-ws chars) out_of_scope reasons and collects case-level invalid exclusions in gate', () => {
     assert.equal(isValidOutOfScopeReason(''), false);
     assert.equal(isValidOutOfScopeReason('a b c'), false);
     assert.equal(isValidOutOfScopeReason('跳过'), false);
@@ -184,8 +184,8 @@ describe('overhaul-quality-gates: kind downgrade & out_of_scope abuse', () => {
   });
 });
 
-describe('overhaul-quality-gates: zero-denominator replay, design gate failure & decoupled metrics', () => {
-  it('blocks completion with UNKNOWN_DENOMINATOR_REPLAY and DESIGN_GATE_FAILED', () => {
+void describe('overhaul-quality-gates: zero-denominator replay, design gate failure & decoupled metrics', () => {
+  void it('blocks completion with UNKNOWN_DENOMINATOR_REPLAY and DESIGN_GATE_FAILED', () => {
     const obligations = deriveObligations({
       design: {
         features: [{ feature_id: 'F-1', name: 'Create Order', kind: 'action' }],
@@ -243,7 +243,7 @@ describe('overhaul-quality-gates: zero-denominator replay, design gate failure &
     assert.ok(result.blockers.some((b) => b.includes('UNKNOWN_DENOMINATOR_REPLAY')));
   });
 
-  it('exposes decoupled extended metrics in buildCoverageMatrix', () => {
+  void it('exposes decoupled extended metrics in buildCoverageMatrix', () => {
     const obligations = deriveObligations({
       design: {
         features: [{ feature_id: 'F-ORD', name: 'Order Flow', kind: 'input' }],
@@ -280,7 +280,7 @@ describe('overhaul-quality-gates: zero-denominator replay, design gate failure &
   });
 });
 
-describe('overhaul-quality-gates: effective test gates & qa-depth-audit', () => {
+void describe('overhaul-quality-gates: effective test gates & qa-depth-audit', () => {
   const interactiveProfile = {
     route_pattern: '/orders',
     interaction_profile: 'form_workflow',
@@ -290,7 +290,7 @@ describe('overhaul-quality-gates: effective test gates & qa-depth-audit', () => 
     forms: [{ submit_selector: 'button[type=submit]' }],
   };
 
-  it('rejects RELOAD_ONLY_PROBE, COUNT_ONLY_ASSERTION, and WEAK_POSTCONDITION_AFTER_CLICK', () => {
+  void it('rejects RELOAD_ONLY_PROBE, COUNT_ONLY_ASSERTION, and WEAK_POSTCONDITION_AFTER_CLICK', () => {
     const reloadErr = checkReloadOnlyProbe(
       'TC-REL',
       { id: 'TC-REL', kind: 'ui', steps: ['1. open', '2. reload', '3. check'], expected: '订单列表正常渲染' },
@@ -319,7 +319,7 @@ describe('overhaul-quality-gates: effective test gates & qa-depth-audit', () => 
     assert.equal(weakErr?.code, 'WEAK_POSTCONDITION_AFTER_CLICK');
   });
 
-  it('rejects tautologies across equals/text/visible/title and select self-echo after click', () => {
+  void it('rejects tautologies across equals/text/visible/title and select self-echo after click', () => {
     for (const kind of ['contains', 'equals', 'text', 'visible', 'title']) {
       const verdict = evaluateEffectiveUiCase(
         'p',
@@ -379,8 +379,8 @@ describe('overhaul-quality-gates: effective test gates & qa-depth-audit', () => 
   });
 });
 
-describe('overhaul-quality-gates: structural deduplication', () => {
-  it('collapses renamed-title duplicates while preserving distinct boundary values', () => {
+void describe('overhaul-quality-gates: structural deduplication', () => {
+  void it('collapses renamed-title duplicates while preserving distinct boundary values', () => {
     const base = {
       scenario_id: 'S-A',
       feature_id: 'F-QTY',
@@ -427,8 +427,8 @@ describe('overhaul-quality-gates: structural deduplication', () => {
   });
 });
 
-describe('overhaul-quality-gates: workflow gate & coverage_mode compaction persistence', () => {
-  it('enforces EXPLORE_MODE_WRITE_FORBIDDEN, DESIGN_NOT_FROZEN, and MISSING_DESIGN_BINDING', () => {
+void describe('overhaul-quality-gates: workflow gate & coverage_mode compaction persistence', () => {
+  void it('enforces EXPLORE_MODE_WRITE_FORBIDDEN, DESIGN_NOT_FROZEN, and MISSING_DESIGN_BINDING', () => {
     assert.equal(detectCoverageMode('请对整个站点做完整测试'), 'full_coverage');
     assert.equal(detectCoverageMode('full_coverage audit'), 'full_coverage');
     assert.equal(detectCoverageMode('只验证登录按钮'), 'targeted');
@@ -460,7 +460,7 @@ describe('overhaul-quality-gates: workflow gate & coverage_mode compaction persi
     assert.equal(allowed.coverage_mode, 'full_coverage');
   });
 
-  it('never downgrades full_coverage to targeted during compaction checkpoint merge', () => {
+  void it('never downgrades full_coverage to targeted during compaction checkpoint merge', () => {
     const prior = { project_id: 'proj-1', phase: 'DESIGNING', coverage_mode: 'full_coverage' };
     const merged = compactionCheckpoint(
       { project_id: 'proj-1', phase: 'EXECUTING', coverage_mode: 'targeted' },
@@ -470,8 +470,8 @@ describe('overhaul-quality-gates: workflow gate & coverage_mode compaction persi
   });
 });
 
-describe('overhaul-quality-gates: inventory control identity & display abuse', () => {
-  it('infers expected control kind, flags display abuse, and normalizes row templates', () => {
+void describe('overhaul-quality-gates: inventory control identity & display abuse', () => {
+  void it('infers expected control kind, flags display abuse, and normalizes row templates', () => {
     const fakeDisplay = { tag: 'button', role: 'button', label: 'Delete', control_kind: 'display' };
     assert.equal(inferExpectedControlKind(fakeDisplay), 'action');
     const abuse = detectDisplayAbuse(fakeDisplay);
@@ -488,7 +488,7 @@ describe('overhaul-quality-gates: inventory control identity & display abuse', (
     );
   });
 
-  it('separates controls across frame_path and shadow_path in canonicalizeControlId and deduplicateControls', () => {
+  void it('separates controls across frame_path and shadow_path in canonicalizeControlId and deduplicateControls', () => {
     const c1 = { page_id: 'p1', selector: '#submit', role: 'button', label: 'Submit', frame_path: 'iframe#a' };
     const c2 = { page_id: 'p1', selector: '#submit', role: 'button', label: 'Submit', frame_path: 'iframe#b' };
     const c3 = { page_id: 'p1', selector: '#submit', role: 'button', label: 'Submit', shadow_path: 'app-shell>my-card' };
@@ -502,8 +502,8 @@ describe('overhaul-quality-gates: inventory control identity & display abuse', (
   });
 });
 
-describe('overhaul-quality-gates: seeded property-based & stateful invariants', () => {
-  it('preserves buildScenarioSignature title-invariance and boundary sensitivity across 100 seeded cases', () => {
+void describe('overhaul-quality-gates: seeded property-based & stateful invariants', () => {
+  void it('preserves buildScenarioSignature title-invariance and boundary sensitivity across 100 seeded cases', () => {
     const seed = 20261219;
     const rng = createSeededRng(seed);
     const actions = ['fill', 'select', 'type'] as const;
@@ -562,7 +562,7 @@ describe('overhaul-quality-gates: seeded property-based & stateful invariants', 
     }
   });
 
-  it('maintains coverage progress consistency: Unverified/Blocked never downgraded & executed >= judged', () => {
+  void it('maintains coverage progress consistency: Unverified/Blocked never downgraded & executed >= judged', () => {
     const seed = 42026;
     const rng = createSeededRng(seed);
     const statuses = ['通过', '失败', '阻塞', '未执行', '通过'] as const;
@@ -615,8 +615,8 @@ describe('overhaul-quality-gates: seeded property-based & stateful invariants', 
   });
 });
 
-describe('overhaul-quality-gates: control attribution, error contract & cancel-prose regression', () => {
-  it('blocks completion on ZERO_CONTROLS_OBSERVED and UNATTRIBUTED_CONTROLS and allows verified_non_interactive', () => {
+void describe('overhaul-quality-gates: control attribution, error contract & cancel-prose regression', () => {
+  void it('blocks completion on ZERO_CONTROLS_OBSERVED and UNATTRIBUTED_CONTROLS and allows verified_non_interactive', () => {
     const obligations = deriveObligations({
       design: {
         features: [{ feature_id: 'F-ATTR', name: 'Attr', kind: 'action' }],
@@ -682,7 +682,7 @@ describe('overhaul-quality-gates: control attribution, error contract & cancel-p
     assert.ok(unattributed.blockers.some((b) => b.startsWith('UNATTRIBUTED_CONTROLS:')));
   });
 
-  it('enforces EffectiveTestGateError contract (status=400, isUserError=true)', () => {
+  void it('enforces EffectiveTestGateError contract (status=400, isUserError=true)', () => {
     const err = new EffectiveTestGateError('RELOAD_ONLY_PROBE', 'reload only', { case_id: 'TC-1' });
     assert.equal(err.name, 'EffectiveTestGateError');
     assert.equal(err.code, 'RELOAD_ONLY_PROBE');
@@ -690,7 +690,7 @@ describe('overhaul-quality-gates: control attribution, error contract & cancel-p
     assert.equal(err.isUserError, true);
   });
 
-  it('does not misclassify happy-path cases mentioning bare 取消/关闭 as dialog dismiss or negative branches', () => {
+  void it('does not misclassify happy-path cases mentioning bare 取消/关闭 as dialog dismiss or negative branches', () => {
     const happyCancelLabel = classifyCaseSignals({
       id: 'TC-HAPPY-1',
       title: '验证页面包含取消按钮并成功保存订单',
@@ -724,7 +724,7 @@ describe('overhaul-quality-gates: control attribution, error contract & cancel-p
     assert.equal(explicitDialogDismiss.isNegative, true);
   });
 
-  it('enforces controlAttribution blocker monotonicity across 80 seeded cases', () => {
+  void it('enforces controlAttribution blocker monotonicity across 80 seeded cases', () => {
     const seed = 202612192;
     const rng = createSeededRng(seed);
     const obligations = deriveObligations({
@@ -779,8 +779,8 @@ describe('overhaul-quality-gates: control attribution, error contract & cancel-p
   });
 });
 
-describe('overhaul-quality-gates: relay round 7 regression lock-in', () => {
-  it('954f134 P1-01: does not misclassify "核对第一项取消" with checked=false as negative', () => {
+void describe('overhaul-quality-gates: relay round 7 regression lock-in', () => {
+  void it('954f134 P1-01: does not misclassify "核对第一项取消" with checked=false as negative', () => {
     const signals = classifyCaseSignals({
       id: 'TC-UI-P101',
       title: '核对第一项取消',
@@ -795,7 +795,7 @@ describe('overhaul-quality-gates: relay round 7 regression lock-in', () => {
     assert.equal(signals.hasNegativeAssertion, false);
   });
 
-  it('does not misclassify "检查表单底部存在关闭文案且无异常" as negative', () => {
+  void it('does not misclassify "检查表单底部存在关闭文案且无异常" as negative', () => {
     const signals = classifyCaseSignals({
       id: 'TC-UI-CLOSE-TEXT',
       title: '检查表单底部存在关闭文案且无异常',
@@ -807,7 +807,7 @@ describe('overhaul-quality-gates: relay round 7 regression lock-in', () => {
     assert.equal(signals.isNegative, false);
   });
 
-  it('detects STYLE_ONLY_ASSERTION and UNSCOPED_BODY_CONTAINS on AJAX mutation', () => {
+  void it('detects STYLE_ONLY_ASSERTION and UNSCOPED_BODY_CONTAINS on AJAX mutation', () => {
     const styleOnlyErr = checkStyleOnlyAssertion(
       'TC-UI-STYLE',
       [{ action: 'click', target: 'css=#save-btn' }],
@@ -860,7 +860,7 @@ describe('overhaul-quality-gates: relay round 7 regression lock-in', () => {
     );
   });
 
-  it('enforces classifyCasePriority ordering, isStyleOnlyCase, and branch-quota cancel/negation filtering', () => {
+  void it('enforces classifyCasePriority ordering, isStyleOnlyCase, and branch-quota cancel/negation filtering', () => {
     const mutation = classifyCasePriority({
       id: 'TC-MUT',
       title: '提交创建表单后列表中出现新记录',
@@ -940,8 +940,8 @@ describe('overhaul-quality-gates: relay round 7 regression lock-in', () => {
   });
 });
 
-describe('overhaul-quality-gates: relay leg 7 lock-in (80e7472)', () => {
-  it('stripNegatedProse: excludes negated happy-path phrases while preserving real negatives', () => {
+void describe('overhaul-quality-gates: relay leg 7 lock-in (80e7472)', () => {
+  void it('stripNegatedProse: excludes negated happy-path phrases while preserving real negatives', () => {
     const nonNegativeTitles = [
       '正常输入后没有错误',
       '提交成功且未出现错误提示',
@@ -971,7 +971,7 @@ describe('overhaul-quality-gates: relay leg 7 lock-in (80e7472)', () => {
     }
   });
 
-  it('inspectUiCases: forwards UNSCOPED_BODY_CONTAINS warning in PreflightWarning[]', () => {
+  void it('inspectUiCases: forwards UNSCOPED_BODY_CONTAINS warning in PreflightWarning[]', () => {
     const tempRoot = mkdtempSync(join(tmpdir(), 'autoskill-leg7-inspect-'));
     try {
       const warnings = inspectUiCases(
@@ -1003,7 +1003,7 @@ describe('overhaul-quality-gates: relay leg 7 lock-in (80e7472)', () => {
     }
   });
 
-  it('coverage/matrix: exposes decoupled execution_pass_rate and assertion_pass_rate and forwards them in summarizeCoverageMatrixCompact', () => {
+  void it('coverage/matrix: exposes decoupled execution_pass_rate and assertion_pass_rate and forwards them in summarizeCoverageMatrixCompact', () => {
     const obligations = deriveObligations({
       design: {
         features: [
@@ -1048,7 +1048,7 @@ describe('overhaul-quality-gates: relay leg 7 lock-in (80e7472)', () => {
     assert.equal(compact.metrics.assertion_pass_rate, matrixResult.metrics.assertion_pass_rate);
   });
 
-  it('Relay Leg 32 P0 (mouse 001/002): blocks drag/hover followed only by unscoped body/html contains even with visible assertion', () => {
+  void it('Relay Leg 32 P0 (mouse 001/002): blocks drag/hover followed only by unscoped body/html contains even with visible assertion', () => {
     const tempRoot = mkdtempSync(join(tmpdir(), 'leg32-gesture-body-'));
     try {
       const dragCase = {
@@ -1094,7 +1094,7 @@ describe('overhaul-quality-gates: relay leg 7 lock-in (80e7472)', () => {
     }
   });
 
-  it('Relay Leg 32 P1 (reg 003/004): allows select switch with cross-control isolation assertion on form page', () => {
+  void it('Relay Leg 32 P1 (reg 003/004): allows select switch with cross-control isolation assertion on form page', () => {
     const tempRoot = mkdtempSync(join(tmpdir(), 'leg32-select-isolation-'));
     try {
       const profile = {
@@ -1148,7 +1148,7 @@ describe('overhaul-quality-gates: relay leg 7 lock-in (80e7472)', () => {
     }
   });
 
-  it('Relay Leg 32 P1 (reg 005): allows click Change the page title! with assert title Changed and visible updatediv', () => {
+  void it('Relay Leg 32 P1 (reg 005): allows click Change the page title! with assert title Changed and visible updatediv', () => {
     const tempRoot = mkdtempSync(join(tmpdir(), 'leg32-title-change-'));
     try {
       const profile = {
@@ -1182,7 +1182,7 @@ describe('overhaul-quality-gates: relay leg 7 lock-in (80e7472)', () => {
     }
   });
 
-  it('Relay Leg 32 P1 (diagnostic ID): prefers design_case_id/plan over unallocated slot caseObj.id in error messages', () => {
+  void it('Relay Leg 32 P1 (diagnostic ID): prefers design_case_id/plan over unallocated slot caseObj.id in error messages', () => {
     const tempRoot = mkdtempSync(join(tmpdir(), 'leg32-diag-id-'));
     try {
       const badCase = {

@@ -1,4 +1,5 @@
 // Capture task-scoped report facts independently of spreadsheet templates.
+import { textOrEmpty } from './core/text.mts';
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import * as candidatePublication from './candidate-publication-core.mts';
@@ -336,7 +337,7 @@ function resolveRequirementModuleMap(projectId: string, root: string): Map<strin
     const map = new Map<string, string>();
     for (const rec of Array.isArray(records) ? records : []) {
       const r = isRecord(rec) ? rec : {};
-      const id = String(r.id ?? r.req_id ?? r.requirement_id ?? '').trim();
+      const id = textOrEmpty(r.id ?? r.req_id ?? r.requirement_id).trim();
       const mod = String(r.module || '').trim();
       if (id && mod && mod !== '未分组') map.set(id, mod);
     }
@@ -520,9 +521,9 @@ function manifestMatchesAmbientState(
   root: string,
 ): boolean {
   const curCfg = (projects.config(projectId, root) as Record<string, unknown> | null) ?? {};
-  if (String(manifest.config?.base_url ?? '').trim() !== String(curCfg.base_url ?? '').trim()) return false;
+  if (String(manifest.config?.base_url ?? '').trim() !== textOrEmpty(curCfg.base_url).trim()) return false;
   const curAuth = (projects.auth(projectId, root) as Record<string, unknown> | null) ?? {};
-  if (String(manifest.auth?.ui_case ?? '').trim() !== String(curAuth.ui_case ?? '').trim()) return false;
+  if (String(manifest.auth?.ui_case ?? '').trim() !== textOrEmpty(curAuth.ui_case).trim()) return false;
   const activeById = new Map<string, CaseDefinition>();
   for (const active of projects.cases(projectId, { root }) as CaseDefinition[]) {
     if (active?.id) activeById.set(active.id, active);
@@ -1062,7 +1063,7 @@ function toSnapshotControlCardInputs(inventory: unknown): ControlCardInput[] {
     const options = Array.isArray(rawOpts)
       ? rawOpts.map((item) => {
           if (typeof item === 'string') return item.trim();
-          if (isRecord(item)) return String(item.label ?? item.value ?? item.text ?? '').trim();
+          if (isRecord(item)) return textOrEmpty(item.label ?? item.value ?? item.text).trim();
           return '';
         }).filter(Boolean)
       : null;
@@ -1296,10 +1297,10 @@ function readProjectInfo(projectId: string, root: string = workspace()): Project
   try {
     const info = projects.get(projectId, { root }) as Record<string, unknown>;
     return {
-      id: String(info.id ?? ''),
-      name: String(info.name ?? ''),
-      base_url: String(info.base_url ?? ''),
-      start_url: String(info.start_url ?? ''),
+      id: textOrEmpty(info.id),
+      name: textOrEmpty(info.name),
+      base_url: textOrEmpty(info.base_url),
+      start_url: textOrEmpty(info.start_url),
     };
   } catch {
     return { id: projectId, name: projectId, base_url: '', start_url: '' };
@@ -1772,7 +1773,7 @@ export function projectDeliverySnapshot(
     if (verifiedReqIds.size > 0) {
       const nextUnimpl = rawReconcile.gaps.unimplemented_requirements.filter((entry) => {
         if (!isRecord(entry)) return true;
-        const rid = String(entry.id ?? entry.req_id ?? '').trim();
+        const rid = textOrEmpty(entry.id ?? entry.req_id).trim();
         return !rid || !verifiedReqIds.has(rid);
       });
       reconcile = {

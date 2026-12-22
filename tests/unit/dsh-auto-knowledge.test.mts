@@ -42,7 +42,7 @@ async function startDemoApp() {
   return { baseUrl, close };
 }
 
-test('Auto-knowledge closed loop: Chat 1 auto-distills routes/flows/bugs & AI upserts scrubbed rules -> Chat 2 discovers & reads on demand', browserTest, async () => {
+void test('Auto-knowledge closed loop: Chat 1 auto-distills routes/flows/bugs & AI upserts scrubbed rules -> Chat 2 discovers & reads on demand', browserTest, async () => {
   const workspace = mkdtempSync(join(tmpdir(), 'autoskill-auto-kb-'));
   const site = await startDemoApp();
   const harness = await startHarness({

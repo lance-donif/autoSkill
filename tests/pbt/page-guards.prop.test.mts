@@ -297,8 +297,8 @@ function stepRealGuardMachine(
   return { retries_used: retriesUsed, dismissed_danger: dismissedDanger, applied_events: applied };
 }
 
-describe('Page guards PBT, Stateful MBT & differential verification', () => {
-  it('PBT 1: normalizePageGuards satisfies idempotence on valid inputs and rejects all malformed arrays (>=200 runs)', () => {
+void describe('Page guards PBT, Stateful MBT & differential verification', () => {
+  void it('PBT 1: normalizePageGuards satisfies idempotence on valid inputs and rejects all malformed arrays (>=200 runs)', () => {
     const seed = (BASE_SEED + 1) >>> 0;
     const rng = createRng(seed);
     let validRuns = 0;
@@ -347,7 +347,7 @@ describe('Page guards PBT, Stateful MBT & differential verification', () => {
     assert.ok(validRuns >= 100 && invalidRuns >= 100);
   });
 
-  it('PBT 2: isForbiddenAutoDismissText blocks 100% dangerous texts and passes 100% benign notice templates (>=300 runs)', () => {
+  void it('PBT 2: isForbiddenAutoDismissText blocks 100% dangerous texts and passes 100% benign notice templates (>=300 runs)', () => {
     const seed = (BASE_SEED + 2) >>> 0;
     const rng = createRng(seed);
 
@@ -370,7 +370,7 @@ describe('Page guards PBT, Stateful MBT & differential verification', () => {
     }
   });
 
-  it('PBT 3: parseAriaSnapshotRefs({ interactive: true }) preserves 100% nested dialog/alertdialog subtrees and refs (>=200 runs)', () => {
+  void it('PBT 3: parseAriaSnapshotRefs({ interactive: true }) preserves 100% nested dialog/alertdialog subtrees and refs (>=200 runs)', () => {
     const seed = (BASE_SEED + 3) >>> 0;
     const rng = createRng(seed);
 
@@ -427,7 +427,7 @@ describe('Page guards PBT, Stateful MBT & differential verification', () => {
     }
   });
 
-  it('Stateful MBT 4: page guard state machine satisfies retry bound, danger safety, relogin transition & audit conservation (>=100 traces)', () => {
+  void it('Stateful MBT 4: page guard state machine satisfies retry bound, danger safety, relogin transition & audit conservation (>=100 traces)', () => {
     const seed = (BASE_SEED + 4) >>> 0;
     const rng = createRng(seed);
     const actions: readonly GuardAction[] = [
@@ -513,7 +513,7 @@ describe('Page guards PBT, Stateful MBT & differential verification', () => {
     }
   });
 
-  it('Differential Check 5: FORBIDDEN_AUTO_DISMISS_RE matches inline forbiddenRe/destructiveRe across >=200 random strings', () => {
+  void it('Differential Check 5: FORBIDDEN_AUTO_DISMISS_RE matches inline forbiddenRe/destructiveRe across >=200 random strings', () => {
     const seed = (BASE_SEED + 5) >>> 0;
     const rng = createRng(seed);
     const applyForbiddenRe = extractInlineRegex(APPLY_PAGE_GUARD_DISMISS_FN, 'forbiddenRe');
@@ -541,7 +541,7 @@ describe('Page guards PBT, Stateful MBT & differential verification', () => {
     }
   });
 
-  it('PBT 6: filterSnapshotLines satisfies OR union superset, idempotence, and empty-branch invariants (>=200 runs)', () => {
+  void it('PBT 6: filterSnapshotLines satisfies OR union superset, idempotence, and empty-branch invariants (>=200 runs)', () => {
     const seed = (BASE_SEED + 6) >>> 0;
     const rng = createRng(seed);
     const vocab = [
@@ -617,7 +617,7 @@ describe('Page guards PBT, Stateful MBT & differential verification', () => {
     }
   });
 
-  it('Differential PBT 7: dom.js role(el) matches identically between clean DOM and MARK_CLICKABLES_JS-mutated DOM (>=150 runs)', () => {
+  void it('Differential PBT 7: dom.js role(el) matches identically between clean DOM and MARK_CLICKABLES_JS-mutated DOM (>=150 runs)', () => {
     const seed = (BASE_SEED + 7) >>> 0;
     const rng = createRng(seed);
 

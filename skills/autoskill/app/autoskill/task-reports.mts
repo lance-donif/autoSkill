@@ -1,4 +1,5 @@
 // Durable, retryable Excel, summary and issue-list delivery for completed test tasks.
+import { textOrEmpty } from './core/text.mts';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import * as dataRefs from './data-refs.mts';
@@ -176,7 +177,7 @@ export function _saved(reportId: string, root: string = workspace()): ReportRece
 
 export function _design_head(file: string | URL): DesignHead {
   const selected = readJsonStrict(String(file));
-  if (!isRecord(selected) || !/^design_[a-f0-9]{64}$/.test(String(selected.report_id ?? ''))) {
+  if (!isRecord(selected) || !/^design_[a-f0-9]{64}$/.test(textOrEmpty(selected.report_id))) {
     throw new Error('设计表交付记录无效，现有文件已保留');
   }
   return selected as DesignHead;
@@ -189,8 +190,8 @@ function interruptedDesign(reportId: string, root: string = workspace()): Report
   const snapshot = readJsonStrict(file) as Record<string, unknown>;
   const digest = reportId.slice(7);
   if (snapshot.kind !== 'design' || executionInputs.contentHash(snapshot) !== digest) return null;
-  const taskId = String(snapshot.task_id ?? '');
-  const projectId = String(snapshot.project_id ?? '');
+  const taskId = textOrEmpty(snapshot.task_id);
+  const projectId = textOrEmpty(snapshot.project_id);
   if (!/^plan-[0-9a-f]{32}$/.test(taskId)) return null;
 
   const folders: string[] = [];
@@ -282,7 +283,7 @@ function publicReceipt(receipt: ReportReceipt, root: string = workspace()): Repo
       if (isAvailable(retained, artifact, root)) {
         const prefix = artifact === 'excel' ? '' : `${artifact}_`;
         originals[artifact] = {
-          path: dataRefs.resolve(String(retained[artifact] ?? ''), root),
+          path: dataRefs.resolve(textOrEmpty(retained[artifact]), root),
           sha256: retained[`${prefix}sha256`],
           size: retained[`${prefix}size`],
         };

@@ -181,7 +181,9 @@ export function estimateTokens(text: string): number {
   for (const ch of text) {
     const cp = ch.codePointAt(0) ?? 0;
     if (cp <= 0x7f) ascii += 1;
-    else nonAscii += 1;
+    else {
+      nonAscii += 1;
+    }
   }
   return (ascii > 0 ? Math.ceil(ascii / 4) : 0) + (nonAscii > 0 ? Math.ceil(nonAscii / 1.5) : 0);
 }

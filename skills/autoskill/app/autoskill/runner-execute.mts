@@ -849,7 +849,9 @@ async function executeClaimed(
   } finally {
     activeSessions.delete(runId);
     if (session) await session.close().catch(() => { /* ignore */ });
-    else releaseBrowserProfileTempDir(runId);
+    else {
+      releaseBrowserProfileTempDir(runId);
+    }
   }
 
   if (!dbOne('SELECT id FROM runs WHERE id = ?', [runId])) {

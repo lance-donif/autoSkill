@@ -1,4 +1,5 @@
 // One read-only projection of execution, checks, evidence and delivery state.
+import { textOrEmpty } from './core/text.mts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdirSync, readdirSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
@@ -135,13 +136,13 @@ function loadChecks(root: string): void {
     return;
   }
   for (const row of outcomeRows) {
-    const rk = String(row.key ?? '');
+    const rk = textOrEmpty(row.key);
     if (!outcomes.has(rk)) outcomes.set(rk, String(row.outcome ?? 'fail'));
   }
   for (const row of rows) {
     try {
-      const parsed = JSON.parse(String(row.signature ?? ''));
-      const rk = String(row.key ?? '');
+      const parsed = JSON.parse(textOrEmpty(row.signature));
+      const rk = textOrEmpty(row.key);
       if (Array.isArray(parsed) && !checks.has(rk)) checks.set(rk, [parsed as FileStamp[], true]);
     } catch { /* ignore malformed cached signature row */ }
   }
@@ -613,7 +614,7 @@ export function attemptRecord(
     if (!reference) return null;
     const path = resolveRef(reference.path);
     if (res !== null && res !== undefined) {
-      const attemptsRoot = resolve(join(currentLocal(), 'runs', String(res.run_id ?? ''), 'attempts'));
+      const attemptsRoot = resolve(join(currentLocal(), 'runs', textOrEmpty(res.run_id), 'attempts'));
       if (!isInside(attemptsRoot, resolve(path))) return null;
     }
     const receipt = watchJson(path);
@@ -712,7 +713,9 @@ export function resultVerdict(
   if (performanceRows.length) {
     if (performanceRows.some((item) => item.passed === false)) performance = 'fail';
     else if (performanceRows.every((item) => item.passed === true)) performance = 'pass';
-    else performance = 'unverified';
+    else {
+      performance = 'unverified';
+    }
   }
   let quality = mapAxis(details.quality_status, 'not_applicable');
   if (details.turns || details.verdict_scope === 'quality_and_performance') quality = business;
@@ -905,7 +908,7 @@ function projectWorkflowInternal(summary: JsonRecord, connection: SqliteConnLike
   const evidence = states.some((v) => v.evidence === 'invalid')
     ? 'invalid'
     : (states.length && states.every((v) => v.evidence === 'valid') ? 'valid' : 'unverified');
-  const failed = states.some((v) => v.outcome === 'fail') || ['violated', 'mixed'].includes(String(summary.conclusion ?? ''));
+  const failed = states.some((v) => v.outcome === 'fail') || ['violated', 'mixed'].includes(textOrEmpty(summary.conclusion));
   let outcome: string;
   if (failed) {
     outcome = 'fail';

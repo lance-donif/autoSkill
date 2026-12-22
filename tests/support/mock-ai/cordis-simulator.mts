@@ -171,7 +171,9 @@ function walkSnapshotJsonNode(value: unknown, path: string, seen: WeakSet<object
   seen.add(obj);
   try {
     if (Array.isArray(obj)) assertPlainJsonArray(obj, path, seen);
-    else assertPlainEnumerableObject(obj, path, seen);
+    else {
+      assertPlainEnumerableObject(obj, path, seen);
+    }
   } finally {
     seen.delete(obj);
   }

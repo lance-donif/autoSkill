@@ -461,7 +461,9 @@ function parseArgs(argv: string[]): { assets: string; output: string; zip: boole
     if (arg === '--assets') opts.assets = resolve(argv[++i] ?? '');
     else if (arg === '--output') opts.output = resolve(argv[++i] ?? '');
     else if (arg === '--zip') opts.zip = true;
-    else throw new Error(`未知参数：${String(arg)}`);
+    else {
+      throw new Error(`未知参数：${String(arg)}`);
+    }
   }
   if (!opts.assets || !opts.output) throw new Error('必须指定 --assets 和 --output');
   return { assets: opts.assets, output: opts.output, zip: opts.zip };

@@ -1,5 +1,6 @@
 // Classify and prioritize coverage gaps across features, boundaries, equivalence, executions, assertions, cold replay, blocked/permission, and unknown constraints.
 
+import { textOrEmpty } from '../core/text.mts';
 import {
   buildPageEpBvaGapManifest,
   type ControlCardInput,
@@ -219,7 +220,7 @@ function lookupFeatureMeta(
   featureLookup: Map<string, FeatureObligation>,
   rawFeatureId: unknown,
 ): FeatureObligation | undefined {
-  const clean = typeof rawFeatureId === 'string' ? rawFeatureId.trim() : String(rawFeatureId ?? '').trim();
+  const clean = typeof rawFeatureId === 'string' ? rawFeatureId.trim() : textOrEmpty(rawFeatureId).trim();
   if (!clean) return undefined;
   const exact = featureLookup.get(clean);
   if (exact) return exact;
@@ -463,7 +464,9 @@ function mergeEpBvaManifestGaps(
         source: 'ep_bva_manifest',
       };
       if (isBva) missingBoundaries.push(gap);
-      else missingEquivalence.push(gap);
+      else {
+        missingEquivalence.push(gap);
+      }
     }
   }
 }

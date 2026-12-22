@@ -49,7 +49,9 @@ async function withTempWorkspace<T>(fn: (root: string) => T): Promise<T> {
     return await paths.withWorkspace(root, () => fn(root));
   } finally {
     if (prevWs === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_WORKSPACE');
-    else process.env.AUTOSKILL_WORKSPACE = prevWs;
+    else {
+      process.env.AUTOSKILL_WORKSPACE = prevWs;
+    }
     await removeTestWorkspace(root);
   }
 }
@@ -70,8 +72,8 @@ function buildFiveCases() {
   });
 }
 
-describe('Agent 03 Acceptance — 9-State Lifecycle, Design Persistence/Idempotency, Isolation, Hard Gates & Compaction', () => {
-  it('1-4. persists design.append 5 items to SQLite, enforces request idempotency & content dedup, and survives process restart', () =>
+void describe('Agent 03 Acceptance — 9-State Lifecycle, Design Persistence/Idempotency, Isolation, Hard Gates & Compaction', () => {
+  void it('1-4. persists design.append 5 items to SQLite, enforces request idempotency & content dedup, and survives process restart', () =>
     withTempWorkspace((root) => {
       const proj = projects.create('shop-persist', 'https://shop.example.test', 'shop', null, root);
       const projId = requireString(proj.id, 'proj.id');
@@ -174,7 +176,7 @@ describe('Agent 03 Acceptance — 9-State Lifecycle, Design Persistence/Idempote
       );
     }));
 
-  it('5. isolates concurrent multi-session / multi-task lifecycles and design plans on the same project_id', () =>
+  void it('5. isolates concurrent multi-session / multi-task lifecycles and design plans on the same project_id', () =>
     withTempWorkspace((root) => {
       const proj = projects.create('shop-iso', 'https://iso.example.test', 'shop', null, root);
       const projId = requireString(proj.id, 'proj.id');
@@ -307,7 +309,7 @@ describe('Agent 03 Acceptance — 9-State Lifecycle, Design Persistence/Idempote
       assert.notEqual(w1.task_id, w2.task_id);
     }));
 
-  it('6. enforces design-before-execution gates across browser/DSH/caseSubmission/CLI and invalidates stale design_version evidence', async () => {
+  void it('6. enforces design-before-execution gates across browser/DSH/caseSubmission/CLI and invalidates stale design_version evidence', async () => {
     await withTempWorkspace(async (root) => {
       const proj = projects.create('shop-gate', 'https://gate.example.test', 'shop', null, root);
       const projId = requireString(proj.id, 'proj.id');
@@ -694,7 +696,7 @@ describe('Agent 03 Acceptance — 9-State Lifecycle, Design Persistence/Idempote
     });
   });
 
-  it('7. recovers lifecycle, frozen cases, failed cases, and write receipts with minimal stage projection across 128K / 256K / 1M tiers', () => {
+  void it('7. recovers lifecycle, frozen cases, failed cases, and write receipts with minimal stage projection across 128K / 256K / 1M tiers', () => {
     const events = [
       {
         project_id: 'shop',

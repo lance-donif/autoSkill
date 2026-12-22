@@ -312,7 +312,7 @@ function renderFixturePage(pathname: string, state: CrudFixtureState): string {
   return '<!doctype html><main>ok</main>';
 }
 
-test('8 anti-false-pass negative tests: all 8 false-pass patterns are intercepted and marked Fail on real Chromium', { skip: !HAS_CHROME }, async (t) => {
+void test('8 anti-false-pass negative tests: all 8 false-pass patterns are intercepted and marked Fail on real Chromium', { skip: !HAS_CHROME }, async (t) => {
   assert.ok(sharedCrud && sharedArena);
   sharedCrud.resetState();
   const { state } = sharedCrud;
@@ -517,7 +517,7 @@ test('8 anti-false-pass negative tests: all 8 false-pass patterns are intercepte
   });
 });
 
-test('10 business assertions & 7-stage structured action evidence pass end-to-end on real Chromium', { skip: !HAS_CHROME }, async () => {
+void test('10 business assertions & 7-stage structured action evidence pass end-to-end on real Chromium', { skip: !HAS_CHROME }, async () => {
   assert.ok(sharedCrud);
   sharedCrud.resetState();
   const baseUrl = sharedFixtureUrl;
@@ -628,7 +628,7 @@ test('10 business assertions & 7-stage structured action evidence pass end-to-en
   assert.ok(persistReceipt.some((r) => r.url.includes('/api/real-nickname') && r.status === 200));
 });
 
-test('async-demo offline arena: multi-turn, append bubbles, delayed, pause/resume, SSE drop reconnect, job progress, fail/cancel & artifact download', { skip: !HAS_CHROME }, async (t) => {
+void test('async-demo offline arena: multi-turn, append bubbles, delayed, pause/resume, SSE drop reconnect, job progress, fail/cancel & artifact download', { skip: !HAS_CHROME }, async (t) => {
   assert.ok(sharedArena);
   const arena = sharedArena;
 
@@ -883,7 +883,7 @@ test('async-demo offline arena: multi-turn, append bubbles, delayed, pause/resum
   });
 });
 
-test('async-demo >300s timeout_ms (320,000ms) contract plumbing passes quickly on real Chromium', { skip: !HAS_CHROME }, async () => {
+void test('async-demo >300s timeout_ms (320,000ms) contract plumbing passes quickly on real Chromium', { skip: !HAS_CHROME }, async () => {
   await resetArena();
   assert.ok(sharedArena);
   const arena = sharedArena;
@@ -953,7 +953,7 @@ test('async-demo >300s timeout_ms (320,000ms) contract plumbing passes quickly o
   assert.equal(artifactJson.job_id, 'job-1');
 });
 
-test('async-demo >300s (305,000ms) real wall-clock timer wait test on real Chromium without fake clock', { skip: !HAS_CHROME || !RUN_LONG_SOAK }, async () => {
+void test('async-demo >300s (305,000ms) real wall-clock timer wait test on real Chromium without fake clock', { skip: !HAS_CHROME || !RUN_LONG_SOAK }, async () => {
   await resetArena();
   assert.ok(sharedArena);
   const arena = sharedArena;

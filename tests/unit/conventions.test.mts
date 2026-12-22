@@ -12,8 +12,8 @@ import { syncGithubCi, WORKFLOW_REL_PATH } from '../../scripts/sync-github-ci.mt
 import { findPackageJsonLockMismatches } from '../../skills/autoskill/app/autoskill/pnpm-lock.mts';
 import { REPO_ROOT, withTempWorkspace } from '../support/tear-runner.mts';
 
-describe('Repository conventions & Tear layered architecture', () => {
-  it('maintains exact version parity across package manifests and runtime', () => {
+void describe('Repository conventions & Tear layered architecture', () => {
+  void it('maintains exact version parity across package manifests and runtime', () => {
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as {
       version: string;
       dependencies: Record<string, string>;
@@ -32,7 +32,7 @@ describe('Repository conventions & Tear layered architecture', () => {
     assert.equal(pkg.devDependencies?.['@anomaly/tear'], '0.3.1');
   });
 
-  it('exposes valid package exports and zero root legacy test files', () => {
+  void it('exposes valid package exports and zero root legacy test files', () => {
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { exports: Record<string, string> };
     for (const target of Object.values(pkg.exports)) {
       let present = existsSync(join(REPO_ROOT, target));
@@ -66,7 +66,7 @@ describe('Repository conventions & Tear layered architecture', () => {
     assert.ok(agentsDoc.includes('scripts/sync-github-ci.mts'));
   });
 
-  it('keeps GitHub CI workflow restricted to fast Node + Tear and auto-synced on changes', async () => {
+  void it('keeps GitHub CI workflow restricted to fast Node + Tear and auto-synced on changes', async () => {
     const currentSync = syncGithubCi(REPO_ROOT, { write: false });
     assert.equal(currentSync.inSync, true, `${WORKFLOW_REL_PATH} must stay synced with code and Tear suites`);
     const workflow = readFileSync(join(REPO_ROOT, WORKFLOW_REL_PATH), 'utf8');
@@ -90,14 +90,14 @@ describe('Repository conventions & Tear layered architecture', () => {
     });
   });
 
-  it('passes static repository, wiring, read-only user-flow, and mock-only guardrails', () => {
+  void it('passes static repository, wiring, read-only user-flow, and mock-only guardrails', () => {
     assert.deepEqual(repositoryRule.run(REPO_ROOT), []);
     assert.deepEqual(noFakeWiring.run(REPO_ROOT), []);
     assert.deepEqual(userFlow.run(REPO_ROOT), []);
     assert.deepEqual(mockOnly.run(REPO_ROOT), []);
   });
 
-  it('enforces Skill Checks + Hill-climbing binary checks, holdouts, and monotonic comparator', async () => {
+  void it('enforces Skill Checks + Hill-climbing binary checks, holdouts, and monotonic comparator', async () => {
     const report = await evaluateSkillChecks({ root: REPO_ROOT });
     assert.equal(report.ok, true);
     assert.equal(report.optimization.passed, report.optimization.total);
@@ -120,7 +120,7 @@ describe('Repository conventions & Tear layered architecture', () => {
     assert.equal(compareHillClimb(report, report).accepted, false);
   });
 
-  it('rejects shorter Skill examples that break real execution and delivery contracts', async () => {
+  void it('rejects shorter Skill examples that break real execution and delivery contracts', async () => {
     await withTempWorkspace(async (root: string) => {
       const dir = join(root, 'skills/autoskill');
       for (const file of ['SKILL.md', 'app/autoskill/cli-options.json', 'references']) {

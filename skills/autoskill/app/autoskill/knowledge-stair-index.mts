@@ -232,7 +232,9 @@ export function buildCorpusIndex(docs: readonly CorpusDocInput[]): CorpusIndex {
       for (const term of dTerms) {
         docDf.set(term, (docDf.get(term) ?? 0) + 1);
         if (isCjkCode(term.charCodeAt(0))) dCjk += 1;
-        else dAscii += 1;
+        else {
+          dAscii += 1;
+        }
       }
       if (dAscii > 0 && dCjk / (dCjk + dAscii) < 0.25) {
         docIsAsciiDominant[d] = 1;

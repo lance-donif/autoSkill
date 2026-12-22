@@ -37,7 +37,9 @@ export function setSlotHandlesRef(slot: WarmBrowserSlot | null, shouldRef: boole
   for (const h of slot.handles) {
     try {
       if (shouldRef) h.ref?.();
-      else h.unref?.();
+      else {
+        h.unref?.();
+      }
     } catch { /* ignore handle errors */ }
   }
 }

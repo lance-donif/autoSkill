@@ -225,7 +225,9 @@ export function runCliMatrix(): MatrixReport {
         cliArguments.parseCommand([...cmdTokens, '--help', '--runtime-context', expected.runtime_context]);
       } catch (err) {
         if (err instanceof cliArguments.CliHelp) threwHelp = true;
-        else throw err;
+        else {
+          throw err;
+        }
       }
       if (!threwHelp) throw new Error('expected CliHelp for --help');
     });
@@ -244,7 +246,9 @@ export function runCliMatrix(): MatrixReport {
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
         if (/命令参数有误/.test(msg)) rejected = true;
-        else throw err;
+        else {
+          throw err;
+        }
       }
       if (!rejected) throw new Error('expected unknown flag to be rejected');
     });

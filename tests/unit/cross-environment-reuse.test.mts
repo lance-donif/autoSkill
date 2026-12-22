@@ -127,8 +127,8 @@ async function startAdminPortalServer({ envTag, validAccounts }: { envTag: strin
   return { port, baseUrl, orders, close };
 }
 
-describe('Cross-environment zero-rerecord URL, assertion, and login credential reuse', () => {
-  it('rebases absolute URLs across http<->https schemes, recorded_origins lists, and url/url_contains assertions', () => {
+void describe('Cross-environment zero-rerecord URL, assertion, and login credential reuse', () => {
+  void it('rebases absolute URLs across http<->https schemes, recorded_origins lists, and url/url_contains assertions', () => {
     // 1. Cross-scheme http <-> https rebase in absolute_url
     assert.equal(
       ir.absolute_url('https://dev.example.test:8443/admin/orders?tab=paid#top', 'http://sim.example.test:9090', 'http://dev.example.test:8443'),
@@ -162,7 +162,7 @@ describe('Cross-environment zero-rerecord URL, assertion, and login credential r
     );
   });
 
-  it('tracks recorded_origins and allowed_origins across withEnvironment and project update --url', async () => {
+  void it('tracks recorded_origins and allowed_origins across withEnvironment and project update --url', async () => {
     await withTempWorkspace((root) => {
       db.init(root);
       projects.createProject('跨环境商城', 'http://dev.example.test:8080', '电商', 'cross-shop', root);
@@ -195,7 +195,7 @@ describe('Cross-environment zero-rerecord URL, assertion, and login credential r
     });
   });
 
-  it('replays hardcoded dev URLs, url_contains assertions, and --as-login credentials unmodified on simulation via --environment and project update --url', { skip: !HAS_CHROME }, async () => {
+  void it('replays hardcoded dev URLs, url_contains assertions, and --as-login credentials unmodified on simulation via --environment and project update --url', { skip: !HAS_CHROME }, async () => {
     const prevHeaded = process.env.AUTOSKILL_HEADED;
     const prevBrowser = process.env.AUTOSKILL_BROWSER;
     process.env.AUTOSKILL_HEADED = '0';
@@ -410,15 +410,21 @@ describe('Cross-environment zero-rerecord URL, assertion, and login credential r
           );
         } finally {
           if (prevSheet === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_CASE_SKILL');
-          else process.env.AUTOSKILL_CASE_SKILL = prevSheet;
+          else {
+            process.env.AUTOSKILL_CASE_SKILL = prevSheet;
+          }
         }
       });
     } finally {
       await Promise.all([devSrv.close(), simSrv.close()]);
       if (prevHeaded === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_HEADED');
-      else process.env.AUTOSKILL_HEADED = prevHeaded;
+      else {
+        process.env.AUTOSKILL_HEADED = prevHeaded;
+      }
       if (prevBrowser === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_BROWSER');
-      else process.env.AUTOSKILL_BROWSER = prevBrowser;
+      else {
+        process.env.AUTOSKILL_BROWSER = prevBrowser;
+      }
     }
   });
 });

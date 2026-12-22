@@ -17,8 +17,8 @@ function errText(e: unknown): string {
   return `${rec.stdout ?? ''}${rec.stderr ?? ''}`;
 }
 
-describe('Playwright recording CLI', { concurrency: true }, () => {
-  test('Playwright CLI rejects gateway errors, enforces pre-bound --plan at record start, and cold-replays', {
+void describe('Playwright recording CLI', { concurrency: true }, () => {
+  void test('Playwright CLI rejects gateway errors, enforces pre-bound --plan at record start, and cold-replays', {
     skip: !chromeBin && '需安装 Chromium', timeout: 240000,
   }, async (t) => {
     const root = mkdtempSync(join(tmpdir(), 'as-pw-'));
@@ -146,7 +146,7 @@ describe('Playwright recording CLI', { concurrency: true }, () => {
     if (process.platform === 'linux') assert.ok(shared.every((name) => statSync(join(objects, name)).ino === statSync(join(frozen, name)).ino));
   });
 
-  test('HTTP/2 pseudo-headers stay in capture evidence but never enter API replay headers', async () => {
+  void test('HTTP/2 pseudo-headers stay in capture evidence but never enter API replay headers', async () => {
     const { Compiler } = await import('../../skills/autoskill/app/autoskill/recorder/compile.mts');
     const { validateHeaderName } = await import('node:http');
     const headers = {
@@ -165,7 +165,7 @@ describe('Playwright recording CLI', { concurrency: true }, () => {
     assert.equal(headers[':path'], '/admin');
   });
 
-  test('shop-demo CLI seam: browser captcha auto @eN login, SPA hash landing, and active exploration -> --plan transition', {
+  void test('shop-demo CLI seam: browser captcha auto @eN login, SPA hash landing, and active exploration -> --plan transition', {
     skip: !chromeBin && '需安装 Chromium', timeout: 240000,
   }, async (t) => {
     const shopModPath: string = '../../skills/autoskill/examples/shop-demo/server.mjs';

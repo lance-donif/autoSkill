@@ -18,7 +18,7 @@ function reverseRecordKeys(obj: Record<string, unknown>): Record<string, unknown
   return out;
 }
 
-describe('Layer 2 PBT — Boundary, Design Determinism, Pairwise Coverage, Coverage Matrix, and Regression Invariants', () => {
+void describe('Layer 2 PBT — Boundary, Design Determinism, Pairwise Coverage, Coverage Matrix, and Regression Invariants', () => {
   propTest(
     'integer boundary generator always rejects min-1/max+1 and accepts min/max without fabricating unknown bounds',
     property(

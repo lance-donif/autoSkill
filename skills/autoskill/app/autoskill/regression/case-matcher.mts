@@ -1,5 +1,5 @@
 // Match impacted features, routes, modules, and APIs to project cases and determine replay eligibility.
-import { INVALIDATION_STATUS, type CaseInvalidationEntry, type InvalidationReport, type InvalidationStatus } from './invalidation.mts';
+import { INVALIDATION_STATUS, type CaseInvalidationEntry, type InvalidationReport } from './invalidation.mts';
 import { caseIdOf, cleanText, isRecord, normalizePath, toLowerSet, type UnknownRecord } from './shared.mts';
 
 export const IMPACT_LEVELS = Object.freeze({
@@ -168,7 +168,7 @@ function hasExecutableReplayPayload(caseObj: UnknownRecord): boolean {
 
 export function isEligibleForModelFreeReplay(
   caseObj: unknown,
-  invalidationStatus: InvalidationStatus | string | null = null,
+  invalidationStatus: string | null = null,
 ): boolean {
   if (!isRecord(caseObj)) return false;
   if (caseObj.needs_redesign === true || caseObj.invalidated === true || caseObj.obsolete === true) return false;
@@ -285,7 +285,9 @@ export function matchImpactedCases(
       : REPLAY_MODES.AI_REDESIGN;
 
     if (replayMode === REPLAY_MODES.DIRECT_REPLAY) directReplayCount += 1;
-    else aiRedesignCount += 1;
+    else {
+      aiRedesignCount += 1;
+    }
 
     const entry: MatchedCaseEntry = {
       case_id: caseId,

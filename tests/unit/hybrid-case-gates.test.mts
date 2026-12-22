@@ -100,9 +100,9 @@ function buildUiCase({
   };
 }
 
-describe('Hybrid dual-layer case gates & adversarial regression suite', () => {
-  describe('1. 子 Skill 升级与按需规范存在性', () => {
-    it('registers autoskill and user-invocable test-cases in bundledSkills()', async () => {
+void describe('Hybrid dual-layer case gates & adversarial regression suite', () => {
+  void describe('1. 子 Skill 升级与按需规范存在性', () => {
+    void it('registers autoskill and user-invocable test-cases in bundledSkills()', async () => {
       const skills = await bundledSkills();
       const names = skills.map((skill) => skill.name);
       assert.ok(names.includes('autoskill'), 'bundledSkills() 必须包含 autoskill');
@@ -116,7 +116,7 @@ describe('Hybrid dual-layer case gates & adversarial regression suite', () => {
       );
     });
 
-    it('ships non-empty writing-rules.md and references it from test-cases/SKILL.md', () => {
+    void it('ships non-empty writing-rules.md and references it from test-cases/SKILL.md', () => {
       const rulesPath = join(REPO_ROOT, 'skills/autoskill/references/test-cases/references/writing-rules.md');
       assert.equal(existsSync(rulesPath), true, 'writing-rules.md 必须存在');
       const rulesText = readFileSync(rulesPath, 'utf8').trim();
@@ -128,8 +128,8 @@ describe('Hybrid dual-layer case gates & adversarial regression suite', () => {
     });
   });
 
-  describe('2. 多行编号套话拦截（真实坏样本）', () => {
-    it('blocks multiline numbered boilerplate expected text and 3-step generic templates in findReadabilityIssues', () => {
+  void describe('2. 多行编号套话拦截（真实坏样本）', () => {
+    void it('blocks multiline numbered boilerplate expected text and 3-step generic templates in findReadabilityIssues', () => {
       const expectedIssues = findReadabilityIssues({
         title: '保存个人联系邮箱',
         preconditions: '已进入个人资料编辑页',
@@ -151,7 +151,7 @@ describe('Hybrid dual-layer case gates & adversarial regression suite', () => {
       assert.ok(stepTemplateIssues.length > 0, '3 行万能步骤模板必须被 findReadabilityIssues 拦截');
     });
 
-    it('blocks multiline boilerplate expected text and generic steps in evaluateEffectiveUiCase', () => {
+    void it('blocks multiline boilerplate expected text and generic steps in evaluateEffectiveUiCase', () => {
       const boilerplateCase = buildUiCase({
         id: 'TC-UI-BOILERPLATE-001',
         steps: BOILERPLATE_MULTILINE_STEPS,
@@ -180,8 +180,8 @@ describe('Hybrid dual-layer case gates & adversarial regression suite', () => {
     });
   });
 
-  describe('3. 技术词泄漏精准拦截 + 零误杀白名单', () => {
-    it('rejects CSS selectors and synthetic test tokens in prose fields', () => {
+  void describe('3. 技术词泄漏精准拦截 + 零误杀白名单', () => {
+    void it('rejects CSS selectors and synthetic test tokens in prose fields', () => {
       const leakySamples = [
         ['#email', '在 #email 输入框填写有效邮箱地址'],
         ['#age', '在 #age 输入框填写年龄 28'],
@@ -201,7 +201,7 @@ describe('Hybrid dual-layer case gates & adversarial regression suite', () => {
       }
     });
 
-    it('allows valid hex colors (#ff3366, #fff) and mock email addresses without false positives', () => {
+    void it('allows valid hex colors (#ff3366, #fff) and mock email addresses without false positives', () => {
       const whitelistCases = [
         {
           title: '修改主题主色调为 #ff3366',
@@ -242,8 +242,8 @@ describe('Hybrid dual-layer case gates & adversarial regression suite', () => {
     });
   });
 
-  describe('4. 因果有效性门禁 3 类漏洞封堵 + 合法用例放行', () => {
-    it('blocks interactive page cases with 3 prose steps but zero interactive actions', () => {
+  void describe('4. 因果有效性门禁 3 类漏洞封堵 + 合法用例放行', () => {
+    void it('blocks interactive page cases with 3 prose steps but zero interactive actions', () => {
       const zeroActionCase = buildUiCase({
         id: 'TC-UI-ZERO-ACTION-001',
         steps: [
@@ -263,7 +263,7 @@ describe('Hybrid dual-layer case gates & adversarial regression suite', () => {
       assert.ok(verdict.error instanceof EffectiveTestGateError);
     });
 
-    it('blocks cases whose only assertion is url_contains matching start_url', () => {
+    void it('blocks cases whose only assertion is url_contains matching start_url', () => {
       const selfUrlCase = buildUiCase({
         id: 'TC-UI-SELF-URL-001',
         steps: [
@@ -295,7 +295,7 @@ describe('Hybrid dual-layer case gates & adversarial regression suite', () => {
       assert.ok(verdict.error instanceof EffectiveTestGateError);
     });
 
-    it('blocks non-form stateful widget cases that only fill an input and assert its own value', () => {
+    void it('blocks non-form stateful widget cases that only fill an input and assert its own value', () => {
       const selfEchoWidgetCase = buildUiCase({
         id: 'TC-UI-WIDGET-ECHO-001',
         title: '在筛选工具面板输入关键词',
@@ -332,7 +332,7 @@ describe('Hybrid dual-layer case gates & adversarial regression suite', () => {
       assert.ok(verdict.error instanceof EffectiveTestGateError);
     });
 
-    it('allows a concrete multi-step interactive case with causal post-state assertion', () => {
+    void it('allows a concrete multi-step interactive case with causal post-state assertion', () => {
       const validInteractiveCase = buildUiCase({
         id: 'TC-UI-VALID-INTERACTIVE-001',
         steps: [
@@ -365,7 +365,7 @@ describe('Hybrid dual-layer case gates & adversarial regression suite', () => {
       assert.equal(verdict.ok, true, `合法多步交互用例应放行，实际错误：${verdict.error?.message ?? ''}`);
     });
 
-    it('allows a static display page case with rendered text assertion and zero controls', () => {
+    void it('allows a static display page case with rendered text assertion and zero controls', () => {
       const validStaticCase = buildUiCase({
         id: 'TC-UI-VALID-STATIC-001',
         title: '核对版本发布说明页正文渲染',
@@ -387,8 +387,8 @@ describe('Hybrid dual-layer case gates & adversarial regression suite', () => {
     });
   });
 
-  describe('5. IR 自动合成人话（case-prose-synthesizer.mjs）', () => {
-    it('detects missing prose via needsProseSynthesis and synthesizes readable Chinese prose with zero readability issues', async () => {
+  void describe('5. IR 自动合成人话（case-prose-synthesizer.mjs）', () => {
+    void it('detects missing prose via needsProseSynthesis and synthesizes readable Chinese prose with zero readability issues', async () => {
       const synthesizer = await import(
         '../../skills/autoskill/app/autoskill/case-prose-synthesizer.mts'
       );
@@ -464,7 +464,7 @@ describe('Hybrid dual-layer case gates & adversarial regression suite', () => {
       assert.deepEqual(issues, [], `IR 自动合成人话应 0 告警通过 findReadabilityIssues，实际：${issues.join('；')}`);
     });
 
-    it('reorders pre-armed dialog actions after trigger clicks and avoids raw mixed-script ID suffixes', async () => {
+    void it('reorders pre-armed dialog actions after trigger clicks and avoids raw mixed-script ID suffixes', async () => {
       const { synthesizeHumanCaseProse } = await import('../../skills/autoskill/app/autoskill/case-prose-synthesizer.mts');
       const synthesized = synthesizeHumanCaseProse({
         startUrl: 'http://127.0.0.1:8799/web/alerts.html',
@@ -491,7 +491,7 @@ describe('Hybrid dual-layer case gates & adversarial regression suite', () => {
       assert.ok(joined.includes('customWidget 按钮'), `应包含空格分隔的英文 ID：${joined}`);
     });
 
-    it('synthesizes natural link navigation prose, humanizes ARIA attributes, and reorders multi-dialog runs', async () => {
+    void it('synthesizes natural link navigation prose, humanizes ARIA attributes, and reorders multi-dialog runs', async () => {
       const { synthesizeHumanCaseProse } = await import('../../skills/autoskill/app/autoskill/case-prose-synthesizer.mts');
       const linkNav = synthesizeHumanCaseProse({
         startUrl: 'http://127.0.0.1:8799/web/ClickTest_testClicksASurroundingStrongTag.html',
@@ -538,7 +538,7 @@ describe('Hybrid dual-layer case gates & adversarial regression suite', () => {
       assert.equal(multiExpected0.includes('aria-expanded'), false, '不应泄漏 aria-expanded 原始属性名');
     });
 
-    it('rejects DOM/Playwright/IR technical leaks in findReadabilityIssues v2', () => {
+    void it('rejects DOM/Playwright/IR technical leaks in findReadabilityIssues v2', () => {
       for (const leaky of ['调用 frame_enter 进入子框', '校验 document.querySelector 结果', '检查 shadowRoot 内容', '断言 not_contains 文本']) {
         const issues = findReadabilityIssues({
           title: '技术泄漏测试',
@@ -550,7 +550,7 @@ describe('Hybrid dual-layer case gates & adversarial regression suite', () => {
       }
     });
 
-    it('never interpolates [object Object] when design.generate formats object-valued enum options', async () => {
+    void it('never interpolates [object Object] when design.generate formats object-valued enum options', async () => {
       const { formatScenarioOptionValue } = await import('../../skills/autoskill/app/autoskill/server/coverage-routes.mts');
       assert.equal(formatScenarioOptionValue({ value: 'alpha', label: 'Alpha 选项' }), 'Alpha 选项');
       assert.equal(formatScenarioOptionValue([{ value: 'one', label: '第一项' }, { value: 'two', label: '第二项' }]), '第一项、第二项');

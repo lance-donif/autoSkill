@@ -163,8 +163,8 @@ function buildSyntheticCoverage({
   };
 }
 
-describe('Coverage L0 -> L1 Tree Index Projection & Node Filter', () => {
-  it('conserves totals, passed, failed, and gap counts across seeded runs with priority sorting', () => {
+void describe('Coverage L0 -> L1 Tree Index Projection & Node Filter', () => {
+  void it('conserves totals, passed, failed, and gap counts across seeded runs with priority sorting', () => {
     const cov = buildSyntheticCoverage({ seed: 20261219, routeCount: 12, rowCount: 80, gapCount: 25 });
     const l0 = projectCoverageStatusCompact(cov);
     const tree = l0.tree as CoverageTreeNode[];
@@ -209,7 +209,7 @@ describe('Coverage L0 -> L1 Tree Index Projection & Node Filter', () => {
     assert.equal(l0.pass_rate, cov.pass_rate.rate);
   });
 
-  it('truncates tree at 30 nodes by default and preserves tree_total and full conservation', () => {
+  void it('truncates tree at 30 nodes by default and preserves tree_total and full conservation', () => {
     const cov = buildSyntheticCoverage({ seed: 42, routeCount: 42, rowCount: 150, gapCount: 50 });
     const l0 = projectCoverageStatusCompact(cov);
     const tree = l0.tree as CoverageTreeNode[];
@@ -224,7 +224,7 @@ describe('Coverage L0 -> L1 Tree Index Projection & Node Filter', () => {
     assert.equal(allNodes.reduce((acc, n) => acc + n.gap_count, 0), 50);
   });
 
-  it('slices L1 detail cleanly by node_id, route, module, and feature_id with disjoint isolation', () => {
+  void it('slices L1 detail cleanly by node_id, route, module, and feature_id with disjoint isolation', () => {
     const cov = buildSyntheticCoverage({ seed: 777, routeCount: 10, rowCount: 90, gapCount: 30 });
     const l0 = projectCoverageStatusCompact(cov);
     const tree = l0.tree as CoverageTreeNode[];
@@ -254,7 +254,7 @@ describe('Coverage L0 -> L1 Tree Index Projection & Node Filter', () => {
     assert.ok(featRows.every((r) => r.feature_id === 'F-1'));
   });
 
-  it('achieves >=80% payload reduction on 240-case / 60-gap synthetic coverage', () => {
+  void it('achieves >=80% payload reduction on 240-case / 60-gap synthetic coverage', () => {
     const cov = buildSyntheticCoverage({
       seed: 9999,
       routeCount: 18,
@@ -275,7 +275,7 @@ describe('Coverage L0 -> L1 Tree Index Projection & Node Filter', () => {
     assert.ok(l1Bytes < fullBytes, 'expected L1 node slice strictly smaller than full payload');
   });
 
-  it('filters coverage.gaps compact results accurately by node_id, route, module, and rejects unknown node_id', () => {
+  void it('filters coverage.gaps compact results accurately by node_id, route, module, and rejects unknown node_id', () => {
     const cov = buildSyntheticCoverage({ seed: 20261220, routeCount: 8, rowCount: 40, gapCount: 24 });
     const l0 = projectCoverageStatusCompact(cov);
     const tree = (l0.tree as CoverageTreeNode[]).filter((n) => n.gap_count > 0);
@@ -344,7 +344,7 @@ describe('Coverage L0 -> L1 Tree Index Projection & Node Filter', () => {
     }
   });
 
-  it('produces identical groupKey and node_id across matrix and gaps for diverse route/URL/fallback samples', () => {
+  void it('produces identical groupKey and node_id across matrix and gaps for diverse route/URL/fallback samples', () => {
     const samples: Array<{ item: Record<string, unknown>; expectedKey: string }> = [
       { item: { route: 'http://127.0.0.1:8822/iframes.html?x=1' }, expectedKey: '/iframes.html?x=1' },
       { item: { page_url: 'https://example.com/mouse_interaction.html' }, expectedKey: '/mouse_interaction.html' },
@@ -395,8 +395,8 @@ describe('Coverage L0 -> L1 Tree Index Projection & Node Filter', () => {
   });
 });
 
-describe('parseDiscoveryEvalResult explicit diagnostics', () => {
-  it('flags truncated malformed JSON with discovery_parse_error=true and truncated_hint=true', () => {
+void describe('parseDiscoveryEvalResult explicit diagnostics', () => {
+  void it('flags truncated malformed JSON with discovery_parse_error=true and truncated_hint=true', () => {
     const truncated = `{"url":"http://127.0.0.1:8822/iframes.html","visible_controls":[${'a'.repeat(15_936)}`;
     assert.equal(truncated.length, 16_000);
 
@@ -408,7 +408,7 @@ describe('parseDiscoveryEvalResult explicit diagnostics', () => {
     assert.ok(String(parsed.parse_error_reason).startsWith('json_parse_error:'));
   });
 
-  it('flags short malformed JSON, empty output, and non-object JSON without silent empty objects', () => {
+  void it('flags short malformed JSON, empty output, and non-object JSON without silent empty objects', () => {
     const shortBad = parseDiscoveryEvalResult({ result: '{bad' });
     assert.equal(shortBad.discovery_parse_error, true);
     assert.equal(shortBad.truncated_hint, false);
@@ -424,8 +424,8 @@ describe('parseDiscoveryEvalResult explicit diagnostics', () => {
   });
 });
 
-describe('coverage_checklist unvisited-first & conservation invariants', () => {
-  it('collects inventory link routes, classifies all statuses, enforces conservation, and orders remaining_pages unvisited-first', () => {
+void describe('coverage_checklist unvisited-first & conservation invariants', () => {
+  void it('collects inventory link routes, classifies all statuses, enforces conservation, and orders remaining_pages unvisited-first', () => {
     const inventory = {
       pages: [
         '/done.html',
@@ -488,7 +488,7 @@ describe('coverage_checklist unvisited-first & conservation invariants', () => {
     ]);
   });
 
-  it('caps next_frontier and compact remaining_pages at 10 while passing through compact checklist in L0 and paginateCoverageGaps', () => {
+  void it('caps next_frontier and compact remaining_pages at 10 while passing through compact checklist in L0 and paginateCoverageGaps', () => {
     const cov = buildSyntheticCoverage({ seed: 1234, routeCount: 15, rowCount: 30, gapCount: 15 });
     const fullChecklist = buildCoverageChecklist({ matrix: cov.matrix, gaps: cov.gaps });
     assert.equal(fullChecklist.invariant_ok, true);
@@ -529,7 +529,7 @@ describe('coverage_checklist unvisited-first & conservation invariants', () => {
     assert.equal('completed_pages' in gc, false);
   });
 
-  it('orders buildCoverageTreeIndex with unvisited and discovered_unexecuted ahead of high-volume executed pages', () => {
+  void it('orders buildCoverageTreeIndex with unvisited and discovered_unexecuted ahead of high-volume executed pages', () => {
     const cov = buildSyntheticCoverage({ seed: 555, routeCount: 1, rowCount: 0, gapCount: 0 });
     cov.matrix = [
       { route: '/heavy-executed.html', scenario_id: 'S1', status: 'covered_fail' },
@@ -555,8 +555,8 @@ describe('coverage_checklist unvisited-first & conservation invariants', () => {
   });
 });
 
-describe('compareGapItems category priority ordering', () => {
-  it('ranks uncovered_feature ahead of assertionless_case and enforces exact category order within same priority', () => {
+void describe('compareGapItems category priority ordering', () => {
+  void it('ranks uncovered_feature ahead of assertionless_case and enforces exact category order within same priority', () => {
     const categories = [
       GAP_CATEGORIES.UNREPLAYED_CASE,
       GAP_CATEGORIES.UNVERIFIED_ITEM,

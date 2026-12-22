@@ -1,4 +1,5 @@
 // Bind complete design rows to frozen candidates and exact runs without requiring publication.
+import { textOrEmpty } from './core/text.mts';
 import { readdirSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import * as candidatePublication from './candidate-publication-core.mts';
@@ -297,22 +298,26 @@ export function retest(projectId: string, options: RetestOptions = {}) {
   const replay: string[] = [];
   const unrecorded: Rec[] = [];
   const pending = new Set<string>();
-  const assets = new Set(projects.cases(projectId, { root }).map((c: Rec) => String(c.id ?? '')));
+  const assets = new Set(projects.cases(projectId, { root }).map((c: Rec) => textOrEmpty(c.id)));
   for (const entry of value.rows) {
     const { source_row: row, definition } = entry;
-    const cid = String(row.id ?? '');
+    const cid = textOrEmpty(row.id);
     const latest = [...matchingBindings(value, row)].reverse().find((b) => b.run_id) ?? null;
     const item = latest ? buildItem(latest, definition, root) : unexecutedItem(row, definition);
     const verdict = taskReportData.observationVerdict(item as Parameters<typeof taskReportData.observationVerdict>[0]);
     if (verdict === 'Pass' && item.evidence_valid) {
       if (latest?.case_id && assets.has(latest.case_id)) replay.push(latest.case_id);
-      else unrecorded.push({ plan_case: cid, status: 'Unverified', reason: '原通过脚本已不在用例库' });
+      else {
+        unrecorded.push({ plan_case: cid, status: 'Unverified', reason: '原通过脚本已不在用例库' });
+      }
       continue;
     }
     pending.add(cid);
     if (caseIds !== null && !caseIds.includes(cid)) continue;
     if (latest?.candidate_id) retryList.push({ plan_case: cid, candidate_id: latest.candidate_id, case_id: latest.case_id });
-    else unrecorded.push({ plan_case: cid, status: verdict });
+    else {
+      unrecorded.push({ plan_case: cid, status: verdict });
+    }
   }
   if (caseIds?.some((id) => !pending.has(id))) {
     throw new Error('指定编号必须是原任务中未通过的设计用例');
@@ -392,7 +397,7 @@ export function executionSources(rows: Rec[], { root = workspace() } = {}): Reco
   const original = new Map(value.rows.map((saved) => [saved.definition.id, saved]));
   const out: Record<string, Rec> = {};
   for (const row of rows) {
-    const rid = String(row.id ?? '');
+    const rid = textOrEmpty(row.id);
     const saved = original.get(rid);
     if (saved && _design_hash(row) === saved.design_hash) {
       out[rid] = {
@@ -920,7 +925,7 @@ export function evidence(projectId: string, row: Rec, { root = workspace() }: { 
   const detail = isRecord(res.detail) ? (res.detail as Rec) : {};
   const reasonParts = [...new Set([
     ...groupItems.map((item) => String(item.note || '')),
-    ...groupItems.map((item) => String((isRecord(item.result) ? (item.result as Rec).reason : '') ?? '')),
+    ...groupItems.map((item) => textOrEmpty((isRecord(item.result) ? (item.result as Rec).reason : ''))),
   ].filter(Boolean))];
   let reason = reasonParts.join('；');
   const observed = groupItems.filter((item) => item.recording_result).map((item) => item.recording_result);

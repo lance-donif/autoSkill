@@ -1,3 +1,4 @@
+import { textOrEmpty } from '../core/text.mts';
 import { isRecord } from '../files.mts';
 
 type UnknownRecord = Record<string, unknown>;
@@ -322,7 +323,7 @@ function verifyConsumerExpectation(
 ): { endpoints: number; events: number } {
   const providerRec = isRecord(providerContract) ? providerContract : null;
   const providerEndpoints = new Map(asRecords(providerRec?.endpoints).map((ep) => [endpointKey(ep), ep]));
-  const providerEvents = new Map(asRecords(providerRec?.events).map((ev) => [String(ev.name ?? ''), ev]));
+  const providerEvents = new Map(asRecords(providerRec?.events).map((ev) => [textOrEmpty(ev.name), ev]));
   let checkedEndpoints = 0;
   let checkedEvents = 0;
 
@@ -348,7 +349,7 @@ function verifyConsumerExpectation(
 
   for (const consumerEv of asRecords(consumerContract.events)) {
     checkedEvents += 1;
-    const evName = String(consumerEv.name ?? '');
+    const evName = textOrEmpty(consumerEv.name);
     const providerEv = providerEvents.get(evName);
     if (!providerEv) {
       violations.push({
@@ -604,8 +605,8 @@ export function diffContractVersions(previousContract: unknown, nextContract: un
     }
   }
 
-  const prevEvents = new Map(asRecords(prevRec?.events).map((ev) => [String(ev.name ?? ''), ev]));
-  const nextEvents = new Map(asRecords(nextRec?.events).map((ev) => [String(ev.name ?? ''), ev]));
+  const prevEvents = new Map(asRecords(prevRec?.events).map((ev) => [textOrEmpty(ev.name), ev]));
+  const nextEvents = new Map(asRecords(nextRec?.events).map((ev) => [textOrEmpty(ev.name), ev]));
 
   for (const [name, prevEv] of prevEvents.entries()) {
     const nextEv = nextEvents.get(name);

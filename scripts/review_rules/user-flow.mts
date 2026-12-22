@@ -132,7 +132,9 @@ function extractTopLevelFunctions(source: string): ExtractedFunction[] {
             i += 1;
             break;
           }
-          else i += 1;
+          else {
+            i += 1;
+          }
         }
         continue;
       }

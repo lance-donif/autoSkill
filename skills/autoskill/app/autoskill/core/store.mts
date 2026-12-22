@@ -1,4 +1,5 @@
 // QA canonical store, independent API executor and export adapters.
+import { textOrEmpty } from './text.mts';
 import { createHash, randomUUID } from 'node:crypto';
 import { copyFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -633,7 +634,7 @@ export function coverage(projectDir: string | URL): CoverageReport {
   const cases = loadCases(p).filter((c) => c.lifecycle === 'active');
   const rows: CoverageRow[] = [];
   for (const r of read(join(p, 'analysis/requirements.json')) as Array<Record<string, unknown>>) {
-    const id = String(r.id ?? r.req_id ?? r.requirement_id ?? '').trim();
+    const id = textOrEmpty(r.id ?? r.req_id ?? r.requirement_id).trim();
     if (!id) continue;
     const ids = cases.filter((c) => c.requirement_ids.includes(id)).map((c) => c.id);
     rows.push({
@@ -788,7 +789,9 @@ export function cellText(v: unknown): string {
   let s: string;
   if (isRecord(v)) s = JSON.stringify(v);
   else if (Array.isArray(v)) s = v.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join('\n');
-  else s = String(v);
+  else {
+    s = String(v);
+  }
   // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional ASCII control-character sanitization
   s = s.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '');
   return s.length > 32000 ? `${s.slice(0, 32000)}\n[内容过长，请查看权威源 JSON]` : s;

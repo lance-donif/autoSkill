@@ -224,7 +224,9 @@ function reconcileAccount(config: ProjectConfigLike): void {
   const ids = environment.account_ids ?? [];
   if (!active || ids.includes(active)) return;
   if (environment.default_account_id && ids.includes(environment.default_account_id)) config.active_account_id = environment.default_account_id;
-  else Reflect.deleteProperty(config, 'active_account_id');
+  else {
+    Reflect.deleteProperty(config, 'active_account_id');
+  }
 }
 
 export function updateEnvironmentSelection(config: ProjectConfigLike, fields: Rec, root: string): void {
@@ -239,7 +241,9 @@ export function updateEnvironmentSelection(config: ProjectConfigLike, fields: Re
     if (id) {
       environmentOf(config, id);
       config.active_environment_id = id;
-    } else Reflect.deleteProperty(config, 'active_environment_id');
+    } else {
+      Reflect.deleteProperty(config, 'active_environment_id');
+    }
     reconcileAccount(config);
   }
   if (fields.active_account_id == null) return;

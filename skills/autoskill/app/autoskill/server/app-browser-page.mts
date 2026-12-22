@@ -1,3 +1,4 @@
+import { textOrEmpty } from '../core/text.mts';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -553,7 +554,7 @@ export function originLocalStorage(state: JsonRecord, origin: string): Record<st
     if (asRecord(entry) && entry.origin === origin) {
       const items = Array.isArray(entry.localStorage) ? entry.localStorage : [];
       for (const item of items) {
-        if (asRecord(item) && typeof item.name === 'string') result[item.name] = String(item.value ?? '');
+        if (asRecord(item) && typeof item.name === 'string') result[item.name] = textOrEmpty(item.value);
       }
     }
   }
@@ -916,7 +917,7 @@ export async function drainPageFeed(browserSession: string): Promise<string[]> {
  * Never silently downgrades a missing/detached scoped target selector into a passing whole-page body assertion.
  */
 export async function pageLevelContains(browserSession: string, outcome: JsonRecord): Promise<JsonRecord | null> {
-  const expected = String(outcome.expected ?? '');
+  const expected = textOrEmpty(outcome.expected);
   if (!expected.trim()) return null;
   await drainPageFeed(browserSession);
   const notice = (recentNotices.get(browserSession) ?? []).find((text) => text.includes(expected));
@@ -1070,7 +1071,7 @@ export async function appendNestedFrames(browserSession: string, snap: JsonRecor
   if (!Array.isArray(frames) || !frames.length) return;
   const refs: JsonRecord = asRecord(snap.refs) ? { ...snap.refs } : {};
   const lines: string[] = [];
-  const quote = (text: unknown) => String(text ?? '').replace(/"/g, "'");
+  const quote = (text: unknown) => textOrEmpty(text).replace(/"/g, "'");
   for (const frame of frames) {
     if (!asRecord(frame) || !Array.isArray(frame.path) || !Array.isArray(frame.rows)) continue;
     const trail = frame.path.map((segment: unknown) => {
@@ -1117,7 +1118,7 @@ export async function settleNativeDialogs(browserSession: string): Promise<{ not
   for (let round = 0; round < 3; round += 1) {
     const state: unknown = await agent.callAsync(browserSession, ['dialog', 'status'], { check: false, timeout: 5 }).catch(() => null);
     if (!asRecord(state) || state.hasDialog !== true) return { notices, pending: null };
-    const message = String(state.message ?? '').trim();
+    const message = textOrEmpty(state.message).trim();
     if (state.type !== 'alert' && state.type !== 'beforeunload') return { notices, pending: { type: String(state.type), message } };
     await agent.callAsync(browserSession, ['dialog', 'accept'], { check: false, timeout: 5 }).catch(() => null);
     notices.push(state.type === 'alert'

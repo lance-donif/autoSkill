@@ -1,3 +1,4 @@
+import { textOrEmpty } from '../core/text.mts';
 import { readFileSync, statSync } from 'node:fs';
 
 type UnknownRecord = Record<string, unknown>;
@@ -140,7 +141,7 @@ function parseYamlScalar(raw: string): unknown {
 
 function tokenizeYaml(text: unknown): YamlToken[] {
   const tokens: YamlToken[] = [];
-  for (const rawLine of String(text ?? '').split(/\r?\n/)) {
+  for (const rawLine of textOrEmpty(text).split(/\r?\n/)) {
     const cleaned = stripYamlComment(rawLine).replace(/\s+$/, '');
     if (!cleaned.trim()) continue;
     const indent = cleaned.length - cleaned.trimStart().length;
@@ -382,7 +383,7 @@ function classifyStatusCodes(responses: unknown): { expected: number[]; errors: 
 }
 
 function joinApiPath(basePath: unknown, routePath: string): string {
-  const base = String(basePath ?? '').replace(/\/+$/, '');
+  const base = textOrEmpty(basePath).replace(/\/+$/, '');
   const route = String(routePath ?? '').startsWith('/') ? routePath : `/${routePath}`;
   if (!base || base === '/') return route;
   return `${base}${route}`;
@@ -390,7 +391,7 @@ function joinApiPath(basePath: unknown, routePath: string): string {
 
 function loadSpecObject(input: unknown): UnknownRecord {
   if (isRecord(input)) return input;
-  let text = String(input ?? '').trim();
+  let text = textOrEmpty(input).trim();
   if (!text) return {};
   try {
     if (statSync(text).isFile()) text = readFileSync(text, 'utf8').trim();
@@ -450,7 +451,7 @@ export function parseOpenApiSpec(input: unknown): ParsedOpenApiSpec {
         method,
         path: fullPath,
         operation_id: typeof op.operationId === 'string' ? op.operationId : '',
-        summary: String(op.summary ?? op.description ?? ''),
+        summary: textOrEmpty(op.summary ?? op.description),
         tags: Array.isArray(op.tags) ? op.tags.filter((t): t is string => typeof t === 'string') : [],
         parameters: constraints,
         constraints,

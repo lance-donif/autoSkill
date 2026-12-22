@@ -2,6 +2,7 @@
 // Consumes unified risk_profile metadata from inventory.scan (with heuristic fallback),
 // rejects happy-path-only or atomic-explosion plans, and emits precise actionable gap lists.
 
+import { textOrEmpty } from '../core/text.mts';
 import { isRecord, normalizeFeatureId } from './boundary.mts';
 
 const NEGATIVE_TYPES = new Set(['无效', '失败', '异常', '边界', '无权限', '负例', 'negative', 'boundary', 'reject']);
@@ -94,7 +95,7 @@ export interface BranchQuotaOptions {
 }
 
 function cleanText(value: unknown): string {
-  return String(value ?? '').replace(/\s+/g, ' ').trim();
+  return textOrEmpty(value).replace(/\s+/g, ' ').trim();
 }
 
 function normalizePath(rawUrl: unknown): string {

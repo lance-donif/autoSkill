@@ -124,11 +124,17 @@ async function withIsolatedWorkspace<T>(fn: (root: string) => Promise<T>): Promi
     return await paths.withWorkspace(root, () => fn(root));
   } finally {
     if (prevWs === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_WORKSPACE');
-    else process.env.AUTOSKILL_WORKSPACE = prevWs;
+    else {
+      process.env.AUTOSKILL_WORKSPACE = prevWs;
+    }
     if (prevBrowser === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_BROWSER');
-    else process.env.AUTOSKILL_BROWSER = prevBrowser;
+    else {
+      process.env.AUTOSKILL_BROWSER = prevBrowser;
+    }
     if (prevHeaded === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_HEADED');
-    else process.env.AUTOSKILL_HEADED = prevHeaded;
+    else {
+      process.env.AUTOSKILL_HEADED = prevHeaded;
+    }
     rmSync(root, { recursive: true, force: true, maxRetries: 6 });
   }
 }
@@ -437,7 +443,7 @@ function buildTicketDeskCases(maxLen: number) {
   return [uiLogin, apiLogin, createHigh, lifecycleCrud, boundMax, boundOver, viewerLogin, viewerForbidden];
 }
 
-test(
+void test(
   '靶场一 Ticket Desk: T1~T5 五轮需求演进 (80->40)、高优降级缺陷检出与会话失效自动重登',
   { skip: SKIP_REASON, timeout: 180000 },
   async () => {
@@ -767,7 +773,7 @@ function buildAgentStudioCases(uploadTxtPath: string, uploadBadPath: string) {
   return [listAndFilter, createUploadPublish, statusTransition, editPersist, deletePersist];
 }
 
-test(
+void test(
   '靶场二 Agent Studio: 全场景闭环通过 + edit_not_saved 与 delete_noop 假成功持久化缺陷 100% 检出',
   { skip: SKIP_REASON, timeout: 180000 },
   async () => {
@@ -1186,7 +1192,7 @@ function buildShopDefectMatrixCases() {
   ] as Array<[string, UiCaseRecord | ApiCaseRecord, 'ui' | 'api']>;
 }
 
-test(
+void test(
   '靶场三 Shop Demo: B01~B10 逐项缺陷注入三态对照矩阵 (All Off Pass -> Single Bug On Fail -> All Off Pass, 10/10 = 100%)',
   { skip: SKIP_REASON, timeout: 360000 },
   async () => {

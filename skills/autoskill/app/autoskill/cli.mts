@@ -1,4 +1,5 @@
 // autoSkill CLI: the only interface an agent needs. Every command prints one JSON object.
+import { textOrEmpty } from './core/text.mts';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -155,7 +156,7 @@ export async function exportPostman(projectId: string, out: string | null = null
   const info = projects.get(projectId) as Rec;
   const infoEnv = info.environment && typeof info.environment === 'object' ? (info.environment as Rec) : undefined;
   const [collection, environment] = postman.exportPostman(
-    String(info.name ?? ''),
+    textOrEmpty(info.name),
     ordered as Parameters<typeof postman.exportPostman>[1],
     String(infoEnv?.base_url || info.base_url || ''),
     (infoEnv?.variables ?? {}) as Parameters<typeof postman.exportPostman>[3],
@@ -201,7 +202,7 @@ async function dispatchProject(args: CliArgs): Promise<CliResult> {
   const projects = await loadProjects();
   const action = args.action ?? null;
   if (action === 'create') {
-    let created = projects.createProject(String(args.name ?? ''), String(args.url ?? ''), args.category as Parameters<typeof projects.createProject>[2], (args.id ?? null) as Parameters<typeof projects.createProject>[3]) as Rec;
+    let created = projects.createProject(textOrEmpty(args.name), textOrEmpty(args.url), args.category as Parameters<typeof projects.createProject>[2], (args.id ?? null) as Parameters<typeof projects.createProject>[3]) as Rec;
     const initFields: Rec = {};
     if (args.timeout !== undefined && args.timeout !== null) initFields.timeout_seconds = args.timeout;
     if (args.page_load !== undefined && args.page_load !== null) initFields.page_load_seconds = args.page_load;
@@ -212,7 +213,7 @@ async function dispatchProject(args: CliArgs): Promise<CliResult> {
     return [{ created }, 0];
   }
   if (action === 'list') return [{ projects: projects.listProjects() }, 0];
-  if (action === 'show') return [projects.getProject(String(args.project ?? '')), 0];
+  if (action === 'show') return [projects.getProject(textOrEmpty(args.project)), 0];
   const fields: Rec = {};
   for (const [argKey, fieldKey] of PROJECT_FIELD_MAP) {
     if (args[argKey] !== undefined && args[argKey] !== null) fields[fieldKey] = args[argKey];
@@ -220,20 +221,20 @@ async function dispatchProject(args: CliArgs): Promise<CliResult> {
   if (args.environments) fields.environments = commandInput.readJsonInput(String(args.environments), args as Parameters<typeof commandInput.readJsonInput>[1], readAllStdin);
   if (args.page_guards) fields.page_guards = commandInput.readJsonInput(String(args.page_guards), args as Parameters<typeof commandInput.readJsonInput>[1], readAllStdin);
   if (args.insecure_tls !== undefined && args.insecure_tls !== null) fields.ignore_https_errors = args.insecure_tls === 'on';
-  return [projects.updateProject(String(args.project ?? ''), fields), 0];
+  return [projects.updateProject(textOrEmpty(args.project), fields), 0];
 }
 
 async function dispatchContext(args: CliArgs): Promise<CliResult> {
   const contextService = await loadContextService();
   const rawPrd = (args.source_doc ?? args.prd ?? null) as string | null;
   const prdPath = rawPrd ? commandInput.resolveInput(rawPrd, commandInput.baseDirectory(args as Parameters<typeof commandInput.baseDirectory>[0])) : null;
-  return [contextService.resolveContext(String(args.project ?? ''), {
+  return [contextService.resolveContext(textOrEmpty(args.project), {
     limit: args.limit,
     cursor: (args.cursor ?? null) as Parameters<typeof contextService.resolveContext>[1] extends { cursor?: infer C } ? C : never,
     allItems: Boolean(args.all_items),
     knowledgeLimit: args.knowledge_limit,
     knowledgeCursor: (args.knowledge_cursor ?? null) as Parameters<typeof contextService.resolveContext>[1] extends { knowledgeCursor?: infer C } ? C : never,
-    prompt: String(args.requirement ?? args.prompt ?? ''),
+    prompt: textOrEmpty(args.requirement ?? args.prompt),
     prdPath: prdPath ?? undefined,
   } as Parameters<typeof contextService.resolveContext>[1]), 0];
 }
@@ -252,7 +253,7 @@ async function dispatchCase(args: CliArgs): Promise<CliResult> {
     throw new Error('用例输入必须是 JSON 对象或非空 JSON 数组');
   }
   const caseSubmission = await import('./case-submission.mts');
-  const result = await caseSubmission.submit(String(args.project ?? ''), payload as Parameters<typeof caseSubmission.submit>[1], {
+  const result = await caseSubmission.submit(textOrEmpty(args.project), payload as Parameters<typeof caseSubmission.submit>[1], {
     planCase: (args.plan ?? null) as string | null,
     updateCaseId: (args.update_case_id ?? null) as string | null,
     updateExpected: Boolean(args.update_expected),
@@ -266,8 +267,8 @@ async function dispatchCase(args: CliArgs): Promise<CliResult> {
 
 async function dispatchCases(args: CliArgs): Promise<CliResult> {
   const contextService = await loadContextService();
-  if (args.case_id) return [contextService.getCase(String(args.project ?? ''), String(args.case_id)), 0];
-  return [contextService.cases(String(args.project ?? ''), {
+  if (args.case_id) return [contextService.getCase(textOrEmpty(args.project), String(args.case_id)), 0];
+  return [contextService.cases(textOrEmpty(args.project), {
     limit: args.limit,
     cursor: (args.cursor ?? null) as string | null,
     allItems: Boolean(args.all_items),
@@ -283,14 +284,14 @@ async function dispatchDelete(args: CliArgs): Promise<CliResult> {
   const caseIds = Array.isArray(args.case_ids) ? (args.case_ids as string[]) : [];
   const runIds = Array.isArray(args.run_ids) ? (args.run_ids as string[]) : [];
   const result = args.action === 'case'
-    ? deleteCasesPayload(caseIds.map((caseId) => ({ project_id: String(args.project ?? ''), case_id: caseId })))
+    ? deleteCasesPayload(caseIds.map((caseId) => ({ project_id: textOrEmpty(args.project), case_id: caseId })))
     : deleteRunsPayload(runIds);
   const errors = Array.isArray((result as Rec).errors) ? ((result as Rec).errors as unknown[]) : [];
   return [result, errors.length ? 2 : 0];
 }
 
 async function dispatchKnowledge(args: CliArgs): Promise<CliResult> {
-  const projectId = String(args.project ?? '');
+  const projectId = textOrEmpty(args.project);
   if (args.action === 'toc') {
     const knowledgeFiles = await loadKnowledgeFiles();
     return [knowledgeFiles.toc(projectId, (args.file ?? null) as Parameters<typeof knowledgeFiles.toc>[1]), 0];
@@ -328,12 +329,12 @@ async function dispatchKnowledge(args: CliArgs): Promise<CliResult> {
     return [await knowledgeFiles.write(projectId, path, content, revision as Parameters<typeof knowledgeFiles.write>[3]), 0];
   }
   const knowledgeFiles = await loadKnowledgeFiles();
-  return [knowledgeFiles.search(projectId, String(args.keyword ?? ''), { limit: args.limit }), 0];
+  return [knowledgeFiles.search(projectId, textOrEmpty(args.keyword), { limit: args.limit }), 0];
 }
 
 async function dispatchFailureContext(args: CliArgs): Promise<CliResult> {
   const failureContext = await import('./failure-context.mts');
-  return [failureContext.read(String(args.project ?? ''), {
+  return [failureContext.read(textOrEmpty(args.project), {
     runId: args.run as string | undefined,
     executionAttemptId: args.execution_attempt as string | undefined,
     caseId: args.case_id as string | undefined,
@@ -353,20 +354,20 @@ async function dispatchSchedule(args: CliArgs): Promise<CliResult> {
     return [{ ...scheduler.create(spec as Parameters<typeof scheduler.create>[0]), queue_dispatcher: jobs.ensureWorker() }, 0];
   }
   if (args.action === 'update') {
-    return [{ ...scheduler.update(String(args.task ?? ''), inputJson(args) as Parameters<typeof scheduler.update>[1]), queue_dispatcher: jobs.ensureWorker() }, 0];
+    return [{ ...scheduler.update(textOrEmpty(args.task), inputJson(args) as Parameters<typeof scheduler.update>[1]), queue_dispatcher: jobs.ensureWorker() }, 0];
   }
   if (args.action === 'pause' || args.action === 'resume') {
-    const result = scheduler.setEnabled(String(args.task ?? ''), args.action === 'resume', { expectedRevision: (args.expected_revision ?? null) as string | null } as Parameters<typeof scheduler.setEnabled>[2]);
+    const result = scheduler.setEnabled(textOrEmpty(args.task), args.action === 'resume', { expectedRevision: (args.expected_revision ?? null) as string | null } as Parameters<typeof scheduler.setEnabled>[2]);
     return [{ ...result, ...(args.action === 'resume' ? { queue_dispatcher: jobs.ensureWorker() } : {}) }, 0];
   }
   if (args.action === 'delete') {
-    scheduler.deleteTask(String(args.task ?? ''));
+    scheduler.deleteTask(textOrEmpty(args.task));
     return [{ deleted: args.task }, 0];
   }
   if (args.action === 'run') {
-    return [{ ...(await scheduler.runNow(String(args.task ?? ''), { idempotencyKey: (args.idempotency_key ?? null) as string | null } as Parameters<typeof scheduler.runNow>[1])), queue_dispatcher: jobs.ensureWorker() }, 0];
+    return [{ ...(await scheduler.runNow(textOrEmpty(args.task), { idempotencyKey: (args.idempotency_key ?? null) as string | null } as Parameters<typeof scheduler.runNow>[1])), queue_dispatcher: jobs.ensureWorker() }, 0];
   }
-  return [scheduler.get(String(args.task ?? '')), 0];
+  return [scheduler.get(textOrEmpty(args.task)), 0];
 }
 
 async function dispatchData(args: CliArgs): Promise<CliResult> {
@@ -374,7 +375,7 @@ async function dispatchData(args: CliArgs): Promise<CliResult> {
   const base = commandInput.baseDirectory(args as Parameters<typeof commandInput.baseDirectory>[0]);
   if (args.action === 'status') return [dataStore.status(), 0];
   if (args.action === 'import') {
-    const srcArg = String(args.source ?? '');
+    const srcArg = textOrEmpty(args.source);
     const source = commandInput.resolveInput(srcArg, base);
     const original = resolve(base, paths.expandHome(srcArg));
     const target = args.target ? resolve(base, paths.expandHome(String(args.target))) : null;
@@ -386,11 +387,11 @@ async function dispatchData(args: CliArgs): Promise<CliResult> {
 async function dispatchSecret(args: CliArgs): Promise<CliResult> {
   const secrets = await loadSecrets();
   if (args.action === 'set') {
-    secrets.setSecret(String(args.name ?? ''), readSecretValue(args));
+    secrets.setSecret(textOrEmpty(args.name), readSecretValue(args));
     return [{ saved: args.name, note: '已明文保存在本机；普通分享包仅在选择携带凭据时包含，完整包会包含凭据与保存的登录态' }, 0];
   }
   if (args.action === 'delete') {
-    secrets.deleteSecret(String(args.name ?? ''));
+    secrets.deleteSecret(textOrEmpty(args.name));
     return [{ deleted: args.name }, 0];
   }
   return [{ secrets: secrets.names() }, 0];
@@ -401,12 +402,12 @@ async function dispatchReport(args: CliArgs): Promise<CliResult> {
   let sheet: unknown = null;
   if (args.full) {
     const plan = await loadPlan();
-    try { sheet = plan.show({ projectId: String(args.project ?? '') }); }
+    try { sheet = plan.show({ projectId: textOrEmpty(args.project) }); }
     catch (error) {
       if (!errMsg(error).includes('还没有用例表')) throw error;
     }
   }
-  const result = reporting.build(String(args.project ?? ''), (args.out ?? null) as string | null, { allowPartial: Boolean(args.allow_partial), sheet: sheet as Parameters<typeof reporting.build>[2] extends { sheet?: infer S } ? S : never }) as Rec;
+  const result = reporting.build(textOrEmpty(args.project), (args.out ?? null) as string | null, { allowPartial: Boolean(args.allow_partial), sheet: sheet as Parameters<typeof reporting.build>[2] extends { sheet?: infer S } ? S : never }) as Rec;
   const scope = result.scope && typeof result.scope === 'object' ? (result.scope as Rec) : null;
   if (args.full && !scope?.complete) {
     result.next_action = '检查 plan coverage、plan show --strict 以及 scope.incomplete_ids，补充未覆盖项或交付部分结果';
@@ -417,12 +418,12 @@ async function dispatchReport(args: CliArgs): Promise<CliResult> {
 
 async function dispatchTaskReport(args: CliArgs): Promise<CliResult> {
   const taskReports = await loadTaskReports();
-  const reportId = String(args.report_id ?? '');
+  const reportId = textOrEmpty(args.report_id);
   const result = (args.retry ? taskReports.retry(reportId) : taskReports.get(reportId)) as Rec;
   const deliveryDir = (args.deliver_to || paths.deliveryDir()) as string | null | undefined;
   if (deliveryDir !== null && deliveryDir !== undefined) {
     const deliverables = await import('./deliverables.mts');
-    result.delivery = await deliverables.reportReceipt(String(result.project_id ?? ''), String(result.report_id ?? ''), {
+    result.delivery = await deliverables.reportReceipt(textOrEmpty(result.project_id), textOrEmpty(result.report_id), {
       workbookPath: result.excel as string | undefined,
       briefPath: result.markdown as string | undefined,
       bugsPath: result.bugs as string | undefined,
@@ -452,7 +453,7 @@ async function dispatchSettings(args: CliArgs): Promise<CliResult> {
 async function dispatchQa(args: CliArgs): Promise<CliResult> {
   const qaCli = await loadQaCli();
   if (args.action === 'start') {
-    return [await qaCli.start(String(args.project ?? ''), {
+    return [await qaCli.start(textOrEmpty(args.project), {
       planCase: (args.plan ?? null) as string | null,
       noLogin: Boolean(args.no_login),
       explicitHeaded: Boolean(args.headed),
@@ -486,7 +487,7 @@ async function dispatchQa(args: CliArgs): Promise<CliResult> {
   if (args.action === 'finish') {
     const summary = await qaCli.finish({
       design: args.design as Parameters<typeof qaCli.finish>[0] extends { design?: infer D } ? D : never,
-      title: String(args.title ?? ''),
+      title: textOrEmpty(args.title),
       module: String(args.module || ''),
       category: String(args.category || ''),
       planCase: (args.plan_case ?? null) as string | null,
@@ -515,7 +516,7 @@ async function dispatchPlan(args: CliArgs): Promise<CliResult> {
     const sourceDoc = rawSourceDoc
       ? commandInput.resolveInput(rawSourceDoc, commandInput.baseDirectory(args as Parameters<typeof commandInput.baseDirectory>[0]))
       : null;
-    const written = plan.write(String(args.project ?? ''), payload as Parameters<typeof plan.write>[1], {
+    const written = plan.write(textOrEmpty(args.project), payload as Parameters<typeof plan.write>[1], {
       delivery: !args.draft_markdown,
       sourceDoc,
       prdPath: sourceDoc,
@@ -523,7 +524,7 @@ async function dispatchPlan(args: CliArgs): Promise<CliResult> {
       strictStructure: true,
     } as Parameters<typeof plan.write>[2]) as Rec;
     if (args.draft_markdown) {
-      const draft = join(String(written.skill ?? ''), '用例草稿.md');
+      const draft = join(textOrEmpty(written.skill), '用例草稿.md');
       const rows = (plan.show({ recording: true }).cases ?? []) as Rec[];
       const parts = [`# ${String(args.requirement || args.project || '')}`];
       for (const row of rows) {
@@ -539,13 +540,13 @@ async function dispatchPlan(args: CliArgs): Promise<CliResult> {
       const firstId = caseIds[0] || '';
       written.draft_markdown = draft;
       written.case_ids = caseIds;
-      written.next_command = firstId ? `autoskill --session "${taskContext.sessionId()}" qa start ${String(args.project ?? '')} --plan ${firstId} --no-login` : '';
+      written.next_command = firstId ? `autoskill --session "${taskContext.sessionId()}" qa start ${textOrEmpty(args.project)} --plan ${firstId} --no-login` : '';
       written.next = '将 case_ids 中的原编号传给 record start --plan，最终交付报告中的 Excel。';
     } else {
       const deliveryDir = (args.deliver_to || paths.deliveryDir()) as string | null | undefined;
       if (deliveryDir !== null && deliveryDir !== undefined) {
         const deliverables = await import('./deliverables.mts');
-        written.delivery = await deliverables.planReceipt(String(args.project ?? ''), {
+        written.delivery = await deliverables.planReceipt(textOrEmpty(args.project), {
           sourcePath: (written.delivery_excel || written.excel) as string | undefined,
           requirement: String(args.requirement || ''),
           force: Boolean(args.overwrite_delivery),
@@ -563,7 +564,7 @@ async function dispatchPlan(args: CliArgs): Promise<CliResult> {
       const firstId = caseIds[0] || '';
       written.case_ids = caseIds;
       written.next_command = firstId
-        ? `autoskill --session "${taskContext.sessionId()}" record start ${String(args.project ?? '')} --plan ${firstId}`
+        ? `autoskill --session "${taskContext.sessionId()}" record start ${textOrEmpty(args.project)} --plan ${firstId}`
         : '';
     }
     return [written, 0];
@@ -574,7 +575,7 @@ async function dispatchPlan(args: CliArgs): Promise<CliResult> {
     const sourceDoc = rawSourceDoc
       ? commandInput.resolveInput(rawSourceDoc, commandInput.baseDirectory(args as Parameters<typeof commandInput.baseDirectory>[0]))
       : null;
-    const appended = plan.append(String(args.project ?? ''), payload as Parameters<typeof plan.append>[1], {
+    const appended = plan.append(textOrEmpty(args.project), payload as Parameters<typeof plan.append>[1], {
       delivery: true,
       sourceDoc,
       prdPath: sourceDoc,
@@ -584,7 +585,7 @@ async function dispatchPlan(args: CliArgs): Promise<CliResult> {
     const deliveryDir = (args.deliver_to || paths.deliveryDir()) as string | null | undefined;
     if (deliveryDir !== null && deliveryDir !== undefined) {
       const deliverables = await import('./deliverables.mts');
-      appended.delivery = await deliverables.planReceipt(String(args.project ?? ''), {
+      appended.delivery = await deliverables.planReceipt(textOrEmpty(args.project), {
         sourcePath: (appended.delivery_excel || appended.excel) as string | undefined,
         requirement: String(args.requirement || appended.requirement || ''),
         force: Boolean(args.overwrite_delivery),
@@ -595,7 +596,7 @@ async function dispatchPlan(args: CliArgs): Promise<CliResult> {
   }
   if (action === 'retest') {
     const [projects, planExecution] = await Promise.all([loadProjects(), loadPlanExecution()]);
-    const projId = String((projects.getProject(String(args.project ?? '')) as Rec).id ?? '');
+    const projId = textOrEmpty((projects.getProject(String(args.project ?? '')) as Rec).id);
     return [planExecution.retest(projId, {
       taskId: (args.task_id ?? null) as string | null,
       requirement: (args.requirement ?? null) as string | null,
@@ -604,34 +605,34 @@ async function dispatchPlan(args: CliArgs): Promise<CliResult> {
   }
   if (action === 'mark') {
     const projects = await loadProjects();
-    const proj = args.project ? String((projects.getProject(String(args.project)) as Rec).id ?? '') : null;
-    return [plan.mark(String(args.case ?? ''), String(args.status ?? ''), String(args.note || ''), { manual: Boolean(args.manual), projectId: proj } as Parameters<typeof plan.mark>[3]), 0];
+    const proj = args.project ? textOrEmpty((projects.getProject(String(args.project)) as Rec).id) : null;
+    return [plan.mark(textOrEmpty(args.case), textOrEmpty(args.status), String(args.note || ''), { manual: Boolean(args.manual), projectId: proj } as Parameters<typeof plan.mark>[3]), 0];
   }
   if (action === 'link') {
     const casePlans = await loadCasePlans();
     const shown = plan.show() as Rec;
-    const shownProject = String(shown.project ?? '');
+    const shownProject = textOrEmpty(shown.project);
     const view = casePlans.get(shownProject, String(taskContext.sessionId() || ''));
-    if (view.task_id !== shown.task_id || resolve(view.folder) !== resolve(String(shown.skill ?? ''))) {
+    if (view.task_id !== shown.task_id || resolve(view.folder) !== resolve(textOrEmpty(shown.skill))) {
       throw new Error('当前会话设计表已变化，请重新读取 plan show 后关联');
     }
-    const linked = casePlans.link(shownProject, String(args.case ?? ''), String(args.replay_case ?? ''), {
+    const linked = casePlans.link(shownProject, textOrEmpty(args.case), textOrEmpty(args.replay_case), {
       session: view.session,
       expectedRevision: view.revision,
     });
     return [{
       case: args.case,
-      replay: `${shownProject}/${String(args.replay_case ?? '')}`,
+      replay: `${shownProject}/${textOrEmpty(args.replay_case)}`,
       task_id: shown.task_id,
       delivery_excel: shown.delivery_excel,
       revision: linked.revision,
-      next: `autoskill run ${shownProject} --case ${String(args.replay_case ?? '')} 回放后，真实结果会写回本次用例表；继续使用同一 --session`,
+      next: `autoskill run ${shownProject} --case ${textOrEmpty(args.replay_case)} 回放后，真实结果会写回本次用例表；继续使用同一 --session`,
     }, 0];
   }
   if (action === 'sync') return [plan.sync(), 0];
   if (action === 'coverage') {
     const projects = await loadProjects();
-    const proj = args.project ? String((projects.getProject(String(args.project)) as Rec).id ?? '') : null;
+    const proj = args.project ? textOrEmpty((projects.getProject(String(args.project)) as Rec).id) : null;
     const raw = plan.checkCoverage(proj as Parameters<typeof plan.checkCoverage>[0]) as Rec;
     if (!args.brief) return [raw, 0];
     const cov = raw.coverage && typeof raw.coverage === 'object' ? (raw.coverage as Rec) : {};
@@ -699,7 +700,7 @@ async function dispatchPlan(args: CliArgs): Promise<CliResult> {
     }, 0];
   }
   const projects = await loadProjects();
-  const proj = args.project ? String((projects.getProject(String(args.project)) as Rec).id ?? '') : null;
+  const proj = args.project ? textOrEmpty((projects.getProject(String(args.project)) as Rec).id) : null;
   const shown = plan.show({ projectId: proj, taskId: (args.task_id ?? null) as string | null } as Parameters<typeof plan.show>[0]) as Rec;
   return [shown, args.strict && !shown.can_claim_done ? 1 : 0];
 }
@@ -751,9 +752,9 @@ async function dispatchCaptcha(args: CliArgs): Promise<CliResult> {
 }
 
 async function dispatchExport(args: CliArgs): Promise<CliResult> {
-  if (args.action === 'postman') return [await exportPostman(String(args.project ?? ''), (args.out ?? null) as string | null), 0];
+  if (args.action === 'postman') return [await exportPostman(textOrEmpty(args.project), (args.out ?? null) as string | null), 0];
   const codegen = await import('./replay/codegen.mts');
-  return [await codegen.exportScripts(String(args.project ?? ''), (args.out ?? null) as string | null), 0];
+  return [await codegen.exportScripts(textOrEmpty(args.project), (args.out ?? null) as string | null), 0];
 }
 
 async function dispatchDashboard(args: CliArgs): Promise<CliResult> {
@@ -765,7 +766,7 @@ async function dispatchDashboard(args: CliArgs): Promise<CliResult> {
 async function dispatchCandidateRun(args: CliArgs): Promise<CliResult> {
   if (args.mode || args.pool || args.parallel != null) throw new Error('候选验真使用已录制路径，入库后可选择回放模式和账号池');
   const candidatePublication = await loadCandidatePublication();
-  const task = candidatePublication.read(String(args.candidate ?? '')) as Rec;
+  const task = candidatePublication.read(textOrEmpty(args.candidate)) as Rec;
   if (task.project_id !== args.project) throw new Error('候选任务属于其他项目');
   const taskCases = Array.isArray(task.cases) ? (task.cases as Rec[]) : [];
   const taskIds = new Set(taskCases.map((c) => String(c.id)));
@@ -775,9 +776,9 @@ async function dispatchCandidateRun(args: CliArgs): Promise<CliResult> {
     .filter((c) => (!args.kind || c.kind === args.kind) && (!argCases?.length || argCases.includes(String(c.id))))
     .map((c) => String(c.id));
   if (!selected.length) throw new Error('没有符合条件的候选用例');
-  const queued = await candidatePublication.queue(String(args.candidate ?? ''), {
+  const queued = await candidatePublication.queue(textOrEmpty(args.candidate), {
     caseIds: selected,
-    engine: String(args.engine ?? ''),
+    engine: textOrEmpty(args.engine),
     apiOnly: Boolean(args.api_only),
     inputs: args.file ? inputJson(args) : null,
     start: Boolean(args.async),
@@ -822,7 +823,7 @@ async function dispatchExecution(args: CliArgs): Promise<CliResult> {
   const [projects, runner] = await Promise.all([loadProjects(), loadRunner()]);
   let run: Rec;
   let finalRun: Rec;
-  const projectId = String(args.project ?? '');
+  const projectId = textOrEmpty(args.project);
   if (args.command === 'login') {
     const auth = projects.auth(projectId) as Rec;
     const chosen = ['ui_case', 'api_case'].map((k) => auth[k]).filter((v): v is string => Boolean(v));
@@ -854,7 +855,7 @@ async function dispatchExecution(args: CliArgs): Promise<CliResult> {
       if (args.api_only && args.mode && args.mode !== 'api') throw new Error('--api-only 不能和其他回放模式同时使用');
       if (Number(args.parallel ?? 0) > 1 && !args.async) throw new Error('并发任务请使用 --async 在后台执行');
       const { queueFlow } = await import('./flow.mts');
-      const runs = await queueFlow(projectId, chosen as Parameters<typeof queueFlow>[1], String(args.engine ?? ''), {
+      const runs = await queueFlow(projectId, chosen as Parameters<typeof queueFlow>[1], textOrEmpty(args.engine), {
         ...opts, mode: args.api_only ? 'api' : args.mode, pool: Boolean(args.pool), parallel: args.parallel ?? 1,
       } as Parameters<typeof queueFlow>[3]) as Rec[];
       run = runs[0] as Rec;
@@ -863,12 +864,12 @@ async function dispatchExecution(args: CliArgs): Promise<CliResult> {
         return [{ batch_id: run.batch_id, run_ids: runs.map((r) => r.id), worker }, 0];
       }
     } else {
-      run = await runner.create(projectId, chosen as Parameters<typeof runner.create>[1], String(args.engine ?? ''), opts as Parameters<typeof runner.create>[3]) as Rec;
+      run = await runner.create(projectId, chosen as Parameters<typeof runner.create>[1], textOrEmpty(args.engine), opts as Parameters<typeof runner.create>[3]) as Rec;
     }
     if (args.async) {
       const jobsMod = await import('./server/jobs.mts');
       jobsMod.ensureWorker();
-      const statusStr = String(run.status ?? '');
+      const statusStr = textOrEmpty(run.status);
       return [{
         run_id: run.id,
         status: run.status,
@@ -914,7 +915,7 @@ export async function runStatus(runId: string, { wait = null, brief = false, ens
 
 async function dispatchRunStatus(args: CliArgs): Promise<CliResult> {
   const wait = args.wait ?? null;
-  const summary = await runStatus(String(args.run_id ?? ''), { wait, brief: Boolean(args.brief) });
+  const summary = await runStatus(textOrEmpty(args.run_id), { wait, brief: Boolean(args.brief) });
   const code = wait !== null
     ? (await loadRunSettlement()).settledExitCode([summary], summary.publication, Boolean(summary.timed_out))
     : 0;
@@ -977,7 +978,7 @@ async function dispatchRecording(args: CliArgs): Promise<CliResult> {
   if (command === 'record') {
     const session = await loadSession();
     if (action === 'start') {
-      return [await session.start(String(args.project ?? ''), {
+      return [await session.start(textOrEmpty(args.project), {
         login: !args.no_login,
         asLogin: Boolean(args.as_login),
         url: (args.url ?? null) as string | null,
@@ -1007,7 +1008,7 @@ async function dispatchRecording(args: CliArgs): Promise<CliResult> {
           throw new session.RecordError(errMsg(err), { code: errCode(err) || 'DESIGN_GATE_FAILED' });
         }
       }
-      const summary = await session.stop(String(args.title ?? ''), {
+      const summary = await session.stop(textOrEmpty(args.title), {
         design: args.design,
         module: String(args.module || ''),
         category: String(args.category || ''),
@@ -1058,7 +1059,7 @@ async function dispatchRecording(args: CliArgs): Promise<CliResult> {
     ...(args.variables_json ? { variables: JSON.parse(String(args.variables_json)) } : {}),
   };
   const result = await session.check(
-    String(args.kind ?? ''),
+    textOrEmpty(args.kind),
     (args.target ?? null) as string | null,
     (args.expected ?? null) as string | null,
     (args.attribute ?? null) as string | null,
@@ -1227,7 +1228,7 @@ async function runMain(args: CliArgs, argv: string[]): Promise<number> {
     tool: `cli.${cmdName}`,
     operation: opName,
     inputText: runtimeLog.safeArgv(argv),
-    sessionId: String(args.host_session ?? args.session ?? taskContext.sessionId() ?? '') || null,
+    sessionId: textOrEmpty(args.host_session ?? args.session ?? taskContext.sessionId()) || null,
     projectId: typeof args.project === 'string' && args.project.trim() ? args.project.trim() : null,
     hop: 'cli',
   });

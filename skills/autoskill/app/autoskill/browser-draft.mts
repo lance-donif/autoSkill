@@ -1,3 +1,4 @@
+import { textOrEmpty } from './core/text.mts';
 import { fromBrowserLoopbackUrl } from './browser-config.mts';
 // Per-session single-track draft recorder and physical execution gate for raw browser actions.
 import { randomUUID } from 'node:crypto';
@@ -202,7 +203,7 @@ function normalizeSavedRefs(rawRefs: unknown): Record<string, RefEntry> {
     ),
   );
   for (const [, item] of entries) {
-    const key = `${item.role}\0${String(item.name ?? '')}`;
+    const key = `${item.role}\0${textOrEmpty(item.name)}`;
     counts.set(key, (counts.get(key) ?? 0) + 1);
   }
   const normalized: Record<string, RefEntry> = {};
@@ -665,7 +666,7 @@ export function validateActionRef(
   token: unknown,
   { currentUrl = '', root = workspace() }: { currentUrl?: string; root?: string } = {},
 ): { ok: true; is_ref: boolean; id: string | null; ref: Record<string, unknown> | null; snapshot_rev?: number } {
-  const text = String(token ?? '').trim();
+  const text = textOrEmpty(token).trim();
   const match = REF_TOKEN_RE.exec(text);
   if (!match || !match[1]) return { ok: true, is_ref: false, id: null, ref: null };
   const id = match[1];
@@ -1150,7 +1151,7 @@ export function dragStep(
 ): { action: 'drag'; locators: unknown[]; destination: unknown[] } {
   const resolved = [locators, destinationLocators];
   const [from, to] = args.slice(1, 3).map((token, idx) => {
-    if (REF_TOKEN_RE.test(String(token ?? ''))) validateActionRef(draft, token, { currentUrl: draft.last_url });
+    if (REF_TOKEN_RE.test(textOrEmpty(token))) validateActionRef(draft, token, { currentUrl: draft.last_url });
     const target = normalizeStepTarget(token, resolved[idx], draft.refs);
     if (!target) throw new RecordError('拖拽两端都需要可回放的定位，请使用明确的选择器');
     return target.locators;
@@ -1482,7 +1483,7 @@ export function classifyEnvironmentBlocker(
   const errObj = asRecord(errorOrText) ? errorOrText : null;
   const code = errObj ? String(errObj.code || '') : '';
   if (['stale_ref', 'locator_not_found', 'assertion_failed', 'validation_error'].includes(code)) return null;
-  const msg = String(errObj?.message ?? errorOrText ?? '').trim();
+  const msg = textOrEmpty(errObj?.message ?? errorOrText).trim();
   const urlText = String(pageUrl || '').trim();
   if (op === 'captcha' && (msg || !urlText) && /验证码|captcha|未能截取/i.test(msg)) {
     return { category: 'captcha_failed', reason: msg.slice(0, 300) };
@@ -1581,7 +1582,7 @@ export function failClosingAsserts(session: unknown, actual: unknown = '', { roo
     for (let index = current.steps.length - 1; index >= 0 && Object.hasOwn(current.steps[index] ?? {}, 'assertion'); index -= 1) {
       const existing = current.steps[index];
       if (!existing) break;
-      current.steps[index] = { ...existing, recording_result: { passed: false, actual: String(actual ?? '') } };
+      current.steps[index] = { ...existing, recording_result: { passed: false, actual: textOrEmpty(actual) } };
       marked += 1;
     }
     if (marked) saveDraft(session, current, root);

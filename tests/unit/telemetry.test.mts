@@ -53,8 +53,8 @@ afterEach(() => {
   }
 });
 
-describe('telemetry.mts schema, estimator, redaction, rotation, and thresholds', () => {
-  it('computes deterministic utf8_class_v1 tokens for ASCII, CJK, mixed JSON, and emoji pairs', () => {
+void describe('telemetry.mts schema, estimator, redaction, rotation, and thresholds', () => {
+  void it('computes deterministic utf8_class_v1 tokens for ASCII, CJK, mixed JSON, and emoji pairs', () => {
     assert.equal(estimateTokens(''), 0);
     assert.equal(estimateTokens('abcd'), 1);
     assert.equal(estimateTokens('abcde'), 2);
@@ -73,7 +73,7 @@ describe('telemetry.mts schema, estimator, redaction, rotation, and thresholds',
     assert.equal(pair.est_output_tokens, 3);
   });
 
-  it('respects AUTOSKILL_TELEMETRY_PATH and AUTOSKILL_TELEMETRY_FILE overrides', () => {
+  void it('respects AUTOSKILL_TELEMETRY_PATH and AUTOSKILL_TELEMETRY_FILE overrides', () => {
     const customPath = join(makeTempDir('tel-override-'), 'custom', 'events.jsonl');
     assert.equal(
       resolveTelemetryPath({ env: { AUTOSKILL_TELEMETRY_PATH: customPath } }),
@@ -91,7 +91,7 @@ describe('telemetry.mts schema, estimator, redaction, rotation, and thresholds',
     assert.match(defaultPath, /\.local[\\/]+telemetry[\\/]+run_with_spaces\.jsonl$/);
   });
 
-  it('records valid autoskill.tool_telemetry.v1 events and scrubs secrets including credentials.json', () => {
+  void it('records valid autoskill.tool_telemetry.v1 events and scrubs secrets including credentials.json', () => {
     const root = makeTempDir('tel-scrub-');
     const localDir = join(root, '.local');
     mkdirSync(localDir, { recursive: true });
@@ -152,7 +152,7 @@ describe('telemetry.mts schema, estimator, redaction, rotation, and thresholds',
     assert.equal(pluginScrubText('abcdef', 2), '...');
   });
 
-  it('rotates monotonically into .part-NNNN.jsonl segments without overwriting prior records', () => {
+  void it('rotates monotonically into .part-NNNN.jsonl segments without overwriting prior records', () => {
     const root = makeTempDir('tel-rot-');
     const baseFile = join(root, 'run.jsonl');
     for (let i = 0; i < 6; i += 1) {
@@ -183,13 +183,13 @@ describe('telemetry.mts schema, estimator, redaction, rotation, and thresholds',
     );
   });
 
-  it('derives acceptance thresholds with zero hardcoded 128k caps and honest small-sample bounds', () => {
+  void it('derives acceptance thresholds with zero hardcoded 128k caps and honest small-sample bounds', () => {
     const empty = deriveAcceptanceThresholds([]);
     assert.equal(empty.status, 'insufficient_baseline');
     assert.equal(empty.baseline_runs, 0);
     assert.equal(empty.contract_invariants.max_remaining_reachable_gaps, 0);
 
-    const makeSummary = (tokens: number, duration: number, okCount: number, total: number, retried: number, phaseMs: number) =>
+    const makeSummary = (tokens: number, duration: number, okCount: number, total: number, retried: number, _phaseMs: number) =>
       summarizeTelemetry(
         Array.from({ length: total }, (_, idx) => ({
           schema: TELEMETRY_SCHEMA_ID,
@@ -332,7 +332,7 @@ describe('telemetry.mts schema, estimator, redaction, rotation, and thresholds',
     assert.equal(flat.upper_bounds.total_est_tokens.upper, 800);
   });
 
-  it('reconstructs offline retries and computes compression ratio in summarizeTelemetry', () => {
+  void it('reconstructs offline retries and computes compression ratio in summarizeTelemetry', () => {
     const root = makeTempDir('tel-retry-');
     const file = join(root, 'cli.jsonl');
     recordToolTelemetry(
@@ -367,8 +367,8 @@ describe('telemetry.mts schema, estimator, redaction, rotation, and thresholds',
   });
 });
 
-describe('plugin/host-tools.mts telemetry correlation, bloat caps & projection fixes', () => {
-  it('correlates execute() and output.render() across structuredClone(args) and structuredClone(val) with single emit', async () => {
+void describe('plugin/host-tools.mts telemetry correlation, bloat caps & projection fixes', () => {
+  void it('correlates execute() and output.render() across structuredClone(args) and structuredClone(val) with single emit', async () => {
     const root = makeTempDir('tel-ht-');
     const file = join(root, 'plugin.jsonl');
     process.env.AUTOSKILL_TELEMETRY_PATH = file;
@@ -431,7 +431,7 @@ describe('plugin/host-tools.mts telemetry correlation, bloat caps & projection f
     assert.ok(ev.input_bytes > 0);
   });
 
-  it('preserves ep_bva_card on inventory.next, truncates depth>=4 & unknown diag shapes, compacts report.build, and exposes SPEC §4.2 deviation fields', async () => {
+  void it('preserves ep_bva_card on inventory.next, truncates depth>=4 & unknown diag shapes, compacts report.build, and exposes SPEC §4.2 deviation fields', async () => {
     const root = makeTempDir('tel-proj-');
     const file = join(root, 'plugin.jsonl');
     process.env.AUTOSKILL_TELEMETRY_PATH = file;
@@ -509,7 +509,7 @@ describe('plugin/host-tools.mts telemetry correlation, bloat caps & projection f
     assert.doesNotMatch(diagText, /X{400,}/);
   });
 
-  it('emits host.pre_step_context telemetry and stays fail-open when tokenMeter.measure() throws', async () => {
+  void it('emits host.pre_step_context telemetry and stays fail-open when tokenMeter.measure() throws', async () => {
     const root = makeTempDir('tel-prestep-');
     const file = join(root, 'prestep.jsonl');
     process.env.AUTOSKILL_TELEMETRY_PATH = file;
@@ -573,7 +573,7 @@ describe('plugin/host-tools.mts telemetry correlation, bloat caps & projection f
     assert.equal(decision.messages.length, 1);
   });
 
-  it('tracks _total/_truncated on projection arrays, strips drop keys at depth>=4, offloads full coverage/browser, scopes request_id by session, and projects component_table_summary', async () => {
+  void it('tracks _total/_truncated on projection arrays, strips drop keys at depth>=4, offloads full coverage/browser, scopes request_id by session, and projects component_table_summary', async () => {
     const root = makeTempDir('tel-shard-a-');
     const file = join(root, 'shard-a.jsonl');
     process.env.AUTOSKILL_TELEMETRY_PATH = file;
@@ -692,8 +692,8 @@ describe('plugin/host-tools.mts telemetry correlation, bloat caps & projection f
   });
 });
 
-describe('plugin/runtime-log.mts emitFallback lock safety & context-service default length', () => {
-  it('writes valid JSONL lines without corruption under repeated fallback calls', () => {
+void describe('plugin/runtime-log.mts emitFallback lock safety & context-service default length', () => {
+  void it('writes valid JSONL lines without corruption under repeated fallback calls', () => {
     const root = makeTempDir('rt-fallback-');
     mkdirSync(join(root, '.local'), { recursive: true });
     for (let i = 0; i < 20; i += 1) {
@@ -709,7 +709,7 @@ describe('plugin/runtime-log.mts emitFallback lock safety & context-service defa
     }
   });
 
-  it('evicts stale fallback locks safely and serializes concurrent child writers', async () => {
+  void it('evicts stale fallback locks safely and serializes concurrent child writers', async () => {
     const root = makeTempDir('rt-lock-');
     const lockFile = join(root, '.write.lock');
     // Seed a stale fallback lock older than 10s
@@ -749,7 +749,7 @@ describe('plugin/runtime-log.mts emitFallback lock safety & context-service defa
     }
   });
 
-  it('recordPluginTelemetry fails open on unwritable path without throwing', () => {
+  void it('recordPluginTelemetry fails open on unwritable path without throwing', () => {
     const res = recordPluginTelemetry(
       { tool: 'test', ok: true, output_text: 'ok' },
       { filePath: join(makeTempDir('tel-ro-'), 'nonexistent\0bad', 'events.jsonl') },
@@ -757,7 +757,7 @@ describe('plugin/runtime-log.mts emitFallback lock safety & context-service defa
     assert.equal(res, null);
   });
 
-  it('readKnowledge defaults length to 4000 matching the tool schema', () => {
+  void it('readKnowledge defaults length to 4000 matching the tool schema', () => {
     // Verify exported signature default via a temp project knowledge file would need project init;
     // check function source directly or invoke on missing file throws normal error after accepting defaults.
     assert.equal(typeof readKnowledge, 'function');

@@ -183,8 +183,8 @@ function runOpenpyxlAudit(xlsxPath: string, expected: Record<string, unknown>, w
   return parsed;
 }
 
-describe('Independent Python openpyxl 3.1.5 Differential Workbook Oracle (R1/R2)', () => {
-  (PYTHON_ORACLE ? it : it.skip)(
+void describe('Independent Python openpyxl 3.1.5 Differential Workbook Oracle (R1/R2)', () => {
+  void (PYTHON_ORACLE ? it : it.skip)(
     'validates strictly 2 sheets (概览 + 功能测试用例), 宋体 fonts everywhere, 14-col deviation markers, inline long text, and 1:1 ID bijection via comments',
     async () => {
       await withTempWorkspace('as-xlsx-oracle-', async (root) => {

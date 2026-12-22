@@ -1,4 +1,5 @@
 // Verification/publication orchestration, submit API, replay lookup, and pending verification.
+import { textOrEmpty } from './core/text.mts';
 import * as candidatePublication from './candidate-publication.mts';
 import { hexId, isRecord, sha256, stableJson } from './files.mts';
 import { withProjectLock } from './locking.mts';
@@ -332,15 +333,12 @@ async function submitKernel(
   const started = performance.now();
   if (isBatch && (!Array.isArray(items) || !items.length)) throw new Error('批量用例输入必须是非空 JSON 数组');
   const firstRawItem = isRecord(items[0]) ? (items[0] as JsonRecord) : null;
-  const rawSubId = String(
-    explicitSubmissionId
+  const rawSubId = textOrEmpty(explicitSubmissionId
       ?? snakeSubmissionId
       ?? idempotencyKey
       ?? snakeIdempotencyKey
       ?? firstRawItem?.submission_id
-      ?? firstRawItem?.idempotency_key
-      ?? '',
-  ).trim();
+      ?? firstRawItem?.idempotency_key).trim();
   const idempotentCandidateId = rawSubId
     ? candidatePublication.identity(projectId, { kind: 'idempotent_submission', submission_id: rawSubId })
     : null;
@@ -690,7 +688,9 @@ async function runPreparedCandidatesInProcess(
     }
   } finally {
     if (prevHeaded === undefined) delete process.env.AUTOSKILL_HEADED;
-    else process.env.AUTOSKILL_HEADED = prevHeaded;
+    else {
+      process.env.AUTOSKILL_HEADED = prevHeaded;
+    }
   }
 }
 

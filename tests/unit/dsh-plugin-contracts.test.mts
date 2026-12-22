@@ -18,8 +18,8 @@ import {
 import { parseRenderedJsonBody } from '../support/dsh-assertions.mts';
 import { startTestServer, withTempWorkspace } from '../support/tear-runner.mts';
 
-describe('DSH plugin contracts, diag allowlist, knowledge schema & rich error rendering', () => {
-  it('shares a single ALLOWED_BROWSER_COMMANDS source of truth with diag enabled end-to-end', async () => {
+void describe('DSH plugin contracts, diag allowlist, knowledge schema & rich error rendering', () => {
+  void it('shares a single ALLOWED_BROWSER_COMMANDS source of truth with diag enabled end-to-end', async () => {
     assert.strictEqual(TOOLS_ALLOWED_BROWSER_COMMANDS, OPS_ALLOWED_BROWSER_COMMANDS);
     assert.ok(OPS_ALLOWED_BROWSER_COMMANDS.includes('diag'));
     assert.doesNotThrow(() => validateBrowserCommandArgs(['diag']));
@@ -47,7 +47,7 @@ describe('DSH plugin contracts, diag allowlist, knowledge schema & rich error re
     });
   });
 
-  it('documents knowledge.upsert fields and removes scope.set-only wording on file in autoskill_task schema', () => {
+  void it('documents knowledge.upsert fields and removes scope.set-only wording on file in autoskill_task schema', () => {
     const defs = toolDefinitions({ read: async () => ({}), task: async () => ({}), browser: async () => ({}) }, null);
     const taskTool = defs.find((d) => d.name === 'autoskill_task');
     assert.ok(taskTool);
@@ -63,7 +63,7 @@ describe('DSH plugin contracts, diag allowlist, knowledge schema & rich error re
     assert.match(String(props.file?.description || ''), /scope\.set/);
   });
 
-  it('accepts both empty and inline task prompt text on /autoskill-use command', async () => {
+  void it('accepts both empty and inline task prompt text on /autoskill-use command', async () => {
     interface InjectedMsg { source: { form: string }; content: Array<{ text: string }> }
     interface RegisteredCmd {
       name: string;
@@ -111,7 +111,7 @@ describe('DSH plugin contracts, diag allowlist, knowledge schema & rich error re
     assert.equal(inlineInjected[1]?.content[0]?.text, prompt);
   });
 
-  it('retains bounded site_quirks (<=300 chars) across compaction checkpoint and host context', async () => {
+  void it('retains bounded site_quirks (<=300 chars) across compaction checkpoint and host context', async () => {
     assert.ok(LIFECYCLE_CHECKPOINT_FIELDS.includes('site_quirks'));
 
     const longQuirk = '登录后顶部弹出公告遮罩需点“知道了”；二级业务页位于 iframe[src*="orders"] 内；'.repeat(10);
@@ -171,7 +171,7 @@ describe('DSH plugin contracts, diag allowlist, knowledge schema & rich error re
     assert.match(second[0]?.content[0]?.text ?? '', /新坑点/);
   });
 
-  it('groups design.review validation errors by category/code instead of blindly truncating to 6', async () => {
+  void it('groups design.review validation errors by category/code instead of blindly truncating to 6', async () => {
     const issues = [
       ...Array.from({ length: 5 }, (_, i) => ({
         severity: 'error',
@@ -249,7 +249,7 @@ describe('DSH plugin contracts, diag allowlist, knowledge schema & rich error re
     assert.equal(parsed.data.validation.issues.length, 4);
   });
 
-  it('surfaces target_occluded mask, iframe URL, actual_text and known_quirks up to 700 chars on failed case.submit', async () => {
+  void it('surfaces target_occluded mask, iframe URL, actual_text and known_quirks up to 700 chars on failed case.submit', async () => {
     const failedResponse = {
       version: 1,
       ok: true,

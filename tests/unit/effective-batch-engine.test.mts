@@ -100,7 +100,7 @@ async function startBatchFixtureServer() {
   return { baseUrl, close };
 }
 
-test('ARIA YAML parser resolves single-quoted pseudo-element lines with [ref=...]', () => {
+void test('ARIA YAML parser resolves single-quoted pseudo-element lines with [ref=...]', () => {
   const yaml = [
     '- main:',
     '  - heading "Rating Widget" [level=1] [ref=e1]',
@@ -114,7 +114,7 @@ test('ARIA YAML parser resolves single-quoted pseudo-element lines with [ref=...
   assert.equal(refs.e9?.name, 'Confirm: Ready');
 });
 
-test('Batch inventory.scan(urls), effective multi-step causal gate, 2-level Shadow DOM, steps/run-cases batching, and cumulative multi-batch report.build', browserTest, async (t) => {
+void test('Batch inventory.scan(urls), effective multi-step causal gate, 2-level Shadow DOM, steps/run-cases batching, and cumulative multi-batch report.build', browserTest, async (t) => {
   const workspace = mkdtempSync(join(tmpdir(), 'autoskill-eff-batch-'));
   t.after(() => rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   const site = await startBatchFixtureServer();
@@ -391,7 +391,7 @@ test('Batch inventory.scan(urls), effective multi-step causal gate, 2-level Shad
   assert.equal(caseList.length, 4);
 });
 
-test('projectDesignReviewCompact preserves validation.issues with feature_id, code, severity, message when ready=false', () => {
+void test('projectDesignReviewCompact preserves validation.issues with feature_id, code, severity, message when ready=false', () => {
   const fullIssues = [
     { feature_id: 'F1', code: 'warning_hint_1', severity: 'warning', message: 'Warning hint 1' },
     { feature_id: 'F2', code: 'warning_hint_2', severity: 'warning', message: 'Warning hint 2' },

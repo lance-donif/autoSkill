@@ -41,7 +41,7 @@ type AgentRunner = (params: {
   cwd: string;
   history: HistoryTurn[];
   signal: AbortSignal | null;
-}) => Promise<unknown> | unknown;
+}) => unknown;
 
 interface WorkflowState {
   name: string;

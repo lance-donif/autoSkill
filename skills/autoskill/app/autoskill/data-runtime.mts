@@ -1,4 +1,5 @@
 // A relocation journal preserves historical evidence and prevents replaying an in-flight operation.
+import { textOrEmpty } from './core/text.mts';
 import { closeSync, existsSync, fsyncSync, globSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -102,11 +103,13 @@ function change(event: RelocationEvent, table: string, original: DbRow, proposed
 function taskChanges(task: DbRow, at: string): Record<string, unknown> {
   const values: Record<string, unknown> = task.host_session_id ? { host_session_id: '' } : {};
   const nowMs = Date.parse(at);
-  const due = Date.parse(String(task.next_due ?? ''));
+  const due = Date.parse(textOrEmpty(task.next_due));
   if (task.enabled && due <= nowMs) {
     const rule = JSON.parse(String(task.rule)) as { kind?: string };
     if (rule.kind === 'at') Object.assign(values, { enabled: 0, next_due: null });
-    else values.next_due = stamp(nextDue(rule, nowMs, due));
+    else {
+      values.next_due = stamp(nextDue(rule, nowMs, due));
+    }
   }
   return Object.keys(values).length ? { ...values, revision: Number(task.revision ?? 0) + 1, updated_at: at } : values;
 }
@@ -132,7 +135,7 @@ function workflowChanges(connection: DatabaseSync, event: RelocationEvent, runs:
   for (const row of rows(connection, 'workflow_runtime')) {
     if (workflows.has(row.id)) {
       change(event, 'workflow_runtime', row, { revision: Number(row.revision ?? 0) + 1, updated_at: event.at,
-      conclusion: ['violated', 'mixed'].includes(String(row.conclusion ?? '')) ? row.conclusion : 'incomplete' });
+      conclusion: ['violated', 'mixed'].includes(textOrEmpty(row.conclusion)) ? row.conclusion : 'incomplete' });
     }
   }
 }
@@ -198,7 +201,7 @@ function prepare(root: string, previous: Record<string, unknown>, current: Recor
 function pending(root: string): RelocationEvent | null {
   const pointer = readJson(pendingPath(root), undefined) as Record<string, unknown> | null;
   if (pointer == null || (isRecord(pointer) && !Object.keys(pointer).length)) return null;
-  if (!isRecord(pointer) || !/^[a-f0-9]{32}$/.test(String(pointer.event_id ?? ''))) {
+  if (!isRecord(pointer) || !/^[a-f0-9]{32}$/.test(textOrEmpty(pointer.event_id))) {
     throw new Error('数据重新附着日志标识无效，原状态未覆盖');
   }
   const eventId = String(pointer.event_id);

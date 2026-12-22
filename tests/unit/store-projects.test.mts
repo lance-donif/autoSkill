@@ -47,8 +47,8 @@ function makeApiCase(id: string, {
   } as unknown as Parameters<typeof projects.saveCases>[1][number];
 }
 
-describe('Project SQLite store, postcondition DAG, and workbook delivery contracts', () => {
-  it('handles batched listProjects, O(1) findCase, optimistic CaseConflictError, and reserved case IDs', async () => {
+void describe('Project SQLite store, postcondition DAG, and workbook delivery contracts', () => {
+  void it('handles batched listProjects, O(1) findCase, optimistic CaseConflictError, and reserved case IDs', async () => {
     await withTempWorkspace((root: string) => {
       const created = projects.createProject('商城订单服务', 'https://orders.example.test', '电商', 'shop-orders', root);
       assert.equal(created.id, 'shop-orders');
@@ -100,7 +100,7 @@ describe('Project SQLite store, postcondition DAG, and workbook delivery contrac
     });
   });
 
-  it('enforces postcondition closure and rejects dependency cycles or observation-only oracles', async () => {
+  void it('enforces postcondition closure and rejects dependency cycles or observation-only oracles', async () => {
     await withTempWorkspace((root: string) => {
       projects.createProject('库存中心', 'https://stock.example.test', '供应链', 'stock-svc', root);
       const reqs = [{ id: 'REQ-001', module: '库存', title: '扣减校验', source: 'spec' }];
@@ -136,7 +136,7 @@ describe('Project SQLite store, postcondition DAG, and workbook delivery contrac
     });
   });
 
-  it('advances state_revision monotonically and delivers verified 14-column Excel workbooks', async () => {
+  void it('advances state_revision monotonically and delivers verified 14-column Excel workbooks', async () => {
     await withTempWorkspace(async (root: string) => {
       const rev0 = taskState.databaseRevision(root);
       projects.createProject('交付验收项目', 'https://delivery.example.test', '平台', 'delivery-proj', root);

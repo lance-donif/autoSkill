@@ -8,8 +8,8 @@ import { agentIdentity, agentScopeKey } from '../../plugin/host-service.mts';
 
 const root = resolve(import.meta.dirname, '..', '..');
 
-describe('DSH plugin manifest and compatibility contract', () => {
-  it('supports DSH 0.2.2-rc.1 through the current 0.3 line while staying Windows/Linux only', async () => {
+void describe('DSH plugin manifest and compatibility contract', () => {
+  void it('supports DSH 0.2.2-rc.1 through the current 0.3 line while staying Windows/Linux only', async () => {
     const pkg = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
     assert.equal(pkg.engines.dsh, '^0.2.2-rc.1 || ^0.3.0-alpha.1');
     assert.deepEqual(pkg.dsh.bundle.platforms, ['win32', 'linux']);
@@ -29,7 +29,7 @@ describe('DSH plugin manifest and compatibility contract', () => {
     assert.match(patch, /- id: ui-sidebar-browser/);
   });
 
-  it('exports a native DSH Config schema with defaults and range validation', () => {
+  void it('exports a native DSH Config schema with defaults and range validation', () => {
     const configSchema = plugin.Config as ((input: { port?: number; workspace?: string }) => { port?: number; workspace?: string }) & { '~standard': unknown };
     assert.equal(typeof configSchema, 'function');
     assert.ok(configSchema['~standard']);
@@ -39,7 +39,7 @@ describe('DSH plugin manifest and compatibility contract', () => {
     assert.throws(() => configSchema({ port: 65536 }), /port/);
   });
 
-  it('normalizes the real DSH Agent id to main without breaking a separately identified worker', () => {
+  void it('normalizes the real DSH Agent id to main without breaking a separately identified worker', () => {
     assert.deepEqual(agentIdentity({ id: 'session-1', session: { id: 'session-1' } }), {
       hostSessionId: 'session-1',
       agentId: 'main',
@@ -51,7 +51,7 @@ describe('DSH plugin manifest and compatibility contract', () => {
     });
   });
 
-  it('rejects invalid configuration instead of returning an apparently active plugin', async () => {
+  void it('rejects invalid configuration instead of returning an apparently active plugin', async () => {
     const ctx = {
       effect() { return () => { /* no resource in this fake */ }; },
       inject() { /* no optional dependency in this fake */ },
@@ -61,7 +61,7 @@ describe('DSH plugin manifest and compatibility contract', () => {
     await assert.rejects(plugin.apply(ctx, { port: 1 }), /autoSkill 配置无效/);
   });
 
-  it('rejects when the dashboard child exits before the handshake', async () => {
+  void it('rejects when the dashboard child exits before the handshake', async () => {
     const temp = await mkdtemp(join(tmpdir(), 'autoskill-plugin-contract-'));
     const cleanups: Array<() => unknown> = [];
     try {

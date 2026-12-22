@@ -1,4 +1,5 @@
 // Assertion evaluation, polling, navigation wrapper, and focus settling for UI replay.
+import { textOrEmpty } from '../core/text.mts';
 import { sleepMs } from '../core/async.mts';
 import * as inPageAsserter from '../in-page-asserter.mts';
 import * as secrets from '../secrets.mts';
@@ -30,7 +31,7 @@ import type {
 
 export async function readNumericText(driver: UiDriver, locator: UiLocator): Promise<unknown> {
   const text = await driver.read(locator, 'text');
-  if (String(text ?? '').trim()) return text;
+  if (textOrEmpty(text).trim()) return text;
   try {
     const val = await driver.read(locator, 'value');
     if (val !== null && val !== undefined && String(val).trim()) return String(val);
@@ -75,7 +76,7 @@ async function evaluateTableSum(
       const cls = await driver.read(nextLoc, 'attribute', 'class');
       has_next_page = vis !== false
         && en !== false
-        && String(ariaDis ?? '').toLowerCase() !== 'true'
+        && textOrEmpty(ariaDis).toLowerCase() !== 'true'
         && !(typeof cls === 'string' && /\bdisabled\b/i.test(cls));
     }
   }
@@ -434,7 +435,7 @@ export async function navigate<TArgs extends unknown[], TResult>(
     return await action(...args);
   } catch (error) {
     const err = error as { name?: unknown; message?: unknown } | null | undefined;
-    if (String(err?.name ?? '').includes('Timeout') || String(err?.message ?? '').includes('Timeout')) {
+    if (textOrEmpty(err?.name).includes('Timeout') || textOrEmpty(err?.message).includes('Timeout')) {
       throw new StepError(TIMEOUT, '页面没有在限定时间内加载完成；页面本身很慢时可以调大：autoskill project update <项目> --page-load <秒>');
     }
     throw error;

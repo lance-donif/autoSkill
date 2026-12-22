@@ -530,7 +530,9 @@ export function rollbackVerification(before: {
   if (!rec || rec.started_at !== before.started_at) return;
   rec.steps = before.steps;
   if (Object.hasOwn(before, 'plan_at_start')) rec.plan_at_start = before.plan_at_start;
-  else Reflect.deleteProperty(rec, 'plan_at_start');
+  else {
+    Reflect.deleteProperty(rec, 'plan_at_start');
+  }
   saveRec(rec);
 }
 
@@ -682,7 +684,9 @@ export function after(rec: RecordingState, result: JsonRecord, { url = null }: {
     ir.check_origin(resolved, config.allowed_origins);
   } catch (error: unknown) {
     if (errorName(error) === 'PermissionError') result.warning = errorMessage(error);
-    else throw error;
+    else {
+      throw error;
+    }
   }
   return result;
 }

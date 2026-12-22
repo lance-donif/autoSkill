@@ -14,8 +14,8 @@ import {
 import { auditProjectQaDepth } from '../../skills/autoskill/app/autoskill/testing/index.mts';
 import { makeUiCase } from '../support/case-fixtures.mts';
 
-describe('Unified Risk Profile + Branch Quota + Red-Team QA Depth Audit Pipeline', () => {
-  it('1. derives risk levels, obligations, and human budgets for interactive vs static pages', () => {
+void describe('Unified Risk Profile + Branch Quota + Red-Team QA Depth Audit Pipeline', () => {
+  void it('1. derives risk levels, obligations, and human budgets for interactive vs static pages', () => {
     const formProfile = derivePageRiskProfile(
       {
         forms: [{ fields: [{ selector: '#email', type: 'email', required: true }, { selector: '#disabled', type: 'text', disabled: true }] }],
@@ -64,7 +64,7 @@ describe('Unified Risk Profile + Branch Quota + Red-Team QA Depth Audit Pipeline
     assert.ok(summary.negative_or_boundary_obligations >= 4);
   });
 
-  it('2. rejects happy-path-only and atomic-explosion plans while passing balanced human-granularity plans', () => {
+  void it('2. rejects happy-path-only and atomic-explosion plans while passing balanced human-granularity plans', () => {
     const formRisk = derivePageRiskProfile(
       {
         risk_signals: {
@@ -143,7 +143,7 @@ describe('Unified Risk Profile + Branch Quota + Red-Team QA Depth Audit Pipeline
     assert.ok(balanced.branch_quota.summary.negative_ratio >= 0.45);
   });
 
-  it('3. audits Round-1 gaps (dialog dismiss / iframe / disabled) and hits 100/100 after Round-2 healing', () => {
+  void it('3. audits Round-1 gaps (dialog dismiss / iframe / disabled) and hits 100/100 after Round-2 healing', () => {
     const inventory = {
       pages: [
         {
@@ -292,7 +292,7 @@ describe('Unified Risk Profile + Branch Quota + Red-Team QA Depth Audit Pipeline
     assert.equal(r2.summary.dual_gate_warnings, 0);
   });
 
-  it('4. fixes blind-test frictions: positive/happy_path aliases, readable targets without #id, and no over-padding on 1-link or plain static pages', () => {
+  void it('4. fixes blind-test frictions: positive/happy_path aliases, readable targets without #id, and no over-padding on 1-link or plain static pages', () => {
     assert.equal(normalizeScenarioType('positive'), '正常');
     assert.equal(normalizeScenarioType('happy_path'), '正常');
     assert.equal(normalizeScenarioType('main_flow'), '正常');
@@ -389,7 +389,7 @@ describe('Unified Risk Profile + Branch Quota + Red-Team QA Depth Audit Pipeline
     assert.equal(advisoryLinkAudit.pages[0]?.advisories?.[0]?.code, 'recommend_landing_page_identity');
   });
 
-  it('5. cheerio static DOM AST guard blocks bogus static form false positives and non-JS dialog/iframe noise', () => {
+  void it('5. cheerio static DOM AST guard blocks bogus static form false positives and non-JS dialog/iframe noise', () => {
     const bogusFormHtml = '<html><body><form id="form"><input id="email" type="email" required><input id="name" type="text"></form></body></html>';
     const bogusAst = analyzeHtmlAst(bogusFormHtml, 'http://127.0.0.1:8799/web/accessibility/004-form-controls.html');
     assert.equal(bogusAst.engine, 'cheerio');

@@ -112,7 +112,7 @@ function buildTableSnapshot(rows: Array<{ code: string; customer: string }>, act
   return lines.join('\n');
 }
 
-describe('Layer 2 PBT — B/C Snapshot Paging, Context Projection JSON Integrity, and Jev Bigram Disambiguation', () => {
+void describe('Layer 2 PBT — B/C Snapshot Paging, Context Projection JSON Integrity, and Jev Bigram Disambiguation', () => {
   propTest(
     'Property 1: arbitrary 0..500 gaps and oversized noisy strings always render 100% JSON.parse-valid body and retain stop gate when can_stop is false',
     property(

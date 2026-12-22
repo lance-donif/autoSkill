@@ -1,4 +1,5 @@
 // Scheduled runs. Rules: every N minutes, daily, weekly on chosen days, or once.
+import { textOrEmpty } from '../core/text.mts';
 import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -280,7 +281,7 @@ export function view(
       run = saved ? { ...saved } : null;
     }
     if (run) {
-      const runId = String(run.id ?? '');
+      const runId = textOrEmpty(run.id);
       lastState = taskState.run(run, {
         connection,
         results: (results !== null ? (results.get(runId) ?? []) : null) as NonNullable<Parameters<typeof taskState.run>[1]>['results'],
@@ -289,7 +290,7 @@ export function view(
   }
   const envId = String(pub.environment_id || '');
   const accId = String(pub.account_id || '');
-  const [envName, accLabel] = taskContextLabels(String(pub.project_id ?? ''), envId, accId);
+  const [envName, accLabel] = taskContextLabels(textOrEmpty(pub.project_id), envId, accId);
   return {
     ...pub,
     rule,

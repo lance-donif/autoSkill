@@ -362,7 +362,9 @@ function parseArgs(argv: string[]): { build: string; proof: string; result: stri
     if (arg === '--build') opts.build = resolve(argv[++i] ?? '');
     else if (arg === '--proof') opts.proof = resolve(argv[++i] ?? '');
     else if (arg === '--result') opts.result = resolve(argv[++i] ?? '');
-    else throw new Error(`未知参数：${String(arg)}`);
+    else {
+      throw new Error(`未知参数：${String(arg)}`);
+    }
   }
   if (!opts.build || !opts.proof || !opts.result) {
     throw new Error('必须指定 --build, --proof 和 --result');

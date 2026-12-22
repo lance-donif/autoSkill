@@ -1,4 +1,5 @@
 // Pure leaf primitives shared by browser-draft.mts and recorder/session-*.mts.
+import { textOrEmpty } from '../core/text.mts';
 import { isRecord } from '../files.mts';
 
 type JsonRecord = Record<string, unknown>;
@@ -52,7 +53,7 @@ export interface ParsedSnapshotArgs {
 }
 
 export function parseSnapshotPositiveInt(raw: unknown, label: string, noun = '深度'): number {
-  const text = String(raw ?? '').trim();
+  const text = textOrEmpty(raw).trim();
   const parsed = Number.parseInt(text, 10);
   if (!/^(?:0|[1-9]\d*)$/.test(text) || !Number.isInteger(parsed) || parsed <= 0) {
     throw new RecordError(`snapshot ${label} 需要正整数${noun}`);
@@ -61,7 +62,7 @@ export function parseSnapshotPositiveInt(raw: unknown, label: string, noun = '�
 }
 
 export function parseSnapshotNonNegInt(raw: unknown, label: string): number {
-  const text = String(raw ?? '').trim();
+  const text = textOrEmpty(raw).trim();
   const parsed = Number.parseInt(text, 10);
   if (!/^(?:0|[1-9]\d*)$/.test(text) || !Number.isInteger(parsed) || parsed < 0) {
     throw new RecordError(`snapshot ${label} 需要非负整数`);
@@ -70,7 +71,7 @@ export function parseSnapshotNonNegInt(raw: unknown, label: string): number {
 }
 
 export function parseSnapshotSelector(raw: unknown, label: string): string {
-  const trimmed = String(raw ?? '').trim();
+  const trimmed = textOrEmpty(raw).trim();
   if (!trimmed) throw new RecordError(`snapshot ${label} 需要非空 CSS 选择器`);
   return trimmed;
 }

@@ -211,7 +211,7 @@ function resolveSpec(specOrId: unknown): SystemSpec {
   }
   const key = String(specOrId ?? '').trim();
   if (ARCHETYPES[key]) {
-    return createSystemSpec(ARCHETYPES[key]!, 1, 0);
+    return createSystemSpec(ARCHETYPES[key], 1, 0);
   }
   const fleet30 = buildFleetSpecs(30);
   const matched = fleet30.find((item) => item.systemId === key);

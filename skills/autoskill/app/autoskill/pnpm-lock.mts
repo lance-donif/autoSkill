@@ -1,4 +1,5 @@
 // Strict, zero-dependency parser and runtime dependency graph resolver for pnpm lockfile v9.0.
+import { textOrEmpty } from './core/text.mts';
 import { createHash } from 'node:crypto';
 
 export interface LockTargetPlatform {
@@ -109,7 +110,9 @@ function splitFlowItems(inner: string): string[] {
     if (inSingle) {
       if (ch === "'") {
         if (inner[i + 1] === "'") i += 1;
-        else inSingle = false;
+        else {
+          inSingle = false;
+        }
       }
       continue;
     }
@@ -141,7 +144,9 @@ function findUnquotedColon(text: string, allowAnyFollowing: boolean): number {
     if (inSingle) {
       if (ch === "'") {
         if (text[i + 1] === "'") i += 1;
-        else inSingle = false;
+        else {
+          inSingle = false;
+        }
       }
       continue;
     }
@@ -362,7 +367,7 @@ export function parsePnpmProjectLock(raw: string): ParsedPnpmProjectLock {
   }
 
   const doc = projectDocs[0]!;
-  const lockfileVersion = String(doc.lockfileVersion ?? '');
+  const lockfileVersion = textOrEmpty(doc.lockfileVersion);
   if (lockfileVersion !== '9.0') {
     throw new Error(`Unsupported pnpm-lock.yaml lockfileVersion "${lockfileVersion}" (expected "9.0")`);
   }
@@ -538,7 +543,9 @@ function matchesConstraintList(list: readonly string[] | undefined, value: strin
   const positive: string[] = [];
   for (const item of list) {
     if (item.startsWith('!')) negated.add(item.slice(1));
-    else positive.push(item);
+    else {
+      positive.push(item);
+    }
   }
   if (negated.has(value)) return false;
   if (positive.length > 0 && !positive.includes(value)) return false;

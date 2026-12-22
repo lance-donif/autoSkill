@@ -1,4 +1,5 @@
 // Replay creation, result projection and execution report routes.
+import { textOrEmpty } from '../core/text.mts';
 import * as candidatePublication from '../candidate-publication.mts';
 import * as dataRefs from '../data-refs.mts';
 import * as database from '../database.mts';
@@ -232,7 +233,7 @@ async function createRuns(rawBody: unknown) {
   const items: RunInputItem[] = Array.isArray(body.items)
     ? (body.items as RunInputItem[])
     : [{
-      project_id: String(body.project_id ?? ''),
+      project_id: textOrEmpty(body.project_id),
       case_ids: body.case_ids as string[] | null | undefined,
       environment_id: body.environment_id as string | null | undefined,
       account_id: body.account_id as string | null | undefined,

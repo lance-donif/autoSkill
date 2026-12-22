@@ -242,7 +242,7 @@ function buildMultiVersionGraph(
   };
 }
 
-describe('Layer 2 PBT — pnpm-lock isolation, sensitivity, injectivity, determinism, and platform filtering invariants', () => {
+void describe('Layer 2 PBT — pnpm-lock isolation, sensitivity, injectivity, determinism, and platform filtering invariants', () => {
   propTest(
     'doc 1 (packageManagerDependencies) version and integrity mutations leave runtime digest and resolved packages invariant',
     property(

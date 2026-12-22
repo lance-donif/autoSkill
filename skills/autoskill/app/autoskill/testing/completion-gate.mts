@@ -1,4 +1,5 @@
 // Task completion gate blocking COMPLETED when coverage, verification, version lineage, defect, or permission rules are unmet.
+import { textOrEmpty } from '../core/text.mts';
 import { isRecord } from '../files.mts';
 import { hasValidAssertions } from './design-gate.mts';
 
@@ -65,7 +66,7 @@ const BLOCKED_STATUSES = new Set(['blocked', '阻塞']);
 const PERMISSION_RE = /\b403\b|forbidden|insufficient.?permission|permission.?denied|无权限|权限不足/i;
 
 function normStatus(value: unknown): string {
-  return String(value ?? '').trim().toLowerCase();
+  return textOrEmpty(value).trim().toLowerCase();
 }
 
 function itemId(item: unknown, fallbackPrefix: string, index: number): string {
@@ -150,7 +151,7 @@ function isPermissionDeniedItem(item: unknown): boolean {
   if (rec.insufficient_permission === true || rec.permission_denied === true) return true;
   const category = normStatus(rec.category);
   if (category === 'insufficient_permission' || category === 'permission_denied') return true;
-  return PERMISSION_RE.test(String(rec.reason ?? rec.error ?? ''));
+  return PERMISSION_RE.test(textOrEmpty(rec.reason ?? rec.error));
 }
 
 function isExplicitlyFailedOrUnresolved(c: Record<string, unknown>): boolean {
@@ -179,14 +180,11 @@ function isStaleDesignEvidence(
     ?? c.result_design_version
     ?? c.design_version
     ?? null;
-  const evHash = String(
-    c.evidence_design_hash
+  const evHash = textOrEmpty(c.evidence_design_hash
       ?? c.verified_design_hash
       ?? c.result_design_hash
-      ?? c.design_hash
-      ?? '',
-  ).trim();
-  const evCaseHash = String(c.evidence_case_hash ?? c.verified_case_hash ?? '').trim();
+      ?? c.design_hash).trim();
+  const evCaseHash = textOrEmpty(c.evidence_case_hash ?? c.verified_case_hash).trim();
   const lineage = isRecord(caseLineage) ? (caseLineage as Record<string, CaseLineageEntry | undefined>)[cid] : null;
 
   if (lineage) {
@@ -303,7 +301,7 @@ export function evaluateCompletionGate({
 }: CompletionGateInput = {}): CompletionGateResult {
   const publishedSet = new Set(
     (Array.isArray(publishedCaseIds) ? publishedCaseIds : [])
-      .map((id) => String(id ?? '').trim())
+      .map((id) => textOrEmpty(id).trim())
       .filter(Boolean),
   );
   const untestedFeatures = collectUntestedFeatures(

@@ -52,7 +52,7 @@ function deletingFrameAutomation(targetSelector: string, timeoutMs = 150): { act
   };
 }
 
-describe('frame-scoped disappears replay contract', () => {
+void describe('frame-scoped disappears replay contract', () => {
   for (const [name, visibleScope, exit, passed] of [
     ['does not borrow a visible parent while still inside the frame', 'top', 'stay', false],
     ['does not borrow a visible child after returning to top', 'frame', 'top', false],
@@ -61,7 +61,7 @@ describe('frame-scoped disappears replay contract', () => {
     ['skips the intermediate parent on a nested top exit', 'frame', 'nested-top', false],
     ['restores the outermost state on a nested top exit', 'top', 'nested-top', true],
   ] as const) {
-    it(name, async () => {
+    void it(name, async () => {
       const state: ScopedDriverState = {
         visible: new Map([[visibleScope + ':css:#shared', true]]),
         scope: 'top', netSeq: 1, url: 'https://example.test/',
@@ -86,7 +86,7 @@ describe('frame-scoped disappears replay contract', () => {
     });
   }
 
-  it('keeps top-document #iframe1 before-visible across an iframe-internal delete click', async () => {
+  void it('keeps top-document #iframe1 before-visible across an iframe-internal delete click', async () => {
     const state: ScopedDriverState = {
       visible: new Map([
         ['top:css:#iframe1', true],
@@ -121,7 +121,7 @@ describe('frame-scoped disappears replay contract', () => {
     assert.ok(result.elapsed_ms < 500, `expected immediate transition pass, took ${result.elapsed_ms}ms`);
   });
 
-  it('still rejects disappears when the main-document target never appeared', async () => {
+  void it('still rejects disappears when the main-document target never appeared', async () => {
     const state: ScopedDriverState = {
       visible: new Map([
         ['top:css:#iframe1', true],
@@ -152,7 +152,7 @@ describe('frame-scoped disappears replay contract', () => {
     assert.match(String(result.actual), /从未出现/);
   });
 
-  it('still rejects disappears when the target remains visible after the click', async () => {
+  void it('still rejects disappears when the target remains visible after the click', async () => {
     const state: ScopedDriverState = {
       visible: new Map([
         ['top:css:#iframe1', true],

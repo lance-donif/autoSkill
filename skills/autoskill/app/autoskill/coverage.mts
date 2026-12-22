@@ -1,3 +1,4 @@
+import { textOrEmpty } from './core/text.mts';
 import { isRecord } from './files.mts';
 // Three-level test design normalization (feature -> scenario -> case) and non-blocking coverage evaluation.
 import { evaluatePlaybookCoverage } from './control-playbooks.mts';
@@ -182,11 +183,11 @@ export function normalizeFeatureKind(raw: unknown): string {
 }
 
 export function normalizeScenarioType(raw: unknown, fallbackMethod: unknown = '', expectOutcome: unknown = ''): string {
-  const clean = String(raw ?? '').trim();
+  const clean = textOrEmpty(raw).trim();
   if (!clean) {
-    const method = String(fallbackMethod ?? '').trim().toLowerCase();
+    const method = textOrEmpty(fallbackMethod).trim().toLowerCase();
     if (method === 'boundary' || method === 'bva') return '边界';
-    const outcome = String(expectOutcome ?? '').trim().toLowerCase();
+    const outcome = textOrEmpty(expectOutcome).trim().toLowerCase();
     if (outcome === 'reject') return '无效';
     return '正常';
   }
@@ -204,7 +205,7 @@ function normalizeOutOfScope(rawList: unknown): OutOfScopeEntry[] {
     if (typeof item === 'string' && item.trim()) {
       out.push({ target: item.trim(), reason: '未说明原因' });
     } else if (isRecord(item)) {
-      const target = String(item.target ?? item.name ?? item.id ?? '').trim();
+      const target = textOrEmpty(item.target ?? item.name ?? item.id).trim();
       if (target) {
         out.push({
           target,
@@ -247,7 +248,7 @@ function validateFeatureScenarios(
     const normalizedSc: CoverageScenario = {
       id: sid,
       type: normalizeScenarioType(rawType, sc.method, sc.expect_outcome),
-      raw_type: String(rawType ?? '').trim(),
+      raw_type: textOrEmpty(rawType).trim(),
       name: String(sc.name).trim(),
       option: sc.option !== undefined && sc.option !== null ? String(sc.option).trim() : '',
       feature_id: fid,
@@ -546,7 +547,7 @@ function evaluateControlAttribution(
       if (isControlAttributed(ctrl, corpus, outOfScope)) {
         attributed += 1;
       } else {
-        const entry = { route: String(ctrl.route || '/'), role: String(ctrl.role || 'control'), name: String(ctrl.name ?? '') };
+        const entry = { route: String(ctrl.route || '/'), role: String(ctrl.role || 'control'), name: textOrEmpty(ctrl.name) };
         const key = `${entry.role.toLowerCase()}::${entry.name.trim().toLowerCase()}`;
         if (!seenUnattributed.has(key)) {
           seenUnattributed.add(key);
@@ -579,7 +580,9 @@ function evaluateControlAttribution(
   let attributed = 0;
   for (const tid of testids) {
     if (isControlAttributed({ name: tid, route: '' }, corpus, outOfScope)) attributed += 1;
-    else unattributed.push({ route: '/', role: 'data-testid', name: tid });
+    else {
+      unattributed.push({ route: '/', role: 'data-testid', name: tid });
+    }
   }
   return {
     observed_count: testids.length,
@@ -775,7 +778,9 @@ function evaluateLegacyMatrix(
       inScopeFeatures += 1;
       const hasAnyCase = feat.scenarios.some((sc) => coveredScenarioIds.has(sc.id));
       if (hasAnyCase) coveredFeaturesCount += 1;
-      else uncoveredFeatures.push(`${feat.id}(${feat.name})`);
+      else {
+        uncoveredFeatures.push(`${feat.id}(${feat.name})`);
+      }
     }
     for (const sc of feat.scenarios) {
       const scExcluded = featExcluded || matchesOutOfScope(outOfScope, [sc.id, sc.name, `${feat.id}:${sc.type}`]);
@@ -794,7 +799,9 @@ function evaluateLegacyMatrix(
       if (!scExcluded) {
         inScopeScenarios += 1;
         if (linked.length > 0) coveredScenariosCount += 1;
-        else uncoveredScenarios.push(`${sc.id}(${sc.name})`);
+        else {
+          uncoveredScenarios.push(`${sc.id}(${sc.name})`);
+        }
       }
     }
     if (!featExcluded) {

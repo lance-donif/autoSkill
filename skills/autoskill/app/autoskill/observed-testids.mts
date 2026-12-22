@@ -421,7 +421,9 @@ export function rollbackObservedDiff(
       const kept = routes[route].filter((id) => !drop.has(String(id || '').trim()));
       removedTestIds += routes[route].length - kept.length;
       if (kept.length > 0) routes[route] = kept;
-      else Reflect.deleteProperty(routes, route);
+      else {
+        Reflect.deleteProperty(routes, route);
+      }
     }
 
     for (const [route, addedControls] of Object.entries(diff.controls ?? {})) {
@@ -432,7 +434,9 @@ export function rollbackObservedDiff(
       const kept = existingNorm.filter((c) => !drop.has(`${c.role}::${c.name}`));
       removedControls += existingNorm.length - kept.length;
       if (kept.length > 0) controls[route] = kept;
-      else Reflect.deleteProperty(controls, route);
+      else {
+        Reflect.deleteProperty(controls, route);
+      }
     }
 
     if (targetSession && Array.isArray(sessionRoutes[targetSession]) && Array.isArray(diff.added_session_routes)) {
@@ -440,7 +444,9 @@ export function rollbackObservedDiff(
       const keptRoutes = sessionRoutes[targetSession].filter((r) => !dropRoutes.has(r));
       removedSessionRoutes += sessionRoutes[targetSession].length - keptRoutes.length;
       if (keptRoutes.length > 0) sessionRoutes[targetSession] = keptRoutes;
-      else Reflect.deleteProperty(sessionRoutes, targetSession);
+      else {
+        Reflect.deleteProperty(sessionRoutes, targetSession);
+      }
     }
 
     if (removedTestIds > 0 || removedControls > 0 || removedSessionRoutes > 0) {
@@ -494,7 +500,9 @@ function detectGlobalChromeControls(
       const key = `${entry.role}::${entry.name}`;
       const prev = freq.get(key);
       if (prev) prev.route_count += 1;
-      else freq.set(key, { role: entry.role, name: entry.name, route_count: 1 });
+      else {
+        freq.set(key, { role: entry.role, name: entry.name, route_count: 1 });
+      }
     }
   }
 

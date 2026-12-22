@@ -1,3 +1,4 @@
+import { textOrEmpty } from './core/text.mts';
 import { mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -338,7 +339,9 @@ export function listProjects(root: string = workspace()): JsonRecord[] {
       const n = typeof rawRow.n === 'number' ? rawRow.n : Number(rawRow.n ?? 0);
       const bucket = counts.get(pid) ?? { total: 0, ui: 0, api: 0 };
       if (rawRow.kind === 'ui') bucket.ui += n;
-      else bucket.api += n;
+      else {
+        bucket.api += n;
+      }
       bucket.total += n;
       counts.set(pid, bucket);
     }
@@ -404,7 +407,7 @@ export function listProjectSummaries(root: string = workspace()): ProjectSummary
       summaries.push({
         id: row.id,
         name: String(metadata.name || row.name || row.id),
-        base_url: String(config.base_url ?? ''),
+        base_url: textOrEmpty(config.base_url),
         start_url: String(metadata.start_url || config.base_url || ''),
       });
     } catch {
@@ -482,7 +485,9 @@ export function updateProject(id: string, fields: UpdateProjectFields, root: str
       updateTimeouts(documents.config, fields);
       if (fields.page_guards !== undefined) {
         if (fields.page_guards === null) Reflect.deleteProperty(documents.config, 'page_guards');
-        else documents.config.page_guards = normalizePageGuards(fields.page_guards, '项目页面守卫');
+        else {
+          documents.config.page_guards = normalizePageGuards(fields.page_guards, '项目页面守卫');
+        }
       }
       return documents;
     });

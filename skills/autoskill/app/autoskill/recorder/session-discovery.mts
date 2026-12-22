@@ -102,7 +102,9 @@ function linkInventory(rec: RecordingState, args: string[], entry: string): Prom
           }
           if (!isSameOriginOrHttps(link as unknown as URL, baseUrlObj)) excluded.outside_origin += 1;
           else if (link.origin === page.origin && link.pathname === page.pathname && link.search === page.search) excluded.same_document += 1;
-          else eligible.push({ link, url: String(link.href) });
+          else {
+            eligible.push({ link, url: String(link.href) });
+          }
         }
         const targetFn = (link: JsonRecord): string => {
           const getAttr = link.getAttribute as (name: string) => string | null;
@@ -185,7 +187,9 @@ export async function recordingLinks(
           else if (getAttr.call(el, 'name')) searchInput = 'css=' + String(el.localName) + '[name=' + JSON.stringify(getAttr.call(el, 'name')) + ']';
           else if (getAttr.call(el, 'placeholder')) searchInput = 'css=' + String(el.localName) + '[placeholder=' + JSON.stringify(getAttr.call(el, 'placeholder')) + ']';
           else if (getAttr.call(el, 'type') === 'search') searchInput = 'css=input[type="search"]';
-          else searchInput = 'css=[role="searchbox"]';
+          else {
+            searchInput = 'css=[role="searchbox"]';
+          }
           break;
         }
         return { links, searchInput, docUrl: String(doc.URL || '') };
@@ -354,7 +358,9 @@ export async function probePage(rec: RecordingState, terms: string[]): Promise<J
   info.matched = effectiveMisses.length === 0;
   if (!rec.unmet_probes || typeof rec.unmet_probes !== 'object') rec.unmet_probes = {};
   if (effectiveMisses.length > 0) rec.unmet_probes[scopeKey] = effectiveMisses;
-  else Reflect.deleteProperty(rec.unmet_probes, scopeKey);
+  else {
+    Reflect.deleteProperty(rec.unmet_probes, scopeKey);
+  }
   rec.last_probe = { url: curUrl, matched: Boolean(info.matched), misses: [...effectiveMisses] };
   saveRec(rec);
   const backtrack = !info.matched ? nearestBacktrackHub(rec, curUrl) : null;

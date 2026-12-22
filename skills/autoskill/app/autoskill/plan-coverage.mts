@@ -1,4 +1,5 @@
 // Coverage evaluation, DAG/report track metadata, execution gates, planned routes, and progress.
+import { textOrEmpty } from './core/text.mts';
 import { unlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import * as commandInput from './command-input.mts';
@@ -205,7 +206,7 @@ export function saveCoverageMetadata(
       for (const key of preservedCaseKeys) {
         if (c[key] !== undefined && c[key] !== null && c[key] !== '') extraFields[key] = structuredClone(c[key]);
       }
-      const cid = typeof c.id === 'string' ? c.id : String(c.id ?? '');
+      const cid = typeof c.id === 'string' ? c.id : textOrEmpty(c.id);
       const covers = design.caseScenarios?.get(cid)
         || (Array.isArray(c.covers) && c.covers.length ? [...c.covers] : (c.scenario_id ? [c.scenario_id] : []));
       return {
@@ -365,7 +366,7 @@ function checkCoverageInternal(projectId: string | null = null, root: string = w
     try {
       rows = _rows(sheet, columns).map(([, row]) => row);
       const meta = book.has('信息') ? book.getSheet('信息') : null;
-      if (!sheetProject && meta) sheetProject = String(meta.cell(1, 2).value ?? '') || null;
+      if (!sheetProject && meta) sheetProject = textOrEmpty(meta.cell(1, 2).value) || null;
     } finally {
       book.close();
     }
@@ -394,7 +395,7 @@ const UNVERIFIED_OR_BLOCKED_STATUSES: ReadonlySet<string> = new Set([
 ]);
 
 function normalizeEffectiveStatus(raw: unknown): string {
-  const s = String(raw ?? '').trim();
+  const s = textOrEmpty(raw).trim();
   const lower = s.toLowerCase();
   if (s === STATUS.Pass || lower === 'pass' || lower === 'passed') return STATUS.Pass;
   if (s === STATUS.Fail || lower === 'fail' || lower === 'failed') return STATUS.Fail;
@@ -403,7 +404,7 @@ function normalizeEffectiveStatus(raw: unknown): string {
 }
 
 function isExecutedStatus(status: unknown): boolean {
-  const s = String(status ?? '').trim();
+  const s = textOrEmpty(status).trim();
   const lower = s.toLowerCase();
   return (
     s === STATUS.Pass

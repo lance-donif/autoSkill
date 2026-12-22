@@ -91,7 +91,7 @@ async function invokeApp(
   return statusCode || res.statusCode;
 }
 
-describe('Stage 0 L4 PBT — Security, redaction, normalization, bridge fail-closed, and NODE_PATH invariants', () => {
+void describe('Stage 0 L4 PBT — Security, redaction, normalization, bridge fail-closed, and NODE_PATH invariants', () => {
   const centerApp = createApp(8787, { startWorker: false, role: 'center' });
 
   propTest(
@@ -321,7 +321,9 @@ describe('Stage 0 L4 PBT — Security, redaction, normalization, bridge fail-clo
           });
         } finally {
           if (prevBridge === undefined) delete process.env.AUTOSKILL_BRIDGE;
-          else process.env.AUTOSKILL_BRIDGE = prevBridge;
+          else {
+            process.env.AUTOSKILL_BRIDGE = prevBridge;
+          }
           rmSync(root, { recursive: true, force: true });
         }
       },

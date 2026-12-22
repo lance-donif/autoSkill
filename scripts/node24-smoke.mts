@@ -205,7 +205,9 @@ async function smoke() {
   } finally {
     await new Promise<void>((r) => { mockSite.close(() => r()); });
     if (prevWs === undefined) delete process.env.AUTOSKILL_WORKSPACE;
-    else process.env.AUTOSKILL_WORKSPACE = prevWs;
+    else {
+      process.env.AUTOSKILL_WORKSPACE = prevWs;
+    }
   }
   });
 

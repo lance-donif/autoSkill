@@ -572,7 +572,9 @@ async function screenshot(page: Page, args: readonly string[]) {
   if (!/\.(png|jpe?g)$/i.test(path)) path += '.' + type;
   const options = { path, type, scale: 'css' as const, ...(quality && type === 'jpeg' ? { quality: Number(quality) } : {}) };
   if (positional[0]) await locator(page, positional[0]).screenshot(options);
-  else await page.screenshot({ ...options, fullPage: args.includes('--full') || args.includes('-f') });
+  else {
+    await page.screenshot({ ...options, fullPage: args.includes('--full') || args.includes('-f') });
+  }
   return { path };
 }
 

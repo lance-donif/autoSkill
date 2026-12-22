@@ -1,4 +1,5 @@
 // Route normalization, modal/tab/business-state canonical IDs, and priority-aware duplicate merging.
+import { textOrEmpty } from '../core/text.mts';
 import { shortSha256 } from '../files.mts';
 import { pickHigherConstraintSource } from './constraints.mts';
 import { pickText } from './shared.mts';
@@ -142,9 +143,9 @@ export function canonicalizeToken(raw: unknown, fallback = 'UNKNOWN'): string {
 function buildStateSuffixes(stateContext: StateContext | null | undefined): string[] {
   if (!stateContext || typeof stateContext !== 'object') return [];
   const suffixes: string[] = [];
-  const activeTab = String(stateContext.activeTab ?? stateContext.active_tab ?? stateContext.tab ?? '').trim();
-  const businessState = String(stateContext.businessState ?? stateContext.business_state ?? stateContext.state ?? '').trim();
-  const dialog = String(stateContext.dialog ?? stateContext.dialog_label ?? stateContext.modal ?? '').trim();
+  const activeTab = textOrEmpty(stateContext.activeTab ?? stateContext.active_tab ?? stateContext.tab).trim();
+  const businessState = textOrEmpty(stateContext.businessState ?? stateContext.business_state ?? stateContext.state).trim();
+  const dialog = textOrEmpty(stateContext.dialog ?? stateContext.dialog_label ?? stateContext.modal).trim();
   if (activeTab) suffixes.push(`TAB_${canonicalizeToken(activeTab, 'ACTIVE')}`);
   if (businessState) suffixes.push(`STATE_${canonicalizeToken(businessState, 'DEFAULT')}`);
   if (dialog) suffixes.push(`DLG_${canonicalizeToken(dialog, 'MODAL')}`);
@@ -202,11 +203,11 @@ function normalizeScopePath(value: unknown): string {
   if (Array.isArray(value)) {
     return value.map((part) => String(part ?? '').trim()).filter(Boolean).join('>');
   }
-  return String(value ?? '').trim();
+  return textOrEmpty(value).trim();
 }
 
 export function normalizeRowTemplate(selector: unknown): string {
-  const raw = String(selector ?? '').trim();
+  const raw = textOrEmpty(selector).trim();
   if (!raw) return '';
   return raw
     .replace(/(^|[\s>])(tr):nth-(of-type|child)\(\d+\)/gi, '$1$2:nth-$3(*)')
@@ -226,7 +227,7 @@ export function canonicalizeControlId(pageId: unknown, control: InventoryControl
   const clickTarget = String(control.click_target || '').trim();
   const label = String(control.label || control.name || '').trim();
   const identity = selector || field || clickTarget || `${role}:${label}`;
-  const digest = shortHash(`${String(pageId ?? '')}|${frameScope}|${shadowScope}|${scope}|${role}|${inputType}|${identity}`, 12);
+  const digest = shortHash(`${textOrEmpty(pageId)}|${frameScope}|${shadowScope}|${scope}|${role}|${inputType}|${identity}`, 12);
   return `ctrl-${digest}`;
 }
 

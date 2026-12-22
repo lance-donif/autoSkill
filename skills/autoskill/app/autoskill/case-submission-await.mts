@@ -127,7 +127,9 @@ export async function awaitCandidateRuns(
           await execPromise.catch(ignoreHeldRun);
         } finally {
           if (prevHeaded === undefined) delete process.env.AUTOSKILL_HEADED;
-          else process.env.AUTOSKILL_HEADED = prevHeaded;
+          else {
+            process.env.AUTOSKILL_HEADED = prevHeaded;
+          }
         }
         continue;
       }
@@ -159,7 +161,9 @@ export async function awaitCandidateRuns(
                 await execPromise.catch(ignoreHeldRun);
               } finally {
                 if (prevHeaded === undefined) delete process.env.AUTOSKILL_HEADED;
-                else process.env.AUTOSKILL_HEADED = prevHeaded;
+                else {
+                  process.env.AUTOSKILL_HEADED = prevHeaded;
+                }
               }
               continue;
             }

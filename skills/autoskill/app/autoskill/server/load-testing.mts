@@ -92,7 +92,9 @@ export function register(app: LoadTestRouteApp): void {
     for (const item of data.items) {
       const bucket = grouped.get(item.project_id);
       if (bucket) bucket.push(item);
-      else grouped.set(item.project_id, [item]);
+      else {
+        grouped.set(item.project_id, [item]);
+      }
     }
     const available: CaseItem[] = [];
     for (const [pid, items] of grouped.entries()) {

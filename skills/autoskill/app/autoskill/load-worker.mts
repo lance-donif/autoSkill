@@ -165,7 +165,9 @@ export class Campaign {
     this.live += delta;
     this.threads.push({ time_ms: Date.now(), count: this.live });
     if (delta > 0) this.registered += 1;
-    else this.retired += 1;
+    else {
+      this.retired += 1;
+    }
     return this.registered;
   }
 

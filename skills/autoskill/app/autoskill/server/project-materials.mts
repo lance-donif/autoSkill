@@ -1,4 +1,5 @@
 // Project materials, ID-addressed editable knowledge, and downloadable project-share endpoints.
+import { textOrEmpty } from '../core/text.mts';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync,
@@ -327,7 +328,7 @@ function atomicWriteKnowledgeFile(file: string, data: Buffer): void {
 function createKnowledge(projectId: string, name: unknown, content: unknown): MaterialEntry {
   if (typeof content !== 'string') throw new Error('知识内容需要是文字');
   return withProjectLock(projectId, () => {
-    const file = knowledgePath(projectId, String(name ?? ''));
+    const file = knowledgePath(projectId, textOrEmpty(name));
     const baseKnowledge = join(projects.path(projectId), 'knowledge');
     const rel = relative(baseKnowledge, file).replaceAll('\\', '/');
     if ((rel.split('/', 1)[0] ?? '').toLowerCase() === 'raw') {

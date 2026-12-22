@@ -94,7 +94,7 @@ export interface DomElementLike {
 }
 
 export interface LocatorContextSegment {
-  readonly kind: 'frame' | 'shadow' | string;
+  readonly kind: string;
   readonly locators: readonly LocatorSpec[];
   readonly frame_url?: string;
 }
@@ -397,7 +397,9 @@ export async function queryElements(root: JSHandle, locator: LocatorSpec): Promi
       for (const handle of props.values()) {
         const el = handle.asElement();
         if (el) elements.push(el);
-        else await handle.dispose();
+        else {
+          await handle.dispose();
+        }
       }
       return elements;
     } finally {

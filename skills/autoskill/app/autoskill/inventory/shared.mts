@@ -1,4 +1,5 @@
 // Shared validation, text, deduplication, and transition ID helpers for inventory modules.
+import { textOrEmpty } from '../core/text.mts';
 import { isRecord, sha256 } from '../files.mts';
 import { InventoryError } from './constraints.mts';
 
@@ -43,7 +44,7 @@ export function uniqueStrings(
   const result: string[] = [];
   for (const item of values) {
     const raw = mapItem(item);
-    const base = String(raw ?? '');
+    const base = textOrEmpty(raw);
     const text = collapseWhitespace ? base.replace(/\s+/g, ' ').trim() : base.trim();
     if (!text || seen.has(text)) continue;
     seen.add(text);
@@ -54,5 +55,5 @@ export function uniqueStrings(
 }
 
 export function transitionId(key: unknown): string {
-  return `trn-${sha256(String(key ?? '')).slice(0, 12)}`;
+  return `trn-${sha256(textOrEmpty(key)).slice(0, 12)}`;
 }

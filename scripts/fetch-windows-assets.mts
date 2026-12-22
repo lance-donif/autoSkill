@@ -22,7 +22,9 @@ function parseArgs(argv: string[]): FetchWindowsOptions {
     const arg = argv[i];
     if (arg === '--assets') assets = resolve(argv[++i] ?? '');
     else if (arg === '--chrome-version') chromeVersion = argv[++i] ?? CHROME_VERSION;
-    else throw new Error(`未知参数：${String(arg)}`);
+    else {
+      throw new Error(`未知参数：${String(arg)}`);
+    }
   }
   if (!assets) throw new Error('必须指定 --assets');
   return { assets, chromeVersion };

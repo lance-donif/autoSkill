@@ -102,7 +102,7 @@ const FROZEN_OR_LATER_PHASES: ReadonlySet<string> = new Set([
 
 export interface WorkflowGateContext {
   phase?: string | null;
-  coverage_mode?: CoverageMode | string | null;
+  coverage_mode?: string | null;
   mode?: string | null;
   design_hash?: string | null;
   design_version?: number | string | null;

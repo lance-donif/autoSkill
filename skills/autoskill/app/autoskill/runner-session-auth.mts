@@ -1,5 +1,6 @@
 // Pure auth, credential override, cookie conversion, and login-probe helpers for Session.
 
+import { textOrEmpty } from './core/text.mts';
 import * as projects from './projects.mts';
 import * as ir from './replay/ir.mts';
 import { emptyAccountSummary, safeSerializeBody } from './runner-lifecycle.mts';
@@ -107,7 +108,7 @@ export function withLoginCredentialOverrides(
 
   const isPassHint = (entry: FillEntry): boolean => (
     /type\s*=\s*['\\"]?password|password|passwd|pwd|密码|口令/i.test(entry.locText)
-    || /^\$\{ENV:.*(?:PASS|PWD|SECRET)/i.test(String(entry.step.value ?? ''))
+    || /^\$\{ENV:.*(?:PASS|PWD|SECRET)/i.test(textOrEmpty(entry.step.value))
   );
   const isUserHint = (entry: FillEntry): boolean => (
     /user|account|login|email|phone|mobile|账号|用户名|手机|邮箱|工号/i.test(entry.locText)
@@ -126,7 +127,7 @@ export function withLoginCredentialOverrides(
   }
 
   const canOverrideStep = (step: RunnerActionStep): boolean => {
-    const raw = String(step?.value ?? '');
+    const raw = textOrEmpty(step?.value);
     if (/^\{\{[A-Za-z_][A-Za-z0-9_:]*\}\}$/.test(raw)) return false;
     return true;
   };

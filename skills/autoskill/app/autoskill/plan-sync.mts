@@ -1,4 +1,5 @@
 // Status marking, replay case linking, execution binding, and run-result synchronization.
+import { textOrEmpty } from './core/text.mts';
 import { join, resolve } from 'node:path';
 import * as browserDraft from './browser-draft.mts';
 import { isFile, readJsonStrict } from './files.mts';
@@ -95,9 +96,9 @@ function markInternal(
       }
       if (normalized === '通过' && !manual) {
         const meta = book.has('信息') ? book.getSheet('信息') : null;
-        const projectId = meta ? String(meta.cell(1, 2).value ?? '').trim() : '';
+        const projectId = meta ? textOrEmpty(meta.cell(1, 2).value).trim() : '';
         const replayCol = columns.replay ?? 11;
-        const replayRaw = String(sheet.cell(number, replayCol).value ?? '').trim();
+        const replayRaw = textOrEmpty(sheet.cell(number, replayCol).value).trim();
         const slash = replayRaw.indexOf('/');
         const replayId = slash === -1 ? replayRaw : replayRaw.slice(slash + 1);
         const savedCases = projectId ? _current_cases(projectId, root) : {};
@@ -119,7 +120,7 @@ function markInternal(
       if (isPlainRecord(publishedRaw) && Object.keys(publishedRaw).length) Object.assign(saved, publishedRaw);
       if (normalized === '通过' || normalized === '失败' || status === '阻塞' || status === 'Blocked') {
         const meta = book.has('信息') ? book.getSheet('信息') : null;
-        const proj = meta ? String(meta.cell(1, 2).value ?? '').trim() : '';
+        const proj = meta ? textOrEmpty(meta.cell(1, 2).value).trim() : '';
         browserDraft.clearDraftWritesForScope({
           projectId: proj,
           taskSessionId: String(sessionId() || ''),

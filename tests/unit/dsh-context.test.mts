@@ -166,7 +166,7 @@ async function collectFilteredGapsViaCursor(
 }
 
 for (const [contextWindow, chars] of [[128000, 3600], [256000, 7200], [1000000, 14400]] as const) {
-  test('DSH ' + contextWindow + ' limits are per invocation and preserve original receipts', async () => {
+  void test('DSH ' + contextWindow + ' limits are per invocation and preserve original receipts', async () => {
     const agent = { session: { id: 'test', requestContext: () => ({ contextWindow }) } };
     let totalTokens = 0;
     const host = { get: () => ({ measure: () => ({ totalTokens }) }) };
@@ -189,7 +189,7 @@ for (const [contextWindow, chars] of [[128000, 3600], [256000, 7200], [1000000, 
   });
 }
 
-test('DSH compaction re-injects a lost task snapshot exactly once, retaining the stop gate', async () => {
+void test('DSH compaction re-injects a lost task snapshot exactly once, retaining the stop gate', async () => {
   const agent = { session: { surface: { nodes: [] as SurfaceNode[] }, eventAt: (node: unknown) => node as { type?: string; data?: { source?: { kind?: string; context_key?: string | null } } } | null } };
   const context = { status: 'active', binding: { id: 'b1' }, summary: { can_stop: false, published_cases: 2 } };
   const hook = attachContext({ on: (_, cb) => cb }, { context: async () => context }) as PreStepHook;
@@ -209,7 +209,7 @@ test('DSH compaction re-injects a lost task snapshot exactly once, retaining the
   assert.match(restored[0].content[0].text, /"published_cases":2/);
 });
 
-test('DSH coverage.gaps projection normalizes real classifyGaps object arrays and survives 60+ gaps with 50KB fields', async () => {
+void test('DSH coverage.gaps projection normalizes real classifyGaps object arrays and survives 60+ gaps with 50KB fields', async () => {
   const agent = { session: { id: 'test-gaps', requestContext: () => ({ contextWindow: 128000 }) } };
   const host = { get: () => ({ measure: () => ({ totalTokens: 0 }) }) };
   const huge50KbField = '异常长诊断堆栈_'.repeat(6500);
@@ -288,7 +288,7 @@ test('DSH coverage.gaps projection normalizes real classifyGaps object arrays an
   assert.ok(typeof parsedGated.data.next_action === 'string' && parsedGated.data.next_action.length > 0);
 });
 
-test('T01: 50-control normal page uses Strategy B intact return without omission or extra calls', async () => {
+void test('T01: 50-control normal page uses Strategy B intact return without omission or extra calls', async () => {
   const agent = { session: { id: 't01-host', requestContext: () => ({ contextWindow: 128000 }) } };
   const host = { get: () => ({ measure: () => ({ totalTokens: 10_000 }) }) };
   const snapshot = Array.from({ length: 50 }, (_, idx) => `- button "操作控件_${idx + 1}" [ref=e${idx + 1}]`).join('\n');
@@ -315,7 +315,7 @@ test('T01: 50-control normal page uses Strategy B intact return without omission
 });
 
 for (const [label, controlCount] of [['T02', 2000], ['T03', 10000]] as const) {
-  test(`${label}: ${controlCount}-control large page uses Strategy C compact projection in <100ms with >=60% char reduction`, async () => {
+  void test(`${label}: ${controlCount}-control large page uses Strategy C compact projection in <100ms with >=60% char reduction`, async () => {
     const agent = { session: { id: `${label}-host`, requestContext: () => ({ contextWindow: 256000 }) } };
     const host = { get: () => ({ measure: () => ({ totalTokens: 20_000 }) }) };
     const snapshot = buildLargeControlSnapshot(controlCount);
@@ -348,7 +348,7 @@ for (const [label, controlCount] of [['T02', 2000], ['T03', 10000]] as const) {
   });
 }
 
-test('T04: classifyGaps enforces deterministic secondary sort and 1,200+ gaps support cursor paging + feature_ids filter without loss or duplication', async () => {
+void test('T04: classifyGaps enforces deterministic secondary sort and 1,200+ gaps support cursor paging + feature_ids filter without loss or duplication', async () => {
   const featuresForward: FeatureObligation[] = Array.from({ length: 20 }, (_, i) => {
     const fid = `F${String(i + 1).padStart(2, '0')}`;
     return {
@@ -552,7 +552,7 @@ test('T04: classifyGaps enforces deterministic secondary sort and 1,200+ gaps su
   });
 });
 
-test('T08: 128K, 256K, and 1M dynamic budgets adjust across 0-50%, 50-70%, 70-85%, and 85%+ watermarks with recovery flags', () => {
+void test('T08: 128K, 256K, and 1M dynamic budgets adjust across 0-50%, 50-70%, 70-85%, and 85%+ watermarks with recovery flags', () => {
   const tiers = [
     [128_000, '128k', 3600, 3600],
     [256_000, '256k', 7200, 5400],
@@ -603,7 +603,7 @@ test('T08: 128K, 256K, and 1M dynamic budgets adjust across 0-50%, 50-70%, 70-85
   }
 });
 
-test('T09: consecutive context compactions preserve project/task/design, clear retested failures, track gap counts, and surface unknown writes', async () => {
+void test('T09: consecutive context compactions preserve project/task/design, clear retested failures, track gap counts, and surface unknown writes', async () => {
   const agent = {
     session: {
       id: 't09-session',
@@ -719,7 +719,7 @@ test('T09: consecutive context compactions preserve project/task/design, clear r
   assert.match(round3.recoveryText, /"design_hash":"hash-order-v2"/);
 });
 
-test('design.review shows the blocking validation error even when the coverage gate passes', async () => {
+void test('design.review shows the blocking validation error even when the coverage gate passes', async () => {
   const args = { operation: 'design.review', request_id: 'review-1', payload: { freeze: true } };
   const issue = { severity: 'error', code: 'missing_equivalence_coverage', feature_id: 'F01', message: 'Missing equivalence partition' };
   const data = {
@@ -740,7 +740,7 @@ test('design.review shows the blocking validation error even when the coverage g
   assert.match(summary.next_action, /重审/);
 });
 
-test('autoskill_read(resource=run) compacts 30-case run response through real renderWithGate path', async () => {
+void test('autoskill_read(resource=run) compacts 30-case run response through real renderWithGate path', async () => {
   const passedResults = Array.from({ length: 27 }, (_, i) => ({
     case_id: `TC-UI-${String(i + 1).padStart(3, '0')}`,
     title: `Happy path workflow test ${i + 1} verifying full persistence state`,
@@ -838,7 +838,7 @@ test('autoskill_read(resource=run) compacts 30-case run response through real re
   assert.deepEqual(parsed.data.published_ids, ['TC-UI-001', 'TC-UI-002']);
 });
 
-test('Leg 44: coverage.gaps defaults compact=true and report read forwards query params', () => {
+void test('Leg 44: coverage.gaps defaults compact=true and report read forwards query params', () => {
   const identity = {
     host: 'dsh',
     host_session_id: 'hs-leg44',
@@ -874,7 +874,7 @@ test('Leg 44: coverage.gaps defaults compact=true and report read forwards query
   assert.doesNotMatch(reportPaged, /compact=true/);
 });
 
-test('Leg 44: renderWithGate compacts read(report), case.submit, and run.start unless full=true', async () => {
+void test('Leg 44: renderWithGate compacts read(report), case.submit, and run.start unless full=true', async () => {
   const reportData = {
     report_id: 'rep-leg44',
     status: 'completed',

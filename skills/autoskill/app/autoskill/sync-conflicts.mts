@@ -603,7 +603,9 @@ export function resolve(
       const idx = nextCases.findIndex((c) => c.id === item.case_id || (item.internal_id && ensureInternalId(c) === item.internal_id));
       const replacement = withInternalId({ ...structuredClone(item.incoming), id: item.case_id }, item.internal_id || ensureInternalId(item.incoming));
       if (idx >= 0) nextCases[idx] = replacement;
-      else nextCases.push(replacement);
+      else {
+        nextCases.push(replacement);
+      }
       casesChanged = true;
       applied.cases.push({ case_id: item.case_id, resolution: 'incoming' });
       continue;
@@ -639,7 +641,9 @@ export function resolve(
         const existingEnv = idx >= 0 ? envs[idx] : undefined;
         const mergedEnv = existingEnv ? { ...existingEnv, ...stripPasswordsRecord(item.incoming) } : stripPasswordsRecord(item.incoming);
         if (idx >= 0) envs[idx] = mergedEnv;
-        else envs.push(mergedEnv);
+        else {
+          envs.push(mergedEnv);
+        }
         envChanged = true;
         applied.environments.push({ id: item.id, resolution: 'incoming' });
       } else {

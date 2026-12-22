@@ -148,7 +148,9 @@ function parseArgs(argv: string[]): BuildLinuxArgs {
     else if (arg === '--output') output = resolve(argv[++i] ?? '');
     else if (arg === '--arch') arch = argv[++i] ?? null;
     else if (arg === '--zip') zip = true;
-    else throw new Error(`未知参数：${String(arg)}`);
+    else {
+      throw new Error(`未知参数：${String(arg)}`);
+    }
   }
   if (!assets || !output || (arch !== 'x64' && arch !== 'arm64')) {
     throw new Error('必须指定 --assets, --output 和 --arch (x64|arm64)');

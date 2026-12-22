@@ -390,7 +390,9 @@ export function scheduleRegression({
     const classified = evaluateCandidateEntry(entry, invalidationReport, historyMap, includeRemainingReplay);
     if (classified.kind === 'obsolete') skippedObsolete.push(classified.item);
     else if (classified.kind === 'unscheduled') unscheduled.push(classified.item);
-    else candidates.push(classified.item);
+    else {
+      candidates.push(classified.item);
+    }
   }
 
   candidates.sort((a, b) => compareScheduledItems(a, b, caseById));

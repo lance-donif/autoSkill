@@ -57,7 +57,9 @@ export async function withTempWorkspace<T>(callback: (dir: string) => Promise<T>
     return await paths.withWorkspace(dir, () => callback(dir));
   } finally {
     if (prevSheet === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_CASE_SKILL');
-    else process.env.AUTOSKILL_CASE_SKILL = prevSheet;
+    else {
+      process.env.AUTOSKILL_CASE_SKILL = prevSheet;
+    }
     await removeTestWorkspace(dir);
   }
 }

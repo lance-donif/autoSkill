@@ -1,4 +1,5 @@
 // Read the newest replay of each published definition and explicitly flag version/hash mismatches as stale evidence.
+import { textOrEmpty } from './core/text.mts';
 import { rows } from './database.mts';
 import { contentHash } from './execution-inputs.mts';
 
@@ -64,7 +65,7 @@ function extractRowDesignVersion(resultRow: ResultRowLike | null | undefined): n
 
 function isConcretePublishedDefinition(caseObj: PublishedCaseLike | null | undefined): boolean {
   if (!caseObj || typeof caseObj !== 'object') return false;
-  const kind = String(caseObj.kind ?? '').trim().toLowerCase();
+  const kind = textOrEmpty(caseObj.kind).trim().toLowerCase();
   if (kind === 'scenario') return false;
   if (kind === 'ui' || kind === 'api' || kind === 'native') return true;
   return Boolean(
@@ -75,10 +76,10 @@ function isConcretePublishedDefinition(caseObj: PublishedCaseLike | null | undef
 }
 
 function isCrossBoundPlanCase(caseObj: PublishedCaseLike | null | undefined, resultRow: ResultRowLike | null | undefined): boolean {
-  const kind = String(caseObj?.kind ?? '').trim().toLowerCase();
+  const kind = textOrEmpty(caseObj?.kind).trim().toLowerCase();
   if (kind === 'scenario') return true;
   const itemId = String(caseObj?.id ?? '').trim();
-  const boundId = String(caseObj?.bound_case_id ?? resultRow?.bound_case_id ?? resultRow?.case_id ?? '').trim();
+  const boundId = textOrEmpty(caseObj?.bound_case_id ?? resultRow?.bound_case_id ?? resultRow?.case_id).trim();
   return Boolean(itemId && boundId && itemId !== boundId);
 }
 

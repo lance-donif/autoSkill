@@ -1,4 +1,5 @@
 // Bounded project, case and knowledge reads independent of presentation adapters.
+import { textOrEmpty } from './core/text.mts';
 import { createHash } from 'node:crypto';
 import { closeSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
@@ -113,7 +114,7 @@ function casePage(projectId: string, pool: CaseItem[], {
     (!kind || item.kind === kind)
     && (module === null || module === undefined || item.module === module)
     && (!requirement || (item.requirement_ids ?? []).includes(requirement))
-    && (!q || `${item.id} ${String(item.title ?? '')}`.toLowerCase().includes(q))
+    && (!q || `${item.id} ${textOrEmpty(item.title)}`.toLowerCase().includes(q))
   ));
   selected.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const filters = { project: projectId, kind, module, requirement, query };
@@ -471,7 +472,7 @@ export function context(projectId: string, {
 }
 
 function urlOriginAndSite(value: unknown): [string, string] {
-  const raw = String(value ?? '').trim();
+  const raw = textOrEmpty(value).trim();
   if (!raw || /\s/.test(raw)) return ['', ''];
   if (raw.startsWith('http://') || raw.startsWith('https://')) {
     try {
@@ -504,7 +505,7 @@ export function resolveContext(projectOrUrl: unknown, {
   prdPath = null,
   targetUrl = '',
 }: ContextOptions = {}) {
-  const query = String(projectOrUrl ?? '').trim();
+  const query = textOrEmpty(projectOrUrl).trim();
   if (!query) throw new Error(`项目 ${String(projectOrUrl)} 不存在`);
 
   // O(1) direct ID lookup — never scan or match by project display name.

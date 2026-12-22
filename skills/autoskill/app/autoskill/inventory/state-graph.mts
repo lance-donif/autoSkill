@@ -1,4 +1,5 @@
 // Record and query page, modal, tab, and business-state transitions in SQLite.
+import { textOrEmpty } from '../core/text.mts';
 import { init, now, rows, withConnection } from '../database.mts';
 import { isRecord } from '../files.mts';
 import { workspace } from '../paths.mts';
@@ -91,7 +92,7 @@ function hydrateTransition(row: Record<string, unknown> | null | undefined): Tra
     condition: parseInventoryJson(
       row.condition_json,
       {},
-      `transition:${String(row.transition_id ?? '')}:condition`,
+      `transition:${textOrEmpty(row.transition_id)}:condition`,
     ) as Record<string, unknown>,
   };
   Reflect.deleteProperty(out, 'condition_json');
@@ -102,15 +103,15 @@ function hydratePageNode(row: Record<string, unknown>): StateGraphNode {
   const metadata = parseInventoryJson(
     row.metadata,
     {},
-    `page:${String(row.page_id ?? '')}:metadata`,
+    `page:${textOrEmpty(row.page_id)}:metadata`,
   ) as Record<string, unknown>;
   return {
-    page_id: String(row.page_id ?? ''),
-    route_pattern: String(row.route_pattern ?? ''),
-    sample_url: String(row.sample_url ?? ''),
-    title: String(row.title ?? ''),
-    module: String(row.module ?? ''),
-    status: String(row.status ?? ''),
+    page_id: textOrEmpty(row.page_id),
+    route_pattern: textOrEmpty(row.route_pattern),
+    sample_url: textOrEmpty(row.sample_url),
+    title: textOrEmpty(row.title),
+    module: textOrEmpty(row.module),
+    status: textOrEmpty(row.status),
     state_kind: String(metadata.state_kind || 'page'),
     active_tab: String(metadata.active_tab || ''),
     business_state: String(metadata.business_state || ''),

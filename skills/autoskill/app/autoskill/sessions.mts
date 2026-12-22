@@ -1,4 +1,5 @@
 // Saved login state per project or scoped platform account.
+import { textOrEmpty } from './core/text.mts';
 import { mkdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { write as writeStore } from './core/store.mts';
@@ -158,14 +159,14 @@ function mirrorCookies(cloned: Record<string, unknown>, targetHost: string, isHt
   const cookies = cloned.cookies;
   if (!Array.isArray(cookies)) return;
   const targetLower = targetHost.toLowerCase();
-  const isSecurePrefixed = (name: unknown) => /^__(?:Secure|Host)-/i.test(String(name ?? ''));
+  const isSecurePrefixed = (name: unknown) => /^__(?:Secure|Host)-/i.test(textOrEmpty(name));
   if (isHttp) {
     for (const cookie of cookies) {
       if (!isRecord(cookie)) continue;
-      const host = String(cookie.domain ?? '').replace(/^\.+/, '').toLowerCase();
+      const host = textOrEmpty(cookie.domain).replace(/^\.+/, '').toLowerCase();
       if (host === targetLower && cookie.secure && !isSecurePrefixed(cookie.name)) {
         cookie.secure = false;
-        if (String(cookie.sameSite ?? '').toLowerCase() === 'none') {
+        if (textOrEmpty(cookie.sameSite).toLowerCase() === 'none') {
           cookie.sameSite = 'Lax';
         }
       }
@@ -173,7 +174,7 @@ function mirrorCookies(cloned: Record<string, unknown>, targetHost: string, isHt
   }
   const existingNames = new Set(
     cookies
-      .filter((c): c is Record<string, unknown> => isRecord(c) && String(c.domain ?? '').replace(/^\.+/, '').toLowerCase() === targetLower)
+      .filter((c): c is Record<string, unknown> => isRecord(c) && textOrEmpty(c.domain).replace(/^\.+/, '').toLowerCase() === targetLower)
       .map((c) => c.name),
   );
   for (const cookie of Array.from(cookies)) {
@@ -186,7 +187,7 @@ function mirrorCookies(cloned: Record<string, unknown>, targetHost: string, isHt
     mirrored.path = '/';
     if (isHttp && !isSecurePrefixed(name)) {
       mirrored.secure = false;
-      if (String(mirrored.sameSite ?? '').toLowerCase() === 'none') {
+      if (textOrEmpty(mirrored.sameSite).toLowerCase() === 'none') {
         mirrored.sameSite = 'Lax';
       }
     }
@@ -209,7 +210,7 @@ function mirrorLocalStorage(cloned: Record<string, unknown>, targetOrigin: strin
     const items = Array.isArray(entry.localStorage) ? entry.localStorage : [];
     for (const item of items) {
       if (isRecord(item) && typeof item.name === 'string' && !Object.hasOwn(mergedLocal, item.name)) {
-        mergedLocal[item.name] = String(item.value ?? '');
+        mergedLocal[item.name] = textOrEmpty(item.value);
       }
     }
   }
@@ -264,7 +265,7 @@ export function cloneStateForOrigin(
   const cloned = isRecord(state) ? structuredClone(state) : {};
   let parsed: URL;
   try {
-    parsed = new URL(String(targetUrl ?? '').trim());
+    parsed = new URL(textOrEmpty(targetUrl).trim());
   } catch {
     return cloned;
   }

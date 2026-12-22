@@ -289,7 +289,9 @@ function parseArgs(argv: string[]): ParsedArgs {
     } else if (a === '--only') args.only = argv[++i] ?? null;
     else if (a === '--out') args.out = argv[++i] ?? '.gridlines';
     else if (a === '--fail-on-miss') args.failOnMiss = true;
-    else throw new Error(`未知参数：${a ?? ''}`);
+    else {
+      throw new Error(`未知参数：${a ?? ''}`);
+    }
   }
   const names = new Set(SCENARIOS.map((s) => s.name));
   args.selected = args.only ? args.only.split(',').map((s) => s.trim()).filter(Boolean) : [...names].sort();

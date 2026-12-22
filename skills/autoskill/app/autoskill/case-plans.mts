@@ -1,4 +1,5 @@
 // Project/session design sheets with immutable revisions and evidence-derived read-only results.
+import { textOrEmpty } from './core/text.mts';
 import { copyFileSync, mkdirSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import * as caseDocument from './case-document.mts';
@@ -263,12 +264,12 @@ export function _evidence(
   value.binding_current = true;
   const result = latest[identity];
   if (!result) return { ...value, reason: '关联用例尚无真实执行结果' };
-  if (binding.execution_after && String(result.started_at ?? '') < String(binding.execution_after)) {
+  if (binding.execution_after && textOrEmpty(result.started_at) < String(binding.execution_after)) {
     return { ...value, reason: '已有结果早于本次设计关联；请重新回放' };
   }
   const item = taskReportData.currentCaseItem(projectId, caseObj as Parameters<typeof taskReportData.currentCaseItem>[1], result as Parameters<typeof taskReportData.currentCaseItem>[2], { root }) as Rec;
   const itemResult = asRec(item.result);
-  if (!itemResult) return { ...value, reason: String(item.note ?? '') };
+  if (!itemResult) return { ...value, reason: textOrEmpty(item.note) };
   const detail = asRec(itemResult.detail) ?? {};
   const status = String(taskReportData.caseVerdict(item as Parameters<typeof taskReportData.caseVerdict>[0]));
   let reason = String(result.reason || item.note || '');
@@ -280,8 +281,8 @@ export function _evidence(
     ...value,
     status,
     actual: String(result.actual || result.reason || ''),
-    executor: `autoSkill / ${String(result.engine ?? '')}`,
-    environment: String(projects.config(projectId, root).base_url ?? ''),
+    executor: `autoSkill / ${textOrEmpty(result.engine)}`,
+    environment: textOrEmpty(projects.config(projectId, root).base_url),
     screenshots: screenshots.map((name) => `/api/runs/${String(result.run_id)}/files/${String(name)}`),
     reason,
     run_id: result.run_id,
@@ -507,7 +508,7 @@ function writeDefinition(sheet: SheetLike, columns: ColumnsLike, number: number,
   for (const [key, value] of Object.entries(row)) {
     const col = columns[key];
     if (col !== undefined && !['status', 'note', 'replay'].includes(key)) {
-      const cell = sheet.cell(number, col, String(value ?? ''));
+      const cell = sheet.cell(number, col, textOrEmpty(value));
       cell.data_type = 's';
       cell.literalString = true;
       cell.alignment = align;
@@ -540,7 +541,7 @@ export function save(projectId: string, rawRow: unknown, options: PlanOptions = 
       const beforeEntry = plan._rows(sheet, columns).find(([idx]) => idx === number);
       const before = beforeEntry ? { ...beforeEntry[1] } : {};
       const beforeHash = executionInputs.contentHash(designSnapshot(before, meta.rows[identity] ?? {}));
-      if ('priority' in row) row.priority = plan.normalizePriority(String(row.priority ?? ''));
+      if ('priority' in row) row.priority = plan.normalizePriority(textOrEmpty(row.priority));
       writeDefinition(sheet, columns, number, { id: identity, ...row });
       if (!meta.rows[identity]) meta.rows[identity] = {};
       const extra = meta.rows[identity] as Rec;
@@ -930,7 +931,7 @@ export function history(projectId: string, version: string | number, { session =
         ev.status = status;
       }
       for (const entry of [...(ev.execution_history || []), ev.latest_execution]) {
-        if (entry && !(String(entry.status ?? '') in STATUS)) {
+        if (entry && !(textOrEmpty(entry.status) in STATUS)) {
           entry.status = taskReportData.resultStatus(entry as Parameters<typeof taskReportData.resultStatus>[0], { evidenceValid: Boolean(entry.evidence_valid) });
         }
       }

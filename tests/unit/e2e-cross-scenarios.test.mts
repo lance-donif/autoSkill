@@ -147,7 +147,7 @@ async function startIframeCrudApp() {
   };
 }
 
-describe('Cross-scenario E2E verification suite', () => {
+void describe('Cross-scenario E2E verification suite', () => {
   let sharedDriver: PlaywrightDriver | null = null;
 
   function acquireSharedDriver(cfg: Record<string, unknown> & { allowed_origins?: string[]; timeout_seconds?: number; page_load_seconds?: number }) {
@@ -168,7 +168,7 @@ describe('Cross-scenario E2E verification suite', () => {
     await closeWarmBrowserPool().catch(() => null);
   });
 
-  it('E2E-1: 登录 -> iframe -> 新增 -> 查询 -> 编辑 -> 删除 -> 冷启回放', { skip: SKIP_REASON }, async () => {
+  void it('E2E-1: 登录 -> iframe -> 新增 -> 查询 -> 编辑 -> 删除 -> 冷启回放', { skip: SKIP_REASON }, async () => {
     const site = await startIframeCrudApp();
     const evidenceDir = mkdtempSync(join(tmpdir(), 'as-e2e1-'));
     const cfg = { base_url: site.baseUrl, timeout_seconds: 15, page_load_seconds: 30, allowed_origins: [site.baseUrl] };
@@ -202,7 +202,7 @@ describe('Cross-scenario E2E verification suite', () => {
     }
   });
 
-  it('E2E-2: DSH -> 盘点 -> 冻结 -> 接口验证 -> 报告投影核验', async () => {
+  void it('E2E-2: DSH -> 盘点 -> 冻结 -> 接口验证 -> 报告投影核验', async () => {
     await withTempWorkspace(async (root) => {
       const { server: shop } = createShopServer({ port: 0, bugs: 'none' });
       await new Promise<void>((resolve) => shop.listen(0, '127.0.0.1', () => resolve()));
@@ -288,7 +288,7 @@ describe('Cross-scenario E2E verification suite', () => {
     });
   });
 
-  it('E2E-3: 共享项目 -> 复用资产 -> 并发回归 -> 缺陷注入失败 -> 恢复通过', async () => {
+  void it('E2E-3: 共享项目 -> 复用资产 -> 并发回归 -> 缺陷注入失败 -> 恢复通过', async () => {
     await withTempWorkspace(async (root) => {
       let injectDefect = true;
       const srv = await startHttpServer((req, res) => {
@@ -336,7 +336,7 @@ describe('Cross-scenario E2E verification suite', () => {
     });
   });
 
-  it('E2E-4: AI 对话 -> 多轮等待 -> 断线恢复 -> 上下文压缩重注入 -> 继续执行', { skip: SKIP_REASON }, async () => {
+  void it('E2E-4: AI 对话 -> 多轮等待 -> 断线恢复 -> 上下文压缩重注入 -> 继续执行', { skip: SKIP_REASON }, async () => {
     const arena = await startAsyncDemoServer({ port: 0 });
     const evidenceDir = mkdtempSync(join(tmpdir(), 'as-e2e4-'));
     const cfg = { base_url: arena.url, timeout_seconds: 20, page_load_seconds: 30, allowed_origins: [arena.url] };

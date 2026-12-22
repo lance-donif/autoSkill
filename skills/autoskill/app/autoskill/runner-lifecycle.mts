@@ -425,7 +425,9 @@ export function launchDriverInIsolatedTemp(
       return await makeDriver(engine, config, { headless });
     } finally {
       if (hadTmp) process.env.TMPDIR = prevTmp;
-      else Reflect.deleteProperty(process.env, 'TMPDIR');
+      else {
+        Reflect.deleteProperty(process.env, 'TMPDIR');
+      }
     }
   });
   browserLaunchChain = next.catch(() => null);

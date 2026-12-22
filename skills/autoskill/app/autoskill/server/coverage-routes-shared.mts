@@ -1,5 +1,6 @@
 // Shared types, request identity extractors, knowledge envelope, and execution-summary helpers
 // for coverage-driven HTTP routes.
+import { textOrEmpty } from '../core/text.mts';
 import * as database from '../database.mts';
 import { isRecord } from '../files.mts';
 import * as knowledgeSync from '../knowledge-sync.mts';
@@ -148,7 +149,7 @@ export function agentClaimKeyFrom(
 ): string {
   const rec = asRecord(body);
   const q = request?.query_params;
-  const rawClaim = String(rec.claim ?? q?.get?.('claim', '') ?? '').trim().toLowerCase();
+  const rawClaim = textOrEmpty(rec.claim ?? q?.get?.('claim', '')).trim().toLowerCase();
   if (rawClaim === '0' || rawClaim === 'false') return '';
   const agentId = String(
     rec.agent_id
@@ -209,7 +210,7 @@ export function latestExecutionsForProject(projectId: string): LatestExecutionRo
     );
     const coldReplay = detail.cold_replay === true;
     return {
-      case_id: String(row.case_id ?? ''),
+      case_id: textOrEmpty(row.case_id),
       case_revision: row.case_revision,
       case_content_hash: row.case_content_hash,
       status: row.status,

@@ -136,8 +136,8 @@ function seedMultiAgentProject(root: string, projectId: string): string[] {
   return accountIds;
 }
 
-describe('Multi-Agent Isolation, Jev Sliding Bigram Disambiguation, Stale-Ref Guard, and Offline DSH Compatibility', () => {
-  test('T05: filterSnapshotLines supports --grep/--context 3/--offset/--limit and jev-explore recalls "退款" & "审核" from "去退款审核"', async () => {
+void describe('Multi-Agent Isolation, Jev Sliding Bigram Disambiguation, Stale-Ref Guard, and Offline DSH Compatibility', () => {
+  void test('T05: filterSnapshotLines supports --grep/--context 3/--offset/--limit and jev-explore recalls "退款" & "审核" from "去退款审核"', async () => {
     const sampleLines = Array.from({ length: 20 }, (_, idx) => {
       if (idx === 8) return '- menuitem "售后退款中心" [ref=e9]';
       if (idx === 15) return '- button "提交审核单" [ref=e16]';
@@ -211,7 +211,7 @@ describe('Multi-Agent Isolation, Jev Sliding Bigram Disambiguation, Stale-Ref Gu
     });
   });
 
-  test('T06: dynamic order table preserves all 3 same-name "查看详情" @eN buttons and accurately hits SO002 / 李四', async () => {
+  void test('T06: dynamic order table preserves all 3 same-name "查看详情" @eN buttons and accurately hits SO002 / 李四', async () => {
     const snapshotText = buildOrderTableSnapshot();
     const parsed = jevExplore.parseSnapshot(snapshotText);
     const detailButtons = parsed.clickable.filter((item) => item.name === '查看详情');
@@ -253,7 +253,7 @@ describe('Multi-Agent Isolation, Jev Sliding Bigram Disambiguation, Stale-Ref Gu
     });
   });
 
-  test('T07: partial --grep snapshot preserves full-page draft.refs and DOM role/name drift triggers stale_ref guard', async () => {
+  void test('T07: partial --grep snapshot preserves full-page draft.refs and DOM role/name drift triggers stale_ref guard', async () => {
     await withTempWorkspace((root: string) => {
       const session = 'dsh-t07-guard';
       browserDraft.updateRefs(
@@ -329,7 +329,7 @@ describe('Multi-Agent Isolation, Jev Sliding Bigram Disambiguation, Stale-Ref Gu
     });
   });
 
-  test('T10: 10 concurrent agents sharing hostSessionId + projectId isolate browser sessions, drafts, checkpoints, account leases, and case IDs', async () => {
+  void test('T10: 10 concurrent agents sharing hostSessionId + projectId isolate browser sessions, drafts, checkpoints, account leases, and case IDs', async () => {
     await withTempWorkspace(async (root: string) => {
       const projectId = 'proj-multi';
       const sharedHost = 'shared-host';
@@ -433,7 +433,7 @@ describe('Multi-Agent Isolation, Jev Sliding Bigram Disambiguation, Stale-Ref Gu
     });
   });
 
-  test('T15 & T16: intranet offline mode makes zero external network calls and supports both legacy and modern DSH hosts', async () => {
+  void test('T15 & T16: intranet offline mode makes zero external network calls and supports both legacy and modern DSH hosts', async () => {
     await withTempWorkspace(async (root: string) => {
       projects.createProject('内网离线兼容项目', 'https://intranet.test', '办公', 'proj-offline', root);
       const srv = await startTestServer(root);
@@ -528,7 +528,7 @@ describe('Multi-Agent Isolation, Jev Sliding Bigram Disambiguation, Stale-Ref Gu
     });
   });
 
-  test('EGM Audit Regressions: empty-array filter, strict_revision 409, cyclic fitJsonObject, :: hostSessionId, cross-project lease & agent unverified_writes isolation', async () => {
+  void test('EGM Audit Regressions: empty-array filter, strict_revision 409, cyclic fitJsonObject, :: hostSessionId, cross-project lease & agent unverified_writes isolation', async () => {
     // 1. Cyclic object + BigInt + Symbol + maxChars=0 in fitJsonObject / boundJson
     const cyclic: Record<string, unknown> = { ok: true, count: 42n, ignored: Symbol('x'), fn: () => undefined };
     cyclic.self = cyclic;

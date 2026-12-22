@@ -1,3 +1,4 @@
+import { textOrEmpty } from '../core/text.mts';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { normalizeAgentSelectorChain } from '../core/target-semantics.mts';
@@ -500,7 +501,7 @@ export function autoDistillDiagFindings(projectId: string, diagResult: unknown, 
     if (!asRecord(item)) continue;
     const status = Number(item.status ?? 0);
     const mime = (String(item.contentType || '').toLowerCase().split(';', 1)[0] ?? '').trim();
-    const isZero = item.kind === 'zero_byte_document' || (item.contentLength !== null && String(item.contentLength ?? '').trim() === '0');
+    const isZero = item.kind === 'zero_byte_document' || (item.contentLength !== null && textOrEmpty(item.contentLength).trim() === '0');
     const isOctet = mime === 'application/octet-stream' || item.kind === 'non_html_document';
     const itemUrl = typeof item.url === 'string' ? item.url : (typeof item.frameUrl === 'string' ? item.frameUrl : '');
     if (status >= 500 && status < 600) {
@@ -529,7 +530,7 @@ export function autoDistillDiagFindings(projectId: string, diagResult: unknown, 
 export function parseDiagRecentArg(args: unknown[]): number {
   let recent = 20;
   for (let i = 1; i < args.length; i += 1) {
-    const tok = String(args[i] ?? '').trim();
+    const tok = textOrEmpty(args[i]).trim();
     if (tok === '--recent' && i + 1 < args.length) {
       recent = Number.parseInt(String(args[++i]), 10) || 20;
     } else if (tok.startsWith('--recent=')) {

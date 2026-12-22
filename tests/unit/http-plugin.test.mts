@@ -12,8 +12,8 @@ import * as projects from '../../skills/autoskill/app/autoskill/projects.mts';
 import { DashboardApp } from '../../skills/autoskill/app/autoskill/server/http.mts';
 import { REPO_ROOT, startTestServer, withTempWorkspace } from '../support/tear-runner.mts';
 
-describe('HTTP static/parameterized routing, case folders, and DSH plugin contracts', () => {
-  it('dispatches staticRoutes in O(1), preserves 405 Method Not Allowed, and handles ETag state-revision', async () => {
+void describe('HTTP static/parameterized routing, case folders, and DSH plugin contracts', () => {
+  void it('dispatches staticRoutes in O(1), preserves 405 Method Not Allowed, and handles ETag state-revision', async () => {
     const mini = new DashboardApp();
     mini.get('/api/ping', () => ({ pong: true }));
     mini.post('/api/items/{item_id}', ({ request }) => ({ id: request.path_params.item_id }));
@@ -45,7 +45,7 @@ describe('HTTP static/parameterized routing, case folders, and DSH plugin contra
     });
   });
 
-  it('manages project case folders strictly by folder_id with revision conflict protection', async () => {
+  void it('manages project case folders strictly by folder_id with revision conflict protection', async () => {
     await withTempWorkspace(async (root: string) => {
       projects.createProject('工单中心', 'https://tickets.example.test', '客服', 'ticket-hub', root);
       const apiCase = {
@@ -102,7 +102,7 @@ describe('HTTP static/parameterized routing, case folders, and DSH plugin contra
     });
   });
 
-  it('maps DSH plugin host operations and bundled skill metadata deterministically', async () => {
+  void it('maps DSH plugin host operations and bundled skill metadata deterministically', async () => {
     assert.equal(pluginIndex.name, 'autoskill');
     const skills = await pluginIndex.bundledSkills();
     assert.ok(Array.isArray(skills) && skills.length >= 2);
@@ -126,7 +126,7 @@ describe('HTTP static/parameterized routing, case folders, and DSH plugin contra
     );
   });
 
-  it('resolves packaged sibling autoskill/ layout and browser-draft module without skills/ directory', async () => {
+  void it('resolves packaged sibling autoskill/ layout and browser-draft module without skills/ directory', async () => {
     await withTempWorkspace(async (root: string) => {
       cpSync(join(REPO_ROOT, 'plugin'), join(root, 'plugin'), { recursive: true });
       mkdirSync(join(root, 'autoskill/app/autoskill'), { recursive: true });
@@ -156,7 +156,7 @@ describe('HTTP static/parameterized routing, case folders, and DSH plugin contra
     });
   });
 
-  it('provides complete functional test_case_document on all demo cases', () => {
+  void it('provides complete functional test_case_document on all demo cases', () => {
     const cases = demo.cases() as Array<Parameters<typeof missingFunctionalFields>[0] & { id: string }>;
     assert.equal(cases.length, 11);
     for (const item of cases) {

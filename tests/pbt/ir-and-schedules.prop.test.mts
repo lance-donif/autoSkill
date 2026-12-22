@@ -16,7 +16,7 @@ type ScheduleRule =
   | { kind: 'daily'; time: string; timezone: string }
   | { kind: 'weekly'; time: string; days: number[]; timezone: string };
 
-describe('Layer 2 PBT — Schedule monotonicity, secret placeholder laws, and URL/route normalization', () => {
+void describe('Layer 2 PBT — Schedule monotonicity, secret placeholder laws, and URL/route normalization', () => {
   const intervalRuleGen = gen
     .int({ min: 1, max: 360 })
     .map((minutes): ScheduleRule => ({ kind: 'interval', minutes }));

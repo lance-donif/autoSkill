@@ -4,6 +4,7 @@
 // 2. Failed cases count in execution_coverage, NEVER in pass_rate.
 // 3. Blocked, unknown, unverified, and excluded (out_of_scope) items are tracked separately.
 
+import { textOrEmpty } from '../core/text.mts';
 import type {
   CollectedCaseRecord,
   CollectEvidenceResult,
@@ -325,8 +326,8 @@ function hasVerifiedExecution(caseList: CollectedCaseRecord[]): boolean {
 }
 
 function sameFeatureId(left: unknown, right: unknown): boolean {
-  const a = String(left ?? '').trim();
-  const b = String(right ?? '').trim();
+  const a = textOrEmpty(left).trim();
+  const b = textOrEmpty(right).trim();
   if (!a || !b) return false;
   if (a === b) return true;
   const norm = (s: string) => s.toUpperCase().replace(/[^\p{L}\p{N}.]+/gu, '_').replace(/^_+|_+$/g, '');
@@ -536,7 +537,9 @@ function countVerifiedObligations<T>(
   const unverified: T[] = [];
   for (const item of items) {
     if (hasVerifiedExecution(resolver(item))) verified += 1;
-    else unverified.push(item);
+    else {
+      unverified.push(item);
+    }
   }
   return { verified, unverified };
 }

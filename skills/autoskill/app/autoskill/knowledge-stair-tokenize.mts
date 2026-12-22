@@ -1,4 +1,5 @@
 // Bilingual tokenizer, stemming, concept synonym graph, and posting helpers for STAIR.
+import { textOrEmpty } from './core/text.mts';
 import { createHash } from 'node:crypto';
 
 export const INDEXABLE_EXTENSIONS: Set<string> = new Set([
@@ -273,7 +274,7 @@ export function makeSectionId(filePath: string, index: number, tocPath: string):
 }
 
 export function cleanHeading(text: unknown): string {
-  return String(text ?? '')
+  return textOrEmpty(text)
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/\s+#+\s*$/, '')
     .replace(/\s+/g, ' ')
@@ -283,7 +284,7 @@ export function cleanHeading(text: unknown): string {
 const PHRASE_NORM_RE = /[\s,，。；;？?！!：:（）()【】[\]{}"'“”‘’、]+/g;
 
 export function normalizePhraseText(text: unknown): string {
-  return String(text ?? '')
+  return textOrEmpty(text)
     .toLowerCase()
     .replace(PHRASE_NORM_RE, ' ')
     .trim();
@@ -401,7 +402,9 @@ export function addTermToPostings(
       list.push(entryIdx, fieldMul);
       counters.totalPostings += 1;
       if (isCjkCode(term.charCodeAt(0))) counters.cjkTokenCount += 1;
-      else counters.asciiTokenCount += 1;
+      else {
+        counters.asciiTokenCount += 1;
+      }
       if (dTerms) dTerms.add(term);
     }
   }
@@ -440,7 +443,7 @@ function emitCompoundSubpartsDirect(
 
 // Fast Irregexp-accelerated bilingual tokenizer with zero-regex stemming and compound splitting.
 export function tokenizeText(text: unknown, { includeUnigrams = true }: TokenizeOptions = {}): string[] {
-  const raw = typeof text === 'string' ? text : String(text ?? '');
+  const raw = typeof text === 'string' ? text : textOrEmpty(text);
   if (!raw) return [];
   const tokens: string[] = [];
 
@@ -526,7 +529,7 @@ export function tokenizeDirectlyIntoPostings(
   counters: TokenizeCounters,
   noiseSet: ReadonlySet<string> | null = null,
 ): number {
-  const raw = typeof text === 'string' ? text : String(text ?? '');
+  const raw = typeof text === 'string' ? text : textOrEmpty(text);
   if (!raw) return 0;
   let count = 0;
 
@@ -612,7 +615,9 @@ export function postingHasEntry(allIds: Int32Array, start: number, end: number, 
     const v = allIds[mid] ?? -1;
     if (v === targetIdx) return true;
     if (v < targetIdx) lo = mid + 1;
-    else hi = mid - 1;
+    else {
+      hi = mid - 1;
+    }
   }
   return false;
 }

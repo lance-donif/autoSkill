@@ -26,7 +26,7 @@ function pick<T>(rng: () => number, items: readonly T[]): T {
   return items[idx] as T;
 }
 
-describe('ep-bva-card: computeConstraintSnapshotHash', () => {
+void describe('ep-bva-card: computeConstraintSnapshotHash', () => {
   const baseControl: ControlCardInput = {
     control_id: 'ctrl-qty',
     kind: 'input',
@@ -45,7 +45,7 @@ describe('ep-bva-card: computeConstraintSnapshotHash', () => {
     shadow_path: 'x-form',
   };
 
-  it('is deterministic and order-independent for options (including duplicates/whitespace)', () => {
+  void it('is deterministic and order-independent for options (including duplicates/whitespace)', () => {
     const h1 = computeConstraintSnapshotHash(baseControl);
     const h2 = computeConstraintSnapshotHash({ ...baseControl });
     const hReordered = computeConstraintSnapshotHash({
@@ -57,7 +57,7 @@ describe('ep-bva-card: computeConstraintSnapshotHash', () => {
     assert.match(h1, /^[0-9a-f]{16}$/);
   });
 
-  it('changes when any constraint field changes', () => {
+  void it('changes when any constraint field changes', () => {
     const baseline = computeConstraintSnapshotHash(baseControl);
     const mutations: readonly ControlCardInput[] = [
       { ...baseControl, min: 1 },
@@ -76,14 +76,14 @@ describe('ep-bva-card: computeConstraintSnapshotHash', () => {
   });
 });
 
-describe('ep-bva-card: deriveEpBvaSlots', () => {
-  it('returns [] for display-only controls', () => {
+void describe('ep-bva-card: deriveEpBvaSlots', () => {
+  void it('returns [] for display-only controls', () => {
     assert.deepEqual(deriveEpBvaSlots({ control_id: 'h1', kind: 'display' }), []);
     assert.deepEqual(deriveEpBvaSlots({ control_id: 'h2', kind: 'heading' }), []);
     assert.deepEqual(deriveEpBvaSlots({ control_id: 'p1', kind: 'paragraph' }), []);
   });
 
-  it('emits boundary and valid slots for number, range, and slider controls', () => {
+  void it('emits boundary and valid slots for number, range, and slider controls', () => {
     for (const kind of ['number', 'range', 'slider'] as const) {
       const slots = deriveEpBvaSlots({
         control_id: `ctrl-${kind}`,
@@ -122,7 +122,7 @@ describe('ep-bva-card: deriveEpBvaSlots', () => {
     );
   });
 
-  it('emits minlength/maxlength boundaries and special_chars for text controls', () => {
+  void it('emits minlength/maxlength boundaries and special_chars for text controls', () => {
     const slots = deriveEpBvaSlots({
       control_id: 'ctrl-name',
       kind: 'text',
@@ -145,7 +145,7 @@ describe('ep-bva-card: deriveEpBvaSlots', () => {
     assert.equal(plainKinds.has('special_chars'), false);
   });
 
-  it('emits empty_required, disabled_readonly, invalid_accept, and option_toggle slots', () => {
+  void it('emits empty_required, disabled_readonly, invalid_accept, and option_toggle slots', () => {
     const reqKinds = deriveEpBvaSlots({
       control_id: 'ctrl-req',
       kind: 'text',
@@ -189,8 +189,8 @@ describe('ep-bva-card: deriveEpBvaSlots', () => {
   });
 });
 
-describe('ep-bva-card: buildEpBvaBatchCard', () => {
-  it('skips unchanged controls, paginates with maxControlsPerCard, attaches container selector, and stays compact', () => {
+void describe('ep-bva-card: buildEpBvaBatchCard', () => {
+  void it('skips unchanged controls, paginates with maxControlsPerCard, attaches container selector, and stays compact', () => {
     const controls: ControlCardInput[] = [
       { control_id: 'c1', label: 'Name', selector: '#name', kind: 'text', required: true, maxlength: 40 },
       { control_id: 'c2', label: 'Age', selector: '#age', kind: 'number', min: 18, max: 99, step: 1 },
@@ -226,7 +226,7 @@ describe('ep-bva-card: buildEpBvaBatchCard', () => {
     assert.ok(bytes <= 3500, `expected compact 5-control card <= 3500 B, got ${bytes} B`);
   });
 
-  it('falls back page_url to control page_url/url/route or options.fallbackPageUrl when blank', () => {
+  void it('falls back page_url to control page_url/url/route or options.fallbackPageUrl when blank', () => {
     const fromPageUrl = buildEpBvaBatchCard('', [
       { control_id: 'u1', kind: 'slider', min: 0, max: 10, step: 1, page_url: 'https://example.com/web-form.html' },
     ]);
@@ -249,8 +249,8 @@ describe('ep-bva-card: buildEpBvaBatchCard', () => {
   });
 });
 
-describe('ep-bva-card: seeded PBT (seed=202612193, runs=100)', () => {
-  it('preserves hash idempotence and batch partitioning conservation invariant', () => {
+void describe('ep-bva-card: seeded PBT (seed=202612193, runs=100)', () => {
+  void it('preserves hash idempotence and batch partitioning conservation invariant', () => {
     const seed = 202612193;
     const rng = createSeededRng(seed);
     const kinds = ['text', 'number', 'range', 'select', 'radio', 'checkbox', 'file', 'email', 'button'] as const;
@@ -317,8 +317,8 @@ describe('ep-bva-card: seeded PBT (seed=202612193, runs=100)', () => {
   });
 });
 
-describe('ep-bva-card: Round 2 expanded slots', () => {
-  it('emits date boundary and invalid format slots for date/datetime-local/time/month/week', () => {
+void describe('ep-bva-card: Round 2 expanded slots', () => {
+  void it('emits date boundary and invalid format slots for date/datetime-local/time/month/week', () => {
     const cases: readonly { kind: string; min: string; max: string }[] = [
       { kind: 'date', min: '2026-01-10', max: '2026-01-20' },
       { kind: 'datetime-local', min: '2026-01-10T09:00', max: '2026-01-20T18:00' },
@@ -351,7 +351,7 @@ describe('ep-bva-card: Round 2 expanded slots', () => {
     assert.equal(dateSlots.find((s) => s.slot_kind === 'date_after_max')?.sample, '2026-04-01');
   });
 
-  it('emits format_invalid, pattern_invalid, and whitespace_only slots for text-like controls', () => {
+  void it('emits format_invalid, pattern_invalid, and whitespace_only slots for text-like controls', () => {
     for (const kind of ['email', 'url', 'tel'] as const) {
       const kinds = new Set(deriveEpBvaSlots({ control_id: `fmt-${kind}`, kind }).map((s) => s.slot_kind));
       assert.ok(kinds.has('format_invalid'), `${kind} missing format_invalid`);
@@ -373,7 +373,7 @@ describe('ep-bva-card: Round 2 expanded slots', () => {
     assert.ok(!optionalTextSlots.includes('whitespace_only'));
   });
 
-  it('emits toggle on/off for checkbox/switch and up to 3 options for select/radio/combobox', () => {
+  void it('emits toggle on/off for checkbox/switch and up to 3 options for select/radio/combobox', () => {
     for (const kind of ['checkbox', 'switch'] as const) {
       const slots = deriveEpBvaSlots({ control_id: `ch-${kind}`, kind });
       const kinds = slots.map((s) => s.slot_kind);
@@ -391,7 +391,7 @@ describe('ep-bva-card: Round 2 expanded slots', () => {
     }
   });
 
-  it('emits file_empty always and file_oversize when size limit is declared', () => {
+  void it('emits file_empty always and file_oversize when size limit is declared', () => {
     const basicFile = deriveEpBvaSlots({
       control_id: 'f-basic',
       kind: 'file',
@@ -410,8 +410,8 @@ describe('ep-bva-card: Round 2 expanded slots', () => {
   });
 });
 
-describe('ep-bva-card: buildPageEpBvaGapManifest', () => {
-  it('computes gaps across all controls without 5-control truncation and tracks partial enum coverage', () => {
+void describe('ep-bva-card: buildPageEpBvaGapManifest', () => {
+  void it('computes gaps across all controls without 5-control truncation and tracks partial enum coverage', () => {
     const controls: ControlCardInput[] = [
       { control_id: 'c1', feature_id: 'F_NAME', kind: 'text', required: true },
       { control_id: 'c2', feature_id: 'F_AGE', kind: 'number', min: 18, max: 65, step: 1 },
@@ -452,8 +452,8 @@ describe('ep-bva-card: buildPageEpBvaGapManifest', () => {
   });
 });
 
-describe('validator: checkShallowHappyPath with existingCases', () => {
-  it('warns when a constrained feature in current batch has 0 reject scenarios despite existingCases', () => {
+void describe('validator: checkShallowHappyPath with existingCases', () => {
+  void it('warns when a constrained feature in current batch has 0 reject scenarios despite existingCases', () => {
     const result = validateDesign(
       [
         {
@@ -482,7 +482,7 @@ describe('validator: checkShallowHappyPath with existingCases', () => {
     assert.equal(shallowWarnings[0]?.feature_id, 'F_AGE');
   });
 
-  it('does not warn when existingCases already cover a reject case for the constrained feature', () => {
+  void it('does not warn when existingCases already cover a reject case for the constrained feature', () => {
     const result = validateDesign(
       [
         {
@@ -510,8 +510,8 @@ describe('validator: checkShallowHappyPath with existingCases', () => {
   });
 });
 
-describe('ep-bva-card: buildComponentEpBvaTable page_url lineage', () => {
-  it('fills page_url from a single manifest for covered controls and leaves multi-page unattributed controls blank', () => {
+void describe('ep-bva-card: buildComponentEpBvaTable page_url lineage', () => {
+  void it('fills page_url from a single manifest for covered controls and leaves multi-page unattributed controls blank', () => {
     const singleManifest = buildPageEpBvaGapManifest(
       'https://example.com/profile',
       [{ control_id: 'c_cov', feature_id: 'F_NAME', kind: 'text', required: true }],

@@ -1,4 +1,5 @@
 // Run summary formatting, exit-code settlement, and run-completion waiting extracted from cli.mts to break SCC #2.
+import { textOrEmpty } from './core/text.mts';
 import { setTimeout as delay } from 'node:timers/promises';
 import * as candidatePublication from './candidate-publication-core.mts';
 import * as database from './database.mts';
@@ -50,7 +51,7 @@ export function runSummary(run: Rec, { brief = false } = {}): Rec {
   const notRun = Number(totals.not_run || 0);
   const total = Number(run.total || 0);
   const executed = total > 0 ? Math.min(total, passed + failed) : passed + failed;
-  const statusStr = String(run.status ?? '');
+  const statusStr = textOrEmpty(run.status);
   const summary: Rec = {
     run_id: run.id,
     status: run.status,

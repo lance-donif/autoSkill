@@ -243,7 +243,9 @@ async function queryChainedInRoot(root: JSHandle, rawSelector: string): Promise<
       for (const handle of props.values()) {
         const el = handle.asElement();
         if (el) elements.push(el);
-        else await handle.dispose();
+        else {
+          await handle.dispose();
+        }
       }
       return elements;
     } finally {
@@ -1314,7 +1316,9 @@ export class PlaywrightDriver {
         return Boolean(hit.closest?.(overlaySel));
       }, INTERACTION_OCCLUDING_OVERLAY_SELECTOR).catch(() => false);
       if (coveredByOverlay) droppedByOverlay = true;
-      else unoccluded.push(item);
+      else {
+        unoccluded.push(item);
+      }
     }
     if (droppedByOverlay && unoccluded.length >= 1) {
       return { nodes: unoccluded, droppedByOverlay: true };

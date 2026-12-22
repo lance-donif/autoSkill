@@ -778,7 +778,9 @@ async function runHostJournalConcurrencyFuzz(seed: number, runs: number): Promis
         const field = pick(rng, fields);
         if (field === 'phase') ops.push({ phase: `phase-${i}-${step}` });
         else if (field === 'active_case_id') ops.push({ active_case_id: `TC-${i}-${step}` });
-        else ops.push({ design_version: step + 1 });
+        else {
+          ops.push({ design_version: step + 1 });
+        }
       }
 
       // Track the last valid write emitted for each field.
@@ -1238,9 +1240,13 @@ async function runAsyncScheduleLockBoundedWaitFuzz(seed: number, runs: number): 
     };
   } finally {
     if (prevWorkspace === undefined) delete process.env.AUTOSKILL_WORKSPACE;
-    else process.env.AUTOSKILL_WORKSPACE = prevWorkspace;
+    else {
+      process.env.AUTOSKILL_WORKSPACE = prevWorkspace;
+    }
     if (prevTimeout === undefined) delete process.env.AUTOSKILL_LOCK_TIMEOUT_MS;
-    else process.env.AUTOSKILL_LOCK_TIMEOUT_MS = prevTimeout;
+    else {
+      process.env.AUTOSKILL_LOCK_TIMEOUT_MS = prevTimeout;
+    }
     rmSync(tmpRoot, { recursive: true, force: true });
   }
 }

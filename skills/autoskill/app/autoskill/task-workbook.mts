@@ -1,4 +1,5 @@
 // Render and read back the dual-sheet deliverable workbook: 概览 and 14-column 功能测试用例.
+import { textOrEmpty } from './core/text.mts';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { SKILL } from './paths.mts';
@@ -273,7 +274,7 @@ function collectSheetCaseRecords(sheet: SheetLike, grouped: Set<number>): Map<st
   const actual = new Map<string, unknown[]>();
   let rowNum = 2;
   for (const row of sheet.iter_rows({ min_row: 2, values_only: true })) {
-    const first = String(row[0] ?? '').trim();
+    const first = textOrEmpty(row[0]).trim();
     if (grouped.has(rowNum)) {
       if (first === '未分组' || first === taskWorkbookData.PENDING_FUNCTION) {
         throw new Error(`正式 Excel 质量门禁失败：分组行包含非法占位分组「${first}」`);
@@ -314,10 +315,10 @@ function assertSavedRowQualityGates(row: WorkbookRowLike, record: unknown[] | un
   if (!record || record[9] !== row.conclusion || record[7] !== row.author) {
     throw new Error('保存后的用例身份或执行结论不匹配，未交付文件');
   }
-  if (String(record[1] ?? '').includes('未分组') || String(record[2] ?? '') === '未分组') {
+  if (textOrEmpty(record[1]).includes('未分组') || textOrEmpty(record[2]) === '未分组') {
     throw new Error(`正式 Excel 质量门禁失败：用例 ${row.id} 存在「未分组」归属`);
   }
-  assertStepAndExpectedQuality(row.id, String(record[5] ?? ''), String(record[6] ?? ''));
+  assertStepAndExpectedQuality(row.id, textOrEmpty(record[5]), textOrEmpty(record[6]));
   assertConclusionEvidenceGate(row, String(record[9] ?? ''));
 }
 
@@ -357,7 +358,7 @@ function verifyIdCommentsAndFonts(
   let rowNum = 2;
   for (const cells of sheet.iter_rows({ min_row: 2 })) {
     const idCell = cells[0];
-    const displayId = String(idCell?.value ?? '').trim();
+    const displayId = textOrEmpty(idCell?.value).trim();
     if (!grouped.has(rowNum) && displayId) {
       const commentText = typeof idCell?.comment?.text === 'string' ? idCell.comment.text : '';
       const { originalId, definitionHash } = parseIdentityComment(commentText);

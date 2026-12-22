@@ -62,13 +62,13 @@ export interface UnknownBoundNote {
 export interface DesignScenario {
   scenario_id: string;
   feature_id: string;
-  method: DesignMethod | string;
+  method: string;
   partition_key: string;
   title: string;
   input: unknown;
   expected: string;
   expect_outcome: ExpectOutcome;
-  priority: DesignPriority | string;
+  priority: string;
   deterministic?: boolean;
   constraint_source?: string;
   meta?: Record<string, unknown>;

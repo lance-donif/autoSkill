@@ -7,6 +7,7 @@
 //    and can NEVER prove the current case passed or completed cold replay.
 // 4. Failed cases count in execution_coverage, NEVER in pass_rate.
 
+import { textOrEmpty } from '../core/text.mts';
 import { isRecord as isRecordRaw, sha256, stableJson } from '../files.mts';
 import type { DeriveObligationsResult } from './obligations.mts';
 
@@ -172,7 +173,7 @@ const TRANSIENT_BINDING_KEYS = new Set([
 ]);
 
 function cleanText(value: unknown): string {
-  return String(value ?? '').trim();
+  return textOrEmpty(value).trim();
 }
 
 function toStringList(raw: unknown): string[] {

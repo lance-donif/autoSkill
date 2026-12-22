@@ -366,7 +366,9 @@ function archiveContents(
     if (!name.startsWith(prefix)) throw new Error(`数据包含数据根之外的内容，未静默丢弃：${name}`);
     const rel = relativeName(name.slice(prefix.length));
     if (info.isDir) directories.add(rel);
-    else files[rel] = info;
+    else {
+      files[rel] = info;
+    }
     let parent = posix.dirname(rel);
     while (parent && parent !== '.') {
       directories.add(parent);

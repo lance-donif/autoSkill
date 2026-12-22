@@ -1,4 +1,5 @@
 // Ingest Playwright DOM discovery payloads into SQLite feature inventory tables incrementally.
+import { textOrEmpty } from '../core/text.mts';
 import { init, now, transaction, withConnection } from '../database.mts';
 import { isRecord, shortSha256 } from '../files.mts';
 import { workspace } from '../paths.mts';
@@ -226,16 +227,16 @@ function computeStateHash(
     stateContext.dialog ? `dlg:${stateContext.dialog}` : '',
   ].filter(Boolean).join('|');
   const sig = controls
-    .map((ctrl) => `${String(ctrl.control_id ?? '')}|${String(ctrl.role ?? '')}|${String(ctrl.input_type ?? '')}|${String(ctrl.label ?? '')}|${String(ctrl.selector ?? '')}`)
+    .map((ctrl) => `${textOrEmpty(ctrl.control_id)}|${textOrEmpty(ctrl.role)}|${textOrEmpty(ctrl.input_type)}|${textOrEmpty(ctrl.label)}|${textOrEmpty(ctrl.selector)}`)
     .sort()
     .join('\n');
   return shortSha256(`${routePattern}|${stateTag}\n${sig}`, 16);
 }
 
 function resolvePageStateContext(discoveryPayload: DbRow, opts: DiscoveryOptions): PageStateContext {
-  const activeTab = String(opts.activeTab ?? discoveryPayload.active_tab ?? '').trim();
-  const businessState = String(opts.businessState ?? discoveryPayload.business_state ?? '').trim();
-  const explicitDialog = String(opts.dialog ?? discoveryPayload.dialog ?? '').trim();
+  const activeTab = textOrEmpty(opts.activeTab ?? discoveryPayload.active_tab).trim();
+  const businessState = textOrEmpty(opts.businessState ?? discoveryPayload.business_state).trim();
+  const explicitDialog = textOrEmpty(opts.dialog ?? discoveryPayload.dialog).trim();
   const openDialogs = Array.isArray(discoveryPayload.dialogs) ? (discoveryPayload.dialogs as DbRow[]) : [];
   const defaultDialogLabel = String(openDialogs[0]?.label || openDialogs[0]?.selector || '').trim();
   return { activeTab, businessState, explicitDialog, openDialogs, defaultDialogLabel };
@@ -575,7 +576,7 @@ function upsertPageRow(connection: SqliteConnectionLike, page: DbRow): DbRow | n
   const existing = connection.prepare(
     'SELECT first_seen_at, title, module, metadata FROM inventory_pages WHERE project_id = ? AND page_id = ?',
   ).get(page.project_id, page.page_id) as DbRow | undefined;
-  const existingMeta = parseInventoryJson(existing?.metadata, {}, `page:${String(page.page_id ?? '')}:metadata`) as DbRow;
+  const existingMeta = parseInventoryJson(existing?.metadata, {}, `page:${textOrEmpty(page.page_id)}:metadata`) as DbRow;
   const pageMeta = (page.metadata && typeof page.metadata === 'object' ? page.metadata : {}) as DbRow;
   const mergedMeta = { ...existingMeta, ...pageMeta };
   const firstSeen = existing?.first_seen_at || page.first_seen_at;
@@ -623,7 +624,7 @@ function upsertFeatureRow(connection: SqliteConnectionLike, feature: DbRow): DbR
   const moduleName = feature.module || existing?.module || '';
   const incomingMeta = feature.constraints_meta || feature.constraints;
   const mergedConstraints = existing
-    ? mergeConstraints(parseInventoryJson(existing.constraints_json, {}, `feature:${String(feature.feature_id ?? '')}:constraints`), incomingMeta)
+    ? mergeConstraints(parseInventoryJson(existing.constraints_json, {}, `feature:${textOrEmpty(feature.feature_id)}:constraints`), incomingMeta)
     : incomingMeta;
   const mergedSource = existing ? pickHigherConstraintSource(existing.source, feature.source) : feature.source;
 
@@ -689,7 +690,7 @@ function pruneRemovedPageEntities(
       'SELECT control_id FROM inventory_controls WHERE project_id = ? AND page_id = ?',
     ).all(projectId, pageId) as DbRow[];
     for (const row of existingControls) {
-      const controlId = String(row.control_id ?? '');
+      const controlId = textOrEmpty(row.control_id);
       if (!keptControlIds.has(controlId)) {
         connection.prepare('DELETE FROM inventory_controls WHERE project_id = ? AND control_id = ?').run(projectId, controlId);
       }
@@ -811,14 +812,14 @@ function persistDiscovery(
     upsertAutoTransition(connection, cleanProjectId, trn, stamp);
   }
   if (opts.pruneRemoved === true) {
-    const pageIds = pages.map((p) => String(p.page_id ?? ''));
-    const keptIds = new Set(controls.map((c) => String(c.control_id ?? '')));
+    const pageIds = pages.map((p) => textOrEmpty(p.page_id));
+    const keptIds = new Set(controls.map((c) => textOrEmpty(c.control_id)));
     pruneRemovedPageEntities(connection, cleanProjectId, pageIds, keptIds);
   }
   const primaryPage = pages[0];
   const counts = { pages: pages.length, features: features.length, controls: controls.length };
   if (primaryPage) {
-    recordProvenance(connection, cleanProjectId, String(primaryPage.page_id ?? ''), source, provenance, stamp, counts);
+    recordProvenance(connection, cleanProjectId, textOrEmpty(primaryPage.page_id), source, provenance, stamp, counts);
   }
   return { pages, features, controls };
 }

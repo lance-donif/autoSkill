@@ -164,7 +164,7 @@ function makeTaskTool(cov: Record<string, unknown>, contextWindow: number, usedR
   return { taskTool, agent };
 }
 
-describe('PBT — Shadow DOM Selector Chain & coverage.gaps Pagination Conservation', () => {
+void describe('PBT — Shadow DOM Selector Chain & coverage.gaps Pagination Conservation', () => {
   const hostSegGen = gen.constantFrom(
     'my-shell',
     '#app-root',
@@ -211,7 +211,7 @@ describe('PBT — Shadow DOM Selector Chain & coverage.gaps Pagination Conservat
     ).withOptions({ maxRuns: 80 }),
   );
 
-  it('rejects non-chained, quoted-only >>, xpath/text/role prefixes, and >> nth= in splitChainedShadowTarget', () => {
+  void it('rejects non-chained, quoted-only >>, xpath/text/role prefixes, and >> nth= in splitChainedShadowTarget', () => {
     for (const raw of [
       '@e12',
       '#submit',
@@ -244,7 +244,7 @@ describe('PBT — Shadow DOM Selector Chain & coverage.gaps Pagination Conservat
       (gapCount, noiseLen, heavyMeta, budgetSpec, explicitLimit) => {
         const cov = buildSyntheticGapsCoverage(gapCount, noiseLen, heavyMeta);
         const expectedIds = cov.gaps.items.map((x) => x.id);
-        const { taskTool, agent } = makeTaskTool(cov, budgetSpec.win, budgetSpec.ratio);
+        const { taskTool } = makeTaskTool(cov, budgetSpec.win, budgetSpec.ratio);
         const seenIds: string[] = [];
         let cursor: string | null = null;
         let sawUnsafeTruncation = false;
@@ -312,7 +312,7 @@ describe('PBT — Shadow DOM Selector Chain & coverage.gaps Pagination Conservat
     ).withOptions({ maxRuns: 40 }),
   );
 
-  it('respects compact_gaps:false end-to-end across taskRoute, paginateCoverageGaps, and host-tools', () => {
+  void it('respects compact_gaps:false end-to-end across taskRoute, paginateCoverageGaps, and host-tools', () => {
     const identity = {
       host: 'dsh',
       host_session_id: 'hs-gaps',
@@ -356,7 +356,7 @@ describe('PBT — Shadow DOM Selector Chain & coverage.gaps Pagination Conservat
     void agent;
   });
 
-  it('matches all 11 GAP_CATEGORIES in both singular and plural alias forms (including missing_equivalences)', () => {
+  void it('matches all 11 GAP_CATEGORIES in both singular and plural alias forms (including missing_equivalences)', () => {
     const cov = buildSyntheticGapsCoverage(ALL_GAP_CATEGORIES.length * 2, 16, false);
     for (const singular of ALL_GAP_CATEGORIES) {
       const plural = CATEGORY_PLURAL_MAP[singular];
@@ -376,7 +376,7 @@ describe('PBT — Shadow DOM Selector Chain & coverage.gaps Pagination Conservat
     }
   });
 
-  it('fitJsonObject dropMetaBeforeSample preserves sample.items and flags unsafe truncation only when forced', () => {
+  void it('fitJsonObject dropMetaBeforeSample preserves sample.items and flags unsafe truncation only when forced', () => {
     const cov = buildSyntheticGapsCoverage(10, 40, true);
     const payload = {
       ok: true,

@@ -1,3 +1,4 @@
+import { textOrEmpty } from './core/text.mts';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, copyFileSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import type { PathLike } from 'node:fs';
@@ -37,7 +38,7 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export function stripBom(text: unknown): string {
-  return String(text ?? '').replace(/^\uFEFF/, '');
+  return textOrEmpty(text).replace(/^\uFEFF/, '');
 }
 
 export function readText(file: PathLike, encoding: BufferEncoding = 'utf8'): string {
@@ -140,7 +141,7 @@ export function joinPath(...parts: string[]): string {
 }
 
 export function normCase(value: unknown): string {
-  const text = String(value ?? '');
+  const text = textOrEmpty(value);
   return process.platform === 'win32' ? text.toLowerCase() : text;
 }
 

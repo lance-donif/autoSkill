@@ -1,4 +1,5 @@
 // Synchronize the shared platform and account catalog through its SQLite transaction.
+import { textOrEmpty } from './core/text.mts';
 import { join } from 'node:path';
 import { databasePath, now, storage, transaction } from './database.mts';
 import { listProjects } from './catalog.mts';
@@ -196,7 +197,7 @@ function normalizeAccount(
   const platform = own(platforms, platformId);
   const platformName = Object.hasOwn(payload, 'platform_name')
     ? text(payload, previous, 'platform_name')
-    : (platform?.name || String(previous.platform_name ?? '') || '');
+    : (platform?.name || textOrEmpty(previous.platform_name) || '');
   const username = text(payload, previous, 'username');
   const password = field(payload, previous, 'password', '') ?? '';
   if (typeof password !== 'string') throw new Error('账号密码必须是文本');

@@ -27,13 +27,14 @@ function inspect(files) {
     if (s.parseDiagnostics.length) {
       throw new Error('Cannot parse ' + f);
     }
+    function record(rule, position) {
+      out[rule] ??= {};
+      out[rule][f] ??= [];
+      out[rule][f].push(line(position));
+    }
     function walk(n) {
-      const add = (k, x = n) => {
-          const i = x.getStart(s),
-            a = (out[k] ??= {});
-          (a[f] ??= []).push(line(i));
-        },
-        mod = (k) => n.modifiers?.some((m) => m.kind === k);
+      const add = (k, x = n) => record(k, x.getStart(s));
+      const mod = (k) => n.modifiers?.some((m) => m.kind === k);
       if (ts.isVariableDeclarationList(n) && !(n.flags & ts.NodeFlags.BlockScoped)) {
         add('VAR');
       }
@@ -142,7 +143,7 @@ function inspect(files) {
     }
     walk(s);
     for (const d of s.commentDirectives ?? []) {
-      ((out.SUPPRESS ??= {})[f] ??= []).push(line(d.range.pos));
+      record('SUPPRESS', d.range.pos);
     }
   }
   return out;
@@ -189,12 +190,12 @@ if (!isMainThread) {
   const errors = hits.filter((h) => h.level === 'error').length;
   const summary = { files: files.length, errors, review: hits.length - errors };
   if (process.argv.includes('--json')) {
-    console.log(JSON.stringify({ summary, hits }));
+    process.stdout.write(JSON.stringify({ summary, hits }) + '\n');
   } else {
     for (const h of hits) {
-      console.log(h.file + ':' + h.line, h.level, h.rule);
+      process.stdout.write(h.file + ':' + h.line + ' ' + h.level + ' ' + h.rule + '\n');
     }
-    console.log(summary);
+    process.stdout.write(JSON.stringify(summary) + '\n');
   }
   if (errors) {
     process.exitCode = 1;

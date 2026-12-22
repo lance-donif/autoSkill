@@ -5,8 +5,8 @@ import * as projects from '../../skills/autoskill/app/autoskill/projects.mts';
 import * as secrets from '../../skills/autoskill/app/autoskill/secrets.mts';
 import { startTestServer, withTempWorkspace } from '../support/tear-runner.mts';
 
-describe('ID-only queries (zero backward compatibility) & O(1) material indexing', () => {
-  it('resolves project context strictly by project ID or site URL and rejects display-name queries', async () => {
+void describe('ID-only queries (zero backward compatibility) & O(1) material indexing', () => {
+  void it('resolves project context strictly by project ID or site URL and rejects display-name queries', async () => {
     await withTempWorkspace((root: string) => {
       projects.createProject('支付结算中台', 'https://billing.example.test', '金融', 'pay-hub', root);
 
@@ -32,7 +32,7 @@ describe('ID-only queries (zero backward compatibility) & O(1) material indexing
     });
   });
 
-  it('serves knowledge CRUD exclusively by {file_id} and removes legacy ?file= / path routes', async () => {
+  void it('serves knowledge CRUD exclusively by {file_id} and removes legacy ?file= / path routes', async () => {
     await withTempWorkspace(async (root: string) => {
       projects.createProject('会员权益系统', 'https://member.example.test', '会员', 'member-crm', root);
       const srv = await startTestServer(root);
@@ -138,7 +138,7 @@ describe('ID-only queries (zero backward compatibility) & O(1) material indexing
     });
   });
 
-  it('invalidates stat-cached credentials snapshot immediately on setSecret and deleteSecret', async () => {
+  void it('invalidates stat-cached credentials snapshot immediately on setSecret and deleteSecret', async () => {
     await withTempWorkspace((root: string) => {
       assert.equal(secrets.getSecret('MOCK_AUTH_KEY', root), null);
       secrets.setSecret('MOCK_AUTH_KEY', 'mock-v1', root);

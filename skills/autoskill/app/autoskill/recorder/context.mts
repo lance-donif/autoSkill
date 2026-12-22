@@ -706,7 +706,9 @@ export class AttachedPage {
                   resolvedLocators = twinDesc.locators;
                 }
                 if (op === 'dblclick') await twinEl.dblclick();
-                else await twinEl.click();
+                else {
+                  await twinEl.click();
+                }
                 resolvedTwin = true;
               } finally {
                 await twinHandle?.dispose().catch(() => null);
@@ -730,7 +732,9 @@ export class AttachedPage {
         else if (op === 'uncheck') await node.uncheck();
         else if (op === 'hover') await node.hover();
         else if (op === 'focus') await node.focus();
-        else await (node as unknown as Record<string, () => Promise<unknown>>)[op]?.();
+        else {
+          await (node as unknown as Record<string, () => Promise<unknown>>)[op]?.();
+        }
       }
       if (!isClickOp) return null;
       const afterUrl = this.page?.url?.() || '';

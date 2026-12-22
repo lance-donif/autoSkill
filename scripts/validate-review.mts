@@ -438,7 +438,9 @@ function parseArgs(argv: string[]): ParsedArgs {
     else if (arg === '--dry-run') opts.dryRun = true;
     else if (arg === '--fail-on-skip') opts.failOnSkip = true;
     else if (arg === '--show-logs') opts.showLogs = true;
-    else throw new Error(`未知参数：${arg}`);
+    else {
+      throw new Error(`未知参数：${arg}`);
+    }
   }
   return opts;
 }

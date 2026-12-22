@@ -1,3 +1,4 @@
+import { textOrEmpty } from './core/text.mts';
 import { isRecord } from './files.mts';
 // Deterministic control-to-playbook synthesis and deep test design quality audit.
 // Maps discovered main-content/dialog/drawer DOM or inventory controls across all 12 control types
@@ -101,7 +102,7 @@ const SCENARIO_OOS_ALIASES: Readonly<Record<string, readonly string[]>> = Object
 });
 
 function cleanText(value: unknown): string {
-  return String(value ?? '').replace(/\s+/g, ' ').trim();
+  return textOrEmpty(value).replace(/\s+/g, ' ').trim();
 }
 
 function flattenText(value: unknown): string {
@@ -868,7 +869,7 @@ function buildUploadPlaybookWarning(playbook: Rec, missingText: string, missingS
   const exemptedCount = reqScenarios.filter((rawSc) => {
     const sc = asRec(rawSc);
     if (!sc) return false;
-    const scId = String(sc.id ?? '');
+    const scId = textOrEmpty(sc.id);
     return isExemptedByOutOfScope(outOfScope, [sc.id, sc.name, ...(SCENARIO_OOS_ALIASES[scId] || [])]);
   }).length;
   if (uploadCases.length + exemptedCount < 3) {
@@ -1011,7 +1012,7 @@ function crudStepLabel(step: Rec): string {
   const locators = Array.isArray(step?.locators) ? step.locators : [];
   return cleanText(locators.map((rawLoc) => {
     const loc = asRec(rawLoc);
-    return `${String(loc?.name ?? '')} ${String(loc?.value ?? '')}`;
+    return `${textOrEmpty(loc?.name)} ${textOrEmpty(loc?.value)}`;
   }).join(' '));
 }
 
@@ -1026,7 +1027,7 @@ function declaredOps(title: unknown, flow: CrudFlowItem[]): CrudOp[] {
   const text = cleanText(title);
   if (!text) return [];
   const clicks = flow.filter((item) => item.step.action === 'click' || item.step.action === 'dblclick').length;
-  const writes = flow.filter((item) => CRUD_WRITE_ACTIONS.has(String(item.step.action ?? ''))).length;
+  const writes = flow.filter((item) => CRUD_WRITE_ACTIONS.has(textOrEmpty(item.step.action))).length;
   const possible: Record<CrudOp, boolean> = { create: writes > 0 && clicks > 0, read: writes + clicks > 0, update: writes > 0 && clicks > 0, delete: clicks > 0 };
   return CRUD_OPS.filter((op) => possible[op] && CRUD_TITLE_RES[op].test(text));
 }
@@ -1064,7 +1065,7 @@ function collectWriteAndReadOps(flow: CrudFlowItem[], ops: Set<CrudOp>): void {
   let blockStart = 0;
   let firstWrite = -1;
   for (const item of flow) {
-    if (CRUD_WRITE_ACTIONS.has(String(item.step.action ?? ''))) {
+    if (CRUD_WRITE_ACTIONS.has(textOrEmpty(item.step.action))) {
       if (SEARCH_CTRL_RE.test(item.label)) ops.add('read');
       else if (firstWrite < 0) firstWrite = item.index;
     } else if (firstWrite >= 0 && isSubmitClickItem(item)) {
@@ -1087,7 +1088,7 @@ export function crudProfile(automation: unknown, { title = '' }: { title?: strin
     .filter((step) => typeof step.action === 'string')
     .map((step, index) => ({ step, index, label: crudStepLabel(step) }));
   const negative = assertions.some((step) => step.assertion !== 'not_contains' && CRUD_NEGATIVE_RE.test(cleanText(step.expected)));
-  const isAuthFlow = flow.some((item) => item.step.action === 'captcha' || (CRUD_WRITE_ACTIONS.has(String(item.step.action ?? '')) && CRUD_AUTH_RE.test(item.label)));
+  const isAuthFlow = flow.some((item) => item.step.action === 'captcha' || (CRUD_WRITE_ACTIONS.has(textOrEmpty(item.step.action)) && CRUD_AUTH_RE.test(item.label)));
   if (!assertions.length || negative || isAuthFlow) return { ops: [], negative };
 
   const ops = new Set<CrudOp>();
@@ -1105,7 +1106,7 @@ const featureName = (value: unknown): string => cleanText(value).replace(/\s*[*:
 const TRANSIENT_LABEL_RES = [/^(处理中|加载中|思考中|生成中)[.…]*$/, /^已完成[（(]\d+\s*秒[)）]$/];
 
 function isCandidatePageControlName(ctrl: Rec, name: string): boolean {
-  if (!FEATURE_ROLES.has(String(ctrl?.role ?? '')) || name.length < 2 || name.length > 24) return false;
+  if (!FEATURE_ROLES.has(textOrEmpty(ctrl?.role)) || name.length < 2 || name.length > 24) return false;
   if (FEATURE_SKIP_RE.test(name)) return false;
   return !TRANSIENT_LABEL_RES.some((re) => re.test(name));
 }
@@ -1133,7 +1134,9 @@ function partitionPageControls(list: unknown, used: string[]): { names: Set<stri
     const name = featureName(ctrl.name);
     if (!isCandidatePageControlName(ctrl, name)) continue;
     if (used.some((label) => label.includes(name.toLowerCase()))) touched.add(name);
-    else names.add(name);
+    else {
+      names.add(name);
+    }
   }
   return { names, touched };
 }

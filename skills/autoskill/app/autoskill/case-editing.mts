@@ -243,7 +243,9 @@ function preserveProvenance(candidate: CaseLike, current: CaseLike): void {
   const previous = current.extensions ?? {};
   for (const key of PROVENANCE_FIELDS) {
     if (Object.hasOwn(previous, key)) extensions[key] = structuredClone(previous[key]);
-    else Reflect.deleteProperty(extensions, key);
+    else {
+      Reflect.deleteProperty(extensions, key);
+    }
   }
   if (
     candidate.expected !== current.expected

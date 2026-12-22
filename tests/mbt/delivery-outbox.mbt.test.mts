@@ -13,15 +13,15 @@ interface TearReport {
 
 const HOST_FILE = 'tests/mbt/delivery-outbox.host.mts';
 
-describe('Layer 3 Tear MBT — Host delivery outbox concurrency & planted-bug verification', () => {
-  it('passes 50 concurrent state-machine trials on real SQLite deliveries', () => {
+void describe('Layer 3 Tear MBT — Host delivery outbox concurrency & planted-bug verification', () => {
+  void it('passes 50 concurrent state-machine trials on real SQLite deliveries', () => {
     const res = runTearHost(HOST_FILE, { runs: 50 });
     const report = res.report as TearReport | null;
     assert.equal(res.status, 0, `Tear MBT failed:\n${res.stdout}\n${res.stderr}`);
     assert.equal(report?.status, 'pass');
   });
 
-  it('catches and shrinks planted double-claim race, replays identically --twice, and passes --fixed', () => {
+  void it('catches and shrinks planted double-claim race, replays identically --twice, and passes --fixed', () => {
     const buggy = runTearHost(HOST_FILE, { runs: 50, plantBug: true });
     const buggyReport = buggy.report as TearReport | null;
     assert.equal(buggy.status, 1, 'Expected planted double-claim bug to be caught by Tear');

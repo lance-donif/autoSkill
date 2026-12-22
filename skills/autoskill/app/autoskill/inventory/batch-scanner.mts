@@ -911,7 +911,7 @@ const PAGE_STRUCTURE_INSPECT_FN = (): StructInfoResult => {
   };
 };
 
-function isBusinessInteractiveControl(ctrl: ScanControlLike | unknown): boolean {
+function isBusinessInteractiveControl(ctrl: unknown): boolean {
   if (!ctrl || typeof ctrl !== 'object') return false;
   const c = ctrl as ScanControlLike;
   if (c.in_global_nav === true) return false;

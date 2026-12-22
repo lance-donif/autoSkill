@@ -1,4 +1,5 @@
 // Build sanitized error-report ZIP packages for failed or blocked runs.
+import { textOrEmpty } from './core/text.mts';
 import { mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, extname, join, relative, resolve as resolvePath } from 'node:path';
 import * as dataRefs from './data-refs.mts';
@@ -166,7 +167,7 @@ function collectSecrets(runRecord: RunRecord, rootDir = workspace()): Set<string
 }
 
 function sanitizeText(text: unknown, secrets: Set<string>): string {
-  let out = String(text ?? '');
+  let out = textOrEmpty(text);
   for (const secret of secrets) {
     if (secret && out.includes(secret)) out = out.replaceAll(secret, '***');
   }
@@ -324,7 +325,7 @@ export function archiveExternal(runId: string, { root = workspace() } = {}): str
     ...item,
     reason: item.category === 'assertion_failed' ? '业务断言未通过' : '回放失败或受阻，请查看本机运行记录',
     assertion_paths: [...new Set((JSON.parse(typeof names === 'string' && names ? names : '[]') as unknown[])
-      .map((name) => /^字段 (\/[A-Za-z0-9_~./-]{0,180})$/.exec(String(name ?? ''))?.[1])
+      .map((name) => /^字段 (\/[A-Za-z0-9_~./-]{0,180})$/.exec(textOrEmpty(name))?.[1])
       .filter((p): p is string => Boolean(p)))],
   })) as Array<Record<string, unknown> & { reason: string; assertion_paths: string[] }>;
   const recordedAt = String(run.finished_at || now());

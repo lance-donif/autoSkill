@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { describe } from 'node:test';
 import { crc32, deflateSync } from 'node:zlib';
 import { decodeAndFlattenToRgb } from '../../skills/autoskill/app/autoskill/captcha.mts';
+import { textOrEmpty } from '../../skills/autoskill/app/autoskill/core/text.mts';
 import { stableJson } from '../../skills/autoskill/app/autoskill/files.mts';
 interface ShopCaptchaModule {
   CAPTCHA_CHARSET: string;
@@ -37,7 +38,7 @@ import {
 const safeSegment = gen.string({ charset: 'alphanumeric', minLength: 1, maxLength: 8 });
 const safeRelPath = gen.array(safeSegment, { minLength: 1, maxLength: 3 }).map((parts) => parts.join('/'));
 
-describe('Layer 2 PBT — ZIP, XLSX, cursor paging, and portable path-ref invariants', () => {
+void describe('Layer 2 PBT — ZIP, XLSX, cursor paging, and portable path-ref invariants', () => {
   const zipEntryGen = gen.record({
     name: safeRelPath,
     data: gen.bytes({ minLength: 0, maxLength: 96 }),
@@ -89,6 +90,20 @@ describe('Layer 2 PBT — ZIP, XLSX, cursor paging, and portable path-ref invari
     gen.string({ charset: 'ascii_printable', minLength: 0, maxLength: 32 }),
     gen.int({ min: -100_000, max: 100_000 }),
     gen.bool(),
+  );
+
+  propTest(
+    'text conversion preserves native coercion, whitespace, missing values and exceptions',
+    property(cellValueGen, gen.array(cellValueGen, { maxLength: 8 }), (value, items) => {
+      for (const input of [value, items, { value }, null, undefined, -0, NaN, 0n, Symbol('x'), '  中文  ']) {
+        assert.equal(textOrEmpty(input), String(input ?? ''));
+      }
+      const hints: string[] = [];
+      const custom = { [Symbol.toPrimitive](hint: string) { hints.push(hint); return value; } };
+      assert.equal(textOrEmpty(custom), String(value));
+      assert.deepEqual(hints, ['string']);
+      assert.throws(() => textOrEmpty(Object.create(null)), TypeError);
+    }).withOptions({ maxRuns: 100 }),
   );
 
   propTest(

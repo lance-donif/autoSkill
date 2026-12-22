@@ -303,7 +303,9 @@ export function scan(
     try {
       const outcome = importFile(full, { overwrite, strategy, root });
       if (outcome.status === 'skipped') skipped.push(outcome);
-      else imported.push(outcome);
+      else {
+        imported.push(outcome);
+      }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       logWarn('sync_import', '同步包扫描导入失败', { path: full, error: msg, root });

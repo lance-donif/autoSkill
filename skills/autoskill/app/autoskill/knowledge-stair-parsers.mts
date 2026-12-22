@@ -1,4 +1,5 @@
 // Format-native hierarchical ToC leaf parsers for STAIR (Markdown, PlainText, YAML, JSON, CSV, HTML, XML).
+import { textOrEmpty } from './core/text.mts';
 import { stripBom } from './files.mts';
 import {
   cleanHeading,
@@ -539,7 +540,9 @@ function parseJsonLeaves(relPath: string, rawText: string): DocumentLeaf[] {
       const children: Array<[string, unknown]> = [];
       for (const [k, v] of entries) {
         if (v !== null && typeof v === 'object') children.push([k, v]);
-        else scalars[k] = v;
+        else {
+          scalars[k] = v;
+        }
       }
       if (Object.keys(scalars).length > 0 && children.length > 0) {
         const scalarStr = isSchemaDoc ? compactSchemaEntity(scalars) : JSON.stringify(scalars, null, 2);
@@ -623,7 +626,7 @@ function parseCsvLeaves(relPath: string, rawText: string): DocumentLeaf[] {
 }
 
 function decodeHtmlEntities(s: unknown): string {
-  return String(s ?? '')
+  return textOrEmpty(s)
     .replaceAll('&nbsp;', ' ')
     .replaceAll('&amp;', '&')
     .replaceAll('&lt;', '<')
@@ -634,7 +637,7 @@ function decodeHtmlEntities(s: unknown): string {
 
 function stripTags(html: unknown): string {
   return decodeHtmlEntities(
-    String(html ?? '')
+    textOrEmpty(html)
       .replace(/<(?:br|\/p|\/div|\/tr|\/li|\/h[1-6])\b[^>]*>/gi, '\n')
       .replace(/<[^>]+>/g, ' ')
       .replace(/[ \t]+/g, ' ')

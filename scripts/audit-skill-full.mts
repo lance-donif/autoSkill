@@ -64,7 +64,9 @@ function checkViewportAndBrowserDefaults() {
   } finally {
     for (const k of keys) {
       if (saved[k] === undefined) Reflect.deleteProperty(process.env, k);
-      else process.env[k] = saved[k];
+      else {
+        process.env[k] = saved[k];
+      }
     }
   }
   });
@@ -97,9 +99,13 @@ function checkRealCliPlanAndQaLinkage() {
     });
   } finally {
     if (oldWs === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_WORKSPACE');
-    else process.env.AUTOSKILL_WORKSPACE = oldWs;
+    else {
+      process.env.AUTOSKILL_WORKSPACE = oldWs;
+    }
     if (oldCaseSkill === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_CASE_SKILL');
-    else process.env.AUTOSKILL_CASE_SKILL = oldCaseSkill;
+    else {
+      process.env.AUTOSKILL_CASE_SKILL = oldCaseSkill;
+    }
   }
   });
 }
@@ -152,7 +158,9 @@ function checkDbScaleLatency() {
     return `500 results indexed agg+lookup in ${qMs.toFixed(2)} ms`;
   } finally {
     if (oldWs === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_WORKSPACE');
-    else process.env.AUTOSKILL_WORKSPACE = oldWs;
+    else {
+      process.env.AUTOSKILL_WORKSPACE = oldWs;
+    }
   }
   });
 }

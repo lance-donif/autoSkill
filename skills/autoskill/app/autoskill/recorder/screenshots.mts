@@ -34,7 +34,7 @@ export type ElementCaptureFn = (
   output: string | null,
   settings: ElementSettings,
   nativeCapture?: () => unknown,
-) => Promise<unknown> | unknown;
+) => unknown;
 
 export interface CaptureOptions {
   element?: ElementCaptureFn | null;

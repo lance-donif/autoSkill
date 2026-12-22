@@ -1,5 +1,6 @@
 // Jev fast exploration for the DSH browser: Jev picks the next click from the current snapshot, the normal
 // click chain records it, and control returns to the test model for typing, assertions and saving.
+import { textOrEmpty } from './core/text.mts';
 import * as jev from './jev.mts';
 
 export const WINDOW_SIZE = 120;
@@ -203,7 +204,7 @@ function inferRegionAndDialog(node: AriaNode): { inDialog: boolean; region: stri
  * - Chinese sliding bigrams (step = 1) + single-character fallback tokens
  */
 export function extractGoalTokens(goal: unknown): GoalTokens {
-  const raw = String(goal ?? '').trim();
+  const raw = textOrEmpty(goal).trim();
   if (!raw) return { full: '', phrases: [], codes: [], codePatterns: [], bigrams: [], unigrams: [], tokens: [] };
   const full = raw.toLowerCase().replace(/\s+/g, ' ').trim();
   const phrases = new Set<string>();
@@ -556,7 +557,7 @@ export async function explore({ goal, maxSteps = 12, maxMs = 45000, minConfidenc
     if (reply?.ok === false) {
       const errObj = reply.error && typeof reply.error === 'object' ? reply.error as { message?: unknown } : null;
       const replyData = 'data' in reply ? reply.data : undefined;
-      return finish('action_error', `点击${cleanTitle(target)}没成功：${String(errObj?.message ?? reply.error ?? replyData?.error ?? '').slice(0, 160)}`);
+      return finish('action_error', `点击${cleanTitle(target)}没成功：${textOrEmpty(errObj?.message ?? reply.error ?? replyData?.error).slice(0, 160)}`);
     }
     const label = cleanTitle(target);
     visited.add(visitKey(target));

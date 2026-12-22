@@ -1,4 +1,5 @@
 // Compact, cross-process JSONL runtime log for root-cause diagnostics and task timelines.
+import { textOrEmpty } from './core/text.mts';
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -408,7 +409,7 @@ export function emit(level: string, category: string, event: string, options: Bu
 export function emitDedup(level: string, category: string, event: string, options: BuildRecordOptions = {}): void {
   if (!shouldLog(level)) return;
   const { exc = null, key = null, ...rest } = options;
-  const rawKey = String(key || (exc ? (exc.name || 'Error') : String(rest.err ?? ''))).slice(0, 80);
+  const rawKey = String(key || (exc ? (exc.name || 'Error') : textOrEmpty(rest.err))).slice(0, 80);
   const dedupKey = `${category}\0${event}\0${rawKey}`;
   const nowSec = performance.now() / 1000;
   let suppressed = 0;
@@ -482,7 +483,7 @@ function matchesEntry(entry: LogFields, { minRank, category, runId, projectId, s
   if (runId && entry.run_id !== runId) return false;
   if (projectId && entry.project_id !== projectId) return false;
   if (sessionIdFilter && entry.session_id !== sessionIdFilter) return false;
-  if (since && String(entry.ts ?? '') < since) return false;
+  if (since && textOrEmpty(entry.ts) < since) return false;
   return true;
 }
 

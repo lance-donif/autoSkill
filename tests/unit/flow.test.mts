@@ -120,7 +120,7 @@ function seed(root: string, url: string, cases: Array<ReturnType<typeof builder.
     requirementRecords: [{ id: 'REQ-RECORDED', module: '订单', title: '订单状态', source: 'spec' }], root,
   });
 }
-test('明确选择路径，拒绝跨类型依赖、断链和循环', () => {
+void test('明确选择路径，拒绝跨类型依赖、断链和循环', () => {
   const a = api('a', '/a');
   const b = builder.ui_case('b', '确认订单', { start_url: '/b', actions: [], assertions: [] }, {});
   const c = api('c', '/c', { depends_on: ['b'] });
@@ -136,7 +136,7 @@ test('明确选择路径，拒绝跨类型依赖、断链和循环', () => {
   assert.throws(() => plan('api'), /循环/);
 });
 
-test('长任务等到本轮结束，旧回复不通过，取消立即终止', async () => {
+void test('长任务等到本轮结束，旧回复不通过，取消立即终止', async () => {
   let t = 0;
   const baseline = makeSnapshot({ count: 1, id: 'old' });
   const options = {
@@ -159,7 +159,7 @@ test('长任务等到本轮结束，旧回复不通过，取消立即终止', as
   assert.throws(() => validate({ start_url: '/', assertions: [{ assertion: 'reply_contains', expected: 'ok' }] }), /起点/);
 });
 
-test('Chromium 中每轮只断言最新回复，仪表盘可配置混合回放和账号池', browserTest, () => withTempWorkspace(async root => {
+void test('Chromium 中每轮只断言最新回复，仪表盘可配置混合回放和账号池', browserTest, () => withTempWorkspace(async root => {
   const server = await startTestServer(root);
   assert.ok(sharedBrowser);
   const context = await sharedBrowser.newContext();
@@ -191,7 +191,7 @@ test('Chromium 中每轮只断言最新回复，仪表盘可配置混合回放�
   }
 }));
 
-test('同一批次的独立账号可同时领取，环境与账号变量分别冻结', () => withTempWorkspace(async root => {
+void test('同一批次的独立账号可同时领取，环境与账号变量分别冻结', () => withTempWorkspace(async root => {
   const c1 = api('TC-API-001', '/a/{{buyer}}');
   const c2 = api('TC-API-002', '/b/{{buyer}}');
   const cases = [c1, c2];
@@ -216,7 +216,7 @@ test('同一批次的独立账号可同时领取，环境与账号变量分别�
   assert.ok(!db.claimRun(third.id, process.pid, 3, third.id));
 }));
 
-test('真实 API → UI → API 传递变量和双向 Cookie，失败时不走后续页面', browserTest, () => withTempWorkspace(async root => {
+void test('真实 API → UI → API 传递变量和双向 Cookie，失败时不走后续页面', browserTest, () => withTempWorkspace(async root => {
   const seen: string[] = [];
   let fail = false;
   const { server } = await startHttpServer((req, res) => {
@@ -261,7 +261,7 @@ test('真实 API → UI → API 传递变量和双向 Cookie，失败时不走�
   } finally { await closeHttpServer(server); }
 }));
 
-test('同项目不同任务隔离，相同清单保留进度，同名不同预期不自动关联', () => withTempWorkspace(() => {
+void test('同项目不同任务隔离，相同清单保留进度，同名不同预期不自动关联', () => withTempWorkspace(() => {
   const key = scope.taskKey(project, 'host', 'first');
   const items = ['通过','不通过'].map(expected => ({ title: '校验订单', expected }));
   scope.setScope(key, items);
@@ -276,7 +276,7 @@ test('同项目不同任务隔离，相同清单保留进度，同名不同预�
   assert.ok(!updatedSecond.items[0].done);
 }));
 
-test('私有 Jev 测试服务只选可用站内入口，录制步骤能在无模型时执行', browserTest, async () => {
+void test('私有 Jev 测试服务只选可用站内入口，录制步骤能在无模型时执行', browserTest, async () => {
   const requests: Array<Record<string, unknown>> = [];
   const { server, url: base } = await startHttpServer(async (req, res) => {
     if (req.url === '/decide') {
@@ -342,7 +342,7 @@ test('私有 Jev 测试服务只选可用站内入口，录制步骤能在无模
   }
 });
 
-test('两个账号的接口请求真实重叠且使用各自输入', () => withTempWorkspace(async root => {
+void test('两个账号的接口请求真实重叠且使用各自输入', () => withTempWorkspace(async root => {
   const seen: string[] = [];
   let active = 0;
   let peak = 0;
@@ -385,7 +385,7 @@ test('两个账号的接口请求真实重叠且使用各自输入', () => withT
   }
 }));
 
-test('仪表盘提交 API 路径，项目报告保留此次执行结果', () => withTempWorkspace(async root => {
+void test('仪表盘提交 API 路径，项目报告保留此次执行结果', () => withTempWorkspace(async root => {
   const dashboard = await startTestServer(root);
   try {
     const c = api('TC-API-001', '/api/settings', { module: '订单' });
@@ -409,7 +409,7 @@ test('仪表盘提交 API 路径，项目报告保留此次执行结果', () => 
   } finally { await dashboard.close(); }
 }));
 
-test('完整 UI 用例回放两次发送、两次本轮断言，无起点的旧等待不再放行', browserTest, () => withTempWorkspace(async root => {
+void test('完整 UI 用例回放两次发送、两次本轮断言，无起点的旧等待不再放行', browserTest, () => withTempWorkspace(async root => {
   assert.throws(() => validate({ start_url: '/', actions: [{ action: 'wait_ai_idle' }] }), /起点/);
   const { server } = await startHttpServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'text/html; charset=UTF-8' });
@@ -445,7 +445,7 @@ test('完整 UI 用例回放两次发送、两次本轮断言，无起点的旧�
   } finally { await closeHttpServer(server); }
 }));
 
-test('导航已提交但正文尚未到达时快照等待首个主体', browserTest, async () => {
+void test('导航已提交但正文尚未到达时快照等待首个主体', browserTest, async () => {
   const { server: site } = await startHttpServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'text/html' });
     res.write('<!doctype html><html><head><title>Opening</title>');
@@ -465,7 +465,7 @@ test('导航已提交但正文尚未到达时快照等待首个主体', browserT
   }
 });
 
-test('默认快照可读取 frameset，指定选择器仍限定在原区域', browserTest, async () => {
+void test('默认快照可读取 frameset，指定选择器仍限定在原区域', browserTest, async () => {
   assert.ok(sharedBrowser);
   const context = await sharedBrowser.newContext();
   try {
@@ -486,7 +486,7 @@ test('默认快照可读取 frameset，指定选择器仍限定在原区域', br
   }
 });
 
-test('快照处理加载提示并保留原文，不替用户选择确认框', browserTest, async () => {
+void test('快照处理加载提示并保留原文，不替用户选择确认框', browserTest, async () => {
   const srv = await getSharedRawServer();
   const { server: site, url: rawSiteUrl } = await startHttpServer((req, res) => {
     res.setHeader('content-type', 'text/html');
@@ -515,7 +515,7 @@ test('快照处理加载提示并保留原文，不替用户选择确认框', br
   }
 });
 
-test('已持久化的大型设计可完整投影，外部清单仍需按批次提交', () => withTempWorkspace(root => {
+void test('已持久化的大型设计可完整投影，外部清单仍需按批次提交', () => withTempWorkspace(root => {
   const cases = Array.from({ length: 2023 }, (_, i) => ({ title: '操作 ' + i, case_id: 'TC-' + i }));
   assert.throws(() => scope.setScope('external-list', cases, { root }), /清单最多/);
   const options = { source: 'design', append: true, syncLifecycle: false, root };
@@ -527,7 +527,7 @@ test('已持久化的大型设计可完整投影，外部清单仍需按批次�
   assert.equal(result.items.at(-1)?.case_id, 'TC-2022');
 }));
 
-test('generic 同名提示按快照引用定位到指定元素，不误读相邻提示', browserTest, async () => {
+void test('generic 同名提示按快照引用定位到指定元素，不误读相邻提示', browserTest, async () => {
   const srv = await getSharedRawServer();
   const { server: site, url: rawSiteUrl } = await startHttpServer((_req, res) => {
     res.setHeader('content-type', 'text/html');
@@ -555,7 +555,7 @@ test('generic 同名提示按快照引用定位到指定元素，不误读相邻
   }
 });
 
-test('拖拽保留两端定位，冷启后校验落点，重复目标拒绝拖动', browserTest, () => withTempWorkspace(async root => {
+void test('拖拽保留两端定位，冷启后校验落点，重复目标拒绝拖动', browserTest, () => withTempWorkspace(async root => {
   const draft = await import('../../skills/autoskill/app/autoskill/browser-draft.mts');
   assert.ok(sharedBrowser);
   const context = await sharedBrowser.newContext();
@@ -590,7 +590,7 @@ test('拖拽保留两端定位，冷启后校验落点，重复目标拒绝拖�
   }
 }));
 
-test('异步目录先出现空容器时等待显式链接，不能重复点击', browserTest, async () => {
+void test('异步目录先出现空容器时等待显式链接，不能重复点击', browserTest, async () => {
   const srv = await getSharedRawServer();
   const { server: site } = await startHttpServer((_req, res) => {
     res.setHeader('content-type', 'text/html');
@@ -621,7 +621,7 @@ test('异步目录先出现空容器时等待显式链接，不能重复点击',
   }
 });
 
-test('显式 CSS 混入 Playwright nth 时在操作前返回定位建议', async () => {
+void test('显式 CSS 混入 Playwright nth 时在操作前返回定位建议', async () => {
   const { resolveTarget } = await import('../../skills/autoskill/app/autoskill/recorder/session.mts');
   await assert.rejects(
     resolveTarget({ project_id: '', steps: [], refs: {} }, 'css=input[type=checkbox] >> nth=0', true, { browserSession: 'no-page' }),

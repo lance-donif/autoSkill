@@ -21,8 +21,8 @@ function withTempWorkspace<T>(fn: (root: string) => T): T {
   }
 }
 
-describe('recorder/session.mjs: live reuse guard, HTTP->HTTPS upgrade & WAN waitReady', () => {
-  it('never reuses live browser when stateFile must be applied or live page has password input', () => {
+void describe('recorder/session.mjs: live reuse guard, HTTP->HTTPS upgrade & WAN waitReady', () => {
+  void it('never reuses live browser when stateFile must be applied or live page has password input', () => {
     const rec = { project_id: '', steps: [], refs: {}, as_login: false, setup_cases: [] };
     assert.equal(session.shouldReuseLiveBrowser(rec, '/tmp/state.json'), false);
     assert.equal(session.shouldReuseLiveBrowser(rec, null, { url: 'https://admin.example.test/login', state: 'ready', password: true }), false);
@@ -31,14 +31,14 @@ describe('recorder/session.mjs: live reuse guard, HTTP->HTTPS upgrade & WAN wait
     assert.equal(session.shouldReuseLiveBrowser(rec, null, { url: 'https://admin.example.test/dashboard', state: 'ready', password: false }), true);
   });
 
-  it('supports HTTP->HTTPS upgrade in sameOriginOrHttpsUpgrade and relative()', () => {
+  void it('supports HTTP->HTTPS upgrade in sameOriginOrHttpsUpgrade and relative()', () => {
     assert.equal(session.sameOriginOrHttpsUpgrade('https://admin.example.test/admin/home', 'http://admin.example.test'), true);
     assert.equal(session.sameOriginOrHttpsUpgrade('https://other.example.test/admin/home', 'http://admin.example.test'), false);
     assert.equal(session.relative('https://admin.example.test/admin/home?tab=1', 'http://admin.example.test'), '/admin/home?tab=1');
     assert.equal(session.relative('https://other.example.test/admin/home', 'http://admin.example.test'), 'https://other.example.test/admin/home');
   });
 
-  it('settles waitReady after interactive quiet window instead of spinning 90s for complete', async () => {
+  void it('settles waitReady after interactive quiet window instead of spinning 90s for complete', async () => {
     let calls = 0;
     const page = await session.waitReady(90, '', {
       getState: () => {
@@ -55,8 +55,8 @@ describe('recorder/session.mjs: live reuse guard, HTTP->HTTPS upgrade & WAN wait
   });
 });
 
-describe('recorder/compile.mjs: recording-observation poisoning & self-contained prefix compilation', () => {
-  it('computes recording_result.status from surviving/final effective assertions rather than superseded exploratory failures', () => {
+void describe('recorder/compile.mjs: recording-observation poisoning & self-contained prefix compilation', () => {
+  void it('computes recording_result.status from surviving/final effective assertions rather than superseded exploratory failures', () => {
     withTempWorkspace((root: string) => {
       const proj = projects.create('compile-obs-demo', 'https://admin.example.test', 'web', null, root);
       const prevCwd = process.cwd();
@@ -123,8 +123,8 @@ describe('recorder/compile.mjs: recording-observation poisoning & self-contained
   });
 });
 
-describe('replay/ui.mjs: async post-enter modal dismissal, WAN locator_healed guard & KB runtime auto-apply', () => {
-  it('polls asynchronously for post-enter modals in dismissPostEnterActions', async () => {
+void describe('replay/ui.mjs: async post-enter modal dismissal, WAN locator_healed guard & KB runtime auto-apply', () => {
+  void it('polls asynchronously for post-enter modals in dismissPostEnterActions', async () => {
     let checks = 0;
     let clicked = 0;
     const driver = {
@@ -147,7 +147,7 @@ describe('replay/ui.mjs: async post-enter modal dismissal, WAN locator_healed gu
     assert.ok(checks >= 3);
   });
 
-  it('does not emit false locator_healed when candidates[0] also matches after WAN latency', async () => {
+  void it('does not emit false locator_healed when candidates[0] also matches after WAN latency', async () => {
     let primaryCalls = 0;
     const driver = {
       count: (loc: { by?: string }) => {
@@ -174,7 +174,7 @@ describe('replay/ui.mjs: async post-enter modal dismissal, WAN locator_healed gu
     assert.equal(chosen.by, 'testid');
   });
 
-  it('auto-applies KB modal_dismiss rule on TARGET_OCCLUDED, retries once, and logs kb_applied', async () => {
+  void it('auto-applies KB modal_dismiss rule on TARGET_OCCLUDED, retries once, and logs kb_applied', async () => {
     let overlayVisible = true;
     let targetClicks = 0;
     let dismissClicks = 0;
@@ -255,7 +255,7 @@ describe('replay/ui.mjs: async post-enter modal dismissal, WAN locator_healed gu
     });
   });
 
-  it('does NOT auto-dismiss an overlay whose text mismatches the registered KB title (regression guard)', async () => {
+  void it('does NOT auto-dismiss an overlay whose text mismatches the registered KB title (regression guard)', async () => {
     let overlayVisible = true;
     let dismissClicks = 0;
     const driver = {
@@ -319,7 +319,7 @@ describe('replay/ui.mjs: async post-enter modal dismissal, WAN locator_healed gu
     assert.notEqual(outcome.status, 'Pass');
   });
 
-  it('prefers registered visible KB frame_map during frame_enter', async () => {
+  void it('prefers registered visible KB frame_map during frame_enter', async () => {
     let enteredLocator: unknown = null;
     const driver = {
       url: async () => 'https://admin.example.test/admin/index',
@@ -357,8 +357,8 @@ describe('replay/ui.mjs: async post-enter modal dismissal, WAN locator_healed gu
   });
 });
 
-describe('runner.mjs: HTTP->HTTPS sameUrl, login redirect detection, heal race guard, parallel auth & prefix grouping', () => {
-  it('matches HTTP->HTTPS upgrades in sameUrl and detects common login redirects', () => {
+void describe('runner.mjs: HTTP->HTTPS sameUrl, login redirect detection, heal race guard, parallel auth & prefix grouping', () => {
+  void it('matches HTTP->HTTPS upgrades in sameUrl and detects common login redirects', () => {
     assert.equal(runner.sameUrl('http://admin.example.test/admin', 'https://admin.example.test/admin/'), true);
     assert.equal(runner.sameUrl('https://admin.example.test/admin', 'https://other.example.test/admin'), false);
 
@@ -368,7 +368,7 @@ describe('runner.mjs: HTTP->HTTPS sameUrl, login redirect detection, heal race g
     assert.equal(runner.isRedirectedToLoginUrl('https://admin.example.test/admin/goods', loginCase, targetCase), false);
   });
 
-  it('blocks in-place locator-heal promotion during candidate verification or for prerequisite rows', () => {
+  void it('blocks in-place locator-heal promotion during candidate verification or for prerequisite rows', () => {
     assert.equal(runner.shouldPromoteHealedLocator({ id: 'r1', project_id: 'p1', engine: 'playwright', status: 'Pass', trigger: 'candidate' }), false);
     assert.equal(runner.shouldPromoteHealedLocator({ id: 'r1', project_id: 'p1', engine: 'playwright', status: 'Pass', trigger: 'login' }), false);
     assert.equal(runner.shouldPromoteHealedLocator({ id: 'r1', project_id: 'p1', engine: 'playwright', status: 'Pass', trigger: 'manual', publication: { complete: false } }), false);
@@ -376,7 +376,7 @@ describe('runner.mjs: HTTP->HTTPS sameUrl, login redirect detection, heal race g
     assert.equal(runner.shouldPromoteHealedLocator({ id: 'r1', project_id: 'p1', engine: 'playwright', status: 'Pass', trigger: 'manual' }, { prerequisite: 0 }), true);
   });
 
-  it('unlocks parallel replay for read-only logged-in cases depending only on auth.ui_case and groups matching nav prefixes', () => {
+  void it('unlocks parallel replay for read-only logged-in cases depending only on auth.ui_case and groups matching nav prefixes', () => {
     const baseSession = {
       mixed: false,
       run: { engine: 'playwright', headed: false },
@@ -424,8 +424,8 @@ describe('runner.mjs: HTTP->HTTPS sameUrl, login redirect detection, heal race g
   });
 });
 
-describe('candidate-publication.mjs: session reuse forceLogin, non-poisoned Flaky verdict & KB distillation', () => {
-  it('skips redundant forceLogin when auth.ui_case is already active, but keeps forceLogin when verifying auth.ui_case', () => {
+void describe('candidate-publication.mjs: session reuse forceLogin, non-poisoned Flaky verdict & KB distillation', () => {
+  void it('skips redundant forceLogin when auth.ui_case is already active, but keeps forceLogin when verifying auth.ui_case', () => {
     withTempWorkspace((root: string) => {
       const proj = projects.create('pub-login-reuse', 'https://admin.example.test', 'web', null, root);
       const projId = String(proj.id);
@@ -467,7 +467,7 @@ describe('candidate-publication.mjs: session reuse forceLogin, non-poisoned Flak
     });
   });
 
-  it('does not mark candidate Flaky when cold-start replay passes 100% despite exploratory recording failure', () => {
+  void it('does not mark candidate Flaky when cold-start replay passes 100% despite exploratory recording failure', () => {
     const cand = {
       id: 'TC-UI-018',
       kind: 'ui',
@@ -495,7 +495,7 @@ describe('candidate-publication.mjs: session reuse forceLogin, non-poisoned Flak
     assert.equal(failReport.grade, candidatePublication.STABILITY_GRADES.BROKEN);
   });
 
-  it('distills login flow, nav prefix, and failure quirks into knowledgeSync on completion', () => {
+  void it('distills login flow, nav prefix, and failure quirks into knowledgeSync on completion', () => {
     const calls: {
       login: Array<Record<string, unknown>>;
       prefix: Array<Record<string, unknown>>;
@@ -566,7 +566,7 @@ describe('candidate-publication.mjs: session reuse forceLogin, non-poisoned Flak
     assert.equal(calls.quirk[0]?.overlaySelector, 'div.mock-shade');
   });
 
-  it('deduplicates and flushes deferred plan sync folders at batch end', async () => {
+  void it('deduplicates and flushes deferred plan sync folders at batch end', async () => {
     const synced: Array<{ runId?: string }> = [];
     const mockPlan = {
       sync: (opts: { runId?: string }) => synced.push(opts),
@@ -587,8 +587,8 @@ describe('candidate-publication.mjs: session reuse forceLogin, non-poisoned Flak
   });
 });
 
-describe('browser-draft.mjs: pre-freeze modal dismissal & reusable route prefix preservation', () => {
-  it('allows dismissing notice/announcement modals pre-freeze while still blocking formal business writes', () => {
+void describe('browser-draft.mjs: pre-freeze modal dismissal & reusable route prefix preservation', () => {
+  void it('allows dismissing notice/announcement modals pre-freeze while still blocking formal business writes', () => {
     withTempWorkspace((root: string) => {
       const proj = projects.create('modal-gate-demo', 'https://admin.example.test', 'web', null, root);
       const projId = String(proj.id);
@@ -624,7 +624,7 @@ describe('browser-draft.mjs: pre-freeze modal dismissal & reusable route prefix 
     });
   });
 
-  it('preserves reusable path and entry prefixes across same-origin --plan switches and exposes prefix helpers', () => {
+  void it('preserves reusable path and entry prefixes across same-origin --plan switches and exposes prefix helpers', () => {
     withTempWorkspace((root: string) => {
       const sess = 'sess-prefix';
       browserDraft.recordRawStep(sess, ['open', 'https://admin.example.test/admin/index'], { root });

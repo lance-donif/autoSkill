@@ -27,7 +27,7 @@ const TITLE_LEXICON: Readonly<Record<ActionKind, readonly string[]>> = {
   toggle: ['状态切换', '开关启停', '页签切换'],
 };
 
-describe('Layer 2 PBT — CRUD lifecycle bundle detector exact equivalence invariant', () => {
+void describe('Layer 2 PBT — CRUD lifecycle bundle detector exact equivalence invariant', () => {
   propTest(
     'isBlocked <=> (stepCount >= 3 && hasCreate && hasUpdate && hasDelete) across randomized action sequences and titles',
     property(
@@ -133,8 +133,8 @@ const CANCEL_OR_PREVIEW_POOL = [
   { title: '仅预览新增弹窗表单字段', steps: ['1. 点击【新增】', '2. 查看字段'], expected: ['1. 弹窗打开并显示表单项', '2. 显示必填星号'] },
 ] as const;
 
-describe('Layer 2 Backtest & PBT — write-feature semantic guards (WRITE_FEATURE_ENUM_DOWNGRADE & PSEUDO_POSITIVE_WRITE_SCENARIO)', () => {
-  test('isomorphic likeshop 17-feature backtest: blocks F04/F05/F14 exactly with 0 false positives on the other 14 features', () => {
+void describe('Layer 2 Backtest & PBT — write-feature semantic guards (WRITE_FEATURE_ENUM_DOWNGRADE & PSEUDO_POSITIVE_WRITE_SCENARIO)', () => {
+  void test('isomorphic likeshop 17-feature backtest: blocks F04/F05/F14 exactly with 0 false positives on the other 14 features', () => {
     const design = {
       features: [
         { id: 'F01', name: '商品状态Tab切换', module: '商品管理', kind: 'enum', controls: ['销售中商品', '仓库中商品'], scenarios: [{ id: 'S01', type: '选项', option: '销售中商品', name: '切销售中' }, { id: 'S02', type: '选项', option: '仓库中商品', name: '切仓库中' }] },

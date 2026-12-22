@@ -1,4 +1,5 @@
 // Regression impact analysis, invalidation detection, scheduling, and regression hint attachment.
+import { textOrEmpty } from '../core/text.mts';
 import * as candidatePublication from '../candidate-publication.mts';
 import * as inventoryMod from '../inventory/index.mts';
 import * as knowledgeMod from '../knowledge.mts';
@@ -67,7 +68,7 @@ function loadRegressionHintsForPrepare(
       }
     }
     for (const item of queue) {
-      const matched = hintByCase.get(String(item.case_id ?? ''));
+      const matched = hintByCase.get(textOrEmpty(item.case_id));
       if (matched) {
         item.regression_hint = {
           key: matched.key,
@@ -119,12 +120,12 @@ export function handleRegressionPrepare(projectId: string, body: unknown = {}): 
   const executions = [
     ...rawExecutions,
     ...defectCandidates
-      .filter((c) => !execIds.has(String(c.id ?? '')))
+      .filter((c) => !execIds.has(textOrEmpty(c.id)))
       .map((c) => {
         const ext = asRecord(c.extensions);
         const dev = asRecord(ext.requirement_deviation);
         return {
-          case_id: String(c.id ?? ''),
+          case_id: textOrEmpty(c.id),
           status: 'Fail',
           reason: dev.flagged === true ? 'requirement_deviation' : 'recorded_defect',
         };

@@ -2,6 +2,7 @@
 // Eliminates false positives on unscripted static forms, dead accessibility fixtures,
 // single-link pages, <dialog> HTML elements without window.alert/confirm/prompt, and empty iframes.
 
+import { textOrEmpty } from '../core/text.mts';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -15,7 +16,7 @@ interface CheerioSelection {
 }
 
 interface CheerioRoot {
-  (selectorOrEl: string | unknown): CheerioSelection;
+  (selectorOrEl: unknown): CheerioSelection;
 }
 
 interface CheerioModule {
@@ -117,7 +118,7 @@ const DYNAMIC_DOM_RE = /\b(?:createElement|appendChild|insertBefore|innerHTML|st
 const SHADOW_DOM_RE = /\battachShadow\s*\(/i;
 
 function cleanStr(value: unknown): string {
-  return String(value ?? '').replace(/\s+/g, ' ').trim();
+  return textOrEmpty(value).replace(/\s+/g, ' ').trim();
 }
 
 function isHiddenStyle(styleText: unknown): boolean {

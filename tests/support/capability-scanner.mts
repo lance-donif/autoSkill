@@ -610,7 +610,9 @@ function scanCliLayer(resolvedRoot: string, appBundle: AppBundle) {
       for (const [names, meta] of rule.options ?? []) {
         const projected = projectCliOptionEntry(names, meta);
         if (projected.isFlag) options.push(projected.entry);
-        else positionals.push(projected.entry);
+        else {
+          positionals.push(projected.entry);
+        }
       }
       return {
         name: rule.name,

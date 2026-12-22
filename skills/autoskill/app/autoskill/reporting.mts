@@ -1,4 +1,5 @@
 // Excel workbook and Markdown summary for a project: its cases and what the latest replay of each showed.
+import { textOrEmpty } from './core/text.mts';
 import { existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import * as candidatePublication from './candidate-publication-core.mts';
@@ -336,7 +337,7 @@ function readRegisteredPlanStatus(projectId: string, root: string): { unexecuted
   return null;
 }
 
-function honestVerdictLabel(verdict: ScopeVerdict | string): string {
+function honestVerdictLabel(verdict: string): string {
   if (verdict === 'complete_pass') return '完整覆盖且已执行用例全部通过';
   if (verdict === 'complete_with_failures') return '已执行登记范围内的全部场景（存在失败缺陷，未全部通过）';
   if (verdict === 'blocked') return '存在阻塞项，尚未完成完整覆盖';
@@ -525,11 +526,11 @@ export function summarizeSnapshotOutcome(snapshot: taskReportData.ReportSnapshot
   const foundIssues = taskBugs.issues(snapshot as unknown as Parameters<typeof taskBugs.issues>[0]);
   const deviationIds = foundIssues
     .filter((issue) => !issue.resolved && issue.is_deviation)
-    .map((issue) => String(issue.case_id ?? ''))
+    .map((issue) => textOrEmpty(issue.case_id))
     .filter(Boolean);
   const productBugIds = foundIssues
     .filter((issue) => !issue.is_deviation && issue.is_product_bug)
-    .map((issue) => String(issue.case_id ?? ''))
+    .map((issue) => textOrEmpty(issue.case_id))
     .filter(Boolean);
   const deferredSet = new Set<string>();
   for (const item of snapshot.cases || []) {
@@ -542,10 +543,10 @@ export function summarizeSnapshotOutcome(snapshot: taskReportData.ReportSnapshot
   const needsFix = foundIssues
     .filter((issue) => {
       if (issue.resolved || issue.is_deviation || issue.is_product_bug) return false;
-      const cid = String(issue.case_id ?? '');
+      const cid = textOrEmpty(issue.case_id);
       return !deviationSet.has(cid) && !productBugSet.has(cid) && !deferredSet.has(cid);
     })
-    .map((issue) => String(issue.case_id ?? ''))
+    .map((issue) => textOrEmpty(issue.case_id))
     .filter(Boolean);
   return {
     total: stats.total,
@@ -675,8 +676,8 @@ function buildInternal(
   const reconcile = isRecord(snapSources?.reconcile) ? snapSources.reconcile : null;
   for (const rawConflict of Array.isArray(reconcile?.conflicts) ? reconcile.conflicts : []) {
     if (!isRecord(rawConflict)) continue;
-    const fieldId = String(rawConflict.field ?? rawConflict.id ?? '').trim();
-    const property = String(rawConflict.property ?? '').trim();
+    const fieldId = textOrEmpty(rawConflict.field ?? rawConflict.id).trim();
+    const property = textOrEmpty(rawConflict.property).trim();
     const valuesRec = isRecord(rawConflict.values) ? rawConflict.values : null;
     const reqVal = valuesRec && valuesRec.requirement !== undefined && valuesRec.requirement !== null
       ? String(valuesRec.requirement)
@@ -686,7 +687,7 @@ function buildInternal(
         .filter(([src, val]) => src !== 'requirement' && val !== undefined && val !== null)
         .map(([src, val]) => `${src}=${String(val)}`)
       : [];
-    const message = String(rawConflict.message ?? '').trim();
+    const message = textOrEmpty(rawConflict.message).trim();
     deviationRows.push([
       '',
       fieldId,
@@ -701,10 +702,10 @@ function buildInternal(
     if (!isRecord(rawUnimpl)) continue;
     deviationRows.push([
       '',
-      String(rawUnimpl.id ?? rawUnimpl.req_id ?? ''),
+      textOrEmpty(rawUnimpl.id ?? rawUnimpl.req_id),
       'unimplemented_requirement',
-      String(rawUnimpl.title ?? ''),
-      String(rawUnimpl.reason ?? ''),
+      textOrEmpty(rawUnimpl.title),
+      textOrEmpty(rawUnimpl.reason),
       'source_reconcile',
     ]);
   }
@@ -783,7 +784,7 @@ export function _definition_fields(caseObj: taskReportData.CaseDefinition): Defi
       .filter((step) => isRecord(step) && 'assertion' in step)
       .map((step) => (isRecord(step) && typeof step.name === 'string' ? step.name : ir.describe(step)));
   } else if (kind === 'api') {
-    steps = [`${String(caseObj.method ?? '')} ${String(caseObj.path ?? '')}`];
+    steps = [`${textOrEmpty(caseObj.method)} ${textOrEmpty(caseObj.path)}`];
     checks = [JSON.stringify(caseObj.assertions || {})];
   } else if (kind === 'scenario') {
     const rawSteps = caseObj.steps ?? [];
@@ -794,7 +795,7 @@ export function _definition_fields(caseObj: taskReportData.CaseDefinition): Defi
     checks = Array.isArray(expected) ? expected.map((s) => String(s)) : [String(expected)];
   } else {
     const turns = Array.isArray(caseObj.turns) ? caseObj.turns : [];
-    steps = turns.map((turn) => (isRecord(turn) ? String(turn.question ?? '') : ''));
+    steps = turns.map((turn) => (isRecord(turn) ? textOrEmpty(turn.question) : ''));
     checks = [JSON.stringify(caseObj.assertions || [])];
   }
   const kindLabels: Record<string, string> = { ui: '页面', api: '接口', native: '原生/对话', scenario: '设计场景' };
@@ -803,7 +804,7 @@ export function _definition_fields(caseObj: taskReportData.CaseDefinition): Defi
     kind: kindLabels[kind] ?? '输入不可用',
     title: String(caseObj.title ?? caseObj.id),
     module: String(caseObj.module ?? ''),
-    priority: String(caseObj.priority ?? ''),
+    priority: textOrEmpty(caseObj.priority),
     depends: projects.dependsOn(caseObj).join('、'),
     steps: steps.map((step, i) => `${i + 1}. ${step}`).join('\n'),
     checks: checks.join('\n'),
@@ -837,7 +838,7 @@ function taskRow(item: taskReportData.ReportCaseItem): TaskCaseRow {
     status,
     status_text: statusText(status),
     reason: reasonParts.join('\n'),
-    engine: String(result.engine ?? ''),
+    engine: textOrEmpty(result.engine),
     ran_at: String(result.started_at ?? ''),
     ms: typeof result.duration_ms === 'number' || typeof result.duration_ms === 'string' ? result.duration_ms : '',
     run_id: item.run_id ?? '',

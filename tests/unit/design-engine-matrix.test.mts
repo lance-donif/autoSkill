@@ -40,8 +40,8 @@ function buildWrappedInventoryEnvelope(overrides: Record<string, unknown> = {}) 
   return { ...base, ...overrides };
 }
 
-describe('Deterministic Design Engine — Constraint Unwrapping & Wrapped/Raw Isomorphism', () => {
-  it('preserves 0 and false while unwrapping unknown/empty wrapped constraints to undefined', () => {
+void describe('Deterministic Design Engine — Constraint Unwrapping & Wrapped/Raw Isomorphism', () => {
+  void it('preserves 0 and false while unwrapping unknown/empty wrapped constraints to undefined', () => {
     assert.equal(designEngine.unwrapConstraint({ value: 0, source: 'dom' }).value, 0);
     assert.equal(designEngine.unwrapConstraint({ value: false, source: 'dom' }).value, false);
     assert.equal(designEngine.unwrapConstraint({ value: 'unknown', source: 'dom' }).value, undefined);
@@ -70,7 +70,7 @@ describe('Deterministic Design Engine — Constraint Unwrapping & Wrapped/Raw Is
     assert.equal(designEngine.detectControlDesignKind(wrappedNumber), 'number');
   });
 
-  it('produces 100% identical scenarios and summary_hash for stock 0..999 across wrapped and raw forms with all 11 exact values', () => {
+  void it('produces 100% identical scenarios and summary_hash for stock 0..999 across wrapped and raw forms with all 11 exact values', () => {
     const rawStock = {
       feature_id: 'PRODUCT.STOCK',
       label: '库存数量',
@@ -118,8 +118,8 @@ describe('Deterministic Design Engine — Constraint Unwrapping & Wrapped/Raw Is
   });
 });
 
-describe('Deterministic Design Engine — Full 12 Control & Mechanism Matrix', () => {
-  it('1. textbox: covers valid value, required/optional empty, pure whitespace, known length bounds, unknown_bound guard, and format checks', () => {
+void describe('Deterministic Design Engine — Full 12 Control & Mechanism Matrix', () => {
+  void it('1. textbox: covers valid value, required/optional empty, pure whitespace, known length bounds, unknown_bound guard, and format checks', () => {
     const constrainedText = {
       feature_id: 'USER.NICKNAME',
       label: '昵称',
@@ -172,7 +172,7 @@ describe('Deterministic Design Engine — Full 12 Control & Mechanism Matrix', (
     assert.ok(fmtKeys.has('valid_tel') && fmtKeys.has('invalid_tel_format'));
   });
 
-  it('2 & 3. number with unknown max and date / datetime-local / date-range order validation', () => {
+  void it('2 & 3. number with unknown max and date / datetime-local / date-range order validation', () => {
     const openMaxNum = {
       feature_id: 'ORDER.AMOUNT',
       label: '金额',
@@ -222,7 +222,7 @@ describe('Deterministic Design Engine — Full 12 Control & Mechanism Matrix', (
     assert.ok(extractSingleValues(dtRes.scenarios).includes('2026-06-06T18:00'));
   });
 
-  it('4 & 5. enum (select/radio/combobox) and switch/checkbox (idempotent repeat & persisted reload)', () => {
+  void it('4 & 5. enum (select/radio/combobox) and switch/checkbox (idempotent repeat & persisted reload)', () => {
     const enumCtrl = {
       feature_id: 'PRODUCT.STATUS',
       label: '商品状态',
@@ -268,7 +268,7 @@ describe('Deterministic Design Engine — Full 12 Control & Mechanism Matrix', (
     assert.match(persistedSc.expected, /persisted/i);
   });
 
-  it('6, 7, 8 & 9. search, filter (linked with Pairwise), sort, and pagination mechanisms', () => {
+  void it('6, 7, 8 & 9. search, filter (linked with Pairwise), sort, and pagination mechanisms', () => {
     const listControls = [
       {
         feature_id: 'ORDER.SEARCH',
@@ -310,7 +310,7 @@ describe('Deterministic Design Engine — Full 12 Control & Mechanism Matrix', (
     assert.ok(keys.has('page_out_of_range_low') && keys.has('page_out_of_range_high'));
   });
 
-  it('10. file upload: respects known accept/maxSize and never fabricates MB limits when unknown', () => {
+  void it('10. file upload: respects known accept/maxSize and never fabricates MB limits when unknown', () => {
     const unknownSizeFile = {
       feature_id: 'DOC.ATTACHMENT',
       label: '上传附件',
@@ -342,7 +342,7 @@ describe('Deterministic Design Engine — Full 12 Control & Mechanism Matrix', (
     assert.equal(maxPlusSc.expect_outcome, 'reject');
   });
 
-  it('11 & 12. state_transition (valid/forbidden/repeat) and permission (known roles only, zero fabrication when unknown)', () => {
+  void it('11 & 12. state_transition (valid/forbidden/repeat) and permission (known roles only, zero fabrication when unknown)', () => {
     const orderStateGraph = {
       feature_id: 'ORDER.LIFECYCLE',
       initial_state: 'pending',
@@ -389,8 +389,8 @@ describe('Deterministic Design Engine — Full 12 Control & Mechanism Matrix', (
   });
 });
 
-describe('Deterministic Design Engine — Validator Contract, Pairwise 100% Verification, Stability & Incremental Dedup', () => {
-  it('aligns validator.ok and validator.valid identically across passing and failing designs', () => {
+void describe('Deterministic Design Engine — Validator Contract, Pairwise 100% Verification, Stability & Incremental Dedup', () => {
+  void it('aligns validator.ok and validator.valid identically across passing and failing designs', () => {
     const ctrl = { feature_id: 'ITEM.QTY', label: '数量', input_type: 'number', constraints: { min: 1, max: 10, required: true } };
     const good = designEngine.generateDeterministicScenarios([ctrl]);
     assert.equal(good.validation.ok, true);
@@ -413,7 +413,7 @@ describe('Deterministic Design Engine — Validator Contract, Pairwise 100% Veri
     assert.equal(badValidation.ok, badValidation.valid);
   });
 
-  it('verifies 100% 2-way pair coverage and preserves criticalRules in Pairwise generation', () => {
+  void it('verifies 100% 2-way pair coverage and preserves criticalRules in Pairwise generation', () => {
     const parameters = [
       { name: 'tier', values: ['free', 'pro', 'enterprise'] },
       { name: 'region', values: ['cn', 'eu', 'apac'] },
@@ -444,7 +444,7 @@ describe('Deterministic Design Engine — Validator Contract, Pairwise 100% Veri
     assert.equal(critScenario.priority, 'P0');
   });
 
-  it('produces identical scenario_id order and summary_hash under field/array permutations and filters existingCases incrementally', () => {
+  void it('produces identical scenario_id order and summary_hash under field/array permutations and filters existingCases incrementally', () => {
     const ctrlA = {
       feature_id: 'FORM.EMAIL',
       label: '联系邮箱',
@@ -482,7 +482,7 @@ describe('Deterministic Design Engine — Validator Contract, Pairwise 100% Veri
     assert.equal(allCovered.matched_existing.length, run1.scenarios.length);
   });
 
-  it('synchronizes control-playbooks with all 12 control types and wrapped inventory envelopes', () => {
+  void it('synchronizes control-playbooks with all 12 control types and wrapped inventory envelopes', () => {
     assert.equal(Object.keys(CONTROL_PLAYBOOK_MATRIX).length, 12);
     const playbooks = synthesizePlaybooks({
       controls: [
@@ -510,8 +510,8 @@ describe('Deterministic Design Engine — Validator Contract, Pairwise 100% Veri
   });
 });
 
-describe('Inventory <-> Design Cross-Module Contract (SQLite Roundtrip, StateGraph & Dialog Disambiguation)', () => {
-  it('ingests specialized DOM controls, dialog collisions, paired date ranges, and state_graph transitions into SQLite and generates full scenarios', () => {
+void describe('Inventory <-> Design Cross-Module Contract (SQLite Roundtrip, StateGraph & Dialog Disambiguation)', () => {
+  void it('ingests specialized DOM controls, dialog collisions, paired date ranges, and state_graph transitions into SQLite and generates full scenarios', () => {
     const root = mkdtempSync(join(tmpdir(), 'autoskill-design-inv-bridge-'));
     try {
       database.init(root);
@@ -599,7 +599,7 @@ describe('Inventory <-> Design Cross-Module Contract (SQLite Roundtrip, StateGra
   });
 });
 
-it('static content, navigation and actionable controls require different evidence', () => {
+void it('static content, navigation and actionable controls require different evidence', () => {
   const controls = ['heading', 'text', 'link', 'button', 'textbox'].map(role => ({ feature_id: role, role }));
   const { scenarios } = deriveObligations({ inventory: { controls } });
   const types = (id: string) => scenarios.filter(s => s.feature_id === id).map(s => s.scenario_type);
@@ -610,7 +610,7 @@ it('static content, navigation and actionable controls require different evidenc
   assert.deepEqual(types('textbox'), ['正常', '无效']);
 });
 
-it('labels alone cannot turn a navigation link or submit button into a list widget', () => {
+void it('labels alone cannot turn a navigation link or submit button into a list widget', () => {
   const kind = (role: string, label: string) => designEngine.detectControlDesignKind({ feature_id: 'control', role, label });
   assert.equal(kind('link', 'Click here for next page'), null);
   assert.equal(kind('button', 'Search'), null);

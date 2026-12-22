@@ -77,8 +77,8 @@ function collectCodeText(relDir: string, exts = /\.(mts|mjs|js|ts|sh|cmd)$/): st
   return chunks.join('\n');
 }
 
-describe('Blind Skills-vs-Code Parity Audit', () => {
-  it('all SKILL.md and reference docs exist and have no broken relative markdown links', () => {
+void describe('Blind Skills-vs-Code Parity Audit', () => {
+  void it('all SKILL.md and reference docs exist and have no broken relative markdown links', () => {
     const broken: string[] = [];
     for (const rel of ALL_SKILL_DOCS) {
       assert.equal(exists(rel), true, `Missing skill doc: ${rel}`);
@@ -96,7 +96,7 @@ describe('Blind Skills-vs-Code Parity Audit', () => {
     assert.deepEqual(broken, [], `Broken relative links:\n${broken.join('\n')}`);
   });
 
-  it('launcher scripts and test-cases validator script exist with documented flags', () => {
+  void it('launcher scripts and test-cases validator script exist with documented flags', () => {
     assert.equal(exists('skills/autoskill/autoskill'), true);
     assert.equal(exists('skills/autoskill/autoskill.cmd'), true);
     const validator = 'skills/autoskill/references/test-cases/scripts/validate-test-cases.mjs';
@@ -106,7 +106,7 @@ describe('Blind Skills-vs-Code Parity Audit', () => {
     assert.match(src, /'expected-cases'/);
   });
 
-  it('all AUTOSKILL_* environment variables mentioned in skills exist in code', () => {
+  void it('all AUTOSKILL_* environment variables mentioned in skills exist in code', () => {
     const code = `${collectCodeText('skills/autoskill/app/autoskill')}\n${collectCodeText('plugin')}`;
     const codeEnvVars = new Set([...code.matchAll(/\bAUTOSKILL_[A-Z0-9_]+\b/g)].map((m) => m[0]));
     const missing: string[] = [];
@@ -122,7 +122,7 @@ describe('Blind Skills-vs-Code Parity Audit', () => {
     assert.deepEqual(missing, [], `Env vars missing from code:\n${missing.join('\n')}`);
   });
 
-  it('DSH tool read resources, task operations, and browser commands match host-operations.mjs', () => {
+  void it('DSH tool read resources, task operations, and browser commands match host-operations.mjs', () => {
     const lines = readText('skills/autoskill/references/environments-and-accounts.md').split('\n');
     const docReadResources = mustMatch(lines[76], /`[^`]+`.*?`([^`]+)`/, 1, 'environments-and-accounts.md:77').split('|');
     const docTaskOps = mustMatch(lines[77], /`[^`]+`.*?`([^`]+)`/, 1, 'environments-and-accounts.md:78').split('|');
@@ -140,7 +140,7 @@ describe('Blind Skills-vs-Code Parity Audit', () => {
     assert.equal(MODEL_TASK_OPERATIONS.includes('plan.append'), false);
   });
 
-  it('plugin/host-tools.mts declares autoskill_read, autoskill_task, autoskill_browser and SKILL.md payload keys', () => {
+  void it('plugin/host-tools.mts declares autoskill_read, autoskill_task, autoskill_browser and SKILL.md payload keys', () => {
     const src = readText('plugin/host-tools.mts');
     for (const tool of ['autoskill_read', 'autoskill_task', 'autoskill_browser']) {
       assert.match(src, new RegExp(`name:\\s*'${tool}'`));
@@ -173,7 +173,7 @@ describe('Blind Skills-vs-Code Parity Audit', () => {
     }
   });
 
-  it('HTTP API routes cited in skills and host-operations.mts exist in server/*.mts', () => {
+  void it('HTTP API routes cited in skills and host-operations.mts exist in server/*.mts', () => {
     const serverDir = path.join(ROOT, 'skills/autoskill/app/autoskill/server');
     const serverCode = fs
       .readdirSync(serverDir)
@@ -200,7 +200,7 @@ describe('Blind Skills-vs-Code Parity Audit', () => {
     }
   });
 
-  it('environments-and-accounts.md section 5 CLI subcommands exist in cli-options.json', () => {
+  void it('environments-and-accounts.md section 5 CLI subcommands exist in cli-options.json', () => {
     const expectedCommands = [
       'project create',
       'project list',
@@ -278,7 +278,7 @@ describe('Blind Skills-vs-Code Parity Audit', () => {
     assert.deepEqual(missing, [], `Missing CLI commands in cli-options.json: ${missing.join(', ')}`);
   });
 
-  it('assertion kinds in browser-recording.md and flow.md match replay/ir.mjs', () => {
+  void it('assertion kinds in browser-recording.md and flow.md match replay/ir.mjs', () => {
     const brLines = readText('skills/autoskill/references/browser-recording.md').split('\n');
     const cliChecks = mustMatch(brLines[13], /`[^`]+`.*?`([^`]+)`/, 1, 'browser-recording.md:14').split('|');
     const contractChecks = mustMatch(brLines[14], /`([^`]+)`/, 1, 'browser-recording.md:15').split('|');
@@ -293,7 +293,7 @@ describe('Blind Skills-vs-Code Parity Audit', () => {
     }
   });
 
-  it('STAIR knowledge formats, lifecycle phases, parallel bounds, and AI wait defaults match code', () => {
+  void it('STAIR knowledge formats, lifecycle phases, parallel bounds, and AI wait defaults match code', () => {
     const expectedExts = ['.md', '.txt', '.json', '.yaml', '.yml', '.csv', '.xml', '.html'];
     assert.deepEqual(new Set(expectedExts), new Set(INDEXABLE_EXTENSIONS));
 
@@ -324,7 +324,7 @@ describe('Blind Skills-vs-Code Parity Audit', () => {
     assert.match(domDiscoverSrc, /frameDepth\s*>=\s*6/);
   });
 
-  it('environments-and-accounts.md:61 plan write and plan append flags match cli-options.json', () => {
+  void it('environments-and-accounts.md:61 plan write and plan append flags match cli-options.json', () => {
     const envLines = readText('skills/autoskill/references/environments-and-accounts.md').split('\n');
     const line61 = envLines[60];
     for (const cmd of ['plan write', 'plan append'] as const) {
@@ -345,7 +345,7 @@ describe('Blind Skills-vs-Code Parity Audit', () => {
     }
   });
 
-  it('browser-recording.md:35 default browser preference order matches browser-config.mts', () => {
+  void it('browser-recording.md:35 default browser preference order matches browser-config.mts', () => {
     const brLines = readText('skills/autoskill/references/browser-recording.md').split('\n');
     const line35 = brLines[34];
     assert.ok(line35 !== undefined, 'Missing browser-recording.md:35');

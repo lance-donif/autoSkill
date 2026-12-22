@@ -1,4 +1,5 @@
 // Export API cases as a Postman Collection v2.1 plus an Environment.
+import { textOrEmpty } from '../core/text.mts';
 import { randomUUID } from 'node:crypto';
 import { SENSITIVE } from './api.mts';
 import { variable_references } from './ir.mts';
@@ -261,7 +262,7 @@ function buildItem(rawCase: ApiCase, secretsSeen: Set<string>): PostmanItem {
   // In native replay the JSON Schema is literal data, not a set of substitution templates.
   const c = convert({ ...rawCase, assertions: templateAssertions(rawCase.assertions) }, secretsSeen) as ApiCase;
   if (Object.hasOwn(rawCase.assertions, 'schema')) c.assertions.schema = rawCase.assertions.schema;
-  const path = String(convert(c.path ?? '', secretsSeen) ?? '');
+  const path = textOrEmpty(convert(c.path ?? '', secretsSeen));
   const queryFields = fields(c.params ?? {}, secretsSeen, { query: true });
   const query = queryFields.map(({ key, value }) => ({ key: encodeQueryPart(key), value: encodeQueryPart(value) }));
   const encoded = query.map((q) => `${q.key}=${q.value}`).join('&');
@@ -324,7 +325,9 @@ function environmentInputs(
       for (const name of variable_references(value)) {
         if (name === 'base_url' || !Object.hasOwn(variables, name)) continue;
         if (sensitive || SENSITIVE.test(name)) secretsSeen.add(name);
-        else needed.add(name);
+        else {
+          needed.add(name);
+        }
       }
     } else if (value && typeof value === 'object') {
       for (const [key, item] of Object.entries(value)) {

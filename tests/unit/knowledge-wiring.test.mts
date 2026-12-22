@@ -49,7 +49,7 @@ const execFileAsync = promisify(execFile);
 const REPO_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const CLI_ENTRY = join(REPO_ROOT, 'skills/autoskill/app/autoskill/cli.mts');
 
-describe('STAIR knowledge readSection & toc end-to-end wiring (plugin, HTTP, CLI)', () => {
+void describe('STAIR knowledge readSection & toc end-to-end wiring (plugin, HTTP, CLI)', () => {
   let workDir = '';
   let prevWorkspace: string | undefined;
   let server: Server | undefined;
@@ -103,11 +103,13 @@ describe('STAIR knowledge readSection & toc end-to-end wiring (plugin, HTTP, CLI
   after(async () => {
     await closeHttpServer(server);
     if (prevWorkspace === undefined) delete process.env.AUTOSKILL_WORKSPACE;
-    else process.env.AUTOSKILL_WORKSPACE = prevWorkspace;
+    else {
+      process.env.AUTOSKILL_WORKSPACE = prevWorkspace;
+    }
     rmSync(workDir, { recursive: true, force: true });
   });
 
-  it('forwards section_id, heading, and toc in host-operations readRoute and exposes them in host-tools schema', () => {
+  void it('forwards section_id, heading, and toc in host-operations readRoute and exposes them in host-tools schema', () => {
     const binding = { project_id: projectId };
     const tocUrl = readRoute('knowledge', { toc: true, file: 'architecture.md' }, binding);
     assert.equal(tocUrl, `/api/projects/${projectId}/knowledge?file=architecture.md&toc=1`);
@@ -129,7 +131,7 @@ describe('STAIR knowledge readSection & toc end-to-end wiring (plugin, HTTP, CLI
     assert.equal(props.toc?.type, 'boolean');
   });
 
-  it('serves toc, section_id, heading, 404 on missing section, and preserves backward-compatible routes over HTTP', async () => {
+  void it('serves toc, section_id, heading, 404 on missing section, and preserves backward-compatible routes over HTTP', async () => {
     // 1. Project-wide ToC
     const tocAllRes = await fetch(`${baseUrl}/api/projects/${projectId}/knowledge?toc=1`);
     assert.equal(tocAllRes.status, 200);
@@ -203,7 +205,7 @@ describe('STAIR knowledge readSection & toc end-to-end wiring (plugin, HTTP, CLI
     assert.ok(Array.isArray(listBody.knowledge));
   });
 
-  it('supports CLI knowledge toc [file] and knowledge read --section / --heading', async () => {
+  void it('supports CLI knowledge toc [file] and knowledge read --section / --heading', async () => {
     async function runCli<T = Record<string, unknown>>(args: string[]): Promise<T> {
       const { stdout } = await execFileAsync(process.execPath, [CLI_ENTRY, ...args], {
         env: { ...process.env, AUTOSKILL_WORKSPACE: workDir },

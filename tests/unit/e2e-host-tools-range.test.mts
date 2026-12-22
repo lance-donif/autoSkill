@@ -54,7 +54,7 @@ function assertOk(res: ToolCallResult, label: string): ParsedEnvelope {
 }
 
 async function startRangeServer() {
-  const { url: rawUrl, server, close } = await startHttpServer((req: IncomingMessage, res: ServerResponse) => {
+  const { url: rawUrl, server } = await startHttpServer((req: IncomingMessage, res: ServerResponse) => {
     const u = new URL(req.url ?? '/', 'http://127.0.0.1');
     const html = (body: string) => {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -212,9 +212,9 @@ async function startRangeServer() {
   };
 }
 
-describe('Relay Leg 39: local real-Chromium host-tools E2E range gate', () => {
+void describe('Relay Leg 39: local real-Chromium host-tools E2E range gate', () => {
   if (SKIP_REASON) {
-    it.skip(SKIP_REASON, () => {});
+    void it.skip(SKIP_REASON, () => {});
     return;
   }
   let workspace = '';
@@ -327,7 +327,7 @@ describe('Relay Leg 39: local real-Chromium host-tools E2E range gate', () => {
     );
   }
 
-  it('Case 1 (large-iframe.html): compact discover preserves iframe_count >= 1, visible_count >= 4, and child checkboxes', async () => {
+  void it('Case 1 (large-iframe.html): compact discover preserves iframe_count >= 1, visible_count >= 4, and child checkboxes', async () => {
     assert.ok(harness && site);
     assertOk(await harness.call('autoskill_browser', { args: ['open', `${site.baseUrl}/large-iframe.html`] }), 'open large-iframe');
     let summary: Record<string, unknown> = {};
@@ -351,7 +351,7 @@ describe('Relay Leg 39: local real-Chromium host-tools E2E range gate', () => {
     assert.ok(hasChildCheckbox, `expected child iframe checkbox in visible_controls, got sample: ${JSON.stringify(controls.slice(0, 6))}`);
   });
 
-  it('Case 2 (alerts.html): native confirm dismiss, prompt accept, and post-navigation multi-case sequence all succeed without "already closed" error', async () => {
+  void it('Case 2 (alerts.html): native confirm dismiss, prompt accept, and post-navigation multi-case sequence all succeed without "already closed" error', async () => {
     assert.ok(harness && site);
     const alertsUrl = `${site.baseUrl}/alerts.html`;
     await browserCall(['open', alertsUrl], 'open alerts');
@@ -392,7 +392,7 @@ describe('Relay Leg 39: local real-Chromium host-tools E2E range gate', () => {
     await browserCall(['assert', 'contains', 'css=#dialog-result', 'confirm:accepted'], 'assert confirm:accepted');
   });
 
-  it('Case 3 (scrolling-iframe.html): scroll + toggle nested iframe checkbox -> case.submit -> run.start replay passes without state inversion', async () => {
+  void it('Case 3 (scrolling-iframe.html): scroll + toggle nested iframe checkbox -> case.submit -> run.start replay passes without state inversion', async () => {
     assert.ok(harness && site);
     await harness.call('autoskill_browser', { args: ['restart'], project_id: projectId });
     const url = `${site.baseUrl}/scrolling-iframe.html`;
@@ -468,7 +468,7 @@ describe('Relay Leg 39: local real-Chromium host-tools E2E range gate', () => {
     assert.equal(failedCount, 0, `expected replay pass with 0 failures, got ${JSON.stringify(finalRunData)}`);
   });
 
-  it('Case 4 (mouse.html): weak body contains is blocked by submit gate while scoped #drop-zone assertion passes', async () => {
+  void it('Case 4 (mouse.html): weak body contains is blocked by submit gate while scoped #drop-zone assertion passes', async () => {
     assert.ok(harness && site);
     await harness.call('autoskill_browser', { args: ['restart'], project_id: projectId });
     const url = `${site.baseUrl}/mouse.html`;
@@ -534,7 +534,7 @@ describe('Relay Leg 39: local real-Chromium host-tools E2E range gate', () => {
     assert.equal(scopedEnv.request_state, 'completed', `expected scoped drag submit completed, got: ${JSON.stringify(scopedEnv)}`);
   });
 
-  it('Case 5 (autoskill_read run): rendered receipt stays < 4000 B with run_id, status, and compact: true', async () => {
+  void it('Case 5 (autoskill_read run): rendered receipt stays < 4000 B with run_id, status, and compact: true', async () => {
     assert.ok(harness && site);
     assert.ok(lastRunId, 'Case 3 must produce a run_id before Case 5 can inspect it');
     const readRes = await harness.call('autoskill_read', {

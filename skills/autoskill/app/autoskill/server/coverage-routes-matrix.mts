@@ -1016,7 +1016,9 @@ export function buildCoverageChecklist({
         const acc = ensureAcc(route);
         acc.sources.add('entry_ledger');
         if (isExternal || ledgerStatus === 'duplicate') acc.inventory_out_of_scope = true;
-        else acc.inventory_blocked = true;
+        else {
+          acc.inventory_blocked = true;
+        }
       }
     }
     if (Array.isArray(entryLedger.external_links)) {

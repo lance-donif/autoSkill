@@ -6,6 +6,7 @@ const PAYMENT_RE = /(?:pay|payment|checkout|billing|invoice|price|amount|refund|
 const DELETE_RE = /(?:delete|destroy|remove|purge|revoke|drop|archive|删除|销毁|作废|注销)/i;
 const WRITE_RE = /(?:create|update|edit|save|submit|publish|upload|import|enable|disable|创建|新增|编辑|修改|保存|提交|发布|上传)/i;
 
+import { textOrEmpty } from '../core/text.mts';
 import type { DesignPriority, DesignScenario } from './boundary.mts';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -13,7 +14,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function cleanText(value: unknown): string {
-  return String(value ?? '').replace(/\s+/g, ' ').trim();
+  return textOrEmpty(value).replace(/\s+/g, ' ').trim();
 }
 
 function scenarioTextBlob(scenario: Record<string, unknown>, context: Record<string, unknown>): string {

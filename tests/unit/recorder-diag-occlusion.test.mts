@@ -26,7 +26,7 @@ interface DomSnapshotRow {
   occluded_by?: string;
 }
 
-describe('Recorder live diag ring buffer, traffic anomaly retention, fixed-column occlusion & --as-login guard', () => {
+void describe('Recorder live diag ring buffer, traffic anomaly retention, fixed-column occlusion & --as-login guard', () => {
   let server: Server | undefined;
   let baseUrl = '';
   let browser: Browser | undefined;
@@ -132,7 +132,7 @@ describe('Recorder live diag ring buffer, traffic anomaly retention, fixed-colum
     if (server) await closeHttpServer(server);
   });
 
-  it('retains anomalous GET iframe/document responses (0-byte octet-stream & 4xx/5xx) in traffic.mjs while excluding normal HTML', () => {
+  void it('retains anomalous GET iframe/document responses (0-byte octet-stream & 4xx/5xx) in traffic.mjs while excluding normal HTML', () => {
     const normalHtml = {
       _resourceType: 'iframe',
       request: { method: 'GET', url: 'http://127.0.0.1/admin/goods.html', headers: [{ name: 'sec-fetch-dest', value: 'iframe' }] },
@@ -191,7 +191,7 @@ describe('Recorder live diag ring buffer, traffic anomaly retention, fixed-colum
     assert.equal(traffic.selected([http304, http302], 'http://127.0.0.1').length, 0);
   });
 
-  it('captures live responses, anomalies, downloads, console errors, and blank iframes via attachPageDiag/getDiag', async (t) => {
+  void it('captures live responses, anomalies, downloads, console errors, and blank iframes via attachPageDiag/getDiag', async (t) => {
     if (!browser) return t.skip('Chromium disabled in fast mode');
     const context = await browser.newContext({ acceptDownloads: true, viewport: { width: 1280, height: 720 } });
     const page = await context.newPage();
@@ -216,7 +216,7 @@ describe('Recorder live diag ring buffer, traffic anomaly retention, fixed-colum
     await context.close();
   });
 
-  it('tags occluded Layui fixed-column duplicate buttons in DOM_SNAPSHOT_FN while leaving the fixed twin unoccluded', async (t) => {
+  void it('tags occluded Layui fixed-column duplicate buttons in DOM_SNAPSHOT_FN while leaving the fixed twin unoccluded', async (t) => {
     if (!browser) return t.skip('Chromium disabled in fast mode');
     const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
     const page = await context.newPage();
@@ -240,7 +240,7 @@ describe('Recorder live diag ring buffer, traffic anomaly retention, fixed-colum
     await context.close();
   });
 
-  it('emits soft as_login_step_budget_exceeded warning when --as-login reaches >= 12 steps and stays silent otherwise', () => {
+  void it('emits soft as_login_step_budget_exceeded warning when --as-login reaches >= 12 steps and stays silent otherwise', () => {
     const under = { project_id: '', refs: {}, as_login: true, steps: Array.from({ length: AS_LOGIN_STEP_BUDGET - 1 }, () => ({ action: 'click' })) };
     assert.equal(buildAsLoginStepWarning(under), null);
 
@@ -255,7 +255,7 @@ describe('Recorder live diag ring buffer, traffic anomaly retention, fixed-colum
     assert.ok(warn.hint.includes('record stop'));
   });
 
-  it('guards getDiag against active JS dialogs and preserves hash-SPA routes in evaluateDesignBranchQuota', async () => {
+  void it('guards getDiag against active JS dialogs and preserves hash-SPA routes in evaluateDesignBranchQuota', async () => {
     const fakeDialogState = {
       page: { frames: () => [{ url: () => 'http://127.0.0.1/login', name: () => '' }], mainFrame: () => null },
       diag: new WeakMap(),
@@ -272,7 +272,7 @@ describe('Recorder live diag ring buffer, traffic anomaly retention, fixed-colum
     assert.equal(quota.summary.total_pages, 2);
   });
 
-  it('auto-dismisses non-destructive post-login notice modals without touching destructive dialogs or flagging self-occlusion', async (t) => {
+  void it('auto-dismisses non-destructive post-login notice modals without touching destructive dialogs or flagging self-occlusion', async (t) => {
     if (!browser) return t.skip('Chromium disabled in fast mode');
     const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
     const page = await context.newPage();

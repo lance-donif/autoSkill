@@ -8,7 +8,7 @@ const plan = { project: 'store', can_claim_done: true, cases: [{ id: 'TC-001', s
   coverage: { passed: true, measured: true, counts: { features_in_scope: 1, features_covered: 1, scenarios_in_scope: 3, scenarios_covered: 3,
     scenarios_missing_required: 0, controls_observed: 1, controls_attributed: 1, out_of_scope: 0 } } };
 
-test('full testing requires a matching measured scope and no missing or excluded scenarios', () => {
+void test('full testing requires a matching measured scope and no missing or excluded scenarios', () => {
   const assess = (sheet: Parameters<typeof assessScope>[2]) => assessScope('store', [recorded], sheet).complete;
   assert.equal(assess(plan), true);
   for (const sheet of [null, {}, { ...plan, project: 'other' }, { ...plan, can_claim_done: false }, { ...plan, cases: [] }]) {
@@ -19,7 +19,7 @@ test('full testing requires a matching measured scope and no missing or excluded
   }
 });
 
-test('green replay cannot hide missing business design or missing assertions', () => {
+void test('green replay cannot hide missing business design or missing assertions', () => {
   for (const change of [{ module: '未分组' }, { preconditions: '待确认' }, { steps: ['待确认'] }, { expected: '' }, { extensions: {} }]) {
     const result = assessScope('store', [{ ...recorded, ...change }], plan);
     assert.equal(result.complete, false);

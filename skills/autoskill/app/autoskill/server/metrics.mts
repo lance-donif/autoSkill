@@ -1,4 +1,5 @@
 // Dashboard counts and drill-down lists share scope and the central state projection.
+import { textOrEmpty } from '../core/text.mts';
 import * as database from '../database.mts';
 import { withTransaction } from '../database.mts';
 import * as executionInputs from '../execution-inputs.mts';
@@ -333,7 +334,7 @@ export function caseCounts(scope: Scope): SqlRow {
       ui: items.filter((r) => r.kind === 'ui').length,
       api: items.filter((r) => r.kind === 'api').length,
       replayable: items.filter((r) => Boolean(r.replayable)).length,
-      added: items.filter((r) => !scope.start || String(r.created_at ?? '') >= scope.start).length,
+      added: items.filter((r) => !scope.start || textOrEmpty(r.created_at) >= scope.start).length,
     };
   }
   const [where, args] = scope.where(null, 'project_id');
@@ -546,7 +547,9 @@ function selected(
     .all(...args)
     .map((r) => ({ ...r }));
   if (entity === 'run') prefetchChildren(scope, rawRows, snap.connection);
-  else prefetchParents(scope, rawRows);
+  else {
+    prefetchParents(scope, rawRows);
+  }
 
   const items: StateRow[] = [];
   const needsDelivery = Object.hasOwn(scope.state_filters, 'report') || Object.hasOwn(scope.state_filters, 'delivery');
@@ -830,7 +833,9 @@ function historyPage(
       total = allCandidates.length;
       rowsList = allCandidates.slice(offset, offset + limit);
       if (entity === 'run') prefetchChildren(scope, allCandidates, snap.connection);
-      else prefetchParents(scope, allCandidates);
+      else {
+        prefetchParents(scope, allCandidates);
+      }
       counts = { ...(taskState.counts([]) as unknown as StateCountSummary).state_counts };
       for (const row of allCandidates) {
         const outcome = verdictOf(scope, entity, row).outcome;
@@ -918,8 +923,8 @@ export const cases = cached(
         }
       }
       for (const item of group) {
-        const pid = String(item.project_id ?? '');
-        const cid = String(item.case_id ?? '');
+        const pid = textOrEmpty(item.project_id);
+        const cid = textOrEmpty(item.case_id);
         const latest = latestMap.get(`${pid}\0${cid}`) ?? null;
         let state: MetricState | null = null;
         if (latest) {

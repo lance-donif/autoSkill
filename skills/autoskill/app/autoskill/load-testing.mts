@@ -1,4 +1,5 @@
 // Concurrent execution of frozen saved cases with independent per-iteration sessions.
+import { textOrEmpty } from './core/text.mts';
 import { spawn } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -295,7 +296,7 @@ export async function executeClaimed(run: RunRow) {
       });
       reason = 'Locust 工作进程异常退出，请核对运行环境和已安装的引擎版本';
     } else {
-      reason = String((JSON.parse(child.stdout) as { reason?: unknown }).reason ?? '');
+      reason = textOrEmpty((JSON.parse(child.stdout) as { reason?: unknown }).reason);
     }
   } catch (error) {
     if (error instanceof Error && error.name === 'Error' && !error.stack?.includes('TypeError')) {

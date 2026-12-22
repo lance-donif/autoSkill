@@ -1,3 +1,4 @@
+import { textOrEmpty } from './core/text.mts';
 import { hexId } from './files.mts';
 
 import { describe, validate } from './replay/ir.mts';
@@ -64,7 +65,9 @@ function proseSteps(value: unknown): string[] {
   const steps: string[] = [];
   for (const line of lines) {
     if (NUMBERED.test(line) || steps.length === 0) steps.push(line);
-    else steps[steps.length - 1] += '\n' + line;
+    else {
+      steps[steps.length - 1] += '\n' + line;
+    }
   }
   return steps;
 }
@@ -76,7 +79,7 @@ function technicalSteps(automation: unknown, steps: string[]): boolean {
   const auto = automation as AutomationLike;
   const actions = Array.isArray(auto.actions) ? auto.actions : [];
   const generated = [
-    '打开 ' + String(auto.start_url ?? ''),
+    '打开 ' + textOrEmpty(auto.start_url),
     ...actions.map((step) => (hasValue(step.name) ? String(step.name) : describe(step))),
   ];
   return lines.length === generated.length && lines.every((line, index) => line === generated[index]);

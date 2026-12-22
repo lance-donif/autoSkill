@@ -981,7 +981,9 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       await mocks.close();
       for (const k of keys) {
         if (saved[k] === undefined) delete process.env[k];
-        else process.env[k] = saved[k];
+        else {
+          process.env[k] = saved[k];
+        }
       }
     }
   });

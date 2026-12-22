@@ -1,5 +1,6 @@
 // Runner recovery: child reaping, interrupted receipt recovery, failure archive, locator heals, and plan sync.
 
+import { textOrEmpty } from './core/text.mts';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, parse as parsePath, resolve } from 'node:path';
 import * as candidatePublication from './candidate-publication-core.mts';
@@ -362,7 +363,7 @@ function markOrphanRunRecovered(run: RunnerRecord): number {
 }
 
 function isExecutionBusyError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const msg = err instanceof Error ? err.message : textOrEmpty(err);
   return msg.includes('正在执行中');
 }
 

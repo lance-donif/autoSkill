@@ -13,15 +13,15 @@ interface TearReport {
 
 const HOST_FILE = 'tests/mbt/testing-lifecycle.host.mts';
 
-describe('Layer 3 Tear MBT — 9-State Testing Lifecycle, Multi-Task Isolation & Design-Before-Execution Gate', () => {
-  it('passes 40 randomized 9-state lifecycle traces covering multi-task isolation, incremental rollback, and stale evidence invalidation', () => {
+void describe('Layer 3 Tear MBT — 9-State Testing Lifecycle, Multi-Task Isolation & Design-Before-Execution Gate', () => {
+  void it('passes 40 randomized 9-state lifecycle traces covering multi-task isolation, incremental rollback, and stale evidence invalidation', () => {
     const res = runTearHost(HOST_FILE, { runs: 40 });
     const report = res.report as TearReport | null;
     assert.equal(res.status, 0, `Tear Lifecycle MBT failed:\n${res.stdout}\n${res.stderr}`);
     assert.equal(report?.status, 'pass');
   });
 
-  it('catches planted bypass of design-before-execution gate, replays --twice deterministically, and passes --fixed', () => {
+  void it('catches planted bypass of design-before-execution gate, replays --twice deterministically, and passes --fixed', () => {
     const buggy = runTearHost(HOST_FILE, { runs: 40, plantBug: true });
     const buggyReport = buggy.report as TearReport | null;
     assert.equal(buggy.status, 1, 'Expected planted design-gate bypass to be caught by Tear');

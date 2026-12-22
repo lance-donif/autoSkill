@@ -1,4 +1,5 @@
 // Read-only host summaries derive business state from the kernel's existing records.
+import { textOrEmpty } from './core/text.mts';
 import { readdirSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import type { DatabaseSync, SQLInputValue, StatementSync } from 'node:sqlite';
@@ -143,7 +144,7 @@ function findRegisteredPlan(projectId: string | null, taskSessionId: string | nu
     const storedRec = stored as Rec;
     if (storedRec.project_id !== projectId) continue;
     if (entry.task_id && storedRec.task_id !== entry.task_id) continue;
-    matches.push({ session: String(entry.session ?? ''), folder, stored: storedRec });
+    matches.push({ session: textOrEmpty(entry.session), folder, stored: storedRec });
   }
   const session = String(taskSessionId ?? '');
   const exact = matches.find((item) => item.session === session);
@@ -198,7 +199,7 @@ function inspectPlanRow(saved: unknown, stored: Rec, selectResults: SqlStatement
   ) {
     const blocked = mark.raw_status === '阻塞' || mark.raw_status === 'Blocked' || mark.status === 'Blocked'
       || (mark.status === '未执行' && Boolean(String(mark.note || '').trim()));
-    const decided = ['Pass', 'Fail', '通过', '失败'].includes(String(mark.status ?? ''));
+    const decided = ['Pass', 'Fail', '通过', '失败'].includes(textOrEmpty(mark.status));
     return { executed: blocked || decided, unpublishedPassed: false };
   }
   const rowBindings = (Array.isArray(stored.bindings) ? stored.bindings : []).filter((entry): entry is Rec => isRecord(entry)
@@ -277,7 +278,7 @@ function querySqliteLifecycleTruth(
   const verifications = parseJsonRec(state.verifications);
   const lineage = parseJsonRec(design.case_lineage);
   const currentVer = Number(state.design_version ?? row.design_version ?? 0) || 0;
-  const currentHash = String(state.design_hash ?? row.design_hash ?? '').trim();
+  const currentHash = textOrEmpty(state.design_hash ?? row.design_hash).trim();
   const coverageMode = state.coverage_mode === 'full_coverage' || state.coverage_mode === 'targeted'
     ? state.coverage_mode
     : null;
@@ -292,13 +293,13 @@ function querySqliteLifecycleTruth(
   let unpublishedPassed = 0;
   let unverifiedFrozenCases = 0;
   for (const c of cases) {
-    const cid = String(c.case_id ?? c.id ?? '').trim();
+    const cid = textOrEmpty(c.case_id ?? c.id).trim();
     if (!cid) continue;
     const ev = parseJsonRec(verifications[cid]);
-    const evStatus = String(ev.status ?? '').trim().toLowerCase();
+    const evStatus = textOrEmpty(ev.status).trim().toLowerCase();
     const hasEv = Object.keys(ev).length > 0 && (evStatus === 'pass' || evStatus === 'fail' || evStatus === 'blocked' || ev.cold_replay === true || ev.verified === true);
     const evVer = Number(ev.design_version ?? 0) || 0;
-    const evHash = String(ev.design_hash ?? '').trim();
+    const evHash = textOrEmpty(ev.design_hash).trim();
     const entryLineage = parseJsonRec(lineage[cid]);
     const requiredMinVer = Number(entryLineage.design_version ?? entryLineage.last_modified_version ?? entryLineage.introduced_version ?? 0) || 0;
     const evVersionFresh = !currentVer
@@ -343,7 +344,7 @@ function queryEntryLedgerGaps(connection: SqlConnection, projectId: string | nul
   for (const pathname of Object.keys(entries)) {
     if (scanned[pathname]) continue;
     const st = parseJsonRec(statuses[pathname]);
-    const stName = String(st.status ?? '').toLowerCase();
+    const stName = textOrEmpty(st.status).toLowerCase();
     if (stName === 'unreachable' || stName === 'error' || stName === 'external' || stName === 'duplicate' || stName === 'scanned') {
       continue;
     }
@@ -630,12 +631,12 @@ function runView(row: Rec, connection: SqlConnection, helpers: HostHelpers): Rec
     'created_at', 'started_at', 'finished_at', 'session_id',
   ];
   const value: Rec = Object.fromEntries(fields.map((k) => [k, projected[k]]));
-  const reason = String(value.reason ?? '');
+  const reason = textOrEmpty(value.reason);
   value.can_cancel = ACTIVE.includes(String(value.status)) && !value.delete_requested;
   value.updated_at = value.finished_at || value.started_at || value.created_at;
   value.reason = reason.slice(0, 600);
   value.reason_truncated = reason.length > 600;
-  value.read_url = `/api/runs/${encodeURIComponent(String(value.id ?? ''))}`;
+  value.read_url = `/api/runs/${encodeURIComponent(textOrEmpty(value.id))}`;
   return value;
 }
 
@@ -732,7 +733,7 @@ function buildReferences(binding: BindingLike, workflow: WorkflowProjection | nu
     runs: runs.items.map((r) => ({
       run_id: r.id,
       read_url: r.read_url,
-      cancel_url: `/api/runs/${encodeURIComponent(String(r.id ?? ''))}/cancel`,
+      cancel_url: `/api/runs/${encodeURIComponent(textOrEmpty(r.id))}/cancel`,
     })),
   };
   if (binding.project_id) {
@@ -744,7 +745,7 @@ function buildReferences(binding: BindingLike, workflow: WorkflowProjection | nu
     refs.workflow = {
       workflow_id: workflow.workflow_id,
       cycle_id: binding.cycle_id,
-      read_url: `/api/workflows/${encodeURIComponent(String(workflow.workflow_id ?? ''))}/read`,
+      read_url: `/api/workflows/${encodeURIComponent(textOrEmpty(workflow.workflow_id))}/read`,
       next_requires_current_cycle: Boolean(workflow.stale_cycle),
     };
   }
@@ -814,7 +815,7 @@ export async function read(host: string, hostSessionId: string, {
       const workflow = projectWorkflow(connection as SqlConnection, value, helpers);
       const [runs, counts] = listRuns(connection as SqlConnection, value, { limit: runsLimit, cursor: runsCursor }, helpers);
       const reports = helpers.reportLocations && helpers.taskState
-        ? runs.items.map((r) => projectReport(`run_${String(r.id ?? '')}`, { run: r, root }, helpers))
+        ? runs.items.map((r) => projectReport(`run_${textOrEmpty(r.id)}`, { run: r, root }, helpers))
         : [];
       if (workflow && helpers.taskReports && helpers.reportLocations && helpers.taskState) {
         reports.unshift(projectReport(helpers.taskReports.workflowReportId(value.workflow_id, value.cycle_id, { connection: connection as SqlConnection }), { root }, helpers));

@@ -78,7 +78,7 @@ async function waitFor<T>(predicate: () => T | Promise<T>, { timeoutMs = 6000, i
 // 1. target-semantics.mjs & consumer wiring
 // ---------------------------------------------------------------------------
 
-test('target-semantics: isSensitiveInputSpec masks password, OTP, and cc-* inputs only', () => {
+void test('target-semantics: isSensitiveInputSpec masks password, OTP, and cc-* inputs only', () => {
   const { isSensitiveInputSpec } = TARGET_SEMANTICS;
   assert.equal(isSensitiveInputSpec({ tagName: 'INPUT', type: 'password' }), true);
   assert.equal(isSensitiveInputSpec({ tagName: 'input', type: 'PASSWORD' }), true);
@@ -92,7 +92,7 @@ test('target-semantics: isSensitiveInputSpec masks password, OTP, and cc-* input
   assert.equal(isSensitiveInputSpec({}), false);
 });
 
-test('target-semantics: READ_FORM_CONTROL_VALUE_FN handles sensitive inputs, checkbox, radio, select, and text', () => {
+void test('target-semantics: READ_FORM_CONTROL_VALUE_FN handles sensitive inputs, checkbox, radio, select, and text', () => {
   const fn = TARGET_SEMANTICS.READ_FORM_CONTROL_VALUE_FN;
   const compiledFromExpr = new Function(`return ${TARGET_SEMANTICS.readFormControlValueExpr}`)();
 
@@ -145,7 +145,7 @@ test('target-semantics: READ_FORM_CONTROL_VALUE_FN handles sensitive inputs, che
   assert.equal(fn({ tagName: 'INPUT', type: 'password', value: 'secret' }, 'Masked Label'), 'Masked Label');
 });
 
-test('target-semantics: normalizeBareRefToken and isNestedRef handle bare, nested, and unknown refs', () => {
+void test('target-semantics: normalizeBareRefToken and isNestedRef handle bare, nested, and unknown refs', () => {
   const { normalizeBareRefToken, isNestedRef, BARE_REF_RE, AT_REF_RE } = TARGET_SEMANTICS;
   const protoRefs = Object.create({ e9: { role: 'button', locators: ['css=x'] } });
   const refs = {
@@ -174,7 +174,7 @@ test('target-semantics: normalizeBareRefToken and isNestedRef handle bare, neste
   assert.equal(isNestedRef(protoRefs, '@e9'), false);
 });
 
-test('target-semantics: consumers import shared helpers from core/target-semantics.mts', () => {
+void test('target-semantics: consumers import shared helpers from core/target-semantics.mts', () => {
   const consumers: Array<[string, string[]]> = [
     ['skills/autoskill/app/autoskill/recorder/page-actions.mts', ['AT_REF_RE', 'BARE_REF_RE', 'READ_FORM_CONTROL_VALUE_FN']],
     ['skills/autoskill/app/autoskill/recorder/session-locators.mts', ['AT_REF_RE', 'normalizeBareRefToken']],
@@ -195,7 +195,7 @@ test('target-semantics: consumers import shared helpers from core/target-semanti
 // 2. recorder/controller.mjs, agent.mjs, transport.mjs TCP IPC auth & port-0
 // ---------------------------------------------------------------------------
 
-test('recorder TCP IPC: direct port-0 bind writes 0o600 owner.json, enforces authToken, accepts valid token', async () => {
+void test('recorder TCP IPC: direct port-0 bind writes 0o600 owner.json, enforces authToken, accepts valid token', async () => {
   await withTempDir(async (tempHome) => {
     const sessionName = `blind-qa-${Date.now()}`;
     const token = randomBytes(32).toString('hex');
@@ -291,7 +291,7 @@ test('recorder TCP IPC: direct port-0 bind writes 0o600 owner.json, enforces aut
 // 3. recorder/capture.mjs & network-evidence.mjs
 // ---------------------------------------------------------------------------
 
-test('capture.Observer: chunked buffering (buffered prepend vs append), truncation flags, binary sha256, atomic ready.json', async () => {
+void test('capture.Observer: chunked buffering (buffered prepend vs append), truncation flags, binary sha256, atomic ready.json', async () => {
   await withTempDir(async (dir) => {
     const obs = new CAPTURE.Observer('', dir, 'tok-1', { connect: false });
 
@@ -402,7 +402,7 @@ test('capture.Observer: chunked buffering (buffered prepend vs append), truncati
   });
 });
 
-test('network-evidence.compilerSource: HAR backfill preserves omitted_binary/sha256 and fills empty CDP body', () => {
+void test('network-evidence.compilerSource: HAR backfill preserves omitted_binary/sha256 and fills empty CDP body', () => {
   const har = {
     log: {
       entries: [
@@ -465,7 +465,7 @@ test('network-evidence.compilerSource: HAR backfill preserves omitted_binary/sha
 // 4. replay/ui.mjs & runner.mjs
 // ---------------------------------------------------------------------------
 
-test('replay/ui.evaluate: not_contains fails safely when driver read is truncated', async () => {
+void test('replay/ui.evaluate: not_contains fails safely when driver read is truncated', async () => {
   const truncatedAbsent = {
     lastReadTruncated: true,
     count: async () => 1,
@@ -506,7 +506,7 @@ test('replay/ui.evaluate: not_contains fails safely when driver read is truncate
   assert.equal(detail3, 'clean complete text');
 });
 
-test('runner.mts: safeSerializeBody, closeDriverBounded, and execute() iteration bound contracts', async () => {
+void test('runner.mts: safeSerializeBody, closeDriverBounded, and execute() iteration bound contracts', async () => {
   const { safeSerializeBody, closeDriverBounded } = await import(
     moduleUrl('skills/autoskill/app/autoskill/runner-lifecycle.mts')
   );
@@ -560,7 +560,7 @@ test('runner.mts: safeSerializeBody, closeDriverBounded, and execute() iteration
 // 5. coverage.mjs, coverage/obligations.mjs, testing/completion-gate.mjs, plan.mjs
 // ---------------------------------------------------------------------------
 
-test('coverage.mjs & obligations.mjs: alias parity and evaluate() with omitted outOfScope', () => {
+void test('coverage.mjs & obligations.mjs: alias parity and evaluate() with omitted outOfScope', () => {
   assert.equal(COVERAGE.normalizeFeatureKind('textbox'), OBLIGATIONS.FEATURE_KIND_MAP.textbox);
   assert.equal(COVERAGE.normalizeFeatureKind('checkbox'), OBLIGATIONS.FEATURE_KIND_MAP.checkbox);
   assert.equal(COVERAGE.normalizeFeatureKind('下拉'), 'enum');
@@ -608,7 +608,7 @@ test('coverage.mjs & obligations.mjs: alias parity and evaluate() with omitted o
   assert.match(planSrc, /for \(const blocker of designBlockers\)/);
 });
 
-test('testing/completion-gate.mjs: BLOCKED is not counted as covered for features/boundaries, but marks permission items', () => {
+void test('testing/completion-gate.mjs: BLOCKED is not counted as covered for features/boundaries, but marks permission items', () => {
   const gate = COMPLETION_GATE.evaluateCompletionGate({
     discoveredFeatures: [
       { id: 'F-PASS', status: 'pass' },
@@ -634,7 +634,7 @@ test('testing/completion-gate.mjs: BLOCKED is not counted as covered for feature
 // 6. plugin/context-budget, host-adapter, host-operations, host-tools
 // ---------------------------------------------------------------------------
 
-test('plugin/context-budget.mts: boundJson handles Date, Error, Map, Set, URL, RegExp, and circular refs', () => {
+void test('plugin/context-budget.mts: boundJson handles Date, Error, Map, Set, URL, RegExp, and circular refs', () => {
   const d = new Date('2026-12-18T12:00:00.000Z');
   const invalidDate = new Date('invalid');
   const err = new Error('something broke');
@@ -658,7 +658,7 @@ test('plugin/context-budget.mts: boundJson handles Date, Error, Map, Set, URL, R
   assert.equal(out.circ.self, '[Circular]');
 });
 
-test('plugin/host-adapter.mts: poll() stops cleanly on malformed next_offset', async () => {
+void test('plugin/host-adapter.mts: poll() stops cleanly on malformed next_offset', async () => {
   const malformedValues = ['50', NaN, Infinity, 0, -5, null, undefined];
   for (const badNext of malformedValues) {
     let calls = 0;
@@ -681,7 +681,7 @@ test('plugin/host-adapter.mts: poll() stops cleanly on malformed next_offset', a
   }
 });
 
-test('plugin/host-operations.mts: workflowReceiptScope, coverage.gaps POST route, knowledge.upsert scope', () => {
+void test('plugin/host-operations.mts: workflowReceiptScope, coverage.gaps POST route, knowledge.upsert scope', () => {
   assert.equal(
     HOST_OPS.workflowReceiptScope({ host: 'dsh', host_session_id: 's1' }),
     JSON.stringify(['dsh', 's1']),
@@ -724,7 +724,7 @@ test('plugin/host-operations.mts: workflowReceiptScope, coverage.gaps POST route
   );
 });
 
-test('plugin/host-tools.mts: high_value_missing_gaps falls back to qa_depth_audit.high_value_missing_gaps', async () => {
+void test('plugin/host-tools.mts: high_value_missing_gaps falls back to qa_depth_audit.high_value_missing_gaps', async () => {
   const mockService = {
     task: async () => ({
       ok: true,
@@ -766,7 +766,7 @@ test('plugin/host-tools.mts: high_value_missing_gaps falls back to qa_depth_audi
 // 7. server/project-materials.mjs & server/app.mjs
 // ---------------------------------------------------------------------------
 
-test('server/project-materials.mjs & app.mjs: /api/shares/upload 413 size limit and center role loopback guard', () => {
+void test('server/project-materials.mjs & app.mjs: /api/shares/upload 413 size limit and center role loopback guard', () => {
   const materialsSrc = readFileSync(
     join(REPO_ROOT, 'skills/autoskill/app/autoskill/server/project-materials.mts'),
     'utf8',

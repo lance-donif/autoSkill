@@ -1,5 +1,10 @@
+/** Preserve whitespace and native String coercion. Only missing values map to empty text. */
+export function textOrEmpty(value: unknown): string {
+  return value === null || value === undefined ? '' : String(value);
+}
+
 export function cleanText(value: unknown): string {
-  return String(value ?? '').replace(/\s+/g, ' ').trim();
+  return textOrEmpty(value).replace(/\s+/g, ' ').trim();
 }
 
 export function cleanStr(value: unknown): string {
@@ -7,7 +12,7 @@ export function cleanStr(value: unknown): string {
 }
 
 export function cleanToken(value: unknown): string {
-  return String(value ?? '').trim();
+  return textOrEmpty(value).trim();
 }
 
 export function normLower(value: unknown): string {

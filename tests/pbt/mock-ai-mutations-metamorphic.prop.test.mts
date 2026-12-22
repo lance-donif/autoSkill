@@ -462,7 +462,9 @@ async function runDshRecordedSubmission(mockSys: MockSystemInstance, keyword: st
     await sim.close();
     await server.close();
     if (prevSheet === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_CASE_SKILL');
-    else process.env.AUTOSKILL_CASE_SKILL = prevSheet;
+    else {
+      process.env.AUTOSKILL_CASE_SKILL = prevSheet;
+    }
     await removeTestWorkspace(root);
   }
 }
@@ -548,7 +550,9 @@ async function runCliDeclarativeSubmission(mockSys: MockSystemInstance, keyword:
     return { status: 'published', replayStatus: replayRow?.status, core: projectUiSemanticCore(saved) };
   } finally {
     if (prevSheet === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_CASE_SKILL');
-    else process.env.AUTOSKILL_CASE_SKILL = prevSheet;
+    else {
+      process.env.AUTOSKILL_CASE_SKILL = prevSheet;
+    }
     await removeTestWorkspace(root);
   }
 }
@@ -633,7 +637,7 @@ async function runTenantProjectWorkload({ sys, projectId, orderTitle, amount, qt
   }
 }
 
-describe('Layer 2 Tear PBT — 16-Class AI Parameter Mutations, IPO/IPOG-t Covering Arrays & 5 Metamorphic Relations', () => {
+void describe('Layer 2 Tear PBT — 16-Class AI Parameter Mutations, IPO/IPOG-t Covering Arrays & 5 Metamorphic Relations', () => {
   let sharedGuardCtx: SharedGuardContext | null = null;
   let prevHeadedEnv: string | undefined;
   let prevBrowserEnv: string | undefined;
@@ -694,9 +698,13 @@ describe('Layer 2 Tear PBT — 16-Class AI Parameter Mutations, IPO/IPOG-t Cover
       await removeTestWorkspace(sharedGuardCtx.root);
     }
     if (prevHeadedEnv === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_HEADED');
-    else process.env.AUTOSKILL_HEADED = prevHeadedEnv;
+    else {
+      process.env.AUTOSKILL_HEADED = prevHeadedEnv;
+    }
     if (prevBrowserEnv === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_BROWSER');
-    else process.env.AUTOSKILL_BROWSER = prevBrowserEnv;
+    else {
+      process.env.AUTOSKILL_BROWSER = prevBrowserEnv;
+    }
   });
 
   // -------------------------------------------------------------------------
@@ -1304,7 +1312,9 @@ describe('Layer 2 Tear PBT — 16-Class AI Parameter Mutations, IPO/IPOG-t Cover
         if (server2) await server2.close();
         await mockSys.close();
         if (prevSheet === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_CASE_SKILL');
-        else process.env.AUTOSKILL_CASE_SKILL = prevSheet;
+        else {
+          process.env.AUTOSKILL_CASE_SKILL = prevSheet;
+        }
         await removeTestWorkspace(root);
       }
     }).withOptions({ profile: HEAVY_METAMORPHIC_PROFILE, maxRuns: 2, slowCaseMs: 30_000 }),

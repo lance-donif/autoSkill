@@ -1,3 +1,4 @@
+import { textOrEmpty } from '../core/text.mts';
 import { readFileSync, statSync } from 'node:fs';
 import { extname } from 'node:path';
 
@@ -30,7 +31,7 @@ export interface RequirementRecord {
 
 export interface RequirementsParseOptions {
   module?: string;
-  format?: 'auto' | 'json' | 'markdown' | 'text' | string;
+  format?: string;
   raw?: boolean;
 }
 
@@ -135,9 +136,9 @@ function createRequirement(index: number, partial: UnknownRecord = {}): Requirem
   const reqId = partial.id || partial.req_id || partial.requirement_id || `REQ-${String(index).padStart(3, '0')}`;
   return {
     id: String(reqId).trim(),
-    title: String(partial.title ?? partial.name ?? '').trim(),
+    title: textOrEmpty(partial.title ?? partial.name).trim(),
     module: String(partial.module ?? partial.category ?? 'default').trim() || 'default',
-    description: String(partial.description ?? '').trim(),
+    description: textOrEmpty(partial.description).trim(),
     routes: asStringArray(partial.routes),
     endpoints: asStringArray(partial.endpoints),
     acceptance_criteria: asStringArray(partial.acceptance_criteria),
@@ -249,7 +250,7 @@ export function parseRequirementsMarkdown(
     seq: 1,
     inAc: false,
   };
-  for (const line of String(text ?? '').split(/\r?\n/)) {
+  for (const line of textOrEmpty(text).split(/\r?\n/)) {
     handleMarkdownLine(line, state);
   }
   finalizeCurrent(state.current, state.items);
@@ -263,7 +264,7 @@ export function parseRequirementsText(
   const items: RequirementRecord[] = [];
   const moduleName = options.module ?? 'default';
   let seq = 1;
-  for (const rawLine of String(text ?? '').split(/\r?\n/)) {
+  for (const rawLine of textOrEmpty(text).split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
     const idMatch = /^(?:[-*]\s*)?((?:REQ|FR|NFR|US|SR|R)[-_]?\d+(?:\.\d+)?)\s*[:：-]\s*(.+)$/i.exec(line);
@@ -273,7 +274,9 @@ export function parseRequirementsText(
       if (last) {
         const constraint = parseInlineConstraintLine(line);
         if (constraint) last.constraints.push(constraint);
-        else pushUnique(last.acceptance_criteria, line);
+        else {
+          pushUnique(last.acceptance_criteria, line);
+        }
         extractRoutesAndEndpoints(line, last);
       }
       continue;
@@ -291,7 +294,7 @@ export function parseRequirementsText(
 function readTargetText(
   target: unknown,
   options: RequirementsParseOptions,
-): { text: string; format: string; obj: unknown | null } {
+): { text: string; format: string; obj: unknown } {
   if (typeof target !== 'string') return { text: '', format: options.format ?? 'json', obj: target ?? null };
   if (!options.raw) {
     try {

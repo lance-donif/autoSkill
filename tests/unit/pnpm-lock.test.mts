@@ -117,14 +117,14 @@ function versionsOf(pkgs: readonly ResolvedRuntimePackage[], name: string): stri
   return pkgs.filter((p) => p.name === name).map((p) => p.version).sort();
 }
 
-describe('pnpm-lock contract & differential verification against repository manifests', () => {
-  it('reports zero mismatches between repository package.json and pnpm-lock.yaml', () => {
+void describe('pnpm-lock contract & differential verification against repository manifests', () => {
+  void it('reports zero mismatches between repository package.json and pnpm-lock.yaml', () => {
     const { pkg, rawLock } = loadRepoManifests();
     assert.ok(parsePnpmProjectLock(rawLock));
     assert.deepEqual(findPackageJsonLockMismatches(pkg, rawLock), []);
   });
 
-  it('resolves required runtime packages, unique platform koffi binary, and valid registry integrity across all 3 targets', () => {
+  void it('resolves required runtime packages, unique platform koffi binary, and valid registry integrity across all 3 targets', () => {
     const { pkg: repoPkg, rawLock } = loadRepoManifests();
     assert.equal(repoPkg.dependencies['@types/node'], undefined, 'root runtime dependencies must not declare @types/node');
     assert.match(
@@ -182,7 +182,7 @@ describe('pnpm-lock contract & differential verification against repository mani
     }
   });
 
-  it('produces a deterministic runtime digest isolated from doc 1 packageManagerDependencies', () => {
+  void it('produces a deterministic runtime digest isolated from doc 1 packageManagerDependencies', () => {
     const baseline = makeSyntheticLock({ doc1Version: '12.30.1', doc1Integrity: TEST_SRI });
     const changedDoc1 = makeSyntheticLock({
       doc1Version: '12.99.0',
@@ -197,7 +197,7 @@ describe('pnpm-lock contract & differential verification against repository mani
     assert.notEqual(computeDepsLockDigest(baseline), computeDepsLockDigest(changedRuntime));
   });
 
-  it('detects tampered specifiers, added dependencies, and missing dependencies in package.json', () => {
+  void it('detects tampered specifiers, added dependencies, and missing dependencies in package.json', () => {
     const { pkg, rawLock } = loadRepoManifests();
 
     const tamperedRuntime: PackageJsonDeps = {
@@ -249,7 +249,7 @@ describe('pnpm-lock contract & differential verification against repository mani
     );
   });
 
-  it('fails closed on unsafe resolutions, forbidden specifiers, overrides, patchedDependencies, and missing project document', () => {
+  void it('fails closed on unsafe resolutions, forbidden specifiers, overrides, patchedDependencies, and missing project document', () => {
     const cases: ReadonlyArray<{ readonly name: string; readonly lock: string }> = [
       {
         name: 'tarball resolution',

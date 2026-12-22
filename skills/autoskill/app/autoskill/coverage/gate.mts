@@ -2,6 +2,7 @@
 // Strictly blocks "full coverage / complete" claims when known features or mandatory boundaries
 // remain untested/unverified unless explicitly marked out_of_scope with a valid reason.
 
+import { textOrEmpty } from '../core/text.mts';
 import { collectUnmatchedWriteOutOfScopeWarnings, isValidOutOfScopeReason } from './obligations.mts';
 import type { CollectEvidenceResult, PassRateSummary } from './evidence.mts';
 import type { ClassifyGapsResult } from './gaps.mts';
@@ -231,7 +232,7 @@ function extractCaseScenarioIds(item: Record<string, unknown>): string[] {
 }
 
 export function isRealWritePersistenceCase(item: Record<string, unknown>): boolean {
-  const title = String(item.title ?? '');
+  const title = textOrEmpty(item.title);
   const stepsText = extractTextLines(item.steps).join('\n');
   const expectedText = extractTextLines(item.expected).join('\n');
   const fullText = `${title}\n${stepsText}\n${expectedText}`;
@@ -332,7 +333,7 @@ export function detectCrudLifecycleBundle(
   const stepLines = extractTextLines(item.steps);
   if (stepLines.length < 3) return null;
   const parts: string[] = [
-    String(item.title ?? ''),
+    textOrEmpty(item.title),
     stepLines.join('\n'),
   ];
   if (scenarioNames && scenarioNames.length === 1) {

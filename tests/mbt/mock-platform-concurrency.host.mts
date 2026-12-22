@@ -702,7 +702,9 @@ class ConcurrencyTrialApp {
           ? error.code
           : 'submit_error';
       if (code === 'idempotency_conflict') recordEdge('submit:conflict_rejected');
-      else recordEdge('submit:gate_blocked');
+      else {
+        recordEdge('submit:gate_blocked');
+      }
       return { ok: false, code, idempotent: false, case_id: null };
     }
   }

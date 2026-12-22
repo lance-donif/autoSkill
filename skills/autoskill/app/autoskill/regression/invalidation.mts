@@ -321,7 +321,9 @@ export function detectInvalidatedCases(cases: unknown = [], inventoryDiff: unkno
     byCaseId[caseId] = { case_id: caseId, status, reasons };
     if (status === INVALIDATION_STATUS.OBSOLETE) obsolete.push(record);
     else if (status === INVALIDATION_STATUS.NEEDS_REPAIR) needsRepair.push(record);
-    else validForReplay.push(record);
+    else {
+      validForReplay.push(record);
+    }
   }
 
   return {

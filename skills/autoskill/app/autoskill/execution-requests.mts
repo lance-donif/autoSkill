@@ -1,4 +1,5 @@
 // Idempotent execution intents sharing the existing immutable-input and run queue services.
+import { textOrEmpty } from './core/text.mts';
 import type { DatabaseSync } from 'node:sqlite';
 import { isFile, isRecord } from './files.mts';
 import { withNamedLock } from './locking.mts';
@@ -11,7 +12,7 @@ import { withWorkspace, workspace } from './paths.mts';
 type Rec = Record<string, unknown>;
 interface RunnerLike {
   prepare(projectId: string, caseIds: string[] | null, engine: string, options: Rec): Promise<Rec & { id: string }>;
-  enqueue(prepared: Rec & { id: string }): Promise<unknown> | unknown;
+  enqueue(prepared: Rec & { id: string }): unknown;
 }
 interface JobsLike {
   ensureWorker(): unknown;
@@ -201,7 +202,7 @@ export async function start(
 
   const options = Object.fromEntries(Object.entries(normalized).filter(([k]) => k !== 'family'));
   const effectiveTrigger = typeof normalized.trigger === 'string' ? normalized.trigger : 'manual';
-  const projectId = String(options.project_id ?? '');
+  const projectId = textOrEmpty(options.project_id);
   const caseIds = (options.case_ids ?? null) as string[] | null;
   const autoRetestCandidates =
     options.candidate_cases == null && effectiveTrigger !== 'candidate'
@@ -288,7 +289,7 @@ export async function start(
   }
 
   const runObj = isRecord(result.run) ? result.run : null;
-  if (result.state === 'accepted' && runObj && !FINISHED.includes(String(runObj.status ?? ''))) {
+  if (result.state === 'accepted' && runObj && !FINISHED.includes(textOrEmpty(runObj.status))) {
     let dispatcher: unknown;
     try {
       const jobsMod = (jobs ?? await import('./server/jobs.mts')) as unknown as JobsLike;

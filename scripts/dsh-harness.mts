@@ -360,7 +360,9 @@ export async function startHarness({
     }
     if (shouldRestoreTelemetryEnv) {
       if (prevEnvTelemetryPath === undefined) delete process.env.AUTOSKILL_TELEMETRY_PATH;
-      else process.env.AUTOSKILL_TELEMETRY_PATH = prevEnvTelemetryPath;
+      else {
+        process.env.AUTOSKILL_TELEMETRY_PATH = prevEnvTelemetryPath;
+      }
     }
   }
 

@@ -719,15 +719,21 @@ function applyIdentityFields(
   const priorGoal = typeof prior?.goal === 'string' ? prior.goal : null;
   const goal = extractGoal(source, priorGoal);
   if (goal) merged.goal = goal;
-  else Reflect.deleteProperty(merged, 'goal');
+  else {
+    Reflect.deleteProperty(merged, 'goal');
+  }
 
   const coverageMode = extractCoverageMode(source, prior?.coverage_mode ?? inheritedCoverageMode);
   if (coverageMode) merged.coverage_mode = coverageMode;
-  else Reflect.deleteProperty(merged, 'coverage_mode');
+  else {
+    Reflect.deleteProperty(merged, 'coverage_mode');
+  }
 
   const siteQuirks = extractSiteQuirks(source, prior?.site_quirks ?? null);
   if (siteQuirks) merged.site_quirks = siteQuirks;
-  else Reflect.deleteProperty(merged, 'site_quirks');
+  else {
+    Reflect.deleteProperty(merged, 'site_quirks');
+  }
 }
 
 function applyCaseAndWriteLists(
@@ -769,7 +775,9 @@ function applyCaseAndWriteLists(
     clearedUnknown,
   );
   if (unknownWrites.length) merged.pending_unknown_writes = unknownWrites;
-  else Reflect.deleteProperty(merged, 'pending_unknown_writes');
+  else {
+    Reflect.deleteProperty(merged, 'pending_unknown_writes');
+  }
 
   const receipts = mergeByKey<WriteReceiptEntry>('key', prior?.write_receipts, incomingReceipts);
   if (receipts.length) {
@@ -809,7 +817,9 @@ export function compactionCheckpoint(source: unknown, saved: unknown = null): Un
 
   const nextAction = buildNextActionHint(merged, source);
   if (nextAction) merged.next_action = nextAction;
-  else Reflect.deleteProperty(merged, 'next_action');
+  else {
+    Reflect.deleteProperty(merged, 'next_action');
+  }
 
   return pickCheckpointFields(merged);
 }

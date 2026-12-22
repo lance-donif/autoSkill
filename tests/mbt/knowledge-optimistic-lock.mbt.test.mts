@@ -13,15 +13,15 @@ interface TearReport {
 
 const HOST_FILE = 'tests/mbt/knowledge-optimistic-lock.host.mts';
 
-describe('Layer 3 Tear MBT — Knowledge {file_id} HTTP optimistic concurrency & planted-bug verification', () => {
-  it('passes 35 concurrent HTTP trials on ID-addressed knowledge endpoints', () => {
+void describe('Layer 3 Tear MBT — Knowledge {file_id} HTTP optimistic concurrency & planted-bug verification', () => {
+  void it('passes 35 concurrent HTTP trials on ID-addressed knowledge endpoints', () => {
     const res = runTearHost(HOST_FILE, { runs: 35 });
     const report = res.report as TearReport | null;
     assert.equal(res.status, 0, `Tear HTTP MBT failed:\n${res.stdout}\n${res.stderr}`);
     assert.equal(report?.status, 'pass');
   });
 
-  it('catches and shrinks planted stale-overwrite lost-update race, replays --twice, and passes --fixed', () => {
+  void it('catches and shrinks planted stale-overwrite lost-update race, replays --twice, and passes --fixed', () => {
     const buggy = runTearHost(HOST_FILE, { runs: 40, plantBug: true });
     const buggyReport = buggy.report as TearReport | null;
     assert.equal(buggy.status, 1, 'Expected planted stale-overwrite HTTP race to be caught by Tear');

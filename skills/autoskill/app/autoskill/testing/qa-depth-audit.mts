@@ -2,6 +2,7 @@
 // cross-checks against inventory risk_profile obligations (dialog dismiss, disabled/fieldset, iframe isolation),
 // and emits structured high_value_missing_gaps to drive Round-2 self-healing to 100/100.
 
+import { textOrEmpty } from '../core/text.mts';
 import { findReadabilityIssues } from '../case-document.mts';
 import { isRecord } from '../files.mts';
 import { getPageInventoryProfile } from '../inventory/batch-scanner.mts';
@@ -169,7 +170,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function cleanText(value: unknown): string {
-  return String(value ?? '').replace(/\s+/g, ' ').trim();
+  return textOrEmpty(value).replace(/\s+/g, ' ').trim();
 }
 
 function normLower(value: unknown): string {
@@ -187,10 +188,10 @@ function caseBlob(caseObj: Record<string, unknown>): string {
   const doc = getNestedRecord(ext, 'test_case_document') ?? {};
   const steps = Array.isArray(doc.steps)
     ? doc.steps.join(' ')
-    : (Array.isArray(caseObj.steps) ? caseObj.steps.join(' ') : String(doc.steps ?? caseObj.steps ?? ''));
+    : (Array.isArray(caseObj.steps) ? caseObj.steps.join(' ') : textOrEmpty(doc.steps ?? caseObj.steps));
   const expected = Array.isArray(doc.expected)
     ? doc.expected.join(' ')
-    : String(doc.expected ?? caseObj.expected ?? '');
+    : textOrEmpty(doc.expected ?? caseObj.expected);
   const tags = Array.isArray(caseObj.tags) ? caseObj.tags.join(' ') : '';
   return cleanText([caseObj.title, doc.description, steps, expected, tags].filter(Boolean).join(' '));
 }

@@ -1,3 +1,4 @@
+import { textOrEmpty } from './core/text.mts';
 import { existsSync, readFileSync } from 'node:fs';
 import { extname, posix } from 'node:path';
 import { atomicWrite, isRecord, sha256, stripBom } from './files.mts';
@@ -108,7 +109,7 @@ const COMPACTION_KINDS = new Set([
 ]);
 
 export function scrubKnowledgeText(raw: unknown, maxLen = 600): string {
-  let text = String(raw ?? '').replaceAll('\0', '').trim();
+  let text = textOrEmpty(raw).replaceAll('\0', '').trim();
   for (const pattern of SECRET_PATTERNS) {
     text = pattern.source.includes('://')
       ? text.replace(pattern, '$1[REDACTED]@')
@@ -172,7 +173,7 @@ function scrubPrefixActions(raw: unknown, maxItems = 20): PrefixAction[] {
 }
 
 function extractOrigin(rawUrl: unknown): string {
-  const clean = String(rawUrl ?? '').trim();
+  const clean = textOrEmpty(rawUrl).trim();
   if (!clean) return '';
   try {
     const parsed = new URL(clean);
@@ -184,7 +185,7 @@ function extractOrigin(rawUrl: unknown): string {
 }
 
 function normalizeRoute(raw: unknown): string {
-  const clean = String(raw ?? '').trim();
+  const clean = textOrEmpty(raw).trim();
   if (!clean) return '';
   if (/^https?:\/\//i.test(clean)) {
     try {
@@ -209,17 +210,17 @@ function normalizeRoute(raw: unknown): string {
 function normalizeSelectorValue(raw: unknown): string {
   const rec = asRec(raw);
   if (rec) {
-    const value = String(rec.value ?? '');
+    const value = textOrEmpty(rec.value);
     if (!value) return '';
     if (rec.by === 'id') return `#${value}`;
     if (rec.by === 'testid') return `[data-testid=${JSON.stringify(value)}]`;
     return value;
   }
-  return String(raw ?? '');
+  return textOrEmpty(raw);
 }
 
 function normalizeOverlayStem(selector: unknown): string {
-  return String(selector ?? '')
+  return textOrEmpty(selector)
     .trim()
     .toLowerCase()
     .replace(/\d+(?=$|[\s.,#:[\]>+~])/g, '');
@@ -327,7 +328,7 @@ function parseStructuredMarkdown(rawText: string): Map<string, KnowledgeEntry> {
 }
 
 function normalizeQuirkSignature(raw: unknown): string {
-  return String(raw ?? '')
+  return textOrEmpty(raw)
     .toLowerCase()
     .replace(/@e\d+/g, '@ref')
     .replace(/:nth-(?:of-type|child)\(\d+\)/g, ':nth')
@@ -342,7 +343,7 @@ function normalizeQuirkSignature(raw: unknown): string {
 }
 
 function quirkDedupeSignature(entry: KnowledgeEntry): string | null {
-  const kind = String(entry.kind ?? '').trim().toLowerCase();
+  const kind = textOrEmpty(entry.kind).trim().toLowerCase();
   if (!QUIRK_DEDUPE_KINDS.has(kind)) return null;
   const route = normalizeRoute(entry.route ?? '');
   const sigSource = kind === 'modal_dismiss'
@@ -369,7 +370,7 @@ function dedupeQuirkEntries(entries: KnowledgeEntry[]): KnowledgeEntry[] {
       out.push(entry);
     } else {
       const prev = out[existingIdx];
-      if (!prev || String(entry.updated_at ?? '') >= String(prev.updated_at ?? '')) {
+      if (!prev || textOrEmpty(entry.updated_at) >= textOrEmpty(prev.updated_at)) {
         out[existingIdx] = entry;
       }
     }
@@ -379,7 +380,7 @@ function dedupeQuirkEntries(entries: KnowledgeEntry[]): KnowledgeEntry[] {
 
 function capSelectorQuirks(entries: KnowledgeEntry[], maxQuirks: number): KnowledgeEntry[] {
   const quirkIndices = entries
-    .map((entry, idx) => ({ idx, kind: String(entry.kind ?? ''), updatedAt: String(entry.updated_at ?? '') }))
+    .map((entry, idx) => ({ idx, kind: textOrEmpty(entry.kind), updatedAt: textOrEmpty(entry.updated_at) }))
     .filter((item) => item.kind === 'selector_quirk');
   if (quirkIndices.length <= maxQuirks) return entries;
   quirkIndices.sort((a, b) => a.updatedAt.localeCompare(b.updatedAt) || a.idx - b.idx);
@@ -392,8 +393,8 @@ function evictOverflowEntries(entries: KnowledgeEntry[], maxCount: number): Know
   if (deduped.length <= maxCount) return deduped;
   const ranked = deduped.map((entry, idx) => ({
     idx,
-    priority: KIND_PRIORITY[String(entry.kind ?? '')] ?? 30,
-    updatedAt: String(entry.updated_at ?? ''),
+    priority: KIND_PRIORITY[textOrEmpty(entry.kind)] ?? 30,
+    updatedAt: textOrEmpty(entry.updated_at),
   }));
   ranked.sort((a, b) => (
     a.priority - b.priority
@@ -431,9 +432,9 @@ function enforceByteBudget(
     for (let idx = 0; idx < current.length; idx += 1) {
       const entry = current[idx];
       if (!entry) continue;
-      const priority = KIND_PRIORITY[String(entry.kind ?? '')] ?? 30;
+      const priority = KIND_PRIORITY[textOrEmpty(entry.kind)] ?? 30;
       if (priority >= 86) continue;
-      const updatedAt = String(entry.updated_at ?? '');
+      const updatedAt = textOrEmpty(entry.updated_at);
       if (dropIdx === -1 || priority < lowestPriority || (priority === lowestPriority && updatedAt < oldestTime)) {
         dropIdx = idx;
         lowestPriority = priority;
@@ -1039,14 +1040,14 @@ function formatDigestBullet(entry: KnowledgeEntry): string {
       entry.auth_case_id ? `用例 ${String(entry.auth_case_id)}` : '',
       entry.post_login_modal ? `弹窗 ${String(entry.post_login_modal)}` : '',
     ].filter(Boolean);
-    return `- [登录] ${parts.join('；') || String(entry.content ?? '')}`;
+    return `- [登录] ${parts.join('；') || textOrEmpty(entry.content)}`;
   }
   if (kind === 'frame_map') {
     return `- [子帧/${String(entry.route || 'app')}] ${entry.menu_path ? `${String(entry.menu_path)} -> ` : ''}${String(entry.frame_selector || entry.frame_url_pattern || entry.content || '')}`;
   }
   if (kind === 'nav_prefix') {
     const stepCount = Array.isArray(entry.prefix_actions) ? entry.prefix_actions.length : 0;
-    return `- [前缀/${String(entry.route || entry.module || 'app')}] ${stepCount ? `${stepCount}步 ` : ''}${entry.frame_selector ? `子帧 ${String(entry.frame_selector)} ` : ''}${String(entry.content ?? '')}`;
+    return `- [前缀/${String(entry.route || entry.module || 'app')}] ${stepCount ? `${stepCount}步 ` : ''}${entry.frame_selector ? `子帧 ${String(entry.frame_selector)} ` : ''}${textOrEmpty(entry.content)}`;
   }
   if (kind === 'product_bug') {
     const status = entry.http_status ? `HTTP ${String(entry.http_status)} ` : '';
@@ -1059,7 +1060,7 @@ function formatDigestBullet(entry: KnowledgeEntry): string {
     return `- [需求偏差/${String(entry.route || 'app')}] ${reqTag}${devType}${String(entry.observed_actual || entry.content || '')}`;
   }
   if (kind === 'business_rule') {
-    return `- [业务规则/${String(entry.route || 'app')}] ${String(entry.title || entry.key)}：${String(entry.content ?? '')}`;
+    return `- [业务规则/${String(entry.route || 'app')}] ${String(entry.title || entry.key)}：${textOrEmpty(entry.content)}`;
   }
   if (kind === 'selector_quirk') {
     const code = entry.error_code ? `${String(entry.error_code)} ` : '';
@@ -1067,7 +1068,7 @@ function formatDigestBullet(entry: KnowledgeEntry): string {
     return `- [坑点/${String(entry.route || 'app')}] ${code}${fix}`;
   }
   const routeTag = entry.route ? `/${String(entry.route)}` : '';
-  return `- [${kind}${routeTag}] ${String(entry.title || entry.key)}：${String(entry.content ?? '')}`;
+  return `- [${kind}${routeTag}] ${String(entry.title || entry.key)}：${textOrEmpty(entry.content)}`;
 }
 
 function clampString(text: string, maxChars: number): string {
@@ -1089,7 +1090,7 @@ export function buildSiteKnowledgeDigest(projectId: string, { url = '', route = 
       .map((entry) => {
         const rel = routeRelevanceScore(entry.route, targetRoute, entry.origin, targetOrigin);
         if (rel < 0) return null;
-        const kindScore = KIND_PRIORITY[String(entry.kind ?? '')] ?? 30;
+        const kindScore = KIND_PRIORITY[textOrEmpty(entry.kind)] ?? 30;
         return { entry, score: kindScore + rel * 12 };
       })
       .filter((item): item is { entry: KnowledgeEntry; score: number } => item !== null)
@@ -1394,7 +1395,7 @@ function formatCompactionPiece(entry: KnowledgeEntry): string {
   if (entry.kind === 'selector_quirk') {
     return `[坑点]${String(entry.route || 'app')}:${entry.error_code ? `${String(entry.error_code)} ` : ''}${String(entry.working_target || entry.note || entry.content || '')}`;
   }
-  return `[${String(entry.kind || '提示')}]${String(entry.route || '')}:${String(entry.content ?? '')}`;
+  return `[${String(entry.kind || '提示')}]${String(entry.route || '')}:${textOrEmpty(entry.content)}`;
 }
 
 export function buildCompactionSiteQuirks(projectId: string, { maxChars = 300 }: { maxChars?: number } = {}): string | null {
@@ -1403,9 +1404,9 @@ export function buildCompactionSiteQuirks(projectId: string, { maxChars = 300 }:
     const budget = Math.max(40, Number(maxChars) || 300);
     const entries = RUNTIME_RULE_FILES
       .flatMap((file) => readStructuredEntriesForFile(projectId, file))
-      .filter((entry) => COMPACTION_KINDS.has(String(entry.kind ?? '')))
+      .filter((entry) => COMPACTION_KINDS.has(textOrEmpty(entry.kind)))
       .sort((a, b) => (
-        (KIND_PRIORITY[String(b.kind ?? '')] ?? 0) - (KIND_PRIORITY[String(a.kind ?? '')] ?? 0)
+        (KIND_PRIORITY[textOrEmpty(b.kind)] ?? 0) - (KIND_PRIORITY[textOrEmpty(a.kind)] ?? 0)
         || String(b.updated_at || '').localeCompare(String(a.updated_at || ''))
       ));
     if (entries.length === 0) return null;
@@ -1764,11 +1765,11 @@ export function syncReportDeviationsKnowledge(
       const route = auto?.start_url ? normalizeRoute(auto.start_url) : '';
       const dev = asRec(ext?.requirement_deviation) ?? asRec(item.requirement_deviation);
       if (dev && dev.flagged === true) {
-        const reqId = String(dev.req_id ?? '').trim() || caseId || 'unknown';
+        const reqId = textOrEmpty(dev.req_id).trim() || caseId || 'unknown';
         const devType = String(dev.type ?? 'requirement_mismatch').trim();
-        const reqExpected = String(dev.requirement_expected ?? '').trim();
-        const observedActual = String(dev.observed_actual ?? '').trim();
-        const evidenceRef = String(dev.evidence_ref ?? item.run_id ?? '').trim();
+        const reqExpected = textOrEmpty(dev.requirement_expected).trim();
+        const observedActual = textOrEmpty(dev.observed_actual).trim();
+        const evidenceRef = textOrEmpty(dev.evidence_ref ?? item.run_id).trim();
         const source = dev.source === 'source_reconcile' ? 'source_reconcile' : 'runtime_observation';
         deviationEntries.push({
           key: `deviation:${reqId}:${caseId || 'case'}`,
@@ -1789,12 +1790,12 @@ export function syncReportDeviationsKnowledge(
         continue;
       }
       const recording = asRec(item.recording_result) ?? asRec(ext?.recording_result);
-      const recordingReason = String(recording?.reason ?? '').trim();
-      const recordingCat = String(recording?.category ?? '').trim();
+      const recordingReason = textOrEmpty(recording?.reason).trim();
+      const recordingCat = textOrEmpty(recording?.category).trim();
       const res = asRec(item.result);
       const detail = asRec(res?.detail);
-      const resCat = String(res?.category ?? '').trim();
-      const resReason = String(res?.reason ?? detail?.business_reason ?? '').trim();
+      const resCat = textOrEmpty(res?.category).trim();
+      const resReason = textOrEmpty(res?.reason ?? detail?.business_reason).trim();
       const isNonProductFailure = (cat: string, text: string): boolean => (
         SCRIPT_LOCATOR_CATEGORIES.has(cat)
         || EXECUTION_CATEGORIES.has(cat)
@@ -1834,8 +1835,8 @@ export function syncReportDeviationsKnowledge(
     for (const rawConflict of conflicts.slice(0, 50)) {
       const c = asRec(rawConflict);
       if (!c) continue;
-      const fieldId = String(c.field ?? c.id ?? '').trim();
-      const property = String(c.property ?? '').trim();
+      const fieldId = textOrEmpty(c.field ?? c.id).trim();
+      const property = textOrEmpty(c.property).trim();
       const valuesRec = asRec(c.values);
       const reqValue = valuesRec && valuesRec.requirement !== undefined && valuesRec.requirement !== null
         ? String(valuesRec.requirement)
@@ -1848,7 +1849,7 @@ export function syncReportDeviationsKnowledge(
       const sourcesList = Array.isArray(c.sources)
         ? c.sources.map((s) => String(s ?? '').trim()).filter(Boolean)
         : [];
-      const message = String(c.message ?? '').trim();
+      const message = textOrEmpty(c.message).trim();
       const reqExpected = reqValue
         ? `${property ? `${property}: ` : ''}${reqValue}`
         : message;
@@ -1869,7 +1870,7 @@ export function syncReportDeviationsKnowledge(
         req_id: fieldId,
         requirement_expected: reqExpected,
         observed_actual: observedActual,
-        evidence_ref: String(c.id ?? '').trim(),
+        evidence_ref: textOrEmpty(c.id).trim(),
         source: 'source_reconcile',
         content: summary,
       });
@@ -1879,8 +1880,8 @@ export function syncReportDeviationsKnowledge(
     for (const rawUnimpl of unimplemented.slice(0, 50)) {
       const u = asRec(rawUnimpl);
       if (!u) continue;
-      const reqId = String(u.id ?? u.req_id ?? '').trim();
-      const title = String(u.title ?? '').trim();
+      const reqId = textOrEmpty(u.id ?? u.req_id).trim();
+      const title = textOrEmpty(u.title).trim();
       const reason = String(u.reason ?? '未在 DOM 或运行证据中观察到对应实现').trim();
       if (!reqId && !title) continue;
       deviationEntries.push({

@@ -1,4 +1,5 @@
 // Core candidate storage, stability ledger, and qualification helpers (zero upward runner/plan/task-state/jobs imports).
+import { textOrEmpty } from './core/text.mts';
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { resolve as resolveDataRef } from './data-refs.mts';
@@ -273,7 +274,7 @@ function collectAdmissionHints(caseObj: CaseLike | null | undefined, explicitTyp
 
 export function classifyAdmissionType(caseObj: CaseLike | null | undefined, explicitType: string | null = null): AdmissionType {
   for (const raw of collectAdmissionHints(caseObj, explicitType)) {
-    const token = String(raw ?? '').trim().toLowerCase();
+    const token = textOrEmpty(raw).trim().toLowerCase();
     if (token && Object.hasOwn(ADMISSION_TOKEN_MAP, token)) {
       return ADMISSION_TOKEN_MAP[token]!;
     }
@@ -449,9 +450,9 @@ export function registerDraftCase(
 
 function classifySingleOutcome(item: OutcomeInput | null | undefined): 'pass' | 'fail' | 'blocked' {
   if (!item) return 'blocked';
-  const status = String(item.status ?? '').trim().toLowerCase();
+  const status = textOrEmpty(item.status).trim().toLowerCase();
   const detail = asRecord(item.detail) ? item.detail : undefined;
-  const biz = String(item.business_status ?? detail?.business_status ?? '').trim().toLowerCase();
+  const biz = textOrEmpty(item.business_status ?? detail?.business_status).trim().toLowerCase();
   if (status === 'fail' || status === 'failed' || biz === 'fail') return 'fail';
   if (status === 'pass' && (biz === '' || biz === 'pass')) return 'pass';
   return 'blocked';
@@ -1506,7 +1507,7 @@ function candidateRunMeta(task: CandidateTask, caseId: string, root: string): Ca
   const pub = batch?.publication || null;
   const { lastRun, lastResult } = queryLastRunAndResult(lastRunId, caseId, root);
   const unpublishedReason = String(pub?.unpublished?.[caseId] || lastResult?.reason || lastRun?.reason || '').trim();
-  const isRunning = pub?.complete === false || ['Queued', 'Running'].includes(String(lastRun?.status ?? ''));
+  const isRunning = pub?.complete === false || ['Queued', 'Running'].includes(textOrEmpty(lastRun?.status));
   const isBlocked = lastResult?.status === 'Blocked' || lastRun?.status === 'Blocked';
   const isFailed = lastResult?.status === 'Fail' || lastRun?.status === 'Fail' || Boolean(unpublishedReason);
   const stability = getCaseStability(task.project_id, caseId, { root });
@@ -1679,9 +1680,7 @@ export function resumable(
     if (caseIds && !task.cases.some((c) => caseIds.has(c.id))) continue;
     const lastBatch = task.batches.at(-1);
     const runIds = Array.isArray(lastBatch?.run_ids) ? lastBatch.run_ids : [];
-    const inFlight = runIds.some((id) => ['Queued', 'Running'].includes(String(
-      (one('SELECT status FROM runs WHERE id = ?', [id] as unknown as Parameters<typeof one>[1], root) as JsonRecord | null | undefined)?.status ?? '',
-    )));
+    const inFlight = runIds.some((id) => ['Queued', 'Running'].includes(textOrEmpty((one('SELECT status FROM runs WHERE id = ?', [id] as unknown as Parameters<typeof one>[1], root) as JsonRecord | null | undefined)?.status)));
     if (inFlight) return { task, run_ids: runIds, retry_ids: [] };
     if (task.batches.length >= MAX_VERIFY_BATCHES) continue;
     const retryIds = task.cases

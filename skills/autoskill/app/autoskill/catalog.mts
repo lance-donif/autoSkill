@@ -1,4 +1,5 @@
 // SQLite project documents and case definitions also serve as the source for share exports.
+import { textOrEmpty } from './core/text.mts';
 import type { DatabaseSync } from 'node:sqlite';
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -79,8 +80,8 @@ export function putProject(connection: DatabaseSync, projectId: string, { metada
   summary.run(
     projectId,
     String(metadata.name || projectId),
-    String(metadata.category ?? ''),
-    String(config.base_url ?? ''),
+    textOrEmpty(metadata.category),
+    textOrEmpty(config.base_url),
     String(metadata.created_at || stamp),
     stamp,
   );

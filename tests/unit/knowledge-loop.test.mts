@@ -45,7 +45,7 @@ interface RegressionResponse extends ScanResponse {
   regression_hints?: RegressionHintItem[];
 }
 
-describe('Closed-loop knowledge distillation, STAIR retrieval, runtime rules & route wiring', () => {
+void describe('Closed-loop knowledge distillation, STAIR retrieval, runtime rules & route wiring', () => {
   let workDir = '';
   let prevWorkspace: string | undefined;
   let server: Server | undefined;
@@ -78,11 +78,13 @@ describe('Closed-loop knowledge distillation, STAIR retrieval, runtime rules & r
     // Close the metrics projection cache's recursive fs watcher so the test process can exit cleanly.
     (app?.state as { clearRuntimeCaches?: () => void } | undefined)?.clearRuntimeCaches?.();
     if (prevWorkspace === undefined) delete process.env.AUTOSKILL_WORKSPACE;
-    else process.env.AUTOSKILL_WORKSPACE = prevWorkspace;
+    else {
+      process.env.AUTOSKILL_WORKSPACE = prevWorkspace;
+    }
     rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
-  it('returns null/empty cleanly for starter-stub-only projects and invalid inputs', () => {
+  void it('returns null/empty cleanly for starter-stub-only projects and invalid inputs', () => {
     assert.equal(knowledgeSync.buildSiteKnowledgeDigest(stubProjectId), null);
     assert.equal(knowledgeSync.buildCompactionSiteQuirks(stubProjectId), null);
     assert.deepEqual(knowledgeSync.lookupRuntimeRules(stubProjectId), {
@@ -100,7 +102,7 @@ describe('Closed-loop knowledge distillation, STAIR retrieval, runtime rules & r
     assert.deepEqual(knowledgeSync.distillDiagBug(mainProjectId, {}), { updated: false, key: '' });
   });
 
-  it('invalidates STAIR LRU cache immediately and matches even a 1-entry KB via queryErrorQuirks', () => {
+  void it('invalidates STAIR LRU cache immediately and matches even a 1-entry KB via queryErrorQuirks', () => {
     // Warm cache on empty/stub project first.
     const beforeHits = knowledgeSync.queryErrorQuirks(oneEntryProjectId, {
       route: '/admin/orders',
@@ -141,7 +143,7 @@ describe('Closed-loop knowledge distillation, STAIR retrieval, runtime rules & r
     assert.ok(firstHit.score > 0);
   });
 
-  it('invalidates STAIR cache immediately after knowledge.write()', async () => {
+  void it('invalidates STAIR cache immediately after knowledge.write()', async () => {
     const first = knowledge.search(oneEntryProjectId, 'UniqueMarkerAlpha99');
     assert.equal(first.matches.length, 0);
 
@@ -155,7 +157,7 @@ describe('Closed-loop knowledge distillation, STAIR retrieval, runtime rules & r
     assert.ok(second.matches.some((m) => m.path === 'business-rules.md'));
   });
 
-  it('distills all 6 structured kinds with secret scrubbing, digest bounds, compaction summary & runtime rules', () => {
+  void it('distills all 6 structured kinds with secret scrubbing, digest bounds, compaction summary & runtime rules', () => {
     const mRes = knowledgeSync.distillModalDismissal(mainProjectId, {
       origin: 'https://admin.example.test',
       route: 'https://admin.example.test/admin/index.html',
@@ -260,7 +262,7 @@ describe('Closed-loop knowledge distillation, STAIR retrieval, runtime rules & r
     assert.match(compact, /弹窗|子帧|缺陷/);
   });
 
-  it('syncCaseKnowledge distills failures even when publishedIds is empty and distills login_flow when login publishes', async () => {
+  void it('syncCaseKnowledge distills failures even when publishedIds is empty and distills login_flow when login publishes', async () => {
     await knowledgeSync.syncCaseKnowledge(mainProjectId, {
       submitted: [{
         case_id: 'TC-FAIL-1',
@@ -307,7 +309,7 @@ describe('Closed-loop knowledge distillation, STAIR retrieval, runtime rules & r
     assert.equal(regHints.length, 1);
   });
 
-  it('host-context fixes refs.knowledge route and attaches bounded site_quirks', async () => {
+  void it('host-context fixes refs.knowledge route and attaches bounded site_quirks', async () => {
     const host = 'dsh';
     const hostSessionId = 'sess-kb-ctx-1';
     const created = hostBindings.upsert({
@@ -348,7 +350,7 @@ describe('Closed-loop knowledge distillation, STAIR retrieval, runtime rules & r
     assert.equal(stubCtx.site_quirks, null);
   });
 
-  it('coverage-routes wires regression hints into regression.prepare and runtime rules into inventory & design.generate', async () => {
+  void it('coverage-routes wires regression hints into regression.prepare and runtime rules into inventory & design.generate', async () => {
     // 1. Ingest discovery via POST /inventory/scan -> gets site_knowledge & runtime_rules.
     const scanRes = await fetch(`${baseUrl}/api/projects/${mainProjectId}/inventory/scan`, {
       method: 'POST',

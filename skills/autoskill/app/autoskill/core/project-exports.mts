@@ -1,4 +1,5 @@
 // Render the standalone project workbook and Markdown report.
+import { textOrEmpty } from './text.mts';
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -90,7 +91,7 @@ function appendSheet(
     if (statusIdx !== -1) {
       const targetCell = rowCells[statusIdx];
       if (targetCell) {
-        const val = String(targetCell.value ?? '');
+        const val = textOrEmpty(targetCell.value);
         targetCell.fill = makeFill('solid', STATUS_COLORS[val] ?? 'FFFFFF');
       }
     }
@@ -195,7 +196,7 @@ export function reportProject(projectDir: string | URL): string {
   const cov = coverage(p);
   const rows = merged(p);
   const stats = summary(rows);
-  const md = (s: unknown): string => String(s ?? '').replaceAll('|', '\\|').replaceAll('\n', ' ');
+  const md = (s: unknown): string => textOrEmpty(s).replaceAll('|', '\\|').replaceAll('\n', ' ');
 
   const text = [
     '# 测试执行报告',

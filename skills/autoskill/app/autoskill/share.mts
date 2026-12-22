@@ -1,4 +1,5 @@
 // Export and import portable full/sync project share archives without secret leaks.
+import { textOrEmpty } from './core/text.mts';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join, relative, resolve as resolvePath } from 'node:path';
 import { hasRealAssertion, ROOT, validateWithSchema } from './core/store.mts';
@@ -303,7 +304,7 @@ export function _manifestErrors(manifest: unknown, members: string[]): string[] 
   const projects = Array.isArray(manifest.projects) ? manifest.projects : [];
   for (const item of projects) {
     if (!isRecord(item) || typeof item.id !== 'string' || !PROJECT_ID.test(item.id)) {
-      errors.push(`项目标识无效：${isRecord(item) ? String(item.id ?? '') : ''}`);
+      errors.push(`项目标识无效：${isRecord(item) ? textOrEmpty(item.id) : ''}`);
       continue;
     }
     if (!memberSet.has(`projects/${item.id}/project.json`)) {

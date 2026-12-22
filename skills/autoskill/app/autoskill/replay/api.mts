@@ -244,7 +244,9 @@ function parseNoProxyEntry(rawEntry: unknown): ProxyEntry | null {
     if (rest.startsWith(':')) {
       const p = rest.slice(1);
       if (/^\d+$/.test(p)) port = p;
-      else return null;
+      else {
+        return null;
+      }
     } else if (rest) {
       return null;
     }

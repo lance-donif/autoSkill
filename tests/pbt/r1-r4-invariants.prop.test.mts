@@ -155,7 +155,9 @@ function expectedUtf8ClassTokens(text: string): number {
   let nonAscii = 0;
   for (const ch of text) {
     if ((ch.codePointAt(0) ?? 0) <= 0x7f) ascii += 1;
-    else nonAscii += 1;
+    else {
+      nonAscii += 1;
+    }
   }
   return Math.ceil(ascii / 4) + Math.ceil(nonAscii / 1.5);
 }
@@ -217,7 +219,7 @@ function shuffle<T>(items: readonly T[], seed: number): T[] {
   return out;
 }
 
-describe('Layer 2 Tear PBT — R1-R4 Invariants (Telemetry, Thresholds, Ablation, IR, EP/BVA, OOXML, Concurrency)', () => {
+void describe('Layer 2 Tear PBT — R1-R4 Invariants (Telemetry, Thresholds, Ablation, IR, EP/BVA, OOXML, Concurrency)', () => {
   propTest(
     'P1+P2: telemetry schema_v:1 validates via AJV, scrubs secrets, and utf8_class_v1 tokens are exact & monotonic',
     property(

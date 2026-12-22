@@ -1,4 +1,5 @@
 // Compute inventory diffs (added/modified/removed pages, features, controls, constraint changes) and persist revisions.
+import { textOrEmpty } from '../core/text.mts';
 import { init, newId, now, one, withConnection } from '../database.mts';
 import { shortSha256, stableJson } from '../files.mts';
 import { workspace } from '../paths.mts';
@@ -209,10 +210,10 @@ function computeConstraintChanges(
     return [];
   }
   const beforeById = new Map<string, Record<string, unknown>>(
-    beforeSnapshot.controls.map((c) => [String(c.control_id ?? ''), c]),
+    beforeSnapshot.controls.map((c) => [textOrEmpty(c.control_id), c]),
   );
   const afterById = new Map<string, Record<string, unknown>>(
-    afterSnapshot.controls.map((c) => [String(c.control_id ?? ''), c]),
+    afterSnapshot.controls.map((c) => [textOrEmpty(c.control_id), c]),
   );
   const changes: ControlConstraintChange[] = [];
   for (const id of modifiedControlIds) {
@@ -239,7 +240,7 @@ function collectRoutesByPageIds(
   const wanted = new Set(pageIds);
   const routes = new Set<string>();
   for (const p of snapshot.pages) {
-    const pageId = String(p.page_id ?? '');
+    const pageId = textOrEmpty(p.page_id);
     const route = typeof p.route_pattern === 'string' ? p.route_pattern : '';
     if (wanted.has(pageId) && route) routes.add(route);
   }
@@ -294,14 +295,14 @@ export function diffInventorySnapshots(
 
 function hydrateRevision(row: Record<string, unknown> | null | undefined): HydratedRevision | null {
   if (!row) return null;
-  const revisionId = String(row.revision_id ?? '');
+  const revisionId = textOrEmpty(row.revision_id);
   const summaryPayload = parseInventoryJson(row.summary_json, {}, `revision:${revisionId}:summary`) as Record<string, unknown>;
   const diffPayload = parseInventoryJson(row.diff_json, {}, `revision:${revisionId}:diff`) as Record<string, unknown>;
   return {
-    project_id: String(row.project_id ?? ''),
+    project_id: textOrEmpty(row.project_id),
     revision_id: revisionId,
-    source: String(row.source ?? ''),
-    created_at: String(row.created_at ?? ''),
+    source: textOrEmpty(row.source),
+    created_at: textOrEmpty(row.created_at),
     summary: (summaryPayload.summary && typeof summaryPayload.summary === 'object'
       ? summaryPayload.summary
       : summaryPayload) as Record<string, unknown>,

@@ -291,8 +291,8 @@ async function withTempWorkspace(prefix: string, fn: (root: string) => Promise<v
   }
 }
 
-describe('Plan granularity guard, binding guidance, and pre-bound write gate', () => {
-  test('detects all 4 V2 bundled CRUD cases (TC-G23/G27/G31/G40) and rejects plan.write', async () => {
+void describe('Plan granularity guard, binding guidance, and pre-bound write gate', () => {
+  void test('detects all 4 V2 bundled CRUD cases (TC-G23/G27/G31/G40) and rejects plan.write', async () => {
     const report = coverage.evaluate(V2_BUNDLED_DESIGN) as CoverageEvalShape;
     assert.equal(report.gates?.design?.passed, false);
     const blockers = (report.gates?.design?.blockers ?? []).map((b) => String(b));
@@ -319,7 +319,7 @@ describe('Plan granularity guard, binding guidance, and pre-bound write gate', (
     });
   });
 
-  test('allows CREATE+DELETE cleanup cases and 1-2 step short cases with zero CRUD_LIFECYCLE_BUNDLED blockers', () => {
+  void test('allows CREATE+DELETE cleanup cases and 1-2 step short cases with zero CRUD_LIFECYCLE_BUNDLED blockers', () => {
     const design = {
       features: [
         {
@@ -381,7 +381,7 @@ describe('Plan granularity guard, binding guidance, and pre-bound write gate', (
     assert.deepEqual(bundled, []);
   });
 
-  test('deliveryNextMessage and SKILL_TEMPLATE instruct binding --plan at record start, never at record stop', () => {
+  void test('deliveryNextMessage and SKILL_TEMPLATE instruct binding --plan at record start, never at record stop', () => {
     const readyMsg = deliveryNextMessage({ status: 'ready', report_id: 'R1' });
     assert.ok(!readyMsg.includes('录制结束时加 --plan'), 'deliveryNextMessage must not tell users to bind --plan at stop');
     assert.ok(!readyMsg.includes('record stop --title <用例标题> --plan'));
@@ -392,7 +392,7 @@ describe('Plan granularity guard, binding guidance, and pre-bound write gate', (
     assert.match(SKILL_TEMPLATE, /record start\s+<[^>]+>\s+--plan/);
   });
 
-  test('CLI plan write returns case_ids and next_command containing record start and --plan', async () => {
+  void test('CLI plan write returns case_ids and next_command containing record start and --plan', async () => {
     await withTempWorkspace('as-plan-receipt-', async (root) => {
       const designFile = join(root, 'valid-design.json');
       writeFileSync(designFile, JSON.stringify({
@@ -438,7 +438,7 @@ describe('Plan granularity guard, binding guidance, and pre-bound write gate', (
     });
   });
 
-  test('runRecordedCommand rejects unbound fill with MISSING_DESIGN_BINDING when plan is frozen and allows exempt/no-plan cases', async () => {
+  void test('runRecordedCommand rejects unbound fill with MISSING_DESIGN_BINDING when plan is frozen and allows exempt/no-plan cases', async () => {
     const prevWorkspace = process.env.AUTOSKILL_WORKSPACE;
     const prevSession = process.env.AUTOSKILL_SESSION;
     const prevBridge = process.env.AUTOSKILL_BRIDGE;
@@ -523,18 +523,26 @@ describe('Plan granularity guard, binding guidance, and pre-bound write gate', (
         );
       } finally {
         if (prevWorkspace === undefined) delete process.env.AUTOSKILL_WORKSPACE;
-        else process.env.AUTOSKILL_WORKSPACE = prevWorkspace;
+        else {
+          process.env.AUTOSKILL_WORKSPACE = prevWorkspace;
+        }
         if (prevSession === undefined) delete process.env.AUTOSKILL_SESSION;
-        else process.env.AUTOSKILL_SESSION = prevSession;
+        else {
+          process.env.AUTOSKILL_SESSION = prevSession;
+        }
         if (prevBridge === undefined) delete process.env.AUTOSKILL_BRIDGE;
-        else process.env.AUTOSKILL_BRIDGE = prevBridge;
+        else {
+          process.env.AUTOSKILL_BRIDGE = prevBridge;
+        }
         if (prevDelivery === undefined) delete process.env.AUTOSKILL_DELIVERY_DIR;
-        else process.env.AUTOSKILL_DELIVERY_DIR = prevDelivery;
+        else {
+          process.env.AUTOSKILL_DELIVERY_DIR = prevDelivery;
+        }
       }
     });
   });
 
-  test('validateSheet emits a warning (not an error) when steps.length >= 3 and expected.length === 1', () => {
+  void test('validateSheet emits a warning (not an error) when steps.length >= 3 and expected.length === 1', () => {
     const sheet = buildMinimalSheet(
       '1. 点击【添加】打开弹窗\n2. 输入名称并保存\n3. 刷新列表确认记录',
       '3. 列表存在该记录',
@@ -548,7 +556,7 @@ describe('Plan granularity guard, binding guidance, and pre-bound write gate', (
     );
   });
 
-  test('caseSubmission.submit defers pre-run plan.sync when waitSeconds > 0 and flushes sync post-run/timeout', async () => {
+  void test('caseSubmission.submit defers pre-run plan.sync when waitSeconds > 0 and flushes sync post-run/timeout', async () => {
     const prevWorkspace = process.env.AUTOSKILL_WORKSPACE;
     const prevSession = process.env.AUTOSKILL_SESSION;
     const prevBridge = process.env.AUTOSKILL_BRIDGE;
@@ -696,18 +704,26 @@ describe('Plan granularity guard, binding guidance, and pre-bound write gate', (
         }));
       } finally {
         if (prevWorkspace === undefined) delete process.env.AUTOSKILL_WORKSPACE;
-        else process.env.AUTOSKILL_WORKSPACE = prevWorkspace;
+        else {
+          process.env.AUTOSKILL_WORKSPACE = prevWorkspace;
+        }
         if (prevSession === undefined) delete process.env.AUTOSKILL_SESSION;
-        else process.env.AUTOSKILL_SESSION = prevSession;
+        else {
+          process.env.AUTOSKILL_SESSION = prevSession;
+        }
         if (prevBridge === undefined) delete process.env.AUTOSKILL_BRIDGE;
-        else process.env.AUTOSKILL_BRIDGE = prevBridge;
+        else {
+          process.env.AUTOSKILL_BRIDGE = prevBridge;
+        }
         if (prevDelivery === undefined) delete process.env.AUTOSKILL_DELIVERY_DIR;
-        else process.env.AUTOSKILL_DELIVERY_DIR = prevDelivery;
+        else {
+          process.env.AUTOSKILL_DELIVERY_DIR = prevDelivery;
+        }
       }
     });
   });
 
-  test('evaluateEffectiveUiCase allows valid 2-step negative UI cases while blocking empty steps, zero actions, and style-only assertions', () => {
+  void test('evaluateEffectiveUiCase allows valid 2-step negative UI cases while blocking empty steps, zero actions, and style-only assertions', () => {
     const interactiveProfile = {
       route_pattern: '/admin/supplier/lists.html',
       interaction_profile: 'form_workflow',
@@ -812,7 +828,7 @@ describe('Plan granularity guard, binding guidance, and pre-bound write gate', (
     assert.equal(styleOnly.error?.code, 'STYLE_ONLY_ASSERTION');
   });
 
-  test('caseSubmission.submit skips pre-run plan.sync when deferPlanSync is true and settleRuns deduplicates same-folder plan.sync to once per run', async () => {
+  void test('caseSubmission.submit skips pre-run plan.sync when deferPlanSync is true and settleRuns deduplicates same-folder plan.sync to once per run', async () => {
     const prevWorkspace = process.env.AUTOSKILL_WORKSPACE;
     const prevSession = process.env.AUTOSKILL_SESSION;
     const prevBridge = process.env.AUTOSKILL_BRIDGE;
@@ -990,13 +1006,21 @@ describe('Plan granularity guard, binding guidance, and pre-bound write gate', (
         }));
       } finally {
         if (prevWorkspace === undefined) delete process.env.AUTOSKILL_WORKSPACE;
-        else process.env.AUTOSKILL_WORKSPACE = prevWorkspace;
+        else {
+          process.env.AUTOSKILL_WORKSPACE = prevWorkspace;
+        }
         if (prevSession === undefined) delete process.env.AUTOSKILL_SESSION;
-        else process.env.AUTOSKILL_SESSION = prevSession;
+        else {
+          process.env.AUTOSKILL_SESSION = prevSession;
+        }
         if (prevBridge === undefined) delete process.env.AUTOSKILL_BRIDGE;
-        else process.env.AUTOSKILL_BRIDGE = prevBridge;
+        else {
+          process.env.AUTOSKILL_BRIDGE = prevBridge;
+        }
         if (prevDelivery === undefined) delete process.env.AUTOSKILL_DELIVERY_DIR;
-        else process.env.AUTOSKILL_DELIVERY_DIR = prevDelivery;
+        else {
+          process.env.AUTOSKILL_DELIVERY_DIR = prevDelivery;
+        }
       }
     });
   });

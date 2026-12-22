@@ -1,4 +1,5 @@
 // Target parsing, UI/API normalization, prose synthesis, metadata, and oracle safety for case submission.
+import { textOrEmpty } from './core/text.mts';
 import * as candidatePublication from './candidate-publication.mts';
 import * as caseDocument from './case-document.mts';
 import { needsProseSynthesis, synthesizeHumanCaseProse } from './case-prose-synthesizer.mts';
@@ -58,7 +59,7 @@ export interface RequirementDeviationRecord {
 }
 
 function asDeviationType(value: unknown): DeviationType {
-  const raw = String(value ?? '').trim();
+  const raw = textOrEmpty(value).trim();
   return DEVIATION_TYPE_SET.has(raw) ? (raw as DeviationType) : 'requirement_mismatch';
 }
 
@@ -84,8 +85,8 @@ export function normalizeRequirementDeviation(
       flagged: true,
       type: asDeviationType(rawExisting.type),
       req_id: reqId,
-      requirement_expected: String(rawExisting.requirement_expected ?? fallbackExpected ?? '').trim(),
-      observed_actual: String(rawExisting.observed_actual ?? '').trim(),
+      requirement_expected: textOrEmpty(rawExisting.requirement_expected ?? fallbackExpected).trim(),
+      observed_actual: textOrEmpty(rawExisting.observed_actual).trim(),
       ...(typeof rawExisting.evidence_ref === 'string' && rawExisting.evidence_ref.trim()
         ? { evidence_ref: rawExisting.evidence_ref.trim() }
         : {}),
@@ -250,7 +251,7 @@ export function inspectUiCases(
         }
       }
       if (step?.assertion === 'contains') {
-        const expected = String(step.expected ?? '').trim();
+        const expected = textOrEmpty(step.expected).trim();
         const targetsBody = locs.some(
           (loc) => isRecord(loc) && loc.by === 'css' && /^(body|html)$/i.test(String(loc.value || '').trim()),
         );
@@ -784,7 +785,7 @@ function collectProseContext(
       if (typeof val === 'string' && val.trim()) controlLabels[key] = val.trim();
     }
   }
-  const pageTitle = String(payload.page_title ?? payload.pageTitle ?? profile?.title ?? '').trim();
+  const pageTitle = textOrEmpty(payload.page_title ?? payload.pageTitle ?? profile?.title).trim();
   return { pageTitle, controlLabels };
 }
 
@@ -956,10 +957,10 @@ export function applyMetadata(c: CaseRecord, payload: JsonRecord, current: CaseR
     ...(prevBinding.feature_id ? { feature_id: asString(prevBinding.feature_id) } : {}),
     ...(prevBinding.scenario_id ? { scenario_id: asString(prevBinding.scenario_id) } : {}),
   };
-  const designId = String(payload.design_id ?? rawBinding.design_id ?? '').trim();
-  const featureId = String(payload.feature_id ?? rawBinding.feature_id ?? '').trim();
-  const scenarioId = String(payload.scenario_id ?? rawBinding.scenario_id ?? '').trim();
-  const designHash = String(payload.design_hash ?? rawBinding.design_hash ?? '').trim();
+  const designId = textOrEmpty(payload.design_id ?? rawBinding.design_id).trim();
+  const featureId = textOrEmpty(payload.feature_id ?? rawBinding.feature_id).trim();
+  const scenarioId = textOrEmpty(payload.scenario_id ?? rawBinding.scenario_id).trim();
+  const designHash = textOrEmpty(payload.design_hash ?? rawBinding.design_hash).trim();
   const designVersion = payload.design_version ?? rawBinding.design_version;
   if (designId) traceBinding.design_id = designId;
   if (featureId) traceBinding.feature_id = featureId;

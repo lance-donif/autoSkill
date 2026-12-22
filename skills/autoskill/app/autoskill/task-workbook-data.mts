@@ -1,4 +1,5 @@
 // Map frozen test definitions to the 14-column formal document with strict quality gates.
+import { textOrEmpty } from './core/text.mts';
 import { join } from 'node:path';
 import * as caseDocument from './case-document.mts';
 import * as dataRefs from './data-refs.mts';
@@ -150,7 +151,7 @@ const RAW_AUTOMATION_PATTERNS = [
 ];
 
 export function isRawAutomationStep(stepText: unknown): boolean {
-  const clean = String(stepText ?? '').replace(NUMBERED, '$2').trim();
+  const clean = textOrEmpty(stepText).replace(NUMBERED, '$2').trim();
   if (!clean) return false;
   return RAW_AUTOMATION_PATTERNS.some((pattern) => pattern.test(clean));
 }
@@ -179,8 +180,8 @@ function splitLinesKeepEnds(value: string): string[] {
 }
 
 export function displayLines(value: unknown, width: number): number {
-  const lines = String(value ?? '').split(/\r?\n|\r/);
-  if (lines.length && lines[lines.length - 1] === '' && String(value ?? '').endsWith('\n')) {
+  const lines = textOrEmpty(value).split(/\r?\n|\r/);
+  if (lines.length && lines[lines.length - 1] === '' && textOrEmpty(value).endsWith('\n')) {
     lines.pop();
   }
   let total = 0;
@@ -218,7 +219,7 @@ export function document(caseObj: CaseDefinition | null | undefined): Record<str
 
 function validateModulePathSegments(segments: unknown[], caseId: string): void {
   for (const seg of segments) {
-    const clean = String(seg ?? '').trim();
+    const clean = textOrEmpty(seg).trim();
     if (!clean || clean === '未分组' || clean === PENDING_FUNCTION || PLACEHOLDER_QUALITY_RE.test(clean)) {
       throw new Error(`正式报告质量门禁拦截：用例 ${caseId} 存在「未分组」或待确认的业务模块归属（${clean || '空'}）`);
     }
@@ -343,7 +344,7 @@ function canSynthesizeDefaultApiBusinessProse(caseObj: CaseDefinition): boolean 
   if (!title || PLACEHOLDER_QUALITY_RE.test(title) || caseDocument.TECHNICAL_TITLE.test(title)) return false;
   const rawSteps = caseDocument.extractSteps(caseObj.steps);
   const isDefaultMissingSteps = rawSteps.length === 1 && rawSteps[0] === caseDocument.MISSING_STEPS;
-  const rawExpected = String(caseObj.expected ?? '').trim().replace(/^1\.\s+/, '');
+  const rawExpected = textOrEmpty(caseObj.expected).trim().replace(/^1\.\s+/, '');
   const isDefaultMissingExpected = rawExpected === caseDocument.MISSING_EXPECTED;
   return isDefaultMissingSteps && isDefaultMissingExpected && isRecord(caseObj.assertions);
 }
@@ -543,12 +544,12 @@ export function extractRequirementDeviation(group: LogicalCaseGroup): Requiremen
     return {
       flagged: true,
       type,
-      req_id: String(raw.req_id ?? '').trim(),
-      requirement_expected: String(raw.requirement_expected ?? '').trim(),
-      observed_actual: String(raw.observed_actual ?? '').trim(),
+      req_id: textOrEmpty(raw.req_id).trim(),
+      requirement_expected: textOrEmpty(raw.requirement_expected).trim(),
+      observed_actual: textOrEmpty(raw.observed_actual).trim(),
       evidence_ref: String(raw.evidence_ref ?? fallbackRunId).trim(),
       source,
-      recorded_at: String(raw.recorded_at ?? '').trim(),
+      recorded_at: textOrEmpty(raw.recorded_at).trim(),
     };
   }
   return null;
@@ -658,9 +659,9 @@ function cleanPreconditions(caseObj: CaseDefinition): string {
 function formatEpBvaTag(caseObj: CaseDefinition): string {
   const ext = caseObj.extensions || {};
   const parts: string[] = [];
-  const scenarioType = String(caseObj.scenario_type ?? ext.scenario_type ?? '').trim();
+  const scenarioType = textOrEmpty(caseObj.scenario_type ?? ext.scenario_type).trim();
   if (scenarioType) parts.push(scenarioType);
-  const method = String(caseObj.method_tag ?? ext.method ?? '').trim();
+  const method = textOrEmpty(caseObj.method_tag ?? ext.method).trim();
   if (method && !parts.includes(method)) parts.push(method);
   const eqIds = caseObj.equivalence_ids ?? ext.equivalence_ids;
   if (Array.isArray(eqIds) && eqIds.length > 0) parts.push(`EP:${eqIds.length}`);

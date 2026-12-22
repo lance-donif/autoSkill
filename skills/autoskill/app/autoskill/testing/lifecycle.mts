@@ -1,4 +1,5 @@
 // 9-state task lifecycle state machine, SQLite-backed design persistence, idempotency, and per-task isolation.
+import { textOrEmpty } from '../core/text.mts';
 import {
   databasePath,
   hasTable,
@@ -28,8 +29,8 @@ export const PHASES = Object.freeze({
 export type LifecyclePhase = (typeof PHASES)[keyof typeof PHASES];
 
 export interface LifecycleHistoryEntry {
-  from: LifecyclePhase | string;
-  to: LifecyclePhase | string;
+  from: string;
+  to: string;
   at: string;
   reason?: string;
   metadata?: Record<string, unknown>;
@@ -47,7 +48,7 @@ export interface DesignPlan {
   scenarios: Record<string, unknown>[];
   cases: Record<string, unknown>[];
   out_of_scope: unknown[];
-  case_lineage: Record<string, LifecycleCaseLineageEntry | unknown>;
+  case_lineage: Record<string, unknown>;
 }
 
 export interface VerificationEvidence {
@@ -573,7 +574,7 @@ function normalizeExpectedText(expected: unknown): string {
       .filter(Boolean)
       .join('\n');
   }
-  return cleanStr(String(expected ?? ''));
+  return cleanStr(textOrEmpty(expected));
 }
 
 function stripVolatileCaseFields(item: Record<string, unknown>): Record<string, unknown> {
@@ -793,18 +794,18 @@ function extractIncomingCases(payload: Record<string, unknown>): Record<string, 
 
 function mergeCasesWithLineage(
   existingCases: Record<string, unknown>[],
-  existingLineage: Record<string, LifecycleCaseLineageEntry | unknown>,
+  existingLineage: Record<string, unknown>,
   incomingRawCases: Record<string, unknown>[],
   candidateVersion: number,
 ): {
   cases: Record<string, unknown>[];
-  lineage: Record<string, LifecycleCaseLineageEntry | unknown>;
+  lineage: Record<string, unknown>;
   appended: number;
   updated: number;
   deduplicated: number;
 } {
   const cases = existingCases.map((c) => structuredClone(c));
-  const lineage: Record<string, LifecycleCaseLineageEntry | unknown> = { ...existingLineage };
+  const lineage: Record<string, unknown> = { ...existingLineage };
   const byId = new Map<string, number>();
   const bySemantic = new Map<string, string>();
   const usedIds = new Set<string>();
@@ -1292,7 +1293,7 @@ export function isCaseEvidenceValid(
   }
 
   return (
-    String(rawEvVer ?? '') === String(lc.design_version)
+    textOrEmpty(rawEvVer) === String(lc.design_version)
     && (!evDesignHash || evDesignHash === cleanStr(lc.design_hash))
   );
 }

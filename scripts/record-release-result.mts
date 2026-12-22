@@ -33,7 +33,9 @@ function parseArgs(argv: string[]): { result: string; proof: string } {
     const arg = argv[i];
     if (arg === '--result') result = resolve(argv[++i] ?? '');
     else if (arg === '--proof') proof = resolve(argv[++i] ?? '');
-    else throw new Error(`未知参数：${String(arg)}`);
+    else {
+      throw new Error(`未知参数：${String(arg)}`);
+    }
   }
   if (!result || !proof) throw new Error('必须指定 --result 和 --proof');
   return { result, proof };

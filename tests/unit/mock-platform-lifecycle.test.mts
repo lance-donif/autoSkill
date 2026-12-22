@@ -615,12 +615,14 @@ async function executeColdReplayRun(
     });
   } finally {
     if (prevSheet === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_CASE_SKILL');
-    else process.env.AUTOSKILL_CASE_SKILL = prevSheet;
+    else {
+      process.env.AUTOSKILL_CASE_SKILL = prevSheet;
+    }
     release();
   }
 }
 
-describe('Layer 1 Unit & Live Playwright R1-R12 — Model-Free Full-Chain Lifecycle & P4 System Invariants', () => {
+void describe('Layer 1 Unit & Live Playwright R1-R12 — Model-Free Full-Chain Lifecycle & P4 System Invariants', () => {
   let prevHeaded: string | undefined;
   let prevBrowser: string | undefined;
   let ecomSys: MockSystem;
@@ -686,12 +688,16 @@ describe('Layer 1 Unit & Live Playwright R1-R12 — Model-Free Full-Chain Lifecy
       if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 4 });
     }
     if (prevHeaded === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_HEADED');
-    else process.env.AUTOSKILL_HEADED = prevHeaded;
+    else {
+      process.env.AUTOSKILL_HEADED = prevHeaded;
+    }
     if (prevBrowser === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_BROWSER');
-    else process.env.AUTOSKILL_BROWSER = prevBrowser;
+    else {
+      process.env.AUTOSKILL_BROWSER = prevBrowser;
+    }
   });
 
-  test('P0 Static Denominator Gate: scanAllCapabilities + assertCapabilityParity + verifyStaticDenominatorFloors lock system-wide floors', async () => {
+  void test('P0 Static Denominator Gate: scanAllCapabilities + assertCapabilityParity + verifyStaticDenominatorFloors lock system-wide floors', async () => {
     scanReport = await scanAllCapabilities({ root: REPO_ROOT });
     const parity = await assertCapabilityParity({ root: REPO_ROOT });
     const floorsVerdict = verifyStaticDenominatorFloors(scanReport);
@@ -706,7 +712,7 @@ describe('Layer 1 Unit & Live Playwright R1-R12 — Model-Free Full-Chain Lifecy
     assert.equal(scanReport.diffs.unmappedModelOperations.length, 0);
   });
 
-  test(
+  void test(
     'R1-R7: 3-env 4-role mock_* account pool, Cordis/MockJev black-box agents (A01/A04/A07/A08/A10), live Chromium cold-start & replay, and concurrent env/account switch',
     { skip: !HAS_CHROMIUM && '需安装 Chromium' },
     async () => {
@@ -906,7 +912,7 @@ describe('Layer 1 Unit & Live Playwright R1-R12 — Model-Free Full-Chain Lifecy
     },
   );
 
-  test(
+  void test(
     'R8-R9: controllable business bug injection (stock_not_deducted + soft_200_error), P4 verifyDefectDetectionMatrix, and zero-code-change recovery',
     { skip: !HAS_CHROMIUM && '需安装 Chromium' },
     async () => {
@@ -972,7 +978,7 @@ describe('Layer 1 Unit & Live Playwright R1-R12 — Model-Free Full-Chain Lifecy
     },
   );
 
-  test(
+  void test(
     'R10-R12: HTTP 503 / host compaction / killAndRespawnDashboard resilience, formal 14-column .xlsx export & P4 verifySystemInvariants master verdict',
     { skip: !HAS_CHROMIUM && '需安装 Chromium' },
     async () => {
@@ -1052,7 +1058,9 @@ describe('Layer 1 Unit & Live Playwright R1-R12 — Model-Free Full-Chain Lifecy
         });
       } finally {
         if (prevSheet === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_CASE_SKILL');
-        else process.env.AUTOSKILL_CASE_SKILL = prevSheet;
+        else {
+          process.env.AUTOSKILL_CASE_SKILL = prevSheet;
+        }
       }
 
       const isolationSnapshots = [

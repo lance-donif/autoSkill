@@ -74,8 +74,8 @@ function buildLongPrdMarkdown(): string {
   ].join('\n');
 }
 
-describe('R1 Requirement Ingestion, Deviation Tracking, False-Defect Suppression, KB & Parity', () => {
-  it('keeps MODEL_TASK_OPERATIONS locked at 17 (B1 zero schema bloat guard)', () => {
+void describe('R1 Requirement Ingestion, Deviation Tracking, False-Defect Suppression, KB & Parity', () => {
+  void it('keeps MODEL_TASK_OPERATIONS locked at 17 (B1 zero schema bloat guard)', () => {
     assert.equal(
       MODEL_TASK_OPERATIONS.length,
       17,
@@ -83,7 +83,7 @@ describe('R1 Requirement Ingestion, Deviation Tracking, False-Defect Suppression
     );
   });
 
-  it('parses full >6000-char requirements doc with canonical id and reconciles REQ-01..REQ-05 via id ?? req_id', () => {
+  void it('parses full >6000-char requirements doc with canonical id and reconciles REQ-01..REQ-05 via id ?? req_id', () => {
     const md = buildLongPrdMarkdown();
     assert.ok(Buffer.byteLength(md, 'utf8') > 6000, 'Fixture PRD must exceed DOCUMENT_PAGE_CHARS (6000)');
 
@@ -122,7 +122,7 @@ describe('R1 Requirement Ingestion, Deviation Tracking, False-Defect Suppression
     assert.ok(unimplementedIds.includes('REQ-05'), `Expected REQ-05 unimplemented in reconcile result: ${JSON.stringify(unimplementedIds)}`);
   });
 
-  it('tracks all 4 DEVIATION_TYPES in task-bugs KINDS and never hides deviations behind cold-replay Pass', () => {
+  void it('tracks all 4 DEVIATION_TYPES in task-bugs KINDS and never hides deviations behind cold-replay Pass', () => {
     const bugKinds = taskBugs.KINDS as Readonly<Record<string, unknown>>;
     assert.ok(
       Object.hasOwn(bugKinds, 'requirement_deviation'),
@@ -181,12 +181,12 @@ describe('R1 Requirement Ingestion, Deviation Tracking, False-Defect Suppression
     assert.match(rendered, /需求偏差|requirement_deviation/, 'Bug清单 markdown must include a dedicated requirement deviation section');
   });
 
-  it('includes actual in delivery-layout COMPARE_FIELDS', () => {
+  void it('includes actual in delivery-layout COMPARE_FIELDS', () => {
     const fieldKeys = COMPARE_FIELDS.map(([key]) => String(key));
     assert.ok(fieldKeys.includes('actual'), `COMPARE_FIELDS must include 'actual', got: ${fieldKeys.join(', ')}`);
   });
 
-  it('suppresses false Fail recording_result for unpublished locator/timeout candidates', async () => {
+  void it('suppresses false Fail recording_result for unpublished locator/timeout candidates', async () => {
     await withSafeWorkspace('as-req-false-defect-', (root) => {
       const projectId = 'proj-cand-fd';
       projects.createProject('False Defect Check', 'https://example.test', 'web', projectId, root);
@@ -239,7 +239,7 @@ describe('R1 Requirement Ingestion, Deviation Tracking, False-Defect Suppression
     });
   });
 
-  it('keeps business-rules.md in KB STARTER_FILES, preserves non-marker prose, scrubs secrets, and exposes syncReportDeviationsKnowledge', async () => {
+  void it('keeps business-rules.md in KB STARTER_FILES, preserves non-marker prose, scrubs secrets, and exposes syncReportDeviationsKnowledge', async () => {
     const starter = knowledge.STARTER_FILES as Readonly<Record<string, unknown>>;
     assert.ok(
       Object.hasOwn(starter, 'business-rules.md'),

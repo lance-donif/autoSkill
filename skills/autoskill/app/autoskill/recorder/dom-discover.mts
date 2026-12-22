@@ -1137,7 +1137,9 @@ function domMaybeRecordHoverHint(env: DomEnv, state: DomState, el: DomElLike, in
   const label = domGetLabel(doc, win, el) || domNormText(el.id);
   if (!hiddenByHover || !label) return;
   if (inGlobalNav) state.navHoverHintCount += 1;
-  else state.mainHoverHintCount += 1;
+  else {
+    state.mainHoverHintCount += 1;
+  }
   const inputType = domResolveInputType(cfg, el);
   state.hoverCandidates.push({
     tag: el.localName,

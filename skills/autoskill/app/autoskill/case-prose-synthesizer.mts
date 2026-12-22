@@ -1,3 +1,4 @@
+import { textOrEmpty } from './core/text.mts';
 import { isRecord } from './files.mts';
 // Deterministic synthesizer v2 converting executable IR actions/assertions into senior-QA Chinese case prose (Zero-Padding).
 import * as ir from './replay/ir.mts';
@@ -333,7 +334,7 @@ export function needsProseSynthesis(caseLike: unknown): boolean {
 }
 
 function sanitizeProseFragment(raw: unknown): string {
-  let text = String(raw ?? '').replace(/\s+/g, ' ').trim();
+  let text = textOrEmpty(raw).replace(/\s+/g, ' ').trim();
   if (!text) return '';
   text = text.replace(/\b(?:css|xpath|testid|placeholder|role)=/gi, '');
   text = text.replace(/(?<!:)\/\/[a-zA-Z*][\w[\]@='"-]{2,}/g, '页面元素');
@@ -348,7 +349,7 @@ function sanitizeProseFragment(raw: unknown): string {
 }
 
 function humanizeToken(raw: unknown): string {
-  const cleaned = String(raw ?? '').replace(/^#/, '').replace(/^\./, '').trim();
+  const cleaned = textOrEmpty(raw).replace(/^#/, '').replace(/^\./, '').trim();
   if (!cleaned) return '';
   const direct = WORD_GLOSSARY[cleaned.toLowerCase()];
   if (direct) return direct;
@@ -395,7 +396,7 @@ function extractXpathLabel(raw: string, action: string): string {
 }
 
 function humanizeSelector(raw: unknown, action: string): string {
-  const trimmed = String(raw ?? '').trim();
+  const trimmed = textOrEmpty(raw).trim();
   if (!trimmed || RAW_REF_RE.test(trimmed)) return ACTION_FALLBACK_NOUNS[action] ?? '页面目标控件';
   if (trimmed.startsWith('//') || trimmed.startsWith('.//') || /^xpath=/i.test(trimmed)) {
     return extractXpathLabel(trimmed.replace(/^xpath=/i, ''), action);
@@ -535,7 +536,7 @@ function extractUrlSlug(rawUrl: string): string {
 }
 
 export function humanizePageName(url: unknown, pageTitle: unknown, title: unknown): string {
-  const rawUrl = String(url ?? '').trim();
+  const rawUrl = textOrEmpty(url).trim();
   const slug = rawUrl ? extractUrlSlug(rawUrl) : '';
   const slugLower = slug.toLowerCase();
   if (slugLower && PAGE_SLUG_GLOSSARY[slugLower]) {
@@ -565,7 +566,7 @@ export function humanizeCaseTitle(rawTitle: unknown, startUrl = ''): string {
 }
 
 function humanizeTargetPagePart(raw: unknown): string {
-  const text = String(raw ?? '').trim().replace(/^#\/?/, '');
+  const text = textOrEmpty(raw).trim().replace(/^#\/?/, '');
   if (!text) return '目标页面';
   const slug = extractUrlSlug(text);
   const slugHit = slug ? PAGE_SLUG_GLOSSARY[slug.toLowerCase()] : undefined;
@@ -627,7 +628,7 @@ const ACTION_DESCRIBE_MAP: Readonly<Record<string, ActionDescribeFn>> = Object.f
 });
 
 function describeActionHuman(step: Rec, ctx: ProseContext): string {
-  const op = String(step?.action ?? '').trim();
+  const op = textOrEmpty(step?.action).trim();
   if (!op || op === 'ai_begin') return '';
   const needsTarget = !['goto', 'reload', 'dialog', 'tab_new', 'tab_switch', 'tab_close', 'tab_sync', 'frame_exit', 'wait_ai_idle'].includes(op);
   const locs = Array.isArray(step.locators) ? step.locators : [];
@@ -654,7 +655,7 @@ function formatCountExpected(raw: unknown): string {
 }
 
 function describeAttributeAssertion(step: Rec, target: string, exp: string): string {
-  const attrName = String(step.attribute ?? step.name ?? '').trim().toLowerCase();
+  const attrName = textOrEmpty(step.attribute ?? step.name).trim().toLowerCase();
   const boolMap = BOOLEAN_ATTR_PHRASES[attrName];
   const expLower = String(exp ?? '').trim().toLowerCase();
   if (boolMap && Object.hasOwn(boolMap, expLower)) {
@@ -705,7 +706,7 @@ const ASSERTION_DESCRIBE_MAP: Readonly<Record<string, AssertionDescribeFn>> = Ob
 });
 
 function describeAssertionHuman(assertion: Rec, ctx: ProseContext): string {
-  const op = String(assertion?.assertion ?? assertion?.kind ?? '').trim();
+  const op = textOrEmpty(assertion?.assertion ?? assertion?.kind).trim();
   if (!op) return '';
   const locs = Array.isArray(assertion.locators) ? assertion.locators : [];
   const hasTarget = Boolean(assertion.target || assertion.selector || locs.length || assertion.label || assertion.placeholder || assertion.role);
@@ -748,7 +749,7 @@ function collectStepsAndAssertions(automation: unknown): { actionSteps: Rec[]; a
 
 function synthesizeLinkNavigationExpected(actionSteps: Rec[], assertionItems: Rec[], ctx: ProseContext): string[] | null {
   const hasClick = actionSteps.some((step) => step.action === 'click' || step.action === 'dblclick');
-  const urlAsrtIdx = assertionItems.findIndex((a) => ['url_contains', 'url', 'url_equals'].includes(String(a?.assertion ?? a?.kind ?? '').trim()));
+  const urlAsrtIdx = assertionItems.findIndex((a) => ['url_contains', 'url', 'url_equals'].includes(textOrEmpty(a?.assertion ?? a?.kind).trim()));
   if (!hasClick || urlAsrtIdx < 0) return null;
 
   const urlAsrt = assertionItems[urlAsrtIdx] as Rec;
@@ -758,7 +759,7 @@ function synthesizeLinkNavigationExpected(actionSteps: Rec[], assertionItems: Re
   for (let i = 0; i < assertionItems.length; i += 1) {
     if (i === urlAsrtIdx) continue;
     const item = assertionItems[i] as Rec;
-    const op = String(item?.assertion ?? item?.kind ?? '').trim();
+    const op = textOrEmpty(item?.assertion ?? item?.kind).trim();
     if (['contains', 'text_contains', 'text', 'title'].includes(op)) {
       const exp = humanizeValue(item.expected ?? item.text ?? '');
       if (exp) {
@@ -816,7 +817,7 @@ function reorderPreArmedDialogs(actionSteps: Rec[]): Rec[] {
         dialogRun.push(actionSteps[j] as Rec);
         j += 1;
       }
-      if (j < actionSteps.length && DIALOG_TRIGGER_ACTIONS.has(String(actionSteps[j]?.action ?? ''))) {
+      if (j < actionSteps.length && DIALOG_TRIGGER_ACTIONS.has(textOrEmpty(actionSteps[j]?.action))) {
         ordered.push(actionSteps[j] as Rec, ...dialogRun);
         i = j + 1;
         continue;
@@ -843,7 +844,7 @@ export function synthesizeHumanCaseProse({
 } = {}): { steps: string[]; expected: string[]; synthesized: boolean } {
   const auto = asRec(automation);
   const effectiveUrl = String(startUrl || auto?.start_url || auto?.startUrl || '').trim();
-  const ctx: ProseContext = { startUrl: effectiveUrl, title: String(title ?? ''), pageTitle: String(pageTitle ?? ''), controlLabels };
+  const ctx: ProseContext = { startUrl: effectiveUrl, title: textOrEmpty(title), pageTitle: textOrEmpty(pageTitle), controlLabels };
   const { actionSteps, assertionItems } = collectStepsAndAssertions(automation);
   if (!actionSteps.length && !assertionItems.length && !effectiveUrl) {
     return { steps: [], expected: [], synthesized: false };

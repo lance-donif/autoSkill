@@ -44,7 +44,7 @@ function asRecord(value: unknown): JsonRecord {
     : {};
 }
 
-test('applyMetadata 保留顶层 EP/BVA 字段并让 deriveEpBvaCoveredKeys 核销绑定与 slot_sample', () => {
+void test('applyMetadata 保留顶层 EP/BVA 字段并让 deriveEpBvaCoveredKeys 核销绑定与 slot_sample', () => {
   const caseItem = buildUiCase('TC-EP-BVA-TOP', 'EP/BVA 顶层绑定透传');
   const bindings = [
     { control_id: 'price', slot_kind: 'min', sample: '0' },
@@ -87,7 +87,7 @@ test('applyMetadata 保留顶层 EP/BVA 字段并让 deriveEpBvaCoveredKeys 核�
   }
 });
 
-test('applyMetadata 保留 payload.extensions 中的 EP/BVA 字段与 covered_ep_bva', () => {
+void test('applyMetadata 保留 payload.extensions 中的 EP/BVA 字段与 covered_ep_bva', () => {
   const caseItem = buildUiCase('TC-EP-BVA-EXT', 'EP/BVA 扩展字段透传');
   const extensionPayload: JsonRecord = {
     ep_bva_keys: ['stock:zero'],
@@ -115,7 +115,7 @@ test('applyMetadata 保留 payload.extensions 中的 EP/BVA 字段与 covered_ep
   }
 });
 
-test('run-cases 经真实 /api/browser/raw 路由把顶层与 spec.extensions 的 EP/BVA 字段透传给提交处理器', async () => {
+void test('run-cases 经真实 /api/browser/raw 路由把顶层与 spec.extensions 的 EP/BVA 字段透传给提交处理器', async () => {
   await withTempWorkspace(async (root) => {
     const originalHandler = executeCaseSubmitHandler;
     const server = await startTestServer(root);
@@ -227,7 +227,7 @@ test('run-cases 经真实 /api/browser/raw 路由把顶层与 spec.extensions �
   });
 });
 
-test('更新已有用例时 applyMetadata 保留 current.extensions 中的 EP/BVA 绑定', () => {
+void test('更新已有用例时 applyMetadata 保留 current.extensions 中的 EP/BVA 绑定', () => {
   const current = buildUiCase('TC-EP-BVA-UPDATE', '旧标题');
   const bindings = [{ control_id: 'amount', slot_kind: 'min', sample: '0' }];
   const initialPayload: JsonRecord = {

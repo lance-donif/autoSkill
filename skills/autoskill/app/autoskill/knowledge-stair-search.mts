@@ -1,4 +1,5 @@
 // STAIR search scoring, proximity boost, dual-mode abstention gate, and residual multi-hop expansion.
+import { textOrEmpty } from './core/text.mts';
 import {
   expandQueryTerms,
   STRICT_CODE_RE,
@@ -227,7 +228,7 @@ function formatMatch(entry: IndexEntry, score: number, queryTermList: readonly s
 
 export function searchCorpus(index: CorpusIndex, query: unknown, { limit = 50 }: SearchOptions = {}): SearchMatch[] {
   if (!Number.isFinite(limit) || limit <= 0) return [];
-  const q = String(query ?? '').trim();
+  const q = textOrEmpty(query).trim();
   const entries = index.entries;
   if (!q || !entries.length) return [];
 
