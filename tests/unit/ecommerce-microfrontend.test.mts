@@ -403,14 +403,18 @@ function createMockElement(tagName: string, opts: MockElementOptions = {}): Mock
     Object.assign(el, opts.extra);
   }
   if (Array.isArray(opts.children)) {
-    for (const child of opts.children) el.appendChild(child);
+    for (const child of opts.children) {
+      el.appendChild(child);
+    }
   }
   return el;
 }
 
 function setOwnerDocRecursive(node: MockElement, doc: MockDocument): void {
   node.ownerDocument = doc;
-  for (const ch of node.children || []) setOwnerDocRecursive(ch, doc);
+  for (const ch of node.children || []) {
+    setOwnerDocRecursive(ch, doc);
+  }
 }
 
 function createMockDocument({
@@ -479,7 +483,9 @@ function createMockDocument({
 
 function createShadowRoot(ownerDoc: MockDocument, children: MockElement[] = []): MockShadowRoot {
   const hostContainer = createMockElement('div', { ownerDocument: ownerDoc });
-  for (const ch of children) hostContainer.appendChild(ch);
+  for (const ch of children) {
+    hostContainer.appendChild(ch);
+  }
   return {
     nodeType: 11,
     ownerDocument: ownerDoc,

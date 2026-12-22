@@ -151,7 +151,9 @@ function scheduleTimer(state: ArenaState, fn: () => void, delayMs: number): Node
 }
 
 function clearAllTimers(state: ArenaState): void {
-  for (const timer of state.timers) clearTimeout(timer);
+  for (const timer of state.timers) {
+    clearTimeout(timer);
+  }
   state.timers.clear();
   state.jobTimers.clear();
   state.turnControllers.clear();

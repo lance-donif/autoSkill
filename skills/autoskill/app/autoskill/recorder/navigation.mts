@@ -187,7 +187,9 @@ export function navigationCommands(
             if (cell.contains(el)) {
               if (rawText === cleanBtn) continue;
               const clone = cell.cloneNode(true);
-              for (const act of Array.from(clone.querySelectorAll(ACTION_SEL))) act.remove();
+              for (const act of Array.from(clone.querySelectorAll(ACTION_SEL))) {
+                act.remove();
+              }
               if (!cleanMeta(clone.textContent || '', 20)) continue;
             }
             const cellVal = rawText.slice(0, 20).trim();
@@ -210,7 +212,9 @@ export function navigationCommands(
         };
         return list.map((el): NavSnapshotItem | null => {
           if (typeof el?.closest !== 'function' || !el.isConnected || !el.getClientRects().length || el.matches(':disabled,[aria-disabled=true]') ||
-            g.getComputedStyle(el).visibility !== 'visible' || el.closest('[inert],[aria-hidden=true]')) return null;
+            g.getComputedStyle(el).visibility !== 'visible' || el.closest('[inert],[aria-hidden=true]')) {
+            return null;
+          }
           const link = el.closest('a[href]');
           const linkHref = link?.href || '';
           const linkAllowed = !link || sameOriginOrUpgrade(linkHref, g.location.origin) || sameOriginOrUpgrade(linkHref, baseOrigin);

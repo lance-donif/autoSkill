@@ -109,7 +109,9 @@ export async function tryReuseApiLogin(
     ? await apiReplay(host, targetClient, probe, { ...kept }, { kind: 'login_probe', managedSession: true })
     : { status: 'Pass' };
   if (probeRes.status !== 'Pass') return null;
-  for (const name of wanted) targetVars[name] = kept[name];
+  for (const name of wanted) {
+    targetVars[name] = kept[name];
+  }
   host._applyExplicitInputs(targetVars);
   return host.attempt(caseObj, 'session_reuse', () => ({
     status: 'Pass',

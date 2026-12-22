@@ -961,7 +961,9 @@ describe('Plan granularity guard, binding guidance, and pre-bound write gate', (
             const execData = JSON.parse(readFileSync(execFile, 'utf8')) as {
               bindings?: Array<{ run_id?: string | null }>;
             };
-            for (const b of execData.bindings ?? []) b.run_id = runId;
+            for (const b of execData.bindings ?? []) {
+              b.run_id = runId;
+            }
             writeFileSync(execFile, JSON.stringify(execData), 'utf8');
           });
 

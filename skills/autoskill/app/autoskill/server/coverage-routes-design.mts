@@ -415,7 +415,9 @@ export async function handleInventoryScan(
     };
     for (const rawList of [reqBody.same_origin_links, payload.same_origin_links, reqBody.links, payload.links]) {
       if (Array.isArray(rawList)) {
-        for (const item of rawList) pushSameOrigin(item);
+        for (const item of rawList) {
+          pushSameOrigin(item);
+        }
       }
     }
     for (const ctrl of asRecordArray(payload.visible_controls)) {
@@ -882,7 +884,9 @@ function dedupeOutOfScopeEntries(existing: readonly unknown[], incoming: readonl
     }
     return false;
   };
-  for (const item of existing) put(item, false);
+  for (const item of existing) {
+    put(item, false);
+  }
   const novelIncoming: unknown[] = [];
   for (const item of incoming) {
     if (put(item, true)) novelIncoming.push(item);
@@ -1157,13 +1161,19 @@ export function handleDesignReview(
     });
   }
   if (Array.isArray(effectiveGate.blockers) && effectiveGate.passed !== true) {
-    for (const item of effectiveGate.blockers) collectedBlockers.push(toCompactDesignIssue(item, 'error'));
+    for (const item of effectiveGate.blockers) {
+      collectedBlockers.push(toCompactDesignIssue(item, 'error'));
+    }
   }
   if (Array.isArray(validation.errors)) {
-    for (const item of validation.errors) collectedBlockers.push(toCompactDesignIssue(item, 'error'));
+    for (const item of validation.errors) {
+      collectedBlockers.push(toCompactDesignIssue(item, 'error'));
+    }
   }
   if (Array.isArray(validation.blockers)) {
-    for (const item of validation.blockers) collectedBlockers.push(toCompactDesignIssue(item, 'error'));
+    for (const item of validation.blockers) {
+      collectedBlockers.push(toCompactDesignIssue(item, 'error'));
+    }
   }
   for (const item of rawIssues) {
     if (isJsonRecord(item) && String(item.severity ?? '').toLowerCase() === 'error') {
@@ -1291,16 +1301,24 @@ export function projectDesignReviewCompact(payload: JsonRecord): JsonRecord {
     }
   }
   if (Array.isArray(validation.errors)) {
-    for (const item of validation.errors) blockers.push(toCompactDesignIssue(item, 'error'));
+    for (const item of validation.errors) {
+      blockers.push(toCompactDesignIssue(item, 'error'));
+    }
   }
   if (Array.isArray(validation.blockers)) {
-    for (const item of validation.blockers) blockers.push(toCompactDesignIssue(item, 'error'));
+    for (const item of validation.blockers) {
+      blockers.push(toCompactDesignIssue(item, 'error'));
+    }
   }
   if (Array.isArray(designGate.warnings)) {
-    for (const item of designGate.warnings) warnings.push(toCompactDesignIssue(item, 'warning'));
+    for (const item of designGate.warnings) {
+      warnings.push(toCompactDesignIssue(item, 'warning'));
+    }
   }
   if (Array.isArray(validation.warnings)) {
-    for (const item of validation.warnings) warnings.push(toCompactDesignIssue(item, 'warning'));
+    for (const item of validation.warnings) {
+      warnings.push(toCompactDesignIssue(item, 'warning'));
+    }
   }
   const rawValidationIssues = Array.isArray(validation.issues) ? validation.issues : [];
   if (rawValidationIssues.length > 0) {

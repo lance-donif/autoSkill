@@ -191,10 +191,26 @@ export function splitSelectorChain(raw: string): string[] {
       buf += ch;
       continue;
     }
-    if (ch === '[') { bracketDepth += 1; buf += ch; continue; }
-    if (ch === ']') { bracketDepth = Math.max(0, bracketDepth - 1); buf += ch; continue; }
-    if (ch === '(') { parenDepth += 1; buf += ch; continue; }
-    if (ch === ')') { parenDepth = Math.max(0, parenDepth - 1); buf += ch; continue; }
+    if (ch === '[') {
+      bracketDepth += 1;
+      buf += ch;
+      continue;
+    }
+    if (ch === ']') {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      buf += ch;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      buf += ch;
+      continue;
+    }
+    if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1);
+      buf += ch;
+      continue;
+    }
     if (bracketDepth === 0 && parenDepth === 0 && ch === '>' && next === '>') {
       const seg = buf.trim();
       if (seg) parts.push(seg);

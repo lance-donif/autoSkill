@@ -41,7 +41,9 @@ function difference<T>(a: Set<T>, b: Set<T>): Set<T> {
 function union<T>(...sets: Set<T>[]): Set<T> {
   const out = new Set<T>();
   for (const s of sets) {
-    for (const item of s) out.add(item);
+    for (const item of s) {
+      out.add(item);
+    }
   }
   return out;
 }
@@ -120,7 +122,9 @@ function loadCliSpec(repoRoot: string): CliSpec {
       }
     }
     if (!name) {
-      for (const f of opts) globalFlags.add(f);
+      for (const f of opts) {
+        globalFlags.add(f);
+      }
     } else {
       cmdFlags.set(name, opts);
       const topCmd = name.split(/\s+/)[0];
@@ -245,7 +249,9 @@ function collectSkillFlagUses(
         if (['sh', 'bash', 'shell', 'console', 'ps1', 'powershell', 'cmd', ''].includes(fenceLang)) {
           for (const use of extractCommandFlagUses(stripped, topCmds)) {
             uses.push({ file: rel, line: i + 1, ...use });
-            for (const fl of use.flags) docFlags.add(fl);
+            for (const fl of use.flags) {
+              docFlags.add(fl);
+            }
           }
         }
       } else {
@@ -254,7 +260,9 @@ function collectSkillFlagUses(
           if (!snippet) continue;
           for (const use of extractCommandFlagUses(snippet, topCmds)) {
             uses.push({ file: rel, line: i + 1, ...use });
-            for (const fl of use.flags) docFlags.add(fl);
+            for (const fl of use.flags) {
+              docFlags.add(fl);
+            }
           }
         }
       }
@@ -387,7 +395,9 @@ async function main(): Promise<void> {
       allowed = union(cmdFlags.get(use.top) ?? new Set(), globalFlags);
       for (const [k, v] of cmdFlags.entries()) {
         if (k.startsWith(`${use.top} `)) {
-          for (const f of v) allowed.add(f);
+          for (const f of v) {
+            allowed.add(f);
+          }
         }
       }
     } else {

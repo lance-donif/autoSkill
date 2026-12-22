@@ -187,7 +187,7 @@ function writeGroupRow(
   appendCells: AppendCellsFn,
   { note = '' } = {},
 ) {
-  appendCells(sheet, [name, ...Array<string>(11).fill(''), note, '']);
+  appendCells(sheet, [name, ...Array.from({ length: 11 }, () => ''), note, '']);
   const number = sheet.max_row;
   styleRow(sheet, number, { group: true });
   const fill = new PatternFill('solid', COLORS[Math.min(depth, 4) - 1] ?? 'BFBFBF');
@@ -331,7 +331,9 @@ function verifyCaseQualityGates(sheet: SheetLike, grouped: Set<number>, rows: Wo
 function collectGroupedRowNumbers(sheet: SheetLike): Set<number> {
   const grouped = new Set<number>();
   for (const merged of sheet.merged_cells.ranges) {
-    for (let r = merged.min_row; r <= merged.max_row; r += 1) grouped.add(r);
+    for (let r = merged.min_row; r <= merged.max_row; r += 1) {
+      grouped.add(r);
+    }
   }
   return grouped;
 }

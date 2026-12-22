@@ -102,7 +102,9 @@ export function buildPlan(chosen: string[], casesMap: Record<string, RunnerCase>
     const added = order.slice(first);
     validatePostconditions(casesMap, added);
     for (const key of added) {
-      for (const target of casesMap[key]?.extensions?.postconditions ?? []) targetSet.add(target);
+      for (const target of casesMap[key]?.extensions?.postconditions ?? []) {
+        targetSet.add(target);
+      }
     }
   }
   return order.map((caseId) => [caseId, !targetSet.has(caseId)]);
@@ -125,8 +127,12 @@ export function buildExecutionPlanForSession(chosen: string[], session: RunnerSe
     placed.add(id);
     ordered.push([id, Boolean(prereqFlagById.get(id))]);
   };
-  for (const id of regSchedule.ordered_all_ids) placeWithDeps(id);
-  for (const [id] of basePlan) placeWithDeps(id);
+  for (const id of regSchedule.ordered_all_ids) {
+    placeWithDeps(id);
+  }
+  for (const [id] of basePlan) {
+    placeWithDeps(id);
+  }
   return ordered;
 }
 

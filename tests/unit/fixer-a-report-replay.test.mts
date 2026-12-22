@@ -626,7 +626,9 @@ describe('Fixer A regressions: self-healed evidence, failed draft gate, non-muta
 
     // 1: click #killIframe (inside iframe) -> removes the containing iframe from the parent document
     const b1 = await actionContract.captureBeforeAction(driver, automation.actions[1] as ActionStep, tracker);
-    for (const key of state.visible.keys()) state.visible.set(key, false);
+    for (const key of state.visible.keys()) {
+      state.visible.set(key, false);
+    }
     state.netSeq = 5;
     await actionContract.verifyPostActionAndBuildEvidence(driver, automation.actions[1] as ActionStep, 1, b1, tracker, 2, null, 0);
     assert.equal(tracker.mutationCount, 1);

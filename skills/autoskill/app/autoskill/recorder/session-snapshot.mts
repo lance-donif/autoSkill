@@ -260,7 +260,9 @@ export function mergeDeltaRefs(
   const removed = Array.isArray(data?.removedRefs)
     ? data.removedRefs
     : (Array.isArray(data?.removed_refs) ? data.removed_refs : []);
-  for (const key of removed) Reflect.deleteProperty(merged, String(key).replace(/^@/, ''));
+  for (const key of removed) {
+    Reflect.deleteProperty(merged, String(key).replace(/^@/, ''));
+  }
   Object.assign(merged, incoming);
   rec.refs = merged;
   return rec.refs;

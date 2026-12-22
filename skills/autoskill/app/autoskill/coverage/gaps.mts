@@ -400,8 +400,12 @@ function mergeEpBvaManifestGaps(
     }
     if (item.scenario_id) seenExplicitScenarioIds.add(item.scenario_id);
   };
-  for (const item of missingBoundaries) indexExisting(item);
-  for (const item of missingEquivalence) indexExisting(item);
+  for (const item of missingBoundaries) {
+    indexExisting(item);
+  }
+  for (const item of missingEquivalence) {
+    indexExisting(item);
+  }
 
   for (const manifest of manifests) {
     const pageUrl = String(manifest.page_url || '').trim();

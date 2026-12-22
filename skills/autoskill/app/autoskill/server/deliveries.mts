@@ -1,4 +1,5 @@
 // Durable host delivery receipts; an uncertain delivery is investigated before it is retried.
+import type { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import * as database from '../database.mts';
 import { withTransaction } from '../database.mts';
@@ -59,14 +60,14 @@ export function pendingDeliveries(host = 'dsh', { offset = 0, limit = 50 }: { of
     const stamp = database.now();
     const expired = "state = 'dispatching' AND lease_until <= ?";
     if (conn.prepare(`SELECT 1 FROM host_outbox WHERE ${expired} LIMIT 1`).get(stamp)) {
-      database.transaction(conn as unknown as import('node:sqlite').DatabaseSync, () => {
+      database.transaction(conn as unknown as DatabaseSync, () => {
         conn.prepare(
           "UPDATE host_outbox SET state = 'unknown', reason = '投递租约已过期，需要查询宿主收据', updated_at = ? "
           + `WHERE ${expired}`,
         ).run(stamp, stamp);
       });
     }
-    return withTransaction(conn as unknown as import('node:sqlite').DatabaseSync, () => {
+    return withTransaction(conn as unknown as DatabaseSync, () => {
       const countRow = conn.prepare("SELECT COUNT(*) AS n FROM host_outbox WHERE host = ? AND state != 'delivered'").get(host) as { n: number };
       const total = countRow.n;
       const rows = offset < total

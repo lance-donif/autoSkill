@@ -250,7 +250,9 @@ export function moveCases(
     }
     const missing = ids.filter((id) => !Object.hasOwn(current.assignments, id));
     if (missing.length) throw new Error(`这些用例不存在或已归档：${missing.join('、')}`);
-    for (const id of ids) current.assignments[id] = target;
+    for (const id of ids) {
+      current.assignments[id] = target;
+    }
     return publishFolders(projectId, current, head, '移动用例到文件夹');
   });
 }

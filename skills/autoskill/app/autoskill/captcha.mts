@@ -425,7 +425,9 @@ function readJpegSofDimensions(buf: Buffer, pos: number, segLen: number): { widt
 
 function skipJpegFillBytes(buf: Buffer, start: number): number {
   let pos = start;
-  while (pos < buf.length && buf[pos] === 0xff) pos += 1;
+  while (pos < buf.length && buf[pos] === 0xff) {
+    pos += 1;
+  }
   return pos;
 }
 

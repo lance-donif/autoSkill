@@ -315,139 +315,150 @@ export interface ZipReaderOptions {
   maxEntryBytes?: number;
 }
 
-export class ZipReader {
-  #buf: Buffer;
-  #entries: ZipEntryInfo[];
-  #byName: Map<string, ZipEntryInfo>;
-  #maxEntryBytes: number;
+interface ReaderState {
+  buf: Buffer;
+  entries: ZipEntryInfo[];
+  byName: Map<string, ZipEntryInfo>;
+  maxEntryBytes: number;
+}
 
+// Keep the archive bytes and size limits inaccessible to JavaScript callers.
+const readerStates = new WeakMap<ZipReader, ReaderState>();
+
+function readerState(reader: ZipReader): ReaderState {
+  const state = readerStates.get(reader);
+  if (!state) throw new TypeError('Invalid ZipReader receiver');
+  return state;
+}
+
+function parseCentralDirectory(state: ReaderState): void {
+  const buf = state.buf;
+  if (buf.length < 22) throw new BadZipError('ZIP 文件过小或已损坏');
+  const eocdOffset = findEocdOffset(buf);
+  let totalEntries = buf.readUInt16LE(eocdOffset + 10);
+  let cdSize = buf.readUInt32LE(eocdOffset + 12);
+  let cdOffset = buf.readUInt32LE(eocdOffset + 16);
+
+  if (eocdOffset >= 20 && buf.readUInt32LE(eocdOffset - 20) === ZIP64_LOCATOR_SIG) {
+    const z64Offset = Number(buf.readBigUInt64LE(eocdOffset - 12));
+    if (z64Offset >= 0 && z64Offset + 56 <= buf.length && buf.readUInt32LE(z64Offset) === ZIP64_EOCD_SIG) {
+      totalEntries = Number(buf.readBigUInt64LE(z64Offset + 32));
+      cdSize = Number(buf.readBigUInt64LE(z64Offset + 40));
+      cdOffset = Number(buf.readBigUInt64LE(z64Offset + 48));
+    }
+  }
+
+  if (cdOffset < 0 || cdOffset + cdSize > eocdOffset) {
+    throw new BadZipError('ZIP 中央目录偏移或大小越界');
+  }
+
+  let pos = cdOffset;
+  const end = cdOffset + cdSize;
+  for (let i = 0; i < totalEntries && pos < end; i += 1) {
+    if (pos + 46 > end || buf.readUInt32LE(pos) !== CENTRAL_DIR_SIG) {
+      throw new BadZipError('ZIP 中央目录条目损坏');
+    }
+    const versionMadeBy = buf.readUInt16LE(pos + 4);
+    const flags = buf.readUInt16LE(pos + 8);
+    const method = buf.readUInt16LE(pos + 10);
+    const dosTime = buf.readUInt16LE(pos + 12);
+    const dosDate = buf.readUInt16LE(pos + 14);
+    const crc = buf.readUInt32LE(pos + 16);
+    let compressedSize = buf.readUInt32LE(pos + 20);
+    let uncompressedSize = buf.readUInt32LE(pos + 24);
+    const nameLen = buf.readUInt16LE(pos + 28);
+    const extraLen = buf.readUInt16LE(pos + 30);
+    const commentLen = buf.readUInt16LE(pos + 32);
+    const externalAttr = buf.readUInt32LE(pos + 38);
+    let localOffset = buf.readUInt32LE(pos + 42);
+
+    const nextPos = pos + 46 + nameLen + extraLen + commentLen;
+    if (nextPos > end) throw new BadZipError('ZIP 中央目录条目长度越界');
+
+    const nameBuf = buf.subarray(pos + 46, pos + 46 + nameLen);
+    const encoding: BufferEncoding = (flags & UTF8_FLAG) ? 'utf8' : 'latin1';
+    const filename = normalizeZipPath(nameBuf.toString(encoding));
+
+    if (extraLen > 0 && (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff || localOffset === 0xffffffff)) {
+      const extraBuf = buf.subarray(pos + 46 + nameLen, pos + 46 + nameLen + extraLen);
+      const z64 = parseZip64Extra(
+        extraBuf,
+        uncompressedSize === 0xffffffff,
+        compressedSize === 0xffffffff,
+        localOffset === 0xffffffff,
+      );
+      if (z64.uncomp !== null) uncompressedSize = z64.uncomp;
+      if (z64.comp !== null) compressedSize = z64.comp;
+      if (z64.offset !== null) localOffset = z64.offset;
+    }
+
+    const info: ZipEntryInfo = {
+      filename,
+      isDir: filename.endsWith('/'),
+      method,
+      flags,
+      crc32: crc,
+      compressedSize,
+      fileSize: uncompressedSize,
+      localHeaderOffset: localOffset,
+      externalAttr,
+      createSystem: (versionMadeBy >> 8) & 0xff,
+      dosTime,
+      dosDate,
+      dateTime: fromDosDateTime(dosTime, dosDate),
+    };
+    state.entries.push(info);
+    state.byName.set(filename, info);
+    pos = nextPos;
+  }
+}
+
+export class ZipReader {
   constructor(bufferOrPath: Buffer | Uint8Array | string, { maxEntryBytes = DEFAULT_MAX_ENTRY_BYTES }: ZipReaderOptions = {}) {
-    this.#buf = Buffer.isBuffer(bufferOrPath)
+    const buf = Buffer.isBuffer(bufferOrPath)
       ? bufferOrPath
       : bufferOrPath instanceof Uint8Array
         ? Buffer.from(bufferOrPath)
         : readFileSync(bufferOrPath);
-    this.#maxEntryBytes = Number.isFinite(maxEntryBytes) && maxEntryBytes >= 0 ? maxEntryBytes : DEFAULT_MAX_ENTRY_BYTES;
-    this.#entries = [];
-    this.#byName = new Map();
-    this.#parseCentralDirectory();
-  }
-
-  #parseCentralDirectory(): void {
-    const buf = this.#buf;
-    if (buf.length < 22) throw new BadZipError('ZIP 文件过小或已损坏');
-    const eocdOffset = findEocdOffset(buf);
-    let totalEntries = buf.readUInt16LE(eocdOffset + 10);
-    let cdSize = buf.readUInt32LE(eocdOffset + 12);
-    let cdOffset = buf.readUInt32LE(eocdOffset + 16);
-
-    if (eocdOffset >= 20 && buf.readUInt32LE(eocdOffset - 20) === ZIP64_LOCATOR_SIG) {
-      const z64Offset = Number(buf.readBigUInt64LE(eocdOffset - 12));
-      if (z64Offset >= 0 && z64Offset + 56 <= buf.length && buf.readUInt32LE(z64Offset) === ZIP64_EOCD_SIG) {
-        totalEntries = Number(buf.readBigUInt64LE(z64Offset + 32));
-        cdSize = Number(buf.readBigUInt64LE(z64Offset + 40));
-        cdOffset = Number(buf.readBigUInt64LE(z64Offset + 48));
-      }
-    }
-
-    if (cdOffset < 0 || cdOffset + cdSize > eocdOffset) {
-      throw new BadZipError('ZIP 中央目录偏移或大小越界');
-    }
-
-    let pos = cdOffset;
-    const end = cdOffset + cdSize;
-    for (let i = 0; i < totalEntries && pos < end; i += 1) {
-      if (pos + 46 > end || buf.readUInt32LE(pos) !== CENTRAL_DIR_SIG) {
-        throw new BadZipError('ZIP 中央目录条目损坏');
-      }
-      const versionMadeBy = buf.readUInt16LE(pos + 4);
-      const flags = buf.readUInt16LE(pos + 8);
-      const method = buf.readUInt16LE(pos + 10);
-      const dosTime = buf.readUInt16LE(pos + 12);
-      const dosDate = buf.readUInt16LE(pos + 14);
-      const crc = buf.readUInt32LE(pos + 16);
-      let compressedSize = buf.readUInt32LE(pos + 20);
-      let uncompressedSize = buf.readUInt32LE(pos + 24);
-      const nameLen = buf.readUInt16LE(pos + 28);
-      const extraLen = buf.readUInt16LE(pos + 30);
-      const commentLen = buf.readUInt16LE(pos + 32);
-      const externalAttr = buf.readUInt32LE(pos + 38);
-      let localOffset = buf.readUInt32LE(pos + 42);
-
-      const nextPos = pos + 46 + nameLen + extraLen + commentLen;
-      if (nextPos > end) throw new BadZipError('ZIP 中央目录条目长度越界');
-
-      const nameBuf = buf.subarray(pos + 46, pos + 46 + nameLen);
-      const encoding: BufferEncoding = (flags & UTF8_FLAG) ? 'utf8' : 'latin1';
-      const filename = normalizeZipPath(nameBuf.toString(encoding));
-
-      if (extraLen > 0 && (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff || localOffset === 0xffffffff)) {
-        const extraBuf = buf.subarray(pos + 46 + nameLen, pos + 46 + nameLen + extraLen);
-        const z64 = parseZip64Extra(
-          extraBuf,
-          uncompressedSize === 0xffffffff,
-          compressedSize === 0xffffffff,
-          localOffset === 0xffffffff,
-        );
-        if (z64.uncomp !== null) uncompressedSize = z64.uncomp;
-        if (z64.comp !== null) compressedSize = z64.comp;
-        if (z64.offset !== null) localOffset = z64.offset;
-      }
-
-      const info: ZipEntryInfo = {
-        filename,
-        isDir: filename.endsWith('/'),
-        method,
-        flags,
-        crc32: crc,
-        compressedSize,
-        fileSize: uncompressedSize,
-        localHeaderOffset: localOffset,
-        externalAttr,
-        createSystem: (versionMadeBy >> 8) & 0xff,
-        dosTime,
-        dosDate,
-        dateTime: fromDosDateTime(dosTime, dosDate),
-      };
-      this.#entries.push(info);
-      this.#byName.set(filename, info);
-      pos = nextPos;
-    }
+    const limit = Number.isFinite(maxEntryBytes) && maxEntryBytes >= 0 ? maxEntryBytes : DEFAULT_MAX_ENTRY_BYTES;
+    const state: ReaderState = { buf, maxEntryBytes: limit, entries: [], byName: new Map() };
+    parseCentralDirectory(state);
+    readerStates.set(this, state);
   }
 
   entries(): ZipEntryInfo[] {
-    return [...this.#entries];
+    return [...readerState(this).entries];
   }
 
   namelist(): string[] {
-    return this.#entries.map((entry) => entry.filename);
+    return readerState(this).entries.map((entry) => entry.filename);
   }
 
   has(name: string): boolean {
-    return this.#byName.has(name);
+    return readerState(this).byName.has(name);
   }
 
   getInfo(name: string): ZipEntryInfo {
-    const info = this.#byName.get(name);
+    const info = readerState(this).byName.get(name);
     if (!info) throw new BadZipError(`ZIP 中缺少条目：${name}`);
     return info;
   }
 
   readEntry(nameOrInfo: string | ZipEntryInfo): Buffer {
+    const { buf, maxEntryBytes } = readerState(this);
     const info = typeof nameOrInfo === 'string' ? this.getInfo(nameOrInfo) : nameOrInfo;
     if (info.flags & 0x01) {
       throw new BadZipError(`不支持加密 ZIP 条目：${info.filename}`);
     }
-    if (!Number.isSafeInteger(info.fileSize) || info.fileSize < 0 || info.fileSize > this.#maxEntryBytes) {
-      throw new BadZipError(`ZIP 条目解压大小超过上限（${this.#maxEntryBytes} 字节）：${info.filename}`);
+    if (!Number.isSafeInteger(info.fileSize) || info.fileSize < 0 || info.fileSize > maxEntryBytes) {
+      throw new BadZipError(`ZIP 条目解压大小超过上限（${maxEntryBytes} 字节）：${info.filename}`);
     }
-    if (!Number.isSafeInteger(info.compressedSize) || info.compressedSize < 0 || info.compressedSize > this.#maxEntryBytes) {
-      throw new BadZipError(`ZIP 条目压缩大小超过上限（${this.#maxEntryBytes} 字节）：${info.filename}`);
+    if (!Number.isSafeInteger(info.compressedSize) || info.compressedSize < 0 || info.compressedSize > maxEntryBytes) {
+      throw new BadZipError(`ZIP 条目压缩大小超过上限（${maxEntryBytes} 字节）：${info.filename}`);
     }
     if (info.method === METHOD_STORED && info.compressedSize !== info.fileSize) {
       throw new BadZipError(`ZIP STORED 条目压缩大小与解压大小不一致：${info.filename}`);
     }
-    const buf = this.#buf;
     const off = info.localHeaderOffset;
     if (off < 0 || off + 30 > buf.length || buf.readUInt32LE(off) !== LOCAL_FILE_HEADER_SIG) {
       throw new BadZipError(`ZIP 本地文件头损坏：${info.filename}`);
@@ -465,7 +476,7 @@ export class ZipReader {
       data = Buffer.from(compressed);
     } else if (info.method === METHOD_DEFLATED) {
       try {
-        data = inflateRawSync(compressed, { maxOutputLength: Math.max(1, Math.min(this.#maxEntryBytes, info.fileSize)) });
+        data = inflateRawSync(compressed, { maxOutputLength: Math.max(1, Math.min(maxEntryBytes, info.fileSize)) });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         throw new BadZipError(`ZIP 解压失败（${info.filename}）：${message}`);
@@ -492,7 +503,7 @@ export class ZipReader {
   }
 
   testZip(): string | null {
-    for (const info of this.#entries) {
+    for (const info of readerState(this).entries) {
       if (info.isDir) continue;
       try {
         this.readEntry(info);

@@ -193,7 +193,9 @@ function buildArchiveEntries(
     entries.push({ name: `projects/${projectId}/auth.json`, data: stableJson(safeAuth) });
     entries.push({ name: `projects/${projectId}/cases.json`, data: stableJson(selectedCases) });
 
-    for (const acctId of referencedAccountIds(safeConfig, selectedCases)) accountIdRefs.add(acctId);
+    for (const acctId of referencedAccountIds(safeConfig, selectedCases)) {
+      accountIdRefs.add(acctId);
+    }
 
     if (!syncOnly) {
       for (const extra of collectProjectExtras(projectDir)) {

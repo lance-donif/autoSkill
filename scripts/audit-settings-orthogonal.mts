@@ -279,7 +279,9 @@ export function main(): number {
   ];
   if (allIssues.length) {
     lines.push('', 'FAILURES:');
-    for (const item of allIssues) lines.push(`  - ${item}`);
+    for (const item of allIssues) {
+      lines.push(`  - ${item}`);
+    }
   }
   process.stdout.write(lines.join('\n') + '\n');
   return allIssues.length ? 1 : 0;

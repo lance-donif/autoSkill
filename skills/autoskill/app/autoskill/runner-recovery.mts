@@ -184,7 +184,9 @@ function collectPlanSyncFolders(run: RunnerRecord): Set<string> {
       };
       const bindFn = pubMod.designBindings ?? pubMod.design_bindings;
       if (typeof bindFn === 'function') {
-        for (const [, , folder] of bindFn(run)) folders.add(resolve(String(folder)));
+        for (const [, , folder] of bindFn(run)) {
+          folders.add(resolve(String(folder)));
+        }
       }
     } catch {
       // Ignore unmapped bindings.

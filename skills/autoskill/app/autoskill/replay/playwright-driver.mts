@@ -1332,7 +1332,9 @@ export class PlaywrightDriver {
       const { nodes } = await this._filterUnoccludedVisible(visibleNodes);
       return nodes.length;
     } finally {
-      for (const node of found) await node.dispose();
+      for (const node of found) {
+        await node.dispose();
+      }
     }
   }
 
@@ -1353,7 +1355,9 @@ export class PlaywrightDriver {
           }
           return chosen;
         }
-        for (const item of found) await item.dispose();
+        for (const item of found) {
+          await item.dispose();
+        }
         throw new StepError(
           TARGET_AMBIGUOUS,
           `目标不唯一（target_ambiguous）：定位器「${ir.describe_locator(locator)}」匹配到 ${activeVisible.length} 个可见可交互元素，拒绝盲点操作`,
@@ -1558,7 +1562,9 @@ export class PlaywrightDriver {
           const existing = Object.values(this.tabs.known).includes(openedPage);
           if (!existing) {
             let nextId = Object.keys(this.tabs.known).length + 1;
-            while (Object.hasOwn(this.tabs.known, `t${nextId}`)) nextId += 1;
+            while (Object.hasOwn(this.tabs.known, `t${nextId}`)) {
+              nextId += 1;
+            }
             this.tabs.known[`t${nextId}`] = openedPage;
           }
           this.tabs.current = openedPage;

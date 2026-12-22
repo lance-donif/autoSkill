@@ -293,7 +293,9 @@ function findFeasibleExtension(
   const remaining = params.filter((p) => !Object.hasOwn(partialCombo, p.name));
   if (activeObjectRules.length === 0 && fnRules.length === 0) {
     const filled: ComboObject = { ...partialCombo };
-    for (const p of remaining) filled[p.name] = p.values[0];
+    for (const p of remaining) {
+      filled[p.name] = p.values[0];
+    }
     return filled;
   }
 

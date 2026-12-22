@@ -119,7 +119,9 @@ function joinRowCells(values: string[]): string {
 function collectNonActionText(node: AriaNode, parts: string[]): void {
   if (CLICKABLE.has(node.role) && node.role !== 'link') return;
   if (node.name) parts.push(node.name);
-  for (const child of node.children) collectNonActionText(child, parts);
+  for (const child of node.children) {
+    collectNonActionText(child, parts);
+  }
 }
 
 function hasOnlyButtonControls(node: AriaNode): boolean {
@@ -137,7 +139,9 @@ function hasOnlyButtonControls(node: AriaNode): boolean {
 
 function extractAriaCellText(cellNode: AriaNode): string {
   const parts: string[] = [];
-  for (const child of cellNode.children) collectNonActionText(child, parts);
+  for (const child of cellNode.children) {
+    collectNonActionText(child, parts);
+  }
   const fromChildren = cleanMetaText(parts.join(' '), 20);
   if (fromChildren) return fromChildren;
   if (hasOnlyButtonControls(cellNode)) return '';
@@ -253,7 +257,9 @@ export function parseSnapshot(text: unknown) {
     const textHit = TEXT_LINE.exec(line);
     if (textHit) {
       const indent = (textHit[1] ?? '').length;
-      while (stack.length && (stack.at(-1)?.indent ?? -1) >= indent) stack.pop();
+      while (stack.length && (stack.at(-1)?.indent ?? -1) >= indent) {
+        stack.pop();
+      }
       const value = (textHit[2] ?? textHit[3] ?? '').replace(/\\"/g, '"').trim();
       if (value) {
         words.push(value);
@@ -270,7 +276,9 @@ export function parseSnapshot(text: unknown) {
     const rawName = hit[3] ?? '';
     const rest = hit[4] ?? '';
     const indent = leading.length;
-    while (stack.length && (stack.at(-1)?.indent ?? -1) >= indent) stack.pop();
+    while (stack.length && (stack.at(-1)?.indent ?? -1) >= indent) {
+      stack.pop();
+    }
     const role = rawRole.toLowerCase();
     // Icon fonts put private-use glyphs into accessible names; they carry no meaning for the model.
     const name = rawName.replace(/\\"/g, '"').replace(/[\uE000-\uF8FF]/g, '').trim();

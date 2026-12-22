@@ -149,7 +149,9 @@ describe('Layer 2 PBT — ZIP, XLSX, cursor paging, and portable path-ref invari
           const step: { selected: number[]; page: { has_more: boolean; next_cursor: string | null } } =
             paging.select(items, { contentRevision: rev, query, limit, cursor });
           pages += 1;
-          for (const item of step.selected) collected.push(item);
+          for (const item of step.selected) {
+            collected.push(item);
+          }
           if (!step.page.has_more) {
             assert.equal(step.page.next_cursor, null);
             break;

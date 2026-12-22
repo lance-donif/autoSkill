@@ -254,7 +254,9 @@ export function getStateGraph(projectId: unknown, opts: GetStateGraphOptions = {
     .filter((edge): edge is TransitionRecord => edge !== null);
 
   const nodeMap = new Map<string, StateGraphNode>();
-  for (const page of pageRows) nodeMap.set(page.page_id, page);
+  for (const page of pageRows) {
+    nodeMap.set(page.page_id, page);
+  }
   const adjacency: Record<string, TransitionRecord[]> = {};
   for (const edge of edges) {
     const fromId = String(edge.from_page_id ?? '');

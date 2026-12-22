@@ -145,7 +145,9 @@ function cleanAction(step: JsonRecord, previous: JsonRecord): JsonRecord {
       if (!allowed.has(key)) Reflect.deleteProperty(step, key);
     }
     if (!needsTarget && step.action !== 'press') {
-      for (const key of TARGET_FIELDS) Reflect.deleteProperty(step, key);
+      for (const key of TARGET_FIELDS) {
+        Reflect.deleteProperty(step, key);
+      }
     }
   }
   return step;

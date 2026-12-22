@@ -327,11 +327,15 @@ function environmentInputs(
         else needed.add(name);
       }
     } else if (value && typeof value === 'object') {
-      for (const [key, item] of Object.entries(value)) visit(item, sensitive || SENSITIVE.test(key));
+      for (const [key, item] of Object.entries(value)) {
+        visit(item, sensitive || SENSITIVE.test(key));
+      }
     }
   }
   for (const c of cases.filter((item) => item.kind === 'api')) {
-    for (const field of ['path', 'headers', 'params', 'json', 'form']) visit(c[field]);
+    for (const field of ['path', 'headers', 'params', 'json', 'form']) {
+      visit(c[field]);
+    }
     visit(templateAssertions(c.assertions));
   }
   return [...needed].filter((key) => !secretsSeen.has(key)).sort().map((key) => ({

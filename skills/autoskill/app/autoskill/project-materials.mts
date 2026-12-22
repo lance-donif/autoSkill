@@ -226,7 +226,9 @@ export async function uploadKnowledge(
     data = Buffer.from(await source.arrayBuffer());
   } else if (source && Symbol.asyncIterator in source) {
     const chunks: Buffer[] = [];
-    for await (const chunk of source) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    for await (const chunk of source) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
     data = Buffer.concat(chunks);
   } else {
     throw new TypeError('不支持的上传内容类型');

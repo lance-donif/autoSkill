@@ -517,7 +517,9 @@ export function collectInputRoutes(
   const candidates: unknown[] = [];
   const pushList = (list: unknown): void => {
     if (!Array.isArray(list)) return;
-    for (const item of list) candidates.push(item);
+    for (const item of list) {
+      candidates.push(item);
+    }
   };
   pushList(options.visitedRoutes);
   pushList(options.visited_routes);

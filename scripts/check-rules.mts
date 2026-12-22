@@ -168,7 +168,9 @@ async function main() {
     ...(args.has('--git') ? checkGitRemote() : []),
   ];
   if (errors.length > 0) {
-    for (const err of errors) process.stderr.write(`[fail] ${err}\n`);
+    for (const err of errors) {
+      process.stderr.write(`[fail] ${err}\n`);
+    }
     process.exit(1);
   }
   if (!args.has('--meta-only')) {

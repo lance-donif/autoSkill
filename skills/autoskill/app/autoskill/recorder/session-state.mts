@@ -510,7 +510,9 @@ export const saveRec = (rec: RecordingState): void => {
 export function retainScreenshot(target: string, proof: JsonRecord): void {
   const rec = current(true);
   const evidence: JsonRecord = {};
-  for (const key of ['reference', 'sha256', 'width', 'height', 'doc']) evidence[key] = proof[key];
+  for (const key of ['reference', 'sha256', 'width', 'height', 'doc']) {
+    evidence[key] = proof[key];
+  }
   if (!rec.verification_screenshots) rec.verification_screenshots = [];
   rec.verification_screenshots.push({ target, ...evidence });
   if (rec.verification_screenshots.length > 50) {
@@ -551,7 +553,9 @@ export function relative(url: string, baseUrl: string): string {
 }
 
 export function activeTabUrl(rec: RecordingState | null | undefined): string {
-  for (const item of rec?.tab_info ?? []) if (item.active && item.url) return String(item.url);
+  for (const item of rec?.tab_info ?? []) {
+    if (item.active && item.url) return String(item.url);
+  }
   return '';
 }
 

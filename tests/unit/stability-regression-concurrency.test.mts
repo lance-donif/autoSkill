@@ -265,7 +265,9 @@ function createFlakyServerHandler(counters: FlakyCounters): HttpHandler {
 
 async function readRequestBody(req: IncomingMessage): Promise<string> {
   let body = '';
-  for await (const chunk of req) body += String(chunk);
+  for await (const chunk of req) {
+    body += String(chunk);
+  }
   return body;
 }
 
@@ -637,7 +639,9 @@ describe('Agent 06 — 用例稳定性分级准入、增量回归真实 Worker �
         // A terminal DB status precedes executor exit. Windows holds the workspace until exit.
         if (process.platform === 'win32') {
           const deadline = Date.now() + 5000;
-          while (process.getActiveResourcesInfo().includes('ProcessWrap') && Date.now() < deadline) await sleep(40);
+          while (process.getActiveResourcesInfo().includes('ProcessWrap') && Date.now() < deadline) {
+            await sleep(40);
+          }
           assert.ok(!process.getActiveResourcesInfo().includes('ProcessWrap'), 'executor still running at cleanup');
         }
       }
@@ -717,7 +721,9 @@ describe('Agent 06 — 用例稳定性分级准入、增量回归真实 Worker �
         });
         if (parallelWaiters.length >= 2) {
           const flush = parallelWaiters.splice(0, parallelWaiters.length);
-          for (const fn of flush) fn();
+          for (const fn of flush) {
+            fn();
+          }
         }
       } else {
         const timer = setTimeout(respond, 300);

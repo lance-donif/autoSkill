@@ -47,7 +47,9 @@ export async function exchange({ endpoint, request, authToken }: ExchangeInput, 
       let data = '';
       socket.setEncoding('utf8');
       socket.once('connect', () => socket.write(JSON.stringify(payload) + '\n'));
-      for await (const chunk of socket) data += chunk;
+      for await (const chunk of socket) {
+        data += chunk;
+      }
       return JSON.parse(data) as Record<string, unknown>;
     } catch (error) {
       const code = errorCode(error);

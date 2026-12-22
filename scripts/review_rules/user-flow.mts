@@ -128,7 +128,10 @@ function extractTopLevelFunctions(source: string): ExtractedFunction[] {
         i += 1;
         while (i < source.length) {
           if (source[i] === '\\') i += 2;
-          else if (source[i] === quote) { i += 1; break; }
+          else if (source[i] === quote) {
+            i += 1;
+            break;
+          }
           else i += 1;
         }
         continue;

@@ -512,7 +512,9 @@ function checkFormWorkflowCompletion(
     && fieldWrites.every((w) => ['select', 'check', 'uncheck'].includes(normLower(w.action)));
   const writtenKeys = new Set<string>();
   for (const write of fieldWrites) {
-    for (const key of extractStepLocatorKeys(write)) writtenKeys.add(key);
+    for (const key of extractStepLocatorKeys(write)) {
+      writtenKeys.add(key);
+    }
   }
   const hasCrossControlIsolationAssertion = onlySelectOrToggleWrites && allAssertions.some((a) => {
     const kind = normLower(a.assertion);

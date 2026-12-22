@@ -314,7 +314,9 @@ function collectPlanWorkbookCandidates(projectId: string, root: string): PlanWor
         })
         .filter((item): item is { xlsx: string; mtime: number } => item !== null)
         .sort((a, b) => b.mtime - a.mtime);
-      for (const item of dirs) candidates.push({ xlsx: item.xlsx, requireMatchingMeta: false });
+      for (const item of dirs) {
+        candidates.push({ xlsx: item.xlsx, requireMatchingMeta: false });
+      }
     } catch {
       // Ignore unreadable design-plans directory.
     }
@@ -907,7 +909,9 @@ export function _verify_task_workbook(
     const sheet = check.getSheet('功能测试用例');
     const grouped = new Set<number>();
     for (const merged of sheet.merged_cells.ranges) {
-      for (let r = merged.min_row; r <= merged.max_row; r += 1) grouped.add(r);
+      for (let r = merged.min_row; r <= merged.max_row; r += 1) {
+        grouped.add(r);
+      }
     }
     let caseCount = 0;
     let rowNum = 2;

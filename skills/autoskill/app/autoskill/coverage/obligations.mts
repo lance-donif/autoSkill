@@ -1745,9 +1745,13 @@ export function deriveRequirementObligations({
     if (nextSids.length) existing.scenario_ids = [...new Set([...existing.scenario_ids, ...nextSids])];
   };
 
-  for (const r of Array.isArray(requirements) ? requirements : []) addReq(r, 'requirement');
+  for (const r of Array.isArray(requirements) ? requirements : []) {
+    addReq(r, 'requirement');
+  }
   const designReqs = isRecord(design) && Array.isArray(design.requirements) ? design.requirements : [];
-  for (const r of designReqs) addReq(r, 'design');
+  for (const r of designReqs) {
+    addReq(r, 'design');
+  }
 
   const scopeItems = Array.isArray(scope)
     ? scope

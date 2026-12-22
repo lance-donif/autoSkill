@@ -380,7 +380,9 @@ function buildDefinition(item: Rec, number: number): Rec & { id: string } {
 export function _design_hash(row: Rec): string {
   const fields = [...plan.COLUMNS.slice(0, 8).map(([k]) => k ?? ''), 'description', 'requirement_ids', 'source', 'business_path'];
   const picked: Rec = {};
-  for (const key of fields) picked[key] = row[key] ?? null;
+  for (const key of fields) {
+    picked[key] = row[key] ?? null;
+  }
   return executionInputs.contentHash(picked);
 }
 
@@ -718,7 +720,9 @@ export function bindBatch(entries: Array<{ planCase: string; candidateCase: Rec;
       }
     }
   } catch (error) {
-    for (const entry of list) results.push({ error: errorMessage(error), code: errorCode(error), case: entry?.planCase, run_id: entry?.runId ?? null });
+    for (const entry of list) {
+      results.push({ error: errorMessage(error), code: errorCode(error), case: entry?.planCase, run_id: entry?.runId ?? null });
+    }
   }
   return results;
 }

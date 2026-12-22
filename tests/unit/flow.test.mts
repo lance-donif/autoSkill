@@ -153,7 +153,7 @@ test('长任务等到本轮结束，旧回复不通过，取消立即终止', as
   assert.equal(result.timedOut, false);
   assert.ok(result.elapsedMs >= 1802000);
   assert.ok((await waitForReply(async () => makeSnapshot({ ...baseline, text: '完成', done: true }), { ...options, timeoutSeconds: 1 })).timedOut);
-  await assert.rejects(waitForReply(async () => makeSnapshot(), { ...options, check() { throw Error('取消'); } }), /取消/);
+  await assert.rejects(waitForReply(async () => makeSnapshot(), { ...options, check() { throw new Error('取消'); } }), /取消/);
   assert.ok(testReply('reply_json', '{"ok":true,"n":1}', '{"ok":true}'));
   assert.ok(!testReply('reply_json', '{"ok":false}', '{"ok":true}'));
   assert.throws(() => validate({ start_url: '/', assertions: [{ assertion: 'reply_contains', expected: 'ok' }] }), /起点/);
@@ -197,7 +197,9 @@ test('同一批次的独立账号可同时领取，环境与账号变量分别�
   const cases = [c1, c2];
   seed(root, 'http://127.0.0.1:8792', cases);
   const ids = ['alice', 'bob'];
-  for (const id of ids) upsertAccount(id, { username: id, variables: { buyer: id } }, root);
+  for (const id of ids) {
+    upsertAccount(id, { username: id, variables: { buyer: id } }, root);
+  }
   const cfg = projects.config(project);
   cfg.environments = [{ id: 'qa', name: '测试', base_url: cfg.base_url, account_ids: ids, variables: { zone: 'west' } }];
   projects.setConfig(project, cfg, root);
@@ -206,7 +208,9 @@ test('同一批次的独立账号可同时领取，环境与账号变量分别�
   const [firstRun, secondRun] = runs;
   assert.ok(firstRun && secondRun);
   assert.equal(firstRun.batch_id, secondRun.batch_id);
-  for (const run of runs) assert.ok(db.claimRun(run.id, process.pid, 2, run.id));
+  for (const run of runs) {
+    assert.ok(db.claimRun(run.id, process.pid, 2, run.id));
+  }
   const [third] = await queueFlow(project, [c1.id], 'playwright', { environmentId: 'qa', accountId: ids[0] });
   assert.ok(third);
   assert.ok(!db.claimRun(third.id, process.pid, 3, third.id));
@@ -277,7 +281,9 @@ test('私有 Jev 测试服务只选可用站内入口，录制步骤能在无模
   const { server, url: base } = await startHttpServer(async (req, res) => {
     if (req.url === '/decide') {
       let body = '';
-      for await (const chunk of req) body += chunk;
+      for await (const chunk of req) {
+        body += chunk;
+      }
       const request = JSON.parse(body) as { model: string; questions: { next: { criteria: Record<string, unknown> } } };
       const criteria = request.questions.next.criteria;
       requests.push(criteria);
@@ -363,7 +369,9 @@ test('两个账号的接口请求真实重叠且使用各自输入', () => withT
   try {
     seed(root, base, ['001','002'].map(id => api('TC-API-' + id, '/{{zone}}/{{buyer}}')));
     const ids = ['alice','bob'];
-    for (const id of ids) upsertAccount(id, { username: id, variables: { buyer: id } }, root);
+    for (const id of ids) {
+      upsertAccount(id, { username: id, variables: { buyer: id } }, root);
+    }
     const cfg = projects.config(project);
     cfg.environments = [{ id: 'qa', name: '测试', base_url: base, account_ids: ids, variables: { zone: 'west' } }];
     projects.setConfig(project, cfg, root);

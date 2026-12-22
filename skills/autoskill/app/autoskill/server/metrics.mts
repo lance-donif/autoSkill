@@ -404,7 +404,9 @@ function prefetchParents(scope: Scope, rowsList: readonly SqlRow[]): void {
     const found = new Map<unknown, SqlRow>(
       connection.prepare(`SELECT * FROM runs WHERE id IN (${marks})`).all(...group).map((r) => [r.id, { ...r }]),
     );
-    for (const id of group) parents.set(id, found.get(id) ?? null);
+    for (const id of group) {
+      parents.set(id, found.get(id) ?? null);
+    }
   }
 }
 
@@ -760,7 +762,9 @@ export function taskStatus(scope: Scope): SqlRow {
       const marks = runIds.map(() => '?').join(',');
       const fetched = queryRows(scope, `SELECT * FROM runs WHERE id IN (${marks})`, runIds);
       prefetchChildren(scope, fetched, snap.connection);
-      for (const r of fetched) topRuns.set(r.id, r);
+      for (const r of fetched) {
+        topRuns.set(r.id, r);
+      }
     }
     for (const task of topTasks) {
       const run = task.last_run_id ? (topRuns.get(task.last_run_id) ?? null) : null;
@@ -834,7 +838,9 @@ function historyPage(
       }
     }
     const items = rowsList.map((row) => historyItem(scope, entity, row));
-    for (const item of items) item.history_status = historyStatus(item.state);
+    for (const item of items) {
+      item.history_status = historyStatus(item.state);
+    }
     return { items, total, state_counts: counts };
   });
 }

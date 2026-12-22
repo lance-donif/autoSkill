@@ -757,7 +757,9 @@ export function fallbackFilterSnapshotText(fullText: unknown, options: SnapshotS
     for (const hit of hits) {
       const lo = Math.max(0, hit - ctx);
       const hi = Math.min(allLines.length - 1, hit + ctx);
-      for (let k = lo; k <= hi; k += 1) mask[k] = 1;
+      for (let k = lo; k <= hi; k += 1) {
+        mask[k] = 1;
+      }
     }
     working = allLines.filter((_, idx) => mask[idx] === 1);
     meta.matched_count = hits.length;

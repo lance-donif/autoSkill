@@ -447,7 +447,9 @@ export function register(app: RunsRouteApp): void {
         ? (connection.prepare(`${metrics.PLANNED_RESULTS} AND plan.id=? ORDER BY target.key`).all(runId) as ResultRow[]).map((r) => ({ ...r }))
         : [];
       const results = rows.map((row) => resultView(row, { connection }));
-      for (const row of missing) results.push(resultView(row, { connection }));
+      for (const row of missing) {
+        results.push(resultView(row, { connection }));
+      }
       supplementUiSteps(run, results);
       const view = runView(run, { results: rows, connection });
       const extra = run.trigger === 'workflow' && run.session_id ? { workflow_id: run.session_id } : {};

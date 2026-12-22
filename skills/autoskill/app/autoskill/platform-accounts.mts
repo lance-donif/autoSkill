@@ -283,7 +283,9 @@ export function sharedProjects(root = workspace()): Map<string, SharedProjectRef
       if (!isRecord(env)) continue;
       const envAccounts = Array.isArray(env.account_ids) ? env.account_ids : [];
       const accounts = new Set<unknown>([...envAccounts, env.default_account_id]);
-      for (const accountId of accounts) trackReference(found, accountId, project, env.id);
+      for (const accountId of accounts) {
+        trackReference(found, accountId, project, env.id);
+      }
     }
   }
   return new Map([...found].map(([id, projects]) => [id, [...projects.values()]]));
@@ -450,7 +452,9 @@ function collectProjectAccountIds(projectId: string, data: AccountCatalog, root:
   for (const env of orderedEnvs) {
     if (Array.isArray(env.account_ids) && env.account_ids.length > 0) {
       hadExplicitEnvAccounts = true;
-      for (const accId of env.account_ids) push(accId);
+      for (const accId of env.account_ids) {
+        push(accId);
+      }
     }
     push(env.default_account_id);
     if (typeof env.platform_id === 'string' && env.platform_id.trim()) platformIds.add(env.platform_id.trim());

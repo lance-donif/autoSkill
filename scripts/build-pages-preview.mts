@@ -594,7 +594,9 @@ function addObservations(data: FixtureMap, source: ObservationSource): void {
     data[`/runs/${runId}`] = { ...run, results: rows };
     data[`/task-reports/${reportId}`] = report;
     appendHistory('/runs', run);
-    for (const row of rows) appendHistory('/results', row);
+    for (const row of rows) {
+      appendHistory('/results', row);
+    }
   }
   for (const [path, response] of Object.entries(data)) {
     if (path === '/runs' || path === '/results' || path.startsWith('/runs?status=') || path.startsWith('/results?status=')) {
@@ -630,9 +632,13 @@ async function fetchFixtures(baseUrl: string): Promise<FixtureMap> {
     await read(path);
   }
   const tasks = data['/tasks'] as Array<{ id: string }>;
-  for (const task of tasks) await read(`/tasks/${task.id}`);
+  for (const task of tasks) {
+    await read(`/tasks/${task.id}`);
+  }
   for (const status of ['Pass', 'Fail', 'NotRun']) {
-    for (const listing of ['/runs', '/results']) await read(`${listing}?status=${status}`);
+    for (const listing of ['/runs', '/results']) {
+      await read(`${listing}?status=${status}`);
+    }
   }
   const reportFiles = async (reportId: string): Promise<void> => {
     const report = `/task-reports/${reportId}`;
@@ -664,9 +670,13 @@ async function fetchFixtures(baseUrl: string): Promise<FixtureMap> {
       }
     }
     if (project.cases.api) {
-      for (const part of ['collection', 'environment']) await read(`${source}/postman?part=${part}`);
+      for (const part of ['collection', 'environment']) {
+        await read(`${source}/postman?part=${part}`);
+      }
     }
-    for (const listing of ['/cases', '/load-tests/options']) await read(`${listing}?projects=${pid}`);
+    for (const listing of ['/cases', '/load-tests/options']) {
+      await read(`${listing}?projects=${pid}`);
+    }
   }
   const casesListing = data['/cases'] as { items: CaseSummary[] };
   for (const c of casesListing.items) {
@@ -776,7 +786,9 @@ async function render(
     '<script type="module" src="./app.js"></script>',
   );
   const entries: Record<string, string> = { index: 'dashboard' };
-  for (const [route, name] of Object.entries(pages)) entries[name] = route;
+  for (const [route, name] of Object.entries(pages)) {
+    entries[name] = route;
+  }
   const runsObj = data['/runs'] as ListingResponse | undefined;
   const latestNonRunoobMs = Math.max(
     ...(runsObj?.items || [])

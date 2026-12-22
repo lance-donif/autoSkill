@@ -158,7 +158,9 @@ describe('Playwright recording CLI', { concurrency: true }, () => {
       { method: 'GET', path: '/admin', status: 200, headers },
       new Set(),
     );
-    for (const name of Object.keys(replay)) validateHeaderName(name);
+    for (const name of Object.keys(replay)) {
+      validateHeaderName(name);
+    }
     assert.deepEqual(replay, { 'Content-Type': 'application/json', 'X-Medusa-Locale': 'en' });
     assert.equal(headers[':path'], '/admin');
   });

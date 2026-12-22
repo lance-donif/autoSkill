@@ -327,7 +327,9 @@ export function render(
     const crudLabels = CRUD_LABELS as Record<string, string>;
     const label = (ops: string[] | undefined) => (ops && ops.length ? ops.map((op) => crudLabels[op] ?? op).join('、') : '无');
     lines.push('', '## 增删改查覆盖', '', '| 模块 | 已测 | 未测 |', '| --- | --- | --- |');
-    for (const row of crudModules) lines.push(`| ${_text(row.module, 60)} | ${label(row.tested)} | ${label(row.missing)} |`);
+    for (const row of crudModules) {
+      lines.push(`| ${_text(row.module, 60)} | ${label(row.tested)} | ${label(row.missing)} |`);
+    }
     if (!crudModules.length) lines.push('| 全部模块 | 无 | 新增、查询、编辑、删除 |');
     if (snapshot.crud?.reason) lines.push('', `未测说明：${_text(snapshot.crud.reason, 300)}`);
   }

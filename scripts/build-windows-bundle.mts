@@ -441,11 +441,13 @@ export function build(assets: string, output: string) {
 
 export function zipFolder(folder: string, target: string): ZipResult {
   function* entries() {
-    for (const file of walkFiles(folder)) yield {
+    for (const file of walkFiles(folder)) {
+      yield {
       name: relative(folder, file).replaceAll('\\', '/'),
       data: readFileSync(file),
       mode: statSync(file).mode,
     };
+    }
   }
   const bytes = packZip(entries(), { compressLevel: 1, deterministic: true });
   writeFileSync(target, bytes);

@@ -276,7 +276,9 @@ export async function probeSavedUiLogin(
   const trial = await host.attempt(caseObj, 'login_probe', async () => {
     await driver.goto(probeUrl);
     const rows = [];
-    for (const step of probes) rows.push(await checkUiStep(driver as unknown as UiDriver, step, probeTimeout));
+    for (const step of probes) {
+      rows.push(await checkUiStep(driver as unknown as UiDriver, step, probeTimeout));
+    }
     const passed = rows.every((r) => Boolean(asRecord(r).passed));
     if (passed && tail.length) await dismissLoginTailModals(driver, tail);
     return {

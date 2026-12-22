@@ -644,7 +644,10 @@ export class AttachedPage {
             while (cur && cur.nodeType === 1) {
               if (cur.contains(domEl)) break;
               const pos = win.getComputedStyle(cur).position;
-              if (pos === 'fixed' || pos === 'sticky') { overlay = cur; break; }
+              if (pos === 'fixed' || pos === 'sticky') {
+                overlay = cur;
+                break;
+              }
               cur = cur.parentElement;
             }
             return overlay ? { occluded_by: desc(overlay), has_twin: false, target_text: '' } : null;

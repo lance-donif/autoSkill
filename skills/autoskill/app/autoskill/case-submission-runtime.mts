@@ -185,7 +185,9 @@ async function verifyAndPublish(
   if (planFolders.length && !queued.run_ids?.length) {
     const plan = (planMod ?? await import('./plan.mts')) as unknown as PlanLike;
     if (isBatch) {
-      for (const folder of planFolders) plan.sync?.({ quiet: true, folder });
+      for (const folder of planFolders) {
+        plan.sync?.({ quiet: true, folder });
+      }
     } else if (singlePlanReceipt) {
       singlePlanReceipt.sync = plan.sync?.({ quiet: true, folder: planFolders[0] });
     }
@@ -535,7 +537,9 @@ async function submitKernel(
       }
       if (fp && !fingerprintMap.has(fp)) fingerprintMap.set(fp, entry.case);
     }
-    for (const c of builtCases) ensureRequirementRecords(projectId, c, root);
+    for (const c of builtCases) {
+      ensureRequirementRecords(projectId, c, root);
+    }
     const submissionId = (rawSubId && !supersededExisting) ? rawSubId : hexId();
     const firstBuilt = builtCases[0];
     const firstEntry = entries[0];

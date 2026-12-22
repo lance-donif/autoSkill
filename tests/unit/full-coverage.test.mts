@@ -11,7 +11,9 @@ const plan = { project: 'store', can_claim_done: true, cases: [{ id: 'TC-001', s
 test('full testing requires a matching measured scope and no missing or excluded scenarios', () => {
   const assess = (sheet: Parameters<typeof assessScope>[2]) => assessScope('store', [recorded], sheet).complete;
   assert.equal(assess(plan), true);
-  for (const sheet of [null, {}, { ...plan, project: 'other' }, { ...plan, can_claim_done: false }, { ...plan, cases: [] }]) assert.equal(assess(sheet), false);
+  for (const sheet of [null, {}, { ...plan, project: 'other' }, { ...plan, can_claim_done: false }, { ...plan, cases: [] }]) {
+    assert.equal(assess(sheet), false);
+  }
   for (const change of [{ scenarios_missing_required: 1 }, { scenarios_covered: 2 }, { controls_attributed: 0 }, { out_of_scope: 1 }]) {
     assert.equal(assess({ ...plan, coverage: { ...plan.coverage, counts: { ...plan.coverage.counts, ...change } } }), false);
   }

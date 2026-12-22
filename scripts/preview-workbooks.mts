@@ -257,7 +257,9 @@ function frozenObservations(data: FixtureMap): {
   const listings = (data['/observations/runoob'] as ObservationListing | undefined) || {};
   const records = [...(listings.previous_cases || []), ...(listings.cases || [])];
   const observed: Record<string, ObservationRecord> = {};
-  for (const item of records) observed[`${item.run_id}\0${item.case_id}`] = item;
+  for (const item of records) {
+    observed[`${item.run_id}\0${item.case_id}`] = item;
+  }
   const frozen: Record<string, FrozenEvidenceEntry> = {};
   for (const [runId, source] of Object.entries(archive)) {
     for (const c of source.definitions) {

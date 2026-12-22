@@ -671,7 +671,9 @@ function normalizeIncomingScenario(raw: Record<string, unknown>, index: number):
 
 function allocateNextCaseId(usedIds: Set<string>, startAt: number): string {
   let num = Math.max(1, startAt);
-  while (usedIds.has(`TC-${String(num).padStart(3, '0')}`)) num += 1;
+  while (usedIds.has(`TC-${String(num).padStart(3, '0')}`)) {
+    num += 1;
+  }
   return `TC-${String(num).padStart(3, '0')}`;
 }
 

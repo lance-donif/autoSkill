@@ -152,10 +152,14 @@ function projectOriginsAndSites(row: ProjectDocumentRow | null | undefined, pars
     const cfg = isRecord(rawCfg) ? rawCfg : null;
     addUrl(cfg?.base_url);
     if (Array.isArray(cfg?.recorded_origins)) {
-      for (const origin of cfg.recorded_origins) addUrl(origin);
+      for (const origin of cfg.recorded_origins) {
+        addUrl(origin);
+      }
     }
     if (Array.isArray(cfg?.allowed_origins)) {
-      for (const origin of cfg.allowed_origins) addUrl(origin);
+      for (const origin of cfg.allowed_origins) {
+        addUrl(origin);
+      }
     }
     if (Array.isArray(cfg?.environments)) {
       for (const env of cfg.environments) {
@@ -352,14 +356,18 @@ export function listProjects(root: string = workspace()): JsonRecord[] {
         names = new Set<string>();
         envRefs.set(pid, names);
       }
-      for (const name of references(rawItem.payload) as Iterable<string>) names.add(name);
+      for (const name of references(rawItem.payload) as Iterable<string>) {
+        names.add(name);
+      }
     }
     return { rows: docRows, countsByProject: counts, envRefsByProject: envRefs };
   }, { root }) as { rows: ProjectDocumentRow[]; countsByProject: Map<string, CaseCounts>; envRefsByProject: Map<string, Set<string>> };
 
   const allWanted = new Set<string>();
   for (const names of envRefsByProject.values()) {
-    for (const name of names) allWanted.add(name);
+    for (const name of names) {
+      allWanted.add(name);
+    }
   }
   const secretValues = allWanted.size > 0 ? (getSecrets(allWanted, root) as Record<string, string | null>) : {};
 
@@ -464,7 +472,9 @@ export function updateProject(id: string, fields: UpdateProjectFields, root: str
   const started = performance.now();
   return withProject(id, () => {
     updateDocuments(id, root, (documents, connection) => {
-      for (const key of ['name', 'category']) if (fields[key] != null) documents.metadata[key] = String(fields[key]).trim();
+      for (const key of ['name', 'category']) {
+        if (fields[key] != null) documents.metadata[key] = String(fields[key]).trim();
+      }
       if (!documents.metadata.name) throw new Error('请填写项目名称');
       updateAddress(documents.config, fields, connection, id);
       if (fields.base_url != null) documents.metadata.start_url = String(fields.base_url).trim();
@@ -591,7 +601,9 @@ function mergeRequirementRecords(requirements: JsonRecord[], requirementRecords:
     store.validationRequirementIds(records, errors);
     if (errors.length) throw new Error(errors.join('；'));
     const byReq = new Map(reqs.map((r) => [r.id, r]));
-    for (const r of records) byReq.set(r.id, r);
+    for (const r of records) {
+      byReq.set(r.id, r);
+    }
     reqs = [...byReq.values()];
   }
   return reqs;

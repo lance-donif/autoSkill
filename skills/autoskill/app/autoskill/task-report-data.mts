@@ -476,15 +476,24 @@ function applyRecordedLocatorHeals(caseObj: CaseDefinition, detail: ResultDetail
     if (heal.scope === 'action' && actions && isRecord(actions[idx])) {
       const step = actions[idx];
       const updated = promoteLocatorList(step.locators, heal.selected_index, heal.promoted_locator);
-      if (updated) { step.locators = updated; mutated = true; }
+      if (updated) {
+        step.locators = updated;
+        mutated = true;
+      }
     } else if (heal.scope === 'destination' && actions && isRecord(actions[idx])) {
       const step = actions[idx];
       const updated = promoteLocatorList(step.destination, heal.selected_index, heal.promoted_locator);
-      if (updated) { step.destination = updated; mutated = true; }
+      if (updated) {
+        step.destination = updated;
+        mutated = true;
+      }
     } else if (heal.scope === 'assertion' && assertions && isRecord(assertions[idx])) {
       const step = assertions[idx];
       const updated = promoteLocatorList(step.locators, heal.selected_index, heal.promoted_locator);
-      if (updated) { step.locators = updated; mutated = true; }
+      if (updated) {
+        step.locators = updated;
+        mutated = true;
+      }
     }
   }
   if (!mutated) return null;
@@ -938,7 +947,9 @@ export function caseProblems(snapshot: ReportSnapshot, groups: LogicalCaseGroup[
     for (const item of group.items) {
       const kinds = issueKinds(item);
       if (!kinds.length && !item.result && snapshot.status === 'Blocked') kinds.push('execution');
-      for (const kind of kinds) failing.push([item, kind]);
+      for (const kind of kinds) {
+        failing.push([item, kind]);
+      }
     }
     if (!failing.length) continue;
     const kinds = [...new Set(failing.map(([, kind]) => kind))];
@@ -1326,11 +1337,15 @@ function loadLoadCases(run: RunRow, results: ResultRow[], evidence: ReplayEviden
   const entries: Array<[string, number | null]> = [];
   if (rounds !== null && rounds !== undefined) {
     for (let i = 1; i <= rounds; i += 1) {
-      for (const identity of manifest.selected) entries.push([identity, i]);
+      for (const identity of manifest.selected) {
+        entries.push([identity, i]);
+      }
     }
   } else {
     const sorted = [...observed.values()].sort((a, b) => (a[1] || 0) - (b[1] || 0) || a[0].localeCompare(b[0]));
-    for (const [identity, iter] of sorted) entries.push([identity, iter]);
+    for (const [identity, iter] of sorted) {
+      entries.push([identity, iter]);
+    }
   }
   for (const [identity, iteration] of entries) {
     const found = observed.get(`${identity}\0${String(iteration)}`);
@@ -1411,7 +1426,9 @@ function replaySnapshotCases(run: RunRow, results: ResultRow[], root: string = w
   }
   if (evidence && !stampsUnchanged([...stamps.values()])) {
     notes.push('采集报告期间冻结输入或来源证据发生变化，本次无法确认执行证据。');
-    for (const item of cases) item.evidence_valid = false;
+    for (const item of cases) {
+      item.evidence_valid = false;
+    }
     for (const row of results) {
       if (row.prerequisite) row.evidence_valid = false;
     }

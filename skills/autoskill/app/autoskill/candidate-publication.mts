@@ -142,7 +142,9 @@ export async function bindRun(
     }
     for (const [folder, group] of groups) {
       const bound = plan.bindExecutionBatch(group, String(run.project_id), { folder, candidateId, sync: false });
-      for (const item of Array.isArray(bound) ? bound : [bound]) receipts.push(item);
+      for (const item of Array.isArray(bound) ? bound : [bound]) {
+        receipts.push(item);
+      }
     }
   } else {
     for (const [designId, c, folder] of bindings) {
@@ -150,7 +152,11 @@ export async function bindRun(
       folders.add(folder);
     }
   }
-  if (sync) for (const folder of folders) plan.sync({ quiet: true, folder, runId: run.id });
+  if (sync) {
+    for (const folder of folders) {
+      plan.sync({ quiet: true, folder, runId: run.id });
+    }
+  }
   return receipts;
 }
 
@@ -193,10 +199,14 @@ function subsetCandidateCasesForTarget(targetId: string, task: CandidateTask): C
     if (!cid || keep.has(cid) || !byId.has(cid)) continue;
     keep.add(cid);
     const item = byId.get(cid);
-    for (const dep of projects.dependsOn(item)) stack.push(dep);
+    for (const dep of projects.dependsOn(item)) {
+      stack.push(dep);
+    }
     const ext = asRecord(item?.extensions) ? item.extensions : {};
     const postconditions = Array.isArray(ext.postconditions) ? ext.postconditions : [];
-    for (const post of postconditions) stack.push(String(post));
+    for (const post of postconditions) {
+      stack.push(String(post));
+    }
   }
   return allCandidates.filter((c) => keep.has(c.id));
 }
@@ -234,7 +244,9 @@ function collectQueuePrepareJobs(
       } catch (batchError: unknown) {
         if (targets.length === 1 || hasDuplicateCandidateIds) {
           const msg = batchError instanceof Error ? batchError.message : String(batchError);
-          for (const id of targets) preparationErrors[id] = msg;
+          for (const id of targets) {
+            preparationErrors[id] = msg;
+          }
           continue;
         }
       }
@@ -263,7 +275,9 @@ function collectQueuePrepareJobs(
           prepareJobs.push({ kind, ready });
         } catch (globalError: unknown) {
           const msg = globalError instanceof Error ? globalError.message : String(globalError);
-          for (const id of ready) preparationErrors[id] = msg;
+          for (const id of ready) {
+            preparationErrors[id] = msg;
+          }
         }
       }
     }
@@ -282,7 +296,9 @@ function selectQueueCandidates(
   if (!selected.length) throw new Error('没有符合条件的候选用例');
   if (caseIdSet) {
     const selectedSet = new Set(selected.map((c) => c.id));
-    for (const cid of caseIdSet) if (!selectedSet.has(cid)) throw new Error('选择包含不在当前候选任务中的用例');
+    for (const cid of caseIdSet) {
+      if (!selectedSet.has(cid)) throw new Error('选择包含不在当前候选任务中的用例');
+    }
   }
   const requestedTargets = [...selected];
   const requestedIds = new Set(selected.map((c) => c.id));
@@ -341,7 +357,9 @@ async function prepareCandidateRuns({
       }
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : String(error);
-      for (const id of job.ready) batch.preparation_errors[id] = msg;
+      for (const id of job.ready) {
+        batch.preparation_errors[id] = msg;
+      }
     }
   }
   return prepared;
@@ -502,7 +520,9 @@ export async function queue(
     }
   }, root);
 
-  for (const run of prepared) await withWorkspace(root, () => runnerMod.enqueue(run));
+  for (const run of prepared) {
+    await withWorkspace(root, () => runnerMod.enqueue(run));
+  }
   await syncQueuedPlanFolders(prepared, syncFolders, candidateId, planCase, runnerMod, planMod, root, queueSourceChecks, { skipSync: skipPlanSync });
 
   let workerStatus = 'running';

@@ -470,7 +470,9 @@ function deriveSemanticFallbackCandidates(candidates: readonly UiLocator[]): UiL
     if (!cand || typeof cand !== 'object') continue;
     const ctx = cand.context;
     if (cand.by === 'xpath' && typeof cand.value === 'string') {
-      for (const item of extractSemanticLocatorsFromXpath(cand.value, ctx)) pushUnique(item);
+      for (const item of extractSemanticLocatorsFromXpath(cand.value, ctx)) {
+        pushUnique(item);
+      }
     } else if (cand.by === 'css' && typeof cand.value === 'string' && cand.value.includes('#')) {
       const ph = cand.value.match(/\[placeholder\s*=\s*(['"])([^'"]+)\1\]/i);
       if (ph?.[2]) pushUnique(ctx ? { by: 'placeholder', value: ph[2], context: ctx } : { by: 'placeholder', value: ph[2] });

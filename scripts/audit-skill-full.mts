@@ -1,4 +1,5 @@
 // Ultra-fast whole-skill audit: static, orthogonal settings, CLI linkage, viewport, DB perf, skill checks, and unit tests.
+import type { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -109,7 +110,7 @@ function checkDbScaleLatency() {
   try {
     process.env.AUTOSKILL_WORKSPACE = td;
     database.init(td);
-    database.withConnection((conn: import('node:sqlite').DatabaseSync) => {
+    database.withConnection((conn: DatabaseSync) => {
       const stmt = conn.prepare(
         'INSERT INTO results(run_id,project_id,case_id,case_title,kind,engine,status,category,reason,actual,duration_ms,started_at,prerequisite,case_revision,detail) '
         + 'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
@@ -139,7 +140,7 @@ function checkDbScaleLatency() {
     const t0 = performance.now();
     let cnt: Array<Record<string, unknown>> = [];
     let latest: { case_id?: string; status?: string } | undefined;
-    database.withConnection((conn: import('node:sqlite').DatabaseSync) => {
+    database.withConnection((conn: DatabaseSync) => {
       cnt = conn.prepare('SELECT status, COUNT(*) AS n FROM results WHERE project_id=? GROUP BY status').all('proj-a') as Array<Record<string, unknown>>;
       latest = conn.prepare('SELECT case_id, status FROM results WHERE project_id=? AND case_id=? ORDER BY id DESC LIMIT 1')
         .get('proj-a', 'TC-0499') as { case_id?: string; status?: string } | undefined;

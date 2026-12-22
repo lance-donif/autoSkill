@@ -245,10 +245,16 @@ function combinedEntries(har: HarObject | null | undefined, evidence: EvidenceRe
     const fullKey = `${m}\0${u}\0${h}`;
     const addrKey = `${m}\0${u}`;
     let keyList = byKey.get(fullKey);
-    if (!keyList) { keyList = []; byKey.set(fullKey, keyList); }
+    if (!keyList) {
+      keyList = [];
+      byKey.set(fullKey, keyList);
+    }
     keyList.push(entry);
     let addrList = byAddress.get(addrKey);
-    if (!addrList) { addrList = []; byAddress.set(addrKey, addrList); }
+    if (!addrList) {
+      addrList = [];
+      byAddress.set(addrKey, addrList);
+    }
     addrList.push(entry);
   });
 
@@ -259,7 +265,9 @@ function combinedEntries(har: HarObject | null | undefined, evidence: EvidenceRe
     const fullKey = `${m}\0${u}\0${h}`;
     const addrKey = `${m}\0${u}`;
     const candidates = byKey.get(fullKey) ?? [];
-    while (candidates.length && candidates[0] && used.has(candidates[0])) candidates.shift();
+    while (candidates.length && candidates[0] && used.has(candidates[0])) {
+      candidates.shift();
+    }
     let selectedEntry: HarEntry | null = candidates.shift() ?? null;
     if (!selectedEntry) {
       selectedEntry = (byAddress.get(addrKey) ?? []).find(

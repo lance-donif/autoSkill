@@ -132,7 +132,9 @@ export function references(value: unknown): Set<string> {
         if (match[1]) found.add(match[1]);
       }
     } else if (Array.isArray(item) || isRecord(item)) {
-      for (const nested of Object.values(item)) visit(nested);
+      for (const nested of Object.values(item)) {
+        visit(nested);
+      }
     }
   }
   visit(value);

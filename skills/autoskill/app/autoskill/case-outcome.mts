@@ -18,7 +18,9 @@ export function caseOutcome(
   const status = String(row?.status || '').toLowerCase();
   const d = detail || {};
   const assertions = [...objectRows(d.assertions), ...objectRows(d.performance_assertions)];
-  for (const turn of objectRows(d.turns)) assertions.push(...objectRows(turn.performance_assertions));
+  for (const turn of objectRows(d.turns)) {
+    assertions.push(...objectRows(turn.performance_assertions));
+  }
   const attempts = objectRows(d.attempts);
   if (
     assertions.some((item) => item.passed === false)

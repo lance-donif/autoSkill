@@ -597,7 +597,9 @@ export function unresolvedCredentials(rootDir: string = workspace()): Set<string
       const ext = asRecord(c.extensions) ? c.extensions : {};
       const exec = asRecord(ext.execution) ? ext.execution : {};
       const creds = Array.isArray(exec.unresolved_recorded_credentials) ? exec.unresolved_recorded_credentials : [];
-      for (const name of creds) names.add(String(name));
+      for (const name of creds) {
+        names.add(String(name));
+      }
     }
   }
   return names;
@@ -906,7 +908,9 @@ function collectOutcomesAcrossRuns(c: CaseLike, runs: JsonRecord[], options: Ins
     if (inspected.skipped) continue;
     if (inspected.pendingReason) return { pendingReason: inspected.pendingReason };
     if (inspected.outcomes) collectedOutcomes.push(...inspected.outcomes);
-    for (const sc of inspected.scopes ?? []) scopes.add(sc);
+    for (const sc of inspected.scopes ?? []) {
+      scopes.add(sc);
+    }
     if (inspected.firstError && !firstError) firstError = inspected.firstError;
   }
   return { collectedOutcomes, scopes, firstError, pendingReason: '' };
@@ -1158,13 +1162,17 @@ function saveQualifiedCases({
       expected[id] = executionInputs.contentHash(current[id]);
     }
   }
-  for (const id of unchanged) expected[id] = executionInputs.contentHash(current[id]);
+  for (const id of unchanged) {
+    expected[id] = executionInputs.contentHash(current[id]);
+  }
   try {
     if (changed.length || reordered) projects.saveCases(projectId, changed, { expectedHashes: expected, caseOrder, root });
     return { finalChosen: chosen, conflict: false };
   } catch (error: unknown) {
     const msg = error instanceof Error ? error.message : String(error);
-    for (const c of changed) reasons[c.id] = msg;
+    for (const c of changed) {
+      reasons[c.id] = msg;
+    }
     return { finalChosen: unchanged, conflict: error instanceof projects.CaseConflictError };
   }
 }
@@ -1638,7 +1646,9 @@ export function discardCases(
   }
   for (const [projectId, caseIds] of byProject) {
     removeDiscardedFromProject(projectId, caseIds, root);
-    for (const caseId of caseIds) deleted.push({ project_id: projectId, case_id: caseId });
+    for (const caseId of caseIds) {
+      deleted.push({ project_id: projectId, case_id: caseId });
+    }
   }
   return { deleted, errors };
 }
@@ -1701,7 +1711,9 @@ function expandRequiredStagedIds(allTasks: CandidateTask[], caseIds: Iterable<st
   const owners = new Map<string, CandidateTask>(allTasks.flatMap((task) => task.cases.map((c) => [c.id, task] as [string, CandidateTask])));
   for (const id of required) {
     for (const c of owners.get(id)?.cases ?? []) {
-      for (const dep of projects.dependsOn(c)) required.add(dep);
+      for (const dep of projects.dependsOn(c)) {
+        required.add(dep);
+      }
     }
   }
   return required;
@@ -1917,7 +1929,9 @@ export function retestableDefectCandidates(
 
 function markPromotedCandidatesSuperseded(projectId: string, promotedIds: Set<string>, root: string): void {
   const activeAfter = new Set(projects.cases(projectId, { activeOnly: true, root }).map((c) => c.id));
-  for (const id of promotedIds) activeAfter.add(id);
+  for (const id of promotedIds) {
+    activeAfter.add(id);
+  }
   for (const task of listCandidateTasks(root)) {
     if (task.project_id !== projectId || task.superseded_by || !Array.isArray(task.cases)) continue;
     const touched = task.cases.some((c) => promotedIds.has(c.id));

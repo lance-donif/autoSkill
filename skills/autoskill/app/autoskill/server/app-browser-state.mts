@@ -296,7 +296,10 @@ export function resolveOrAutoBindProject({
     } catch { return true; }
   };
   let pid = exists(rawPid) ? rawPid : (requestedSlug && exists(requestedSlug) ? requestedSlug : '');
-  if (pid && hasHttpUrl && !siteMatches(pid)) { pid = ''; requestedSlug = ''; }
+  if (pid && hasHttpUrl && !siteMatches(pid)) {
+    pid = '';
+    requestedSlug = '';
+  }
   if (!pid && hasHttpUrl) {
     const matched = projects.sameSite(targetUrl) as string | { id?: string } | null;
     const matchedId = typeof matched === 'string' ? matched : String(matched?.id || '');
@@ -758,7 +761,9 @@ export function frameLeadIn(actions: unknown, frameKey: string): JsonRecord[] {
   const at = frameKey ? list.findIndex((step) => step.action === 'frame_enter' && extractFrameHintKey(step) === frameKey) : -1;
   if (at <= 0) return [];
   const lead = list.slice(0, at);
-  while (lead.length && ['frame_enter', 'frame_exit'].includes(String(lead.at(-1)?.action ?? ''))) lead.pop();
+  while (lead.length && ['frame_enter', 'frame_exit'].includes(String(lead.at(-1)?.action ?? ''))) {
+    lead.pop();
+  }
   if (!lead.some((step) => PATH_NAV_ACTIONS.has(String(step.action ?? '')))) return [];
   // Values minted per run belong to the data chain, not to the way into a page.
   if (JSON.stringify(lead).includes('{{')) return [];

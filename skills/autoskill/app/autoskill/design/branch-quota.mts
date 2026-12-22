@@ -761,7 +761,9 @@ export function evaluateBranchQuota({
     for (const unit of pageUnits) {
       const classified = classifyScenarioBranches(unit);
       if (classified.isNegative) pageNegative += 1;
-      for (const b of classified.branches) coveredBranches.add(b);
+      for (const b of classified.branches) {
+        coveredBranches.add(b);
+      }
     }
 
     totalUnits += pageUnits.length;

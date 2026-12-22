@@ -38,7 +38,9 @@ export class StateEvents {
   }
 
   _notifyAll(): void {
-    for (const wake of this._waiters) wake();
+    for (const wake of this._waiters) {
+      wake();
+    }
     this._waiters.clear();
   }
 

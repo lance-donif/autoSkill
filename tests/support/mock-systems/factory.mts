@@ -460,7 +460,9 @@ function validateAndApplyBugs(ctx: MockSystemContext, rawInput: unknown): string
     if (unknown.length > 0) {
       throw new Error(`未知或跨原型非法 bugId (${ctx.spec.systemId}): ${unknown.join(', ')}`);
     }
-    for (const id of rawInput) nextState[String(id)] = true;
+    for (const id of rawInput) {
+      nextState[String(id)] = true;
+    }
     ctx.bugState = nextState;
     return getActiveBugList(ctx);
   }

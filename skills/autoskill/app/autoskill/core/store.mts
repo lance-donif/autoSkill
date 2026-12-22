@@ -289,7 +289,9 @@ export function externalSchemaRefs(value: unknown): string[] {
       refs.push(...externalSchemaRefs(item));
     }
   } else if (Array.isArray(value)) {
-    for (const item of value) refs.push(...externalSchemaRefs(item));
+    for (const item of value) {
+      refs.push(...externalSchemaRefs(item));
+    }
   }
   return refs;
 }
@@ -471,7 +473,9 @@ function validateCaseCatalog(
     for (const c of items) {
       const schemaErrors = validateWithSchema(schemaPath, c);
       if (schemaErrors.length) {
-        for (const e of schemaErrors) errors.push(`用例结构错误: ${e.json_path} / ${e.validator}`);
+        for (const e of schemaErrors) {
+          errors.push(`用例结构错误: ${e.json_path} / ${e.validator}`);
+        }
         continue;
       }
       const cid = c.id;
@@ -527,7 +531,9 @@ function validateResultCatalog(
     for (const r of items) {
       const schemaErrors = validateWithSchema(resultSchemaPath, r);
       if (schemaErrors.length) {
-        for (const e of schemaErrors) errors.push(`结果结构错误: ${e.json_path} / ${e.validator}`);
+        for (const e of schemaErrors) {
+          errors.push(`结果结构错误: ${e.json_path} / ${e.validator}`);
+        }
         continue;
       }
       const cid = r.case_id;

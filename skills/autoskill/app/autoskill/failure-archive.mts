@@ -132,7 +132,9 @@ function collectSecrets(runRecord: RunRecord, rootDir = workspace()): Set<string
       const manifest = isFile(manifestPath) ? readJson(manifestPath) : null;
       if (isRecord(manifest)) {
         const creds = isRecord(manifest.credentials) ? manifest.credentials : {};
-        for (const val of Object.values(creds)) add(val);
+        for (const val of Object.values(creds)) {
+          add(val);
+        }
         const acctCreds = isRecord(manifest._account_credentials) ? manifest._account_credentials : {};
         for (const val of Object.values(acctCreds)) {
           if (typeof val === 'string') {
@@ -140,7 +142,9 @@ function collectSecrets(runRecord: RunRecord, rootDir = workspace()): Set<string
           } else if (isRecord(val)) {
             add(val.password);
             if (isRecord(val.variables)) {
-              for (const item of Object.values(val.variables)) add(item);
+              for (const item of Object.values(val.variables)) {
+                add(item);
+              }
             }
           }
         }
@@ -297,7 +301,9 @@ export function archiveExternal(runId: string, { root = workspace() } = {}): str
   const run = loadRunRow(runId, root);
   const status = String(run.status || '').toLowerCase();
   if ((run.family || 'replay') !== 'replay' || run.trigger === 'login'
-      || !['fail', 'failed', 'error', 'blocked', 'flaky'].includes(status)) return null;
+      || !['fail', 'failed', 'error', 'blocked', 'flaky'].includes(status)) {
+    return null;
+  }
 
   const secrets = collectSecrets(run, root);
   const evidence = rows(

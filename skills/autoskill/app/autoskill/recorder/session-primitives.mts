@@ -93,8 +93,14 @@ export function parseSnapshotArgs(input: boolean | readonly unknown[] | Snapshot
     let sawAll = false;
     for (let idx = 0; idx < input.length; idx += 1) {
       const tok = String(input[idx]);
-      if (tok === '--all') { spec.interactive = false; sawAll = true; }
-      else if (tok === '-i' || tok === '--interactive') { spec.interactive = true; explicitInteractive = true; }
+      if (tok === '--all') {
+        spec.interactive = false;
+        sawAll = true;
+      }
+      else if (tok === '-i' || tok === '--interactive') {
+        spec.interactive = true;
+        explicitInteractive = true;
+      }
       else if (tok === '-c' || tok === '--compact') spec.compact = true;
       else if (tok === '-u' || tok === '--urls') spec.urls = true;
       else if (tok === '--delta') spec.delta = true;
@@ -181,7 +187,9 @@ export function mergeDeltaRefs<RefT = Record<string, unknown>>(
   const removed = Array.isArray(data?.removedRefs)
     ? data.removedRefs
     : (Array.isArray(data?.removed_refs) ? data.removed_refs : []);
-  for (const key of removed) Reflect.deleteProperty(merged, String(key).replace(/^@/, ''));
+  for (const key of removed) {
+    Reflect.deleteProperty(merged, String(key).replace(/^@/, ''));
+  }
   Object.assign(merged, incoming);
   rec.refs = merged;
   return rec.refs;

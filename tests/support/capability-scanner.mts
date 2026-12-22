@@ -92,11 +92,15 @@ const REGEX_KEYWORDS = new Set([
 
 function isRegexStart(src: string, slashIdx: number): boolean {
   let idx = slashIdx - 1;
-  while (idx >= 0 && /\s/.test(src[idx] ?? '')) idx -= 1;
+  while (idx >= 0 && /\s/.test(src[idx] ?? '')) {
+    idx -= 1;
+  }
   if (idx < 0 || REGEX_PRECEDERS.has(src[idx] ?? '')) return true;
   if (!/[A-Za-z_$]/.test(src[idx] ?? '')) return false;
   const end = idx + 1;
-  while (idx >= 0 && /[\w$]/.test(src[idx] ?? '')) idx -= 1;
+  while (idx >= 0 && /[\w$]/.test(src[idx] ?? '')) {
+    idx -= 1;
+  }
   return REGEX_KEYWORDS.has(src.slice(idx + 1, end));
 }
 
@@ -127,7 +131,9 @@ function skipRegexLiteral(src: string, slashIdx: number): number {
     else if (src[idx] === ']') inClass = false;
     else if (src[idx] === '/' && !inClass) {
       idx += 1;
-      while (idx < src.length && /[a-z]/i.test(src[idx] ?? '')) idx += 1;
+      while (idx < src.length && /[a-z]/i.test(src[idx] ?? '')) {
+        idx += 1;
+      }
       return idx;
     }
     idx += 1;
@@ -210,7 +216,9 @@ function extractNamedBlocks(src: string, { skipPrefix = '' }: { skipPrefix?: str
     const name = match[1] ?? '';
     if (!name || (skipPrefix && name.startsWith(skipPrefix))) continue;
     let bodyIdx = (match.index ?? 0) + match[0].length;
-    while (bodyIdx < src.length && /\s/.test(src[bodyIdx] ?? '')) bodyIdx += 1;
+    while (bodyIdx < src.length && /\s/.test(src[bodyIdx] ?? '')) {
+      bodyIdx += 1;
+    }
     if (src[bodyIdx] === '{') fns.set(name, match[0] + extractBalanced(src, bodyIdx, '{', '}'));
     else if (src[bodyIdx] === '(') fns.set(name, match[0] + extractBalanced(src, bodyIdx, '(', ')'));
   }
@@ -506,7 +514,9 @@ function scanBrowserCapabilities(resolvedRoot: string, appBundle: AppBundle): {
   for (const match of sessionSrc.matchAll(/\[([^\]]+)\]\.includes\(command\)/g)) {
     addRegexCaptures(subcommands, match[1] ?? '', /'([a-z][\w-]*)'/g);
   }
-  for (const item of extractSetLiterals(sessionSrc, 'TARGETED')) subcommands.add(item);
+  for (const item of extractSetLiterals(sessionSrc, 'TARGETED')) {
+    subcommands.add(item);
+  }
 
   const rawBrowserCode = [
     appFns.get('executeBrowserRaw') ?? '',
@@ -522,7 +532,9 @@ function scanBrowserCapabilities(resolvedRoot: string, appBundle: AppBundle): {
     'PAGE_VIEW_INVALIDATING_OPS',
     'REF_VALIDATED_WRITE_OPS',
   ]) {
-    for (const item of extractSetLiterals(appSrc, setName)) subcommands.add(item);
+    for (const item of extractSetLiterals(appSrc, setName)) {
+      subcommands.add(item);
+    }
   }
 
   for (const cmd of subcommands) {
@@ -677,7 +689,9 @@ function extractRouteFieldsFromSnippet(
   if (trackBody) {
     const aliases = ['body'];
     if (/\bconst\s+rec\s*=\s*isRecord\(body\)/.test(code)) aliases.push('rec');
-    for (const field of collectObjectReads(code, aliases)) bodyFields.add(field);
+    for (const field of collectObjectReads(code, aliases)) {
+      bodyFields.add(field);
+    }
     collectCoverageFilterFields(bodyFields, code);
   }
 
@@ -751,8 +765,12 @@ function analyzeRouteHandlerBlock(
   while (queue.length > 0) {
     const current = queue.shift()!;
     const { bodyFields, queryFields } = extractRouteFieldsFromSnippet(current.code, current);
-    for (const item of bodyFields) allBody.add(item);
-    for (const item of queryFields) allQuery.add(item);
+    for (const item of bodyFields) {
+      allBody.add(item);
+    }
+    for (const item of queryFields) {
+      allQuery.add(item);
+    }
     if (current.depth < 4) {
       enqueueCalledHelpers(current, localFns, visited, queue);
     }
@@ -871,8 +889,12 @@ async function scanHttpLayer(resolvedRoot: string, appBundle: AppBundle) {
       ...new Set([...declaredQueryFields, ...(staticInfo?.consumedQueryFields ?? [])]),
     ].sort();
 
-    for (const field of consumedBodyFields) allBodySet.add(field);
-    for (const field of consumedQueryFields) allQuerySet.add(field);
+    for (const field of consumedBodyFields) {
+      allBodySet.add(field);
+    }
+    for (const field of consumedQueryFields) {
+      allQuerySet.add(field);
+    }
 
     return {
       key,

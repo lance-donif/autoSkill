@@ -2674,5 +2674,7 @@ export function toolDefinitions(service: ToolService, ctx: Parameters<typeof con
 }
 
 export function registerTools(ctx: ToolsContext, service: ToolService): void {
-  for (const definition of toolDefinitions(service, ctx as Parameters<typeof contextBudget>[1])) ctx.effect(() => ctx.tools.register(definition), 'autoskill: ' + definition.name);
+  for (const definition of toolDefinitions(service, ctx as Parameters<typeof contextBudget>[1])) {
+    ctx.effect(() => ctx.tools.register(definition), 'autoskill: ' + definition.name);
+  }
 }

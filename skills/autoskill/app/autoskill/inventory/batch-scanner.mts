@@ -1699,7 +1699,9 @@ export async function scanUrlsInBrowser(
         strategy: 'bfs',
         scopeMode,
       });
-      for (const seed of uniqueTargets) frontier.enqueue({ url: seed, depth: 0 });
+      for (const seed of uniqueTargets) {
+        frontier.enqueue({ url: seed, depth: 0 });
+      }
       while (!frontier.isEmpty() && !frontier.isBudgetExhausted()) {
         const remaining = frontier.maxPages - frontier.visitedCount;
         const batchSize = Math.min(rawConcurrency, remaining);

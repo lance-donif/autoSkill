@@ -175,7 +175,9 @@ function allocateNextId(existingCases: JsonRecord[], kind: unknown = 'ui'): stri
     .filter((id): id is string => typeof id === 'string' && id.startsWith(prefix) && /^\d+$/.test(id.slice(prefix.length)))
     .map((id) => Number.parseInt(id.slice(prefix.length), 10));
   let idx = (nums.length ? Math.max(...nums) : 0) + 1;
-  while (used.has(`${prefix}${String(idx).padStart(3, '0')}`)) idx += 1;
+  while (used.has(`${prefix}${String(idx).padStart(3, '0')}`)) {
+    idx += 1;
+  }
   return `${prefix}${String(idx).padStart(3, '0')}`;
 }
 

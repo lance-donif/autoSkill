@@ -356,7 +356,9 @@ async function measure(
   } finally {
     await page.close();
   }
-  for (const [idx, c] of containers.entries()) Object.assign(c, regions[idx] || {});
+  for (const [idx, c] of containers.entries()) {
+    Object.assign(c, regions[idx] || {});
+  }
   const capture: CaptureRecord = {
     capture: name,
     scenario: scenario.name,

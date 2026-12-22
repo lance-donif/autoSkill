@@ -460,7 +460,9 @@ function retainedArtifacts(
   }
   for (const artifact of ['markdown', 'bugs']) {
     if (isAvailable(candidate, artifact, root)) {
-      for (const k of [artifact, `${artifact}_sha256`, `${artifact}_size`]) retained[k] = candidate[k];
+      for (const k of [artifact, `${artifact}_sha256`, `${artifact}_size`]) {
+        retained[k] = candidate[k];
+      }
     }
   }
   return retained;
@@ -512,7 +514,9 @@ function verifySheetHeaderRow(
 function countMainSheetCaseRows(sheet: ReturnType<ReturnType<typeof loadWorkbook>['getSheet']>): number {
   const grouped = new Set<number>();
   for (const merged of sheet.merged_cells.ranges) {
-    for (let r = merged.min_row; r <= merged.max_row; r += 1) grouped.add(r);
+    for (let r = merged.min_row; r <= merged.max_row; r += 1) {
+      grouped.add(r);
+    }
   }
   let count = 0;
   let rowNum = 2;

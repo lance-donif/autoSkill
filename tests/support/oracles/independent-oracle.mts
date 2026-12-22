@@ -1671,7 +1671,9 @@ export function verifyDefectDetectionMatrix({
 
   for (const bugId of cleanBugIds) {
     const boundCases = normalizeBoundCaseList(asRecord(impactedCaseIdsByBug)[bugId]);
-    for (const cid of boundCases) allImpactedCases.add(cid);
+    for (const cid of boundCases) {
+      allImpactedCases.add(cid);
+    }
 
     const audited = auditSingleBugEntry({
       bugId,
@@ -1722,7 +1724,9 @@ export function verifyDefectDetectionMatrix({
 function collectMergedRowsSet(sheet: Worksheet): Set<number> {
   const grouped = new Set<number>();
   for (const range of sheet?.merged_cells?.ranges || []) {
-    for (let r = range.min_row; r <= range.max_row; r += 1) grouped.add(r);
+    for (let r = range.min_row; r <= range.max_row; r += 1) {
+      grouped.add(r);
+    }
   }
   return grouped;
 }

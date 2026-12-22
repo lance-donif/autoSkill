@@ -92,7 +92,9 @@ async function builtinVerifyWorkflow(ctx: WorkflowContext): Promise<{ changed_co
       signal,
     }),
   )) as StepVerdict[];
-  for (const v of auditVerdicts) ctx.log(`${v.step}:ok (${v.duration_ms}ms)`);
+  for (const v of auditVerdicts) {
+    ctx.log(`${v.step}:ok (${v.duration_ms}ms)`);
+  }
 
   await ctx.phase('Verify Suites');
   const testFlags = full ? ['--fast'] : ['--fast', '--changed'];

@@ -304,7 +304,9 @@ export function* leaves(value: unknown, ptr = '', depth = 0): Generator<[string,
 export function stableFields(response: unknown, sent: unknown): Record<string, LeafValue> {
   const echoed = new Set<LeafValue>();
   if (sent !== null && sent !== undefined) {
-    for (const [, , v] of leaves(sent)) echoed.add(v);
+    for (const [, , v] of leaves(sent)) {
+      echoed.add(v);
+    }
   }
   const chosen: Record<string, LeafValue> = {};
   for (const [ptr, key, value] of leaves(response)) {

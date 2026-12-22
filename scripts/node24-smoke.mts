@@ -1,4 +1,5 @@
 // Smoke-check the complete Node.js 24 runtime stack (CLI, SQLite, IR, XLSX/ZIP, Captcha, HTTP replay, Task reports, Server).
+import type { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -146,7 +147,7 @@ async function smoke() {
 
     database.init(root);
     assert.equal(database.one('PRAGMA user_version', [], root)?.user_version, 3);
-    assert.equal(database.withConnection((connection: import('node:sqlite').DatabaseSync) => catalog.listCases(connection, 'smoke'), { root }).length, 1);
+    assert.equal(database.withConnection((connection: DatabaseSync) => catalog.listCases(connection, 'smoke'), { root }).length, 1);
 
     const account = accounts.upsertAccount('smoke-account', {
       username: 'mock_user',

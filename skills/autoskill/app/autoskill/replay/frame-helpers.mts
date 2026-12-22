@@ -71,7 +71,9 @@ export async function settleFrame(frame: FrameLike, watch: FrameWatch, budgetMs:
   try {
     const blank = () => !frame.url() || /^about:blank$/i.test(frame.url());
     const commitBy = performance.now() + Math.min(budgetMs, FRAME_COMMIT_MS);
-    while (host.named && blank() && !frame.isDetached() && performance.now() < commitBy) await sleepMs(50);
+    while (host.named && blank() && !frame.isDetached() && performance.now() < commitBy) {
+      await sleepMs(50);
+    }
     await frame.waitForLoadState('load', { timeout: left() });
     if (!watch.busy.has(frame)) {
       try {

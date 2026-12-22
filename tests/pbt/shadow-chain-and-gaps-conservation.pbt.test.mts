@@ -292,7 +292,9 @@ describe('PBT — Shadow DOM Selector Chain & coverage.gaps Pagination Conservat
               assert.equal(page.next_cursor_unsafe, true);
             }
           }
-          for (const item of items) seenIds.push(item.id);
+          for (const item of items) {
+            seenIds.push(item.id);
+          }
           if (!page.has_more || !page.next_cursor) break;
           assert.notEqual(page.next_cursor, cursor, 'cursor must advance');
           cursor = page.next_cursor;

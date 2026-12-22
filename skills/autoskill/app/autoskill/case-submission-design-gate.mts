@@ -161,7 +161,11 @@ export function allocateCaseId(
 ): string {
   const prefix = kind === 'ui' ? 'TC-UI-' : 'TC-API-';
   let number = Number.parseInt(candidatePublication.nextCaseId(projectId, kind, root).slice(prefix.length), 10);
-  if (reservedIds) while (reservedIds.has(`${prefix}${String(number).padStart(3, '0')}`)) number += 1;
+  if (reservedIds) {
+    while (reservedIds.has(`${prefix}${String(number).padStart(3, '0')}`)) {
+      number += 1;
+    }
+  }
   const allocated = `${prefix}${String(number).padStart(3, '0')}`;
   if (reservedIds) reservedIds.add(allocated);
   return allocated;

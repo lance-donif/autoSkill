@@ -54,7 +54,10 @@ export function diffPageLines(before: string[], after: string[]): Array<[string,
         if (!wrapper(parentLine)) break;
         depth = indentOf(parentLine);
       }
-      if (parent >= 0 && !added[parent] && parent !== lastParent) { rows.push(['=', bare(after[parent] ?? '')]); lastParent = parent; }
+      if (parent >= 0 && !added[parent] && parent !== lastParent) {
+        rows.push(['=', bare(after[parent] ?? '')]);
+        lastParent = parent;
+      }
     }
     rows.push(['+', bare(afterLine)]);
   }

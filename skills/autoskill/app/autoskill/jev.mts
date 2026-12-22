@@ -87,7 +87,9 @@ function validAnswer(answer: unknown, criteria: Record<string, string>): answer 
   const probabilities = a.probabilities;
   if (a.type !== 'choice' || typeof a.choice !== 'string' || !Object.hasOwn(criteria, a.choice)
     || typeof a.confidence !== 'number' || !Number.isFinite(a.confidence) || a.confidence < 0 || a.confidence > 1
-    || !probabilities || typeof probabilities !== 'object' || Array.isArray(probabilities)) return false;
+    || !probabilities || typeof probabilities !== 'object' || Array.isArray(probabilities)) {
+    return false;
+  }
   const probs = probabilities as Record<string, unknown>;
   const keys = Object.keys(probs);
   if (keys.length !== ids.length || keys.some((key) => !Object.hasOwn(criteria, key))) return false;

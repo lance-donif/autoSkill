@@ -436,7 +436,9 @@ async function serve(argv: string[]): Promise<void> {
     response.on('error', () => { /* ignore client socket abort */ });
     try {
       const chunks: Buffer[] = [];
-      for await (const chunk of request) chunks.push(chunk as Buffer);
+      for await (const chunk of request) {
+        chunks.push(chunk as Buffer);
+      }
       if (request.method === 'POST' && request.url === '/stop') {
         send(200, { ok: true });
         control.close();

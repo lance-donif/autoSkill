@@ -81,7 +81,9 @@ let _inProcessWorkers = 0;
 const _workerWakeWaiters = new Set<() => void>();
 
 export function wakeWorkers(): void {
-  for (const wake of _workerWakeWaiters) wake();
+  for (const wake of _workerWakeWaiters) {
+    wake();
+  }
   _workerWakeWaiters.clear();
 }
 let checkpointAfter = 0;

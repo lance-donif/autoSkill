@@ -1,5 +1,6 @@
 // Runner Session: manages per-run browser/HTTP clients, attempts, API & UI replay, and auth recovery.
 
+import type { UiCase } from './replay/ui-locator.mts';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import * as dataRefs from './data-refs.mts';
@@ -495,7 +496,7 @@ export class Session {
       if (!this.driver) return blocked('浏览器未启动', 'environment');
       result = await runUiCase(
         this.driver as unknown as UiDriver,
-        caseObj as unknown as import('./replay/ui-locator.mts').UiCase,
+        caseObj as unknown as UiCase,
         this.config,
         evidenceDir(this.run.id),
         this.shot(attemptId),

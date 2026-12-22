@@ -309,8 +309,12 @@ function splitStructuredMarkdown(rawText: string, relFile: string): ParsedStruct
         trimmedLines.splice(firstNonEmpty, 1);
       }
     }
-    while (trimmedLines.length > 0 && !trimmedLines[0]?.trim()) trimmedLines.shift();
-    while (trimmedLines.length > 0 && !trimmedLines[trimmedLines.length - 1]?.trim()) trimmedLines.pop();
+    while (trimmedLines.length > 0 && !trimmedLines[0]?.trim()) {
+      trimmedLines.shift();
+    }
+    while (trimmedLines.length > 0 && !trimmedLines[trimmedLines.length - 1]?.trim()) {
+      trimmedLines.pop();
+    }
     if (trimmedLines.length > 0) {
       freeformSections.push(trimmedLines.join('\n'));
     }
@@ -1008,7 +1012,9 @@ function collectProjectKnowledgeEntries(projectId: string): { entries: Knowledge
     nonStubFiles.push(name);
     const parsed = [...parseStructuredMarkdown(raw).values()];
     if (parsed.length > 0) {
-      for (const entry of parsed) entries.push({ ...entry, _file: name });
+      for (const entry of parsed) {
+        entries.push({ ...entry, _file: name });
+      }
     } else {
       entries.push(...collectPlainMarkdownFallbackEntries(name, raw));
     }
@@ -1269,9 +1275,13 @@ function scoreStructuredEntryForError(entry: KnowledgeEntry, { targetRoute, lowe
     else if (hay.includes(lowerCode)) score += 3;
     else if (lowerCode.includes('occluded') && entry.kind === 'modal_dismiss') score += 4;
     else if ((lowerCode.includes('not_found') || lowerCode.includes('stale') || lowerCode.includes('frame'))
-      && (entry.kind === 'selector_quirk' || entry.kind === 'frame_map')) score += 2.5;
+      && (entry.kind === 'selector_quirk' || entry.kind === 'frame_map')) {
+      score += 2.5;
+    }
     else if ((lowerCode.includes('5xx') || lowerCode.includes('download') || lowerCode.includes('http'))
-      && entry.kind === 'product_bug') score += 3;
+      && entry.kind === 'product_bug') {
+      score += 3;
+    }
   }
 
   if (lowerTarget) {

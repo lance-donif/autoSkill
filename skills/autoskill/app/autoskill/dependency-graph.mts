@@ -591,7 +591,9 @@ function mergeDistances(
   downDistances: Map<string, number>,
 ): Record<string, number> {
   const distances: Record<string, number> = {};
-  for (const id of seed) distances[id] = 0;
+  for (const id of seed) {
+    distances[id] = 0;
+  }
   for (const [id, dist] of upDistances.entries()) {
     const prev = distances[id];
     distances[id] = prev === undefined ? dist : Math.min(prev, dist);

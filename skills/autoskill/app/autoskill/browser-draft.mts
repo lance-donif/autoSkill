@@ -1388,7 +1388,10 @@ export function recordRawStep(
     } else if (op === 'press' && args[1]) {
       if (args.length >= 3) {
         const targetObj = normalizeStepTarget(args[1], locators, current.refs);
-        if (targetObj) { pushScopedStep({ action: 'press', ...targetObj, key: String(args[2]) }); changed = true; }
+        if (targetObj) {
+          pushScopedStep({ action: 'press', ...targetObj, key: String(args[2]) });
+          changed = true;
+        }
       } else {
         current.steps.push({ action: 'press', key: String(args[1]), key_target: 'active', ...(focusHint ? { focus_hint: focusHint } : {}) });
         changed = true;
@@ -1404,7 +1407,10 @@ export function recordRawStep(
       changed = true;
     } else if (TARGETED_NO_VAL.has(op)) {
       const targetObj = normalizeStepTarget(args[1], locators, current.refs);
-      if (targetObj) { pushScopedStep({ action: op, ...targetObj }); changed = true; }
+      if (targetObj) {
+        pushScopedStep({ action: op, ...targetObj });
+        changed = true;
+      }
     } else if (TARGETED_WITH_VAL.has(op) && args.length >= 3) {
       const targetObj = normalizeStepTarget(args[1], locators, current.refs);
       if (targetObj) {
@@ -1419,7 +1425,10 @@ export function recordRawStep(
       }
     } else if (op === 'upload' && args.length >= 3) {
       const targetObj = normalizeStepTarget(args[1], locators, current.refs);
-      if (targetObj) { pushScopedStep({ action: 'upload', ...targetObj, files: args.slice(2).map(String) }); changed = true; }
+      if (targetObj) {
+        pushScopedStep({ action: 'upload', ...targetObj, files: args.slice(2).map(String) });
+        changed = true;
+      }
     } else if (op === 'captcha' && Array.isArray(locators) && locators.length && imageLocators?.length) {
       pushScopedStep({ action: 'captcha', locators, image: imageLocators });
       changed = true;
@@ -1830,7 +1839,9 @@ export function compileDraftSteps(
   };
   const compacted = (compactReplaySteps({ start_url: effectiveStartUrl, steps: rawSteps }) as unknown[]).map(stripActionMode);
   let tailStart = compacted.length;
-  while (tailStart > 0 && asRecord(compacted[tailStart - 1]) && Object.hasOwn(compacted[tailStart - 1] ?? {}, 'assertion')) tailStart -= 1;
+  while (tailStart > 0 && asRecord(compacted[tailStart - 1]) && Object.hasOwn(compacted[tailStart - 1] ?? {}, 'assertion')) {
+    tailStart -= 1;
+  }
   const actions = compacted.slice(0, tailStart);
   const assertions = [...compacted.slice(tailStart), ...(Array.isArray(explicitAssertions) ? explicitAssertions : [])];
   const finalActions = actions.length > 0

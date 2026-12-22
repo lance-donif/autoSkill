@@ -181,7 +181,9 @@ function stripComments(source: string): string {
     }
     if (ch === '/' && next === '/') {
       i += 2;
-      while (i < n && source[i] !== '\n') i += 1;
+      while (i < n && source[i] !== '\n') {
+        i += 1;
+      }
       continue;
     }
     if (ch === '/' && next === '*') {
@@ -399,7 +401,9 @@ function verifyCondensationDAG(sccs: string[][], adj: Map<string, string[]>): Co
   const k = sccs.length;
   const nodeToScc = new Map<string, number>();
   for (let i = 0; i < k; i += 1) {
-    for (const v of sccs[i] ?? []) nodeToScc.set(v, i);
+    for (const v of sccs[i] ?? []) {
+      nodeToScc.set(v, i);
+    }
   }
 
   const condAdj: Set<number>[] = Array.from({ length: k }, () => new Set<number>());
@@ -420,7 +424,9 @@ function verifyCondensationDAG(sccs: string[][], adj: Map<string, string[]>): Co
   }
 
   let condEdges = 0;
-  for (let i = 0; i < k; i += 1) condEdges += condAdj[i]?.size ?? 0;
+  for (let i = 0; i < k; i += 1) {
+    condEdges += condAdj[i]?.size ?? 0;
+  }
 
   const queue: number[] = [];
   for (let i = 0; i < k; i += 1) {
@@ -619,7 +625,9 @@ function main(): void {
     }
     outList.sort();
   }
-  for (const v of vertices) revAdj.get(v)?.sort();
+  for (const v of vertices) {
+    revAdj.get(v)?.sort();
+  }
 
   const metrics = computeGraphMetrics(vertices, adj, revAdj, selfLoops);
   const sccs = tarjanSCC(vertices, adj);

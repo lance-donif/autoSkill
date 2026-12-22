@@ -923,7 +923,9 @@ function loadCliSchema(): CliSchema {
       }
     }
     if (name === '') {
-      for (const f of flags) globalFlags.add(f);
+      for (const f of flags) {
+        globalFlags.add(f);
+      }
     } else {
       commands.set(name, { flags, optionMeta, help: entry.help || '' });
     }

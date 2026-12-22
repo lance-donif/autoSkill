@@ -354,28 +354,38 @@ export function render(snapshot: TaskSnapshot, { excelLink = null, excel_link = 
   }
   if (deviationIssues.length) {
     lines.push('', `## 需求偏差（${deviationIssues.length} 条）`);
-    for (const issue of deviationIssues) lines.push(...issueLines(issue));
+    for (const issue of deviationIssues) {
+      lines.push(...issueLines(issue));
+    }
   }
   if (productBugs.length) {
     lines.push('', `## 产品缺陷候选（${productBugs.length} 条）`);
-    for (const issue of productBugs) lines.push(...issueLines(issue));
+    for (const issue of productBugs) {
+      lines.push(...issueLines(issue));
+    }
   } else if (deviationIssues.length || locatorIssues.length || nonBugIssues.length || resolvedIssues.length) {
     lines.push('', '本轮未发现未决产品缺陷候选；需求偏差、脚本/环境问题与已复测通过的历史记录见下方分区。');
   }
   if (locatorIssues.length) {
     lines.push('', `## 脚本/定位器问题（非产品缺陷，${locatorIssues.length} 条）`);
-    for (const issue of locatorIssues) lines.push(...issueLines(issue));
+    for (const issue of locatorIssues) {
+      lines.push(...issueLines(issue));
+    }
   }
   if (nonBugIssues.length && snapshot.kind === 'project') {
     // In a delivery the bug list holds product defects only; cases that do not replay are ours to fix and sit in the report.
     lines.push('', `另有 ${nonBugIssues.length} 条用例没通过回放，属于用例、数据或环境问题，不是产品缺陷：见测试报告的「待修复用例」。`);
   } else if (nonBugIssues.length) {
     lines.push('', `## 非产品缺陷（环境阻塞，${nonBugIssues.length} 条）`);
-    for (const issue of nonBugIssues) lines.push(...issueLines(issue));
+    for (const issue of nonBugIssues) {
+      lines.push(...issueLines(issue));
+    }
   }
   if (resolvedIssues.length) {
     lines.push('', `## 已复测通过（历史失败记录，${resolvedIssues.length} 条）`);
-    for (const issue of resolvedIssues) lines.push(...issueLines(issue));
+    for (const issue of resolvedIssues) {
+      lines.push(...issueLines(issue));
+    }
   }
   const incomplete = (taskReportData.logicalCases(snapshot as unknown as Parameters<typeof taskReportData.logicalCases>[0]) as unknown as LogicalCaseGroup[]).filter((g) => g.status === 'NotRun');
   if (incomplete.length) {

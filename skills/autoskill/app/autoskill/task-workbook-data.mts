@@ -638,7 +638,9 @@ function buildScreenshots(group: LogicalCaseGroup): string[] {
       const value = record.screenshot || record.screenshots;
       if (value) {
         const list = Array.isArray(value) ? value : [value];
-        for (const source of list) found.push(screenshotReference(source, item));
+        for (const source of list) {
+          found.push(screenshotReference(source, item));
+        }
       }
     }
   }

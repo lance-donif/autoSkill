@@ -571,7 +571,9 @@ function buildSearchTerms(scope: TargetScope, prompt: unknown): string[] {
   addTerm(routeInfo.featureSegment);
   const singular = singularize(routeInfo.featureSegment);
   if (singular.length >= 3) addTerm(singular);
-  for (const kw of extractDomainKeywords(prompt)) addTerm(kw);
+  for (const kw of extractDomainKeywords(prompt)) {
+    addTerm(kw);
+  }
   return terms;
 }
 

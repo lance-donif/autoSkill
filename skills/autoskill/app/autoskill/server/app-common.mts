@@ -193,11 +193,17 @@ export function deleteCasesPayload(items: DeleteCaseItemInput[]): {
   for (const [pid, caseIds] of grouped.entries()) {
     try {
       const res = deletion.deleteCases(pid, caseIds) as { deleted?: string[]; not_found?: string[] };
-      for (const cid of res.deleted || []) deleted.push({ project_id: pid, case_id: cid });
-      for (const cid of res.not_found || []) errors.push({ project_id: pid, case_id: cid, message: `用例 ${cid} 不存在` });
+      for (const cid of res.deleted || []) {
+        deleted.push({ project_id: pid, case_id: cid });
+      }
+      for (const cid of res.not_found || []) {
+        errors.push({ project_id: pid, case_id: cid, message: `用例 ${cid} 不存在` });
+      }
     } catch (error: unknown) {
       const msg = errMessage(error);
-      for (const cid of caseIds) errors.push({ project_id: pid, case_id: cid, message: msg });
+      for (const cid of caseIds) {
+        errors.push({ project_id: pid, case_id: cid, message: msg });
+      }
     }
   }
   return { deleted, errors };
@@ -233,10 +239,14 @@ export function deleteRunsPayload(runIds: Array<string | number | null | undefin
   for (const [pid, ids] of grouped.entries()) {
     try {
       const res = deletion.deleteRuns(pid, ids) as { deleted?: string[] };
-      for (const rid of res.deleted || []) deleted.push(rid);
+      for (const rid of res.deleted || []) {
+        deleted.push(rid);
+      }
     } catch (error: unknown) {
       const msg = errMessage(error);
-      for (const rid of ids) errors.push({ run_id: rid, message: msg });
+      for (const rid of ids) {
+        errors.push({ run_id: rid, message: msg });
+      }
     }
   }
   return { deleted, errors };
@@ -267,7 +277,9 @@ export function page(request: HttpRequestLike, defaultLimit = 50): [number, numb
 
 export function caseView(projectId: string, caseObj: CaseLike): JsonRecord {
   const view: JsonRecord = {};
-  for (const k of ['id', 'kind', 'title', 'module', 'priority', 'risk', 'revision', 'expected']) view[k] = caseObj[k];
+  for (const k of ['id', 'kind', 'title', 'module', 'priority', 'risk', 'revision', 'expected']) {
+    view[k] = caseObj[k];
+  }
   view.project_id = projectId;
   view.depends_on = projects.dependsOn(caseObj);
   view.replayable = ir.is_replayable(caseObj);

@@ -674,7 +674,9 @@ export class DoughnutChart {
 
   set_categories(reference: Reference): void {
     const cat: ChartRef = { strRef: { f: reference.toString(), strCache: buildStrCache(reference) } };
-    for (const s of this.series) s.cat = cat;
+    for (const s of this.series) {
+      s.cat = cat;
+    }
   }
 }
 
@@ -724,7 +726,9 @@ export class BarChart {
 
   set_categories(reference: Reference): void {
     const cat: ChartRef = { strRef: { f: reference.toString(), strCache: buildStrCache(reference) } };
-    for (const s of this.series) s.cat = cat;
+    for (const s of this.series) {
+      s.cat = cat;
+    }
   }
 }
 
@@ -1109,7 +1113,7 @@ class StyleRegistry {
     });
   }
 
-  #fontId(font: Font | null | undefined): number {
+  private fontId(font: Font | null | undefined): number {
     const f = font || new Font();
     const key = `${f.name}|${f.size}|${f.bold ? 1 : 0}|${f.italic ? 1 : 0}|${f.color ?? ''}`;
     const existing = this.fontKeys.get(key);
@@ -1120,7 +1124,7 @@ class StyleRegistry {
     return id;
   }
 
-  #fillId(fill: PatternFill | null | undefined): number {
+  private fillId(fill: PatternFill | null | undefined): number {
     const fl = fill || new PatternFill();
     if (fl.fill_type !== 'solid' || !fl.fgColor?.rgb) return 0;
     const key = `solid:${fl.fgColor.rgb}`;
@@ -1132,13 +1136,13 @@ class StyleRegistry {
     return id;
   }
 
-  #sideXml(tag: string, side: Side | null | undefined): string {
+  private sideXml(tag: string, side: Side | null | undefined): string {
     if (!side?.style) return `<${tag}/>`;
     const color = side.color ? `<color rgb="${side.color}"/>` : '';
     return `<${tag} style="${side.style}">${color}</${tag}>`;
   }
 
-  #borderId(border: Border | null | undefined): number {
+  private borderId(border: Border | null | undefined): number {
     const b = border || new Border();
     const sides = ['left', 'right', 'top', 'bottom'] as const;
     const key = sides.map((k) => `${b[k]?.style ?? ''}:${b[k]?.color ?? ''}`).join('|');
@@ -1146,13 +1150,13 @@ class StyleRegistry {
     const existing = this.borderKeys.get(key);
     if (existing !== undefined) return existing;
     const id = this.borders.length;
-    const xml = `<border>${this.#sideXml('left', b.left)}${this.#sideXml('right', b.right)}${this.#sideXml('top', b.top)}${this.#sideXml('bottom', b.bottom)}<diagonal/></border>`;
+    const xml = `<border>${this.sideXml('left', b.left)}${this.sideXml('right', b.right)}${this.sideXml('top', b.top)}${this.sideXml('bottom', b.bottom)}<diagonal/></border>`;
     this.borders.push(xml);
     this.borderKeys.set(key, id);
     return id;
   }
 
-  #numFmtId(fmt: string | null | undefined): number {
+  private numFmtId(fmt: string | null | undefined): number {
     const format = fmt || 'General';
     const builtin = this.builtinFmts.get(format);
     if (builtin !== undefined) return builtin;
@@ -1165,10 +1169,10 @@ class StyleRegistry {
   }
 
   register(cell: StyleableCell): number {
-    const fontId = this.#fontId(cell.font);
-    const fillId = this.#fillId(cell.fill);
-    const borderId = this.#borderId(cell.border);
-    const numFmtId = this.#numFmtId(cell.number_format);
+    const fontId = this.fontId(cell.font);
+    const fillId = this.fillId(cell.fill);
+    const borderId = this.borderId(cell.border);
+    const numFmtId = this.numFmtId(cell.number_format);
     const a = cell.alignment || new Alignment();
     const alignKey = `${a.horizontal ?? ''}|${a.vertical ?? ''}|${a.wrap_text ? 1 : 0}|${a.shrink_to_fit ? 1 : 0}|${a.indent || 0}`;
     const key = `${numFmtId}|${fontId}|${fillId}|${borderId}|${alignKey}`;

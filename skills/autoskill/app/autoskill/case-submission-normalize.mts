@@ -680,7 +680,11 @@ export function resolveDependsOn(
 ): string[] {
   const activeCases = projects.cases(projectId, { root }) as CaseRecord[];
   const activeIds = new Set(activeCases.map((item) => item.id));
-  if (extraActiveIds) for (const id of extraActiveIds) activeIds.add(id);
+  if (extraActiveIds) {
+    for (const id of extraActiveIds) {
+      activeIds.add(id);
+    }
+  }
   const explicitDeps = Object.hasOwn(payload, 'depends_on') && payload.depends_on !== null;
   let deps: string[];
   if (explicitDeps) {
@@ -832,7 +836,9 @@ export function applyMetadata(c: CaseRecord, payload: JsonRecord, current: CaseR
       if (!isRecord(outputs)) throw new Error('页面提取规则必须为对象');
       for (const [key, value] of Object.entries(outputs)) {
         if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || ['__proto__', 'constructor', 'prototype', 'RAND', 'password', 'username'].includes(key)
-          || typeof value !== 'string' || !value.trim()) throw new Error('页面提取需要变量名和唯一 CSS 选择器');
+          || typeof value !== 'string' || !value.trim()) {
+          throw new Error('页面提取需要变量名和唯一 CSS 选择器');
+        }
       }
       c.extensions.extract = structuredClone(outputs) as JsonRecord;
     }
@@ -840,7 +846,9 @@ export function applyMetadata(c: CaseRecord, payload: JsonRecord, current: CaseR
   if (Object.hasOwn(payloadExt, 'postconditions')) {
     const checks = payloadExt.postconditions;
     if (!Array.isArray(checks) || !checks.length || checks.some((id) => typeof id !== 'string' || !id.trim())
-      || new Set(checks).size !== checks.length) throw new Error('extensions.postconditions 必须是非空且不重复的后置用例编号数组');
+      || new Set(checks).size !== checks.length) {
+      throw new Error('extensions.postconditions 必须是非空且不重复的后置用例编号数组');
+    }
     c.extensions.postconditions = [...(checks as string[])];
   } else if (current?.extensions?.postconditions) {
     c.extensions.postconditions = [...current.extensions.postconditions];

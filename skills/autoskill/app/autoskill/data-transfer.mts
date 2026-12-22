@@ -183,7 +183,9 @@ export function snapshot(source: unknown, destination: unknown): SnapshotResult 
   const databases = sqliteFiles(srcRoot, before);
   const sidecars = new Set<string>();
   for (const name of databases) {
-    for (const suffix of ['-wal', '-shm', '-journal']) sidecars.add(name + suffix);
+    for (const suffix of ['-wal', '-shm', '-journal']) {
+      sidecars.add(name + suffix);
+    }
   }
   const modes: Record<string, number> = {};
   for (const name of [...beforeDirectories, ...Object.keys(before)]) {
@@ -394,7 +396,9 @@ function archiveContents(
         throw new Error('数据包内容与完整清单不一致，未导入任何数据');
       }
     }
-    for (const d of declared) directories.add(d);
+    for (const d of declared) {
+      directories.add(d);
+    }
     const allowedPaths = new Set([...expected, ...directories]);
     for (const [name, mode] of Object.entries(manifest.modes ?? {})) {
       const norm = relativeName(name);

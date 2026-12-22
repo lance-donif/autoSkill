@@ -745,7 +745,9 @@ async function launch({ executablePath, stateFile, headed, ignoreHTTPSErrors, or
       }
     });
   }
-  for (const page of context.pages()) track(page);
+  for (const page of context.pages()) {
+    track(page);
+  }
   context.on('page', track);
   context.on('dialog', (dialog) => { enqueueDialog(state, dialog); });
   context.on('close', () => { if (!stopping) void stop(); });
@@ -763,7 +765,9 @@ async function stop(): Promise<void> {
     withNamedLock('browser-controller', session ?? '', () => {
       try {
         if (Number(readFileSync(key + '.pid')) !== process.pid) return;
-        for (const ending of ['.pid', '.owner.json']) rmSync(key + ending, { force: true });
+        for (const ending of ['.pid', '.owner.json']) {
+          rmSync(key + ending, { force: true });
+        }
       } catch { /* controller already unregistered */ }
     });
     browserTemp.release(browserTemp.location(key));
@@ -772,7 +776,10 @@ async function stop(): Promise<void> {
 }
 
 async function execute(request: ControllerRequest): Promise<unknown> {
-  if (request.args[0] === 'close') { await stop(); return {}; }
+  if (request.args[0] === 'close') {
+    await stop();
+    return {};
+  }
   if (request.args[0] === 'exploration' && request.args[1] === 'transitions') {
     return { transitions: state.explorationTransitions.slice(-TRANSITIONS_RING_LIMIT) };
   }

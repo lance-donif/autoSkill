@@ -167,7 +167,10 @@ export async function awaitCandidateRuns(
           continue;
         }
       }
-      if (now >= deadlineMs) { timedOut = true; break; }
+      if (now >= deadlineMs) {
+        timedOut = true;
+        break;
+      }
       if (now - lastRecover >= 5000 && typeof runnerMod.recoverRuns === 'function') {
         await withWorkspace(root, () => runnerMod.recoverRuns?.());
         lastRecover = performance.now();
@@ -247,7 +250,9 @@ export function collectExistingPublishedState(existingTask: CandidateTask, proje
   const existingIdsList = existingCases.map((c) => c.id).filter(Boolean);
   const publishedSet = new Set<string>();
   if (existingTask.status === 'published') {
-    for (const id of existingIdsList) publishedSet.add(id);
+    for (const id of existingIdsList) {
+      publishedSet.add(id);
+    }
   }
   for (const batch of existingTask.batches ?? []) {
     for (const pid of batch?.publication?.published_ids ?? []) {

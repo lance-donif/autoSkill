@@ -970,7 +970,9 @@ function buildSnapshot(view: PlanView): Rec {
       extensions: { test_case_document: rowDocument(row) },
     };
     if (row.evidence.items?.length) {
-      for (const item of row.evidence.items) cases.push({ ...item, definition });
+      for (const item of row.evidence.items) {
+        cases.push({ ...item, definition });
+      }
       continue;
     }
     if (!row.evidence.result && !row.evidence.run_id) {

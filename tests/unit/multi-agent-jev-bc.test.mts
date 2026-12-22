@@ -35,7 +35,9 @@ async function withMockJevServer<T>(
 ): Promise<T> {
   const srv = await startHttpServer(async (req: IncomingMessage, res: ServerResponse) => {
     let raw = '';
-    for await (const chunk of req) raw += chunk;
+    for await (const chunk of req) {
+      raw += chunk;
+    }
     const payload = JSON.parse(raw) as { questions: { next: { criteria: Record<string, unknown> } } };
     const criteria = payload.questions.next.criteria;
     const keys = Object.keys(criteria);

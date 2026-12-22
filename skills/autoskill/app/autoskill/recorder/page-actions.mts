@@ -178,7 +178,9 @@ export function filterSnapshotLines(
       for (const hit of hitIndices) {
         const lo = Math.max(0, hit - ctx);
         const hi = Math.min(allLines.length - 1, hit + ctx);
-        for (let k = lo; k <= hi; k += 1) keepMask[k] = 1;
+        for (let k = lo; k <= hi; k += 1) {
+          keepMask[k] = 1;
+        }
       }
       for (let k = 0; k < allLines.length; k += 1) {
         if (keepMask[k]) kept.push(allLines[k] ?? '');

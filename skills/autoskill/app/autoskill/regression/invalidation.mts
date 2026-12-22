@@ -137,7 +137,9 @@ function extractCaseControls(caseObj: UnknownRecord): Set<string> {
     asArray(caseObj.actions),
   ];
   for (const list of stepLists) {
-    for (const step of list) collectStepControlTokens(step, controls);
+    for (const step of list) {
+      collectStepControlTokens(step, controls);
+    }
   }
   return controls;
 }
@@ -239,7 +241,9 @@ function collectObsoleteReasons(refs: CaseReferences, diff: InventoryDiffSets): 
       (c) => diff.removedContracts.has(c) || (diff.currentContracts !== null && diff.currentContracts.size > 0 && !diff.currentContracts.has(c)),
     );
     if (removedHits.length === refs.contracts.size) {
-      for (const hit of removedHits) reasons.push(`removed_contract:${hit}`);
+      for (const hit of removedHits) {
+        reasons.push(`removed_contract:${hit}`);
+      }
     }
   }
   return reasons;

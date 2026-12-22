@@ -759,7 +759,9 @@ function applyCaseAndWriteLists(
 
   const incomingReceipts = extractWriteReceipts(source);
   const clearedUnknown = extractResolvedUnknownWriteIds(source);
-  for (const r of incomingReceipts) clearedUnknown.add(r.key);
+  for (const r of incomingReceipts) {
+    clearedUnknown.add(r.key);
+  }
   const unknownWrites = mergeByKey<UnknownWriteEntry>(
     'request_id',
     prior?.pending_unknown_writes,
@@ -979,7 +981,9 @@ export function nextCompactionConfig(
   const tier = choice?.enabled === true && isTierKey(choice.tier) ? COMPACTION_TIERS[choice.tier] : null;
   if (tier) return Object.assign(next, tier);
   if (writtenByTier(next)) {
-    for (const key of OWN_FIELDS) Reflect.deleteProperty(next, key);
+    for (const key of OWN_FIELDS) {
+      Reflect.deleteProperty(next, key);
+    }
   }
   return next;
 }

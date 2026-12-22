@@ -230,8 +230,14 @@ export async function browser(
   let includeSnap = includeSnapshot;
   let snapOpts = snapshotOptions;
   while (args.length && (args[0] ?? '').startsWith('-')) {
-    if (args[0] === '--no-snapshot') { includeSnap = false; args.shift(); }
-    else if (args[0] === '--delta') { snapOpts = { interactive: true, delta: true }; args.shift(); }
+    if (args[0] === '--no-snapshot') {
+      includeSnap = false;
+      args.shift();
+    }
+    else if (args[0] === '--delta') {
+      snapOpts = { interactive: true, delta: true };
+      args.shift();
+    }
     else break;
   }
   if (!args.length) throw new RecordError('缺少浏览器命令，例如：autoskill browser click @e3');
@@ -474,7 +480,11 @@ function batchBrowserArgv(item: JsonRecord): string[] {
   for (const key of ['target', 'value']) {
     if (Object.hasOwn(item, key) && item[key] !== null && item[key] !== undefined) argv.push(String(item[key]));
   }
-  if (Array.isArray(item.args)) for (const part of item.args) argv.push(String(part));
+  if (Array.isArray(item.args)) {
+    for (const part of item.args) {
+      argv.push(String(part));
+    }
+  }
   return argv;
 }
 

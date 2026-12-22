@@ -387,7 +387,9 @@ export function context(projectId: string, {
   const login = pool.find((item) => item.id === auth.ui_case) ?? null;
   const wanted = new Set<string>();
   for (const item of pool) {
-    for (const name of secrets.references(item)) wanted.add(String(name));
+    for (const name of secrets.references(item)) {
+      wanted.add(String(name));
+    }
   }
   const wantedNames = [...wanted].sort();
   const resolvedSecrets = (wantedNames.length ? secrets.getSecrets(wantedNames) : {}) as Record<string, string | null>;

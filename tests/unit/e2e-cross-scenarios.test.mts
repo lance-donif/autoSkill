@@ -51,7 +51,9 @@ async function startIframeCrudApp() {
     }
     if (url.pathname === '/api/items' && req.method === 'POST') {
       let body = '';
-      for await (const chunk of req) body += chunk;
+      for await (const chunk of req) {
+        body += chunk;
+      }
       const data = JSON.parse(body || '{}');
       items.push({ id: String(items.length + 1), name: data.name });
       res.writeHead(201, { 'Content-Type': 'application/json' });
@@ -61,7 +63,9 @@ async function startIframeCrudApp() {
     if (url.pathname.startsWith('/api/items/') && req.method === 'PATCH') {
       const id = url.pathname.split('/').pop();
       let body = '';
-      for await (const chunk of req) body += chunk;
+      for await (const chunk of req) {
+        body += chunk;
+      }
       const data = JSON.parse(body || '{}');
       const target = items.find((item) => item.id === id);
       if (target) target.name = data.name;

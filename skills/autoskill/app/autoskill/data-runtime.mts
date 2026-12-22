@@ -116,7 +116,9 @@ function workflowChanges(connection: DatabaseSync, event: RelocationEvent, runs:
     || (row.state === 'waiting_execution' && runs.has(row.run_id)));
   const identities = new Set(items.map(({ id }) => id));
   const workflows = new Set(items.map(({ workflow_id }) => workflow_id));
-  for (const row of items) change(event, 'workflow_items', row, { state: 'recovering' });
+  for (const row of items) {
+    change(event, 'workflow_items', row, { state: 'recovering' });
+  }
   for (const row of rows(connection, 'workflow_attempts', "state IN ('leased','waiting_execution')")) {
     if (row.state === 'leased' || identities.has(row.item_id)) {
       change(event, 'workflow_attempts', row, { state: 'obsolete', finished_at: event.at });
@@ -128,8 +130,10 @@ function workflowChanges(connection: DatabaseSync, event: RelocationEvent, runs:
     }
   }
   for (const row of rows(connection, 'workflow_runtime')) {
-    if (workflows.has(row.id)) change(event, 'workflow_runtime', row, { revision: Number(row.revision ?? 0) + 1, updated_at: event.at,
+    if (workflows.has(row.id)) {
+      change(event, 'workflow_runtime', row, { revision: Number(row.revision ?? 0) + 1, updated_at: event.at,
       conclusion: ['violated', 'mixed'].includes(String(row.conclusion ?? '')) ? row.conclusion : 'incomplete' });
+    }
   }
 }
 
@@ -139,7 +143,9 @@ function databaseChanges(connection: DatabaseSync, event: RelocationEvent): void
     change(event, 'runs', run, { status: run.failed ? 'Fail' : 'Blocked', cancel: 1, pid: null, claim_token: '',
       owner_identity: '{}', finished_at: event.at, current: '', reason: (run.reason ? `${String(run.reason)}；` : '') + INTERRUPTED });
   }
-  for (const task of rows(connection, 'tasks')) change(event, 'tasks', task, taskChanges(task, event.at));
+  for (const task of rows(connection, 'tasks')) {
+    change(event, 'tasks', task, taskChanges(task, event.at));
+  }
   for (const row of rows(connection, 'host_outbox', "state IN ('pending','dispatching','unknown')")) {
     const payload = JSON.parse(String(row.payload)) as Record<string, unknown>;
     const params = payload.parameters;
@@ -240,7 +246,9 @@ function applyDatabase(root: string, event: RelocationEvent): void {
     connection.exec('CREATE TABLE IF NOT EXISTS data_relocation_receipts (id TEXT PRIMARY KEY,applied_at TEXT NOT NULL)');
     if (connection.prepare('SELECT 1 FROM data_relocation_receipts WHERE id=?').get(event.id)) return;
     checkOriginals(connection, event);
-    for (const update of event.updates) updateRow(connection, update);
+    for (const update of event.updates) {
+      updateRow(connection, update);
+    }
     connection.prepare('INSERT INTO data_relocation_receipts(id,applied_at) VALUES(?,?)').run(event.id, event.at);
   }));
 }

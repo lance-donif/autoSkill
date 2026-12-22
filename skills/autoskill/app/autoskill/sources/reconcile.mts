@@ -368,7 +368,9 @@ function computeGaps(
 
   for (const req of requirements) {
     const reqRoutes = Array.isArray(req.routes) ? req.routes : [];
-    for (const r of reqRoutes) reqRoutesSet.add(normalizeRouteKey(r));
+    for (const r of reqRoutes) {
+      reqRoutesSet.add(normalizeRouteKey(r));
+    }
     if (req.title) reqTitlesSet.add(String(req.title).toLowerCase());
     if (!requirementMatchesDom(req, domRoutesSet, domFieldsSet, domTitleTokens)) {
       unimplementedRequirements.push({

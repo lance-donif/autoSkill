@@ -1093,7 +1093,9 @@ export function crudProfile(automation: unknown, { title = '' }: { title?: strin
   const ops = new Set<CrudOp>();
   collectDeleteOps(flow, ops);
   collectWriteAndReadOps(flow, ops);
-  for (const op of declaredOps(title, flow)) ops.add(op);
+  for (const op of declaredOps(title, flow)) {
+    ops.add(op);
+  }
   return { ops: CRUD_OPS.filter((op) => ops.has(op)), negative };
 }
 
@@ -1160,7 +1162,9 @@ export function crudCoverage(cases: unknown): Array<{ module: string; tested: Cr
     const moduleName = cleanText(item.module) || '未分组';
     if (!byModule.has(moduleName)) byModule.set(moduleName, new Set());
     const set = byModule.get(moduleName) as Set<CrudOp>;
-    for (const op of ops) set.add(op);
+    for (const op of ops) {
+      set.add(op);
+    }
   }
   return [...byModule.entries()].map(([moduleName, tested]) => ({
     module: moduleName,

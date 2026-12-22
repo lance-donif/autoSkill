@@ -669,7 +669,9 @@ export function registerDeletionRoutes(app: RouteApp): void {
       && singlePayload.start_url && observedTestIds.routeKey(String(singlePayload.start_url)) === draft.entry.route
     ) {
       let depth = 0;
-      while (asRecord(recordedActions[depth]) && (recordedActions[depth] as JsonRecord).action === 'frame_enter') depth += 1;
+      while (asRecord(recordedActions[depth]) && (recordedActions[depth] as JsonRecord).action === 'frame_enter') {
+        depth += 1;
+      }
       const lead = frameLeadIn(draft.entry.actions ?? [], extractFrameHintKey(recordedActions[depth - 1]));
       if (lead.length) {
         payload = { ...singlePayload, actions: [...lead, ...recordedActions] };

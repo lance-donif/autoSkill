@@ -868,9 +868,15 @@ function collectCaseEpBvaKeys(caseItem: Record<string, unknown>, exec: Record<st
   const sources = [caseItem, ext, binding, planned, exec, detail];
   for (const src of sources) {
     if (!src) continue;
-    for (const token of toStringTokens(src.ep_bva_keys)) keys.add(token);
-    for (const token of toStringTokens(src.ep_bva_slots)) keys.add(token);
-    for (const token of toStringTokens(src.covered_slots)) keys.add(token);
+    for (const token of toStringTokens(src.ep_bva_keys)) {
+      keys.add(token);
+    }
+    for (const token of toStringTokens(src.ep_bva_slots)) {
+      keys.add(token);
+    }
+    for (const token of toStringTokens(src.covered_slots)) {
+      keys.add(token);
+    }
     const controlId = cleanString(src.control_id);
     const slotKind = cleanString(src.slot_kind ?? src.ep_bva_slot);
     if (controlId && slotKind) {
@@ -907,7 +913,9 @@ function collectCaseScenarioIds(caseItem: Record<string, unknown>): Set<string> 
   for (const src of sources) {
     if (!src) continue;
     for (const field of ['scenario_id', 'scenario', 'covers', 'scenarios']) {
-      for (const token of toStringTokens(src[field])) ids.add(token);
+      for (const token of toStringTokens(src[field])) {
+        ids.add(token);
+      }
     }
   }
   return ids;

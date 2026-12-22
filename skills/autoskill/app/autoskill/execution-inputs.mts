@@ -329,7 +329,9 @@ export function engineIdentity(engine: string | undefined, browser: boolean, roo
     };
   }
   const versions: Record<string, string | null> = {};
-  for (const name of libraries) versions[name] = packageJson.dependencies?.[name] ?? null;
+  for (const name of libraries) {
+    versions[name] = packageJson.dependencies?.[name] ?? null;
+  }
   const implementation: Record<string, string | null> = {};
   for (const name of implementations) {
     const file = join(appDir, name);
@@ -523,7 +525,9 @@ function captureIdsFromString(str: string): Set<string> {
   const parts = str.replaceAll('\\', '/').split('/');
   for (let i = 0; i < parts.length - 1; i += 1) {
     if (parts[i] === 'conversations' && (i === 0 || parts[i - 1] === 'domain')) {
-      for (const id of captureIds(parts[i + 1])) out.add(id);
+      for (const id of captureIds(parts[i + 1])) {
+        out.add(id);
+      }
       break;
     }
   }
@@ -535,7 +539,9 @@ function captureIds(value: unknown): Set<string> {
   const out = new Set<string>();
   const list = asRecord(value) ? Object.values(value) : (Array.isArray(value) ? value : []);
   for (const item of list) {
-    for (const id of captureIds(item)) out.add(id);
+    for (const id of captureIds(item)) {
+      out.add(id);
+    }
   }
   return out;
 }
@@ -546,7 +552,9 @@ function collectReferencedCaptures(casesMap: Record<string, CaseLike>): Set<stri
     const ext = asRecord(c.extensions) ? c.extensions : {};
     const docSource = asRecord(ext.test_case_document) ? ext.test_case_document.source : null;
     for (const candidate of [c.source_capture, c.source, c.source_ref, ext.source_capture, docSource]) {
-      for (const id of captureIds(candidate)) referenced.add(id);
+      for (const id of captureIds(candidate)) {
+        referenced.add(id);
+      }
     }
   }
   return referenced;
@@ -607,7 +615,9 @@ function dependencyExtracts(caseId: string, casesMap: Record<string, CaseLike>):
     if (!dep) continue;
     const extract = dep.extensions?.extract;
     if (asRecord(extract)) {
-      for (const key of Object.keys(extract)) produced.add(key);
+      for (const key of Object.keys(extract)) {
+        produced.add(key);
+      }
     }
     stack.push(...(projects.dependsOn(dep) as string[]));
   }
@@ -704,7 +714,9 @@ function computeScope(
   const names = secrets.references([subset, config, auth, inputs]) as Iterable<string>;
   const engine = engines[Object.values(subset).some((c) => c.kind === 'ui') ? 'ui' : 'api'];
   const creds: Record<string, string | null> = {};
-  for (const key of [...names].sort()) creds[key] = credentials[key] ?? null;
+  for (const key of [...names].sort()) {
+    creds[key] = credentials[key] ?? null;
+  }
   const scope: JsonRecord = { cases: subset, config, auth, sources: caseSources(subset, sources.scope), engine, credentials: creds };
   if (apiOnly || (inputs && Object.keys(inputs).length) || account) {
     const execution: JsonRecord = { api_only: apiOnly, inputs: inputs ?? {} };
@@ -918,7 +930,9 @@ function selectCaptureCases(
   );
   if (candidateCases != null) {
     validateCandidates(candidateCases);
-    for (const c of candidateCases) active[c.id] = structuredClone(c);
+    for (const c of candidateCases) {
+      active[c.id] = structuredClone(c);
+    }
   }
   let selected = resolveInitialSelection(active, chosen, apiOnly);
   const resolvedApiOnly = apiOnly || (!mixed && defaultApiOnly(selected, active));

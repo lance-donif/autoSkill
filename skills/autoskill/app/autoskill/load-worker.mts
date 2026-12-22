@@ -85,7 +85,9 @@ class AsyncEvent {
     if (this._set) return;
     this._set = true;
     const waiters = this._waiters.splice(0);
-    for (const resolve of waiters) resolve();
+    for (const resolve of waiters) {
+      resolve();
+    }
   }
 
   wait(): Promise<void> {

@@ -448,7 +448,9 @@ export function listTelemetrySegments(basePath: string): string[] {
   parts.sort((a, b) => a.index - b.index);
   const out: string[] = [];
   if (existsSync(basePath)) out.push(basePath);
-  for (const part of parts) out.push(part.path);
+  for (const part of parts) {
+    out.push(part.path);
+  }
   return out;
 }
 
@@ -1205,10 +1207,14 @@ export function deriveAcceptanceThresholds(baselines: readonly TelemetrySummary[
       coverageTotalSum += b.coverage_total;
       coverageCoveredSum += Math.max(0, Math.min(b.coverage_total, b.coverage_covered ?? 0));
     }
-    for (const p of Object.keys(b.phase_durations_ms)) phaseKeys.add(p);
+    for (const p of Object.keys(b.phase_durations_ms)) {
+      phaseKeys.add(p);
+    }
     for (const [opKey, arr] of Object.entries(b.op_output_bytes)) {
       const bucket = opBytesPool.get(opKey) ?? [];
-      for (const n of arr) bucket.push(n);
+      for (const n of arr) {
+        bucket.push(n);
+      }
       opBytesPool.set(opKey, bucket);
     }
   }

@@ -84,7 +84,9 @@ describe('DSH plugin manifest and compatibility contract', () => {
         /握手前退出/,
       );
     } finally {
-      for (const cleanup of cleanups) await cleanup();
+      for (const cleanup of cleanups) {
+        await cleanup();
+      }
       await rm(temp, { recursive: true, force: true });
     }
   });

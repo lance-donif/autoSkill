@@ -228,7 +228,10 @@ export function selected(entries: readonly TrafficEntry[], baseUrl?: string): Tr
   const links = new Map<number, Set<number>>();
   const addLink = (a: number, b: number): void => {
     let set = links.get(a);
-    if (!set) { set = new Set(); links.set(a, set); }
+    if (!set) {
+      set = new Set();
+      links.set(a, set);
+    }
     set.add(b);
   };
 
@@ -239,18 +242,26 @@ export function selected(entries: readonly TrafficEntry[], baseUrl?: string): Tr
     if (cdp.request_id !== undefined && cdp.request_id !== null) {
       const k = `${cdp.session_id ?? ''}\0${cdp.request_id}`;
       let list = groups.get(k);
-      if (!list) { list = []; groups.set(k, list); }
+      if (!list) {
+        list = [];
+        groups.set(k, list);
+      }
       list.push(index);
     }
     const u = entryUrl(entry);
     let urlList = byUrl.get(u);
-    if (!urlList) { urlList = []; byUrl.set(u, urlList); }
+    if (!urlList) {
+      urlList = [];
+      byUrl.set(u, urlList);
+    }
     urlList.push(index);
   });
 
   for (const group of groups.values()) {
     for (const i of group) {
-      for (const j of group) addLink(i, j);
+      for (const j of group) {
+        addLink(i, j);
+      }
     }
   }
 

@@ -245,7 +245,9 @@ export function forBridge(
     forwarded = fileStdin(forwarded, args.command === 'run' ? '--inputs' : '--file');
   } else if (args?.command === 'browser' && Array.isArray(args.args) && args.args[0] === 'batch') {
     const rest = args.args.slice(1);
-    while (rest.length && (rest[0] === '--no-snapshot' || rest[0] === '--delta')) rest.shift();
+    while (rest.length && (rest[0] === '--no-snapshot' || rest[0] === '--delta')) {
+      rest.shift();
+    }
     let fileArg: string | null = null;
     if (rest[0] === '--file' && rest.length >= 2) fileArg = rest[1] ?? null;
     else if (rest[0]?.startsWith('--file=')) fileArg = rest[0].slice('--file='.length);

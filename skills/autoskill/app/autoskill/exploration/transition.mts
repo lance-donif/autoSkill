@@ -200,9 +200,13 @@ export function buildStateGraph(
   const edges = buildTransitionEdges(transitions);
   const nodes: Record<string, Record<string, unknown>> = {};
   if (nodesMap instanceof Map) {
-    for (const [key, value] of nodesMap.entries()) nodes[key] = value;
+    for (const [key, value] of nodesMap.entries()) {
+      nodes[key] = value;
+    }
   } else if (nodesMap && typeof nodesMap === 'object') {
-    for (const [key, value] of Object.entries(nodesMap)) nodes[key] = value;
+    for (const [key, value] of Object.entries(nodesMap)) {
+      nodes[key] = value;
+    }
   }
 
   for (const edge of edges) {

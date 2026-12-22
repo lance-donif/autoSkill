@@ -1198,10 +1198,18 @@ function indexCollectedRecord(record: CollectedCaseRecord, indexes: EvidenceInde
   if (canonFid && canonFid !== record.feature_id) {
     addToIndex(indexes.byFeatureId, canonFid, record);
   }
-  for (const sid of record.scenario_ids) addToIndex(indexes.byScenarioId, sid, record);
-  for (const bid of record.boundary_ids) addToIndex(indexes.byBoundaryId, bid, record);
-  for (const eqId of record.equivalence_ids) addToIndex(indexes.byEquivalenceId, eqId, record);
-  for (const reqId of record.requirement_ids) addToIndex(indexes.byRequirementId, reqId, record);
+  for (const sid of record.scenario_ids) {
+    addToIndex(indexes.byScenarioId, sid, record);
+  }
+  for (const bid of record.boundary_ids) {
+    addToIndex(indexes.byBoundaryId, bid, record);
+  }
+  for (const eqId of record.equivalence_ids) {
+    addToIndex(indexes.byEquivalenceId, eqId, record);
+  }
+  for (const reqId of record.requirement_ids) {
+    addToIndex(indexes.byRequirementId, reqId, record);
+  }
 }
 
 function recordUnmappedCaseIfNeeded(

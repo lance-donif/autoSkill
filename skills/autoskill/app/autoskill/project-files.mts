@@ -95,7 +95,9 @@ export function seededKnowledgeFiles(): string[] {
 }
 
 export function seedProject(folder: string): void {
-  for (const directory of ['analysis', 'testcases', 'knowledge/raw']) mkdirSync(join(folder, directory), { recursive: true });
+  for (const directory of ['analysis', 'testcases', 'knowledge/raw']) {
+    mkdirSync(join(folder, directory), { recursive: true });
+  }
   ensureAnalysisFiles(folder);
   for (const name of Object.keys(caseDocuments([], []))) {
     writeFileSync(join(folder, name), '[]\n', { flag: 'wx' });

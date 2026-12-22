@@ -151,7 +151,9 @@ export function reservedIds(connection: DatabaseSync, projectId: string): string
 
 export function reserveIds(connection: DatabaseSync, projectId: string, identities: Iterable<string>, stamp: string): void {
   const insert = connection.prepare('INSERT OR IGNORE INTO deleted_cases(project_id,case_id,deleted_at) VALUES(?,?,?)');
-  for (const id of identities) insert.run(projectId, id, stamp);
+  for (const id of identities) {
+    insert.run(projectId, id, stamp);
+  }
 }
 
 export function caseDocuments(items: ReadonlyArray<CaseRecord>, identities: string[]): Record<string, CaseRecord[] | string[]> {
@@ -199,7 +201,9 @@ function caseIndex(connection: DatabaseSync, projectId: string, items: ReadonlyA
       item.revision, item.lifecycle, Number(is_replayable(item)), `[${dependencies}]`, existing?.created_at ?? stamp, archivedAt);
   }
   const remove = connection.prepare('DELETE FROM cases WHERE project_id=? AND case_id=?');
-  for (const id of known.keys()) if (!seen.has(id)) remove.run(projectId, id);
+  for (const id of known.keys()) {
+    if (!seen.has(id)) remove.run(projectId, id);
+  }
 }
 
 export function replaceCases(connection: DatabaseSync, projectId: string, items: ReadonlyArray<CaseRecord>, stamp: string): void {
@@ -210,9 +214,13 @@ export function replaceCases(connection: DatabaseSync, projectId: string, items:
     ON CONFLICT(project_id,case_id) DO UPDATE SET kind=excluded.kind,position=excluded.position,payload=excluded.payload
     WHERE case_definitions.kind IS NOT excluded.kind OR case_definitions.position IS NOT excluded.position
       OR case_definitions.payload IS NOT excluded.payload`);
-  for (const [position, item] of items.entries()) write.run(projectId, item.id, item.kind, position, stableJson(item));
+  for (const [position, item] of items.entries()) {
+    write.run(projectId, item.id, item.kind, position, stableJson(item));
+  }
   const remove = connection.prepare('DELETE FROM case_definitions WHERE project_id=? AND case_id=?');
-  for (const { case_id } of known) if (!seen.has(case_id)) remove.run(projectId, case_id);
+  for (const { case_id } of known) {
+    if (!seen.has(case_id)) remove.run(projectId, case_id);
+  }
   caseIndex(connection, projectId, items, seen, stamp);
 }
 

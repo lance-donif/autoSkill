@@ -158,7 +158,9 @@ function inventory(run: RunRow, summaries: SummaryResultRow[], root = workspace(
   const records = queryRows('SELECT * FROM results WHERE run_id = ? ORDER BY id', [run.id], root) as ResultRow[];
   const cases = new Set<string>(summaries.map((r) => r.case_id).filter((id): id is string => Boolean(id)));
   const selected = (typeof run.case_ids === 'string' ? JSON.parse(run.case_ids) : (run.case_ids ?? [])) as string[];
-  for (const id of selected) cases.add(id);
+  for (const id of selected) {
+    cases.add(id);
+  }
   const references: AttemptRef[] = [];
   const represented = new Set<string>();
   for (const summary of summaries) {
@@ -588,7 +590,9 @@ export function buildManifest(
   { workflowId = null, operations = null, root = workspace() }: BuildManifestOptions = {},
 ) {
   const targets: DiagnosticTarget[] = [];
-  for (const summary of validationResults) targets.push(...runTargets(projectId, summary, root));
+  for (const summary of validationResults) {
+    targets.push(...runTargets(projectId, summary, root));
+  }
   let ops = operations;
   if (ops === null && workflowId) {
     const runIds = new Set<unknown>(validationResults.map((s) => s.run_id));

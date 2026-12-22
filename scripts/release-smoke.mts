@@ -367,7 +367,9 @@ function verifyReport(receipt: ReportReceipt, data: string, xlsxMod: XlsxModule)
   const rows: unknown[][] = [];
   for (let r = 1; r <= sheet.max_row; r += 1) {
     const rowVals: unknown[] = [];
-    for (let c = 1; c <= sheet.max_column; c += 1) rowVals.push(sheet.cell(r, c).value ?? null);
+    for (let c = 1; c <= sheet.max_column; c += 1) {
+      rowVals.push(sheet.cell(r, c).value ?? null);
+    }
     rows.push(rowVals);
   }
   verified.case_sheet_sha256 = sha256Hex(JSON.stringify(rows));

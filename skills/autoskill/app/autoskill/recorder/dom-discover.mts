@@ -495,7 +495,9 @@ function domVisibleTextContent(el: DomElLike | null | undefined): string {
   if (typeof el.cloneNode === 'function') {
     try {
       const clone = el.cloneNode(true);
-      for (const bad of clone.querySelectorAll?.('script,style,noscript,template') || []) bad.remove?.();
+      for (const bad of clone.querySelectorAll?.('script,style,noscript,template') || []) {
+        bad.remove?.();
+      }
       const cleaned = domNormText(clone.textContent);
       return domLooksLikeScriptText(cleaned) ? '' : cleaned;
     } catch { /* fallback below */ }
@@ -815,7 +817,9 @@ function domReadAssociatedLabel(doc: DomDocLike, win: DomWinLike, el: DomElLike)
   const labelEl = el.labels?.[0] || (el.id ? doc.querySelector?.(`label[for="${domEsc(win, el.id)}"]`) : null);
   if (!labelEl) return '';
   const clone = labelEl.cloneNode ? labelEl.cloneNode(true) : labelEl;
-  for (const nested of clone.querySelectorAll?.('select,textarea,input,button,script,style,noscript,template') || []) nested.remove?.();
+  for (const nested of clone.querySelectorAll?.('select,textarea,input,button,script,style,noscript,template') || []) {
+    nested.remove?.();
+  }
   return domVisibleTextContent(clone);
 }
 

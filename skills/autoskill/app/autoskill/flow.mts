@@ -52,7 +52,9 @@ export function planFlow(
   const parent = new Map<string, string>();
   function root(key: string): string {
     let id = key;
-    while (parent.has(id)) id = parent.get(id)!;
+    while (parent.has(id)) {
+      id = parent.get(id)!;
+    }
     if (key !== id) parent.set(key, id);
     return id;
   }
@@ -72,7 +74,9 @@ export function planFlow(
         throw new Error(stepId + ' 需通过 depends_on 声明上一步 ' + prevId);
       }
     }
-    for (const key of path) ordered.add(key);
+    for (const key of path) {
+      ordered.add(key);
+    }
     for (const [key] of plan) {
       const step = requireCase(key);
       if ((mode === 'ui' || mode === 'api') && step.kind !== mode) throw new Error(key + ' 不满足纯 ' + mode.toUpperCase() + ' 路径');
@@ -152,7 +156,9 @@ export async function queueFlow(
   // Publish the whole plan atomically so a later preflight failure cannot launch half a flow.
   const receipts: Array<ReturnType<typeof runner.enqueue>> = [];
   database.withConnection((conn) => database.transaction(conn, (connection) => {
-    for (const run of prepared) receipts.push(runner.enqueue(run, { connection: connection as unknown as NonNullable<Parameters<typeof runner.enqueue>[1]>['connection'], taskStateMod: taskState }));
+    for (const run of prepared) {
+      receipts.push(runner.enqueue(run, { connection: connection as unknown as NonNullable<Parameters<typeof runner.enqueue>[1]>['connection'], taskStateMod: taskState }));
+    }
   }));
   return Promise.all(receipts);
 }

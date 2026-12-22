@@ -133,7 +133,9 @@ function randomId(rng: () => number): string {
 function randomBenignText(rng: () => number, minTokens = 0, maxTokens = 4): string {
   const n = randInt(rng, minTokens, maxTokens);
   const parts: string[] = [];
-  for (let i = 0; i < n; i += 1) parts.push(pick(rng, UNICODE_SAFE_TOKENS));
+  for (let i = 0; i < n; i += 1) {
+    parts.push(pick(rng, UNICODE_SAFE_TOKENS));
+  }
   return parts.join(' ');
 }
 
@@ -309,7 +311,9 @@ describe('Page guards PBT, Stateful MBT & differential verification', () => {
         const rules: Record<string, unknown>[] = [];
         for (let j = 0; j < count; j += 1) {
           let id = randomId(rng);
-          while (usedIds.has(id)) id = `${id}-${j}`;
+          while (usedIds.has(id)) {
+            id = `${id}-${j}`;
+          }
           usedIds.add(id);
           rules.push(randomValidRule(rng, id));
         }
@@ -554,7 +558,9 @@ describe('Page guards PBT, Stateful MBT & differential verification', () => {
     const randomQuery = (): string => {
       const nTerms = randInt(rng, 1, 2);
       const terms: string[] = [];
-      for (let t = 0; t < nTerms; t += 1) terms.push(pick(rng, vocab));
+      for (let t = 0; t < nTerms; t += 1) {
+        terms.push(pick(rng, vocab));
+      }
       return terms.join(' ');
     };
 
@@ -565,7 +571,9 @@ describe('Page guards PBT, Stateful MBT & differential verification', () => {
         const indent = '  '.repeat(randInt(rng, 0, 3));
         const tokCount = randInt(rng, 1, 3);
         const toks: string[] = [];
-        for (let k = 0; k < tokCount; k += 1) toks.push(pick(rng, vocab));
+        for (let k = 0; k < tokCount; k += 1) {
+          toks.push(pick(rng, vocab));
+        }
         lines.push(`${indent}- item${l}: ${toks.join(' ')} [ref=e${l + 1}]`);
       }
       const tree = lines.join('\n');
@@ -654,7 +662,9 @@ describe('Page guards PBT, Stateful MBT & differential verification', () => {
         return '';
       });
       if (part && el.localName !== part.toLowerCase()) return false;
-      for (const c of classes) if (!el.classList.has(c)) return false;
+      for (const c of classes) {
+        if (!el.classList.has(c)) return false;
+      }
       for (const a of attrMatches) {
         if (!el.hasAttribute(a.key)) return false;
         if (a.val !== null && el.getAttribute(a.key) !== a.val) return false;
@@ -795,9 +805,13 @@ describe('Page guards PBT, Stateful MBT & differential verification', () => {
       const materialize = (nodeSpec: TreeNodeSpec, parent: SimEl): void => {
         const el = createEl(nodeSpec.tag, nodeSpec.classes, nodeSpec.attrs, parent, nodeSpec.visible);
         list.push(el);
-        for (const ch of nodeSpec.children) materialize(ch, el);
+        for (const ch of nodeSpec.children) {
+          materialize(ch, el);
+        }
       };
-      for (const n of spec) materialize(n, rootEl);
+      for (const n of spec) {
+        materialize(n, rootEl);
+      }
       const win = {
         innerWidth: 1280,
         innerHeight: 720,

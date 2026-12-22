@@ -790,7 +790,9 @@ async function dispatchCandidateRun(args: CliArgs): Promise<CliResult> {
   }
   const completed: Rec[] = [];
   const queuedRunIds = Array.isArray(queued.run_ids) ? (queued.run_ids as string[]) : [];
-  for (const runId of queuedRunIds) completed.push(await executeOrAwaitRun(runId));
+  for (const runId of queuedRunIds) {
+    completed.push(await executeOrAwaitRun(runId));
+  }
   const { runSummary, settledExitCode } = await loadRunSettlement();
   const result: Rec = { ...queued, runs: completed.map((run) => runSummary(run)) };
   if (completed.length) {

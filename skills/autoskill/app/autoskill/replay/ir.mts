@@ -295,7 +295,9 @@ export function variable_references(value: unknown): string[] {
         if (match[1]) found.add(match[1]);
       }
     } else if (Array.isArray(item) || isObject(item)) {
-      for (const child of Object.values(item)) visit(child);
+      for (const child of Object.values(item)) {
+        visit(child);
+      }
     }
   };
   visit(value);
@@ -531,7 +533,9 @@ function checkContext(context: unknown, where: string): void {
     if (!Array.isArray(segment.locators) || segment.locators.length === 0) {
       throw new ValueError(`${where}：${layer}缺少 locators`);
     }
-    for (const locator of segment.locators) _check_locator(locator, `${where} ${layer}`);
+    for (const locator of segment.locators) {
+      _check_locator(locator, `${where} ${layer}`);
+    }
   }
 }
 
@@ -600,7 +604,9 @@ function checkCaptcha(step: UnknownRecord, context: unknown, where: string): voi
   if (!Array.isArray(step.image) || step.image.length === 0) {
     throw new ValueError(`${where}：验证码图片必须包含定位候选`);
   }
-  for (const locator of step.image) _check_locator(locator, where + ' 验证码图片');
+  for (const locator of step.image) {
+    _check_locator(locator, where + ' 验证码图片');
+  }
   checkContext(get(step, 'image_context', context), where + ' 验证码图片');
 }
 
@@ -637,7 +643,9 @@ function checkActionExpect(expectSpec: unknown, where: string): void {
     throw new ValueError(`${where}：expect.kind 必须是受支持的断言类型（${CONTRACT_ASSERTION_KINDS.join(' / ')}）`);
   }
   const expLocators = locators(expectSpec);
-  for (const loc of expLocators) _check_locator(loc, `${where} expect`);
+  for (const loc of expLocators) {
+    _check_locator(loc, `${where} expect`);
+  }
   if (['changed', 'count', 'delta'].includes(kind) && expLocators.length === 0) {
     throw new ValueError(`${where}：expect（${kind}）需要 target 或 locators`);
   }
@@ -681,12 +689,16 @@ function checkStep(step: unknown, table: StepTable, key: string, where: string):
   }
   const target = locators(step);
   if (needsTarget && target.length === 0) throw new ValueError(`${where}（${op}）缺少定位`);
-  for (const locator of target) _check_locator(locator, where);
+  for (const locator of target) {
+    _check_locator(locator, where);
+  }
   const context = get(step, 'context', []);
   checkContext(context, where);
   if (step.action === 'drag') {
     if (!Array.isArray(step.destination) || !step.destination.length) throw new ValueError(where + ' 缺少拖拽终点定位');
-    for (const dst of step.destination) _check_locator(dst, where + ' 拖拽终点');
+    for (const dst of step.destination) {
+      _check_locator(dst, where + ' 拖拽终点');
+    }
   }
   if (step.action === 'captcha') checkCaptcha(step, context, where);
   if (step.action === 'upload') checkUpload(step, where);
@@ -872,7 +884,9 @@ export function validate(automation: unknown): void {
     if (isObject(step) && Object.hasOwn(step, 'assertion')) checkStep(step, ASSERTIONS as unknown as StepTable, 'assertion', where);
     else checkStep(step, ACTIONS as unknown as StepTable, 'action', where);
   }
-  for (const [index, step] of assertions.entries()) checkStep(step, ASSERTIONS as unknown as StepTable, 'assertion', `第 ${index + 1} 条断言`);
+  for (const [index, step] of assertions.entries()) {
+    checkStep(step, ASSERTIONS as unknown as StepTable, 'assertion', `第 ${index + 1} 条断言`);
+  }
   const setup = get(automation, 'setup_cases', []);
   if (!Array.isArray(setup)) throw new ValueError('setup_cases 必须是按执行顺序排列的已保存用例版本');
   for (const item of setup) {
@@ -1156,7 +1170,7 @@ function ipv6Words(host: string): number[] {
   const words = (part: string): number[] => (part ? part.split(':').map((word) => Number.parseInt(word, 16)) : []);
   const head = words(before);
   const tail = words(after);
-  return [...head, ...Array<number>(8 - head.length - tail.length).fill(0), ...tail];
+  return [...head, ...Array.from({ length: 8 - head.length - tail.length }, () => 0), ...tail];
 }
 
 export function ignore_https_errors(config: UnknownRecord, url: string | null = null): boolean {

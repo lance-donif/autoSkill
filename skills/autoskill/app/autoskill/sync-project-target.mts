@@ -34,11 +34,15 @@ export function validateKnowledgeTargets(entry: SyncProjectEntry, existing: bool
   if (!existing) {
     check('knowledge', true);
     check('knowledge/raw', true);
-    for (const rel of seededKnowledgeFiles()) check(rel, false);
+    for (const rel of seededKnowledgeFiles()) {
+      check(rel, false);
+    }
   }
   for (const { rel } of entry.knowledgeFiles) {
     const parts = rel.split('/');
-    for (let n = 1; n <= parts.length; n += 1) check(parts.slice(0, n).join('/'), n < parts.length);
+    for (let n = 1; n <= parts.length; n += 1) {
+      check(parts.slice(0, n).join('/'), n < parts.length);
+    }
   }
 }
 

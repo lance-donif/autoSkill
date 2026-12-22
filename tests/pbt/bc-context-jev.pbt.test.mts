@@ -235,7 +235,9 @@ describe('Layer 2 PBT — B/C Snapshot Paging, Context Projection JSON Integrity
           const res = pageActions.filterSnapshotLines(fullText, { offset, limit });
           assert.equal(res.total_lines, originalLines.length);
           const pageLines = res.snapshot.length > 0 ? res.snapshot.split('\n') : [];
-          for (const line of pageLines) reconstructed.push(line);
+          for (const line of pageLines) {
+            reconstructed.push(line);
+          }
           if (!res.has_more) {
             assert.equal(res.next_offset, null);
             break;

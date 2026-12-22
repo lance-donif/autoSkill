@@ -60,7 +60,10 @@ function sleepSync(ms: number): void {
 let cachedUnixSocketOk: boolean | null = null;
 function canUseUnixSocket(): boolean {
   if (cachedUnixSocketOk !== null) return cachedUnixSocketOk;
-  if (process.platform === 'win32') { cachedUnixSocketOk = true; return true; }
+  if (process.platform === 'win32') {
+    cachedUnixSocketOk = true;
+    return true;
+  }
   const probePath = join('/tmp', `autoskill-probe-${randomUUID()}.sock`);
   const probe = spawnSync(process.execPath, [
     '-e',

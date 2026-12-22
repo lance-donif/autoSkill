@@ -368,7 +368,7 @@ function encodeSocksAddress(host: string): Buffer {
     const [headStr, tailStr] = normalized.split('::');
     const head = headStr ? headStr.split(':').map((w) => Number.parseInt(w, 16)) : [];
     const tail = tailStr ? tailStr.split(':').map((w) => Number.parseInt(w, 16)) : [];
-    const words = [...head, ...Array<number>(8 - head.length - tail.length).fill(0), ...tail];
+    const words = [...head, ...Array.from({ length: 8 - head.length - tail.length }, () => 0), ...tail];
     const buf = Buffer.alloc(17);
     buf[0] = 0x04;
     for (let i = 0; i < 8; i += 1) {
@@ -657,7 +657,9 @@ export function newClient(config: ApiClientConfig, state: { cookies?: CookieSeed
     if (options.params) {
       for (const [k, v] of Object.entries(options.params)) {
         if (Array.isArray(v)) {
-          for (const item of v) targetUrl.searchParams.append(k, String(item));
+          for (const item of v) {
+            targetUrl.searchParams.append(k, String(item));
+          }
         } else {
           targetUrl.searchParams.append(k, String(v));
         }
@@ -683,7 +685,9 @@ export function newClient(config: ApiClientConfig, state: { cookies?: CookieSeed
       const form = new URLSearchParams();
       for (const [k, v] of Object.entries(options.data)) {
         if (Array.isArray(v)) {
-          for (const item of v) form.append(k, String(item));
+          for (const item of v) {
+            form.append(k, String(item));
+          }
         } else {
           form.append(k, v === null || v === undefined ? '' : String(v));
         }

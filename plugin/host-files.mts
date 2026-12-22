@@ -173,7 +173,9 @@ export async function reportFiles(
   try {
     const files: VerifiedReportFile[] = [];
     const verifiedCtx = { fs: context.fs, cwd: context.cwd, signal: context.signal };
-    for (const format of formats) files.push(await verifiedReportFile(receipt, format, verifiedCtx));
+    for (const format of formats) {
+      files.push(await verifiedReportFile(receipt, format, verifiedCtx));
+    }
     return {
       status: 'verified',
       presented: false,

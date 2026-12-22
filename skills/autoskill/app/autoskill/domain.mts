@@ -119,8 +119,12 @@ function validateManifest(value: unknown): asserts value is DomainManifest {
     throw new Error('资产版本清单格式无效');
   }
   checkHead(value.parent);
-  for (const p of value.changed) logicalPath(p);
-  for (const [p, ref] of Object.entries(value.files)) validateRef(p, ref);
+  for (const p of value.changed) {
+    logicalPath(p);
+  }
+  for (const [p, ref] of Object.entries(value.files)) {
+    validateRef(p, ref);
+  }
 }
 
 function readManifestInternal(root: string, head: string | null = null): DomainManifest {
@@ -218,8 +222,12 @@ function commitInternal(
   const previous = readManifestInternal(root);
   if (previous.head !== expectedHead) throw new ConflictError(expectedHead, previous.head);
   const files: Record<string, AssetRef> = { ...previous.files };
-  for (const path of deleted) Reflect.deleteProperty(files, path);
-  for (const [path, [ref]] of prepared.entries()) files[path] = ref;
+  for (const path of deleted) {
+    Reflect.deleteProperty(files, path);
+  }
+  for (const [path, [ref]] of prepared.entries()) {
+    files[path] = ref;
+  }
   const allKeys = [...new Set([...Object.keys(files), ...Object.keys(previous.files)])].sort();
   const changed = allKeys.filter((path) => stableJson(files[path] ?? null) !== stableJson(previous.files[path] ?? null));
   if (!changed.length && operationId === null) {
@@ -304,7 +312,9 @@ export function stage(
   const stageId = hexId();
   const folder = stageFolder(projectId, stageId);
   const filesMap: Record<string, AssetRef> = {};
-  for (const [path, [ref]] of prepared.entries()) filesMap[path] = ref;
+  for (const [path, [ref]] of prepared.entries()) {
+    filesMap[path] = ref;
+  }
   const value = { format: 1, expected_head: head, files: filesMap, remove: deleted, reason, metadata: meta };
   const data = canonicalBytes(value);
   for (const [ref, blob] of prepared.values()) {

@@ -50,8 +50,12 @@ function entry(value: unknown, where: string): Rec {
   const nav = Object.hasOwn(config, 'nav_locators') ? config.nav_locators : [];
   const verify = Object.hasOwn(config, 'verify_locators') ? config.verify_locators : [];
   if (!Array.isArray(nav) || !Array.isArray(verify)) throw new Error(where + '的入口定位必须是数组');
-  for (const locator of nav) _check_locator(locator, where + '导航入口');
-  for (const locator of verify) _check_locator(locator, where + '核对元素');
+  for (const locator of nav) {
+    _check_locator(locator, where + '导航入口');
+  }
+  for (const locator of verify) {
+    _check_locator(locator, where + '核对元素');
+  }
   return { mode, login_url: String(config.login_url || '').trim(), target_url: String(config.target_url || '').trim(),
     nav_label: String(config.nav_label || '').trim(), nav_locators: structuredClone(nav),
     verify_url_contains: String(config.verify_url_contains || '').trim(), verify_locators: structuredClone(verify) };

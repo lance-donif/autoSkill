@@ -229,7 +229,10 @@ export function importFile(
             if (!isInside(targetDir, canonicalPath(out))) throw new Error('知识文件路径无效');
             if (isFile(out)) {
               if (readFileSync(out).equals(kf.data)) continue;
-              if (!preferIncoming) { conflicts.push(kf.rel); continue; }
+              if (!preferIncoming) {
+                conflicts.push(kf.rel);
+                continue;
+              }
             }
             mkdirSync(join(out, '..'), { recursive: true });
             atomicWrite(out, kf.data);

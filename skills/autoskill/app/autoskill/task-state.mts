@@ -495,7 +495,9 @@ export function report(
       if (cached && stampsUnchanged(cached[0])) {
         const validated = cached[1];
         if (validated.kind !== 'workflow' || workflowRunsIntact(validated, root)) {
-          for (const stamp of cached[0]) _watch(stamp[0]);
+          for (const stamp of cached[0]) {
+            _watch(stamp[0]);
+          }
           return { ...validated };
         }
       }
@@ -571,7 +573,9 @@ function replayEvidence(runRow: JsonRecord, row: JsonRecord, detail: JsonRecord)
       root,
     },
   );
-  for (const file of stamps.keys()) _watch(file);
+  for (const file of stamps.keys()) {
+    _watch(file);
+  }
   const signature = [...stamps.values()];
   if (!stampsUnchanged(signature, { fresh: true })) return false;
   if (valid && signature.every((s) => s.length === 2 || Boolean(fileChanges.reusable(s)))) {
@@ -686,7 +690,9 @@ export function resultVerdict(
     ...objectRows(details.performance_assertions),
     ...objectRows(details.assertions).filter((item) => item.scope === 'performance' || item.source === 'performance_target'),
   ];
-  for (const turn of objectRows(details.turns)) performanceRows.push(...objectRows(turn.performance_assertions));
+  for (const turn of objectRows(details.turns)) {
+    performanceRows.push(...objectRows(turn.performance_assertions));
+  }
   if (details.verdict_scope === 'performance') performanceRows.push(...objectRows(details.assertions));
   let performance = details.performance_status !== 'Unverified'
     ? mapAxis(details.performance_status, 'not_applicable')
@@ -840,7 +846,9 @@ export interface OutcomeCounts {
 
 export function counts(states: readonly { outcome: string }[]): OutcomeCounts {
   const tally: Record<string, number> = { pass: 0, fail: 0, blocked: 0, unverified: 0, cancelled: 0, pending: 0, not_run: 0 };
-  for (const state of states) tally[state.outcome] = (tally[state.outcome] ?? 0) + 1;
+  for (const state of states) {
+    tally[state.outcome] = (tally[state.outcome] ?? 0) + 1;
+  }
   const passCount = tally.pass ?? 0;
   const failCount = tally.fail ?? 0;
   const judged = passCount + failCount;
