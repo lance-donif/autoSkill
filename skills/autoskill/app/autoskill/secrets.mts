@@ -43,7 +43,9 @@ export function generateTotp(secret: string, nowMs = Date.now(), periodSec = 30,
   const buf = Buffer.alloc(8);
   buf.writeBigUInt64BE(counter);
   const digest = createHmac('sha1', key).update(buf).digest();
-  const offset = digest[digest.length - 1] & 0x0f;
+  const lastByte = digest[digest.length - 1];
+  if (lastByte === undefined) throw new Error('TOTP HMAC-SHA1 digest is unexpectedly empty');
+  const offset = lastByte & 0x0f;
   const code = (digest.readUInt32BE(offset) & 0x7fffffff) % (10 ** digits);
   return String(code).padStart(digits, '0');
 }

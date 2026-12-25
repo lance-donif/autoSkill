@@ -93,8 +93,8 @@ describe('PlaywrightDriver.reload in-flight drain', () => {
     const elapsed = Date.now() - t0;
     assert.equal(inFlight.size, 0);
     assert.equal(events.length, 2);
-    assert.ok(events[0].startsWith('drained:'), `expected drain before reload, got ${events.join(', ')}`);
-    assert.ok(events[1].startsWith('reload:'), `expected reload after drain, got ${events.join(', ')}`);
+    assert.ok(events[0]?.startsWith('drained:'), `expected drain before reload, got ${events.join(', ')}`);
+    assert.ok(events[1]?.startsWith('reload:'), `expected reload after drain, got ${events.join(', ')}`);
     assert.ok(elapsed >= 350, `expected drain + quiet debounce >= 350ms, got ${elapsed}ms`);
   });
 });
