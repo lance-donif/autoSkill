@@ -966,42 +966,65 @@ function stepItems(steps) {
 
 const openItem = (url) => h('li', {}, h('span', { class: 'step-text' }, h('span', { class: 'tag nav' }, '打开'), ' ', url));
 
+function sharedNodeActionLabel(action) {
+  if (action === 'goto') return '打开';
+  if (action === 'click') return '点击';
+  return action || '步骤';
+}
+
+function sharedNodeStepItems(node) {
+  const actions = Array.isArray(node?.entry_actions) ? node.entry_actions : [];
+  const nodeLabel = node?.label || node?.node_id || '';
+  if (!actions.length) {
+    return [h('li', {}, h('span', { class: 'step-text' },
+      h('span', { class: 'tag nav' }, node?.node_kind || 'page'),
+      ' ', node?.label || node?.route_pattern || node?.node_id))];
+  }
+  return actions.map((act) => h('li', {}, h('span', { class: 'step-text' },
+    h('span', { class: `tag ${act.action === 'goto' ? 'nav' : 'action'}` }, sharedNodeActionLabel(act.action)),
+    ' ', act.display_name || act.locator || act.action || '',
+    h('span', { class: 'sub' }, ` · ${nodeLabel}`))));
+}
+
+function sharedPathGroup(sharedNodes, count) {
+  if (!sharedNodes.length) return null;
+  const items = sharedNodes.flatMap(sharedNodeStepItems);
+  if (!items.length) return null;
+  return {
+    count: items.length,
+    nodes: [
+      h('div', { class: 'sub' }, `共用路径（节点链 · ${sharedNodes.length} 个共享节点）`),
+      h('ol', { class: 'steps', style: `counter-reset:step ${count}` }, items),
+    ],
+  };
+}
+
+function setupStageGroup(projectId, stage, count) {
+  const id = String(stage?.case_id || '');
+  const title = stage?.title || caseTitles.get(`${projectId}/${id}`) || '';
+  const children = [stage?.start_url && openItem(resolveStartUrl(projectId, stage.start_url)), ...stepItems(stage?.steps || [])].filter(Boolean);
+  return {
+    count: children.length,
+    nodes: [
+      h('div', { class: 'sub' }, title ? `前置：${title}（${id}）` : `前置：${id}`),
+      h('ol', { class: 'steps', style: `counter-reset:step ${count}` }, children),
+    ],
+  };
+}
+
 function uiStepGroups(projectId, item) {
   const groups = [];
   let count = 0;
   const sharedNodes = Array.isArray(item.shared_path_nodes) ? item.shared_path_nodes : [];
-  if (sharedNodes.length) {
-    const sharedChildren = [];
-    for (const node of sharedNodes) {
-      const actions = Array.isArray(node?.entry_actions) ? node.entry_actions : [];
-      if (actions.length) {
-        for (const act of actions) {
-          const text = act.display_name || act.locator || act.action || '';
-          const actLabel = act.action === 'goto' ? '打开' : (act.action === 'click' ? '点击' : (act.action || '步骤'));
-          sharedChildren.push(h('li', {}, h('span', { class: 'step-text' },
-            h('span', { class: `tag ${act.action === 'goto' ? 'nav' : 'action'}` }, actLabel),
-            ' ', text,
-            h('span', { class: 'sub' }, ` · ${node.label || node.node_id}`))));
-        }
-      } else {
-        sharedChildren.push(h('li', {}, h('span', { class: 'step-text' },
-          h('span', { class: 'tag nav' }, node.node_kind || 'page'),
-          ' ', node.label || node.route_pattern || node.node_id)));
-      }
-    }
-    if (sharedChildren.length) {
-      groups.push(h('div', { class: 'sub' }, `共用路径（节点链 · ${sharedNodes.length} 个共享节点）`),
-        h('ol', { class: 'steps', style: `counter-reset:step ${count}` }, sharedChildren));
-      count += sharedChildren.length;
-    }
+  const shared = sharedPathGroup(sharedNodes, count);
+  if (shared) {
+    groups.push(...shared.nodes);
+    count += shared.count;
   }
   for (const stage of Array.isArray(item.setup_cases) ? item.setup_cases : []) {
-    const id = String(stage?.case_id || '');
-    const title = stage?.title || caseTitles.get(`${projectId}/${id}`) || '';
-    const children = [stage?.start_url && openItem(resolveStartUrl(projectId, stage.start_url)), ...stepItems(stage?.steps || [])].filter(Boolean);
-    groups.push(h('div', { class: 'sub' }, title ? `前置：${title}（${id}）` : `前置：${id}`),
-      h('ol', { class: 'steps', style: `counter-reset:step ${count}` }, children));
-    count += children.length;
+    const built = setupStageGroup(projectId, stage, count);
+    groups.push(...built.nodes);
+    count += built.count;
   }
   const own = [!groups.length && openItem(resolveStartUrl(projectId, item.start_url)), ...stepItems(item.steps || [])].filter(Boolean);
   if (groups.length) groups.push(h('div', { class: 'sub' }, sharedNodes.length ? '独立操作（本条叶子）' : '本条步骤'));

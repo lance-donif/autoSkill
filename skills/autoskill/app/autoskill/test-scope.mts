@@ -4,7 +4,6 @@
 import { textOrEmpty } from './core/text.mts';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join } from 'node:path';
-import * as database from './database.mts';
 import { readJsonStrict, sha256 } from './files.mts';
 import { localPath, workspace } from './paths.mts';
 import { is_safe_upload_path } from './replay/ir.mts';

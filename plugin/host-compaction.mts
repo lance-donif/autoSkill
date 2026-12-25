@@ -821,7 +821,7 @@ export function compactionCheckpoint(source: unknown, saved: unknown = null): Un
       : null;
   const srcRec = asRecord(source);
   const incomingForMerge = srcRec?.replace_frozen_case_ids === true
-    ? { ...(incomingBase ?? {}), replace_frozen_case_ids: true }
+    ? { ...incomingBase, replace_frozen_case_ids: true }
     : incomingBase;
   const merged = mergeLifecycleState(prior, incomingForMerge) || (prior ? { ...prior } : {});
 
