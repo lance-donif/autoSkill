@@ -1,6 +1,14 @@
 ---
 name: autoskill
-description: 网页/接口测试、多环境免重录回归；复用资产，冻设计，冷启验真，交Excel/覆盖/Bug。
+description: "Use when testing web/API apps or running regression: 网页/接口测试、多环境免重录回归；复用资产，冻设计，冷启验真，交Excel/覆盖/Bug。"
+metadata:
+  author: lance-donif
+  tags:
+    - testing
+    - qa
+    - playwright
+    - api-testing
+    - regression
 ---
 
 # autoSkill
@@ -8,6 +16,17 @@ description: 网页/接口测试、多环境免重录回归；复用资产，冻
 仅原生工具，禁外部Playwright/截图验态。给URL或仓库即开测，缺需求合用存量/知识，仅零信息才问。凭据禁入文档/回复（账号池/`${ENV:NAME}`/`${TOTP:NAME}`）。
 
 主线：`open→snapshot→inventory.scan→next→design.generate→append→review(freeze:true)→run-cases→提交→回放→gaps清零→report.build→present`。禁解HTML，禁跳冻结。
+
+## Purpose
+
+Record web/API user flows once, freeze equivalence/boundary test design, replay deterministically across environments without AI, and export Excel reports, coverage, and bugs.
+
+## Prerequisites
+
+- Node.js `>= 24` and Playwright Chromium (`AUTOSKILL_CHROMIUM` if non-default).
+- Store credentials via account pools, `${ENV:NAME}`, or RFC 6238 `${TOTP:NAME}` — never paste secrets into docs or replies.
+
+## Instructions
 
 ## DSH 调用约定
 
@@ -77,3 +96,36 @@ description: 网页/接口测试、多环境免重录回归；复用资产，冻
 
 - [多环境](references/environments-and-accounts.md) · [UI 录制](references/browser-recording.md) · [流程对话](references/flow.md) · [工作簿](references/test-cases/SKILL.md)
 - [API与资产](references/replay-and-assets.md) · [取证与知识](references/diagnosis-knowledge.md) · [状态恢复](references/state-contract.md)
+
+## Scripts
+
+| Script | Platform | Purpose |
+| --- | --- | --- |
+| `./autoskill` | Linux / macOS | Native CLI entry point (`record`, `browser`, `check`, `run`, `plan`) |
+| `autoskill.ps1` | Windows (PowerShell) | Native CLI wrapper for PowerShell |
+| `autoskill.cmd` | Windows (CMD) | Native CLI wrapper for Command Prompt |
+| `scripts/qa.mjs` | Cross-platform | QA helper script invoked by the skill workflow |
+
+## Examples
+
+```bash
+# Quick CLI flow: create project, freeze plan, record, replay
+./autoskill project create --name my-app --url https://example.com
+./autoskill project update my-app --page-guards '[{"id":"cookie","kind":"dismiss_modal","enabled":true,"trigger":"both","overlay_selector":"[role="dialog"]","text_match":"cookies","dismiss_text":"Reject"}]'
+./autoskill run my-app --case TC-UI-001 --headless
+```
+
+## Limitations
+
+- Native CLI does not implement `browser steps` or `browser type`; use individual calls (`fill`/`press`/`click`).
+- Do not use external Playwright scripts or screenshot checks to verify UI state.
+
+## Troubleshooting
+
+| Error | Cause | Solution |
+| --- | --- | --- |
+| `stale_ref` / `target_occluded` | DOM churn or cookie/survey overlay | Re-run `snapshot` or register a `dismiss_modal` rule via `--page-guards` |
+| `缺少凭据 <NAME>` | Missing `${ENV:NAME}` or `${TOTP:NAME}` secret | Run `./autoskill secret set <NAME>` before replay |
+| `ENAMETOOLONG` on `--page-guards` | Older CLI expected a file path | Pass a JSON file path or upgrade to the build supporting inline JSON |
+
+More details: [troubleshooting](references/troubleshooting.md).

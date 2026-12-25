@@ -52,7 +52,7 @@ autoskill run shop --environment sim --account acc-sim --headless --async
 - **登录后弹窗与 `browser diag`**：`--as-login` 登录落地后顺手关掉一次性引导/公告弹窗，回放会自动复现 `postEnterActions` 兜底关闭；
   若遇空白页、空白 iframe、报错或文件流下载，调 `browser diag --recent 20`（DSH `["diag","--recent","20"]`）核查最近 HTTP 4xx/5xx、0 字节文档、非 HTML 响应、失败请求及各 frame `readyState`。**严禁写外部 Playwright 脚本，严禁截图做常规验态**。
 
-## 5. 全量命令索引（CLI 详见 [commands.md](commands.md)）
+## 5. 全量命令索引（CLI 详见 `commands.md`）
 
 
 
