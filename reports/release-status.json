@@ -1,15 +1,15 @@
 {
-  "tag": "v3.4.18",
-  "source_commit": "4f3bbaef1e1e3fd0084a390fcfe9aca339601052",
+  "tag": "v3.4.19",
+  "source_commit": "7f4cf2c030239e5a49a8886ee08a117b471991d1",
   "status": "published",
-  "run_id": "51752767877",
-  "recorded_at": "2026-12-25T08:12:20.546Z",
-  "run_url": "https://github.com/lance-donif/autoSkill/actions/runs/51752767877",
-  "bytes": 269973702,
-  "sha256": "5951ee5cd3c975bd405e75c3ed0140db8ca492a290e12266e2e495dbb9bee1a8",
-  "release_url": "https://github.com/lance-donif/autoSkill/releases/tag/v3.4.18",
-  "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.18/autoSkill-Windows-x64-Offline.zip",
-  "asset_id": 939410354,
+  "run_id": "51773419244",
+  "recorded_at": "2026-12-25T10:56:03.025Z",
+  "run_url": "https://github.com/lance-donif/autoSkill/actions/runs/51773419244",
+  "bytes": 270003296,
+  "sha256": "5703bc1a8c3220ee8a75ba8c0784dcf4ee1fc1b6777dce4b45647c88c5211e01",
+  "release_url": "https://github.com/lance-donif/autoSkill/releases/tag/v3.4.19",
+  "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.19/autoSkill-Windows-x64-Offline.zip",
+  "asset_id": 940114863,
   "verification": {
     "mode": "native-offline-smoke",
     "functional_tests_run": true,
@@ -20,26 +20,26 @@
     {
       "target": "windows-x64",
       "file": "autoSkill-Windows-x64-Offline.zip",
-      "bytes": 269973702,
-      "sha256": "5951ee5cd3c975bd405e75c3ed0140db8ca492a290e12266e2e495dbb9bee1a8",
-      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.18/autoSkill-Windows-x64-Offline.zip",
-      "asset_id": 939410354
+      "bytes": 270003296,
+      "sha256": "5703bc1a8c3220ee8a75ba8c0784dcf4ee1fc1b6777dce4b45647c88c5211e01",
+      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.19/autoSkill-Windows-x64-Offline.zip",
+      "asset_id": 940114863
     },
     {
       "target": "linux-x64",
       "file": "autoSkill-Linux-x64-Offline.zip",
-      "bytes": 264520602,
-      "sha256": "c8d56399be8031cfc0e75c4560e7b14870c229a0de27109fff12b17ec72730cb",
-      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.18/autoSkill-Linux-x64-Offline.zip",
-      "asset_id": 939410361
+      "bytes": 264550188,
+      "sha256": "0e53846afc6abad53141c0c64ea4680575f1cec4c12bc4ae80fe6b5309128848",
+      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.19/autoSkill-Linux-x64-Offline.zip",
+      "asset_id": 940114864
     },
     {
       "target": "linux-arm64",
       "file": "autoSkill-Linux-arm64-Offline.zip",
-      "bytes": 266963296,
-      "sha256": "30a8943610f6df45d143c6fb028bfbe342004a9d95db1e6ed5ea424fa5a3f84b",
-      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.18/autoSkill-Linux-arm64-Offline.zip",
-      "asset_id": 939410359
+      "bytes": 266992894,
+      "sha256": "bc8ecd0e10169bc145cac4bd7c9fa80de9a834493a575deeea3e859a8c01a3ce",
+      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.19/autoSkill-Linux-arm64-Offline.zip",
+      "asset_id": 940114865
     }
   ],
   "package_count": 3

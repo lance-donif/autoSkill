@@ -1,0 +1,4 @@
+5703bc1a8c3220ee8a75ba8c0784dcf4ee1fc1b6777dce4b45647c88c5211e01  autoSkill-Windows-x64-Offline.zip
+0e53846afc6abad53141c0c64ea4680575f1cec4c12bc4ae80fe6b5309128848  autoSkill-Linux-x64-Offline.zip
+bc8ecd0e10169bc145cac4bd7c9fa80de9a834493a575deeea3e859a8c01a3ce  autoSkill-Linux-arm64-Offline.zip
+d85da9383a326ebf205e6090c6e9257d8e3d7e39a820f051b3ceab2d5d44bc06  autoSkill-Incremental.zip
