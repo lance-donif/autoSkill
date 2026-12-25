@@ -128,6 +128,10 @@ export function readInput(file: string, args: CommandArgsLike, stdin: () => stri
 }
 
 export function readJsonInput(file: string, args: CommandArgsLike, stdin: () => string | Buffer, env: NodeJS.ProcessEnv = process.env): unknown {
+  const trimmed = file.trim();
+  if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+    try { return JSON.parse(trimmed); } catch { /* fall back to file path */ }
+  }
   try {
     return JSON.parse(readInput(file, args, stdin, env));
   } catch (error) {

@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHmac } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { join, resolve as resolvePath } from 'node:path';
 import { isRecord, readJson, writeJson } from './files.mts';
@@ -14,6 +15,38 @@ interface SecretSnapshot {
 
 export const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const REF = /\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}/g;
+const TOTP_REF = /\$\{TOTP:([A-Za-z_][A-Za-z0-9_]*)\}/g;
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+function decodeBase32(input: string): Buffer {
+  const clean = input.toUpperCase().replace(/[\s=-]+/g, '');
+  if (!clean) throw new Error('TOTP 密钥为空');
+  let bits = 0;
+  let value = 0;
+  const out: number[] = [];
+  for (const ch of clean) {
+    const idx = BASE32_ALPHABET.indexOf(ch);
+    if (idx < 0) throw new Error(`TOTP 密钥不是有效的 Base32 字符串`);
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push((value >>> bits) & 0xff);
+    }
+  }
+  return Buffer.from(out);
+}
+
+export function generateTotp(secret: string, nowMs = Date.now(), periodSec = 30, digits = 6): string {
+  const key = decodeBase32(secret);
+  const counter = BigInt(Math.floor(nowMs / 1000 / periodSec));
+  const buf = Buffer.alloc(8);
+  buf.writeBigUInt64BE(counter);
+  const digest = createHmac('sha1', key).update(buf).digest();
+  const offset = digest[digest.length - 1] & 0x0f;
+  const code = (digest.readUInt32BE(offset) & 0x7fffffff) % (10 ** digits);
+  return String(code).padStart(digits, '0');
+}
 const snapshots = new AsyncLocalStorage<SecretMap>();
 const fileSnapshots = new Map<string, { stamp: string; values: SecretMap }>();
 
@@ -131,6 +164,9 @@ export function references(value: unknown): Set<string> {
       for (const match of item.matchAll(REF)) {
         if (match[1]) found.add(match[1]);
       }
+      for (const match of item.matchAll(TOTP_REF)) {
+        if (match[1]) found.add(match[1]);
+      }
     } else if (Array.isArray(item) || isRecord(item)) {
       for (const nested of Object.values(item)) {
         visit(nested);
@@ -143,12 +179,15 @@ export function references(value: unknown): Set<string> {
 
 function resolveWithSnapshot(value: unknown, snap: SecretSnapshot): unknown {
   if (typeof value === 'string') {
-    return value.replace(REF, (_match, name: string) => {
+    const lookupString = (name: string): string => {
       const found = lookupFromSnapshot(snap, name);
       if (found === null) throw new Error(`缺少凭据 ${name}：请运行 autoskill secret set ${name}`);
       if (typeof found !== 'string') throw new TypeError(`凭据 ${name} 需要是文字`);
       return found;
-    });
+    };
+    return value
+      .replace(REF, (_match, name: string) => lookupString(name))
+      .replace(TOTP_REF, (_match, name: string) => generateTotp(lookupString(name)));
   }
   if (Array.isArray(value)) return value.map((item) => resolveWithSnapshot(item, snap));
   if (isRecord(value)) {

@@ -932,6 +932,18 @@ export class PlaywrightDriver {
 
   async reload(): Promise<void> {
     const page = this._requirePage();
+    // Wait for in-flight xhr/fetch mutations to settle before reload aborts them.
+    const deadline = Date.now() + Math.min(this.timeoutMs, 8000);
+    let quietSince = 0;
+    while (Date.now() < deadline) {
+      if (this._inFlightRequests.size === 0) {
+        if (!quietSince) quietSince = Date.now();
+        else if (Date.now() - quietSince >= 250) break;
+      } else {
+        quietSince = 0;
+      }
+      await page.waitForTimeout(80);
+    }
     this._frameStack = [];
     this._pageSawAsyncResources.delete(page);
     await page.reload({ waitUntil: 'domcontentloaded', timeout: this.loadMs });
