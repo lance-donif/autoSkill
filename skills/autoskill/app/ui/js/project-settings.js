@@ -459,10 +459,6 @@ export function projectSettingsTabs(project, { runtime, credentials, sessionNode
   };
 }
 
-export function environmentFields(project) {
-  return projectSettingsTabs(project);
-}
-
 export function credentialControls(project, changed) {
   const rows = new Map();
   const list = h('div', { class: 'stack', style: 'gap:12px' });

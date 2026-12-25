@@ -1,17 +1,14 @@
 // Regression and property-based tests for data lineage & contract integrity:
-// 1. task-report-data.mts: toSnapshotControlCardInputs joins inventory.pages (page_id -> sample_url/route_pattern)
-//    so 组件等价类边界.page_url is populated across multi-page inventories and never leaks across pages.
+// 1. coverage/index.mts evaluateCoverageEngine (live coverage engine): joins inventory.pages
+//    (page_id -> sample_url/route_pattern) so EP/BVA gap items carry page_url across multi-page inventories
+//    and never leak across pages.
 // 2. Plan B: case.schema.json, builder.mts, recorder/compile.mts, and projects.mts never inject synthetic REQ-RECORDED.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import * as builder from '../../skills/autoskill/app/autoskill/builder.mts';
-import {
-  buildComponentEpBvaTable,
-  buildPageEpBvaGapManifest,
-  type ControlCardInput,
-} from '../../skills/autoskill/app/autoskill/inventory/ep-bva-card.mts';
+import { evaluateCoverageEngine } from '../../skills/autoskill/app/autoskill/coverage/index.mts';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
@@ -25,49 +22,8 @@ function createSeededRng(seed: number): () => number {
   };
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-// Execute the exact toSnapshotControlCardInputs + buildComponentTableForSnapshot definitions from task-report-data.mts
-// without dragging native koffi locks (sandbox symlink restriction safe, still tests the real production source text).
-function loadSnapshotTableHelpers() {
-  const src = readFileSync(
-    new URL('../../skills/autoskill/app/autoskill/task-report-data.mts', import.meta.url),
-    'utf8',
-  );
-  const startIdx = src.indexOf('function toSnapshotControlCardInputs(');
-  const endIdx = src.indexOf('\nfunction readProjectReconcile(');
-  assert.ok(startIdx >= 0 && endIdx > startIdx, 'expected toSnapshotControlCardInputs & buildComponentTableForSnapshot');
-  const slice = src
-    .slice(startIdx, endIdx)
-    .replace(/:\s*unknown\b/g, '')
-    .replace(/:\s*ControlCardInput\[\]/g, '')
-    .replace(/:\s*string\s*\|\s*null/g, '')
-    .replace(/:\s*number\s*\|\s*null/g, '')
-    .replace(/:\s*boolean\s*\|\s*null/g, '')
-    .replace(/:\s*ReadonlyArray<Record<string,\s*unknown>>/g, '')
-    .replace(/new Map<string,\s*string>\(\)/g, 'new Map()')
-    .replace(/new Map<string,\s*ControlCardInput\[\]>\(\)/g, 'new Map()');
-  const factory = new Function(
-    'isRecord',
-    'buildPageEpBvaGapManifest',
-    'buildComponentEpBvaTable',
-    `${slice}\nreturn { toSnapshotControlCardInputs, buildComponentTableForSnapshot };`,
-  );
-  return factory(isPlainRecord, buildPageEpBvaGapManifest, buildComponentEpBvaTable) as {
-    toSnapshotControlCardInputs: (inventory: unknown) => ControlCardInput[];
-    buildComponentTableForSnapshot: (
-      inventory: unknown,
-      definitions: ReadonlyArray<Record<string, unknown>>,
-      executions: ReadonlyArray<Record<string, unknown>>,
-    ) => Array<{ component_id: string; page_url: string }>;
-  };
-}
-
-void describe('lineage-contract: task-report-data page_url join & multi-page isolation', () => {
+void describe('lineage-contract: coverage engine page_url join & multi-page isolation', () => {
   void it('joins inventory.pages sample_url/route_pattern by page_id with zero cross-page leakage (PBT seed=202612201)', () => {
-    const { buildComponentTableForSnapshot } = loadSnapshotTableHelpers();
     const rng = createSeededRng(202612201);
     for (let iter = 0; iter < 50; iter += 1) {
       const pageCount = 2 + Math.floor(rng() * 5);
@@ -112,13 +68,21 @@ void describe('lineage-contract: task-report-data page_url join & multi-page iso
       });
       expectedByCtrl.set(orphanId, '');
 
-      const rows = buildComponentTableForSnapshot({ pages, controls }, [], []);
-      assert.ok(rows.length >= controls.length);
-      for (const row of rows) {
-        assert.equal(
-          row.page_url,
-          expectedByCtrl.get(row.component_id),
-          `mismatch at iter=${iter} component_id=${row.component_id}`,
+      const res = evaluateCoverageEngine({ inventory: { pages, controls }, cases: [] });
+      const epBvaItems = res.gaps.items.filter((item) => item.source === 'ep_bva_manifest');
+      const urlsByCtrl = new Map<string, Set<string>>();
+      for (const item of epBvaItems) {
+        const cid = String(item.control_id ?? '');
+        if (!urlsByCtrl.has(cid)) urlsByCtrl.set(cid, new Set());
+        urlsByCtrl.get(cid)?.add(String(item.page_url ?? ''));
+      }
+      for (const [cid, expectedUrl] of expectedByCtrl) {
+        const urls = urlsByCtrl.get(cid);
+        assert.ok(urls && urls.size > 0, `missing EP/BVA items for ${cid} at iter=${iter}`);
+        assert.deepEqual(
+          urls,
+          new Set([expectedUrl]),
+          `mismatch at iter=${iter} control_id=${cid}`,
         );
       }
     }

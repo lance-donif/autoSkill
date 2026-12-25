@@ -60,7 +60,6 @@ interface ScanOptions {
 export const PASS = PASS_STATUSES;
 export const TEMP_SUFFIXES = new Set(['.tmp', '.part', '.crdownload', '.download', '.partial']);
 export const DEFAULT_STABLE_SECONDS = 3.0;
-export const DEFAULT_GRACE_SECONDS = 120.0;
 
 function stateFile(rootDir = workspace()): string {
   return join(localPath(rootDir), 'sync-import-state.json');
@@ -339,4 +338,3 @@ export function autoscan({ directories = null, ...options }: { directories?: str
   return combined;
 }
 
-export const import_file = importFile;

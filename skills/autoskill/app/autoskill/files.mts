@@ -1,8 +1,8 @@
 import { textOrEmpty } from './core/text.mts';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { chmodSync, closeSync, copyFileSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import {closeSync,fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import type { PathLike } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute,relative, resolve, sep } from 'node:path';
 
 function getErrorCode(error: unknown): string | undefined {
   if (typeof error === 'object' && error !== null && 'code' in error) {
@@ -99,16 +99,6 @@ export function atomicCopy(source: PathLike, dest: string): void {
   return atomicWrite(dest, readFileSync(source));
 }
 
-export function safeUnlink(file: PathLike, { ignoreErrors = false }: { ignoreErrors?: boolean } = {}): boolean {
-  try {
-    unlinkSync(file);
-    return true;
-  } catch (error) {
-    if (getErrorCode(error) === 'ENOENT' || ignoreErrors) return false;
-    throw error;
-  }
-}
-
 export function writeBytes(file: string, bytes: string | NodeJS.ArrayBufferView): void {
   return atomicWrite(file, bytes);
 }
@@ -123,22 +113,6 @@ export function fsyncFile(file: PathLike): void {
   }
 }
 
-export function copyFilePreserving(source: PathLike, target: string): void {
-  mkdirSync(dirname(target), { recursive: true });
-  copyFileSync(source, target);
-  if (process.platform !== 'win32') {
-    chmodSync(target, statSync(source).mode & 0o777);
-  }
-}
-
-export function ensureDir(folder: string): string {
-  mkdirSync(folder, { recursive: true });
-  return folder;
-}
-
-export function joinPath(...parts: string[]): string {
-  return join(...parts);
-}
 
 export function normCase(value: unknown): string {
   const text = textOrEmpty(value);

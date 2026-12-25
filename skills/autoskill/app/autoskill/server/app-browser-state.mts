@@ -975,9 +975,6 @@ export async function finishAbandonedSession(browserSession: string): Promise<vo
   }
 }
 
-export const _crudBounced = new Set<string>();
-export const _zeroBounced = new Set<string>();
-
 export async function computeDshStepStatus(
   hostSessionId: string,
   projectId: string,

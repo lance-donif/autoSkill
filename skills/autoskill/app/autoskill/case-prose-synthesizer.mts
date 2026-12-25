@@ -559,12 +559,6 @@ export function humanizePageName(url: unknown, pageTitle: unknown, title: unknow
   return cleanTitle ? `「${cleanTitle}」对应页面` : '系统主页面';
 }
 
-export function humanizeCaseTitle(rawTitle: unknown, startUrl = ''): string {
-  let text = sanitizeProseFragment(rawTitle);
-  text = text.replace(/\b[A-Za-z0-9_-]+\.html?\b/gi, (m) => humanizePageName(m, '', ''));
-  return text || `${humanizePageName(startUrl, '', '')}功能核验`;
-}
-
 function humanizeTargetPagePart(raw: unknown): string {
   const text = textOrEmpty(raw).trim().replace(/^#\/?/, '');
   if (!text) return '目标页面';

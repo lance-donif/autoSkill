@@ -5,8 +5,6 @@ import { isRecord } from '../files.mts';
 
 export const UNKNOWN_BOUND = 'unknown';
 
-export type ConstraintSource = 'dom' | 'requirement' | 'source' | 'observed';
-
 export interface WrappedConstraintEntry {
   value: unknown;
   source: string;

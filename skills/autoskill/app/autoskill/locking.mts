@@ -95,10 +95,6 @@ export function withNamedLock<T>(scope: string, key: string, callback: () => T, 
   return withFileLock(namedLockPath(scope, key, root), callback, root);
 }
 
-export function withSessionLock<T>(session: string, callback: () => T, root: string = workspace()): T {
-  return withNamedLock('session', session, callback, root);
-}
-
 export function withProjectLock<T>(projectId: string, callback: () => T, root: string = workspace()): T {
   return withNamedLock('project', projectId, callback, root);
 }

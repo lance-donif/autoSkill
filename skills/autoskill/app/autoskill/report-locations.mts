@@ -73,4 +73,3 @@ export function removeRun(runId: string, root = workspace()): void {
   rmSync(index, { force: true });
 }
 
-export const remove_run = removeRun;

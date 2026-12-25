@@ -356,4 +356,3 @@ export async function capture(
 }
 
 export { arguments_ as arguments };
-export const _inspect = inspect;

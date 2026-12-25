@@ -19,7 +19,6 @@ export const CONCLUSION_LABELS: Record<string, string> = Object.freeze({
 export const NUMBERED = /^(\d+)\.\s+(.+)$/;
 export const CHAPTER = /^\s*(?:第[一二三四五六七八九十百\d]+[章节]\s*|\d+(?:\.\d+)*(?:[、.)）]\s*|\s+))/;
 export const PENDING_FUNCTION = '【待确认：功能项】';
-export const PENDING_FACT = /【待(?:确认|补充)[^】]*】/g;
 export const PLACEHOLDER_QUALITY_RE = /(?:待确认|待补充|\bTBD\b|\bTODO\b)/i;
 export const PRIORITY_LABELS: Record<string, string> = Object.freeze({ P0: 'P0（高）', P1: 'P1（中）', P2: 'P2（低）' });
 
@@ -160,25 +159,6 @@ export function text(value: unknown): string {
   return typeof value === 'string' ? value : JSON.stringify(value);
 }
 
-function splitLinesKeepEnds(value: string): string[] {
-  if (!value) return [];
-  const lines: string[] = [];
-  let start = 0;
-  for (let i = 0; i < value.length; i += 1) {
-    const ch = value[i];
-    if (ch === '\r' && value[i + 1] === '\n') {
-      lines.push(value.slice(start, i + 2));
-      i += 1;
-      start = i + 1;
-    } else if (ch === '\n' || ch === '\r') {
-      lines.push(value.slice(start, i + 1));
-      start = i + 1;
-    }
-  }
-  if (start < value.length) lines.push(value.slice(start));
-  return lines;
-}
-
 export function displayLines(value: unknown, width: number): number {
   const lines = textOrEmpty(value).split(/\r?\n|\r/);
   if (lines.length && lines[lines.length - 1] === '' && textOrEmpty(value).endsWith('\n')) {
@@ -189,27 +169,6 @@ export function displayLines(value: unknown, width: number): number {
     total += Math.max(1, Math.ceil((line.length * 1.8) / width));
   }
   return total;
-}
-
-export function textFragments(value: string): string[] {
-  const pieces: string[] = [];
-  let pending = '';
-  const lines = splitLinesKeepEnds(value);
-  const source = lines.length ? lines : [value];
-  for (const line of source) {
-    for (let start = 0; start < line.length; start += 800) {
-      const part = line.slice(start, start + 800);
-      const combined = pending + part;
-      if (pending && (combined.length > 1000 || displayLines(combined, 110) > 18)) {
-        pieces.push(pending);
-        pending = part;
-      } else {
-        pending = combined;
-      }
-    }
-  }
-  if (pending) pieces.push(pending);
-  return pieces.length ? pieces : [''];
 }
 
 export function document(caseObj: CaseDefinition | null | undefined): Record<string, unknown> {

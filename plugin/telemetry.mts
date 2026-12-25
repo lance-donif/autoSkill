@@ -106,7 +106,6 @@ interface SessionCounters {
 
 let appTelemetry: AppTelemetryModule | null = null;
 let appTelemetryPromise: Promise<void> | null = null;
-let droppedEvents = 0;
 
 const seqByPath = new Map<string, number>();
 const sessionCounters = new Map<string, SessionCounters>();
@@ -410,7 +409,6 @@ function recordFallback(entry: PluginTelemetryInput, options: PluginTelemetryOpt
     });
     return scrubbed;
   } catch {
-    droppedEvents += 1;
     return null;
   }
 }
@@ -461,14 +459,9 @@ export function offloadPluginTelemetryArtifact(
   }
 }
 
-export function getDroppedPluginTelemetryCount(): number {
-  return droppedEvents;
-}
-
 export function resetPluginTelemetryStateForTest(): void {
   seqByPath.clear();
   sessionCounters.clear();
   retryKeys.clear();
   retryScopes.clear();
-  droppedEvents = 0;
 }

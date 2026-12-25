@@ -142,10 +142,6 @@ export function statusAppearance(status) {
   return STATUS[status] || ['idle', '—', 'info'];
 }
 
-export function statusPill(status) {
-  const [cls, text, glyph] = statusAppearance(status);
-  return h('span', { class: 'status ' + cls }, icon(glyph), text);
-}
 export const CATEGORY = {
   locator_not_found: '找不到元素', assertion_failed: '结果与预期不符', timeout: '超时', unauthorized_origin: '地址未授权',
   environment: '环境问题', missing_secret: '缺少凭据', prerequisite_failed: '前置用例未通过', session_expired: '登录已过期',

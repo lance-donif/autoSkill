@@ -524,10 +524,6 @@ export class Request {
     return this._disconnected || this._req.destroyed || this._res.destroyed || this._res.writableEnded;
   }
 
-  is_disconnected(): boolean {
-    return this.isDisconnected();
-  }
-
   async body(maxBytes = 64 * 1024 * 1024): Promise<Buffer> {
     if (this._body !== null) {
       if (this._body.length > maxBytes) {

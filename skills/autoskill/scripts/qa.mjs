@@ -13,7 +13,6 @@ export * from '../app/autoskill/core/store.mts';
 export const exportProject = exportsMod.exportProject;
 export const reportProject = exportsMod.reportProject;
 export const runApi = replayMod.runApi;
-export const run_api = replayMod.runApi;
 export const report = exportsMod.reportProject;
 
 const require = createRequire(import.meta.url);

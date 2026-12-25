@@ -85,4 +85,3 @@ export function migrate(connection: DbConn, root = workspace()): void {
   catalog.migrateProjects(connection, root, now());
 }
 
-export const from_folder = fromFolder;

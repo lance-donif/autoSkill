@@ -15,10 +15,6 @@ export function observe(file: string): void {
   if (typeof callback === 'function') callback(file);
 }
 
-export function ntfsChangeTime(file: string) {
-  return getNtfsChangeTime(file);
-}
-
 export function fileStamp(file: string): [string, string, string, number, string, string | null] | [string, null] {
   observe(file);
   const pathText = String(file);

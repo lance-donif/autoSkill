@@ -42,14 +42,6 @@ function modeTabs(context, initial, change) {
   return h('div', { class: 'seg load-mode-tabs', role: 'tablist', 'aria-label': '测试模式' }, tabs);
 }
 
-export function loadTestButton(label, getItems, { small = false } = {}) {
-  const button = h('button', { class: 'btn' + (small ? ' sm' : ''), onClick: (event) => {
-    event.stopPropagation();
-    openLoadTest(getItems());
-  } }, icon('sliders'), label);
-  return button;
-}
-
 export async function openLoadTest(seeds = [], config = {}) {
   const projects = seeds.length ? [...new Set(seeds.map((item) => item.project_id))] : scope().projects;
   let options;

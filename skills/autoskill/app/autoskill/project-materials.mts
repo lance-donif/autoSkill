@@ -254,7 +254,3 @@ export function exportProject(projectId: string, targetPath: string, { root = wo
   return packFull(targetPath, [projectId], { root });
 }
 
-export function exportShare(projectId: string, targetPath: string, { syncOnly = false, root = workspace() }: { syncOnly?: boolean; root?: string } = {}) {
-  return packFull(targetPath, [projectId], { syncOnly, root });
-}
-

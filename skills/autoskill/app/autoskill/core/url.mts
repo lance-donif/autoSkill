@@ -24,35 +24,6 @@ export function sameOriginOrHttpsUpgrade(
   }
 }
 
-export function normalizeOrigin(rawUrl: unknown): string {
-  try {
-    const parsed = new URL(String(rawUrl ?? '').trim());
-    return parsed.origin === 'null' ? '' : parsed.origin;
-  } catch {
-    return '';
-  }
-}
-
-export function normalizeHost(
-  rawUrl: unknown,
-  { stripWww = false }: NormalizeHostOptions = {},
-): string {
-  const text = String(rawUrl ?? '').trim();
-  if (!text) return '';
-  let parsed: URL;
-  try {
-    parsed = new URL(text);
-  } catch {
-    try {
-      parsed = new URL(`https://${text}`);
-    } catch {
-      return '';
-    }
-  }
-  const host = parsed.hostname.toLowerCase();
-  return stripWww ? host.replace(/^www\./, '') : host;
-}
-
 export function urlOriginPath(rawUrl: unknown): string {
   try {
     const parsed = new URL(String(rawUrl ?? '').trim());

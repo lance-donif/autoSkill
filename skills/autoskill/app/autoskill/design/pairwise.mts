@@ -15,7 +15,6 @@ export interface PairwiseParam {
 
 export type ComboObject = Record<string, unknown>;
 export type RulePredicate = (combo: ComboObject) => unknown;
-export type RuleMatcher = RulePredicate | Record<string, unknown>;
 
 type PairwiseCell = number | typeof WILD;
 type PairwiseRow = PairwiseCell[];

@@ -91,22 +91,6 @@ export function discoverTests(selectedLayers: readonly Layer[] = LAYERS, baseRoo
   return out;
 }
 
-export function buildShards(files: string[], shardCount: number): string[][] {
-  const ranked = [...files].sort((a, b) => {
-    const diff = weightOf(b) - weightOf(a);
-    return diff !== 0 ? diff : a.localeCompare(b);
-  });
-  const buckets: Array<{ load: number; files: string[] }> = Array.from({ length: shardCount }, () => ({ load: 0, files: [] }));
-  for (const file of ranked) {
-    buckets.sort((a, b) => a.load - b.load);
-    const first = buckets[0];
-    if (!first) continue;
-    first.files.push(file);
-    first.load += weightOf(file);
-  }
-  return buckets.map((b) => b.files).filter((list) => list.length > 0);
-}
-
 interface RunFileResult {
   code: number;
   signal: NodeJS.Signals | null;

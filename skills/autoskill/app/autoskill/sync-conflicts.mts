@@ -11,9 +11,7 @@ import {
   putPlatform,
   upsertAccount,
   upsertPlatform,
-  edit as editPlatformStore,
-  load as loadPlatformAccounts,
-} from './platform-accounts.mts';
+  edit as editPlatformStore,} from './platform-accounts.mts';
 import {
   cases as projectCases,
   projectDocuments,
@@ -90,17 +88,6 @@ function stripPasswordsRecord(value: unknown): JsonRecord {
   return isRecord(stripped) ? (stripped as JsonRecord) : {};
 }
 
-export function loadPlatformStore(rootDir: string = workspace()): unknown {
-  return loadPlatformAccounts(rootDir);
-}
-
-export function savePlatformEntry(platformId: string, payload: JsonRecord, rootDir: string = workspace()): unknown {
-  return upsertPlatform(platformId, payload, rootDir);
-}
-
-export function saveAccountEntry(accountId: string, payload: JsonRecord, rootDir: string = workspace()): unknown {
-  return upsertAccount(accountId, payload, rootDir);
-}
 
 export function saveConflict(conflict: JsonRecord, rootDir: string = workspace()): ConflictRecord {
   if (!isRecord(conflict)) throw new Error('冲突记录必须是 JSON 对象');

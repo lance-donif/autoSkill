@@ -186,25 +186,6 @@ export function binaryStatus(binary: string | null | undefined): BinaryStatus {
   }
 }
 
-export function bundleIntegrity() {
-  const target = paths.runtimeTarget();
-  const bundledNode = join(paths.VENDOR, 'node', ...(process.platform === 'win32' ? ['node.exe'] : ['bin', 'node']));
-  const lockCandidates = [join(paths.SKILL, 'pnpm-lock.yaml'), join(paths.SKILL, '..', '..', 'pnpm-lock.yaml')];
-  const lockFile = lockCandidates.find((file) => isFile(file)) || null;
-  const packages = checkPackages();
-  const missingPackages = Object.entries(packages).filter(([, ok]) => !ok).map(([name]) => name);
-  return {
-    target,
-    node_version: process.versions.node,
-    bundled_node: isFile(bundledNode) ? bundledNode : null,
-    pnpm_lock: lockFile,
-    packages,
-    missing_packages: missingPackages,
-    chrome: browserConfig.chrome(),
-    recorder: 'playwright',
-  };
-}
-
 export function configure(chrome: string | null = null): Record<string, unknown> {
   const info = systemInfo();
   const problems = runtimeProblems(info);

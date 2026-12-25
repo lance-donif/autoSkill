@@ -9,11 +9,6 @@ export interface SensitiveInputSpec {
   autocomplete?: string;
 }
 
-export interface RefMapEntry {
-  locators?: unknown;
-  [key: string]: unknown;
-}
-
 export interface FormControlOptionLike {
   textContent?: string | null;
   label?: string;

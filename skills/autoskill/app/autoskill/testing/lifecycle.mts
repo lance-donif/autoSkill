@@ -28,21 +28,6 @@ export const PHASES = Object.freeze({
 
 export type LifecyclePhase = (typeof PHASES)[keyof typeof PHASES];
 
-export interface LifecycleHistoryEntry {
-  from: string;
-  to: string;
-  at: string;
-  reason?: string;
-  metadata?: Record<string, unknown>;
-}
-
-export interface LifecycleCaseLineageEntry {
-  design_version: number | string;
-  case_hash: string;
-  feature_id: string;
-  scenario_id: string;
-}
-
 export interface DesignPlan {
   features: Record<string, unknown>[];
   scenarios: Record<string, unknown>[];

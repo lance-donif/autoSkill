@@ -21,7 +21,7 @@ import * as taskWorkbook from './task-workbook.mts';
 import * as taskWorkbookData from './task-workbook-data.mts';
 import * as workbookOverview from './workbook-overview.mts';
 import { caseSkill } from './workspace-settings.mts';
-import { Workbook, loadWorkbook, sameWorkbook, stableWorkbook } from './xlsx.mts';
+import { Workbook, loadWorkbook, sameWorkbook } from './xlsx.mts';
 
 export const STATUS = Object.freeze({
   NotRun: '未执行',
@@ -875,10 +875,6 @@ export function _append_cells(sheet: SheetLike, values: unknown[]): void {
 
 export function _same_workbook(first: string | URL, second: string | URL): boolean {
   return sameWorkbook(String(first), String(second));
-}
-
-export function _stable_workbook(file: string | URL): void {
-  stableWorkbook(String(file));
 }
 
 export function reportStage<T>(name: string, callback: () => T): T {

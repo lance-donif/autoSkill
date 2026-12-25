@@ -8,7 +8,7 @@ import {
   type PageGuardApplied,
 } from './page-guards.mts';
 import * as ir from './replay/ir.mts';
-import type { UiAutomation, UiCase, UiDriver, UiStep } from './replay/ui-locator.mts';
+import type { UiAutomation, UiCase, UiDriver } from './replay/ui-locator.mts';
 import * as ui from './replay/ui.mts';
 import { blocked } from './runner-lifecycle.mts';
 import {
@@ -209,10 +209,6 @@ export async function firstStepReadyOnLivePage(
 
 export function asUiCase(caseObj: RunnerCase): UiCase {
   return caseObj as unknown as UiCase;
-}
-
-export function asUiStep(step: RunnerActionStep): UiStep {
-  return step as unknown as UiStep;
 }
 
 export interface UiSessionProbeHost {

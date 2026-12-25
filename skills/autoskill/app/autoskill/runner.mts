@@ -3,7 +3,6 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import * as runtimeLog from './runtime-log.mts';
 import { execute } from './runner-execute.mts';
-import { reapChildren } from './runner-recovery.mts';
 
 export {
   blocked,
@@ -59,8 +58,6 @@ export {
   isParallelizableUiCase,
   spawn,
 } from './runner-execute.mts';
-
-export const reap_children = reapChildren;
 
 import { asErrorLike } from './runner-types.mts';
 

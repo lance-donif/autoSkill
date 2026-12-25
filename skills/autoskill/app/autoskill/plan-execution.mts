@@ -1090,6 +1090,5 @@ export function previousDeliveries(projectId: string, session: string, { root = 
 
 
 export const for_run = forRun;
-export const previous_deliveries = previousDeliveries;
 
 registerPlanExecutionEvidence(evidence);

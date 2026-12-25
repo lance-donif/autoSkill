@@ -308,10 +308,6 @@ export class ExplorationFrontier {
     return this.visitedUrls.has(frontierEntryKey(normalized, trigger));
   }
 
-  hasVisitedFingerprint(fingerprint: unknown): boolean {
-    return this.visitedFingerprints.has(String(fingerprint || '').trim());
-  }
-
   isBudgetExhausted(): boolean {
     return this.visitedCount >= this.maxPages;
   }
@@ -373,35 +369,4 @@ export class ExplorationFrontier {
     };
   }
 
-  static fromJSON(data: FrontierJSON = {}): ExplorationFrontier {
-    const frontier = new ExplorationFrontier({
-      origin: data.origin || undefined,
-      entryUrl: data.entryUrl || undefined,
-      maxDepth: data.maxDepth,
-      maxPages: data.maxPages,
-      maxDynamicPerPattern: data.maxDynamicPerPattern,
-      strategy: data.strategy,
-      scopeMode: data.scopeMode,
-    });
-    frontier.visitedUrls = new Set(Array.isArray(data.visitedUrls) ? data.visitedUrls : []);
-    frontier.visitedFingerprints = new Set(Array.isArray(data.visitedFingerprints) ? data.visitedFingerprints : []);
-    frontier.patternCounts = new Map(Object.entries(data.patternCounts || {}));
-    frontier.visitedCount = data.visitedCount !== undefined && Number.isInteger(data.visitedCount)
-      ? data.visitedCount
-      : frontier.visitedFingerprints.size;
-    frontier.seq = data.seq !== undefined && Number.isInteger(data.seq) ? data.seq : 0;
-    if (data.skipped && typeof data.skipped === 'object') {
-      frontier.skipped = { ...frontier.skipped, ...data.skipped };
-    }
-    if (Array.isArray(data.queue)) {
-      for (const item of data.queue) {
-        if (!item?.url) continue;
-        const key = frontierEntryKey(item.url, item.trigger);
-        if (frontier.visitedUrls.has(key) || frontier.queuedUrls.has(key)) continue;
-        frontier.queuedUrls.add(key);
-        frontier.queue.push({ ...item });
-      }
-    }
-    return frontier;
-  }
 }

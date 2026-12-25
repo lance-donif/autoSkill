@@ -2010,4 +2010,3 @@ export function promoteRetestedCandidates(
 
 export const pending_completions = pendingCompletions;
 export const design_bindings = designBindings;
-export const note_completion_failure = noteCompletionFailure;

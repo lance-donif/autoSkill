@@ -657,8 +657,6 @@ const RAW_ARCHETYPES = [
   }),
 ];
 
-export const ARCHETYPE_IDS = Object.freeze(RAW_ARCHETYPES.map((a) => a.id));
-
 export interface SystemSpec {
   readonly index: number;
   readonly systemId: string;
@@ -692,14 +690,6 @@ Object.defineProperty(archetypeMap, Symbol.iterator, {
 export const ARCHETYPES = Object.freeze(archetypeMap) as Readonly<Record<string, ArchetypeSpec>> & Iterable<ArchetypeSpec>;
 
 export const TOTAL_ARCHETYPE_BUGS = RAW_ARCHETYPES.reduce((sum, item) => sum + item.availableBugs.length, 0);
-
-export function getArchetype(archetypeId: string): ArchetypeSpec {
-  const found = ARCHETYPES[archetypeId];
-  if (!found) {
-    throw new Error(`未知业务原型 archetype: ${String(archetypeId)}`);
-  }
-  return found;
-}
 
 export function buildAccountsForSystem(shortCode: string, seqTag: string): SystemAccountList {
   const list = ROLES.map((role, idx): SystemAccount =>

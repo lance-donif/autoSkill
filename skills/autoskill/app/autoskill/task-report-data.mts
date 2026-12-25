@@ -1,21 +1,14 @@
 // Capture task-scoped report facts independently of spreadsheet templates.
 import { textOrEmpty } from './core/text.mts';
-import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import * as candidatePublication from './candidate-publication-core.mts';
 import { loginAccount } from './case-document.mts';
 import { crudCoverage } from './control-playbooks.mts';
-import { buildStructuredEvidence, evaluateCoverageEngine } from './coverage/index.mts';
+import { buildStructuredEvidence } from './coverage/index.mts';
 import { store as storeDataRef } from './data-refs.mts';
 import { one, rows as queryRows } from './database.mts';
 import * as executionInputs from './execution-inputs.mts';
-import { isFile, isRecord, readJsonStrict, sha256File } from './files.mts';
-import {
-  buildComponentEpBvaTable,
-  buildPageEpBvaGapManifest,
-  type ControlCardInput,
-} from './inventory/ep-bva-card.mts';
-import * as inventoryMod from './inventory/index.mts';
+import { isFile, isRecord, readJsonStrict } from './files.mts';
 import { localPath, workspace } from './paths.mts';
 import { readRequirementRecords } from './project-files.mts';
 import * as projects from './projects.mts';
@@ -316,13 +309,6 @@ function formatTargetUrl(startUrl: unknown, baseUrl: unknown, projectId = ''): s
 }
 
 export const STATUS: Readonly<Record<ReportStatus, string>> = Object.freeze({ NotRun: '未执行', Pass: '通过', Fail: '失败' });
-export const CONCLUSION_STATUS: Readonly<Record<ConclusionStatus, string>> = Object.freeze({
-  NotRun: '未执行',
-  Pass: '通过',
-  Fail: '失败',
-  Blocked: '受阻',
-  Unverified: '未验证',
-});
 export const OUTCOME_STATUS: Readonly<Record<string, ReportStatus>> = Object.freeze({ not_run: 'NotRun', pass: 'Pass', fail: 'Fail' });
 
 function parseJson<T>(value: unknown, fallback: T): T {
@@ -1034,96 +1020,6 @@ function snapshotAccounts(snapshot: ReportSnapshot, groups: LogicalCaseGroup[]):
   return accounts;
 }
 
-function toSnapshotControlCardInputs(inventory: unknown): ControlCardInput[] {
-  if (!isRecord(inventory) || !Array.isArray(inventory.controls)) return [];
-  const optStr = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
-  const optNum = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
-  const optBool = (v: unknown): boolean | null => (typeof v === 'boolean' ? v : null);
-  const pageUrlById = new Map<string, string>();
-  const pageRouteById = new Map<string, string>();
-  if (Array.isArray(inventory.pages)) {
-    for (const rawPage of inventory.pages) {
-      if (!isRecord(rawPage)) continue;
-      const pageId = optStr(rawPage.page_id ?? rawPage.id);
-      if (!pageId) continue;
-      const resolvedUrl = optStr(
-        rawPage.sample_url ?? rawPage.page_url ?? rawPage.url ?? rawPage.route_pattern ?? rawPage.route ?? rawPage.page,
-      );
-      const resolvedRoute = optStr(rawPage.route_pattern ?? rawPage.route ?? rawPage.page);
-      if (resolvedUrl) pageUrlById.set(pageId, resolvedUrl);
-      if (resolvedRoute) pageRouteById.set(pageId, resolvedRoute);
-    }
-  }
-  const out: ControlCardInput[] = [];
-  for (let i = 0; i < inventory.controls.length; i += 1) {
-    const raw = inventory.controls[i];
-    if (!isRecord(raw)) continue;
-    const constraints = isRecord(raw.constraints) ? raw.constraints : raw;
-    const rawOpts = constraints.options ?? raw.options;
-    const options = Array.isArray(rawOpts)
-      ? rawOpts.map((item) => {
-          if (typeof item === 'string') return item.trim();
-          if (isRecord(item)) return textOrEmpty(item.label ?? item.value ?? item.text).trim();
-          return '';
-        }).filter(Boolean)
-      : null;
-    const controlId = optStr(raw.control_id ?? raw.id ?? raw.canonical_id ?? raw.selector) ?? `ctrl_${i + 1}`;
-    const pageId = optStr(raw.page_id);
-    const linkedPageUrl = pageId ? (pageUrlById.get(pageId) ?? null) : null;
-    const linkedRoute = pageId ? (pageRouteById.get(pageId) ?? linkedPageUrl) : null;
-    const directPageUrl = optStr(raw.page_url ?? raw.url ?? raw.route ?? raw.route_pattern ?? raw.page);
-    const directRoute = optStr(raw.route ?? raw.route_pattern ?? raw.page);
-    out.push({
-      control_id: controlId,
-      feature_id: optStr(raw.feature_id),
-      label: optStr(raw.label ?? raw.name ?? raw.text),
-      selector: optStr(raw.selector ?? raw.css_selector ?? raw.locator),
-      kind: optStr(raw.kind ?? raw.control_kind ?? raw.role ?? raw.tag),
-      type: optStr(raw.input_type ?? raw.type),
-      required: optBool(constraints.required ?? raw.required),
-      min: optNum(constraints.min ?? raw.min) ?? optStr(constraints.min ?? raw.min),
-      max: optNum(constraints.max ?? raw.max) ?? optStr(constraints.max ?? raw.max),
-      step: optNum(constraints.step ?? raw.step) ?? optStr(constraints.step ?? raw.step),
-      minlength: optNum(constraints.minlength ?? constraints.minLength ?? raw.minlength),
-      maxlength: optNum(constraints.maxlength ?? constraints.maxLength ?? raw.maxlength),
-      pattern: optStr(constraints.pattern ?? raw.pattern),
-      accept: optStr(constraints.accept ?? raw.accept),
-      disabled: optBool(constraints.disabled ?? raw.disabled),
-      readonly: optBool(constraints.readonly ?? constraints.readOnly ?? raw.readonly),
-      multiple: optBool(constraints.multiple ?? raw.multiple),
-      options: options && options.length > 0 ? options : null,
-      page_url: directPageUrl ?? linkedPageUrl,
-      url: optStr(raw.url),
-      route: directRoute ?? linkedRoute,
-    });
-  }
-  return out;
-}
-
-function buildComponentTableForSnapshot(
-  inventory: unknown,
-  definitions: ReadonlyArray<Record<string, unknown>>,
-  executions: ReadonlyArray<Record<string, unknown>>,
-) {
-  const controls = toSnapshotControlCardInputs(inventory);
-  if (controls.length === 0) return [];
-  const byPage = new Map<string, ControlCardInput[]>();
-  for (const ctrl of controls) {
-    const pageKey = String(ctrl.page_url ?? ctrl.url ?? ctrl.route ?? '').trim();
-    const list = byPage.get(pageKey) ?? [];
-    list.push(ctrl);
-    byPage.set(pageKey, list);
-  }
-  const manifests = [...byPage.entries()].map(([pageUrl, pageControls]) =>
-    buildPageEpBvaGapManifest(pageUrl, pageControls, []),
-  );
-  return buildComponentEpBvaTable({
-    controls,
-    manifests,
-    cases: definitions,
-    executions,
-  });
-}
 
 function readProjectReconcile(projectId: string, root: string): Record<string, unknown> | null {
   if (!projectId) return null;
@@ -1135,85 +1031,6 @@ function readProjectReconcile(projectId: string, root: string): Record<string, u
   } catch {
     return null;
   }
-}
-
-export function evaluateSnapshotCoverage(snapshot: ReportSnapshot | null | undefined, { root = workspace() }: { root?: string } = {}): Record<string, unknown> {
-  const projectId = snapshot?.project_id || snapshot?.project?.id || '';
-  const resolveInventoryAndExecs = () => {
-    let inventory: unknown = snapshot?.inventory ?? snapshot?.sources?.inventory ?? null;
-    if (!inventory && projectId) {
-      try {
-        inventory = inventoryMod.getInventory(projectId, { root });
-      } catch {
-        inventory = null;
-      }
-    }
-    const caseItems = Array.isArray(snapshot?.cases) ? snapshot.cases : [];
-    const definitions = caseItems.map((item) => stripTransientDefinitionBinding(item.definition)).filter(isRecord);
-    const executions: Record<string, unknown>[] = [];
-    for (const item of caseItems) {
-      if (!item?.result || !item?.definition?.id) continue;
-      const expectedHash = resolveItemExpectedCaseHash(item, item.definition);
-      const boundCaseId = String(item?.case_id ?? item.definition?.bound_case_id ?? '').trim();
-      executions.push({
-        ...item.result,
-        case_id: item.definition.id,
-        ...(expectedHash ? { expected_case_content_hash: expectedHash } : {}),
-        ...(boundCaseId ? { bound_case_id: boundCaseId } : {}),
-        evidence_valid: item.evidence_valid !== false,
-        stale_evidence: Boolean(item.stale_evidence || item.result.stale_evidence),
-      });
-    }
-    return { inventory, definitions, executions };
-  };
-  const attachToSnapshot = (table: unknown[]): void => {
-    if (snapshot && !Object.isFrozen(snapshot)) {
-      snapshot.component_table = table;
-    }
-  };
-  const existing = snapshot?.coverage ?? snapshot?.metadata?.coverage;
-  if (isRecord(existing)) {
-    const existingRec = existing as Record<string, unknown>;
-    if (isRecord(existingRec.metric_details) && isRecord(existingRec.evidence)) {
-      if (Array.isArray(existingRec.component_table)) {
-        attachToSnapshot(existingRec.component_table);
-        return existingRec;
-      }
-      const { inventory, definitions, executions } = resolveInventoryAndExecs();
-      const componentTable = buildComponentTableForSnapshot(inventory, definitions, executions);
-      attachToSnapshot(componentTable);
-      return {
-        ...existingRec,
-        component_table: componentTable,
-      };
-    }
-  }
-  const { inventory, definitions, executions } = resolveInventoryAndExecs();
-  let requirements: unknown = snapshot?.requirements ?? snapshot?.sources?.requirements ?? null;
-  if (!requirements && projectId) {
-    try {
-      requirements = readRequirementRecords(projects.path(projectId, root));
-    } catch {
-      requirements = [];
-    }
-  }
-  type CoverageArgs = NonNullable<Parameters<typeof evaluateCoverageEngine>[0]>;
-  const evaluated = evaluateCoverageEngine({
-    inventory: inventory as CoverageArgs['inventory'],
-    scope: (snapshot?.scope ?? snapshot?.sources?.scope ?? null) as CoverageArgs['scope'],
-    design: (snapshot?.design ?? snapshot?.sources?.design ?? { cases: definitions }) as CoverageArgs['design'],
-    requirements: requirements as CoverageArgs['requirements'],
-    outOfScope: (snapshot?.out_of_scope ?? snapshot?.sources?.out_of_scope ?? null) as CoverageArgs['outOfScope'],
-    cases: definitions,
-    executions,
-    replays: snapshot?.replays ?? null,
-  }) as Record<string, unknown>;
-  const componentTable = buildComponentTableForSnapshot(inventory, definitions, executions);
-  attachToSnapshot(componentTable);
-  return {
-    ...evaluated,
-    component_table: componentTable,
-  };
 }
 
 export function taskSummary(snapshot: ReportSnapshot): TaskSummary {
@@ -1437,11 +1254,6 @@ function replaySnapshotCases(run: RunRow, results: ResultRow[], root: string = w
   return [cases, sources, notes];
 }
 
-export function _file_matches(file: string, reference: { size?: number; sha256: string }): boolean {
-  if ('size' in reference && statSync(file).size !== reference.size) return false;
-  return sha256File(file) === reference.sha256;
-}
-
 export function runSnapshot(run: RunRow, { root = workspace() }: { root?: string } = {}): ReportSnapshot {
   const results = readResultRows(run.id, root);
   const [cases, sources, notes] = replaySnapshotCases(run, results, root);
@@ -1584,63 +1396,6 @@ export function recordingSnapshot(
   };
 }
 
-interface MissingCasesContext {
-  materialization?: {
-    cases?: CaseDefinition[];
-    case_ids?: string[];
-  };
-  summary?: {
-    results?: ResultRow[];
-  };
-}
-
-export function _missing_cases(context: MissingCasesContext, runId: string): ReportCaseItem[] {
-  const materialized = context.materialization || {};
-  const definitions = Object.fromEntries((materialized.cases || []).map((c) => [c.id, c]));
-  const old = Object.fromEntries((context.summary?.results || []).map((r) => [r.case_id, r]));
-  return (materialized.case_ids || []).map((identity): ReportCaseItem => ({
-    definition: definitions[identity] || { id: identity, title: identity },
-    result: null,
-    run_id: runId,
-    evidence_valid: false,
-    evidence_deleted: true,
-    historical_result: old[identity] ?? null,
-    note: '关联运行或执行证据已删除，历史摘要不能作为当前通过证据。',
-  }));
-}
-
-interface UnexecutedDocuments {
-  'materialization.json'?: {
-    cases?: CaseDefinition[];
-    case_ids?: string[];
-    bindings?: Record<string, unknown>;
-  };
-  'scenarios.json'?: Array<{ id: string; title?: string }>;
-}
-
-export function _unexecuted(documents: UnexecutedDocuments, covered: Set<string>): ReportCaseItem[] {
-  const materialized = documents['materialization.json'] || {};
-  const cases = Object.fromEntries((materialized.cases || []).map((c) => [c.id, c]));
-  const rows: ReportCaseItem[] = (materialized.case_ids || [])
-    .filter((identity) => !covered.has(identity))
-    .map((identity): ReportCaseItem => ({
-      definition: cases[identity] || { id: identity, title: identity },
-      result: null,
-      evidence_valid: false,
-    }));
-  for (const scenario of documents['scenarios.json'] || []) {
-    if (!materialized.bindings?.[scenario.id]) {
-      rows.push({
-        definition: { id: scenario.id, title: scenario.title, kind: 'scenario' },
-        result: null,
-        evidence_valid: false,
-        note: '设计场景尚未关联可执行用例。',
-        scenario_ids: [scenario.id],
-      });
-    }
-  }
-  return rows;
-}
 
 interface CandidateMetaLike {
   candidate_id: string;

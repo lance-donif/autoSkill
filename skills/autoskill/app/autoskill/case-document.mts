@@ -63,15 +63,6 @@ export function proseText(value: unknown): string | null {
   return null;
 }
 
-export function comparableDocument(caseObj: unknown): JsonRecord {
-  const value = structuredClone(document(caseObj));
-  for (const field of ['steps', 'expected']) {
-    const normalized = proseText(value[field]);
-    if (normalized !== null) value[field] = normalized;
-  }
-  return value;
-}
-
 export function technicalSteps(caseObj: unknown, steps: string[]): boolean {
   const lines = steps.map((step) => step.replace(NUMBERED, '').trim());
   if (lines.length && lines.every((line) => HTTP_STEP.test(line))) return true;

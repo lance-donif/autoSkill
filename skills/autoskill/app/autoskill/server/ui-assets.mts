@@ -74,10 +74,6 @@ export function _inventory(directory: string): [string, Record<string, string>] 
   return [digest.digest('hex'), hashes];
 }
 
-export function uiRevision(directory: string): string {
-  return _inventory(directory)[0];
-}
-
 function resolveStaticFile(root: string, subPath: string, htmlFallback = false): string | null {
   const clean = String(subPath || '/').replace(/^\/+/, '');
   let realRoot: string;

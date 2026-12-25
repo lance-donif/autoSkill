@@ -202,7 +202,6 @@ function gateSource(value: unknown, extraStepStatus: unknown = null): JsonRecord
 const MAX_TOOL_TEXT_CHARS = 120_000;
 const FULL_SAFE_CAP_CHARS = 32_000;
 const MAX_TELEMETRY_FALLBACK = 256;
-let evictedUnrenderedSpans = 0;
 const PAGE_VIEW_CHARS = 3600;
 const PAGE_CHANGE_CHARS = 1600;
 const UNSAVED_REMINDER_STEPS = 12;
@@ -2185,15 +2184,7 @@ function setBoundedSpanMap(map: Map<string, CallSpan>, key: string, span: CallSp
     const oldest = map.entries().next().value as [string, CallSpan] | undefined;
     if (!oldest) break;
     map.delete(oldest[0]);
-    if (!oldest[1].emitted) {
-      // Do not mark emitted=true here: the span may still be correlated via WeakMap when render() runs.
-      evictedUnrenderedSpans += 1;
-    }
   }
-}
-
-export function getEvictedUnrenderedSpanCount(): number {
-  return evictedUnrenderedSpans;
 }
 
 function completeSpanSuccess(span: CallSpan, args: ToolArgs, rawRes: unknown, cleanRes: unknown, store: StatusStore): void {

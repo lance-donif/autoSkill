@@ -1,5 +1,5 @@
 // Shared presentation of independent lifecycle, verdict, evidence and delivery axes.
-import { h, icon, href } from './core.js';
+import { h, icon } from './core.js';
 
 export const STATE_LABELS = {
   pending: '待处理', active: '进行中', paused: '已暂停', completed: '已结束', cancelled: '已取消', unknown: '尚未确认',
@@ -54,21 +54,3 @@ export function stateResults(entity, compact = true) {
     recorded(state.delivery) && statePill(state.delivery, qualifier + '投递：'));
 }
 
-// Supplementary facts only: callers already show stateResults(entity, false) and the reason beside it.
-export function stateDetails(entity) {
-  const scope = entity?.state?.scope;
-  return h('div', { class: 'stack state-details' }, historicalCaseState(entity),
-    scope?.cycle_id && h('p', { class: 'sub mono' }, (scope.historical ? '历史周期：' : '周期：') + scope.cycle_id,
-      scope.historical && scope.current_cycle_id ? '；当前周期：' + scope.current_cycle_id : ''));
-}
-
-function historicalCaseState(entity) {
-  const state = entity?.state;
-  if (state?.current !== false) return null;
-  const runId = state.scope?.run_id;
-  return h('div', { class: 'stack', 'aria-label': '历史执行事实' },
-    h('p', { class: 'sub' }, '当前输入范围尚无有效执行证据；历史执行不代表当前版本已经验证。'),
-    h('div', { class: 'row wrap' }, statePill(state.phase || state.lifecycle, '历史阶段：'),
-      statePill(state.historical_outcome, '历史综合：')),
-    runId && h('a', { class: 'card-link mono', href: href('runs/' + encodeURIComponent(runId)) }, '查看历史执行：' + runId));
-}

@@ -441,6 +441,3 @@ if (isMain) {
   process.exitCode = main();
 }
 
-export const strip_chapter = stripChapter;
-export const excluded_rows = excludedRows;
-export const validate_sheet = validateSheet;

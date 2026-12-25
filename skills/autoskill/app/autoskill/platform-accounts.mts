@@ -337,13 +337,6 @@ export function listAccounts({ includePassword = true, includeShared = true, roo
   return selectAccounts(data, Object.keys(data.accounts).sort(), includeShared ? sharedProjects(root) : null, { includePassword });
 }
 
-export function redactAccount<T>(account: T): T {
-  if (!isRecord(account)) return account;
-  const copy = structuredClone(account);
-  Reflect.deleteProperty(copy, 'password');
-  return copy as T;
-}
-
 export function summaryForResult(account: unknown, { mode = 'account', platformName = '', environmentName = '' } = {}) {
   if (!isRecord(account)) return null;
   const label = String(account.label || account.username || account.id || '').trim();

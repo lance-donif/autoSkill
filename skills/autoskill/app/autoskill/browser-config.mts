@@ -277,9 +277,3 @@ export function displayProblem(visible: boolean): string | null {
   return null;
 }
 
-export function loopbackBlockedHint(status: unknown, bodyText = ''): string {
-  if (!isManagedLoopbackBlocked() || Number(status) !== 403) return '';
-  const text = String(bodyText || '');
-  if (!/Blocked request|allowedHosts/i.test(text)) return '';
-  return `检测到目标服务拒绝了回环别名 Host（HTTP 403）。请在开发服务器 allowedHosts 中放行 ${LOOPBACK_IPV4_ALIAS} / ${LOOPBACK_LOCALHOST_ALIAS}，或在无策略拦截环境中设置 AUTOSKILL_DISABLE_LOOPBACK_ALIAS=1。`;
-}

@@ -37,42 +37,28 @@ import {
   verification,
   type UiWriteAndAuthMonitor,
 } from './runner-planning.mts';
-import {
-  apiAuthDependencyFlags,
-  apiLogin as runApiLogin,
+import {apiLogin as runApiLogin,
   apiReplay as runApiReplay,
   applyStateVariables,
-  newApiClient,
-  persistExtractedApiVariables,
-  recoverApiSession,
-  runDirectApiLoginCase,
+  newApiClient,runDirectApiLoginCase,
   runManagedApiCase,
   runOverrideApiCase,
-  runStandaloneApiCase,
-  tryReuseApiLogin,
-  type ApiLoginOptions,
+  runStandaloneApiCase,type ApiLoginOptions,
 } from './runner-session-api.mts';
 import {
-  checkUiSessionExpired,
-  checkStillSignedIn,
-  detectUiReloginGuard,
+  checkUiSessionExpired,detectUiReloginGuard,
   probeSavedUiLogin,
   verifyCommittedUiWrite,
   dismissLoginTailModals,
   extractUiVariables,
-  firstStepReadyOnLivePage,
-  hasVisibleLoginInput,
-  isCandidateLocatorReady,
-  runUiCase,
+  firstStepReadyOnLivePage,runUiCase,
 } from './runner-session-ui.mts';
 import {
   accountRuntimeVars,
   buildMixedUiCookies,
   effectiveAuth,
   effectiveEntry,
-  loginProbeUrl,
-  resolveLoginCredentialOverride,
-  truncateOutcomeResponseBody,
+  loginProbeUrl,truncateOutcomeResponseBody,
   withLoginCredentialOverrides,
   type AuthResolutionContext,
 } from './runner-session-auth.mts';
@@ -275,7 +261,6 @@ export class Session {
   }
 
   _accountRuntimeVars(accountId: string): JsonRecord { return accountRuntimeVars(this.accountCredentials, accountId); }
-  _resolveLoginCredentialOverride(scope: RunnerAuthScope | null = null): { username: string; password: string } { return resolveLoginCredentialOverride(this._authCtx(), scope); }
   _withLoginCredentialOverrides(caseObj: RunnerCase, scope: RunnerAuthScope | null = null): RunnerCase { return withLoginCredentialOverrides(this._authCtx(), caseObj, scope); }
   _effectiveAuth(caseObj: RunnerCase): [string, RunnerAccountSummary, RunnerAuthScope | null, string] { return effectiveAuth(this._authCtx(), caseObj); }
   _effectiveEntry(caseObj: RunnerCase, authMode: string): JsonRecord | null { return effectiveEntry(this.environment, caseObj, authMode); }
@@ -471,10 +456,6 @@ export class Session {
     return Object.keys(values);
   }
 
-  _hasVisibleLoginInput(loginCase: RunnerCase | null | undefined): Promise<boolean> {
-    return hasVisibleLoginInput(this.driver, loginCase);
-  }
-
   _checkUiSessionExpired(
     caseObj: RunnerCase,
     loginCase: RunnerCase | null | undefined,
@@ -643,18 +624,6 @@ export class Session {
     return outcome;
   }
 
-  _tryReuseApiLogin(
-    caseObj: RunnerCase, wanted: string[], kept: JsonRecord, targetClient: RunnerApiClient, targetVars: JsonRecord,
-  ): Promise<RunnerOutcome | null> {
-    return tryReuseApiLogin(this, caseObj, wanted, kept, targetClient, targetVars);
-  }
-
-  _persistExtractedApiVariables(
-    wanted: string[], targetVars: JsonRecord, bucket: RunnerSavedSession, scope: RunnerAuthScope | null,
-  ): void {
-    persistExtractedApiVariables(this, wanted, targetVars, bucket, scope);
-  }
-
   apiLogin(caseObj: RunnerCase, force: boolean, options: ApiLoginOptions = {}): Promise<RunnerOutcome> {
     return runApiLogin(this, caseObj, force, options);
   }
@@ -675,14 +644,6 @@ export class Session {
     return runDirectApiLoginCase(this, caseObj, accountMeta);
   }
 
-  _recoverApiSession(caseObj: RunnerCase, needsApiLogin: boolean, needsUiLogin: boolean): Promise<RunnerOutcome | null> {
-    return recoverApiSession(this, caseObj, needsApiLogin, needsUiLogin);
-  }
-
-  _apiAuthDependencyFlags(caseId: string): { needsApiLogin: boolean; needsUiLogin: boolean; managedSession: boolean } {
-    return apiAuthDependencyFlags(this, caseId);
-  }
-
   _runManagedApiCase(caseObj: RunnerCase): Promise<RunnerOutcome> {
     return runManagedApiCase(this, caseObj);
   }
@@ -701,15 +662,6 @@ export class Session {
     if (caseObj.id === this.auth.api_case) return this._runDirectApiLoginCase(caseObj, accountMeta);
     if (!this.mixed && !projects.dependsOn(caseObj).length) return this._runStandaloneApiCase(caseObj, false);
     return this._runManagedApiCase(caseObj);
-  }
-
-  _isCandidateLocatorReady(
-    driver: RunnerDriver,
-    item: JsonRecord,
-    ctx: unknown,
-    actionName: string | undefined,
-  ): Promise<boolean> {
-    return isCandidateLocatorReady(driver, item, ctx, actionName);
   }
 
   _firstStepReadyOnLivePage(driver: RunnerDriver, flow: RunnerAutomation | null | undefined): Promise<boolean> {
@@ -890,7 +842,4 @@ export class Session {
     return loginProbeUrl(this.config, caseOrAutomation, targetStartUrl);
   }
 
-  stillSignedIn(login: RunnerCase, targetStartUrl = ''): Promise<boolean> {
-    return checkStillSignedIn(this, this.driver, this.saved?.ui, login, targetStartUrl);
-  }
 }

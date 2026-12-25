@@ -629,17 +629,6 @@ export function syncRequirementRecords(
   }, root);
 }
 
-export function requirementRecordsCurrent(
-  projectId: string,
-  requirementRecords: unknown,
-  { root = workspace() }: { candidateCases?: CaseRecord[] | null; root?: string } = {},
-): boolean {
-  return withProject(projectId, () => {
-    const current = readRequirementRecords(projectPath(projectId, root)) as JsonRecord[];
-    return stableJson(mergeRequirementRecords(current, requirementRecords)) === stableJson(current);
-  }, root);
-}
-
 function writeJsonExports(folder: string, documents: Record<string, unknown>): void {
   for (const [name, value] of Object.entries(documents)) {
     const file = join(folder, name);

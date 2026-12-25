@@ -1,5 +1,4 @@
 // Shared 8-dimension coverage metric definitions and authentic zero-denominator formatters.
-import { fmtPercent } from './core.js';
 
 export const EIGHT_METRICS = [
   { key: 'feature_design_coverage', aliases: ['feature_design_coverage'], label: '功能设计' },
@@ -40,7 +39,3 @@ export function readMetricDetail(coverage, aliases) {
   return UNKNOWN_METRIC;
 }
 
-export function formatMetricDisplay(metric) {
-  if (!metric || metric.unknown || metric.rate === null) return '未知';
-  return fmtPercent(metric.rate);
-}

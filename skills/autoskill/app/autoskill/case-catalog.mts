@@ -48,10 +48,6 @@ export function reserved(projectId: string, connection: DbConn | null = null, ro
   return storage(DATABASE_VERSION, (conn: DbConn) => catalog.reservedIds(conn, projectId), { root });
 }
 
-export function reserve(connection: DbConn, projectId: string, identities: string[] | null | undefined): void {
-  if (identities?.length) catalog.reserveIds(connection, projectId, identities, now());
-}
-
 export function fromFolder(folder: string): [CaseItem[], string[]] {
   const f = String(folder);
   const items: CaseItem[] = [];

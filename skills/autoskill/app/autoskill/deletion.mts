@@ -8,8 +8,6 @@ import { tryLock } from './native-locks.mts';
 import { localPath, workspace } from './paths.mts';
 import { cases as readProjectCases, deleteCase as deleteSingleCase, dependsOn, getProject, saveCases } from './projects.mts';
 
-export const IDENTITY = 'autoskill.deletion.v1';
-
 type DbConn = Parameters<typeof transaction>[0];
 
 interface CaseLike {

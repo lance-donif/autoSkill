@@ -265,10 +265,6 @@ export function toc(projectId: string, file: string | null = null) {
   });
 }
 
-export function buildToc(projectId: string, file: string | null = null) {
-  return toc(projectId, file);
-}
-
 export function readSection(projectId: string, file: string, sectionIdOrHeading: unknown) {
   const normalized = relativePath(String(file).startsWith('knowledge/') ? String(file).slice('knowledge/'.length) : String(file));
   const target = textOrEmpty(sectionIdOrHeading).trim();

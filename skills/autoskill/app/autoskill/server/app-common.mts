@@ -429,16 +429,6 @@ export function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, max = MAX_
   }
 }
 
-export function addBoundedSet<T>(set: Set<T>, key: T, max = MAX_BOUNCED_KEYS): void {
-  if (set.has(key)) return;
-  set.add(key);
-  while (set.size > max) {
-    const oldest = set.values().next().value;
-    if (oldest === undefined) break;
-    set.delete(oldest);
-  }
-}
-
 export const recentFrameContext = new Map<string, JsonRecord>();
 
 export function extractRulesByKind(raw: unknown, kind: string): JsonRecord[] {

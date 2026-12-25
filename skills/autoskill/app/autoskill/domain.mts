@@ -164,10 +164,6 @@ export function read(projectId: string, head: string | null = null): { head: str
   }) as { head: string | null; documents: Record<string, unknown>; files: Record<string, AssetRef> };
 }
 
-export function fileRef(projectId: string, path: string, head: string | null = null): AssetRef | undefined {
-  return manifest(projectId, head).files[logicalPath(path)];
-}
-
 export function readFile(projectId: string, path: string, head: string | null = null): Buffer {
   return withProjectLock(projectId, () => {
     const root = join(projectPath(projectId), 'domain');
@@ -394,4 +390,3 @@ export function validateProject(folder: string): void {
 }
 
 export const content_hash = contentHash;
-export const read_file = readFile;

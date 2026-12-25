@@ -878,14 +878,6 @@ export function wilsonInterval(successes: number, total: number, z = WILSON_Z_95
   };
 }
 
-export function wilsonLower(successes: number, total: number, z = WILSON_Z_95): number {
-  return wilsonInterval(successes, total, z).lower;
-}
-
-export function wilsonUpper(successes: number, total: number, z = WILSON_Z_95): number {
-  return wilsonInterval(successes, total, z).upper;
-}
-
 // ---------- Pure telemetry aggregation ----------
 
 interface ReplayRetryState {

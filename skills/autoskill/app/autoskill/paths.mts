@@ -52,10 +52,6 @@ export function projectsDir(root = workspace()) {
   return folder;
 }
 
-export function platformAccountsFile(root = workspace()) {
-  return join(localPath(root), 'platform-accounts.json');
-}
-
 function canWrite(folder: string): boolean {
   const probe = join(folder, `.write-test-${process.pid}`);
   try {

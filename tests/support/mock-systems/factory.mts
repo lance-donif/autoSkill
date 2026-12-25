@@ -2317,13 +2317,3 @@ export async function startMockSystem(specOrId: SystemSpec | string | { id: stri
   };
 }
 
-export async function startMockFleet(specsOrCount: SystemSpec[] | number = 12, options: StartMockSystemOptions = {}) {
-  const specs = Array.isArray(specsOrCount) ? specsOrCount : buildFleetSpecs(specsOrCount);
-  const instances = await Promise.all(specs.map((spec) => startMockSystem(spec, options)));
-  return {
-    instances,
-    closeAll: async () => {
-      await Promise.all(instances.map((inst) => inst.close()));
-    },
-  };
-}

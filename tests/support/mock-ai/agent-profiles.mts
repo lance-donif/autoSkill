@@ -200,29 +200,6 @@ const STEP_STATUS_LINE_RE = /\[步骤状态\][^\n]*/;
 const PROGRESS_LINE_RE = /\[进度\][^\n]*/;
 const GENERIC_ERROR_CODES = new Set(['http_error', 'tool_error', 'tool_exception', 'transport_error']);
 
-export const NEGATIVE_TOAST_PATTERNS = Object.freeze([
-  '失败',
-  '错误',
-  '无效',
-  '异常',
-  '拒绝',
-  '禁止',
-  '未授权',
-  '超时',
-  '崩溃',
-  '不存在',
-  '不能为空',
-  '格式不正确',
-  'error',
-  'failed',
-  'invalid',
-  'denied',
-  'forbidden',
-  'unauthorized',
-  'exception',
-  'timeout',
-]);
-
 const NEGATIVE_TOAST_RE = /失败|错误|无效|异常|拒绝|禁止|未授权|超时|崩溃|不存在|不能为空|格式不正确|\b(?:error|fail|failed|invalid|denied|forbidden|unauthorized|exception|timeout)\b/i;
 const LOGIN_USER_RE = /账号|用户|邮箱|手机|登录名|工号|user|account|email|login/i;
 const LOGIN_PASS_RE = /密码|口令|pass|pwd/i;
