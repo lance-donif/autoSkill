@@ -102,7 +102,7 @@ function readPackageVersion(): string {
       // Try next package manifest.
     }
   }
-  return '3.4.18';
+  return '3.4.19';
 }
 
 const __version__ = readPackageVersion();
