@@ -509,7 +509,7 @@ export function mergeProjectSync(
     });
   }
 
-  if (envMerge.envAdded.length > 0 || envMerge.envUpdated.length > 0 || overwrite) {
+  if (envMerge.envAdded.length > 0 || envMerge.envUpdated.length > 0 || effectiveStrategy === 'overwrite') {
     setConfig(projectId, nextConfig, root);
   }
 

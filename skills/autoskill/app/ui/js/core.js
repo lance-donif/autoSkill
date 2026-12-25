@@ -83,21 +83,33 @@ export function setRunScreenshotResolver(resolve) { runScreenshotResolver = reso
 export function resolveRunScreenshot(run, row, name) { return runScreenshotResolver(run, row, name); }
 
 const prefetchedApi = new Map();
-export function prefetchApi(path) {
-  if (!prefetchedApi.has(path)) {
-    const req = api(path);
-    req.catch(() => undefined);
-    prefetchedApi.set(path, req);
+const PREFETCH_TTL_MS = 5000;
+function isFreshPrefetch(entry) {
+  return Boolean(entry) && Date.now() - entry.at < PREFETCH_TTL_MS;
+}
+function takePrefetch(path, options) {
+  const method = options.method || 'GET';
+  if (method !== 'GET') {
+    prefetchedApi.clear();
+    return undefined;
   }
+  if (options.knownRevision || options.signal) return undefined;
+  const entry = prefetchedApi.get(path);
+  prefetchedApi.delete(path);
+  return isFreshPrefetch(entry) ? entry.req : undefined;
+}
+export function prefetchApi(path) {
+  const existing = prefetchedApi.get(path);
+  if (existing && isFreshPrefetch(existing)) return;
+  const req = api(path);
+  req.catch(() => undefined);
+  prefetchedApi.set(path, { req, at: Date.now() });
 }
 
 export class ApiError extends Error {}
 export async function api(path, options = {}) {
-  if ((!options.method || options.method === 'GET') && !options.knownRevision && !options.signal && prefetchedApi.has(path)) {
-    const cached = prefetchedApi.get(path);
-    prefetchedApi.delete(path);
-    return cached;
-  }
+  const cached = takePrefetch(path, options);
+  if (cached) return cached;
   let response;
   const form = options.body instanceof FormData;
   const headers = form || options.body === undefined ? {} : { 'Content-Type': 'application/json' };

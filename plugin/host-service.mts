@@ -653,12 +653,15 @@ function replayPage(value: UnknownRecord, query: UnknownRecord): UnknownRecord {
     }
     offset = cursor.offset;
   }
+  const all = query.all === true || query.all === 'true';
+  if (all && typeof query.cursor === 'string' && query.cursor) {
+    throw problem('validation_error', 'all 不能与分页游标同时使用');
+  }
   const rawLimit = Number(query.limit ?? 50);
   if (!Number.isInteger(rawLimit) || rawLimit < 1) throw problem('validation_error', 'limit 需要是正整数');
   const limit = Math.min(rawLimit, 100);
-  const selected = query.all ? rows.slice(0, 100) : rows.slice(offset, offset + limit);
-  const end = query.all ? selected.length : offset + selected.length;
-  const truncated = Boolean(query.all && rows.length > selected.length);
+  const selected = all ? rows.slice(offset) : rows.slice(offset, offset + limit);
+  const end = offset + selected.length;
   const next =
     end < rows.length
       ? Buffer.from(JSON.stringify({ revision, offset: end })).toString('base64url')
@@ -684,7 +687,6 @@ function replayPage(value: UnknownRecord, query: UnknownRecord): UnknownRecord {
       has_more: next !== null,
       next_cursor: next,
       content_revision: revision,
-      ...(truncated ? { truncated: true } : {}),
     },
   };
 }
