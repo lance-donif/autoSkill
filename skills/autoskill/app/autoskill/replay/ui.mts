@@ -4,6 +4,12 @@ import { basename, join, parse as parsePath } from 'node:path';
 import { headed } from '../browser-config.mts';
 import { sleepMs } from '../core/async.mts';
 import {
+  collectAncestorEntryChain,
+  countDownstreamAnchoredCases,
+  type EntryAction,
+} from '../inventory/state-tree.mts';
+import { workspace } from '../paths.mts';
+import {
   ACTION_FAILURE_CATEGORIES,
   captureBeforeAction,
   createContractTracker,
@@ -170,6 +176,8 @@ export async function runSetup(
       assertions: result.assertions ?? [],
       screenshots: result.screenshots,
       duration_ms: result.duration_ms ?? 0,
+      ...(stage.node_id ? { node_id: stage.node_id } : {}),
+      ...(stage.node_label ? { node_label: stage.node_label } : {}),
     };
     if (result.screenshot_warnings) receipt.screenshot_warnings = result.screenshot_warnings;
     if (result.healing_actions?.length) {
@@ -519,6 +527,86 @@ export async function _runFlow(
   return outcome;
 }
 
+function entryActionToUiStep(act: EntryAction): UiStep | null {
+  const action = act.action.trim().toLowerCase();
+  if (!action) return null;
+  if (action === 'goto') {
+    const url = act.url || act.locator;
+    return url ? { action: 'goto', url, name: act.display_name } : null;
+  }
+  const locator = act.locator.trim();
+  const displayName = act.display_name.trim();
+  let locators: UiLocator[] = [];
+  if (locator) {
+    if (locator.includes('=') && /^(?:testid|role|label|placeholder|text|css|xpath|button|tab|link|textbox|menuitem)=/i.test(locator)) {
+      locators = [parseTargetLocator(locator)];
+    } else if (/^[#.\[]|^[a-z]+[#.\[:]/i.test(locator)) {
+      locators = [{ by: 'css', value: locator }];
+    } else {
+      locators = [{ by: 'text', value: locator }];
+    }
+  } else if (displayName) {
+    locators = [{ by: 'text', value: displayName }];
+  }
+  const step: UiStep = {
+    action,
+    ...(locators.length ? { locators } : {}),
+    ...(displayName ? { name: displayName } : {}),
+    ...(act.value !== undefined ? { value: act.value } : {}),
+  };
+  return step;
+}
+
+export function buildAnchorPrefixStages(
+  projectId: string | null | undefined,
+  caseObj: UiCase,
+  { root = workspace() }: { root?: string } = {},
+): UiSetupStage[] {
+  const anchorNodeId = String(caseObj.extensions?.anchor_node_id || '').trim();
+  const automation = caseObj.extensions?.automation;
+  if (!projectId || !anchorNodeId || automation?.expand_anchor_prefix === false) return [];
+  let chain;
+  try {
+    chain = collectAncestorEntryChain(projectId, anchorNodeId, { root });
+  } catch {
+    return [];
+  }
+  if (!chain.nodes.length) return [];
+  const existingSetupNodeIds = new Set(
+    (Array.isArray(automation?.setup_cases) ? automation.setup_cases : [])
+      .map((s) => String(s.node_id || s.case_id || '').trim())
+      .filter(Boolean),
+  );
+  const leafStartUrl = String(automation?.start_url || '').trim();
+  const stages: UiSetupStage[] = [];
+  for (const node of chain.nodes) {
+    if (existingSetupNodeIds.has(node.node_id)) continue;
+    const steps = node.entry_actions.map(entryActionToUiStep).filter((s): s is UiStep => s !== null);
+    if (!steps.length) continue;
+    const nonGotoSteps = steps.filter((s) => s.action !== 'goto');
+    const firstGoto = steps.find((s) => s.action === 'goto');
+    const stageStartUrl = String(firstGoto?.url || node.sample_url || node.route_pattern || '').trim();
+    // Skip redundant single-goto stage that navigates to the exact same URL the leaf already opens with zero extra transitions.
+    if (nonGotoSteps.length === 0 && stageStartUrl && leafStartUrl && stageStartUrl === leafStartUrl && stages.length === 0) {
+      continue;
+    }
+    const stageActions = nonGotoSteps.length > 0 ? nonGotoSteps : steps;
+    stages.push({
+      case_id: `node:${node.node_id}`,
+      revision: 1,
+      content_hash: node.node_id,
+      node_id: node.node_id,
+      node_label: node.label,
+      automation: {
+        ...(stageStartUrl ? { start_url: stageStartUrl } : {}),
+        actions: stageActions,
+        assertions: [],
+      },
+    });
+  }
+  return stages;
+}
+
 export async function runCase(
   driver: UiDriver,
   caseObj: UiCase,
@@ -530,6 +618,7 @@ export async function runCase(
     keepPage = false,
     postEnterActions = null,
     projectId = null,
+    root = workspace(),
     lookupRuntimeRules = null,
     skipPrefixCount = 0,
     autoDismissLoginModal = false,
@@ -538,33 +627,51 @@ export async function runCase(
 ): Promise<UiOutcome> {
   const automation = caseObj.extensions?.automation;
   const setup = automation && typeof automation === 'object' ? automation.setup_cases : null;
-  if (!setup) {
+  const anchorStages = buildAnchorPrefixStages(projectId, caseObj, { root });
+  const combinedSetup: UiSetupStage[] = [...anchorStages, ...(Array.isArray(setup) ? setup : [])];
+  if (!combinedSetup.length) {
     return _runFlow(driver, automation, config, evidenceDir, screenshotName, {
-      entry, keepPage, postEnterActions, projectId, lookupRuntimeRules, skipPrefixCount, autoDismissLoginModal, skipModalFlow,
+      entry, keepPage, postEnterActions, projectId, root, lookupRuntimeRules, skipPrefixCount, autoDismissLoginModal, skipModalFlow,
     });
   }
-  try {
-    ir.validate(automation as unknown as Parameters<typeof ir.validate>[0]);
-  } catch (err) {
-    if ((err as { name?: unknown } | null | undefined)?.name !== 'ValueError') throw err;
-    return _runFlow(driver, automation, config, evidenceDir, screenshotName, {
-      entry, keepPage, postEnterActions, projectId, lookupRuntimeRules, skipPrefixCount, autoDismissLoginModal, skipModalFlow,
-    });
+  if (setup) {
+    try {
+      ir.validate(automation as unknown as Parameters<typeof ir.validate>[0]);
+    } catch (err) {
+      if ((err as { name?: unknown } | null | undefined)?.name !== 'ValueError') throw err;
+      return _runFlow(driver, automation, config, evidenceDir, screenshotName, {
+        entry, keepPage, postEnterActions, projectId, root, lookupRuntimeRules, skipPrefixCount, autoDismissLoginModal, skipModalFlow,
+      });
+    }
   }
-  const receipts = await runSetup(driver, setup, config, evidenceDir, screenshotName, { keepFirst: keepPage, postEnterActions });
+  const receipts = await runSetup(driver, combinedSetup, config, evidenceDir, screenshotName, { keepFirst: keepPage, postEnterActions });
   const last = receipts.at(-1);
   let outcome: UiOutcome;
   if (last?.status === 'Pass') {
     outcome = await _runFlow(driver, automation, config, evidenceDir, screenshotName, {
-      keepPage: true, entry, projectId, lookupRuntimeRules, autoDismissLoginModal,
+      keepPage: true, entry, projectId, root, lookupRuntimeRules, autoDismissLoginModal,
     });
   } else {
     const cancelled = last?.status === 'Cancelled';
+    const failedNodeId = last?.node_id || '';
+    const failedNodeLabel = last?.node_label || '';
+    let impactedCount = 0;
+    if (failedNodeId && projectId) {
+      try {
+        impactedCount = Math.max(1, countDownstreamAnchoredCases(projectId, failedNodeId, { root }));
+      } catch {
+        impactedCount = 1;
+      }
+    }
+    const reason = failedNodeId
+      ? `共享节点 ${failedNodeId}${failedNodeLabel ? `（${failedNodeLabel}）` : ''} 执行失败（影响下游 ${impactedCount} 条用例）：${last?.reason || last?.status || ''}`
+      : `前置用例 ${last?.case_id ?? ''} 未通过：${last?.reason || last?.status || ''}`;
     outcome = {
       status: cancelled ? 'Cancelled' : 'Blocked',
       actual: '',
       category: cancelled ? 'cancelled' : 'prerequisite_failed',
-      reason: `前置用例 ${last?.case_id ?? ''} 未通过：${last?.reason || last?.status || ''}`,
+      reason,
+      ...(failedNodeId ? { failed_node_id: failedNodeId, failed_node_label: failedNodeLabel, impacted_case_count: impactedCount } : {}),
       verification: 'unverified',
       business_status: 'Unverified',
       steps: [],
@@ -584,7 +691,9 @@ export async function runCase(
   }
   const setupSteps: UiStepRow[] = receipts.map((item, index) => ({
     index,
-    text: `前置用例 ${item.case_id} · v${item.revision}`,
+    text: item.node_id
+      ? `共享节点 ${item.node_id}${item.node_label ? ` · ${item.node_label}` : ''}`
+      : `前置用例 ${item.case_id} · v${item.revision}`,
     status: item.status === 'Pass' ? 'done' : item.status === 'Cancelled' ? 'cancelled' : 'failed',
     ms: item.duration_ms,
   }));

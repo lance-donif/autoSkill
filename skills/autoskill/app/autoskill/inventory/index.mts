@@ -59,6 +59,28 @@ export {
   recordTransition,
 } from './state-graph.mts';
 export {
+  buildExecutionTree,
+  type ExecutionTreeCaseLeaf,
+  type ExecutionTreeNode,
+  type ExecutionTreeResult,
+} from './execution-tree.mts';
+export {
+  MAX_STATE_TREE_DEPTH,
+  NODE_KINDS,
+  collectAncestorEntryChain,
+  countDownstreamAnchoredCases,
+  findReusableStateNode,
+  isAuthRoutePattern,
+  normalizeEntryAction,
+  normalizeEntryActions,
+  normalizeNodeKind,
+  wouldCreateParentCycle,
+  type AncestorChainResult,
+  type AncestorNode,
+  type EntryAction,
+  type NodeKind,
+} from './state-tree.mts';
+export {
   derivePageRiskProfile,
   summarizeBatchRiskProfiles,
 } from './risk-profile.mts';

@@ -777,6 +777,7 @@ export function handleDesignGenerate(
       project_id: projectId,
       task_id: lifecycle.task_id,
       lifecycle_phase: lifecycle.phase,
+      persisted: true,
       scenarios: persisted.scenarios,
       cases: persisted.cases,
       summary: {
@@ -816,10 +817,17 @@ export function handleDesignGenerate(
     cases: [...existingCases, ...synthesizedCases],
   });
   const lifecycle = testingMod.getLifecycle(projectId, { taskId: session, session }) as unknown as JsonRecord;
+  const persistedPlan = testingMod.getDesignPlan(projectId, { taskId: session, session }) as DesignPlanRecord;
   return {
     project_id: projectId,
     task_id: lifecycle.task_id,
     lifecycle_phase: lifecycle.phase,
+    persisted: false,
+    ...(persistedPlan.cases.length > 0
+      ? {
+          preview_notice: `本次无参 design.generate 仅返回预览，未覆盖已持久化的 ${persistedPlan.cases.length} 条设计；如需覆盖请将结果传给 design.append({ replace: true, ... }) 或 design.review({ freeze: true, ... })。`,
+        }
+      : {}),
     scenarios,
     cases: synthesizedCases,
     summary: {
@@ -1089,9 +1097,13 @@ export function handleDesignReview(
 
   let freeze: FreezeResult | null = null;
   if ((reqBody.freeze === true || reqBody.approved === true) && batchReady) {
+    const shouldReplaceValidated =
+      reqBody.replace === true
+      || (reqBody.append !== true && (hasExplicitCases || hasExplicitScenarios));
     freeze = testingMod.freezeDesignPlan(
       projectId,
       {
+        ...(shouldReplaceValidated ? { replace: true } : {}),
         ...(Array.isArray(reqBody.features) && reqBody.features.length > 0
           ? { features: reqBody.features }
           : {}),
@@ -1408,6 +1420,7 @@ export function handleDesignAppend(
   hostSessionId = '',
 ): AppendResult {
   const reqBody = asRecord(body);
+  const isReplace = reqBody.replace === true || String(reqBody.mode ?? '').trim().toLowerCase() === 'replace';
   projects.get(projectId);
   const beforePlan = testingMod.getDesignPlan(projectId, {
     taskId: session,
@@ -1415,7 +1428,7 @@ export function handleDesignAppend(
   }) as DesignPlanRecord;
   const incomingScenarios = Array.isArray(reqBody.scenarios) ? asRecordArray(reqBody.scenarios) : [];
   const incomingCases = Array.isArray(reqBody.cases) ? asRecordArray(reqBody.cases) : [];
-  const scenariosOnly = incomingScenarios.length > 0 && incomingCases.length === 0;
+  const scenariosOnly = incomingScenarios.length > 0 && incomingCases.length === 0 && !isReplace;
   const priorCaseIds = new Set(
     beforePlan.cases.map((c) => String(c.case_id ?? c.id ?? '').trim()).filter(Boolean),
   );
@@ -1423,50 +1436,54 @@ export function handleDesignAppend(
     incomingScenarios.map((s) => String(s.scenario_id ?? s.id ?? '').trim()).filter(Boolean),
   );
 
-  // Merge incoming scenarios with persisted scenarios by scenario_id so incremental appends never drop prior coverage.
+  // Merge incoming scenarios with persisted scenarios by scenario_id unless replace:true is requested.
   const mergedScenariosPayload: JsonRecord[] = [];
   if (incomingScenarios.length > 0) {
-    const bySid = new Map<string, JsonRecord>();
-    const order: string[] = [];
-    for (const sc of beforePlan.scenarios) {
-      const sid = String(sc.scenario_id ?? sc.id ?? '').trim();
-      if (!sid) continue;
-      bySid.set(sid, sc);
-      order.push(sid);
-    }
-    for (const sc of incomingScenarios) {
-      const sid = String(sc.scenario_id ?? sc.id ?? '').trim();
-      if (!sid) {
-        mergedScenariosPayload.push(sc);
-        continue;
-      }
-      if (!bySid.has(sid)) {
+    if (isReplace) {
+      mergedScenariosPayload.push(...incomingScenarios);
+    } else {
+      const bySid = new Map<string, JsonRecord>();
+      const order: string[] = [];
+      for (const sc of beforePlan.scenarios) {
+        const sid = String(sc.scenario_id ?? sc.id ?? '').trim();
+        if (!sid) continue;
         bySid.set(sid, sc);
         order.push(sid);
-      } else {
-        bySid.set(sid, { ...bySid.get(sid), ...sc });
       }
-    }
-    for (const sid of order) {
-      const entry = bySid.get(sid);
-      if (entry) mergedScenariosPayload.push(entry);
+      for (const sc of incomingScenarios) {
+        const sid = String(sc.scenario_id ?? sc.id ?? '').trim();
+        if (!sid) {
+          mergedScenariosPayload.push(sc);
+          continue;
+        }
+        if (!bySid.has(sid)) {
+          bySid.set(sid, sc);
+          order.push(sid);
+        } else {
+          bySid.set(sid, { ...bySid.get(sid), ...sc });
+        }
+      }
+      for (const sid of order) {
+        const entry = bySid.get(sid);
+        if (entry) mergedScenariosPayload.push(entry);
+      }
     }
   }
 
   // Deduplicate out_of_scope by normalized target before appending so repeated calls never double entries.
   const incomingOos = Array.isArray(reqBody.out_of_scope) ? reqBody.out_of_scope : [];
-  const oosDedup = dedupeOutOfScopeEntries(beforePlan.out_of_scope, incomingOos);
+  const oosDedup = dedupeOutOfScopeEntries(isReplace ? [] : beforePlan.out_of_scope, incomingOos);
 
   const normalizedPayload: JsonRecord = {
     ...reqBody,
     ...(incomingScenarios.length > 0 ? { scenarios: mergedScenariosPayload } : {}),
-    ...(incomingOos.length > 0 ? { out_of_scope: oosDedup.novelIncoming } : {}),
+    ...(incomingOos.length > 0 ? { out_of_scope: isReplace ? oosDedup.merged : oosDedup.novelIncoming } : {}),
   };
 
   const appended = testingMod.appendDesignPlan(projectId, normalizedPayload, {
     taskId: session,
     session,
-  }) as AppendResult;
+  }) as AppendResult & { removed_cases?: number; removed_scenarios?: number; replaced?: boolean };
 
   // Repair duplicate/updated out_of_scope entries and strip auto-generated stub cases when only scenarios were supplied.
   if (oosDedup.changed || scenariosOnly) {
@@ -1495,7 +1512,14 @@ export function handleDesignAppend(
   if (incomingOos.length > 0) {
     syncOutOfScopeKnowledgeStrict(projectId, oosDedup.merged);
   }
-  if ((appended.appended > 0 || appended.updated > 0 || oosDedup.changed) && !appended.idempotent_replay) {
+  const hasMutation =
+    appended.appended > 0
+    || appended.updated > 0
+    || Number(appended.removed_cases ?? 0) > 0
+    || Number(appended.removed_scenarios ?? 0) > 0
+    || appended.replaced === true
+    || oosDedup.changed;
+  if (hasMutation && !appended.idempotent_replay) {
     const persisted = syncPersistedDesignArtifacts(projectId, session, hostSessionId);
     if (hostSessionId && hostSessionId !== session && appended.frozen_at) {
       testingMod.bindDesignFreeze(projectId, {

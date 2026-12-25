@@ -7,20 +7,25 @@ import { describe, it } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { resolveBudgetTier, simulateBudgetTier } from '../../plugin/context-budget.mts';
 import {
+  compactionCheckpoint,
   projectCheckpointForPhase,
   simulateCompactionRecovery,
 } from '../../plugin/host-compaction.mts';
+import { mergeLifecycleState } from '../../plugin/host-journal.mts';
 import { HostService } from '../../plugin/host-service.mts';
 import * as browserDraft from '../../skills/autoskill/app/autoskill/browser-draft.mts';
 import * as caseSubmission from '../../skills/autoskill/app/autoskill/case-submission.mts';
 import * as database from '../../skills/autoskill/app/autoskill/database.mts';
+import * as inventoryMod from '../../skills/autoskill/app/autoskill/inventory/index.mts';
 import * as paths from '../../skills/autoskill/app/autoskill/paths.mts';
 import * as plan from '../../skills/autoskill/app/autoskill/plan.mts';
 import * as projects from '../../skills/autoskill/app/autoskill/projects.mts';
 import {
   handleDesignAppend,
+  handleDesignGenerate,
   handleDesignReview,
 } from '../../skills/autoskill/app/autoskill/server/coverage-routes.mts';
+import * as testScope from '../../skills/autoskill/app/autoskill/test-scope.mts';
 import type { CaseLineageEntry } from '../../skills/autoskill/app/autoskill/testing/completion-gate.mts';
 import * as testingMod from '../../skills/autoskill/app/autoskill/testing/index.mts';
 import { removeTestWorkspace } from '../support/tear-runner.mts';
@@ -791,5 +796,214 @@ void describe('Agent 03 Acceptance — 9-State Lifecycle, Design Persistence/Ide
     assert.equal(inAuditing.active_case_id, undefined);
     assert.equal(inAuditing.next_pending_feature, undefined);
     assert.deepEqual(inAuditing.coverage_summary, { total_features: 20, covered_features: 3 });
+  });
+
+  void it('supports design replace/remove, validate-equals-commit freeze, preview flag, honest scope.set, and authoritative frozen_case_ids replacement', async () => {
+    await withTempWorkspace((root) => {
+      const proj = projects.create('design-deadlock-fix', 'https://example.test/agents', 'agents', null, root);
+      const pid = requireString(proj.id, 'proj.id');
+      inventoryMod.upsertAsset(
+        pid,
+        'page',
+        { page_id: 'p-1', route_pattern: '/agents', url: 'https://example.test/agents' },
+        { root },
+      );
+      inventoryMod.upsertAsset(
+        pid,
+        'feature',
+        { feature_id: 'F-1', page_id: 'p-1', name: '智能体CRUD', category: 'action' },
+        { root },
+      );
+
+      // 1. design.generate({}) is preview-only and must report persisted: false
+      const preview = handleDesignGenerate(pid, {}, 'sess-dl');
+      assert.equal(preview.persisted, false);
+
+      // 2. Append 3 cases then remove 1 by ID
+      const a1 = handleDesignAppend(
+        pid,
+        {
+          features: [{ feature_id: 'F-1', name: '智能体CRUD' }],
+          scenarios: [
+            { scenario_id: 'S-1', feature_id: 'F-1', title: '搜索列表主流程', expected: ['结果匹配'] },
+            { scenario_id: 'S-2', feature_id: 'F-1', title: '非法名称校验拦截', expected: ['提示失败'] },
+            { scenario_id: 'S-3', feature_id: 'F-1', title: '冗余草稿用例', expected: ['冗余'] },
+          ],
+          cases: [
+            {
+              case_id: 'TC-1',
+              feature_id: 'F-1',
+              scenario_id: 'S-1',
+              start_url: '/agents',
+              title: '搜索列表主流程',
+              steps: ['1. 输入关键字搜索'],
+              expected: ['1. 列表过滤为匹配项'],
+            },
+            {
+              case_id: 'TC-2',
+              feature_id: 'F-1',
+              scenario_id: 'S-2',
+              start_url: '/agents',
+              title: '非法名称校验拦截负例',
+              steps: ['1. 提交非法名称'],
+              expected: ['1. 提示校验失败'],
+            },
+            {
+              case_id: 'TC-3',
+              feature_id: 'F-1',
+              scenario_id: 'S-3',
+              start_url: '/agents',
+              title: '冗余旧草稿',
+              steps: ['1. 冗余步骤'],
+              expected: ['1. 冗余结果'],
+            },
+          ],
+        },
+        'sess-dl',
+      );
+      assert.equal(a1.total_cases, 3);
+
+      const removed = handleDesignAppend(
+        pid,
+        { remove_case_ids: ['TC-3'], remove_scenario_ids: ['S-3'] },
+        'sess-dl',
+      );
+      assert.equal(removed.total_cases, 2);
+      assert.equal(removed.removed_cases, 1);
+      assert.equal(removed.removed_scenarios, 1);
+
+      // 3. Validate-equals-commit: reviewing with explicit cases + freeze:true must not resurrect old drafts
+      const review = handleDesignReview(
+        pid,
+        {
+          freeze: true,
+          require_inventory: false,
+          scenarios: [
+            { scenario_id: 'S-10', feature_id: 'F-1', title: '最终搜索主流程', expected: ['过滤正常'] },
+            { scenario_id: 'S-11', feature_id: 'F-1', title: '最终校验拦截负例', expected: ['拦截正常'] },
+          ],
+          cases: [
+            {
+              case_id: 'TC-10',
+              feature_id: 'F-1',
+              scenario_id: 'S-10',
+              start_url: '/agents',
+              title: '最终搜索主流程',
+              steps: ['1. 输入关键字搜索'],
+              expected: ['1. 显示匹配结果'],
+            },
+            {
+              case_id: 'TC-11',
+              feature_id: 'F-1',
+              scenario_id: 'S-11',
+              start_url: '/agents',
+              title: '最终校验拦截负例',
+              steps: ['1. 输入非法名称提交'],
+              expected: ['1. 提示校验失败'],
+            },
+          ],
+        },
+        'sess-dl',
+      );
+      assert.equal(review.approved, true);
+      const frozenPlan = testingMod.getDesignPlan(pid, { taskId: 'sess-dl', session: 'sess-dl', root });
+      assert.deepEqual(
+        frozenPlan.cases.map((c) => c.case_id ?? c.id),
+        ['TC-10', 'TC-11'],
+      );
+
+      // 4. Honest scope.set when inventory exists + DESIGN_NOT_FROZEN does not mention scope.set
+      const scopedProj = projects.create('scope-honest-inv', 'https://example.test/agents', 'agents', null, root);
+      const scopedPid = requireString(scopedProj.id, 'scopedProj.id');
+      inventoryMod.upsertAsset(
+        scopedPid,
+        'page',
+        { page_id: 'p-1', route_pattern: '/agents', url: 'https://example.test/agents' },
+        { root },
+      );
+      inventoryMod.upsertAsset(
+        scopedPid,
+        'feature',
+        { feature_id: 'F-1', page_id: 'p-1', name: '智能体CRUD', category: 'action' },
+        { root },
+      );
+      const scopeRes = testScope.setScope(scopedPid, ['验证搜索功能'], { root });
+      assert.equal(scopeRes?.lifecycle_frozen, false);
+      assert.equal(typeof scopeRes?.freeze_blocked_reason, 'string');
+      assert.throws(
+        () =>
+          testingMod.assertFormalRecordingStart({
+            projectId: scopedPid,
+            taskId: 'sess-inv',
+            session: 'sess-inv',
+            caseId: 'TC-1',
+            root,
+          }),
+        (err: unknown) => {
+          assert.equal(errCode(err), 'DESIGN_NOT_FROZEN');
+          assert.equal(errMessage(err).includes('scope.set'), false);
+          return true;
+        },
+      );
+    });
+
+    // 5. Authoritative frozen_case_ids replacement across host-journal & host-compaction with version guard
+    const baseState = {
+      project_id: 'p1',
+      design_version: 2,
+      frozen_case_ids: ['TC-OLD-1', 'TC-OLD-2', 'TC-OLD-3'],
+    };
+    const replaced = mergeLifecycleState(baseState, {
+      project_id: 'p1',
+      design_version: 3,
+      frozen_case_ids: ['TC-NEW-1'],
+      replace_frozen_case_ids: true,
+    });
+    assert.deepEqual(replaced?.frozen_case_ids, ['TC-NEW-1']);
+
+    const staleIgnored = mergeLifecycleState(replaced, {
+      project_id: 'p1',
+      design_version: 1,
+      frozen_case_ids: ['TC-STALE'],
+      replace_frozen_case_ids: true,
+    });
+    assert.deepEqual(staleIgnored?.frozen_case_ids, ['TC-NEW-1']);
+
+    const unionDefault = mergeLifecycleState(baseState, {
+      project_id: 'p1',
+      design_version: 3,
+      frozen_case_ids: ['TC-EXTRA'],
+    });
+    assert.deepEqual(unionDefault?.frozen_case_ids, ['TC-OLD-1', 'TC-OLD-2', 'TC-OLD-3', 'TC-EXTRA']);
+
+    const priorCp = {
+      project_id: 'p1',
+      design_version: 2,
+      frozen_case_ids: ['TC-OLD-1', 'TC-OLD-2', 'TC-OLD-3'],
+      frozen_cases_total: 3,
+    };
+    const replacedCp = compactionCheckpoint(
+      {
+        project_id: 'p1',
+        design_version: 3,
+        frozen_case_ids: ['TC-NEW-1'],
+        replace_frozen_case_ids: true,
+      },
+      priorCp,
+    );
+    assert.deepEqual(replacedCp?.frozen_case_ids, ['TC-NEW-1']);
+    assert.equal(replacedCp?.frozen_cases_total, 1);
+
+    const staleCp = compactionCheckpoint(
+      {
+        project_id: 'p1',
+        design_version: 1,
+        frozen_case_ids: ['TC-STALE'],
+        replace_frozen_case_ids: true,
+      },
+      replacedCp,
+    );
+    assert.deepEqual(staleCp?.frozen_case_ids, ['TC-NEW-1']);
+    assert.equal(staleCp?.frozen_cases_total, 1);
   });
 });

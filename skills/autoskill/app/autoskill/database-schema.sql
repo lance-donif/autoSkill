@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS cases (
   module TEXT NOT NULL DEFAULT '', priority TEXT NOT NULL DEFAULT 'P1', category TEXT NOT NULL DEFAULT '',
   revision INTEGER NOT NULL DEFAULT 1, lifecycle TEXT NOT NULL DEFAULT 'active',
   replayable INTEGER NOT NULL DEFAULT 0, depends_on TEXT NOT NULL DEFAULT '[]',
+  anchor_node_id TEXT NOT NULL DEFAULT '', case_key TEXT,
   created_at TEXT NOT NULL, archived_at TEXT,
   PRIMARY KEY (project_id, case_id)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS cases_by_created_at ON cases (created_at);
@@ -91,6 +92,8 @@ CREATE TABLE IF NOT EXISTS inventory_pages (
   project_id TEXT NOT NULL, page_id TEXT NOT NULL, route_pattern TEXT NOT NULL,
   sample_url TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', module TEXT NOT NULL DEFAULT '',
   state_hash TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'discovered',
+  node_kind TEXT NOT NULL DEFAULT 'page', parent_page_id TEXT NOT NULL DEFAULT '',
+  entry_actions_json TEXT NOT NULL DEFAULT '[]',
   first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}',
   PRIMARY KEY (project_id, page_id));
 CREATE INDEX IF NOT EXISTS inventory_pages_by_route ON inventory_pages(project_id, route_pattern);

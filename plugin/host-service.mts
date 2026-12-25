@@ -691,24 +691,59 @@ function replayPage(value: UnknownRecord, query: UnknownRecord): UnknownRecord {
   };
 }
 
-function collectFrozenIdsFromOp(payload: UnknownRecord, data: unknown): string[] {
+function collectFrozenIdsFromOp(
+  operation: string,
+  payload: UnknownRecord,
+  data: unknown,
+): { ids: string[]; replace: boolean; designVersion?: number | string } {
   const dataRec = asRecord(data);
   const frozenCases: string[] = [];
-  for (const list of [
-    payload?.cases,
-    payload?.scenarios,
-    dataRec?.scenarios,
-    getProp(dataRec?.scope, 'remaining'),
-    getProp(getProp(dataRec?.freeze, 'design'), 'cases'),
-  ]) {
-    if (!Array.isArray(list)) continue;
+  const pushIds = (list: unknown): void => {
+    if (!Array.isArray(list)) return;
     for (const item of list) {
       const rec = asRecord(item);
       const cid = rec?.case_id ?? rec?.id ?? rec?.scenario_id;
       if (typeof cid === 'string' && cid.trim()) frozenCases.push(cid.trim());
     }
+  };
+
+  if (operation === 'design.review') {
+    const freezeRec = asRecord(dataRec?.freeze);
+    const isFrozen = dataRec?.approved !== false && (Boolean(freezeRec) || Boolean(dataRec?.frozen_at));
+    if (!isFrozen) return { ids: [], replace: false };
+    const frozenDesignCases = getProp(getProp(dataRec?.freeze, 'design'), 'cases');
+    pushIds(Array.isArray(frozenDesignCases) ? frozenDesignCases : dataRec?.cases);
+    const rawVersion = freezeRec?.design_version ?? dataRec?.design_version;
+    const designVersion =
+      typeof rawVersion === 'number' || (typeof rawVersion === 'string' && rawVersion.trim())
+        ? rawVersion
+        : undefined;
+    return {
+      ids: [...new Set(frozenCases)],
+      replace: true,
+      ...(designVersion !== undefined ? { designVersion } : {}),
+    };
   }
-  return [...new Set(frozenCases)];
+  if (operation === 'design.append') {
+    if (!dataRec?.frozen_at) return { ids: [], replace: false };
+    pushIds(payload?.cases);
+    pushIds(payload?.scenarios);
+    pushIds(dataRec?.cases);
+    pushIds(dataRec?.scenarios);
+    return { ids: [...new Set(frozenCases)], replace: false };
+  }
+  if (operation === 'scope.set') {
+    if (dataRec?.lifecycle_frozen === false || dataRec?.requires_design_review === true) {
+      return { ids: [], replace: false };
+    }
+    pushIds(getProp(dataRec?.scope, 'remaining'));
+    return { ids: [...new Set(frozenCases)], replace: false };
+  }
+  if (operation === 'design.generate') {
+    return { ids: [], replace: false };
+  }
+  pushIds(getProp(getProp(dataRec?.freeze, 'design'), 'cases'));
+  return { ids: [...new Set(frozenCases)], replace: false };
 }
 
 function slimGoalPayload(payload: UnknownRecord | null | undefined): UnknownRecord | undefined {
@@ -730,7 +765,7 @@ function extractCompactionPatch(
   agentId = 'main',
 ): UnknownRecord {
   const dataRec = asRecord(data);
-  const frozenCases = collectFrozenIdsFromOp(payload, data);
+  const frozen = collectFrozenIdsFromOp(operation, payload, data);
   const failedCases: unknown[] = Array.isArray(dataRec?.failed_cases) ? [...dataRec.failed_cases] : [];
   if (operation === 'case.submit' && payload?.bug && dataRec?.case_id) {
     failedCases.push({ case_id: dataRec.case_id, reason: String(payload.bug) });
@@ -746,7 +781,15 @@ function extractCompactionPatch(
     resolved_unknown_write_ids: requestId ? [requestId] : [],
     data,
     _step_status: dataRec?._step_status,
-    ...(frozenCases.length ? { frozen_case_ids: frozenCases } : {}),
+    ...(frozen.replace
+      ? {
+          frozen_case_ids: frozen.ids,
+          replace_frozen_case_ids: true,
+          ...(frozen.designVersion !== undefined ? { design_version: frozen.designVersion } : {}),
+        }
+      : frozen.ids.length
+        ? { frozen_case_ids: frozen.ids }
+        : {}),
     ...(failedCases.length ? { failed_cases: failedCases } : {}),
   };
 }

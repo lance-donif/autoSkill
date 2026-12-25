@@ -64,6 +64,8 @@ export interface CaseExtensions extends JsonRecord {
   recording_result?: { status: string; reason: string };
   test_case_document?: TestCaseDocument;
   depends_on?: string[];
+  anchor_node_id?: string;
+  case_key?: string;
 }
 
 export interface CaseRecord extends JsonRecord {
@@ -271,6 +273,9 @@ export interface QueuedRunState {
 
 export interface CodedError extends Error {
   code?: string;
+  existing_case_id?: string;
+  case_key?: string;
+  next_action?: JsonRecord;
 }
 
 export interface ParsedSubmitItem {
@@ -280,6 +285,7 @@ export interface ParsedSubmitItem {
   planCase: string | null;
   updateCaseId: string | null;
   updateExpected: boolean;
+  upsert?: boolean;
 }
 
 export function asErrorWithMessage(error: unknown): { message: string; code?: string } {
@@ -297,9 +303,16 @@ export function asErrorWithMessage(error: unknown): { message: string; code?: st
   return { message: String(error ?? '') };
 }
 
-export function makeCodedError(code: string, message: string): CodedError {
+export function makeCodedError(
+  code: string,
+  message: string,
+  extra?: { existing_case_id?: string; case_key?: string; next_action?: JsonRecord },
+): CodedError {
   const err = new Error(message) as CodedError;
   err.code = code;
+  if (extra?.existing_case_id) err.existing_case_id = extra.existing_case_id;
+  if (extra?.case_key) err.case_key = extra.case_key;
+  if (extra?.next_action) err.next_action = extra.next_action;
   return err;
 }
 

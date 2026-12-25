@@ -20,6 +20,8 @@ type CaseRecord = JsonObject & {
   extensions?: {
     depends_on?: string[];
     category?: string;
+    anchor_node_id?: string;
+    case_key?: string;
     [key: string]: unknown;
   };
 };
@@ -27,7 +29,36 @@ type ExistingCaseRow = {
   case_id: string;
   created_at?: string | null;
   archived_at?: string | null;
+  case_key?: string | null;
 };
+
+interface DuplicateCaseKeyError extends Error {
+  code: string;
+  existing_case_id: string;
+  case_key: string;
+}
+
+function makeDuplicateCaseKeyError(caseKey: string, existingCaseId: string, conflictingCaseId: string): DuplicateCaseKeyError {
+  const err = new Error(
+    `重复业务用例键（${caseKey}）：项目内已存在用例 ${existingCaseId}，不能重复新建 ${conflictingCaseId}；请复用或通过 update:${existingCaseId} 原地升级`,
+  ) as DuplicateCaseKeyError;
+  err.code = 'DUPLICATE_CASE_KEY';
+  err.existing_case_id = existingCaseId;
+  err.case_key = caseKey;
+  return err;
+}
+
+function readCaseAnchorNodeId(item: CaseRecord): string {
+  const raw = item.extensions?.anchor_node_id ?? item.anchor_node_id;
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+function readCaseKey(item: CaseRecord): string | null {
+  const raw = item.extensions?.case_key ?? item.case_key;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed || null;
+}
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -182,28 +213,55 @@ function fromFolder(folder: string): { cases: CaseRecord[]; ids: string[] } {
 }
 
 function caseIndex(connection: DatabaseSync, projectId: string, items: ReadonlyArray<CaseRecord>, seen: Set<string>, stamp: string): void {
+  const activeKeyOwners = new Map<string, string>();
+  for (const item of items) {
+    if (item.lifecycle !== 'active') continue;
+    const key = readCaseKey(item);
+    if (!key) continue;
+    const priorOwner = activeKeyOwners.get(key);
+    if (priorOwner && priorOwner !== item.id) {
+      throw makeDuplicateCaseKeyError(key, priorOwner, item.id);
+    }
+    activeKeyOwners.set(key, item.id);
+  }
   const previous = connection.prepare('SELECT * FROM cases WHERE project_id=?').all(projectId) as unknown as ExistingCaseRow[];
   const known = new Map<string, ExistingCaseRow>(previous.map((entry) => [entry.case_id, entry]));
+  // Delete removed rows before upserting so key handoffs to a replacement case_id never trip the partial unique index.
+  const remove = connection.prepare('DELETE FROM cases WHERE project_id=? AND case_id=?');
+  for (const id of known.keys()) {
+    if (!seen.has(id)) remove.run(projectId, id);
+  }
+  // Clear case_key on kept rows whose key is changing or being handed off so swaps within one replaceCases call stay atomic.
+  const clearKey = connection.prepare('UPDATE cases SET case_key=NULL WHERE project_id=? AND case_id=?');
+  for (const item of items) {
+    const existing = known.get(item.id);
+    if (!existing || !existing.case_key) continue;
+    const nextKey = item.lifecycle === 'active' ? readCaseKey(item) : null;
+    if (existing.case_key !== nextKey) {
+      clearKey.run(projectId, item.id);
+    }
+  }
   const write = connection.prepare(`INSERT INTO cases (project_id,case_id,kind,title,module,priority,category,revision,
-    lifecycle,replayable,depends_on,created_at,archived_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+    lifecycle,replayable,depends_on,anchor_node_id,case_key,created_at,archived_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(project_id,case_id) DO UPDATE SET kind=excluded.kind,title=excluded.title,module=excluded.module,
       priority=excluded.priority,category=excluded.category,revision=excluded.revision,lifecycle=excluded.lifecycle,
-      replayable=excluded.replayable,depends_on=excluded.depends_on,archived_at=excluded.archived_at
+      replayable=excluded.replayable,depends_on=excluded.depends_on,anchor_node_id=excluded.anchor_node_id,
+      case_key=excluded.case_key,archived_at=excluded.archived_at
     WHERE cases.kind IS NOT excluded.kind OR cases.title IS NOT excluded.title OR cases.module IS NOT excluded.module
       OR cases.priority IS NOT excluded.priority OR cases.category IS NOT excluded.category
       OR cases.revision IS NOT excluded.revision OR cases.lifecycle IS NOT excluded.lifecycle
       OR cases.replayable IS NOT excluded.replayable OR cases.depends_on IS NOT excluded.depends_on
+      OR cases.anchor_node_id IS NOT excluded.anchor_node_id OR cases.case_key IS NOT excluded.case_key
       OR cases.archived_at IS NOT excluded.archived_at`);
   for (const item of items) {
     const existing = known.get(item.id);
     const archivedAt = item.lifecycle === 'active' ? null : existing?.archived_at || stamp;
     const dependencies = (item.extensions?.depends_on ?? []).map((id) => JSON.stringify(id)).join(', ');
+    const anchorNodeId = readCaseAnchorNodeId(item);
+    const caseKey = readCaseKey(item);
     write.run(projectId, item.id, item.kind, item.title, item.module, item.priority, item.extensions?.category ?? '',
-      item.revision, item.lifecycle, Number(is_replayable(item)), `[${dependencies}]`, existing?.created_at ?? stamp, archivedAt);
-  }
-  const remove = connection.prepare('DELETE FROM cases WHERE project_id=? AND case_id=?');
-  for (const id of known.keys()) {
-    if (!seen.has(id)) remove.run(projectId, id);
+      item.revision, item.lifecycle, Number(is_replayable(item)), `[${dependencies}]`, anchorNodeId, caseKey,
+      existing?.created_at ?? stamp, archivedAt);
   }
 }
 

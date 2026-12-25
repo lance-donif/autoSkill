@@ -4,6 +4,7 @@ import { dirname } from 'node:path';
 import * as builder from './builder.mts';
 import * as candidatePublication from './candidate-publication.mts';
 import * as caseDocument from './case-document.mts';
+import { computeCaseKey, isPositiveLoginFlow, resolveAnchorNodeId } from './case-key.mts';
 import { crudProfile } from './control-playbooks.mts';
 import * as database from './database.mts';
 import { isRecord } from './files.mts';
@@ -19,6 +20,7 @@ import {
   buildFormalDesignBinding,
   getDesignPlan,
   getLifecycle,
+  shouldBlockScopeAutoFreeze,
   validateDesignBinding,
 } from './testing/index.mts';
 import {
@@ -474,7 +476,7 @@ function enforceFormalCaseDesignGate(
     root: string;
   },
 ): void {
-  if (payload.as_login) return;
+  if (payload.as_login || isPositiveLoginFlow(payload, c)) return;
   if (String(payload.mode || '').trim().toLowerCase() === 'explore' || payload.from_explore === true) {
     assertNoExploratoryPackaging({ mode: 'explore', asLogin: false, hasStartBinding: false });
   }
@@ -485,9 +487,12 @@ function enforceFormalCaseDesignGate(
 
   if (!frozen) {
     if (current?.extensions?.design_binding?.design_hash) return;
+    const scopeBlocked = shouldBlockScopeAutoFreeze(projectId, taskSessionId || hostSessionId || 'default', root);
     throw makeCodedError(
       'DESIGN_NOT_FROZEN',
-      '禁止在未绑定冻结测试设计的情况下提交正式业务用例：请先通过 design.append + design.review(freeze:true)、plan write 或 scope.set 冻结测试设计并绑定 case_id 后再提交。',
+      scopeBlocked
+        ? '禁止在未绑定冻结测试设计的情况下提交正式业务用例：当前项目已有盘点或处于全覆盖模式，请通过 design.append（如需覆盖或精简可传 replace:true 或 remove_case_ids）+ design.review(freeze:true) 冻结测试设计并绑定 case_id 后再提交。'
+        : '禁止在未绑定冻结测试设计的情况下提交正式业务用例：请先通过 design.append + design.review(freeze:true)、plan write 或 scope.set 冻结测试设计并绑定 case_id 后再提交。',
     );
   }
 
@@ -780,7 +785,7 @@ export async function buildCandidateCase(
   });
   if (kind === 'ui') {
     maybeSynthesizeUiCaseProse(projectId, payload, c, root);
-    if (payload.as_login && c.module === '未分组') c.module = '登录';
+    if ((payload.as_login || isPositiveLoginFlow(payload, c)) && (!c.module || c.module === '未分组')) c.module = '登录';
     const missing = caseDocument.missingFunctionalFields(c) as string[];
     if (missing.length) throw new Error(`请补齐功能用例字段 ${missing.join('、')} 后重试，不能用自动化指令或占位文字代替`);
   }
@@ -797,8 +802,26 @@ export async function buildCandidateCase(
     }
   }
   if (current) checkOracleSafety(current, c, { updateExpected: Boolean(updateExpected || autoReuseLogin) });
+  const anchorNodeId = resolveAnchorNodeId(projectId, payload, c, root);
+  if (anchorNodeId) c.extensions.anchor_node_id = anchorNodeId;
+  const caseKey = computeCaseKey(payload, c, { anchorNodeId });
+  if (caseKey) c.extensions.case_key = caseKey;
   // Plaintext credentials allowed directly per AGENTS.md rule #4.
   return [c, current, planFolderPath, designNote, autoAllocated];
+}
+
+function canonicalizeStepForFingerprint(step: unknown): unknown {
+  if (!isRecord(step)) return step;
+  const out: JsonRecord = {};
+  for (const key of Object.keys(step).sort()) {
+    if (key === 'name' || key === 'display_name' || key === 'timeout_seconds' || key === 'timeout_ms' || key === 'oracle') continue;
+    const val = step[key];
+    if (key === 'mode' && val === 'eventually') continue;
+    if (key === 'locators' && Array.isArray(val) && val.length === 0) continue;
+    if (val === undefined) continue;
+    out[key] = val;
+  }
+  return out;
 }
 
 export function automationFingerprint(caseObj: unknown): string {
@@ -810,8 +833,8 @@ export function automationFingerprint(caseObj: unknown): string {
     return JSON.stringify({
       kind: 'ui',
       start_url: String(auto.start_url || '').trim(),
-      actions: Array.isArray(auto.actions) ? auto.actions : [],
-      assertions: Array.isArray(auto.assertions) ? auto.assertions : [],
+      actions: Array.isArray(auto.actions) ? auto.actions.map(canonicalizeStepForFingerprint) : [],
+      assertions: Array.isArray(auto.assertions) ? auto.assertions.map(canonicalizeStepForFingerprint) : [],
     });
   }
   if (rec.kind === 'api') {

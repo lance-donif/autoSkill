@@ -1,6 +1,15 @@
 // Verification/publication orchestration, submit API, replay lookup, and pending verification.
 import { textOrEmpty } from './core/text.mts';
 import * as candidatePublication from './candidate-publication.mts';
+import {
+  POSITIVE_API_LOGIN_KEY,
+  POSITIVE_UI_LOGIN_KEY,
+  computeCaseKey,
+  extractRuntimeBatchTitleSuffix,
+  findExistingCaseByKey,
+  hasRuntimeBatchTitleSuffix,
+  isPositiveLoginFlow,
+} from './case-key.mts';
 import { hexId, isRecord, sha256, stableJson } from './files.mts';
 import { withProjectLock } from './locking.mts';
 import { withWorkspace, workspace } from './paths.mts';
@@ -279,6 +288,8 @@ export interface SubmitOptions {
   planCase?: string | null;
   updateCaseId?: string | null;
   updateExpected?: boolean;
+  upsert?: boolean;
+  fromBrowserDraft?: boolean;
   headed?: boolean | null;
   waitSeconds?: number | string | null;
   deferPlanSync?: boolean;
@@ -311,6 +322,8 @@ async function submitKernel(
     planCase = null,
     updateCaseId = null,
     updateExpected = false,
+    upsert = false,
+    fromBrowserDraft = false,
     headed = null,
     waitSeconds = null,
     deferPlanSync = false,
@@ -428,9 +441,10 @@ async function submitKernel(
     let itemPlan = isBatch ? parseOptionalStr(item, 'plan') : (planCase ?? parseOptionalStr(item, 'plan'));
     const itemUpdate = isBatch ? parseOptionalStr(item, 'update') : (updateCaseId ?? parseOptionalStr(item, 'update'));
     const itemUpdateExp = isBatch ? Boolean(item.update_expected) : Boolean(updateExpected || item.update_expected);
+    const itemUpsert = isBatch ? Boolean(item.upsert) : Boolean(upsert || item.upsert);
     if (!itemPlan) itemPlan = inferPlanCaseFromSheet((await ensureLoadedPlan()).sheet, item, usedPlanIds);
     if (itemPlan) usedPlanIds.add(itemPlan);
-    parsedItems.push({ item, title, kind, planCase: itemPlan, updateCaseId: itemUpdate, updateExpected: itemUpdateExp });
+    parsedItems.push({ item, title, kind, planCase: itemPlan, updateCaseId: itemUpdate, updateExpected: itemUpdateExp, upsert: itemUpsert });
   }
   assertLoginPrerequisite(projectId, parsedItems, { root });
   // Build the login case first so business cases in the same batch depend on it whatever order they arrived in.
@@ -438,18 +452,65 @@ async function submitKernel(
 
   const [reservedIds, seenCaseIds, batchActiveIds] = [new Set<string>(), new Set<string>(), new Set<string>()];
   const candidateAuth: CaseAuth = { ...(projects.auth(projectId, root) as CaseAuth) };
+  const initialActiveCases = (projects.cases(projectId, { activeOnly: true, root }) as CaseRecord[])
+    .filter((item) => item?.status !== 'deleted' && item?.active !== false);
+  const initialStagedCases = candidatePublication.projectCandidateCases(projectId, root) as CaseRecord[];
+  const seenCaseKeysInBatch = new Map<string, string>();
+  const reusedItems: Array<{
+    case_id: string;
+    existing_case_id: string;
+    case_key: string;
+    reused: true;
+    reused_login: boolean;
+    is_published: boolean;
+    note: string;
+  }> = [];
   const builtCases: CaseRecord[] = [];
   const entries: CandidateEntry[] = [];
   const planFolders: string[] = [];
   const rawItemsByCaseId = new Map<string, JsonRecord>();
 
   for (const parsed of parsedItems) {
-    const { item, title, kind, planCase: itemPlan, updateCaseId: itemUpdate, updateExpected: itemUpdateExp } = parsed;
+    const { item, title, kind, planCase: itemPlan, updateCaseId: itemUpdate, updateExpected: itemUpdateExp, upsert: itemUpsert } = parsed;
+    const explicitUpdateId = itemUpdate;
+    const authKey = kind === 'api' ? 'api_case' : 'ui_case';
+    const hasActionsInput = Boolean(
+      (Array.isArray(item.actions) && item.actions.length > 0)
+      || (isRecord(item.automation) && Array.isArray((item.automation as JsonRecord).actions) && ((item.automation as JsonRecord).actions as unknown[]).length > 0),
+    );
+    // Fast-path singleton login reuse when caller invokes as_login:true without update/upsert and login already exists with no actions or from browser-reopen draft.
+    if (!explicitUpdateId && !itemUpsert && Boolean(item.as_login) && (!hasActionsInput || fromBrowserDraft)) {
+      const loginKey = kind === 'api' ? POSITIVE_API_LOGIN_KEY : POSITIVE_UI_LOGIN_KEY;
+      const loginHit = findExistingCaseByKey(loginKey, initialActiveCases, initialStagedCases, candidateAuth);
+      if (loginHit) {
+        if (seenCaseKeysInBatch.has(loginKey)) {
+          throw makeCodedError(
+            'DUPLICATE_CASE_KEY',
+            `批量提交中包含重复的正向登录用例（${loginKey}），项目内仅允许保留 1 条正向登录用例`,
+            { existing_case_id: loginHit.caseRecord.id, case_key: loginKey, next_action: { operation: 'case.submit', update: loginHit.caseRecord.id } },
+          );
+        }
+        seenCaseKeysInBatch.set(loginKey, loginHit.caseRecord.id);
+        candidateAuth[authKey] = loginHit.caseRecord.id;
+        batchActiveIds.add(loginHit.caseRecord.id);
+        reusedItems.push({
+          case_id: loginHit.caseRecord.id,
+          existing_case_id: loginHit.caseRecord.id,
+          case_key: loginKey,
+          reused: true,
+          reused_login: true,
+          is_published: loginHit.isPublished,
+          note: `项目已有登录用例（${loginHit.caseRecord.id}），无需重复提交，请直接开始测试业务功能`,
+        });
+        continue;
+      }
+    }
+
     if (itemPlan) await ensureLoadedPlan();
-    const [c, current, planFolderPath, designNote, autoAllocated] = await buildCandidateCase(projectId, item, {
+    let [c, current, planFolderPath, designNote, autoAllocated] = await buildCandidateCase(projectId, item, {
       title,
       kind,
-      updateCaseId: itemUpdate,
+      updateCaseId: explicitUpdateId,
       updateExpected: itemUpdateExp,
       planCase: itemPlan,
       reservedIds: isBatch ? reservedIds : null,
@@ -463,11 +524,97 @@ async function submitKernel(
       taskSessionId,
       root,
     });
+
+    const caseKey = textOrEmpty(c.extensions?.case_key).trim() || computeCaseKey(item, c);
+    if (caseKey) c.extensions.case_key = caseKey;
+    const isPosLogin = caseKey === POSITIVE_UI_LOGIN_KEY || caseKey === POSITIVE_API_LOGIN_KEY || isPositiveLoginFlow(item, c);
+    if (caseKey && seenCaseKeysInBatch.has(caseKey)) {
+      const priorId = seenCaseKeysInBatch.get(caseKey)!;
+      throw makeCodedError(
+        'DUPLICATE_CASE_KEY',
+        `批量提交中包含重复业务用例键（${caseKey}），与本批用例 ${priorId} 冲突；请合并为 1 条用例`,
+        { existing_case_id: priorId, case_key: caseKey, next_action: { operation: 'case.submit', update: priorId } },
+      );
+    }
+
+    const existingHit = !explicitUpdateId && caseKey
+      ? findExistingCaseByKey(caseKey, initialActiveCases, initialStagedCases, candidateAuth)
+      : null;
+    if (existingHit) {
+      const existingCase = existingHit.caseRecord;
+      const incomingFp = automationFingerprint(c);
+      const existingFp = automationFingerprint(existingCase);
+      const equivalent = Boolean(incomingFp && existingFp && incomingFp === existingFp);
+
+      if (itemUpsert) {
+        if (existingHit.isPublished) {
+          if (current?.id !== existingCase.id) {
+            [c, current, planFolderPath, designNote, autoAllocated] = await buildCandidateCase(projectId, {
+              ...item,
+              ...(isPosLogin ? { as_login: true } : {}),
+            }, {
+              title,
+              kind,
+              updateCaseId: existingCase.id,
+              updateExpected: Boolean(itemUpdateExp || isPosLogin),
+              planCase: itemPlan,
+              reservedIds: isBatch ? reservedIds : null,
+              extraActiveIds: isBatch ? batchActiveIds : null,
+              batchAuth: isBatch ? candidateAuth : null,
+              loadedPlan,
+              planMod,
+              planExecMod,
+              runnerMod: runner,
+              hostSessionId,
+              taskSessionId,
+              root,
+            });
+            if (caseKey) c.extensions.case_key = caseKey;
+          }
+        } else {
+          c.id = existingCase.id;
+          autoAllocated = false;
+        }
+      } else if (equivalent || (isPosLogin && Boolean(item.as_login) && fromBrowserDraft)) {
+        seenCaseKeysInBatch.set(caseKey, existingCase.id);
+        if (isPosLogin) candidateAuth[authKey] = existingCase.id;
+        batchActiveIds.add(existingCase.id);
+        reusedItems.push({
+          case_id: existingCase.id,
+          existing_case_id: existingCase.id,
+          case_key: caseKey,
+          reused: true,
+          reused_login: isPosLogin,
+          is_published: existingHit.isPublished,
+          note: isPosLogin
+            ? `项目已有登录用例（${existingCase.id}），无需重复提交，请直接开始测试业务功能`
+            : `项目已有等价用例（${existingCase.id}，case_key=${caseKey}），已直接复用`,
+        });
+        continue;
+      } else {
+        const suffixHint = isPosLogin
+          ? `项目内已存在正向登录用例 ${existingCase.id}（case_key=${caseKey}），禁止重复新建登录用例；若新增了登录后弹窗关闭步骤，请将弹窗规则写入知识库 modal_dismiss 并使用 update:"${existingCase.id}"（或 upsert:true）原地升级`
+          : `项目内已存在同业务键用例 ${existingCase.id}（case_key=${caseKey}），禁止重复新建；请复用或使用 update:"${existingCase.id}"（或 upsert:true）原地升级`;
+        throw makeCodedError('DUPLICATE_CASE_KEY', suffixHint, {
+          existing_case_id: existingCase.id,
+          case_key: caseKey,
+          next_action: { operation: 'case.submit', update: existingCase.id },
+        });
+      }
+    } else if (!explicitUpdateId && !itemUpsert && hasRuntimeBatchTitleSuffix(title)) {
+      const badSuffix = extractRuntimeBatchTitleSuffix(title);
+      throw makeCodedError(
+        'RUNTIME_BATCH_TITLE_FORBIDDEN',
+        `用例标题「${title}」包含运行态批次/日期后缀「${badSuffix}」，禁止把运行轮次拼进用例标题；请去掉后缀并将批次信息写在 tags 或执行批次中`,
+      );
+    }
+
+    if (caseKey) seenCaseKeysInBatch.set(caseKey, c.id);
     if (seenCaseIds.has(c.id)) throw new Error(`批量提交中包含重复的目标用例编号：${c.id}`);
     seenCaseIds.add(c.id);
     batchActiveIds.add(c.id);
     rawItemsByCaseId.set(c.id, item);
-    if (item.as_login) candidateAuth[kind === 'ui' ? 'ui_case' : 'api_case'] = c.id;
+    if (item.as_login || isPosLogin) candidateAuth[authKey] = c.id;
     const itemBinding = isRecord(item.design_binding) ? (item.design_binding as JsonRecord) : null;
     const explicitDesignCase = Boolean(
       itemPlan || item.case_id || item.design_id || itemBinding?.case_id || itemBinding?.design_id,
@@ -482,6 +629,47 @@ async function submitKernel(
       plan_folder_path: planFolderPath,
       design_note: designNote,
     });
+  }
+
+  if (entries.length === 0 && reusedItems.length > 0) {
+    const firstReused = reusedItems[0]!;
+    if (!isBatch) {
+      return {
+        project_id: projectId,
+        case_id: firstReused.case_id,
+        existing_case_id: firstReused.existing_case_id,
+        case_key: firstReused.case_key,
+        reused: true,
+        ...(firstReused.reused_login ? { reused_login: true } : {}),
+        status: 'reused',
+        run_id: null,
+        run_ids: [],
+        published_ids: firstReused.is_published ? [firstReused.case_id] : [],
+        resolved_case_ids: [firstReused.case_id],
+        unpublished: {},
+        note: firstReused.note,
+      };
+    }
+    return {
+      project_id: projectId,
+      case_ids: reusedItems.map((r) => r.case_id),
+      reused: true,
+      ...(reusedItems.some((r) => r.reused_login) ? { reused_login: true } : {}),
+      reused_cases: reusedItems.map((r) => ({
+        case_id: r.case_id,
+        existing_case_id: r.existing_case_id,
+        case_key: r.case_key,
+        reused: true,
+        ...(r.reused_login ? { reused_login: true } : {}),
+      })),
+      status: 'reused',
+      run_id: null,
+      run_ids: [],
+      published_ids: reusedItems.filter((r) => r.is_published).map((r) => r.case_id),
+      resolved_case_ids: reusedItems.map((r) => r.case_id),
+      unpublished: {},
+      note: firstReused.note,
+    };
   }
 
   const preflightWarnings = inspectUiCases(projectId, builtCases, { rawItemsByCaseId, root });
@@ -639,6 +827,15 @@ async function submitKernel(
           ...tail,
         };
     if (preflightWarnings.length) stagedReceipt.warnings = preflightWarnings;
+    if (reusedItems.length) {
+      stagedReceipt.reused_cases = reusedItems.map((r) => ({
+        case_id: r.case_id,
+        existing_case_id: r.existing_case_id,
+        case_key: r.case_key,
+        reused: true,
+        ...(r.reused_login ? { reused_login: true } : {}),
+      }));
+    }
     logInfo('task', isBatch ? 'case.submit_batch' : 'case.submit', {
       project_id: projectId,
       ms: elapsedMs(started),
@@ -650,10 +847,20 @@ async function submitKernel(
     return stagedReceipt;
   }
 
-  return verifyAndPublish(projectId, stagedTask, entries, planFolders, preflightWarnings, {
+  const finalReceipt = await verifyAndPublish(projectId, stagedTask, entries, planFolders, preflightWarnings, {
     isBatch, headed, waitSeconds, deferPlanSync, allowInProcessFallback,
     runner, jobs, planMod, cliMod, started, root,
   });
+  if (reusedItems.length) {
+    finalReceipt.reused_cases = reusedItems.map((r) => ({
+      case_id: r.case_id,
+      existing_case_id: r.existing_case_id,
+      case_key: r.case_key,
+      reused: true,
+      ...(r.reused_login ? { reused_login: true } : {}),
+    }));
+  }
+  return finalReceipt;
 }
 
 /** The result a verification left for one case, or null when no run got as far as that case. */

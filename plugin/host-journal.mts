@@ -202,6 +202,13 @@ export function mergeLifecycleState(saved: unknown, incoming: unknown): Lifecycl
   const merged: LifecycleRecord = { ...base };
   if (patch.project_id) merged.project_id = patch.project_id;
   if (patch.agent_id) merged.agent_id = patch.agent_id;
+  const baseVer = Number(base.design_version);
+  const patchVer = Number(patch.design_version);
+  const isStaleFrozenReplace =
+    patch.replace_frozen_case_ids === true
+    && Number.isFinite(baseVer)
+    && Number.isFinite(patchVer)
+    && patchVer < baseVer;
   for (const field of LIFECYCLE_FIELDS) {
     if (field === 'coverage_mode') {
       if (base.coverage_mode === 'full_coverage' || patch.coverage_mode === 'full_coverage') {
@@ -218,7 +225,17 @@ export function mergeLifecycleState(saved: unknown, incoming: unknown): Lifecycl
       const nextIds = Array.isArray(patch.frozen_case_ids)
         ? patch.frozen_case_ids.filter((item): item is string => typeof item === 'string' && Boolean(item.trim()))
         : [];
+      if (patch.replace_frozen_case_ids === true) {
+        if (!isStaleFrozenReplace) {
+          if (nextIds.length) merged.frozen_case_ids = [...new Set(nextIds)];
+          else Reflect.deleteProperty(merged, 'frozen_case_ids');
+        }
+        continue;
+      }
       if (prevIds.length || nextIds.length) merged.frozen_case_ids = [...new Set([...prevIds, ...nextIds])];
+      continue;
+    }
+    if (isStaleFrozenReplace && (field === 'design_version' || field === 'design_hash')) {
       continue;
     }
     if (patch[field] !== undefined && patch[field] !== null) merged[field] = patch[field];

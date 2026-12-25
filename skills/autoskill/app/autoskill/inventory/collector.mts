@@ -24,6 +24,16 @@ import {
   normalizeRoutePattern,
 } from './deduplicate.mts';
 import { requireProjectId, transitionId as makeTransitionId } from './shared.mts';
+import {
+  NODE_KINDS,
+  findReusableStateNode,
+  isAuthRoutePattern,
+  normalizeEntryActions,
+  normalizeNodeKind,
+  wouldCreateParentCycle,
+  type EntryAction,
+  type NodeKind,
+} from './state-tree.mts';
 
 const INPUT_ROLES = new Set([
   'textbox',
@@ -63,6 +73,9 @@ export interface DiscoveryOptions {
   title?: string;
   module?: string;
   pageId?: string;
+  nodeKind?: string;
+  parentPageId?: string;
+  entryActions?: unknown[];
   activeTab?: unknown;
   businessState?: unknown;
   dialog?: unknown;
@@ -89,6 +102,9 @@ interface ExtractionContext {
   stateCtx: PageStateContext;
   basePageId: string;
   explicitPageId: boolean;
+  nodeKind: NodeKind;
+  parentPageId: string;
+  entryActions: EntryAction[];
 }
 
 interface RawControlIdentity {
@@ -443,7 +459,16 @@ function buildDialogPageRecord(ctx: ExtractionContext, dlgPageId: string, dlgLab
   const { projectId, basePageId, routePattern, sampleUrl, title, moduleName, stamp, stateCtx } = ctx;
   const dlgControls = controls.filter((c) => c.page_id === dlgPageId);
   const pageTitle = dlgLabel && title ? `${title} - ${dlgLabel}` : (dlgLabel || title);
-  const meta: DbRow = { state_kind: 'dialog', dialog_label: dlgLabel, parent_page_id: basePageId };
+  const isDrawer = /抽屉|drawer/i.test(dlgLabel);
+  const nodeKind = isDrawer ? NODE_KINDS.DRAWER : NODE_KINDS.MODAL;
+  const matchedOpen = stateCtx.openDialogs.find((d) => String(d.trigger || d.label || '').trim() === dlgLabel);
+  const triggerSel = textOrEmpty(matchedOpen?.trigger_selector ?? matchedOpen?.selector).trim();
+  const entryActions = normalizeEntryActions(
+    matchedOpen?.entry_actions ?? (triggerSel || dlgLabel
+      ? [{ action: 'click', locator: triggerSel || dlgLabel, display_name: dlgLabel || triggerSel }]
+      : []),
+  );
+  const meta: DbRow = { state_kind: 'dialog', node_kind: nodeKind, dialog_label: dlgLabel, parent_page_id: basePageId };
   if (stateCtx.activeTab) meta.active_tab = stateCtx.activeTab;
   if (stateCtx.businessState) meta.business_state = stateCtx.businessState;
 
@@ -460,6 +485,9 @@ function buildDialogPageRecord(ctx: ExtractionContext, dlgPageId: string, dlgLab
       dialog: dlgLabel,
     }, dlgControls),
     status: 'discovered',
+    node_kind: nodeKind,
+    parent_page_id: basePageId,
+    entry_actions: entryActions,
     first_seen_at: stamp,
     last_seen_at: stamp,
     metadata: meta,
@@ -486,6 +514,9 @@ function buildPageObjects(
       dialog: ctx.stateCtx.explicitDialog,
     }, baseControls),
     status: 'discovered',
+    node_kind: ctx.nodeKind,
+    parent_page_id: ctx.parentPageId,
+    entry_actions: ctx.entryActions,
     first_seen_at: ctx.stamp,
     last_seen_at: ctx.stamp,
     metadata: buildBaseMetadata(ctx.stateCtx, discoveryPayload, baseControls),
@@ -493,6 +524,15 @@ function buildPageObjects(
 
   const pages: DbRow[] = [basePage];
   const transitions: AutoTransition[] = [];
+  if (ctx.parentPageId && ctx.parentPageId !== ctx.basePageId) {
+    const firstAct = ctx.entryActions[0];
+    transitions.push({
+      from_page_id: ctx.parentPageId,
+      to_page_id: ctx.basePageId,
+      action: firstAct?.action || 'navigate',
+      label: firstAct?.display_name || ctx.title || ctx.routePattern,
+    });
+  }
   for (const [dlgPageId, dlgLabel] of dialogInfoMap.entries()) {
     if (dlgPageId === ctx.basePageId) continue;
     pages.push(buildDialogPageRecord(ctx, dlgPageId, dlgLabel, controls));
@@ -535,6 +575,15 @@ export function extractFromDiscovery(
     ...(stateCtx.explicitDialog ? { dialog: stateCtx.explicitDialog } : {}),
   });
 
+  const inferredKind: NodeKind = stateCtx.explicitDialog
+    ? (/抽屉|drawer/i.test(stateCtx.explicitDialog) ? NODE_KINDS.DRAWER : NODE_KINDS.MODAL)
+    : (stateCtx.activeTab
+      ? NODE_KINDS.TAB
+      : (isAuthRoutePattern(routePattern) ? NODE_KINDS.AUTH : NODE_KINDS.PAGE));
+  const nodeKind = normalizeNodeKind(opts.nodeKind ?? discoveryPayload.node_kind, inferredKind);
+  const parentPageId = textOrEmpty(opts.parentPageId ?? discoveryPayload.parent_page_id).trim();
+  const entryActions = normalizeEntryActions(opts.entryActions ?? discoveryPayload.entry_actions);
+
   const ctx: ExtractionContext = {
     projectId: cleanProjectId,
     stamp,
@@ -546,6 +595,9 @@ export function extractFromDiscovery(
     stateCtx,
     basePageId,
     explicitPageId: Boolean(opts.pageId),
+    nodeKind,
+    parentPageId,
+    entryActions,
   };
 
   const rawControls = collectRawControls(discoveryPayload);
@@ -573,21 +625,48 @@ export function extractFromDiscovery(
 }
 
 function upsertPageRow(connection: SqliteConnectionLike, page: DbRow): DbRow | null {
-  const existing = connection.prepare(
-    'SELECT first_seen_at, title, module, metadata FROM inventory_pages WHERE project_id = ? AND page_id = ?',
-  ).get(page.project_id, page.page_id) as DbRow | undefined;
-  const existingMeta = parseInventoryJson(existing?.metadata, {}, `page:${textOrEmpty(page.page_id)}:metadata`) as DbRow;
+  const projectId = textOrEmpty(page.project_id);
+  const nodeKind = normalizeNodeKind(page.node_kind, NODE_KINDS.PAGE);
+  const stateHash = textOrEmpty(page.state_hash);
+  const routePattern = textOrEmpty(page.route_pattern);
+  const rawPageId = textOrEmpty(page.page_id);
+  const existingById = connection.prepare(
+    'SELECT first_seen_at, title, module, metadata, node_kind, parent_page_id, entry_actions_json FROM inventory_pages WHERE project_id = ? AND page_id = ?',
+  ).get(projectId, rawPageId) as DbRow | undefined;
+  const reusedId = !existingById && stateHash
+    ? findReusableStateNode(connection, projectId, routePattern, nodeKind, stateHash)
+    : null;
+  const effectivePageId = reusedId || rawPageId;
+  const existing = reusedId
+    ? (connection.prepare(
+      'SELECT first_seen_at, title, module, metadata, node_kind, parent_page_id, entry_actions_json FROM inventory_pages WHERE project_id = ? AND page_id = ?',
+    ).get(projectId, effectivePageId) as DbRow | undefined)
+    : existingById;
+  const existingMeta = parseInventoryJson(existing?.metadata, {}, `page:${effectivePageId}:metadata`) as DbRow;
   const pageMeta = (page.metadata && typeof page.metadata === 'object' ? page.metadata : {}) as DbRow;
   const mergedMeta = { ...existingMeta, ...pageMeta };
   const firstSeen = existing?.first_seen_at || page.first_seen_at;
   const title = page.title || existing?.title || '';
   const moduleName = page.module || existing?.module || '';
+  const incomingParent = textOrEmpty(page.parent_page_id).trim();
+  const existingParent = textOrEmpty(existing?.parent_page_id).trim();
+  const safeParent = incomingParent && !wouldCreateParentCycle(connection, projectId, effectivePageId, incomingParent)
+    ? incomingParent
+    : existingParent;
+  const incomingActions = normalizeEntryActions(page.entry_actions ?? page.entry_actions_json);
+  const finalActions = incomingActions.length > 0
+    ? incomingActions
+    : normalizeEntryActions(existing?.entry_actions_json);
+  const finalNodeKind = page.node_kind !== undefined
+    ? nodeKind
+    : normalizeNodeKind(existing?.node_kind, nodeKind);
 
   connection.prepare(`
     INSERT INTO inventory_pages (
       project_id, page_id, route_pattern, sample_url, title, module,
-      state_hash, status, first_seen_at, last_seen_at, metadata
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      state_hash, status, node_kind, parent_page_id, entry_actions_json,
+      first_seen_at, last_seen_at, metadata
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(project_id, page_id) DO UPDATE SET
       route_pattern = excluded.route_pattern,
       sample_url = CASE WHEN excluded.sample_url != '' THEN excluded.sample_url ELSE inventory_pages.sample_url END,
@@ -595,24 +674,30 @@ function upsertPageRow(connection: SqliteConnectionLike, page: DbRow): DbRow | n
       module = excluded.module,
       state_hash = excluded.state_hash,
       status = excluded.status,
+      node_kind = excluded.node_kind,
+      parent_page_id = CASE WHEN excluded.parent_page_id != '' THEN excluded.parent_page_id ELSE inventory_pages.parent_page_id END,
+      entry_actions_json = CASE WHEN excluded.entry_actions_json != '[]' THEN excluded.entry_actions_json ELSE inventory_pages.entry_actions_json END,
       last_seen_at = excluded.last_seen_at,
       metadata = excluded.metadata
   `).run(
-    page.project_id,
-    page.page_id,
-    page.route_pattern,
+    projectId,
+    effectivePageId,
+    routePattern,
     page.sample_url,
     title,
     moduleName,
-    page.state_hash,
+    stateHash,
     page.status,
+    finalNodeKind,
+    safeParent,
+    JSON.stringify(finalActions),
     firstSeen,
     page.last_seen_at,
     JSON.stringify(mergedMeta),
   );
   return hydratePage(connection.prepare(
     'SELECT * FROM inventory_pages WHERE project_id = ? AND page_id = ?',
-  ).get(page.project_id, page.page_id) as DbRow | undefined);
+  ).get(projectId, effectivePageId) as DbRow | undefined);
 }
 
 function upsertFeatureRow(connection: SqliteConnectionLike, feature: DbRow): DbRow | null {
@@ -765,6 +850,10 @@ export function ingestDiscovery(projectId: unknown, discoveryPayload: DbRow, opt
         url: typeof payload.url === 'string' ? payload.url : opts.url,
         title: typeof payload.title === 'string' ? payload.title : opts.title,
         module: typeof payload.module === 'string' ? payload.module : opts.module,
+        ...(typeof payload.node_kind === 'string' ? { nodeKind: payload.node_kind } : {}),
+        ...(typeof payload.parent_page_id === 'string' ? { parentPageId: payload.parent_page_id } : {}),
+        ...(Array.isArray(payload.entry_actions) ? { entryActions: payload.entry_actions } : {}),
+        ...(payload.active_tab !== undefined ? { activeTab: payload.active_tab } : {}),
       }
       : opts;
     return {
@@ -799,17 +888,43 @@ function persistDiscovery(
   source: string,
   provenance: string,
 ): { pages: DbRow[]; features: DbRow[]; controls: DbRow[] } {
-  const pages = extracted.pages
-    .map((p) => upsertPageRow(connection, p))
-    .filter((p): p is DbRow => p !== null);
+  const pageIdRemap = new Map<string, string>();
+  const pages: DbRow[] = [];
+  for (const rawPage of extracted.pages) {
+    const requestedId = textOrEmpty(rawPage.page_id);
+    const parentRaw = textOrEmpty(rawPage.parent_page_id);
+    const normalizedPage = parentRaw && pageIdRemap.has(parentRaw)
+      ? { ...rawPage, parent_page_id: pageIdRemap.get(parentRaw) }
+      : rawPage;
+    const saved = upsertPageRow(connection, normalizedPage);
+    if (!saved) continue;
+    const savedId = textOrEmpty(saved.page_id);
+    if (requestedId && savedId && requestedId !== savedId) {
+      pageIdRemap.set(requestedId, savedId);
+    }
+    pages.push(saved);
+  }
+  const remapId = (id: unknown): string => {
+    const raw = textOrEmpty(id);
+    return pageIdRemap.get(raw) ?? raw;
+  };
   const features = extracted.features
-    .map((feat) => upsertFeatureRow(connection, feat))
+    .map((feat) => upsertFeatureRow(connection, { ...feat, page_id: remapId(feat.page_id) }))
     .filter((f): f is DbRow => f !== null);
   const controls = extracted.controls
-    .map((ctrl) => persistControlRow(connection as Parameters<typeof persistControlRow>[0], cleanProjectId, ctrl, stamp))
+    .map((ctrl) => persistControlRow(
+      connection as Parameters<typeof persistControlRow>[0],
+      cleanProjectId,
+      { ...ctrl, page_id: remapId(ctrl.page_id) },
+      stamp,
+    ))
     .filter((c): c is DbRow => c !== null);
   for (const trn of extracted.transitions) {
-    upsertAutoTransition(connection, cleanProjectId, trn, stamp);
+    const fromId = remapId(trn.from_page_id);
+    const toId = remapId(trn.to_page_id);
+    if (fromId && toId && fromId !== toId) {
+      upsertAutoTransition(connection, cleanProjectId, { ...trn, from_page_id: fromId, to_page_id: toId }, stamp);
+    }
   }
   if (opts.pruneRemoved === true) {
     const pageIds = pages.map((p) => textOrEmpty(p.page_id));

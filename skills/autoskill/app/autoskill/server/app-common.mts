@@ -7,6 +7,7 @@ import * as dataPreferences from '../data-preferences.mts';
 import * as database from '../database.mts';
 import * as deletion from '../deletion.mts';
 import { isRecord } from '../files.mts';
+import * as inventoryMod from '../inventory/index.mts';
 import * as knowledgeSync from '../knowledge-sync.mts';
 import * as observedTestIds from '../observed-testids.mts';
 import * as projects from '../projects.mts';
@@ -286,6 +287,10 @@ export function caseView(projectId: string, caseObj: CaseLike): JsonRecord {
   view.replayable = ir.is_replayable(caseObj);
   view.category = caseObj.extensions?.category || '';
   view.sync = caseObj.extensions?.sync ?? null;
+  const anchorNodeId = typeof caseObj.extensions?.anchor_node_id === 'string' ? caseObj.extensions.anchor_node_id.trim() : '';
+  const caseKey = typeof caseObj.extensions?.case_key === 'string' ? caseObj.extensions.case_key.trim() : '';
+  if (anchorNodeId) view.anchor_node_id = anchorNodeId;
+  if (caseKey) view.case_key = caseKey;
 
   const scope = new metrics.Scope([projectId]);
   const [latest, state] = metrics.snapshot(scope, (snap: { connection: { prepare(sql: string): { get(...args: unknown[]): unknown } } }) => {
@@ -329,9 +334,28 @@ export function caseView(projectId: string, caseObj: CaseLike): JsonRecord {
       const kind = isCheck ? 'check' : (['goto', 'reload', 'tab_new', 'tab_switch', 'tab_close', 'tab_sync'].includes(action) ? 'nav' : 'action');
       const label = isCheck ? '断言' : (actionNames[action] || action || '操作');
       const detail = !isCheck && text.startsWith(`${label} `) ? text.slice(label.length + 1) : text;
-      return { text, check: isCheck, kind, label, detail, locators: ir.locators(s).map((loc: unknown) => ir.describe_locator(loc)) };
+      const displayName = typeof s.display_name === 'string' && s.display_name.trim() ? s.display_name.trim() : '';
+      return {
+        text,
+        check: isCheck,
+        kind,
+        label,
+        detail,
+        ...(displayName ? { display_name: displayName } : {}),
+        locators: ir.locators(s).map((loc: unknown) => ir.describe_locator(loc)),
+      };
     });
     view.steps = stepView(automation);
+    if (anchorNodeId) {
+      try {
+        const chain = inventoryMod.collectAncestorEntryChain(projectId, anchorNodeId);
+        if (chain.nodes.length) {
+          view.shared_path_nodes = chain.nodes;
+        }
+      } catch {
+        // Non-fatal: legacy or detached anchor_node_id falls back gracefully.
+      }
+    }
     // Setup stages (a shared navigation path, a data chain) replay first; the detail drawer lists them before the case's own steps.
     view.setup_cases = (Array.isArray(automation.setup_cases) ? automation.setup_cases : []).filter(asRecord).map((stage) => {
       const stageCaseId = typeof stage.case_id === 'string' ? stage.case_id : '';

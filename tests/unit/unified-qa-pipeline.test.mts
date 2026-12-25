@@ -115,14 +115,55 @@ void describe('Unified Risk Profile + Branch Quota + Red-Team QA Depth Audit Pip
     assert.ok(codes.has('missing_disabled_state_check'));
     assert.ok(codes.has('missing_dialog_negative_branch'));
 
-    // Atomic explosion should be flagged
+    // Atomic explosion emits a non-blocking warning instead of a hard freeze blocker
     const explodedCases = Array.from({ length: 15 }, (_, idx) => ({
       case_id: `TC-EXP-${idx}`,
       start_url: '/web/formPage.html',
       title: `单字段原子用例 ${idx} 非法禁用`,
     }));
     const exploded = evaluateBranchQuota({ inventory, strict: true, cases: explodedCases });
-    assert.ok(exploded.issues.some((i) => i.code === 'atomic_case_explosion'));
+    const explosionIssue = exploded.issues.find((i) => i.code === 'atomic_case_explosion');
+    assert.ok(explosionIssue, 'low-complexity page with 15 cases should still emit atomic_case_explosion warning');
+    assert.equal(explosionIssue.severity, 'warning');
+    assert.equal(
+      exploded.issues.some((i) => i.code === 'atomic_case_explosion' && i.severity === 'error'),
+      false,
+    );
+
+    // Rich single-route CRUD SPA (15 active controls, 17 cases) must not trigger atomic_case_explosion
+    const richSpaInventory = {
+      pages: [
+        {
+          page_id: 'p-agents',
+          route_pattern: '/agents',
+          metadata: {
+            interaction_profile: 'form_workflow',
+            risk_profile: { risk_tags: ['has_constrained_input'] },
+          },
+        },
+      ],
+      controls: Array.from({ length: 15 }, (_, idx) => ({
+        control_id: `ctrl-${idx}`,
+        page_id: 'p-agents',
+        feature_id: `F-AGENT-${idx % 5}`,
+        control_kind: idx % 3 === 0 ? 'input' : 'button',
+        label: `控件${idx}`,
+        in_global_nav: false,
+      })),
+    };
+    const richSpaCases = Array.from({ length: 17 }, (_, idx) => ({
+      case_id: `TC-AG-${idx}`,
+      start_url: '/agents',
+      feature_id: `F-AGENT-${idx % 5}`,
+      title: idx % 2 === 0 ? `智能体CRUD主流程 ${idx}` : `智能体校验拦截负例 ${idx}`,
+    }));
+    const richQuota = evaluateBranchQuota({
+      inventory: richSpaInventory,
+      strict: true,
+      cases: richSpaCases,
+    });
+    assert.equal(richQuota.issues.some((i) => i.code === 'atomic_case_explosion'), false);
+    assert.equal(richQuota.passed, true);
 
     // Balanced human-granularity plan passes validateDesign
     const balanced = validateDesign([], {

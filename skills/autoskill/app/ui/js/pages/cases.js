@@ -9,6 +9,9 @@ import { Glyph, NativeRegion } from '../ui-components.js';
 import { EIGHT_METRICS, readMetricDetail } from '../coverage-metrics.js';
 
 const selected = new Map(); // "project/case" -> {project_id, case_id}
+const sidebarModeByProject = new Map(); // projectId -> 'folders' | 'execution'
+const execNodeSelection = new Map(); // projectId -> node_id | '__all__'
+const ALL_EXEC_NODES = '__all__';
 let kind = '';
 let query = '';
 let deletionErrors = [];
@@ -162,6 +165,7 @@ export async function readView({ isCurrent }) {
   if (isCurrent() && [...selected.values()].some((item) => item.workspace_identity !== data.workspace_identity)) {
     selected.clear();
     folderSelection.clear();
+    execNodeSelection.clear();
   }
   const candidates = Array.isArray(data.candidates) ? data.candidates : [];
   const candProjIds = new Set(candidates.map((item) => item.project_id));
@@ -273,8 +277,9 @@ function handleSettingsEntry(settings) {
 }
 
 export class View extends Component {
-  state = { trees: this.props.initialTrees || new Map(), query, kind };
+  state = { trees: this.props.initialTrees || new Map(), execTrees: new Map(), query, kind };
   requests = new Map();
+  execRequests = new Map();
 
   componentDidMount() { this.updateWorkspace(null); }
   componentDidUpdate(previous) { this.updateWorkspace(previous); }
@@ -283,14 +288,17 @@ export class View extends Component {
   abortPendingRequests() {
     for (const request of this.requests.values()) request.abort();
     this.requests.clear();
+    for (const request of this.execRequests.values()) request.abort();
+    this.execRequests.clear();
   }
 
   syncProjectTrees(projects, initialTrees) {
     this.abortPendingRequests();
     const nextTrees = initialTrees ? new Map(initialTrees) : new Map();
-    this.setState({ trees: nextTrees });
+    this.setState({ trees: nextTrees, execTrees: new Map() });
     for (const project of projects) {
       if (!nextTrees.has(project.id)) void this.loadTree(project);
+      if (sidebarModeByProject.get(project.id) === 'execution') void this.loadExecutionTree(project);
     }
   }
 
@@ -318,6 +326,27 @@ export class View extends Component {
     this.setState(({ trees }) => ({ trees: new Map(trees).set(project.id, result) }));
   }
 
+  async loadExecutionTree(project) {
+    this.execRequests ||= new Map();
+    this.execRequests.get(project.id)?.abort();
+    const request = new AbortController();
+    this.execRequests.set(project.id, request);
+    let result;
+    try { result = { data: await api(`/projects/${encodeURIComponent(project.id)}/execution-tree`, { signal: request.signal }) }; }
+    catch (error) { result = { error }; }
+    if (request.signal.aborted) return;
+    this.execRequests.delete(project.id);
+    this.setState(({ execTrees }) => ({ execTrees: new Map(execTrees || []).set(project.id, result) }));
+  }
+
+  setSidebarMode = (project, mode) => {
+    sidebarModeByProject.set(project.id, mode);
+    if (mode === 'execution' && !this.state.execTrees?.get(project.id)?.data) {
+      void this.loadExecutionTree(project);
+    }
+    this.forceUpdate();
+  };
+
   setQuery = (value) => {
     query = value;
     this.setState({ query: value });
@@ -330,16 +359,29 @@ export class View extends Component {
 
   updateSelection = () => this.forceUpdate();
 
-  render({ data, projects, byProject, coverageByProject, hasProjects, candidateTotal = 0 }, { trees, query: typed, kind: current }) {
+  render({ data, projects, byProject, coverageByProject, hasProjects, candidateTotal = 0 }, { trees, execTrees, query: typed, kind: current }) {
     const search = searchText(typed);
     const visibleKeys = new Set();
     const cards = projects.map((project) => {
       const result = trees.get(project.id);
       const tree = result?.data;
+      const sidebarMode = sidebarModeByProject.get(project.id) || 'folders';
+      const execResult = execTrees?.get(project.id);
+      const execTree = execResult?.data;
       const folderId = folderSelection.get(project.id) ?? ALL_FOLDERS;
+      const execNodeId = execNodeSelection.get(project.id) ?? ALL_EXEC_NODES;
+      const allowedExecCases = sidebarMode === 'execution' && execNodeId !== ALL_EXEC_NODES
+        ? collectExecutionNodeCaseIds(execTree?.tree || [], execNodeId)
+        : null;
       const allItems = byProject.get(project.id) || [];
       const candidateCount = allItems.filter((item) => item.is_candidate).length;
-      const items = allItems.filter((item) => matchesCaseFilter(item, tree, folderId, current, search));
+      const items = allItems.filter((item) => {
+        if (sidebarMode === 'execution') {
+          if (allowedExecCases && !allowedExecCases.has(item.case_id)) return false;
+          return matchesCaseFilter(item, tree, ALL_FOLDERS, current, search);
+        }
+        return matchesCaseFilter(item, tree, folderId, current, search);
+      });
       for (const item of items) visibleKeys.add(selKey(item));
       return v(ProjectCard, {
         key: project.id,
@@ -349,6 +391,12 @@ export class View extends Component {
         coverage: coverageByProject?.get(project.id) || null,
         result,
         folderId,
+        sidebarMode,
+        execResult,
+        execNodeId,
+        setSidebarMode: (mode) => this.setSidebarMode(project, mode),
+        retryExecTree: () => this.loadExecutionTree(project),
+        chooseExecNode: (nodeId) => { execNodeSelection.set(project.id, nodeId); this.forceUpdate(); },
         update: this.updateSelection,
         retry: () => this.loadTree(project),
         choose: (id) => { folderSelection.set(project.id, id); this.forceUpdate(); },
@@ -591,22 +639,100 @@ function buildEvidenceIndex(coverage) {
   return map;
 }
 
-function ProjectCard({ project, items, candidateCount, coverage, result, folderId, update, retry, choose }) {
+function collectSubtreeCases(node, out) {
+  if (!node) return;
+  for (const leaf of node.cases || []) {
+    if (leaf?.case_id) out.add(leaf.case_id);
+  }
+  for (const child of node.children || []) {
+    collectSubtreeCases(child, out);
+  }
+}
+
+function collectExecutionNodeCaseIds(nodes, targetNodeId) {
+  const out = new Set();
+  const find = (list) => {
+    for (const node of list || []) {
+      if (node.node_id === targetNodeId) {
+        collectSubtreeCases(node, out);
+        return true;
+      }
+      if (find(node.children)) return true;
+    }
+    return false;
+  };
+  find(nodes);
+  return out;
+}
+
+function ExecutionTree({ project, data, selectedId, choose }) {
+  const nodes = Array.isArray(data?.tree) ? data.tree : [];
+  const totalCases = data?.summary?.total_cases ?? 0;
+  const renderNode = (node, depth) => [
+    v('div', { key: node.node_id, class: 'folder-row', style: `padding-inline-start:${Math.min(depth, 6) * 12}px` },
+      v('button', {
+        class: `folder-item${selectedId === node.node_id ? ' selected' : ''}`,
+        type: 'button',
+        'data-exec-node-id': node.node_id,
+        'aria-pressed': String(selectedId === node.node_id),
+        title: `${node.label}${node.route_pattern ? ` (${node.route_pattern})` : ''}`,
+        onClick: () => choose(node.node_id),
+      },
+      v('span', { class: 'tag', style: 'font-size:10px;padding:1px 4px' }, node.node_kind || 'page'),
+      v('span', { class: 'grow ellipsis' }, node.label || node.node_id),
+      v('span', { class: 'sub num', title: `被 ${node.reused_by_count} 条下游用例复用` }, `共用 · ${node.reused_by_count}`))),
+    ...(node.children || []).flatMap((child) => renderNode(child, depth + 1)),
+  ];
+  return v('nav', { class: 'folder-tree', 'aria-label': `${project.name}执行路径树` },
+    v('div', { class: 'folder-row' },
+      v('button', {
+        class: `folder-item${selectedId === ALL_EXEC_NODES ? ' selected' : ''}`,
+        type: 'button',
+        'aria-pressed': String(selectedId === ALL_EXEC_NODES),
+        onClick: () => choose(ALL_EXEC_NODES),
+      }, v(Glyph, { name: 'list' }), v('span', { class: 'grow ellipsis' }, '全部路径'), v('span', { class: 'sub num' }, totalCases))),
+    nodes.length > 0
+      ? nodes.flatMap((node) => renderNode(node, 0))
+      : v('p', { class: 'sub', style: 'padding:8px' }, '暂无共享路径节点'));
+}
+
+function ProjectCard({ project, items, candidateCount, coverage, result, folderId, sidebarMode = 'folders', execResult, execNodeId = ALL_EXEC_NODES, setSidebarMode, retryExecTree, chooseExecNode, update, retry, choose }) {
   const { error, data: tree } = result || {};
   const missing = project.missing_secrets || [];
   const evidenceByCase = buildEvidenceIndex(coverage);
+  const modeSwitcher = setSidebarMode && v('div', { class: 'row', style: 'gap:4px;padding:8px 8px 4px;border-bottom:1px solid var(--line)' },
+    v('button', {
+      class: `btn sm${sidebarMode === 'folders' ? ' primary' : ''}`,
+      type: 'button',
+      'aria-pressed': String(sidebarMode === 'folders'),
+      onClick: () => setSidebarMode('folders'),
+    }, '业务目录'),
+    v('button', {
+      class: `btn sm${sidebarMode === 'execution' ? ' primary' : ''}`,
+      type: 'button',
+      'aria-pressed': String(sidebarMode === 'execution'),
+      onClick: () => setSidebarMode('execution'),
+    }, '执行树'));
+  const sidebarBody = sidebarMode === 'execution'
+    ? (execResult?.data
+      ? v(ExecutionTree, { project, data: execResult.data, selectedId: execNodeId, choose: chooseExecNode })
+      : (execResult?.error
+        ? v('div', { class: 'folder-tree' }, v('p', { class: 'sub' }, `执行树加载失败：${execResult.error.message}`),
+          v('button', { class: 'btn sm', onClick: retryExecTree }, '重试'))
+        : v('div', { class: 'folder-tree' }, v('p', { class: 'sub', role: 'status' }, '正在加载执行树…'))))
+    : (tree ? v(FolderTree, { project, tree, selectedId: folderId, choose })
+      : !error && v('div', { class: 'folder-tree' }, v('p', { class: 'sub', role: 'status' }, '正在加载文件夹…')));
   return v('section', { class: 'card', 'data-project-card': project.id },
     v(ProjectHeader, { project, candidateCount }),
     v(ProjectCoverageStrip, { project, coverage }),
     missing.length > 0 && v('div', { class: 'card-body', style: 'padding-bottom:0' },
       v('div', { class: 'banner' }, v(Glyph, { name: 'lock' }), v('span', null, `缺少凭据 ${missing.join('、')}：依赖它的用例会被阻塞。`),
         v('button', { class: 'btn sm', onClick: () => projectSettings(project.id) }, '去填写'))),
-    error && v('div', { class: 'card-body' }, v('div', { class: 'banner bad', role: 'alert' }, v(Glyph, { name: 'warn' }),
+    error && sidebarMode === 'folders' && v('div', { class: 'card-body' }, v('div', { class: 'banner bad', role: 'alert' }, v(Glyph, { name: 'warn' }),
       `文件夹加载失败：${error.message}`, v('button', { class: 'btn sm', onClick: retry }, '重试文件夹'))),
-    v('div', { class: error ? '' : 'project-folders' },
-      tree ? v(FolderTree, { project, tree, selectedId: folderId, choose })
-        : !error && v('div', { class: 'folder-tree' }, v('p', { class: 'sub', role: 'status' }, '正在加载文件夹…')),
-      v('div', { class: 'folder-content' }, !error && (tree || folderId === ALL_FOLDERS) &&
+    v('div', { class: error && sidebarMode === 'folders' ? '' : 'project-folders' },
+      v('div', { class: 'sidebar-pane', style: 'display:flex;flex-direction:column;min-width:0' }, modeSwitcher, sidebarBody),
+      v('div', { class: 'folder-content' }, sidebarMode === 'folders' && !error && (tree || folderId === ALL_FOLDERS) &&
         v(ProjectFolderTools, { project, tree, folderId, count: items.length }),
       v('div', { class: 'table-scroll', role: 'region', tabIndex: 0, 'aria-label': `${project.name}用例表格` },
         v(ProjectTable, { project, items, evidenceByCase, tree, update })))));
@@ -809,17 +935,19 @@ function targetName(locators) {
 function stepBody(step, label, body) {
   const text = String(body ?? '');
   const where = step.locators?.[0];
+  const explicitName = typeof step.display_name === 'string' ? step.display_name.trim() : '';
   const at = where ? text.indexOf(where) : -1;
-  if (at < 0) return text;
+  if (at < 0) return explicitName && !text ? `「${explicitName}」` : (text || where || explicitName);
   let before = text.slice(0, at).trimEnd();
   let after = text.slice(at + where.length).trimStart();
   if (after.startsWith('明细累加等于汇总 ')) after = '明细累加等于汇总';
-  const name = targetName(step.locators);
+  const name = explicitName || targetName(step.locators);
   if (name) return `${before}「${name}」${after}`;
   if (before.endsWith('（') && after.startsWith('）')) [before, after] = [before.slice(0, -1), after.slice(1)];
   if (before === '在') before = '';
   const rest = `${before} ${after.replace(/^的/, '')}`.trim();
-  return rest.startsWith(label) ? rest.slice(label.length).trimStart() : rest;
+  const normalized = rest.startsWith(label) ? rest.slice(label.length).trimStart() : rest;
+  return normalized || where || text;
 }
 
 function candidateDrawerBanner(item) {
@@ -841,6 +969,32 @@ const openItem = (url) => h('li', {}, h('span', { class: 'step-text' }, h('span'
 function uiStepGroups(projectId, item) {
   const groups = [];
   let count = 0;
+  const sharedNodes = Array.isArray(item.shared_path_nodes) ? item.shared_path_nodes : [];
+  if (sharedNodes.length) {
+    const sharedChildren = [];
+    for (const node of sharedNodes) {
+      const actions = Array.isArray(node?.entry_actions) ? node.entry_actions : [];
+      if (actions.length) {
+        for (const act of actions) {
+          const text = act.display_name || act.locator || act.action || '';
+          const actLabel = act.action === 'goto' ? '打开' : (act.action === 'click' ? '点击' : (act.action || '步骤'));
+          sharedChildren.push(h('li', {}, h('span', { class: 'step-text' },
+            h('span', { class: `tag ${act.action === 'goto' ? 'nav' : 'action'}` }, actLabel),
+            ' ', text,
+            h('span', { class: 'sub' }, ` · ${node.label || node.node_id}`))));
+        }
+      } else {
+        sharedChildren.push(h('li', {}, h('span', { class: 'step-text' },
+          h('span', { class: 'tag nav' }, node.node_kind || 'page'),
+          ' ', node.label || node.route_pattern || node.node_id)));
+      }
+    }
+    if (sharedChildren.length) {
+      groups.push(h('div', { class: 'sub' }, `共用路径（节点链 · ${sharedNodes.length} 个共享节点）`),
+        h('ol', { class: 'steps', style: `counter-reset:step ${count}` }, sharedChildren));
+      count += sharedChildren.length;
+    }
+  }
   for (const stage of Array.isArray(item.setup_cases) ? item.setup_cases : []) {
     const id = String(stage?.case_id || '');
     const title = stage?.title || caseTitles.get(`${projectId}/${id}`) || '';
@@ -850,7 +1004,7 @@ function uiStepGroups(projectId, item) {
     count += children.length;
   }
   const own = [!groups.length && openItem(resolveStartUrl(projectId, item.start_url)), ...stepItems(item.steps || [])].filter(Boolean);
-  if (groups.length) groups.push(h('div', { class: 'sub' }, '本条步骤'));
+  if (groups.length) groups.push(h('div', { class: 'sub' }, sharedNodes.length ? '独立操作（本条叶子）' : '本条步骤'));
   groups.push(h('ol', { class: 'steps', style: `counter-reset:step ${count}` }, own));
   return groups;
 }

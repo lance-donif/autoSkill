@@ -24,11 +24,12 @@ import * as ir from '../replay/ir.mts';
 import * as sessions from '../sessions.mts';
 import { parseInventoryJson } from './catalog.mts';
 import { ingestDiscovery } from './collector.mts';
-import { canonicalizeFeatureId, normalizeRoutePattern } from './deduplicate.mts';
+import { canonicalizeFeatureId, canonicalizePageId, normalizeRoutePattern } from './deduplicate.mts';
 import { analyzeHtmlAst } from './html-ast-analyzer.mts';
 import type { HtmlAstAnalysis } from './html-ast-analyzer.mts';
 import { derivePageRiskProfile, summarizeBatchRiskProfiles } from './risk-profile.mts';
 import type { PageRiskProfile } from './risk-profile.mts';
+import { NODE_KINDS, isAuthRoutePattern, type EntryAction, type NodeKind } from './state-tree.mts';
 
 type DbRow = Record<string, unknown>;
 
@@ -193,10 +194,20 @@ interface RawDiscoveryPayload {
   shadow_roots?: number;
 }
 
+interface ProbedTabEntry {
+  label: string;
+  selector: string;
+  body_text_hash: string;
+}
+
 interface DiscoveryPagePayload {
   url: string;
   title: string;
   module: string;
+  node_kind?: NodeKind;
+  parent_page_id?: string;
+  active_tab?: string;
+  entry_actions?: EntryAction[];
   visible_controls: ScanControlLike[];
   file_inputs: ScanControlLike[];
   tabs_and_menus: ScanControlLike[];
@@ -221,6 +232,7 @@ interface ScanOkResult {
   risk_profile: PageRiskProfile;
   onload_dialogs: OnloadDialogEntry[];
   struct_info: StructInfoResult;
+  probed_tabs?: ProbedTabEntry[];
   discovery_page: DiscoveryPagePayload;
 }
 
@@ -1110,6 +1122,7 @@ async function scanSingleUrl(
     // Bounded read-only probe for safe dialog/tab triggers while aborting all non-GET/HEAD writes.
     const probedDialogControls: ScanControlLike[] = [];
     const probedDialogs: unknown[] = [];
+    const probedTabs: ProbedTabEntry[] = [];
     try {
       const writeBlocker = async (route: { request(): { method(): string }; abort(): Promise<void>; continue(): Promise<void> }): Promise<void> => {
         const method = route.request().method().toUpperCase();
@@ -1123,7 +1136,7 @@ async function scanSingleUrl(
       try {
         const probeResult = await page.evaluate(async () => {
           const doc = (globalThis as unknown as DomWindowLike).document;
-          const dangerRe = /(?:删除|移除|清空|销毁|提交|保存|发布|支付|下单|注销|退出|确认删除|delete|remove|destroy|purge|pay|logout|sign\s*out|submit)/i;
+          const dangerRe = /(?:删除|移除|清空|销毁|提交|保存|发布|上架|下架|启用|停用|禁用|归档|审批|通过|驳回|退款|审核|支付|下单|注销|退出|确认删除|delete|remove|destroy|purge|submit|save|publish|unpublish|shelve|unshelve|archive|approve|reject|refund|pay|logout|sign\s*out)/i;
           const openTriggerRe = /(?:新增|新建|创建|添加|编辑|修改|配置|详情|查看|弹窗|抽屉|筛选|new|add|create|edit|config|detail|view|filter|modal|drawer)/i;
           const modalSel = '[role="dialog"], [aria-modal="true"], dialog[open], .ant-modal, .ant-drawer, .el-dialog, .el-drawer';
           const norm = (s: unknown): string => String(s || '').replace(/\s+/g, ' ').trim().slice(0, 80);
@@ -1143,16 +1156,28 @@ async function scanSingleUrl(
             const label = norm(el.getAttribute('aria-label') || el.textContent || el.getAttribute('title'));
             if (!label || dangerRe.test(label)) return false;
             return role === 'tab' || openTriggerRe.test(label);
-          }).slice(0, 3);
+          }).slice(0, 6);
           const deepControls: Array<Record<string, unknown>> = [];
           const dialogsFound: Array<Record<string, unknown>> = [];
+          const tabsFound: Array<{ label: string; selector: string; body_sample: string }> = [];
+          const seenTabs = new Set<string>();
           for (const trig of candidates) {
+            const role = (trig.getAttribute('role') || '').toLowerCase();
             const trigLabel = norm(trig.getAttribute('aria-label') || trig.textContent || trig.getAttribute('title'));
+            const trigSel = pickSel(trig);
             const before = new Set(doc.querySelectorAll ? Array.from(doc.querySelectorAll(modalSel)) : []);
             try { (trig as unknown as { click?: () => void }).click?.(); } catch { /* ignore */ }
             await new Promise((r) => setTimeout(r, 120));
             const after = doc.querySelectorAll ? Array.from(doc.querySelectorAll(modalSel)) : [];
             const newlyOpened = after.filter((m) => !before.has(m) && (m.getClientRects ? m.getClientRects().length > 0 : true));
+            if (role === 'tab' && newlyOpened.length === 0 && trigLabel && !seenTabs.has(trigLabel)) {
+              seenTabs.add(trigLabel);
+              tabsFound.push({
+                label: trigLabel,
+                selector: trigSel,
+                body_sample: norm(doc.body?.textContent || '').slice(0, 240),
+              });
+            }
             for (const modal of newlyOpened) {
               const fields = modal.querySelectorAll ? Array.from(modal.querySelectorAll('input, select, textarea, button, [role="button"], [role="textbox"], [role="combobox"], [role="checkbox"]')) : [];
               let count = 0;
@@ -1170,20 +1195,35 @@ async function scanSingleUrl(
                 });
                 count += 1;
               }
-              if (count > 0) dialogsFound.push({ trigger: trigLabel, control_count: count });
+              if (count > 0) {
+                dialogsFound.push({
+                  trigger: trigLabel,
+                  trigger_selector: trigSel,
+                  control_count: count,
+                });
+              }
               const closeBtn = modal.querySelector?.('[aria-label*="close" i], [aria-label*="关闭"], .ant-modal-close, .el-dialog__headerbtn, .ant-drawer-close');
               if (closeBtn) {
                 try { (closeBtn as unknown as { click?: () => void }).click?.(); } catch { /* ignore */ }
               }
             }
           }
-          return { deepControls: deepControls.slice(0, 60), dialogsFound };
-        }).catch(() => ({ deepControls: [], dialogsFound: [] }));
+          return { deepControls: deepControls.slice(0, 60), dialogsFound, tabsFound: tabsFound.slice(0, 8) };
+        }).catch(() => ({ deepControls: [], dialogsFound: [], tabsFound: [] }));
         if (Array.isArray(probeResult.deepControls)) {
           probedDialogControls.push(...(probeResult.deepControls as ScanControlLike[]));
         }
         if (Array.isArray(probeResult.dialogsFound)) {
           probedDialogs.push(...probeResult.dialogsFound);
+        }
+        if (Array.isArray(probeResult.tabsFound)) {
+          for (const t of probeResult.tabsFound) {
+            probedTabs.push({
+              label: t.label,
+              selector: t.selector,
+              body_text_hash: t.body_sample ? shortSha256(t.body_sample, 16) : '',
+            });
+          }
         }
       } finally {
         await page.unroute('**/*', writeBlocker).catch(() => { /* ignore */ });
@@ -1273,6 +1313,7 @@ async function scanSingleUrl(
       risk_profile: riskProfile,
       onload_dialogs: onloadDialogs,
       struct_info: structInfo,
+      ...(probedTabs.length ? { probed_tabs: probedTabs } : {}),
       discovery_page: {
         url: landedUrl,
         title,
@@ -1698,7 +1739,9 @@ export async function scanUrlsInBrowser(
         maxPages,
         strategy: 'bfs',
         scopeMode,
+        collapsePagination: true,
       });
+      const pageIdByUrl = new Map<string, string>();
       for (const seed of uniqueTargets) {
         frontier.enqueue({ url: seed, depth: 0 });
       }
@@ -1721,9 +1764,29 @@ export async function scanUrlsInBrowser(
         for (let i = 0; i < batch.length; i += 1) {
           const entry = batch[i]!;
           const res = batchResults[i]!;
+          if (res.ok) {
+            const pageId = canonicalizePageId(res.route, res.module);
+            const parentId = entry.parentUrl ? (pageIdByUrl.get(entry.parentUrl) || '') : '';
+            const nodeKind: NodeKind = isAuthRoutePattern(res.route)
+              ? NODE_KINDS.AUTH
+              : (entry.depth === 0 ? NODE_KINDS.ENTRY : NODE_KINDS.PAGE);
+            const entryActions: EntryAction[] = [{
+              action: 'goto',
+              locator: res.route || res.url,
+              display_name: res.title || res.route || res.url,
+              url: res.url,
+            }];
+            res.discovery_page.node_kind = nodeKind;
+            if (parentId && parentId !== pageId) res.discovery_page.parent_page_id = parentId;
+            res.discovery_page.entry_actions = entryActions;
+            pageIdByUrl.set(entry.url, pageId);
+            pageIdByUrl.set(res.url, pageId);
+          }
           results.push(res);
           frontier.markVisited({
             url: entry.url,
+            trigger: entry.trigger,
+            parentFingerprint: entry.parentFingerprint,
             fingerprint: res.ok && res.body_text_hash !== 'empty' ? res.body_text_hash : '',
           });
           if (res.ok) {
@@ -1780,9 +1843,37 @@ export async function scanUrlsInBrowser(
 
     let ingested: unknown = null;
     if (okResults.length > 0) {
+      const discoveryPages: DiscoveryPagePayload[] = [];
+      for (const r of okResults) {
+        discoveryPages.push(r.discovery_page);
+        if (Array.isArray(r.probed_tabs) && r.probed_tabs.length > 0) {
+          const parentId = canonicalizePageId(r.route, r.module);
+          for (const tab of r.probed_tabs) {
+            discoveryPages.push({
+              url: r.url,
+              title: r.title ? `${r.title} - ${tab.label}` : tab.label,
+              module: r.module,
+              node_kind: NODE_KINDS.TAB,
+              parent_page_id: parentId,
+              active_tab: tab.label,
+              entry_actions: [{
+                action: 'click',
+                locator: tab.selector || tab.label,
+                display_name: tab.label,
+              }],
+              visible_controls: [],
+              file_inputs: [],
+              tabs_and_menus: [],
+              dialogs: [],
+              iframes: [],
+              shadow_roots: 0,
+            });
+          }
+        }
+      }
       ingested = ingestDiscovery(
         cleanPid,
-        { pages: okResults.map((r) => r.discovery_page) },
+        { pages: discoveryPages },
         { source: opts.source || 'dom', module: opts.module || '', root },
       );
       persistScannedPageProfiles(cleanPid, okResults, { root });

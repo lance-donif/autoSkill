@@ -982,6 +982,48 @@ export function getDesignPlan(
   };
 }
 
+export function shouldBlockScopeAutoFreeze(
+  projectId: string,
+  taskId = 'default',
+  root = workspace(),
+): boolean {
+  if (!projectId) return false;
+  try {
+    const lc = getLifecycle(projectId, { taskId: taskId || 'default', session: taskId || 'default', root });
+    if (lc.coverage_mode === 'full_coverage') return true;
+  } catch { /* ignore */ }
+  try {
+    const dbPath = databasePath(root);
+    if (isFile(dbPath)) {
+      const invHit = withConnection((connection) => {
+        const conn = connection as SqliteConnection;
+        const hasPages = conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='inventory_pages'").get();
+        if (hasPages) {
+          const r = conn.prepare('SELECT 1 AS ok FROM inventory_pages WHERE project_id = ? LIMIT 1').get(projectId);
+          if (r) return true;
+        }
+        const hasSrc = conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='inventory_sources'").get();
+        if (hasSrc) {
+          const r = conn.prepare('SELECT 1 AS ok FROM inventory_sources WHERE project_id = ? LIMIT 1').get(projectId);
+          if (r) return true;
+        }
+        return false;
+      }, { root, readOnly: true });
+      if (invHit) return true;
+    }
+  } catch { /* ignore */ }
+  return false;
+}
+
+function toStringIdSet(raw: unknown): Set<string> {
+  if (!Array.isArray(raw)) return new Set();
+  return new Set(
+    raw
+      .map((item) => (typeof item === 'string' ? item.trim() : ''))
+      .filter(Boolean),
+  );
+}
+
 export function appendDesignPlan(
   projectId: unknown,
   payload: unknown = {},
@@ -1006,31 +1048,68 @@ export function appendDesignPlan(
       const prevVersion = toNumericVersion(current.design_version);
       const candidateVersion = prevVersion + 1;
 
-      const fsMerged = mergeFeaturesAndScenarios(current.design, body);
-      const incomingCases = extractIncomingCases(body);
+      const isReplace = body.replace === true || cleanStr(body.mode).toLowerCase() === 'replace';
+      const replaceFeatures = isReplace && Array.isArray(body.features);
+      const replaceScenarios = isReplace && Array.isArray(body.scenarios);
+      const replaceCases = isReplace && Array.isArray(body.cases);
+      const replaceOos = isReplace && Array.isArray(body.out_of_scope);
+      const removeCaseIds = toStringIdSet(body.remove_case_ids);
+      const removeScenarioIds = toStringIdSet(body.remove_scenario_ids);
+
+      const baseForFs: DesignPlan = {
+        ...current.design,
+        ...(replaceFeatures ? { features: [] } : {}),
+        ...(replaceScenarios ? { scenarios: [] } : {}),
+      };
+      const fsMerged = mergeFeaturesAndScenarios(baseForFs, body);
+      const scenariosAfterRemove = removeScenarioIds.size > 0
+        ? fsMerged.scenarios.filter((s) => !removeScenarioIds.has(cleanStr(s.scenario_id ?? s.id)))
+        : fsMerged.scenarios;
+      const removedScenarios = fsMerged.scenarios.length - scenariosAfterRemove.length;
+
+      const incomingCases = replaceCases
+        ? (body.cases as unknown[]).filter(isPlainRecord)
+        : extractIncomingCases(body);
+      const baseCases = replaceCases ? [] : current.design.cases;
+      const baseLineage = replaceCases ? {} : current.design.case_lineage;
       const casesMerged = mergeCasesWithLineage(
-        current.design.cases,
-        current.design.case_lineage,
+        baseCases,
+        baseLineage,
         incomingCases,
         candidateVersion,
       );
+      const casesAfterRemove = removeCaseIds.size > 0
+        ? casesMerged.cases.filter((c) => !removeCaseIds.has(cleanStr(c.case_id ?? c.id)))
+        : casesMerged.cases;
+      const removedCases = casesMerged.cases.length - casesAfterRemove.length;
+      const activeCaseIds = new Set(
+        casesAfterRemove.map((c) => cleanStr(c.case_id ?? c.id)).filter(Boolean),
+      );
+      const nextLineage: Record<string, unknown> = {};
+      for (const [cid, entry] of Object.entries(casesMerged.lineage)) {
+        if (activeCaseIds.has(cid)) nextLineage[cid] = entry;
+      }
+
       const outOfScope = Array.isArray(body.out_of_scope)
-        ? [...current.design.out_of_scope, ...body.out_of_scope]
+        ? (replaceOos ? [...body.out_of_scope] : [...current.design.out_of_scope, ...body.out_of_scope])
         : current.design.out_of_scope;
 
       const nextDesign: DesignPlan = {
         features: fsMerged.features,
-        scenarios: fsMerged.scenarios,
-        cases: casesMerged.cases,
+        scenarios: scenariosAfterRemove,
+        cases: casesAfterRemove,
         out_of_scope: outOfScope,
-        case_lineage: casesMerged.lineage,
+        case_lineage: nextLineage,
       };
       const nextHash = computeCanonicalDesignHash(id, nextDesign);
       const netChanged =
         casesMerged.appended > 0
         || casesMerged.updated > 0
         || fsMerged.addedFeatures > 0
-        || fsMerged.addedScenarios > 0;
+        || fsMerged.addedScenarios > 0
+        || removedCases > 0
+        || removedScenarios > 0
+        || isReplace;
       const hashChanged = nextHash !== current.design_hash;
 
       if (!netChanged || !hashChanged) {
@@ -1039,6 +1118,8 @@ export function appendDesignPlan(
           task_id: scope.taskId,
           appended: 0,
           updated: 0,
+          removed_cases: 0,
+          removed_scenarios: 0,
           deduplicated: casesMerged.deduplicated,
           duplicates: casesMerged.deduplicated,
           total_cases: current.design.cases.length,
@@ -1084,6 +1165,8 @@ export function appendDesignPlan(
         task_id: scope.taskId,
         appended: casesMerged.appended,
         updated: casesMerged.updated,
+        removed_cases: removedCases,
+        removed_scenarios: removedScenarios,
         deduplicated: casesMerged.deduplicated,
         duplicates: casesMerged.deduplicated,
         total_cases: nextDesign.cases.length,
@@ -1091,6 +1174,7 @@ export function appendDesignPlan(
         design_version: candidateVersion,
         design_hash: nextHash,
         idempotent_replay: false,
+        ...(isReplace ? { replaced: true } : {}),
         ...(shouldFreeze ? { frozen_at: stamp } : {}),
       };
       writeIdempotentAppendReceipt(id, scope.scopeKey, idemKey, sha256Hex(body), response, scope.root);
@@ -1112,7 +1196,10 @@ export function freezeDesignPlan(
   const hasIncoming =
     (Array.isArray(body.cases) && body.cases.length > 0)
     || (Array.isArray(body.scenarios) && body.scenarios.length > 0)
-    || (Array.isArray(body.features) && body.features.length > 0);
+    || (Array.isArray(body.features) && body.features.length > 0)
+    || (Array.isArray(body.remove_case_ids) && body.remove_case_ids.length > 0)
+    || (Array.isArray(body.remove_scenario_ids) && body.remove_scenario_ids.length > 0)
+    || body.replace === true;
   if (hasIncoming) {
     appendDesignPlan(id, { ...body, freeze: false }, scope);
   }

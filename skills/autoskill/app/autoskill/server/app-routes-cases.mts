@@ -506,12 +506,11 @@ export function registerDeletionRoutes(app: RouteApp): void {
           throw new Error('缺少活跃浏览器会话，无法读取 from_browser_draft；请先用 autoskill_browser 交互或显式传入 actions');
         }
         let existingLoginId = '';
-        let publishedLoginId = '';
         if (payloadObj.as_login && !body.update && !payloadObj.update) {
           const curAuth = projects.auth(projectId);
           const activeIds = new Set(projects.cases(projectId).map((c: unknown) => (asRecord(c) ? String(c.id ?? '') : '')));
           const curUiCase = typeof curAuth?.ui_case === 'string' ? curAuth.ui_case : '';
-          publishedLoginId = curUiCase && activeIds.has(curUiCase) ? curUiCase : '';
+          const publishedLoginId = curUiCase && activeIds.has(curUiCase) ? curUiCase : '';
           existingLoginId = publishedLoginId || String(candidatePublication.findStagedLogin(projectId, 'ui')?.case_id || '');
         }
         if (existingLoginId && draft && draftStepsLen > 0 && !browserDraft.looksLikeLoginDraft(draft as Parameters<typeof browserDraft.looksLikeLoginDraft>[0])) {
@@ -520,25 +519,10 @@ export function registerDeletionRoutes(app: RouteApp): void {
         if (payloadObj.as_login && !existingLoginId && !draftStepsLen && stashedLogin && hasStashedLogin) {
           payload = buildLoginItemFromStashed(payloadObj, stashedLogin);
           usedStashedLogin = true;
+        } else if (payloadObj.as_login && existingLoginId && !body.upsert && !payloadObj.upsert) {
+          // Delegate login reuse to the unified submission kernel instead of keeping a single-branch shortcut here.
+          if (draft && draftStepsLen > 0) payload = compileIntoItem(payloadObj, draft);
         } else {
-          if (payloadObj.as_login && existingLoginId) {
-            // Logging in again after the browser was reopened is not a new case: drop those steps so they never leak into the next business case.
-            if (draftSession && draftStepsLen > 0) browserDraft.clearDraft(draftSession, { keepContext: true, projectId });
-            const stepStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession || '', agentId);
-            return {
-              project_id: projectId,
-              case_id: existingLoginId,
-              reused_login: true,
-              status: 'reused',
-              run_id: null,
-              run_ids: [],
-              published_ids: publishedLoginId ? [publishedLoginId] : [],
-              resolved_case_ids: [existingLoginId],
-              unpublished: {},
-              note: `项目已有登录用例（${existingLoginId}），无需重复提交，请直接开始测试业务功能`,
-              ...(stepStatus ? { step_status: stepStatus } : {}),
-            };
-          }
           if (body.from_browser_draft === true && !draftStepsLen) {
             throw new Error(`浏览器会话 ${draftSession} 还没有录到任何操作；请先用 autoskill_browser 执行交互（open/snapshot/click/fill/captcha）或显式传入 actions`);
           }
@@ -795,6 +779,8 @@ export function registerDeletionRoutes(app: RouteApp): void {
           apiRequest: (apiRequest ?? null) as unknown as null,
           updateCaseId: (body.update ?? null) as unknown as null,
           updateExpected: Boolean(body.update_expected),
+          upsert: Boolean(body.upsert),
+          fromBrowserDraft: Boolean(useDraft),
           headed: (body.headed ?? null) as unknown as null,
           waitSeconds: shouldWait ? Number(waitSeconds) : null,
           allowInProcessFallback: true,
@@ -808,6 +794,16 @@ export function registerDeletionRoutes(app: RouteApp): void {
     } catch (error) {
       if (draftSession && agent.controllerPid(draftSession) !== null) touchBrowserIdleTimer(draftSession);
       throw error;
+    }
+    if (receipt.status === 'reused') {
+      // Clear browser draft steps when an existing case/login was reused so they never leak into the next business case.
+      if (draftSession && draftStepsLen > 0) browserDraft.clearDraft(draftSession, { keepContext: true, projectId });
+      const stepStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession || '', agentId);
+      return {
+        project_id: projectId,
+        ...receipt,
+        ...(stepStatus ? { step_status: stepStatus } : {}),
+      };
     }
     const publishedIds = Array.isArray(receipt.published_ids) ? receipt.published_ids : [];
     const publishedCount = publishedIds.length;
@@ -1188,15 +1184,27 @@ export function registerDeletionRoutes(app: RouteApp): void {
         }
       }
     }
-    testScope.setScope(key, items, { source, append: effectiveAppend });
+    const setResult = testScope.setScope(key, items, { source, append: effectiveAppend });
     const scope = asRecord(projectScope(key, 10)) ? (projectScope(key, 10) as JsonRecord) : null;
     const stepStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession || '', agentId);
+    const lifecycleFrozen = setResult?.lifecycle_frozen !== false;
     return {
       ok: true,
       project_id: projectId,
       status: 'registered',
+      lifecycle_frozen: lifecycleFrozen,
+      ...(!lifecycleFrozen
+        ? {
+            requires_design_review: true,
+            ...(setResult?.freeze_blocked_reason
+              ? { freeze_blocked_reason: setResult.freeze_blocked_reason }
+              : {}),
+          }
+        : {}),
       scope,
-      message: `清单已登记 ${scope?.total ?? 0} 条，其中 ${scope?.done ?? 0} 条已有保存的用例。按编号逐条测，每条断言后调 case.submit 并带 item:<编号>；全部测完调 report.build。`,
+      message: lifecycleFrozen
+        ? `清单已登记 ${scope?.total ?? 0} 条，其中 ${scope?.done ?? 0} 条已有保存的用例。按编号逐条测，每条断言后调 case.submit 并带 item:<编号>；全部测完调 report.build。`
+        : `清单已登记 ${scope?.total ?? 0} 条，但因当前项目已有盘点或处于全覆盖模式，scope.set 未自动冻结设计。请先通过 design.append（如需覆盖或精简传 replace:true 或 remove_case_ids）+ design.review(freeze:true) 冻结后再执行 case.submit。`,
       ...(stepStatus ? { step_status: stepStatus } : {}),
     };
   });

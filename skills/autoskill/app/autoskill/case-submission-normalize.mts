@@ -945,6 +945,10 @@ export function applyMetadata(c: CaseRecord, payload: JsonRecord, current: CaseR
     const value = payload[field] ?? payloadExt[field] ?? current?.extensions?.[field];
     if (value !== undefined && value !== null) c.extensions[field] = structuredClone(value);
   }
+  const explicitAnchor = textOrEmpty(payload.anchor_node_id ?? payloadExt.anchor_node_id ?? current?.extensions?.anchor_node_id).trim();
+  if (explicitAnchor) c.extensions.anchor_node_id = explicitAnchor;
+  const explicitCaseKey = textOrEmpty(payload.case_key ?? payloadExt.case_key ?? current?.extensions?.case_key).trim();
+  if (explicitCaseKey) c.extensions.case_key = explicitCaseKey;
   if (payload.update_reason) c.extensions.update_reason = String(payload.update_reason).trim();
   const prevBinding: JsonRecord = current && isRecord(current.extensions?.design_binding)
     ? (current.extensions.design_binding as JsonRecord)

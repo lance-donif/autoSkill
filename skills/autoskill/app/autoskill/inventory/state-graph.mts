@@ -7,6 +7,7 @@ import { parseInventoryJson } from './catalog.mts';
 import { InventoryError } from './constraints.mts';
 import { canonicalizePageId, normalizeRoutePattern, type StateContext } from './deduplicate.mts';
 import { requireProjectId, transitionId as makeTransitionId } from './shared.mts';
+import { NODE_KINDS, normalizeEntryActions, normalizeNodeKind, type EntryAction, type NodeKind } from './state-tree.mts';
 
 interface SqliteStatement {
   run(...params: unknown[]): unknown;
@@ -55,6 +56,9 @@ export interface StateGraphNode {
   module: string;
   status: string;
   state_kind: string;
+  node_kind?: NodeKind;
+  parent_page_id?: string;
+  entry_actions?: EntryAction[];
   active_tab?: string;
   business_state?: string;
   dialog_label?: string;
@@ -113,6 +117,9 @@ function hydratePageNode(row: Record<string, unknown>): StateGraphNode {
     module: textOrEmpty(row.module),
     status: textOrEmpty(row.status),
     state_kind: String(metadata.state_kind || 'page'),
+    node_kind: normalizeNodeKind(row.node_kind ?? metadata.node_kind ?? metadata.state_kind, NODE_KINDS.PAGE),
+    parent_page_id: textOrEmpty(row.parent_page_id ?? metadata.parent_page_id).trim(),
+    entry_actions: normalizeEntryActions(row.entry_actions_json ?? metadata.entry_actions),
     active_tab: String(metadata.active_tab || ''),
     business_state: String(metadata.business_state || ''),
     dialog_label: String(metadata.dialog_label || ''),
@@ -231,7 +238,7 @@ export function getStateGraph(projectId: unknown, opts: GetStateGraphOptions = {
   const root = opts.root || workspace();
   init(root);
   const pageRows = (rows(
-    'SELECT page_id, route_pattern, sample_url, title, module, status, metadata FROM inventory_pages WHERE project_id = ? ORDER BY page_id ASC',
+    'SELECT page_id, route_pattern, sample_url, title, module, status, node_kind, parent_page_id, entry_actions_json, metadata FROM inventory_pages WHERE project_id = ? ORDER BY page_id ASC',
     [cleanProjectId] as never[],
     root,
   ) as Record<string, unknown>[]).map(hydratePageNode);

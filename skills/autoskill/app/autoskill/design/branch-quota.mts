@@ -778,12 +778,14 @@ export function evaluateBranchQuota({
         message: `页面 ${route}（${profile}）用例数不足：当前 ${pageUnits.length} 条，至少需 ${quota.min_cases} 条（缺 ${quota.min_cases - pageUnits.length} 条）`,
       });
     }
-    const explosionLimit = quota.max_recommended * 2 + (special.disabled_control || special.constrained_input ? 2 : 0);
+    const baseExplosionLimit =
+      quota.max_recommended * 2 + (special.disabled_control || special.constrained_input ? 2 : 0);
+    const explosionLimit = Math.max(baseExplosionLimit, activeControlCount * 2);
     if (pageUnits.length > explosionLimit) {
       pageGaps.push({
         code: 'atomic_case_explosion',
         route,
-        message: `页面 ${route}（${profile}）疑似原子爆炸：当前 ${pageUnits.length} 条，超过人类粒度上限 ${explosionLimit} 条，请合并为多步组合场景`,
+        message: `页面 ${route}（${profile}）用例偏多（当前 ${pageUnits.length} 条，建议阈值 ${explosionLimit} 条），请排查是否存在重复或零边际收益的单字段拆分（勿强行合并独立增删改流程）`,
       });
     }
     if (pageNegative < quota.min_negative) {
@@ -835,7 +837,7 @@ export function evaluateBranchQuota({
   const severity: 'error' | 'warning' = shouldEnforce ? 'error' : 'warning';
   const issues: BranchQuotaIssue[] = rawGaps.map((gap) => ({
     code: gap.code,
-    severity,
+    severity: gap.code === 'atomic_case_explosion' ? 'warning' : severity,
     route: gap.route,
     message: gap.message,
   }));
@@ -843,7 +845,7 @@ export function evaluateBranchQuota({
   return {
     evaluated: true,
     enforced: shouldEnforce,
-    passed: shouldEnforce ? issues.length === 0 : true,
+    passed: shouldEnforce ? issues.every((i) => i.severity !== 'error') : true,
     pages: pageReports,
     issues,
     gap_list: rawGaps.map((g) => g.message),

@@ -741,10 +741,27 @@ function applyCaseAndWriteLists(
   prior: UnknownRecord | null,
   source: unknown,
 ): void {
-  const frozenIds = mergeDistinctStrings(prior?.frozen_case_ids, extractFrozenCaseIds(source));
-  if (frozenIds.length) {
-    merged.frozen_case_ids = frozenIds;
-    merged.frozen_cases_total = Math.max(frozenIds.length, Number(prior?.frozen_cases_total) || 0);
+  const srcRec = asRecord(source);
+  const incomingFrozen = extractFrozenCaseIds(source);
+  if (srcRec?.replace_frozen_case_ids === true) {
+    const priorVer = Number(prior?.design_version);
+    const nextVer = Number(srcRec.design_version);
+    const isStale = Number.isFinite(priorVer) && Number.isFinite(nextVer) && nextVer < priorVer;
+    if (!isStale) {
+      if (incomingFrozen.length) {
+        merged.frozen_case_ids = incomingFrozen;
+        merged.frozen_cases_total = incomingFrozen.length;
+      } else {
+        Reflect.deleteProperty(merged, 'frozen_case_ids');
+        Reflect.deleteProperty(merged, 'frozen_cases_total');
+      }
+    }
+  } else {
+    const frozenIds = mergeDistinctStrings(prior?.frozen_case_ids, incomingFrozen);
+    if (frozenIds.length) {
+      merged.frozen_case_ids = frozenIds;
+      merged.frozen_cases_total = Math.max(frozenIds.length, Number(prior?.frozen_cases_total) || 0);
+    }
   }
 
   const incomingFailed = extractFailedCases(source);
@@ -802,7 +819,11 @@ export function compactionCheckpoint(source: unknown, saved: unknown = null): Un
     && savedRec?.coverage_mode === 'full_coverage'
       ? 'full_coverage'
       : null;
-  const merged = mergeLifecycleState(prior, incomingBase) || (prior ? { ...prior } : {});
+  const srcRec = asRecord(source);
+  const incomingForMerge = srcRec?.replace_frozen_case_ids === true
+    ? { ...(incomingBase ?? {}), replace_frozen_case_ids: true }
+    : incomingBase;
+  const merged = mergeLifecycleState(prior, incomingForMerge) || (prior ? { ...prior } : {});
 
   applyIdentityFields(
     merged,

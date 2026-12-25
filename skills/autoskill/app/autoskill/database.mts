@@ -83,6 +83,12 @@ const TASK_COLUMNS = {
   account_id: "TEXT NOT NULL DEFAULT ''",
 };
 const RESULT_COLUMNS = { case_content_hash: "TEXT NOT NULL DEFAULT ''", input_hash: "TEXT NOT NULL DEFAULT ''" };
+const CASE_COLUMNS = { anchor_node_id: "TEXT NOT NULL DEFAULT ''", case_key: 'TEXT' };
+const INVENTORY_PAGE_COLUMNS = {
+  node_kind: "TEXT NOT NULL DEFAULT 'page'",
+  parent_page_id: "TEXT NOT NULL DEFAULT ''",
+  entry_actions_json: "TEXT NOT NULL DEFAULT '[]'",
+};
 const INDICES = [
   'DROP INDEX IF EXISTS results_by_time',
   'DROP INDEX IF EXISTS results_by_case',
@@ -92,6 +98,10 @@ const INDICES = [
   'CREATE INDEX IF NOT EXISTS runs_by_project ON runs(project_id,created_at DESC,id DESC)',
   'CREATE INDEX IF NOT EXISTS tasks_by_project ON tasks(project_id,enabled DESC,next_due,created_at DESC)',
   'CREATE INDEX IF NOT EXISTS cases_by_project_lifecycle ON cases(project_id,lifecycle,kind)',
+  "CREATE UNIQUE INDEX IF NOT EXISTS cases_unique_key ON cases(project_id,case_key) WHERE case_key IS NOT NULL AND case_key != '' AND archived_at IS NULL",
+  "CREATE INDEX IF NOT EXISTS cases_by_anchor_node ON cases(project_id,anchor_node_id) WHERE anchor_node_id != ''",
+  "CREATE INDEX IF NOT EXISTS inventory_pages_by_node_state ON inventory_pages(project_id,route_pattern,node_kind,state_hash) WHERE state_hash != ''",
+  "CREATE INDEX IF NOT EXISTS inventory_pages_by_parent ON inventory_pages(project_id,parent_page_id) WHERE parent_page_id != ''",
   'CREATE INDEX IF NOT EXISTS runs_by_session ON runs(session_id,created_at,id)',
   "CREATE INDEX IF NOT EXISTS runs_by_task_status ON runs(task_id,status) WHERE task_id != ''",
   'CREATE INDEX IF NOT EXISTS runs_by_family_created ON runs(family,created_at DESC,id DESC)',
@@ -281,6 +291,8 @@ function migrate(connection: DatabaseSync, root: string): void {
   addColumns(connection, 'runs', RUN_COLUMNS);
   addColumns(connection, 'tasks', TASK_COLUMNS);
   addColumns(connection, 'results', RESULT_COLUMNS);
+  addColumns(connection, 'cases', CASE_COLUMNS);
+  addColumns(connection, 'inventory_pages', INVENTORY_PAGE_COLUMNS);
   if (hasTable(connection, 'workflow_items')) connection.exec(WORKFLOW_RUN_INDEX);
   connection.exec(INDICES);
   installStateTriggers(connection);

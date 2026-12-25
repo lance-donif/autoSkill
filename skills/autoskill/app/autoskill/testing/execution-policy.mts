@@ -1,7 +1,7 @@
 // Execution policy distinguishing exploration/login from design-bound formal business execution.
 import { isRecord } from '../files.mts';
 import { workspace } from '../paths.mts';
-import { getDesignPlan, getLifecycle, PHASES } from './lifecycle.mts';
+import { getDesignPlan, getLifecycle, PHASES, shouldBlockScopeAutoFreeze } from './lifecycle.mts';
 
 export const EXECUTION_MODES = Object.freeze({
   EXPLORE: 'explore',
@@ -369,9 +369,15 @@ export function assertFormalRecordingStart(params: Record<string, unknown> = {})
 
   const frozen = resolveFrozenDesignContext(params);
   if (!frozen || !cleanToken(frozen.design_hash)) {
+    const projectId = cleanToken(params.projectId ?? params.project_id);
+    const taskId = cleanToken(params.taskId ?? params.task_id ?? params.session) || 'default';
+    const root = typeof params.root === 'string' && params.root ? params.root : workspace();
+    const scopeBlocked = projectId ? shouldBlockScopeAutoFreeze(projectId, taskId, root) : false;
     throw makePolicyError(
       'DESIGN_NOT_FROZEN',
-      '禁止在测试设计冻结前启动正式业务录制；请先完成设计冻结（plan write / design.review freeze:true / scope.set）。',
+      scopeBlocked
+        ? '禁止在测试设计冻结前启动正式业务录制；当前项目已有盘点或处于全覆盖模式，请通过 design.append（如需覆盖或精简可传 replace:true 或 remove_case_ids）+ design.review(freeze:true) 完成设计冻结。'
+        : '禁止在测试设计冻结前启动正式业务录制；请先完成设计冻结（plan write / design.review freeze:true / scope.set）。',
     );
   }
 

@@ -25,6 +25,14 @@ import {
   normalizeRoutePattern,
 } from './deduplicate.mts';
 import { pickText, requireProjectId } from './shared.mts';
+import {
+  NODE_KINDS,
+  findReusableStateNode,
+  isAuthRoutePattern,
+  normalizeEntryActions,
+  normalizeNodeKind,
+  wouldCreateParentCycle,
+} from './state-tree.mts';
 
 const HTML_TAGS = new Set(['input', 'select', 'textarea', 'button', 'a', 'form', 'dialog', 'summary', 'option', 'label', 'div', 'span', 'li']);
 
@@ -159,10 +167,26 @@ function highestSourceFromMap(sourcesMap: Record<string, unknown> | null | undef
 
 export function hydratePage(row: DbRow | null | undefined): DbRow | null {
   if (!row) return null;
-  return {
+  const metadata = parseInventoryJson(row.metadata, {}, `page:${textOrEmpty(row.page_id)}:metadata`);
+  const entryActions = normalizeEntryActions(
+    row.entry_actions_json ?? row.entry_actions ?? (isRecord(metadata) ? metadata.entry_actions : []),
+  );
+  const nodeKind = normalizeNodeKind(
+    row.node_kind ?? (isRecord(metadata) ? metadata.node_kind ?? metadata.state_kind : undefined),
+    NODE_KINDS.PAGE,
+  );
+  const parentPageId = textOrEmpty(
+    row.parent_page_id ?? (isRecord(metadata) ? metadata.parent_page_id : ''),
+  ).trim();
+  const out: DbRow = {
     ...row,
-    metadata: parseInventoryJson(row.metadata, {}, `page:${textOrEmpty(row.page_id)}:metadata`),
+    node_kind: nodeKind,
+    parent_page_id: parentPageId,
+    entry_actions: entryActions,
+    metadata,
   };
+  Reflect.deleteProperty(out, 'entry_actions_json');
+  return out;
 }
 
 export function hydrateFeature(row: DbRow | null | undefined): DbRow | null {
@@ -411,23 +435,49 @@ function upsertPageAsset(connection: SqliteConnectionLike, projectId: string, re
     throw new InventoryError('INVALID_PAGE_METADATA', 'page metadata must be a plain object');
   }
   const metaObj = metaInput as Record<string, unknown>;
-  const pageId = String(record.page_id || canonicalizePageId(routePattern, moduleName, metaObj));
+  const stateHash = String(record.state_hash || '');
+  const inferredKind = isAuthRoutePattern(routePattern) ? NODE_KINDS.AUTH : NODE_KINDS.PAGE;
+  const nodeKind = normalizeNodeKind(record.node_kind ?? metaObj.node_kind ?? metaObj.state_kind, inferredKind);
+  const explicitPageId = textOrEmpty(record.page_id).trim();
+  const reusedPageId = !explicitPageId && stateHash
+    ? findReusableStateNode(connection, projectId, routePattern, nodeKind, stateHash)
+    : null;
+  const pageId = explicitPageId || reusedPageId || canonicalizePageId(routePattern, moduleName, metaObj);
   const existing = connection.prepare(
-    'SELECT first_seen_at, metadata FROM inventory_pages WHERE project_id = ? AND page_id = ?',
+    'SELECT first_seen_at, metadata, node_kind, parent_page_id, entry_actions_json FROM inventory_pages WHERE project_id = ? AND page_id = ?',
   ).get(projectId, pageId) as DbRow | undefined;
   const firstSeen = String(existing?.first_seen_at || record.first_seen_at || stamp);
   const existingMeta = parseInventoryJson(existing?.metadata, {}, `page:${pageId}:metadata`) as DbRow;
   const mergedMeta = { ...existingMeta, ...metaInput };
   const sampleUrl = String(record.sample_url || record.url || '');
   const title = String(record.title || '');
-  const stateHash = String(record.state_hash || '');
   const status = String(record.status || 'discovered');
+  const incomingParent = textOrEmpty(record.parent_page_id ?? metaObj.parent_page_id).trim();
+  const existingParent = textOrEmpty(existing?.parent_page_id).trim();
+  const candidateParent = incomingParent || existingParent;
+  if (candidateParent && wouldCreateParentCycle(connection, projectId, pageId, candidateParent)) {
+    throw new InventoryError(
+      'STATE_TREE_CYCLE',
+      `设置父节点失败：${pageId} -> ${candidateParent} 会形成状态树环路`,
+      { page_id: pageId, parent_page_id: candidateParent },
+    );
+  }
+  const incomingEntryActions = record.entry_actions !== undefined || record.entry_actions_json !== undefined
+    ? normalizeEntryActions(record.entry_actions ?? record.entry_actions_json)
+    : (metaObj.entry_actions !== undefined ? normalizeEntryActions(metaObj.entry_actions) : null);
+  const entryActions = incomingEntryActions && incomingEntryActions.length > 0
+    ? incomingEntryActions
+    : normalizeEntryActions(existing?.entry_actions_json);
+  const finalNodeKind = (record.node_kind !== undefined || metaObj.node_kind !== undefined || metaObj.state_kind !== undefined)
+    ? nodeKind
+    : normalizeNodeKind(existing?.node_kind, nodeKind);
 
   connection.prepare(`
     INSERT INTO inventory_pages (
       project_id, page_id, route_pattern, sample_url, title, module,
-      state_hash, status, first_seen_at, last_seen_at, metadata
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      state_hash, status, node_kind, parent_page_id, entry_actions_json,
+      first_seen_at, last_seen_at, metadata
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(project_id, page_id) DO UPDATE SET
       route_pattern = excluded.route_pattern,
       sample_url = CASE WHEN excluded.sample_url != '' THEN excluded.sample_url ELSE inventory_pages.sample_url END,
@@ -435,11 +485,15 @@ function upsertPageAsset(connection: SqliteConnectionLike, projectId: string, re
       module = CASE WHEN excluded.module != '' THEN excluded.module ELSE inventory_pages.module END,
       state_hash = CASE WHEN excluded.state_hash != '' THEN excluded.state_hash ELSE inventory_pages.state_hash END,
       status = excluded.status,
+      node_kind = excluded.node_kind,
+      parent_page_id = CASE WHEN excluded.parent_page_id != '' THEN excluded.parent_page_id ELSE inventory_pages.parent_page_id END,
+      entry_actions_json = CASE WHEN excluded.entry_actions_json != '[]' THEN excluded.entry_actions_json ELSE inventory_pages.entry_actions_json END,
       last_seen_at = excluded.last_seen_at,
       metadata = excluded.metadata
   `).run(
     projectId, pageId, routePattern, sampleUrl, title, moduleName,
-    stateHash, status, firstSeen, stamp, JSON.stringify(mergedMeta),
+    stateHash, status, finalNodeKind, candidateParent, JSON.stringify(entryActions),
+    firstSeen, stamp, JSON.stringify(mergedMeta),
   );
   return hydratePage(connection.prepare(
     'SELECT * FROM inventory_pages WHERE project_id = ? AND page_id = ?',

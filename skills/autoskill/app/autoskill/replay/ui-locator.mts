@@ -262,6 +262,9 @@ export interface UiOutcome {
   summary?: Record<string, unknown>;
   duration_ms?: number;
   setup_cases?: UiSetupReceipt[];
+  failed_node_id?: string;
+  failed_node_label?: string;
+  impacted_case_count?: number;
 }
 
 export interface UiSetupStage {
@@ -269,6 +272,8 @@ export interface UiSetupStage {
   revision: number | string;
   content_hash: string;
   automation: UiAutomation;
+  node_id?: string;
+  node_label?: string;
 }
 
 export interface UiSetupReceipt {
@@ -283,6 +288,8 @@ export interface UiSetupReceipt {
   duration_ms: number;
   screenshot_warnings?: UiScreenshotWarning[];
   healing_actions?: UiHealRecord[];
+  node_id?: string;
+  node_label?: string;
 }
 
 export interface UiEntry {
@@ -315,7 +322,11 @@ export interface UiAutomation {
 }
 
 export interface UiCase {
-  extensions?: { automation?: UiAutomation };
+  extensions?: {
+    automation?: UiAutomation;
+    anchor_node_id?: string;
+    case_key?: string;
+  };
   [key: string]: unknown;
 }
 
@@ -325,6 +336,7 @@ export interface FlowOptions {
   entry?: UiEntry | null;
   postEnterActions?: UiStep[] | null;
   projectId?: string | null;
+  root?: string;
   lookupRuntimeRules?: UiKbContext['lookupRuntimeRules'];
   skipPrefixCount?: number;
   autoDismissLoginModal?: boolean;

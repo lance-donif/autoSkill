@@ -12,6 +12,7 @@ export interface FrontierOptions {
   maxDynamicPerPattern?: number;
   strategy?: FrontierStrategy;
   scopeMode?: FrontierScopeMode;
+  collapsePagination?: boolean;
 }
 
 export interface FrontierSkippedCounts {
@@ -58,6 +59,7 @@ export interface EnqueueResult {
 export interface MarkVisitedInput {
   url?: string;
   trigger?: unknown;
+  parentFingerprint?: unknown;
   fingerprint?: unknown;
   routePattern?: string;
   isDynamic?: boolean;
@@ -87,7 +89,9 @@ export interface FrontierJSON {
   skipped?: Partial<FrontierSkippedCounts>;
 }
 
-function canonicalizeUrl(rawUrl: unknown, baseOrigin = ''): string {
+const PAGINATION_PARAM_RE = /^(?:page|pagenum|pageno|page_num|page_no|pageindex|page_index|current|currentpage|current_page|p|offset|cursor)$/i;
+
+function canonicalizeUrl(rawUrl: unknown, baseOrigin = '', collapsePagination = false): string {
   const text = String(rawUrl || '').trim();
   if (!text) return '';
   try {
@@ -95,7 +99,11 @@ function canonicalizeUrl(rawUrl: unknown, baseOrigin = ''): string {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
     const pathname = parsed.pathname.length > 1 ? parsed.pathname.replace(/\/+$/, '') : parsed.pathname;
     const hash = parsed.hash.startsWith('#/') ? parsed.hash : '';
-    const params = [...parsed.searchParams.entries()].sort(([a], [b]) => a.localeCompare(b));
+    const rawParams = [...parsed.searchParams.entries()];
+    const filtered = collapsePagination
+      ? rawParams.filter(([key]) => !PAGINATION_PARAM_RE.test(key))
+      : rawParams;
+    const params = filtered.sort(([a], [b]) => a.localeCompare(b));
     const query = params.length ? `?${new URLSearchParams(params).toString()}` : '';
     return `${parsed.origin.toLowerCase()}${pathname}${query}${hash}`;
   } catch {
@@ -114,9 +122,11 @@ function normalizeTriggerKey(trigger: unknown): string {
   return String(trigger).trim();
 }
 
-function frontierEntryKey(canonicalUrl: string, trigger: unknown = null): string {
+function frontierEntryKey(canonicalUrl: string, trigger: unknown = null, parentFingerprint: unknown = ''): string {
   const trig = normalizeTriggerKey(trigger);
-  return trig ? `${canonicalUrl}@@${trig}` : canonicalUrl;
+  if (!trig) return canonicalUrl;
+  const parentFp = String(parentFingerprint || '').trim();
+  return parentFp ? `${canonicalUrl}@@${parentFp}@@${trig}` : `${canonicalUrl}@@${trig}`;
 }
 
 function compareEntries(left: FrontierEntry, right: FrontierEntry, strategy: FrontierStrategy): number {
@@ -135,6 +145,7 @@ export class ExplorationFrontier {
   maxDynamicPerPattern: number;
   strategy: FrontierStrategy;
   scopeMode: FrontierScopeMode;
+  collapsePagination: boolean;
   queue: FrontierEntry[];
   queuedUrls: Set<string>;
   visitedUrls: Set<string>;
@@ -145,8 +156,9 @@ export class ExplorationFrontier {
   skipped: FrontierSkippedCounts;
 
   constructor(options: FrontierOptions = {}) {
+    this.collapsePagination = Boolean(options.collapsePagination);
     this.origin = options.origin ? new URL(options.origin).origin.toLowerCase() : '';
-    this.entryUrl = options.entryUrl ? canonicalizeUrl(options.entryUrl, this.origin) : '';
+    this.entryUrl = options.entryUrl ? canonicalizeUrl(options.entryUrl, this.origin, this.collapsePagination) : '';
     if (!this.origin && this.entryUrl) {
       this.origin = new URL(this.entryUrl).origin.toLowerCase();
     }
@@ -185,7 +197,7 @@ export class ExplorationFrontier {
 
   enqueue(input: string | FrontierEntryInput | null | undefined): EnqueueResult {
     const raw: FrontierEntryInput = typeof input === 'string' ? { url: input } : (input || {});
-    const url = canonicalizeUrl(raw.url, this.origin);
+    const url = canonicalizeUrl(raw.url, this.origin, this.collapsePagination);
     if (!url) {
       this.skipped.invalidUrl += 1;
       return { accepted: false, reason: 'invalid_url' };
@@ -209,7 +221,8 @@ export class ExplorationFrontier {
       return { accepted: false, reason: 'depth_limit' };
     }
 
-    const key = frontierEntryKey(url, raw.trigger);
+    const parentFingerprint = String(raw.parentFingerprint || '').trim();
+    const key = frontierEntryKey(url, raw.trigger, parentFingerprint);
     if (this.visitedUrls.has(key) || this.queuedUrls.has(key)) {
       this.skipped.duplicateUrl += 1;
       return { accepted: false, reason: 'duplicate_url' };
@@ -230,8 +243,8 @@ export class ExplorationFrontier {
       isDynamic: routeInfo.isDynamic,
       depth,
       priority: raw.priority !== undefined && Number.isFinite(raw.priority) ? raw.priority : 0,
-      parentUrl: raw.parentUrl ? canonicalizeUrl(raw.parentUrl, this.origin) : '',
-      parentFingerprint: String(raw.parentFingerprint || ''),
+      parentUrl: raw.parentUrl ? canonicalizeUrl(raw.parentUrl, this.origin, this.collapsePagination) : '',
+      parentFingerprint,
       trigger: raw.trigger || null,
       metadata: raw.metadata || {},
     };
@@ -258,7 +271,7 @@ export class ExplorationFrontier {
       }
       const [entry] = this.queue.splice(bestIndex, 1);
       if (!entry) break;
-      const key = frontierEntryKey(entry.url, entry.trigger);
+      const key = frontierEntryKey(entry.url, entry.trigger, entry.parentFingerprint);
       this.queuedUrls.delete(key);
 
       if (this.visitedUrls.has(key)) {
@@ -275,10 +288,10 @@ export class ExplorationFrontier {
     return null;
   }
 
-  markVisited({ url = '', trigger = null, fingerprint = '', routePattern = '', isDynamic }: MarkVisitedInput = {}): MarkVisitedResult {
-    const normalizedUrl = url ? canonicalizeUrl(url, this.origin) : '';
+  markVisited({ url = '', trigger = null, parentFingerprint = '', fingerprint = '', routePattern = '', isDynamic }: MarkVisitedInput = {}): MarkVisitedResult {
+    const normalizedUrl = url ? canonicalizeUrl(url, this.origin, this.collapsePagination) : '';
     if (normalizedUrl) {
-      const key = frontierEntryKey(normalizedUrl, trigger);
+      const key = frontierEntryKey(normalizedUrl, trigger, parentFingerprint);
       this.visitedUrls.add(key);
       this.queuedUrls.delete(key);
     }
@@ -302,10 +315,10 @@ export class ExplorationFrontier {
     return { novel: true, duplicate: false, visitedCount: this.visitedCount, routePattern: pattern };
   }
 
-  hasVisitedUrl(url: unknown, trigger: unknown = null): boolean {
-    const normalized = canonicalizeUrl(url, this.origin);
+  hasVisitedUrl(url: unknown, trigger: unknown = null, parentFingerprint: unknown = ''): boolean {
+    const normalized = canonicalizeUrl(url, this.origin, this.collapsePagination);
     if (!normalized) return false;
-    return this.visitedUrls.has(frontierEntryKey(normalized, trigger));
+    return this.visitedUrls.has(frontierEntryKey(normalized, trigger, parentFingerprint));
   }
 
   isBudgetExhausted(): boolean {

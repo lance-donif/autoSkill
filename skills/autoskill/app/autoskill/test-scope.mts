@@ -8,7 +8,7 @@ import * as database from './database.mts';
 import { readJsonStrict, sha256 } from './files.mts';
 import { localPath, workspace } from './paths.mts';
 import { is_safe_upload_path } from './replay/ir.mts';
-import { freezeDesignPlan, getLifecycle } from './testing/lifecycle.mts';
+import { freezeDesignPlan, shouldBlockScopeAutoFreeze } from './testing/lifecycle.mts';
 import { decodeXmlEntities, loadWorkbook } from './xlsx.mts';
 import { openZip } from './zip.mts';
 
@@ -87,6 +87,8 @@ export interface ReadScopeResult {
   task_id?: string;
   source: string;
   items: Array<ScopeItem & { n: number }>;
+  lifecycle_frozen?: boolean;
+  freeze_blocked_reason?: string;
 }
 
 const scopeIdentityRegistry = new Map<string, ScopeIdentity>();
@@ -272,44 +274,27 @@ function assignDeterministicScopeIds(items: ScopeItem[]): ScopeItem[] {
   });
 }
 
-function shouldBlockScopeAutoFreeze(projectId: string, identity: ScopeIdentity, root: string): boolean {
-  try {
-    const taskId = identity.taskId || identity.sessionId || identity.hostId || 'default';
-    const lc = getLifecycle(projectId, { taskId, session: taskId, root });
-    if (lc.coverage_mode === 'full_coverage') return true;
-  } catch { /* ignore */ }
-  try {
-    const dbPath = database.databasePath(root);
-    if (existsSync(dbPath)) {
-      const invHit = database.withConnection((conn) => {
-        const hasPages = conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='inventory_pages'").get();
-        if (hasPages) {
-          const r = conn.prepare('SELECT 1 AS ok FROM inventory_pages WHERE project_id = ? LIMIT 1').get(projectId);
-          if (r) return true;
-        }
-        const hasSrc = conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='inventory_sources'").get();
-        if (hasSrc) {
-          const r = conn.prepare('SELECT 1 AS ok FROM inventory_sources WHERE project_id = ? LIMIT 1').get(projectId);
-          if (r) return true;
-        }
-        return false;
-      }, { root, readOnly: true });
-      if (invHit) return true;
-    }
-  } catch { /* ignore */ }
-  return false;
-}
-
-function syncScopeToLifecycleFreeze(scopeId: string, items: ScopeItem[], root: string): ScopeIdentity {
+function syncScopeToLifecycleFreeze(
+  scopeId: string,
+  items: ScopeItem[],
+  root: string,
+): { identity: ScopeIdentity; lifecycleFrozen: boolean; freezeBlockedReason?: string } {
   const identity = scopeIdentityRegistry.get(scopeId) || {
     projectId: /^[0-9a-f]{64}$/.test(String(scopeId || '')) ? '' : clean(scopeId),
     hostId: '',
     sessionId: '',
     taskId: 'default',
   };
-  if (!identity.projectId) return identity;
-  if (shouldBlockScopeAutoFreeze(identity.projectId, identity, root)) {
-    return identity;
+  if (!identity.projectId) {
+    return { identity, lifecycleFrozen: false, freezeBlockedReason: 'missing_project_id' };
+  }
+  const taskId = identity.taskId || identity.sessionId || identity.hostId || 'default';
+  if (shouldBlockScopeAutoFreeze(identity.projectId, taskId, root)) {
+    return {
+      identity,
+      lifecycleFrozen: false,
+      freezeBlockedReason: 'inventory_or_full_coverage_requires_design_review',
+    };
   }
   const cases = items
     .filter((item) => !item.out_of_scope)
@@ -329,7 +314,9 @@ function syncScopeToLifecycleFreeze(scopeId: string, items: ScopeItem[], root: s
       steps: item.steps?.length ? item.steps : [item.title],
       expected: item.expected?.length ? item.expected : [`${item.title} 符合预期`],
     }));
-  if (!cases.length) return identity;
+  if (!cases.length) {
+    return { identity, lifecycleFrozen: false, freezeBlockedReason: 'no_in_scope_cases' };
+  }
   const targets = new Set([identity.taskId || 'default']);
   if (identity.sessionId) targets.add(identity.sessionId);
   if (identity.hostId) targets.add(identity.hostId);
@@ -340,7 +327,7 @@ function syncScopeToLifecycleFreeze(scopeId: string, items: ScopeItem[], root: s
       { taskId: tid, session: tid, root },
     );
   }
-  return identity;
+  return { identity, lifecycleFrozen: true };
 }
 
 export function readScope(projectId: string, { root = workspace() }: { root?: string } = {}): ReadScopeResult | null {
@@ -401,11 +388,22 @@ export function setScope(
   if (!designProjection && items.length > MAX_SCOPE_ITEMS) {
     throw new ScopeError(`清单最多 ${MAX_SCOPE_ITEMS} 条，这次共 ${items.length} 条：先按模块分批测`);
   }
-  const identity = syncLifecycle
+  const syncResult = syncLifecycle
     ? syncScopeToLifecycleFreeze(projectId, items, root)
-    : (scopeIdentityRegistry.get(projectId) || { projectId });
-  writeStored(projectId, append && stored?.source ? stored.source : source, items, identity, root);
-  return readScope(projectId, { root });
+    : {
+        identity: scopeIdentityRegistry.get(projectId) || { projectId },
+        lifecycleFrozen: undefined,
+        freezeBlockedReason: undefined,
+      };
+  writeStored(projectId, append && stored?.source ? stored.source : source, items, syncResult.identity, root);
+  const result = readScope(projectId, { root });
+  if (!result) return null;
+  if (syncResult.lifecycleFrozen === undefined) return result;
+  return {
+    ...result,
+    lifecycle_frozen: syncResult.lifecycleFrozen,
+    ...(syncResult.freezeBlockedReason ? { freeze_blocked_reason: syncResult.freezeBlockedReason } : {}),
+  };
 }
 
 function findTickIndex(

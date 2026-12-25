@@ -1049,7 +1049,7 @@ function finishCoverageSummary(value: JsonRecord, data: JsonRecord, summary: Jso
     if (issues.length > 0) {
       summary.validation = groupDesignReviewIssues(issues);
     }
-    summary.next_action = '按 validation.by_category 逐类修正问题与分支配额缺口后重审 design.review，获批前勿执行';
+    summary.next_action = '按 validation.by_category 修正问题后用 design.append（可传 replace:true 或 remove_case_ids 精简覆盖）并重审 design.review(freeze:true)，获批前勿执行';
     return { ...value, data: summary };
   }
   if (op === 'design.review' && data.full_gate_passed === false) {
@@ -2510,6 +2510,9 @@ export function toolDefinitions(service: ToolService, ctx: Parameters<typeof con
             evidence_ref: { type: 'string', description: 'case.submit：证据引用。' },
             as_login: { type: 'boolean' },
             no_login: { type: 'boolean', description: 'case.submit：免登录前置。' },
+            anchor_node_id: { type: 'string', description: 'case.submit：挂靠的共享状态树节点 ID。' },
+            case_key: { type: 'string', description: 'case.submit：显式业务唯一键。' },
+            upsert: { type: 'boolean', description: 'case.submit：命中已有 case_key 时原地升级（revision + 1）。' },
             update: { type: 'string' },
             update_expected: { type: 'boolean' },
             wait: { type: ['boolean', 'number'] },
@@ -2549,6 +2552,9 @@ export function toolDefinitions(service: ToolService, ctx: Parameters<typeof con
             cases: { type: 'array', items: { type: 'object' }, description: 'design.append/review/case.submit：用例列表（支持批量提交）。' },
             scenarios: { type: 'array', items: { type: 'object' } },
             features: { type: 'array', items: { type: 'object' } },
+            replace: { type: 'boolean', description: 'design.append/review：覆盖替换已有设计。' },
+            remove_case_ids: { type: 'array', items: { type: 'string' }, description: 'design.append：按 case_id 移除冗余设计用例。' },
+            remove_scenario_ids: { type: 'array', items: { type: 'string' }, description: 'design.append：按 scenario_id 移除冗余设计场景。' },
             freeze: { type: 'boolean', description: 'design.review：冻结设计。' },
             approved: { type: 'boolean', description: 'design.review：通过（同 freeze）。' },
             feedback: { type: 'string', description: 'design.review：意见。' },

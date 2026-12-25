@@ -478,6 +478,12 @@ export function register(app: CoverageRouteApp): void {
     },
   );
 
+  app.get('/api/projects/{project_id}/execution-tree', ({ request }) => {
+    const projectId = requireProjectId(request.path_params);
+    projects.get(projectId);
+    return inventoryMod.buildExecutionTree(projectId);
+  });
+
   app.get('/api/projects/{project_id}/coverage/gaps', ({ request }) =>
     handleCoverageGaps(requireProjectId(request.path_params), request, null),
   );
