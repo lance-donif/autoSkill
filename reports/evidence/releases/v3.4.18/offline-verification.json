@@ -1,0 +1,193 @@
+[
+  {
+    "release": {
+      "entries": 2557,
+      "unpacked_bytes": 550802413,
+      "tag": "v3.4.18",
+      "archive_sha256": "5951ee5cd3c975bd405e75c3ed0140db8ca492a290e12266e2e495dbb9bee1a8",
+      "zip_bytes": 269973702,
+      "zip_crc_ok": true,
+      "package_lock_sha256": "5fe99d605de9ebb5b186e4b2b3a162edb51dede20d5573cdfc009e64473dc7c3"
+    },
+    "target": "windows-x64",
+    "node": "24.15.0",
+    "runtime_files_verified": 80,
+    "center": {
+      "role": "center",
+      "version": "3.4.18"
+    },
+    "knowledge": {
+      "file": "验收/工单.md",
+      "sha256": "73c44a41d53816a48ca23f9065061668b46c38f3def785401f8f6ceeea18e4c3"
+    },
+    "browser_launch": {
+      "playwright": "ok"
+    },
+    "playwright": {
+      "run_id": "run-840971fd7eae"
+    },
+    "required_field": {
+      "run_id": "run-9ac7d523b085"
+    },
+    "api": {
+      "run_id": "run-c10e0e64cd35"
+    },
+    "load": {
+      "run_id": "run-af919472752e",
+      "requests": 2
+    },
+    "captcha": "1234",
+    "retry": {
+      "report_id": "run_run-c10e0e64cd35",
+      "missing_status": "failed",
+      "restored_status": "ready",
+      "snapshot_sha256": "be179229633e751b6d4325f26a9ba1dfc78d2da95a5c876b7ef846d2d148c4ba",
+      "runs_and_results": [
+        3,
+        6
+      ]
+    }
+  },
+  {
+    "release": {
+      "entries": 2563,
+      "unpacked_bytes": 564749850,
+      "tag": "v3.4.18",
+      "archive_sha256": "c8d56399be8031cfc0e75c4560e7b14870c229a0de27109fff12b17ec72730cb",
+      "zip_bytes": 264520602,
+      "zip_crc_ok": true,
+      "package_lock_sha256": "5fe99d605de9ebb5b186e4b2b3a162edb51dede20d5573cdfc009e64473dc7c3"
+    },
+    "target": "linux-x64",
+    "node": "24.15.0",
+    "runtime_files_verified": 85,
+    "center": {
+      "role": "center",
+      "version": "3.4.18"
+    },
+    "knowledge": {
+      "file": "验收/工单.md",
+      "sha256": "73c44a41d53816a48ca23f9065061668b46c38f3def785401f8f6ceeea18e4c3"
+    },
+    "browser_launch": {
+      "playwright": "ok"
+    },
+    "playwright": {
+      "run_id": "run-179bb1973ff7"
+    },
+    "required_field": {
+      "run_id": "run-b316512f596e"
+    },
+    "api": {
+      "run_id": "run-2dd8a7130794"
+    },
+    "load": {
+      "run_id": "run-f704e195d47b",
+      "requests": 2
+    },
+    "captcha": "1234",
+    "retry": {
+      "report_id": "run_run-2dd8a7130794",
+      "missing_status": "failed",
+      "restored_status": "ready",
+      "snapshot_sha256": "4f479cf18d62a612e1c6815fd4c34e149f5103c24a2d7981c49d575edc8db482",
+      "runs_and_results": [
+        3,
+        6
+      ]
+    },
+    "setup": {
+      "ok": true,
+      "platform": {
+        "system": "linux",
+        "machine": "x64",
+        "target": "linux-x64",
+        "distribution": "Ubuntu 24.04.5 LTS",
+        "distribution_id": "ubuntu",
+        "libc": "glibc",
+        "libc_version": "2.39",
+        "uos": false,
+        "uos_hardware_verified": false
+      },
+      "browser": {
+        "ok": true,
+        "path": "/home/runner/work/_temp/autoskill-linux/fresh/bundle/autoskill/vendor/linux-x64/chrome/chrome-linux64/chrome",
+        "version": "Google Chrome for Testing 157.0.8103.78",
+        "major": 157
+      },
+      "settings": "/home/runner/work/_temp/autoskill-linux/fresh/本地数据 (new)/.local/runtime-settings/linux-x64.json",
+      "next": "autoskill/autoskill doctor --launch，然后在 DSH 安装解压根目录"
+    }
+  },
+  {
+    "release": {
+      "entries": 2563,
+      "unpacked_bytes": 561816835,
+      "tag": "v3.4.18",
+      "archive_sha256": "30a8943610f6df45d143c6fb028bfbe342004a9d95db1e6ed5ea424fa5a3f84b",
+      "zip_bytes": 266963296,
+      "zip_crc_ok": true,
+      "package_lock_sha256": "5fe99d605de9ebb5b186e4b2b3a162edb51dede20d5573cdfc009e64473dc7c3"
+    },
+    "target": "linux-arm64",
+    "node": "24.15.0",
+    "runtime_files_verified": 85,
+    "center": {
+      "role": "center",
+      "version": "3.4.18"
+    },
+    "knowledge": {
+      "file": "验收/工单.md",
+      "sha256": "73c44a41d53816a48ca23f9065061668b46c38f3def785401f8f6ceeea18e4c3"
+    },
+    "browser_launch": {
+      "playwright": "ok"
+    },
+    "playwright": {
+      "run_id": "run-c4dafef95722"
+    },
+    "required_field": {
+      "run_id": "run-c9e8e203c805"
+    },
+    "api": {
+      "run_id": "run-a3cbf2297802"
+    },
+    "load": {
+      "run_id": "run-4ae9ce2f07d6",
+      "requests": 2
+    },
+    "captcha": "1234",
+    "retry": {
+      "report_id": "run_run-a3cbf2297802",
+      "missing_status": "failed",
+      "restored_status": "ready",
+      "snapshot_sha256": "8fd5ff7ef1abaa17b2da9c559c9045a5efd44016cf5e4abf6119f00b6158e4c4",
+      "runs_and_results": [
+        3,
+        6
+      ]
+    },
+    "setup": {
+      "ok": true,
+      "platform": {
+        "system": "linux",
+        "machine": "arm64",
+        "target": "linux-arm64",
+        "distribution": "Ubuntu 24.04.5 LTS",
+        "distribution_id": "ubuntu",
+        "libc": "glibc",
+        "libc_version": "2.39",
+        "uos": false,
+        "uos_hardware_verified": false
+      },
+      "browser": {
+        "ok": true,
+        "path": "/home/runner/work/_temp/autoskill-linux/fresh/bundle/autoskill/vendor/linux-arm64/chrome/chrome-linux-arm64/chrome",
+        "version": "Google Chrome for Testing 157.0.8103.78",
+        "major": 157
+      },
+      "settings": "/home/runner/work/_temp/autoskill-linux/fresh/本地数据 (new)/.local/runtime-settings/linux-arm64.json",
+      "next": "autoskill/autoskill doctor --launch，然后在 DSH 安装解压根目录"
+    }
+  }
+]
