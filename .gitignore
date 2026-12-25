@@ -7,6 +7,7 @@ node_modules/
 *.tgz
 *.har
 .tear-failures/
+.spannercg/
 # local DeepSeek Harness source checkout
 /dsh/
 # bundled runtime: only in the offline package, never in git
