@@ -5,10 +5,10 @@
 ## 项目、多环境与盘点
 
 - `project list` · `project show` · `project create --name <名> --url <网址>`。
-- `project update <项目> --environments <JSON> --active-environment <env>`（含 `--page-guards --allow-origin --approve --timeout --page-load --insecure-tls`；禁改 `--url`）。
+- `project update <项目> --environments <JSON> --active-environment <env>`（含 `--page-guards <JSON文件或内联JSON> --allow-origin --approve --timeout --page-load --insecure-tls`；禁改 `--url`）。
 - 查 `context <项目>`、`cases <项目> --kind ui`（`--limit --cursor`）、`plan retest <项目> --task-id <ID>`（见[回归](replay-and-assets.md)）。
 - 知识库：`knowledge list` · `knowledge toc` · `knowledge search` · `knowledge read`（`--section/--heading`） · `knowledge write`。
-- 无 `--plan` 的 `record start <项目>` 仅短探（`--url`），用 `browser snapshot|discover|diag --recent 20`，`record status`、`record cancel`；禁外部脚本与截图验态。[录制](browser-recording.md) `--as-login` 与 `--plan` 互斥。
+- 无 `--plan` 的 `record start <项目>` 仅短探（`--url`），用 `browser snapshot|discover|diag --recent 20`，`record status`、`record cancel`；禁外部脚本与截图验态。[录制](browser-recording.md) `--as-login` 与 `--plan` 互斥。原生 CLI 不支持 `browser steps` 与 `browser type`，请逐条调用或用 `fill`/`press`。
 
 ## 最小示例
 

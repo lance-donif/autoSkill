@@ -5,7 +5,7 @@ description: 网页/接口测试、多环境免重录回归；复用资产，冻
 
 # autoSkill
 
-仅原生工具，禁外部Playwright/截图验态。给URL或仓库即开测，缺需求合用存量/知识，仅零信息才问。凭据禁入文档/回复（账号池/`${ENV:NAME}`）。
+仅原生工具，禁外部Playwright/截图验态。给URL或仓库即开测，缺需求合用存量/知识，仅零信息才问。凭据禁入文档/回复（账号池/`${ENV:NAME}`/`${TOTP:NAME}`）。
 
 主线：`open→snapshot→inventory.scan→next→design.generate→append→review(freeze:true)→run-cases→提交→回放→gaps清零→report.build→present`。禁解HTML，禁跳冻结。
 
