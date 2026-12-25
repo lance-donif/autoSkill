@@ -16,7 +16,7 @@ function withTempDir(fn: (root: string) => void): void {
   }
 }
 
-describe('generateTotp and ${TOTP:NAME}', () => {
+describe(`generateTotp and \${TOTP:NAME}`, () => {
   const rfcSecret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
 
   it('matches RFC 6238 SHA-1 official test vectors', () => {
@@ -36,13 +36,13 @@ describe('generateTotp and ${TOTP:NAME}', () => {
     assert.throws(() => secrets.generateTotp('NOT!VALID!BASE32'));
   });
 
-  it('collects and resolves ${TOTP:NAME} references', () => {
-    const refs = secrets.references({ code: '${TOTP:APP_2FA}', user: '${ENV:APP_USER}' });
+  it(`collects and resolves \${TOTP:NAME} references`, () => {
+    const refs = secrets.references({ code: `\${TOTP:APP_2FA}`, user: `\${ENV:APP_USER}` });
     assert.deepEqual([...refs].sort(), ['APP_2FA', 'APP_USER']);
 
     withTempDir((root) => {
       secrets.setSecret('APP_2FA', rfcSecret, root);
-      const resolved = secrets.resolve('${TOTP:APP_2FA}', root);
+      const resolved = secrets.resolve(`\${TOTP:APP_2FA}`, root);
       assert.match(String(resolved), /^\d{6}$/);
     });
   });
