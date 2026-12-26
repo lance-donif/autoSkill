@@ -231,8 +231,16 @@ function reconcileAccount(config: ProjectConfigLike): void {
 
 export function updateEnvironmentSelection(config: ProjectConfigLike, fields: Rec, root: string): void {
   if (fields.environments != null) {
+    const previousOrigins = [
+      typeof config.base_url === 'string' ? config.base_url : '',
+      ...environmentList(config).map((item) => item.base_url),
+    ].filter(Boolean);
     const normalized = normalizeEnvironments(fields.environments);
     config.environments = normalized;
+    if (previousOrigins.length) {
+      const existingRecorded = Array.isArray(config.recorded_origins) ? config.recorded_origins : [];
+      config.recorded_origins = [...new Set([...existingRecorded, ...previousOrigins].filter(Boolean))];
+    }
     if (!normalized.some((item) => item.id === config.active_environment_id)) Reflect.deleteProperty(config, 'active_environment_id');
     reconcileAccount(config);
   }

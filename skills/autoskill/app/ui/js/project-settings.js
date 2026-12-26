@@ -294,10 +294,32 @@ async function persistAccount(acc) {
   }
 }
 
-export function projectSettingsTabs(project, { runtime, credentials, sessionNode, exportNode, platformStore } = {}) {
+function buildNextEnvironment(environments, project, source = null) {
+  let number = environments.length + 1;
+  while (environments.some((item) => item.id === 'env-' + number)) number += 1;
+  const isFirst = environments.length === 0;
+  const defaultName = isFirst ? '默认环境' : (!environments.some((item) => item.name === '开发环境') ? '开发环境' : '环境 ' + number);
+  const copied = source ? source.entries.filter((row) => row.key.trim()).map((row) => ({ key: row.key.trim(), value: '' })) : [];
+  const created = normalizeEnv({
+    id: isFirst ? 'default' : 'env-' + number,
+    name: defaultName,
+    base_url: isFirst ? (project.base_url || '') : '',
+    is_default: isFirst,
+    login_required: Boolean(source?.login_required),
+    auth_mode: source?.login_required ? (source.auth_mode || 'account_password') : 'none',
+    platform_id: source?.platform_id || '',
+    platform_name: source?.platform_name || '',
+    entry: source?.entry ? { ...source.entry, login_url: '', target_url: '' } : undefined,
+  });
+  created.entries = copied;
+  return created;
+}
+
+export function projectSettingsTabs(project, { runtime, credentials, sessionNode, exportNode, platformStore, initialEnvId, addEnv } = {}) {
   const environments = (project.environments || []).map(normalizeEnv);
   let activeEnvId = project.active_environment_id || '';
-  let selectedEnvId = activeEnvId || environments.find((item) => item.is_default)?.id || environments[0]?.id || '';
+  let selectedEnvId = (initialEnvId && environments.some((item) => item.id === initialEnvId) ? initialEnvId : '')
+    || activeEnvId || environments.find((item) => item.is_default)?.id || environments[0]?.id || '';
   let activeTab = 'basic';
   const varFilter = { search: '', onlyEmpty: false, mode: 'table' };
   const accountsMap = seedAccounts(project, platformStore);
@@ -305,6 +327,17 @@ export function projectSettingsTabs(project, { runtime, credentials, sessionNode
   const markDirty = (id) => dirtyAccountIds.add(id);
   const snapshot = () => JSON.stringify({ environments: environments.map((env) => ({ ...env, entries: env.entries.filter((r) => r.key.trim() || r.value) })), activeEnvId });
   const original = snapshot();
+
+  const appendEnvironment = (source = null) => {
+    const created = buildNextEnvironment(environments, project, source);
+    environments.push(created);
+    selectedEnvId = created.id;
+    activeEnvId = created.id;
+  };
+  if (addEnv) {
+    const sourceEnv = environments.find((item) => item.id === selectedEnvId) || null;
+    appendEnvironment(sourceEnv);
+  }
 
   const envBar = h('div', { class: 'ps-env-bar stack' });
   const tabBar = h('div', { class: 'seg', role: 'tablist', 'aria-label': '项目设置标签' });
@@ -325,15 +358,10 @@ export function projectSettingsTabs(project, { runtime, credentials, sessionNode
       h('option', { value: '' }, '不复制变量名'),
       environments.map((item) => h('option', { value: item.id }, `复制「${item.name || item.id}」变量名 (${item.entries.filter((r) => r.key.trim()).length})`))) : null;
     const addBtn = h('button', { class: 'btn sm', type: 'button', onClick: () => {
-      let number = environments.length + 1;
-      while (environments.some((item) => item.id === 'env-' + number)) number += 1;
-      const source = copySelect?.value ? environments.find((item) => item.id === copySelect.value) : null;
-      const copied = source ? source.entries.filter((row) => row.key.trim()).map((row) => ({ key: row.key.trim(), value: '' })) : [];
-      const created = normalizeEnv({ id: 'env-' + number, name: '环境 ' + number, base_url: '', is_default: environments.length === 0 });
-      created.entries = copied;
-      environments.push(created);
-      selectedEnvId = created.id;
-      if (!activeEnvId) activeEnvId = created.id;
+      const source = copySelect?.value
+        ? environments.find((item) => item.id === copySelect.value)
+        : currentEnv();
+      appendEnvironment(copySelect?.value ? source : (source ? { ...source, entries: [] } : null));
       paintAll();
     } }, '添加环境');
     const removeBtn = env ? h('button', { class: 'btn sm danger', type: 'button', onClick: () => {
@@ -375,6 +403,7 @@ export function projectSettingsTabs(project, { runtime, credentials, sessionNode
           paintEnvBar();
         } });
       envPanel = h('div', { class: 'ps-env-panel stack' },
+        h('p', { class: 'hint' }, '修改地址或新增环境不会改写原测试用例，回放时自动复用；如需登录，请直接填写当前环境的账号密码（切换环境时自动使用对应账号）。'),
         h('div', { class: 'ps-two-col' },
           h('div', { class: 'field' }, h('label', { for: nameInput.id }, '环境名称'), nameInput),
           h('div', { class: 'field' }, h('label', { for: baseInput.id }, '环境地址'), baseInput)),

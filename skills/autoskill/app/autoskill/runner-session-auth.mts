@@ -91,42 +91,10 @@ export function withLoginCredentialOverrides(
   const actions = caseObj?.extensions?.automation?.actions;
   if (!Array.isArray(actions) || !actions.length) return caseObj;
 
-  interface FillEntry {
-    index: number;
-    step: RunnerActionStep;
-    locText: string;
-  }
-  const fillIndices: FillEntry[] = [];
-  for (let i = 0; i < actions.length; i += 1) {
-    const step = actions[i];
-    if (!step || (step.action !== 'fill' && step.action !== 'type')) continue;
-    const locText = JSON.stringify(ir.locators(step));
-    if (/captcha|验证码|图形码|verify[_-]?code|check[_-]?code/i.test(locText)) continue;
-    fillIndices.push({ index: i, step, locText });
-  }
-  if (!fillIndices.length) return caseObj;
+  const { fills, user: userEntry, pass: passEntry } = ir.locate_login_credential_steps(actions);
+  if (!fills.length) return caseObj;
 
-  const isPassHint = (entry: FillEntry): boolean => (
-    /type\s*=\s*['\\"]?password|password|passwd|pwd|密码|口令/i.test(entry.locText)
-    || /^\$\{ENV:.*(?:PASS|PWD|SECRET)/i.test(textOrEmpty(entry.step.value))
-  );
-  const isUserHint = (entry: FillEntry): boolean => (
-    /user|account|login|email|phone|mobile|账号|用户名|手机|邮箱|工号/i.test(entry.locText)
-  );
-
-  let passEntry: FillEntry | null = fillIndices.find(isPassHint) || null;
-  if (!passEntry && fillIndices.length >= 2) passEntry = fillIndices[1] ?? null;
-
-  let userEntry: FillEntry | null = fillIndices.find((e) => e !== passEntry && isUserHint(e)) || null;
-  if (!userEntry) {
-    const remaining = fillIndices.filter((e) => e !== passEntry);
-    const firstRem = remaining[0];
-    if (firstRem && (!passEntry || firstRem.index < passEntry.index || fillIndices.length >= 2)) {
-      userEntry = firstRem;
-    }
-  }
-
-  const canOverrideStep = (step: RunnerActionStep): boolean => {
+  const canOverrideStep = (step: RunnerActionStep | undefined): boolean => {
     const raw = textOrEmpty(step?.value);
     if (/^\{\{[A-Za-z_][A-Za-z0-9_:]*\}\}$/.test(raw)) return false;
     return true;
@@ -135,20 +103,20 @@ export function withLoginCredentialOverrides(
   const cloned = structuredClone(caseObj);
   const clonedActions = cloned.extensions?.automation?.actions;
   if (!clonedActions) return caseObj;
-  if (username && userEntry && canOverrideStep(userEntry.step)) {
-    const targetSig = JSON.stringify(ir.locators(userEntry.step));
-    for (const entry of fillIndices) {
+  if (username && userEntry && canOverrideStep(actions[userEntry.index])) {
+    const targetSig = userEntry.locText;
+    for (const entry of fills) {
       const target = clonedActions[entry.index];
-      if (target && entry !== passEntry && JSON.stringify(ir.locators(entry.step)) === targetSig && canOverrideStep(entry.step)) {
+      if (target && entry !== passEntry && entry.locText === targetSig && canOverrideStep(actions[entry.index])) {
         target.value = username;
       }
     }
   }
-  if (password && passEntry && canOverrideStep(passEntry.step)) {
-    const targetSig = JSON.stringify(ir.locators(passEntry.step));
-    for (const entry of fillIndices) {
+  if (password && passEntry && canOverrideStep(actions[passEntry.index])) {
+    const targetSig = passEntry.locText;
+    for (const entry of fills) {
       const target = clonedActions[entry.index];
-      if (target && JSON.stringify(ir.locators(entry.step)) === targetSig && canOverrideStep(entry.step)) {
+      if (target && entry.locText === targetSig && canOverrideStep(actions[entry.index])) {
         target.value = password;
       }
     }

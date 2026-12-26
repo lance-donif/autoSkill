@@ -76,7 +76,10 @@ async function switchContext(project, patch) {
 }
 
 function projectEnvPicker(project, activeEnv) {
-  if (!project.environments?.length) return null;
+  if (!project.environments?.length) {
+    return h('button', { class: 'btn sm', type: 'button', 'aria-label': '配置运行环境', dataset: { projectEnv: project.id },
+      onClick: () => projectSettings(project.id, { addEnv: true }) }, icon('globe'), '配置环境');
+  }
   const button = h('button', { class: 'btn sm', type: 'button', 'aria-label': '切换运行环境', dataset: { projectEnv: project.id } },
     icon('globe'), activeEnv?.name || '选择环境', icon('chevron'));
   return menuButton(button, (menu, close) => {
@@ -91,6 +94,15 @@ function projectEnvPicker(project, activeEnv) {
         },
       }));
     }
+    menu.append(h('div', { class: 'menu-sep', role: 'separator' }));
+    menu.append(menuItem('编辑当前环境（地址/账号）', {
+      glyph: 'edit',
+      onPick: () => { close(); void projectSettings(project.id, { envId: activeEnv?.id }); },
+    }));
+    menu.append(menuItem('新增开发环境', {
+      glyph: 'plus',
+      onPick: () => { close(); void projectSettings(project.id, { addEnv: true }); },
+    }));
   });
 }
 
@@ -808,7 +820,7 @@ function caseDeletionNotice() {
     h('button', { class: 'btn sm icon', 'aria-label': '关闭删除提示', onClick: () => { deletionErrors = []; refresh(); } }, icon('x')))];
 }
 
-async function projectSettings(projectId) {
+async function projectSettings(projectId, options = {}) {
   const source = location.hash;
   let project;
   let platformStore = null;
@@ -838,7 +850,7 @@ async function projectSettings(projectId) {
       h('a', { class: 'btn', href: `/api/projects/${projectId}/report`, download: '' }, icon('table'), 'Excel 测试报告'),
       h('a', { class: 'btn', href: `/api/projects/${projectId}/postman?part=collection`, download: '' }, icon('api'), 'Postman 集合'),
       h('a', { class: 'btn', href: `/api/projects/${projectId}/postman?part=environment`, download: '' }, 'Postman 环境')));
-  const tabs = projectSettingsTabs(project, { runtime, credentials, sessionNode, exportNode, platformStore });
+  const tabs = projectSettingsTabs(project, { runtime, credentials, sessionNode, exportNode, platformStore, initialEnvId: options.envId, addEnv: options.addEnv });
 
   const save = h('button', { class: 'btn primary', type: 'button' }, '保存');
   save.addEventListener('click', async () => {

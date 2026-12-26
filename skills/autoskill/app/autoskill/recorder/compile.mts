@@ -2,7 +2,9 @@
 import { textOrEmpty } from '../core/text.mts';
 import * as builder from '../builder.mts';
 import * as candidatePublication from '../candidate-publication.mts';
+import * as environments from '../environments.mts';
 import * as executionInputs from '../execution-inputs.mts';
+import * as platformAccounts from '../platform-accounts.mts';
 import * as projects from '../projects.mts';
 import * as ir from '../replay/ir.mts';
 import * as secrets from '../secrets.mts';
@@ -833,6 +835,104 @@ function recordingVerification(rec: RecordingLike, cleanedActions: RecordingStep
   return { extensions, detail };
 }
 
+const TEMPLATE_VALUE_RE = /^(?:\{\{[A-Za-z_][A-Za-z0-9_:]*\}\}|\$\{ENV:[A-Za-z_][A-Za-z0-9_]*\})$/;
+
+function normalizeStepUrls(steps: RecordingStep[], baseUrl: string, rebase: unknown): RecordingStep[] {
+  return steps.map((step) => {
+    const next: RecordingStep = { ...step };
+    if ((next.action === 'goto' || next.action === 'tab_new') && typeof next.url === 'string') {
+      next.url = ir.normalize_case_url(next.url, baseUrl, rebase);
+    }
+    if ((next.assertion === 'url' || next.assertion === 'url_contains') && typeof next.expected === 'string') {
+      next.expected = ir.normalize_url_assertion(next.expected, baseUrl, rebase);
+    }
+    return next;
+  });
+}
+
+function sanitizeEnvAccountId(raw: string): string {
+  const clean = raw.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[^a-z0-9]+|-+$/g, '').slice(0, 48);
+  return clean || 'acc-default';
+}
+
+function parameterizeCompiledLogin(
+  projectId: string,
+  projectCfg: JsonRecord,
+  actions: RecordingStep[],
+  asLogin: boolean,
+): string[] {
+  const { fills, user, pass } = ir.locate_login_credential_steps(actions, { allowPositionalFallback: asLogin });
+  if (!user && !pass) return [];
+  const isLiteral = (val: string): boolean => Boolean(val) && !TEMPLATE_VALUE_RE.test(val);
+  const userLiteral = user && isLiteral(user.value) ? user.value : '';
+  const passLiteral = pass && isLiteral(pass.value) ? pass.value : '';
+  if (!asLogin) {
+    return passLiteral
+      ? ['检测到非登录前置用例包含硬编码密码字段；建议改用 {{username}} / {{password}} 或通过 --as-login 录制为登录前置，以便跨环境自动切换。']
+      : [];
+  }
+  if (!userLiteral && !passLiteral) return [];
+
+  if (userLiteral && user) {
+    for (const entry of fills) {
+      const target = actions[entry.index];
+      if (target && entry !== pass && entry.locText === user.locText && isLiteral(entry.value)) {
+        target.value = '{{username}}';
+      }
+    }
+  }
+  if (passLiteral && pass) {
+    for (const entry of fills) {
+      const target = actions[entry.index];
+      if (target && entry.locText === pass.locText && isLiteral(entry.value)) {
+        target.value = '{{password}}';
+      }
+    }
+  }
+
+  const list = environments.environmentList(projectCfg).map((item) => structuredClone(item));
+  const targetEnv = environments.environmentOf(projectCfg)
+    ?? list[0]
+    ?? {
+      id: 'default',
+      name: '默认环境',
+      base_url: textOrEmpty(projectCfg.base_url),
+      variables: {},
+      is_default: true,
+    };
+  if (!list.some((item) => item.id === targetEnv.id)) list.push(targetEnv);
+  const existingAccount = environments.accountOf(projectCfg, targetEnv, null, { includePassword: true });
+  const hasUsableCreds = Boolean(existingAccount && (existingAccount.username || existingAccount.password));
+  if (hasUsableCreds) {
+    return ['登录步骤已参数化为 {{username}} / {{password}}，并保留当前环境已配置的账号凭据。'];
+  }
+
+  const accountId = sanitizeEnvAccountId(`acc-${projectId}-${targetEnv.id}`);
+  platformAccounts.upsertAccount(accountId, {
+    environment_key: targetEnv.id,
+    environment_name: targetEnv.name,
+    label: userLiteral || targetEnv.name || '默认账号',
+    username: userLiteral,
+    password: passLiteral,
+  });
+  const updatedEnvs = list.map((item) => {
+    if (item.id !== targetEnv.id) return item;
+    const ids = [...new Set([...(Array.isArray(item.account_ids) ? item.account_ids : []), accountId])];
+    return {
+      ...item,
+      login_required: true,
+      auth_mode: 'account_password',
+      account_ids: ids,
+      default_account_id: item.default_account_id || accountId,
+    };
+  });
+  projects.updateProject(projectId, {
+    environments: updatedEnvs,
+    active_environment_id: targetEnv.id,
+  });
+  return ['已将登录账号密码提取至当前环境账号（步骤已参数化为 {{username}} / {{password}}），切换环境时只需修改对应环境账号即可回放。'];
+}
+
 export function build(
   projectId: string,
   rec: RecordingLike,
@@ -846,21 +946,30 @@ export function build(
   const [actions, checks] = splitSteps(rec.steps);
   const setup = rec.setup_cases ?? [];
   const [baseStartUrl, baseCleanedActions] = cleanLeadingActions(rec.start_url ?? '', actions, { hasSetup: Boolean(setup.length) });
-  const [startUrl, cleanedActions, prependedPrefixCount] = applySharedPrefix(baseStartUrl, baseCleanedActions, rec, setup);
+  const [rawStartUrl, cleanedActions, prependedPrefixCount] = applySharedPrefix(baseStartUrl, baseCleanedActions, rec, setup);
+  const projectCfg = projects.config(projectId);
+  const baseUrl = textOrEmpty(projectCfg.base_url);
+  const rebase = ir.rebase_origins(projectCfg);
+  const envOrigins = environments.environmentList(projectCfg).map((e) => e.base_url).filter(Boolean);
+  const allRebase = [...new Set([...(rebase ?? []), ...envOrigins])];
+  const startUrl = ir.normalize_case_url(rawStartUrl, baseUrl, allRebase);
+  const normalizedActions = normalizeStepUrls(cleanedActions, baseUrl, allRebase);
+  const normalizedChecks = normalizeStepUrls(checks, baseUrl, allRebase);
+  const loginNotes = parameterizeCompiledLogin(projectId, projectCfg, normalizedActions, Boolean(rec.as_login));
   const uiId = candidatePublication.nextCaseId(projectId, 'ui');
   const loginUi = rec.as_login ? uiId : (rec.used_login ? (auth.ui_case ?? null) : null);
-  const automation: JsonRecord = { start_url: startUrl, actions: cleanedActions, assertions: checks };
+  const automation: JsonRecord = { start_url: startUrl, actions: normalizedActions, assertions: normalizedChecks };
   if (setup.length) automation.setup_cases = setup;
   const preparation = setup.flatMap((stage) => stage.automation.actions ?? []);
   const uiCase = builder.ui_case(uiId, title, automation, {
     module: moduleName || (rec.as_login ? '登录' : ''),
     category: category || (rec.as_login ? '登录' : ''),
-    risk: uiRisk([...preparation, ...cleanedActions]),
+    risk: uiRisk([...preparation, ...normalizedActions]),
     depends_on: loginUi && loginUi !== uiId ? [loginUi] : null,
     test_case_document: rec.test_case_document,
   } as unknown as Parameters<typeof builder.ui_case>[3]) as unknown as ApiCaseLike;
   if (moduleName) uiCase.module = moduleName;
-  const { extensions: recExt, detail: evidenceDetail } = recordingVerification(rec, cleanedActions, checks);
+  const { extensions: recExt, detail: evidenceDetail } = recordingVerification(rec, normalizedActions, normalizedChecks);
   Object.assign(uiCase.extensions, recExt);
   if (prependedPrefixCount > 0) {
     uiCase.extensions.nav_prefix = {
@@ -881,6 +990,7 @@ export function build(
   }
 
   const compiler = new Compiler(projectId, rec, state, loginUi);
+  compiler.notes.push(...loginNotes);
   const base = projects.config(projectId).base_url;
   const [capturedRaw, notes] = harlib.entries(har, textOrEmpty(base));
   const captured = capturedRaw as unknown as HarEntryLike[];

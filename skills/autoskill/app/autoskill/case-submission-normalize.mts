@@ -349,12 +349,17 @@ export function parseTarget(token: unknown): LocatorTarget {
   return { by: 'css', value: text };
 }
 
-function relativeUrl(url: string, baseUrl: string): string {
-  if (baseUrl && (url.startsWith('http://') || url.startsWith('https://')) && ir.origin_of(url) === baseUrl.replace(/\/+$/, '')) {
-    const u = new URL(url);
-    return (u.pathname || '/') + u.search + u.hash;
-  }
-  return url;
+function normalizeUrlSteps(steps: JsonRecord[], baseUrl: string, rebase: unknown): JsonRecord[] {
+  return steps.map((step) => {
+    const next = { ...step };
+    if ((next.action === 'goto' || next.action === 'tab_new') && typeof next.url === 'string') {
+      next.url = ir.normalize_case_url(next.url, baseUrl, rebase);
+    }
+    if ((next.assertion === 'url' || next.assertion === 'url_contains') && typeof next.expected === 'string') {
+      next.expected = ir.normalize_url_assertion(next.expected, baseUrl, rebase);
+    }
+    return next;
+  });
 }
 
 function normalizeTargetValue(raw: unknown): JsonRecord[] {
@@ -479,7 +484,13 @@ export function normalizeUiAutomation(
   const existingAuto: AutomationRecord = current ? (current.extensions?.automation ?? {}) : {};
   let startUrl: unknown = payload.start_url || autoIn.start_url || existingAuto.start_url || info.start_url;
   if (typeof startUrl !== 'string' || !startUrl.trim()) throw new Error('UI 用例缺少 start_url');
-  startUrl = relativeUrl(startUrl.trim(), asString(config.base_url));
+  const baseUrl = asString(config.base_url);
+  const rebase = ir.rebase_origins(config);
+  const envOrigins = Array.isArray(config.environments)
+    ? config.environments.map((e) => (isRecord(e) && typeof e.base_url === 'string' ? e.base_url : '')).filter(Boolean)
+    : [];
+  const allRebase = [...new Set([...(rebase ?? []), ...envOrigins])];
+  startUrl = ir.normalize_case_url(startUrl.trim(), baseUrl, allRebase);
 
   const rawActions = Object.hasOwn(payload, 'actions')
     ? payload.actions
@@ -488,8 +499,16 @@ export function normalizeUiAutomation(
     ? payload.assertions
     : (Object.hasOwn(autoIn, 'assertions') ? autoIn.assertions : (current ? (existingAuto.assertions ?? []) : []));
   if (!Array.isArray(rawActions) || !Array.isArray(rawAssertions)) throw new Error('actions 与 assertions 必须是数组');
-  const actions = rawActions.map((item) => normalizeStep(item, { isAssertion: isRecord(item) && Object.hasOwn(item, 'assertion') }));
-  const assertions = rawAssertions.map((item) => normalizeStep(item, { isAssertion: true }));
+  const actions = normalizeUrlSteps(
+    rawActions.map((item) => normalizeStep(item, { isAssertion: isRecord(item) && Object.hasOwn(item, 'assertion') })),
+    baseUrl,
+    allRebase,
+  );
+  const assertions = normalizeUrlSteps(
+    rawAssertions.map((item) => normalizeStep(item, { isAssertion: true })),
+    baseUrl,
+    allRebase,
+  );
   const automation: AutomationRecord = { start_url: startUrl as string, actions, assertions };
   if (automation.actions?.length === 0 || !hasBusinessActions({ kind: 'ui', extensions: { automation } })) {
     throw new Error(

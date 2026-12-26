@@ -1110,6 +1110,108 @@ function escapeRegExpLiteral(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+export function normalize_case_url(
+  url: string,
+  base_url: string | null | undefined,
+  rebase: unknown = null,
+): string {
+  if (typeof url !== 'string') return url;
+  const trimmed = url.trim();
+  if (!trimmed) return trimmed;
+  const parts = splitUrl(trimmed);
+  if (!parts.scheme || !WEB_SCHEMES.includes(parts.scheme) || !parts.authority) {
+    return trimmed;
+  }
+  const extra = Array.isArray(rebase) ? rebase : (rebase ? [rebase] : []);
+  const authorities = normalizeRebaseAuthorities([base_url, ...extra]);
+  if (!authorities.has(parts.authority.toLowerCase())) return trimmed;
+  const path = parts.path || '/';
+  const query = parts.query ? `?${parts.query}` : '';
+  const fragment = parts.fragment ? `#${parts.fragment}` : '';
+  return `${path}${query}${fragment}`;
+}
+
+export function normalize_url_assertion(
+  expected: string,
+  base_url: string | null | undefined,
+  rebase: unknown = null,
+): string {
+  if (typeof expected !== 'string' || !expected) return expected;
+  const extra = Array.isArray(rebase) ? rebase : (rebase ? [rebase] : []);
+  const authorities = normalizeRebaseAuthorities([base_url, ...extra]);
+  if (!authorities.size) return expected;
+  if (splitUrl(expected).scheme) {
+    const stripped = normalize_case_url(expected, base_url, rebase);
+    if (stripped !== expected) return stripped;
+  }
+  for (const auth of authorities) {
+    const esc = escapeRegExpLiteral(auth);
+    const originRe = new RegExp(`^https?:\\/\\/${esc}(?=[/?#]|$)`, 'i');
+    if (originRe.test(expected)) {
+      return expected.replace(originRe, '') || '/';
+    }
+    const protoRelRe = new RegExp(`^\\/\\/${esc}(?=[/?#]|$)`, 'i');
+    if (protoRelRe.test(expected)) {
+      return expected.replace(protoRelRe, '') || '/';
+    }
+    const bareAuthRe = new RegExp(`^${esc}(?=[/?#]|$)`, 'i');
+    if (bareAuthRe.test(expected)) {
+      return expected.replace(bareAuthRe, '') || '/';
+    }
+  }
+  return expected;
+}
+
+export interface LoginCredentialStepMatch {
+  index: number;
+  locText: string;
+  value: string;
+}
+
+export interface LoginCredentialSteps {
+  fills: LoginCredentialStepMatch[];
+  user: LoginCredentialStepMatch | null;
+  pass: LoginCredentialStepMatch | null;
+}
+
+export function locate_login_credential_steps(
+  actions: unknown,
+  { allowPositionalFallback = true }: { allowPositionalFallback?: boolean } = {},
+): LoginCredentialSteps {
+  if (!Array.isArray(actions) || !actions.length) return { fills: [], user: null, pass: null };
+  const fills: LoginCredentialStepMatch[] = [];
+  for (let i = 0; i < actions.length; i += 1) {
+    const step = actions[i];
+    if (!isObject(step) || (step.action !== 'fill' && step.action !== 'type')) continue;
+    const locText = JSON.stringify(locators(step));
+    if (/captcha|验证码|图形码|verify[_-]?code|check[_-]?code/i.test(locText)) continue;
+    const rawVal = step.value === null || step.value === undefined ? '' : String(step.value);
+    fills.push({ index: i, locText, value: rawVal });
+  }
+  if (!fills.length) return { fills: [], user: null, pass: null };
+
+  const isPassHint = (entry: LoginCredentialStepMatch): boolean => (
+    /type\s*=\s*['\\"]?password|password|passwd|pwd|密码|口令/i.test(entry.locText)
+    || /^\$\{ENV:.*(?:PASS|PWD|SECRET)/i.test(entry.value)
+  );
+  const isUserHint = (entry: LoginCredentialStepMatch): boolean => (
+    /user|account|login|email|phone|mobile|账号|用户名|手机|邮箱|工号/i.test(entry.locText)
+  );
+
+  let pass: LoginCredentialStepMatch | null = fills.find(isPassHint) ?? null;
+  if (!pass && allowPositionalFallback && fills.length >= 2) pass = fills[1] ?? null;
+
+  let user: LoginCredentialStepMatch | null = fills.find((e) => e !== pass && isUserHint(e)) ?? null;
+  if (!user && allowPositionalFallback) {
+    const remaining = fills.filter((e) => e !== pass);
+    const firstRem = remaining[0];
+    if (firstRem && (!pass || firstRem.index < pass.index || fills.length >= 2)) {
+      user = firstRem;
+    }
+  }
+  return { fills, user, pass };
+}
+
 export function rebase_expected_url(expected: string, base_url: string | null | undefined, rebase: unknown = null): string {
   if (typeof expected !== 'string' || !expected || !base_url) return expected;
   const target = splitUrl(base_url);

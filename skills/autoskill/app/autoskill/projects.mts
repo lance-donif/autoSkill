@@ -195,8 +195,16 @@ function slug(name: string, url: string, root: string, connection: SqliteConnect
 }
 
 function initialDocuments(id: string, name: string, category: string, url: string, origin: string): ProjectDocuments {
+  const environments = [{
+    id: 'default',
+    name: '默认环境',
+    base_url: origin,
+    variables: {},
+    is_default: true,
+  }];
   return { metadata: { id, name, category: category.trim(), start_url: url, schema_version: '1.1.0', created_at: now() },
     config: { mode: 'auto', execution_authorized: true, base_url: origin, allowed_origins: origin ? [origin] : [],
+      environments, active_environment_id: 'default',
       approvals: [], timeout_seconds: 20, cleanup_status: '未执行；未创建数据' }, auth: {} };
 }
 
@@ -433,6 +441,16 @@ function updateAddress(config: JsonRecord, fields: UpdateProjectFields, connecti
       config.recorded_origins = [...new Set([...asStringArray(config.recorded_origins), previousBase].filter(Boolean))];
     }
     config.base_url = origin;
+    if (fields.environments == null && Array.isArray(config.environments) && config.environments.length === 1) {
+      const sole = config.environments[0];
+      if (isRecord(sole)) {
+        const prevEnvUrl = typeof sole.base_url === 'string' ? sole.base_url.trim() : '';
+        if (prevEnvUrl && prevEnvUrl !== origin) {
+          config.recorded_origins = [...new Set([...asStringArray(config.recorded_origins), prevEnvUrl].filter(Boolean))];
+        }
+        sole.base_url = origin;
+      }
+    }
     config.allowed_origins = origin
       ? [...new Set([origin, ...asStringArray(config.recorded_origins), ...asStringArray(config.allowed_origins)].filter(Boolean))].sort()
       : [];

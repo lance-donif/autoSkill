@@ -4,6 +4,7 @@ import * as caseDocument from './case-document.mts';
 import * as store from './core/store.mts';
 import { one } from './database.mts';
 import * as domain from './domain.mts';
+import * as environments from './environments.mts';
 import * as executionInputs from './execution-inputs.mts';
 import { isRecord, stableJson } from './files.mts';
 import { withProjectLock } from './locking.mts';
@@ -284,6 +285,66 @@ function validateCandidate(candidate: CaseLike, projectId: string): void {
   executionInputs.buildPlan([candidate.id], active as unknown as Parameters<typeof executionInputs.buildPlan>[1]);
 }
 
+function normalizeAndCheckUiUrls(draft: CaseLike, current: CaseLike, projectId: string): void {
+  const auto = draft.extensions?.automation;
+  if (!isRecord(auto)) return;
+  const origAuto = isRecord(current.extensions?.automation) ? current.extensions.automation : {};
+  const config = projects.config(projectId);
+  const baseUrl = typeof config.base_url === 'string' ? config.base_url : '';
+  const rebase = ir.rebase_origins(config);
+  const envOrigins = environments.environmentList(config).map((item) => item.base_url).filter(Boolean);
+  const allRebase = [...new Set([...(rebase ?? []), ...envOrigins])];
+  const allowedOrigins = new Set<string>();
+  for (const candidate of [
+    baseUrl,
+    ...allRebase,
+    ...(Array.isArray(config.allowed_origins) ? config.allowed_origins : []),
+  ]) {
+    if (typeof candidate !== 'string' || !candidate.trim()) continue;
+    try {
+      const origin = ir.origin_of(candidate.trim()).toLowerCase();
+      if (origin && !origin.endsWith('://')) allowedOrigins.add(origin);
+    } catch {
+      // Ignore malformed origin entries already stored on project config.
+    }
+  }
+  const validateNavUrl = (url: string, previousUrl: string): string => {
+    const trimmed = url.trim();
+    if (!trimmed || trimmed.includes('{{')) return trimmed;
+    if (/^https?:\/\//i.test(trimmed) && trimmed !== previousUrl.trim()) {
+      const origin = ir.origin_of(trimmed).toLowerCase();
+      if (!allowedOrigins.has(origin)) {
+        throw new Error(`目标地址 ${origin} 不在项目环境白名单中，请通过「项目设置 → 运行环境」添加或修改环境地址`);
+      }
+    }
+    return ir.normalize_case_url(trimmed, baseUrl, allRebase);
+  };
+  if (typeof auto.start_url === 'string') {
+    auto.start_url = validateNavUrl(auto.start_url, typeof origAuto.start_url === 'string' ? origAuto.start_url : '');
+  }
+  const origActions = Array.isArray(origAuto.actions) ? origAuto.actions : [];
+  if (Array.isArray(auto.actions)) {
+    auto.actions.forEach((step, idx) => {
+      if (!isRecord(step)) return;
+      const origStep = isRecord(origActions[idx]) ? origActions[idx] : {};
+      if ((step.action === 'goto' || step.action === 'tab_new') && typeof step.url === 'string') {
+        step.url = validateNavUrl(step.url, typeof origStep.url === 'string' ? origStep.url : '');
+      }
+      if ((step.assertion === 'url' || step.assertion === 'url_contains') && typeof step.expected === 'string') {
+        step.expected = ir.normalize_url_assertion(step.expected, baseUrl, allRebase);
+      }
+    });
+  }
+  if (Array.isArray(auto.assertions)) {
+    for (const step of auto.assertions) {
+      if (!isRecord(step)) continue;
+      if ((step.assertion === 'url' || step.assertion === 'url_contains') && typeof step.expected === 'string') {
+        step.expected = ir.normalize_url_assertion(step.expected, baseUrl, allRebase);
+      }
+    }
+  }
+}
+
 export function save(projectId: string, caseId: string, candidate: unknown, expectedContentRevision: unknown) {
   if (typeof expectedContentRevision !== 'string' || !domain.HASH.test(expectedContentRevision)) {
     throw new Error('保存需要完整定义 GET 返回的 expected_content_revision');
@@ -294,7 +355,10 @@ export function save(projectId: string, caseId: string, candidate: unknown, expe
     if (revision !== expectedContentRevision) throw new CaseEditConflictError(current);
     const draft = structuredClone(candidate);
     checkShape(draft, current);
-    if (draft.kind === 'ui') validateUiActions(draft, current);
+    if (draft.kind === 'ui') {
+      validateUiActions(draft, current);
+      normalizeAndCheckUiUrls(draft, current, projectId);
+    }
     mergeDocument(draft, current);
     preserveProvenance(draft, current);
     validateCandidate(draft, projectId);
