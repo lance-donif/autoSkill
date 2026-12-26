@@ -46,6 +46,8 @@ export interface FrozenDesignContext {
   scenarios?: unknown[];
 }
 
+const EXECUTABLE_PHASES = new Set<string>([PHASES.READY, PHASES.EXECUTING]);
+
 export const EXPLORATION_ACTIONS = Object.freeze(
   new Set([
     'open',
@@ -328,7 +330,9 @@ function resolveFrozenDesignContext(params: Record<string, unknown>): FrozenDesi
   const scope: Record<string, unknown> = { taskId, session: taskId, root: params.root };
   const lc = getLifecycle(projectId, scope);
   const dp = getDesignPlan(projectId, scope);
-  if (!cleanToken(lc.design_hash) || !lc.design_version) return null;
+  if (!EXECUTABLE_PHASES.has(lc.phase) || !cleanToken(lc.frozen_at) || !cleanToken(lc.design_hash) || !lc.design_version) {
+    return null;
+  }
   return {
     project_id: projectId,
     task_id: lc.task_id || taskId || 'default',

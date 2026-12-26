@@ -382,7 +382,7 @@ function encodeSocksAddress(host: string): Buffer {
   return Buffer.concat([Buffer.from([0x03, hostBuf.length]), hostBuf]);
 }
 
-function socks5Connect(proxyUrl: string, { rejectUnauthorized }: { rejectUnauthorized: boolean }) {
+function socks5Connect(proxyUrl: string, { rejectUnauthorized, timeoutMs = 20000 }: { rejectUnauthorized: boolean; timeoutMs?: number }) {
   const proxy = new URL(proxyUrl);
   const proxyHost = proxy.hostname.replace(/^\[|\]$/g, '');
   const proxyPort = Number(proxy.port || 1080);
@@ -395,13 +395,25 @@ function socks5Connect(proxyUrl: string, { rejectUnauthorized }: { rejectUnautho
     const socket = net.connect({ host: proxyHost, port: proxyPort });
     let settled = false;
 
+    const onTimeout = (): void => {
+      fail(new Error('SOCKS5 代理握手超时'));
+    };
+
     const fail = (err: unknown): void => {
       if (settled) return;
       settled = true;
+      socket.off('timeout', onTimeout);
+      socket.setTimeout(0);
       socket.destroy();
       callback(err instanceof Error ? err : new Error(String(err)), null);
     };
 
+    const clearHandshakeTimeout = (): void => {
+      socket.off('timeout', onTimeout);
+      socket.setTimeout(0);
+    };
+
+    socket.setTimeout(timeoutMs, onTimeout);
     socket.once('error', fail);
     socket.once('connect', async () => {
       try {
@@ -441,11 +453,13 @@ function socks5Connect(proxyUrl: string, { rejectUnauthorized }: { rejectUnautho
           tlsSocket.once('secureConnect', () => {
             if (!settled) {
               settled = true;
+              clearHandshakeTimeout();
               callback(null, tlsSocket);
             }
           });
         } else if (!settled) {
           settled = true;
+          clearHandshakeTimeout();
           callback(null, socket);
         }
       } catch (err) {
@@ -463,7 +477,9 @@ export function createDispatcher(targetUrl: URL | string, config: ApiClientConfi
   }
   const scheme = new URL(proxyUrl).protocol.toLowerCase();
   if (scheme.startsWith('socks')) {
-    return new Agent({ connect: socks5Connect(proxyUrl, { rejectUnauthorized }) as NonNullable<ConstructorParameters<typeof Agent>[0]>['connect'] });
+    const rawTimeout = Number(config.get?.('timeout_seconds') ?? config.timeout_seconds ?? 20);
+    const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.round(rawTimeout * 1000) : 20000;
+    return new Agent({ connect: socks5Connect(proxyUrl, { rejectUnauthorized, timeoutMs }) as NonNullable<ConstructorParameters<typeof Agent>[0]>['connect'] });
   }
   const normalizedProxy = scheme === 'all:' ? proxyUrl.replace(/^all:(?:\/\/)?/i, 'http://') : proxyUrl;
   return new ProxyAgent({
@@ -549,7 +565,7 @@ function checks(caseObj: ApiCaseDef, response: NormalizedResponse, parsed: unkno
       actual: absent ? '未包含' : '意外包含',
     });
   }
-  if (Object.hasOwn(rules, 'max_ms')) {
+  if (Object.hasOwn(rules, 'max_ms') && rules.max_ms != null) {
     rows.push({
       name: '响应时间不超过(ms)',
       passed: elapsedMs <= Number(rules.max_ms),
@@ -783,7 +799,7 @@ function mergeCookies(client: ApiClient, url: string, sent: HttpRequestOptions):
 function fillAssertions(caseObj: ApiCaseDef, variables: UnknownRecord): ApiCaseDef {
   const assertions: ApiCaseAssertions = { ...caseObj.assertions };
   let changed = false;
-  for (const key of ['json_equals', 'header_contains', 'body_contains']) {
+  for (const key of ['json_equals', 'header_contains', 'body_contains', 'body_not_contains']) {
     if (assertions[key]) {
       assertions[key] = fill(assertions[key], variables);
       changed = true;

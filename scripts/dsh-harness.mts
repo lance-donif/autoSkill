@@ -220,42 +220,56 @@ export async function startHarness({
     process.env.AUTOSKILL_TELEMETRY_PATH = resolvedTelemetryPath;
   }
   const shouldRestoreTelemetryEnv = Boolean(telemetryPath && resolvedTelemetryPath) || didSetEnvTelemetryPath;
-  const spec = runtimeSpec({ port: port ?? (await freePort()), workspace: root }) as RuntimeSpecLike;
-  if (!spec.node) throw new Error('找不到可用的 Node 运行时（需源码依赖或随包 Node）');
-  const instance = randomUUID();
-  const child = spawn(spec.node, spec.args, {
-    cwd: spec.cwd,
-    windowsHide: true,
-    stdio: ['pipe', 'ignore', 'inherit'],
-    env: {
-      ...process.env,
-      ...spec.env,
-      ...env,
-      AUTOSKILL_WORKSPACE: root,
-      AUTOSKILL_INSTANCE_ID: instance,
-      AUTOSKILL_HOST_PIPE: '1',
-      AUTOSKILL_HEADED: headed ? '1' : '0',
-      ...(resolvedTelemetryPath ? { AUTOSKILL_TELEMETRY_PATH: resolvedTelemetryPath } : {}),
-      ...(idleTtlMs ? { AUTOSKILL_BROWSER_IDLE_TTL_MS: String(idleTtlMs) } : {}),
-    },
-  });
+  const restoreTelemetryEnv = (): void => {
+    if (!shouldRestoreTelemetryEnv) return;
+    if (prevEnvTelemetryPath === undefined) delete process.env.AUTOSKILL_TELEMETRY_PATH;
+    else process.env.AUTOSKILL_TELEMETRY_PATH = prevEnvTelemetryPath;
+  };
+  let spec: RuntimeSpecLike;
+  let child: ReturnType<typeof spawn>;
+  let connected: ConnectedSpec | null;
   let exited = false;
-  const closed = new Promise<void>((done) => {
-    child.once('exit', () => {
-      exited = true;
-      done();
+  let closed: Promise<void>;
+  try {
+    spec = runtimeSpec({ port: port ?? (await freePort()), workspace: root }) as RuntimeSpecLike;
+    if (!spec.node) throw new Error('找不到可用的 Node 运行时（需源码依赖或随包 Node）');
+    const instance = randomUUID();
+    child = spawn(spec.node, spec.args, {
+      cwd: spec.cwd,
+      windowsHide: true,
+      stdio: ['pipe', 'ignore', 'inherit'],
+      env: {
+        ...process.env,
+        ...spec.env,
+        ...env,
+        AUTOSKILL_WORKSPACE: root,
+        AUTOSKILL_INSTANCE_ID: instance,
+        AUTOSKILL_HOST_PIPE: '1',
+        AUTOSKILL_HEADED: headed ? '1' : '0',
+        ...(resolvedTelemetryPath ? { AUTOSKILL_TELEMETRY_PATH: resolvedTelemetryPath } : {}),
+        ...(idleTtlMs ? { AUTOSKILL_BROWSER_IDLE_TTL_MS: String(idleTtlMs) } : {}),
+      },
     });
-    child.once('error', () => {
-      exited = true;
-      done();
+    closed = new Promise<void>((done) => {
+      child.once('exit', () => {
+        exited = true;
+        done();
+      });
+      child.once('error', () => {
+        exited = true;
+        done();
+      });
     });
-  });
-  child.stdin.on('error', () => undefined);
+    child.stdin?.on('error', () => undefined);
 
-  const connected = await waitForDashboard(spec, instance, () => exited);
-  if (!connected) {
-    killProcessTree(child.pid, () => child.kill());
-    throw new Error('仪表盘子进程未能启动');
+    connected = await waitForDashboard(spec, instance, () => exited);
+    if (!connected) {
+      killProcessTree(child.pid, () => child.kill());
+      throw new Error('仪表盘子进程未能启动');
+    }
+  } catch (err: unknown) {
+    restoreTelemetryEnv();
+    throw err;
   }
 
   const budgetState: BudgetState = {
@@ -347,7 +361,7 @@ export async function startHarness({
         [...knownAgents].map((ag) => service.browser(ag, { args: ['close'] }, AbortSignal.timeout(3000))),
       );
       try {
-        child.stdin.end();
+        child.stdin?.end();
       } catch {
         /* ignore */
       }
@@ -358,12 +372,7 @@ export async function startHarness({
       await closed;
       clearTimeout(forced);
     }
-    if (shouldRestoreTelemetryEnv) {
-      if (prevEnvTelemetryPath === undefined) delete process.env.AUTOSKILL_TELEMETRY_PATH;
-      else {
-        process.env.AUTOSKILL_TELEMETRY_PATH = prevEnvTelemetryPath;
-      }
-    }
+    restoreTelemetryEnv();
   }
 
   return {
@@ -474,8 +483,15 @@ async function serve(argv: string[]): Promise<void> {
       send(500, { text: `Error: ${message}`, isError: true });
     }
   });
+  let shuttingDown = false;
   control.on('error', (error: unknown) => {
     process.stderr.write(`dsh-harness control error: ${error instanceof Error ? error.message : String(error)}\n`);
+    if (shuttingDown) return;
+    shuttingDown = true;
+    process.exitCode = 1;
+    void harness.close().finally(() => {
+      process.exit(1);
+    });
   });
   process.on('unhandledRejection', (reason: unknown) => {
     process.stderr.write(`dsh-harness unhandledRejection: ${reason instanceof Error ? reason.message : String(reason)}\n`);

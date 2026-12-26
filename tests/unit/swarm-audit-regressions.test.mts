@@ -86,7 +86,7 @@ describe('Swarm audit regressions', () => {
   it('HostService.rememberBrowser preserves cached projectId when incoming projectId is undefined', () => {
     const dir = makeTempDir('autoskill-hostsvc-');
     try {
-      const svc = new HostService({ workspace: dir, baseUrl: 'http://127.0.0.1:0' });
+      const svc = new HostService({ workspace: dir, origin: 'http://127.0.0.1:0' });
       svc.rememberBrowser('s1', 'sess-a', 'proj-123', false, true);
       svc.rememberBrowser('s1', 'sess-a', undefined, false, false);
       const cached = [...svc.browserContext.values()][0];

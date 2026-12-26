@@ -227,7 +227,9 @@ function resolveInternalModule(fromAbs: string, specifier: string, vertexSet: Se
   const baseAbs = path.resolve(path.dirname(fromAbs), cleanSpec);
   const candidates = [
     baseAbs,
+    `${baseAbs}.mts`,
     `${baseAbs}.mjs`,
+    path.join(baseAbs, 'index.mts'),
     path.join(baseAbs, 'index.mjs'),
   ];
   for (const candidate of candidates) {

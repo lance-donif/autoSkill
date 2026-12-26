@@ -688,18 +688,11 @@ function checkModulesAndGraph(opts: CliOptions): { summary: DimensionSummary; ca
         if (consumer === coreFile) continue;
         if (!tokenRe.test(text)) continue;
         const importsThisCore = text.includes(coreBase) || text.includes(`core/${path.basename(coreFile)}`);
-        if (importsThisCore || text.includes(`import(`)) {
-          usedAnywhere = true;
-          if (!relPath(consumer).startsWith('tests/') && !relPath(consumer).startsWith('scripts/')) {
-            usedInProd = true;
-            break;
-          }
-        } else {
-          usedAnywhere = true;
-          if (!relPath(consumer).startsWith('tests/') && !relPath(consumer).startsWith('scripts/')) {
-            usedInProd = true;
-            break;
-          }
+        if (!importsThisCore) continue;
+        usedAnywhere = true;
+        if (!relPath(consumer).startsWith('tests/') && !relPath(consumer).startsWith('scripts/')) {
+          usedInProd = true;
+          break;
         }
       }
 

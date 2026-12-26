@@ -46,6 +46,7 @@ interface ApiAssertions {
   status?: number;
   header_contains?: Record<string, unknown>;
   body_contains?: string[];
+  body_not_contains?: string[] | string;
   max_ms?: number;
   json_equals?: Record<string, unknown>;
   schema?: unknown;
@@ -204,7 +205,15 @@ export function testScript(caseObj: ApiCase): string[] {
       `pm.test(${js(`响应内容包含 ${wanted.slice(0, 40)}`)}, () => pm.expect(pm.response.text()).to.include(String(__fill(${js(wanted)}))));`,
     );
   }
-  if (Object.hasOwn(rules, 'max_ms')) {
+  const bodyNotContains = Array.isArray(rules.body_not_contains)
+    ? rules.body_not_contains
+    : (typeof rules.body_not_contains === 'string' && rules.body_not_contains ? [rules.body_not_contains] : []);
+  for (const unwanted of bodyNotContains) {
+    lines.push(
+      `pm.test(${js(`响应内容不包含 ${unwanted.slice(0, 40)}`)}, () => pm.expect(pm.response.text()).to.not.include(String(__fill(${js(unwanted)}))));`,
+    );
+  }
+  if (Object.hasOwn(rules, 'max_ms') && rules.max_ms != null) {
     lines.push(
       `pm.test("响应时间不超过 ${rules.max_ms} ms", () => pm.expect(pm.response.responseTime).to.be.at.most(${rules.max_ms}));`,
     );

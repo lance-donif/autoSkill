@@ -4,7 +4,7 @@ import { lstatSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:
 import { basename, dirname, extname, join, posix, relative, resolve as resolvePath } from 'node:path';
 import { now } from './database.mts';
 import * as domain from './domain.mts';
-import { atomicWrite, isFile, isInside, sha256, sha256File, stripBom } from './files.mts';
+import { atomicWrite, canonicalPath, isFile, isInside, sha256, sha256File, stripBom } from './files.mts';
 import { relativePath as checkKnowledgeRelativePath } from './knowledge-path.mts';
 import { withProjectLock } from './locking.mts';
 import { withWorkspace, workspace } from './paths.mts';
@@ -34,6 +34,31 @@ export const KNOWLEDGE_TITLES: Readonly<Record<string, string>> = Object.freeze(
 function isSymlink(path: string): boolean {
   const info = lstatSync(path, { throwIfNoEntry: false });
   return Boolean(info?.isSymbolicLink());
+}
+
+function resolveSafeProjectTarget(projectDir: string, rel: string, errorMessage: string): string {
+  const realRoot = canonicalPath(projectDir);
+  const full = resolvePath(realRoot, ...rel.split('/'));
+  if (!isInside(realRoot, full)) throw new Error(errorMessage);
+  const parts = rel.split('/').filter(Boolean);
+  let current = realRoot;
+  let missingIndex = parts.length;
+  for (let i = 0; i < parts.length; i += 1) {
+    const candidate = join(current, parts[i]!);
+    const info = lstatSync(candidate, { throwIfNoEntry: false });
+    if (!info) {
+      missingIndex = i;
+      break;
+    }
+    if (info.isSymbolicLink()) throw new Error(errorMessage);
+    current = candidate;
+  }
+  const realAncestor = canonicalPath(current);
+  if (!isInside(realRoot, realAncestor)) throw new Error(errorMessage);
+  const tail = parts.slice(missingIndex);
+  const target = tail.length ? join(realAncestor, ...tail) : realAncestor;
+  if (!isInside(realRoot, target)) throw new Error(errorMessage);
+  return target;
 }
 
 function safeRelPath(rel: unknown): string {
@@ -125,9 +150,9 @@ export function fileFor(projectId: string, category = 'all', relPath = '', { roo
     throw new Error(`不支持的资料分类：${category}`);
   }
   const clean = safeRelPath(relPath);
-  const projectDir = resolvePath(projectPath(projectId, root));
-  const full = join(projectDir, ...clean.split('/'));
-  if (!isInside(projectDir, full) || isSymlink(full) || !isFile(full)) {
+  const projectDir = projectPath(projectId, root);
+  const full = resolveSafeProjectTarget(projectDir, clean, `项目资料不存在：${clean}`);
+  if (!isFile(full)) {
     throw new Error(`项目资料不存在：${clean}`);
   }
   if (category !== 'all' && classifyCategory(clean) !== category) {
@@ -166,13 +191,11 @@ export function writeKnowledge(
     throw new Error('知识库仅支持写入 Markdown 文件');
   }
   const fullRel = `knowledge/${validatedInner}`;
-  const projectDir = resolvePath(projectPath(projectId, root));
-  const full = join(projectDir, ...fullRel.split('/'));
-  if (!isInside(projectDir, full) || isSymlink(full)) {
-    throw new Error('知识文件路径无效');
-  }
+  const projectDir = projectPath(projectId, root);
+  resolveSafeProjectTarget(projectDir, fullRel, '知识文件路径无效');
   const body = typeof content === 'string' ? content : Buffer.from(content).toString('utf8');
   return withProjectLock(projectId, () => {
+    const full = resolveSafeProjectTarget(projectDir, fullRel, '知识文件路径无效');
     if (expectedHash && isFile(full)) {
       const currentHash = fileDigest(full);
       if (currentHash !== expectedHash) {

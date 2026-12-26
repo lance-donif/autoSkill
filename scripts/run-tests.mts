@@ -1,5 +1,5 @@
 // Parallel dynamic-queue Node 24 runner over Tear's official layers (unit / pbt / mbt).
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { accessSync, chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
@@ -117,10 +117,12 @@ function runFile(file: string, shardTmp: string, idx: number, fastMode = false):
     // test process controls completion, and never wait for a descendant to close stdout.
     const output = join(shardTmp, 'stdout.log');
     const errors = join(shardTmp, 'stderr.log');
-    const out = openSync(output, 'w');
-    const err = openSync(errors, 'w');
+    let out: number | null = null;
+    let err: number | null = null;
     let child: ChildProcess;
     try {
+      out = openSync(output, 'w');
+      err = openSync(errors, 'w');
       // On Windows this Chromium suite can stall after its last hook with zero active resources.
       // Check TAP below as well as the exit code. Node 24 can report an after-hook failure with status 0.
       const forceExitSuite = process.platform === 'win32' || file === 'tests/pbt/mock-ai-mutations-metamorphic.prop.test.mts';
@@ -128,8 +130,20 @@ function runFile(file: string, shardTmp: string, idx: number, fastMode = false):
       child = spawn(process.execPath, ['--test', '--test-reporter=tap', '--test-isolation=none', ...finish, file],
         { cwd: ROOT, env, stdio: ['ignore', out, err], windowsHide: true });
     } finally {
-      closeSync(out);
-      closeSync(err);
+      if (out !== null) {
+        try {
+          closeSync(out);
+        } catch {
+          void 0;
+        }
+      }
+      if (err !== null) {
+        try {
+          closeSync(err);
+        } catch {
+          void 0;
+        }
+      }
     }
     let failure = '';
     const timeoutMs = Number(process.env.AUTOSKILL_TEST_TIMEOUT_MS) > 0
@@ -137,6 +151,14 @@ function runFile(file: string, shardTmp: string, idx: number, fastMode = false):
       : 660_000;
     const timer = setTimeout(() => {
       failure = `[shard s${idx} timeout after ${Math.round(timeoutMs / 1000)}s] file=${file}`;
+      if (process.platform === 'win32' && typeof child.pid === 'number' && child.pid > 0) {
+        const killed = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+          windowsHide: true,
+          stdio: 'ignore',
+          timeout: 5000,
+        });
+        if (!killed.error && killed.status === 0) return;
+      }
       child.kill('SIGKILL');
     }, timeoutMs);
     child.on('error', (error: Error) => { failure = error.message; });

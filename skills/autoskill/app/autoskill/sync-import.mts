@@ -312,7 +312,7 @@ export function scan(
     }
   }
 
-  withNamedLock('sync-import', 'state', () => {
+  withNamedLock('sync-import', 'import', () => {
     const state = loadState(root);
     state.last_scan = { directory: folder, at: now(), scanned, imported: imported.length, deferred: deferred.length, skipped: skipped.length, errors: errors.length };
     saveState(state, root);

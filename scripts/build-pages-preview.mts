@@ -8,6 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJson, withTempDir } from './lib/fs-utils.mts';
 import { sha256Hex } from './lib/hash.mts';
+import { isInside } from './lib/path-utils.mts';
 import * as builder from '../skills/autoskill/app/autoskill/builder.mts';
 import * as caseFolders from '../skills/autoskill/app/autoskill/case-folders.mts';
 import * as dataPreferences from '../skills/autoskill/app/autoskill/data-preferences.mts';
@@ -403,7 +404,7 @@ function observationDetail(observation: ObservationRecord): JsonRecord {
   if (observation.screenshot_path) {
     const digest = observation.artifact_hashes.screenshot_sha256;
     const image = resolve(ROOT, observation.screenshot_path);
-    if (!image.startsWith(ROOT) || !image.endsWith('.png') || sha256Hex(readFileSync(image)) !== digest) {
+    if (!isInside(ROOT, image) || !image.endsWith('.png') || sha256Hex(readFileSync(image)) !== digest) {
       throw new Error(`Invalid screenshot for ${observation.run_id}/${observation.case_id}`);
     }
     detail.screenshots = [`${digest}.png`];

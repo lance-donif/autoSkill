@@ -267,6 +267,7 @@ function mergeFieldsAndDetectConflicts(allConstraints: ConstraintRecord[]): {
   conflicts: ConstraintConflict[];
 } {
   const byField = new Map<string, MergedField>();
+  const intraTrack = new Map<string, { field: string; prop: ConstraintProp; source: string; values: unknown[]; keys: Set<string> }>();
   for (const item of allConstraints) {
     const key = item.field.toLowerCase();
     let entry = byField.get(key);
@@ -279,12 +280,42 @@ function mergeFieldsAndDetectConflicts(allConstraints: ConstraintRecord[]): {
       const val = item[prop];
       if (val === undefined) continue;
       const bucket = (entry.provenance[prop] ??= {});
-      bucket[item.source] = val;
+      const trackKey = `${key}\0${prop}\0${item.source}`;
+      const valKey = canonicalValueKey(val);
+      const tracked = intraTrack.get(trackKey);
+      if (!tracked) {
+        intraTrack.set(trackKey, {
+          field: entry.field,
+          prop,
+          source: item.source,
+          values: [val],
+          keys: new Set([valKey]),
+        });
+        bucket[item.source] = val;
+      } else if (!tracked.keys.has(valKey)) {
+        tracked.keys.add(valKey);
+        tracked.values.push(val);
+        bucket[item.source] = [...tracked.values];
+      }
       if (entry.constraints[prop] === undefined) entry.constraints[prop] = val;
     }
   }
 
   const conflicts: ConstraintConflict[] = [];
+  for (const tracked of intraTrack.values()) {
+    if (tracked.values.length < 2) continue;
+    const detail = `${tracked.source}=${tracked.values.map((v) => JSON.stringify(v)).join(' vs ')}`;
+    conflicts.push({
+      id: `conflict:${tracked.field}:${tracked.prop}:${tracked.source}`,
+      kind: 'constraint_conflict',
+      field: tracked.field,
+      property: tracked.prop,
+      severity: HIGH_SEVERITY_PROPS.has(tracked.prop) ? 'high' : 'medium',
+      values: { [tracked.source]: [...tracked.values] },
+      sources: [tracked.source],
+      message: `Field "${tracked.field}" constraint "${tracked.prop}" conflicts within source ${tracked.source}: ${detail}`,
+    });
+  }
   const fields: MergedField[] = [];
   for (const entry of byField.values()) {
     for (const [prop, bySource] of Object.entries(entry.provenance)) {

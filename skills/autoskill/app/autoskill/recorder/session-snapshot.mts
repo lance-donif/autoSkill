@@ -42,6 +42,15 @@ import {
   type TabChange,
 } from './session-state.mts';
 
+function safeTabDestination(rawUrl: string): string {
+  if (!rawUrl) return '';
+  try {
+    return String(Tabs.destination(rawUrl));
+  } catch {
+    return rawUrl;
+  }
+}
+
 export async function observeTabs(
   rec: RecordingState,
   settle = 0,
@@ -87,7 +96,7 @@ export async function observeTabs(
       .filter((t) => opened.includes(t.tabId))
       .map((t) => ({
         id: ids[t.tabId] ?? t.tabId,
-        url: relative(String(Tabs.destination(browserConfig.fromBrowserLoopbackUrl(t.url || ''))), base),
+        url: relative(safeTabDestination(browserConfig.fromBrowserLoopbackUrl(t.url || '')), base),
       })),
     closed: closed.map((t) => ids[t] ?? t),
     active: ids[active] ?? active,

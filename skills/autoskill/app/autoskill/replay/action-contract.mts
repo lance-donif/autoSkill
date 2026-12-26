@@ -1055,7 +1055,7 @@ async function evalReplyCompleted(driver: ContractDriver, spec: UnknownRecord, t
       && Boolean(joinedFreshText)
       && !sampled.busy
       && !sampled.paused
-      && (explicitDone || sawActivity);
+      && (replySpec.done_selector ? explicitDone : (explicitDone || sawActivity));
 
     if (!finishedStreaming) {
       stableSince = null;

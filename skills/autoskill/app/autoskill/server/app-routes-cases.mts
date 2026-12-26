@@ -80,6 +80,7 @@ import {
   type JsonRecord,
   type RouteApp,
 } from './app-common.mts';
+import { validateSafeDeliveryDir } from './app-routes-core.mts';
 
 interface PathStageLike {
   case_id: string;
@@ -1403,6 +1404,7 @@ export function registerDeletionRoutes(app: RouteApp): void {
         ...(bounceStatus ? { step_status: bounceStatus } : {}),
       };
     }
+    const deliveryDir = validateSafeDeliveryDir(body.delivery_dir);
     const sessionBlocker = asRecord(fallbackDraft?.blocker) ? fallbackDraft.blocker : null;
     if (draftSession) cancelAbandonTimer(draftSession);
     if (draftSession && agent.controllerPid(draftSession) !== null) cancelBrowserIdleTimer(draftSession);
@@ -1427,7 +1429,7 @@ export function registerDeletionRoutes(app: RouteApp): void {
       : checklist;
     const report = await taskReports.forProject(projectId, {
       requirement: (body.requirement ?? null) as unknown as null,
-      deliveryDir: (body.delivery_dir ?? null) as unknown as null,
+      deliveryDir: deliveryDir as unknown as null,
       verificationRunIds: verificationIds(verification, effectiveChecklist as unknown as Parameters<typeof verificationIds>[1], hostSessionId, agentId) as unknown as never[],
       checklist: effectiveChecklist as unknown as null,
       coverageReason,

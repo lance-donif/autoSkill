@@ -70,7 +70,6 @@ function discoverChangedFiles(): string[] {
 }
 
 async function builtinVerifyWorkflow(ctx: WorkflowContext): Promise<{ changed_count: number; audits: number; tests: StepVerdict }> {
-  const full = Boolean(ctx.args.full);
   await ctx.phase('Discover');
   const changed = discoverChangedFiles();
   ctx.log(`changed_files=${changed.length}`);
@@ -97,10 +96,9 @@ async function builtinVerifyWorkflow(ctx: WorkflowContext): Promise<{ changed_co
   }
 
   await ctx.phase('Verify Suites');
-  const testFlags = full ? ['--fast'] : ['--fast', '--changed'];
   const suiteVerdict = (await ctx.agent('Run LPT-sharded test suites', CHECK_VERDICT_SCHEMA, {
-    role: full ? 'Tests:fast-all' : 'Tests:changed',
-    runner: ({ signal }) => spawnStep('test-suites', ['scripts/run-tests.mts', ...testFlags], signal ?? undefined),
+    role: 'Tests:fast-all',
+    runner: ({ signal }) => spawnStep('test-suites', ['scripts/run-tests.mts', '--fast'], signal ?? undefined),
   })) as StepVerdict;
   ctx.log(`${suiteVerdict.step}:ok (${suiteVerdict.duration_ms}ms)`);
   return { changed_count: changed.length, audits: auditVerdicts.length, tests: suiteVerdict };
@@ -110,7 +108,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   const full = argv.includes('--full') || argv.includes('--fast');
   const target = argv.find((a) => !a.startsWith('-')) || 'verify';
   let fn: (ctx: WorkflowContext) => Promise<unknown> = builtinVerifyWorkflow;
-  let name = full ? 'verify:fast-all' : 'verify:changed';
+  let name = full ? 'verify:fast-all' : 'verify:fast';
   if (target !== 'verify') {
     const scriptPath = resolve(ROOT, target);
     if (!existsSync(scriptPath)) {
@@ -121,7 +119,14 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       default?: (ctx: WorkflowContext) => Promise<unknown>;
       workflow?: (ctx: WorkflowContext) => Promise<unknown>;
     };
-    fn = mod.default || mod.workflow || builtinVerifyWorkflow;
+    const candidate = mod.default ?? mod.workflow;
+    if (typeof candidate !== 'function') {
+      process.stderr.write(
+        JSON.stringify({ ok: false, error: `Workflow script must export default or workflow function: ${target}` }) + '\n',
+      );
+      return 2;
+    }
+    fn = candidate;
     name = target;
   }
   try {

@@ -468,6 +468,7 @@ function writeInternal(projectId: string, file: unknown, {
       dag_plan: dagPlan,
       report_track: reportTrack,
       visited_routes: effectiveVisitedRoutes,
+      ...(typeof rawRec.coverage_mode === 'string' ? { coverage_mode: rawRec.coverage_mode } : {}),
     });
     rememberProjectPlanFolder(projectId, folder, root, { visitedRoutes: effectiveVisitedRoutes });
     if (!isAppend) resetExploratoryDrafts(projectId, info, root);
@@ -567,6 +568,7 @@ function writeInternal(projectId: string, file: unknown, {
     dag_plan: dagPlan,
     report_track: reportTrack,
     visited_routes: effectiveVisitedRoutes,
+    ...(typeof rawRec.coverage_mode === 'string' ? { coverage_mode: rawRec.coverage_mode } : {}),
   });
   rememberProjectPlanFolder(projectId, folder, root, { visitedRoutes: effectiveVisitedRoutes });
   if (!isAppend) resetExploratoryDrafts(projectId, info, root);

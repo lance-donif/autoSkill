@@ -251,7 +251,7 @@ function receipt(reply: unknown, temporary: string, directory: string, requested
   const destination = requested || join(directory, `screenshot-${randomUUID().replaceAll('-', '')}${suffix}`);
   renameSync(file, destination);
   const result: Record<string, unknown> = { ...metadata, ...details, path: destination };
-  if (isInside(destination, workspace())) {
+  if (isInside(workspace(), destination)) {
     result.reference = dataRefs.store(destination);
   }
   return result;

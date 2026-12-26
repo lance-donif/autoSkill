@@ -41,6 +41,10 @@ interface DiagDownloadEntry {
 interface DiagBuffer {
   responses: DiagResponseEntry[];
   downloads: DiagDownloadEntry[];
+  responsesSeq?: number;
+  responsesDropped?: number;
+  downloadsSeq?: number;
+  downloadsDropped?: number;
 }
 
 export interface ControllerDiagState {
@@ -390,9 +394,11 @@ async function detectBlockingOverlays(page: Page): Promise<BlockingOverlay[]> {
 function snapshotDiagCursor(state: ControllerDiagState): DiagCursor {
   const buf = state?.page && state?.diag?.get?.(state.page);
   if (!buf) return { responses: 0, downloads: 0, sinceTs: Date.now() };
+  const respList = Array.isArray(buf.responses) ? buf.responses : [];
+  const dlList = Array.isArray(buf.downloads) ? buf.downloads : [];
   return {
-    responses: Array.isArray(buf.responses) ? buf.responses.length : 0,
-    downloads: Array.isArray(buf.downloads) ? buf.downloads.length : 0,
+    responses: Number.isInteger(buf.responsesSeq) ? (buf.responsesSeq as number) : respList.length + (buf.responsesDropped ?? 0),
+    downloads: Number.isInteger(buf.downloadsSeq) ? (buf.downloadsSeq as number) : dlList.length + (buf.downloadsDropped ?? 0),
     sinceTs: Date.now(),
   };
 }
@@ -402,7 +408,12 @@ async function collectDiagAnomalies(state: ControllerDiagState, cursor: DiagCurs
   const anomalies: DiagAnomalyEntry[] = [];
   let downloads: DiagDownloadEntry[] = [];
   if (buf) {
-    const newResponses = Array.isArray(buf.responses) ? buf.responses.slice(cursor.responses) : [];
+    const respList = Array.isArray(buf.responses) ? buf.responses : [];
+    const respDropped = Number.isInteger(buf.responsesDropped)
+      ? (buf.responsesDropped as number)
+      : (Number.isInteger(buf.responsesSeq) ? Math.max(0, (buf.responsesSeq as number) - respList.length) : 0);
+    const respStart = Math.max(0, cursor.responses - respDropped);
+    const newResponses = respList.slice(respStart);
     for (const r of newResponses) {
       const mime = (String(r.contentType || '').toLowerCase().split(';', 1)[0] ?? '').trim();
       const isDocOrFrame = r.resourceType === 'document' || r.resourceType === 'iframe';
@@ -419,7 +430,12 @@ async function collectDiagAnomalies(state: ControllerDiagState, cursor: DiagCurs
         });
       }
     }
-    downloads = Array.isArray(buf.downloads) ? buf.downloads.slice(cursor.downloads) : [];
+    const dlList = Array.isArray(buf.downloads) ? buf.downloads : [];
+    const dlDropped = Number.isInteger(buf.downloadsDropped)
+      ? (buf.downloadsDropped as number)
+      : (Number.isInteger(buf.downloadsSeq) ? Math.max(0, (buf.downloadsSeq as number) - dlList.length) : 0);
+    const dlStart = Math.max(0, cursor.downloads - dlDropped);
+    downloads = dlList.slice(dlStart);
   } else if (typeof state?.getDiag === 'function') {
     const diag = await state.getDiag({ recent: 20 }).catch(() => null);
     if (diag) {

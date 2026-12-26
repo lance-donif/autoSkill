@@ -199,7 +199,7 @@ function checkWorkflowsAndSuites(root: string): RepoFinding[] {
   const validateScript = join(root, 'scripts/validate-review.mts');
   if (existsSync(validateScript)) {
     const src = readFileSync(validateScript, 'utf8');
-    const match = /export const NODE_SUITES\s*=\s*(\{[\s\S]*?\});/.exec(src);
+    const match = /export const NODE_SUITES(?:\s*:\s*[^=]+)?\s*=\s*(\{[\s\S]*?\});/.exec(src);
     if (match && match[1]) {
       try {
         suites = JSON.parse(

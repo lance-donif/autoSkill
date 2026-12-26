@@ -60,6 +60,10 @@ interface DiagBuffer {
   failed: DiagFailedEntry[];
   downloads: DiagDownloadEntry[];
   errors: DiagErrorEntry[];
+  responsesSeq: number;
+  responsesDropped: number;
+  downloadsSeq: number;
+  downloadsDropped: number;
 }
 
 interface SafetyDecision {
@@ -353,23 +357,37 @@ async function dismissPendingDialogs(controllerState: ControllerState, timeoutMs
   ]);
 }
 
-function pushRing<T>(list: T[], item: T, limit = DIAG_RING_LIMIT): void {
+function pushRing<T>(list: T[], item: T, limit = DIAG_RING_LIMIT): number {
   list.push(item);
-  if (list.length > limit) list.splice(0, list.length - limit);
+  if (list.length > limit) {
+    const dropped = list.length - limit;
+    list.splice(0, dropped);
+    return dropped;
+  }
+  return 0;
 }
 
 export function attachPageDiag(controllerState: Partial<ControllerState> & { diag?: WeakMap<Page, DiagBuffer> }, page: Page): DiagBuffer {
   if (!controllerState.diag) controllerState.diag = new WeakMap();
   const existing = controllerState.diag.get(page);
   if (existing) return existing;
-  const buf: DiagBuffer = { responses: [], failed: [], downloads: [], errors: [] };
+  const buf: DiagBuffer = {
+    responses: [],
+    failed: [],
+    downloads: [],
+    errors: [],
+    responsesSeq: 0,
+    responsesDropped: 0,
+    downloadsSeq: 0,
+    downloadsDropped: 0,
+  };
   controllerState.diag.set(page, buf);
   page.on('response', (res: Response) => {
     try {
       const hdrs = typeof res.headers === 'function' ? (res.headers() || {}) : {};
       const req = typeof res.request === 'function' ? res.request() : null;
       const frame = typeof res.frame === 'function' ? res.frame() : null;
-      pushRing(buf.responses, {
+      const dropped = pushRing(buf.responses, {
         url: fromBrowserLoopbackUrl(res.url?.() || ''),
         status: Number(res.status?.() ?? 0),
         contentType: String(hdrs['content-type'] || ''),
@@ -378,6 +396,8 @@ export function attachPageDiag(controllerState: Partial<ControllerState> & { dia
         frameUrl: fromBrowserLoopbackUrl(frame?.url?.() || ''),
         ts: Date.now(),
       });
+      buf.responsesDropped += dropped;
+      buf.responsesSeq += 1;
     } catch { /* ignore listener errors */ }
   });
   page.on('requestfailed', (req: Request) => {
@@ -395,11 +415,13 @@ export function attachPageDiag(controllerState: Partial<ControllerState> & { dia
   });
   page.on('download', (dl: Download) => {
     try {
-      pushRing(buf.downloads, {
+      const dropped = pushRing(buf.downloads, {
         url: fromBrowserLoopbackUrl(dl.url?.() || ''),
         suggestedFilename: String(dl.suggestedFilename?.() || ''),
         ts: Date.now(),
       });
+      buf.downloadsDropped += dropped;
+      buf.downloadsSeq += 1;
     } catch { /* ignore listener errors */ }
   });
   page.on('pageerror', (err: Error) => {
@@ -426,7 +448,16 @@ export function attachPageDiag(controllerState: Partial<ControllerState> & { dia
 export async function getDiag(controllerState: Partial<ControllerState>, { recent = 20 }: { recent?: number | string } = {}): Promise<Record<string, unknown>> {
   const page = controllerState?.page;
   const limit = Math.max(1, Math.min(DIAG_RING_LIMIT, Number.parseInt(String(recent ?? 20), 10) || 20));
-  const buf: DiagBuffer = (page && controllerState?.diag?.get(page)) || { responses: [], failed: [], downloads: [], errors: [] };
+  const buf: DiagBuffer = (page && controllerState?.diag?.get(page)) || {
+    responses: [],
+    failed: [],
+    downloads: [],
+    errors: [],
+    responsesSeq: 0,
+    responsesDropped: 0,
+    downloadsSeq: 0,
+    downloadsDropped: 0,
+  };
   const recentResponses = buf.responses.slice(-limit);
   const anomalies: Array<Record<string, unknown>> = [];
   for (const r of buf.responses) {
@@ -981,7 +1012,7 @@ if (session && endpoint) {
   });
   server = ipcServer;
   ipcServer.on('error', () => {
-    stop().finally(() => process.exit(1));
+    void stop().catch(() => undefined).finally(() => process.exit(1));
   });
   const parsedTcp = isTcpEndpoint ? new URL(endpoint) : null;
   const tcpHost = parsedTcp?.hostname || '127.0.0.1';

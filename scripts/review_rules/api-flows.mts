@@ -72,7 +72,8 @@ try {
     findings.push('未知 API 路径未返回 404');
   }
 } finally {
-  server.close();
+  server.closeIdleConnections?.();
+  await new Promise((r) => server.close(() => r()));
 }
 
 process.stdout.write(JSON.stringify(findings) + '\\n');

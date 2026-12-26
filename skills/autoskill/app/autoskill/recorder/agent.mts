@@ -113,7 +113,12 @@ function connection(session: string, args: readonly string[], { launch, stdinTex
     const child = spawn(process.execPath, [fileURLToPath(new URL('./controller.mts', import.meta.url)), session, address], {
       detached: true, windowsHide: true, stdio: 'ignore', env,
     });
+    const spawnState: { error: Error | null } = { error: null };
+    child.on('error', (err) => { spawnState.error = err; });
     child.unref();
+    if (child.pid === undefined) {
+      throw new AgentError(`录制器启动失败（${spawnState.error ? spawnState.error.message : '未获取 PID'}）`);
+    }
     writeFileSync(join(folder, session + '.pid'), String(child.pid));
     writeOwnerFile(file, {
       ...runtimeIdentity.current(child.pid),
@@ -130,14 +135,19 @@ function connection(session: string, args: readonly string[], { launch, stdinTex
             authToken: typeof updated.token === 'string' && updated.token ? updated.token : authToken,
           };
         }
-        if (child.exitCode !== null) {
+        if (spawnState.error) {
           discard(join(folder, session + '.pid'));
           discard(file);
-          throw new AgentError(`录制器启动失败（exit=${child.exitCode}）`);
+          throw new AgentError(`录制器启动失败（${spawnState.error.message}）`);
+        }
+        if (child.exitCode !== null || child.signalCode !== null) {
+          discard(join(folder, session + '.pid'));
+          discard(file);
+          throw new AgentError(`录制器启动失败（${child.signalCode ? `signal=${child.signalCode}` : `exit=${child.exitCode}`}）`);
         }
         sleepSync(20);
       }
-      if (child.pid && child.exitCode === null) {
+      if (child.pid && child.exitCode === null && child.signalCode === null) {
         try { process.kill(child.pid, 'SIGTERM'); } catch { /* ignore */ }
       }
       discard(join(folder, session + '.pid'));

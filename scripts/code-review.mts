@@ -174,7 +174,7 @@ export function view(
   start: number = 1,
   end: number = 120,
 ): { path: string; total_lines: number; lines: ViewLine[] } {
-  if (start < 1 || end < start) {
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start) {
     throw new Error('行号必须从 1 开始，结束行不能早于开始行');
   }
   const file = sourcePath(root, name);
@@ -475,10 +475,12 @@ function parseCliArgs(argv: string[]): ParsedCliOpts {
       limit = Number.parseInt(argv[++i] ?? '', 10);
     } else if (arg === '--start') {
       if (i + 1 >= argv.length) throw new Error('--start 需要参数');
-      start = Number.parseInt(argv[++i] ?? '', 10);
+      const raw = (argv[++i] ?? '').trim();
+      start = /^-?\d+$/.test(raw) ? Number.parseInt(raw, 10) : Number.NaN;
     } else if (arg === '--end') {
       if (i + 1 >= argv.length) throw new Error('--end 需要参数');
-      end = Number.parseInt(argv[++i] ?? '', 10);
+      const raw = (argv[++i] ?? '').trim();
+      end = /^-?\d+$/.test(raw) ? Number.parseInt(raw, 10) : Number.NaN;
     } else if (arg === '--rule') {
       if (i + 1 >= argv.length) throw new Error('--rule 需要参数');
       rules.push(argv[++i] ?? '');

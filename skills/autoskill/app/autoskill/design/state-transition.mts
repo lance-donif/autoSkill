@@ -5,7 +5,7 @@
 
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { cleanText, isRecord, normalizeFeatureId } from './boundary.mts';
 import type { DesignScenario } from './boundary.mts';
 
@@ -121,7 +121,7 @@ function loadXStateRuntime(): XStateModuleLike | null {
   if (ws) candidates.push(join(ws, 'oss/node_modules/xstate'));
   const nodePath = process.env.NODE_PATH;
   if (nodePath) {
-    for (const dir of nodePath.split(':').filter(Boolean)) {
+    for (const dir of nodePath.split(delimiter).filter(Boolean)) {
       candidates.push(join(dir, 'xstate'));
     }
   }
@@ -517,7 +517,14 @@ function buildComparativeConservationScenarios(
       meta: {
         comparative_conservation: true,
         fsm_engine: compiled?.engine || 'fallback',
-        conserved_equal: simA.context[invariantKey] === simB.context[invariantKey],
+        conserved_equal:
+          simA.accepted_all
+          && simB.accepted_all
+          && Object.hasOwn(simA.context, invariantKey)
+          && Object.hasOwn(simB.context, invariantKey)
+          && simA.context[invariantKey] !== undefined
+          && simB.context[invariantKey] !== undefined
+          && simA.context[invariantKey] === simB.context[invariantKey],
       },
     });
   }
@@ -654,7 +661,10 @@ export function generateStateTransitionScenarios(
   const shortestPaths = computeShortestPaths(initialState, validTransitions);
   const deriveInvalid = options.deriveInvalid !== false;
   const includeRepeat = options.includeRepeat !== false;
-  const maxInvalid = Number(options.maxInvalid ?? DEFAULT_MAX_INVALID);
+  const rawMaxInvalid = Number(options.maxInvalid ?? DEFAULT_MAX_INVALID);
+  const maxInvalid = Number.isFinite(rawMaxInvalid)
+    ? Math.max(0, Math.trunc(rawMaxInvalid))
+    : DEFAULT_MAX_INVALID;
   const explicitInvalid = Array.isArray(spec.invalid_transitions) ? spec.invalid_transitions : [];
   const invalidList = collectInvalidTransitions(states, validTransitions, explicitInvalid, deriveInvalid, maxInvalid);
 

@@ -237,8 +237,10 @@ def resolve_relative_mjs(from_file: Path, specifier: str) -> Path | None:
     base = (from_file.parent / specifier).resolve()
     candidates = [
         base,
+        Path(f"{base}.mts"),
         Path(f"{base}.mjs"),
         Path(f"{base}.js"),
+        base / "index.mts",
         base / "index.mjs",
         base / "index.js",
     ]

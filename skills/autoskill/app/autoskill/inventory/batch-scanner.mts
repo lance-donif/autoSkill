@@ -432,7 +432,7 @@ const PAGE_STRUCTURE_INSPECT_FN = (): StructInfoResult => {
   const win = globalThis as unknown as DomWindowLike;
   const doc = win.document;
   const loc = win.location;
-  const getStyle = win.getComputedStyle;
+  const getStyle = (el: DomElementLike): { display: string; visibility: string } => win.getComputedStyle(el);
   const norm = (s: unknown): string => String(s || '').replace(/\s+/g, ' ').trim();
   const esc = (s: string): string => (win.CSS?.escape ? win.CSS.escape(s) : String(s).replace(/([^\w-])/g, '\\$1'));
 
@@ -1510,7 +1510,12 @@ function persistScannedPageProfiles(
     for (const item of okResults) {
       const routePat = normalizeRoutePattern(item.route || item.url);
       const row = connection
-        .prepare('SELECT page_id, metadata FROM inventory_pages WHERE project_id = ? AND route_pattern = ? ORDER BY last_seen_at DESC LIMIT 1')
+        .prepare(
+          `SELECT page_id, metadata FROM inventory_pages
+           WHERE project_id = ? AND route_pattern = ?
+           ORDER BY CASE WHEN node_kind IN ('entry','auth','page') THEN 0 ELSE 1 END, last_seen_at DESC
+           LIMIT 1`,
+        )
         .get(projectId, routePat);
       if (!row) continue;
       const existing = parseInventoryJson(row.metadata, {}, `page:${String(row.page_id)}:metadata`) as Record<string, unknown>;
@@ -1546,7 +1551,12 @@ export function getPageInventoryProfile(
   init(root);
   return withConnection((connection: SqliteConnectionLike) => {
     const pageRow = connection
-      .prepare('SELECT * FROM inventory_pages WHERE project_id = ? AND route_pattern = ? ORDER BY last_seen_at DESC LIMIT 1')
+      .prepare(
+        `SELECT * FROM inventory_pages
+         WHERE project_id = ? AND route_pattern = ?
+         ORDER BY CASE WHEN node_kind IN ('entry','auth','page') THEN 0 ELSE 1 END, last_seen_at DESC
+         LIMIT 1`,
+      )
       .get(cleanPid, routePattern);
     if (!pageRow) return null;
     const metadata = parseInventoryJson(pageRow.metadata, {}, `page:${String(pageRow.page_id)}:metadata`) as Record<string, unknown>;

@@ -2,7 +2,7 @@
 import { textOrEmpty } from './core/text.mts';
 import { createHash } from 'node:crypto';
 import {
-  copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, rmdirSync, statSync, unlinkSync,
+  copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmdirSync, statSync, unlinkSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, posix, resolve, win32 } from 'node:path';
@@ -392,7 +392,7 @@ export function importData(
         throw error;
       }
     } finally {
-      rmSync(tempBase, { recursive: true, force: true });
+      removePathTree(tempBase);
     }
     const [files] = dataTransfer.inventory(dst);
     const fileCount = Object.keys(files).length;
@@ -432,7 +432,7 @@ export function exportData(destination: unknown = null, rootDir: string = worksp
       const manifest: dataTransfer.DataManifest = { format: 'autoskill-data', schema_version: 1, data_id: meta.data_id, created_at: stamp(), ...inv };
       dataTransfer.archive(stage, dest, manifest);
     } finally {
-      rmSync(tempBase, { recursive: true, force: true });
+      removePathTree(tempBase);
     }
   });
   if (!inv || !meta) {

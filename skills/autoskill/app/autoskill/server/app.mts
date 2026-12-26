@@ -102,7 +102,7 @@ function readPackageVersion(): string {
       // Try next package manifest.
     }
   }
-  return '3.4.20';
+  return '3.4.21';
 }
 
 const __version__ = readPackageVersion();
@@ -227,10 +227,7 @@ function isAllowedCenterHost(reqHost: string, request: GuardRequestLike): boolea
   if (socketLocal && socketLocal !== '0.0.0.0' && socketLocal !== '::' && hostLower === socketLocal) {
     return true;
   }
-  const clientHost = request.client?.host ?? '';
-  const trustProxy = process.env.AUTOSKILL_TRUST_PROXY === '1' || LOCAL_HOSTS.has(clientHost);
-  const fwdProto = (request.headers.get('x-forwarded-proto', '') ?? '').split(',')[0]?.trim().toLowerCase() ?? '';
-  return trustProxy && (fwdProto === 'http' || fwdProto === 'https');
+  return false;
 }
 
 function resolveEffectiveScheme(request: GuardRequestLike): string {

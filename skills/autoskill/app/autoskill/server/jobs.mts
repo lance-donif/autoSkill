@@ -150,7 +150,7 @@ function launchDispatcher(token: string): DispatcherEntry {
   child.once('error', (error: unknown) => {
     entry.exited = true;
     entry.status = null;
-    _dispatchers.delete(child.pid);
+    if (child.pid !== undefined) _dispatchers.delete(child.pid);
     runtimeLog.error('worker', 'worker.start_failed', { exc: error as Error });
   });
   child.once('exit', (code) => {
@@ -158,7 +158,7 @@ function launchDispatcher(token: string): DispatcherEntry {
     entry.status = code;
   });
   child.unref();
-  _dispatchers.set(child.pid, entry);
+  if (child.pid !== undefined) _dispatchers.set(child.pid, entry);
   return entry;
 }
 

@@ -65,15 +65,32 @@ function pushUnique(list: string[], value: string): void {
   if (value && !list.includes(value)) list.push(value);
 }
 
+function toFiniteNum(value: unknown): number | undefined {
+  if (
+    value === undefined
+    || value === null
+    || typeof value === 'boolean'
+    || (typeof value === 'string' && value.trim() === '')
+  ) {
+    return undefined;
+  }
+  const n = Number(value);
+  return Number.isFinite(n) ? n : undefined;
+}
+
 function normalizeConstraint(raw: unknown): RequirementConstraint | null {
   if (!isRecord(raw) || !raw.field) return null;
   const item: RequirementConstraint = { field: String(raw.field).trim(), source: 'requirement' };
   if (raw.type) item.type = String(raw.type);
   if (raw.required !== undefined) item.required = Boolean(raw.required);
-  if (raw.min !== undefined) item.min = Number(raw.min);
-  if (raw.max !== undefined) item.max = Number(raw.max);
-  if (raw.minlength !== undefined) item.minlength = Number(raw.minlength);
-  if (raw.maxlength !== undefined) item.maxlength = Number(raw.maxlength);
+  const min = toFiniteNum(raw.min);
+  const max = toFiniteNum(raw.max);
+  const minLen = toFiniteNum(raw.minlength);
+  const maxLen = toFiniteNum(raw.maxlength);
+  if (min !== undefined) item.min = min;
+  if (max !== undefined) item.max = max;
+  if (minLen !== undefined) item.minlength = minLen;
+  if (maxLen !== undefined) item.maxlength = maxLen;
   if (raw.pattern !== undefined) item.pattern = String(raw.pattern);
   const enumVals = Array.isArray(raw.enum) ? raw.enum : (Array.isArray(raw.options) ? raw.options : null);
   if (enumVals && enumVals.length > 0) item.enum = enumVals;

@@ -381,31 +381,48 @@ export async function closeDriverBounded(driver: RunnerDriver | null | undefined
   let timer: ReturnType<typeof setTimeout> | null = null;
   let closeSettled = false;
   let closeFailed = false;
+  let timedOut = false;
+  const releasePooledSlot = (): void => {
+    if (!pooledSlot) return;
+    pooledSlot.busy = false;
+    pooledSlot.lastUsed = Date.now();
+    if (Array.isArray(pooledSlot.handles)) {
+      for (const h of pooledSlot.handles) {
+        try { h.unref?.(); } catch { /* ignore handle errors */ }
+      }
+    }
+    if (driver._pooledSlot === pooledSlot) driver._pooledSlot = null;
+  };
   try {
     const closePromise = Promise.resolve()
       .then(() => driver.close())
       .then(
-        () => { closeSettled = true; },
-        () => { closeSettled = true; closeFailed = true; },
+        () => {
+          closeSettled = true;
+          if (timedOut && pooledSlot && driver._pooledSlot === pooledSlot) {
+            releasePooledSlot();
+          }
+        },
+        () => {
+          closeSettled = true;
+          closeFailed = true;
+          if (timedOut) releasePooledSlot();
+        },
       );
     await Promise.race([
       closePromise,
       new Promise<void>((resolveFn) => {
-        timer = setTimeout(resolveFn, timeoutMs);
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolveFn();
+        }, timeoutMs);
         timer.unref?.();
       }),
     ]);
   } finally {
     if (timer) clearTimeout(timer);
-    if (pooledSlot && (!closeSettled || closeFailed)) {
-      pooledSlot.busy = false;
-      pooledSlot.lastUsed = Date.now();
-      if (Array.isArray(pooledSlot.handles)) {
-        for (const h of pooledSlot.handles) {
-          try { h.unref?.(); } catch { /* ignore handle errors */ }
-        }
-      }
-      if (driver._pooledSlot === pooledSlot) driver._pooledSlot = null;
+    if (pooledSlot && closeSettled && closeFailed) {
+      releasePooledSlot();
     }
   }
   if (!wasPooled) await waitBrowserProcessExit(proc);

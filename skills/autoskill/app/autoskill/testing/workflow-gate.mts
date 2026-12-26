@@ -202,9 +202,7 @@ export function assertWorkflowGate(
     && String(ctx.design_version) !== '0';
   const isFrozen = Boolean(
     ctx.frozen
-    || hasDesignHash
-    || (hasDesignVersion && FROZEN_OR_LATER_PHASES.has(phase))
-    || FROZEN_OR_LATER_PHASES.has(phase),
+    || (FROZEN_OR_LATER_PHASES.has(phase) && (hasDesignHash || hasDesignVersion)),
   );
 
   if (phase && !isFrozen) {

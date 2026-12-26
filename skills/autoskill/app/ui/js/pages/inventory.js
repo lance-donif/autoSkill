@@ -73,11 +73,51 @@ function normalizeConstraints(raw) {
   });
 }
 
+function attachPageItems(items, byPageId, key, idField) {
+  const unlinked = [];
+  for (const item of items) {
+    const target = item?.page_id ? byPageId.get(String(item.page_id)) : null;
+    if (!target) {
+      unlinked.push(item);
+      continue;
+    }
+    const itemId = item[idField] || item.id;
+    const exists = Boolean(itemId) && target[key].some((entry) => (entry?.[idField] || entry?.id) === itemId);
+    if (!exists) target[key].push(item);
+  }
+  return unlinked;
+}
+
 function normalizePages(inventory) {
   if (!inventory) return [];
-  if (Array.isArray(inventory.pages) && inventory.pages.length) return inventory.pages;
   const features = Array.isArray(inventory.features) ? inventory.features : [];
   const controls = Array.isArray(inventory.controls) ? inventory.controls : [];
+  if (Array.isArray(inventory.pages) && inventory.pages.length) {
+    const grouped = inventory.pages.map((page) => ({
+      ...page,
+      id: page.id || page.page_id,
+      features: Array.isArray(page.features) ? [...page.features] : [],
+      controls: Array.isArray(page.controls) ? [...page.controls] : [],
+    }));
+    const byPageId = new Map();
+    for (const page of grouped) {
+      const pid = page.page_id || page.id;
+      if (pid) byPageId.set(String(pid), page);
+    }
+    const unlinkedFeatures = attachPageItems(features, byPageId, 'features', 'feature_id');
+    const unlinkedControls = attachPageItems(controls, byPageId, 'controls', 'control_id');
+    if (unlinkedFeatures.length || unlinkedControls.length) {
+      grouped.push({
+        id: 'unlinked',
+        page_id: 'unlinked',
+        name: '未关联页面',
+        url: '',
+        features: unlinkedFeatures,
+        controls: unlinkedControls,
+      });
+    }
+    return grouped;
+  }
   if (!features.length && !controls.length) return [];
   return [{ id: 'default', name: '已发现页面', url: inventory.base_url || '', features, controls }];
 }

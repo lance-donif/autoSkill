@@ -792,7 +792,9 @@ export function isSmokeCase(caseObj: unknown): boolean {
     const auto = isPlainRecord(extensions.automation) ? extensions.automation : {};
     const actions = Array.isArray(auto.actions) ? auto.actions : [];
     const assertions = Array.isArray(auto.assertions) ? auto.assertions : [];
-    const hasInlineAssertion = actions.some((step) => isPlainRecord(step) && Object.hasOwn(step, 'assertion'));
+    const hasInlineAssertion = actions.some(
+      (step) => isPlainRecord(step) && (Object.hasOwn(step, 'assertion') || isPlainRecord(step.expect)),
+    );
     return actions.length === 0 || (!hasInlineAssertion && assertions.length === 0);
   }
   if (caseObj.kind === 'api') {

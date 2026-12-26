@@ -118,14 +118,18 @@ export function wouldCreateParentCycle(
   );
   const visited = new Set<string>([cleanPage]);
   let cursor = cleanParent;
+  let depthExhausted = true;
   for (let depth = 0; depth < MAX_STATE_TREE_DEPTH && cursor; depth += 1) {
     if (visited.has(cursor)) return true;
     visited.add(cursor);
     const row = stmt.get(projectId, cursor);
-    if (!isRecord(row)) break;
+    if (!isRecord(row)) {
+      depthExhausted = false;
+      break;
+    }
     cursor = textOrEmpty(row.parent_page_id).trim();
   }
-  return Boolean(cursor);
+  return depthExhausted && Boolean(cursor);
 }
 
 export function findReusableStateNode(

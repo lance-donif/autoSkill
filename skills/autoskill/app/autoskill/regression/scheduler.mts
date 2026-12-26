@@ -523,6 +523,7 @@ function buildNodeRank(
   prereqSet: Set<string>,
 ): NodeRank {
   const caseObj = caseById.get(caseId);
+  const scheduled = scheduledById.get(caseId);
   if (isDedicatedPrerequisite(caseId, caseObj, authIds, targetSet, prereqSet)) {
     return {
       case_id: caseId,
@@ -532,11 +533,10 @@ function buildNodeRank(
       tier_rank: 0,
       priority_weight: priorityWeight(caseObj),
       prerequisite: !targetSet.has(caseId) || authIds.has(caseId),
-      execution_strategy: EXECUTION_STRATEGIES.MODEL_FREE_REPLAY,
-      ai_calls_required: false,
+      execution_strategy: scheduled?.execution_strategy ?? EXECUTION_STRATEGIES.MODEL_FREE_REPLAY,
+      ai_calls_required: scheduled?.ai_calls_required ?? false,
     };
   }
-  const scheduled = scheduledById.get(caseId);
   return {
     case_id: caseId,
     layer: scheduled?.regression_layer ?? 'reusable',

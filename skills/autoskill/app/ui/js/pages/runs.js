@@ -406,7 +406,7 @@ function applyRunDeletionReceipt(result) {
   deletionErrors = result.errors || [];
   const deleted = result.deleted || [];
   const pending = result.pending || [];
-  for (const item of deleted) pendingDeletions.delete(item.run_id);
+  for (const runId of deleted) pendingDeletions.delete(runId);
   for (const item of pending) pendingDeletions.set(item.run_id, { message: item.message || '等待执行器退出及清理完成' });
   const messages = [];
   if (deleted.length) messages.push(`已删除 ${deleted.length} 次运行`);
@@ -434,7 +434,7 @@ async function deleteRuns(runs, button, bulk) {
   if (!result) return;
   const deleted = applyRunDeletionReceipt(result);
   scheduleDeletionCheck();
-  returnToHistory(deleted.map((item) => item.run_id));
+  returnToHistory(deleted);
   await refreshShell();
   refresh();
 }

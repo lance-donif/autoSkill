@@ -2,7 +2,7 @@
 // Integrates OSS @dagrejs/graphlib shortest-path propagation with canonical feature_id (F-XXX / F_XXX) normalization.
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { canonFeatureKey } from '../coverage/obligations.mts';
 import { transitiveImpact } from '../dependency-graph.mts';
 import { cleanToken, isRecord, normalizePath, type UnknownRecord } from './shared.mts';
@@ -83,7 +83,7 @@ function loadGraphlibRuntime(): GraphlibModule | null {
   if (ws) candidates.push(join(ws, 'oss/node_modules/@dagrejs/graphlib'));
   const nodePath = process.env.NODE_PATH;
   if (nodePath) {
-    for (const dir of nodePath.split(':').filter(Boolean)) {
+    for (const dir of nodePath.split(delimiter).filter(Boolean)) {
       candidates.push(join(dir, '@dagrejs/graphlib'));
     }
   }

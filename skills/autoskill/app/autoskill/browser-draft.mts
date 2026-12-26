@@ -497,8 +497,10 @@ export function clearDraft(session: unknown, {
       return 0;
     }, root);
   }
-  const file = draftFile(session, root);
-  try { if (existsSync(file)) unlinkSync(file); } catch { /* Ignore missing/locked draft file. */ }
+  withNamedLock('browser-draft', safeSessionKey(session), () => {
+    const file = draftFile(session, root);
+    try { if (existsSync(file)) unlinkSync(file); } catch { /* Ignore missing/locked draft file. */ }
+  }, root);
   return 0;
 }
 
@@ -1080,6 +1082,7 @@ export function planOpenMetadata(
 
 function saveDraft(session: unknown, draft: Draft, root: string): void {
   const file = draftFile(session, root);
+  let tmp = '';
   try {
     mkdirSync(dirname(file), { recursive: true });
     const payload = {
@@ -1113,10 +1116,16 @@ function saveDraft(session: unknown, draft: Draft, root: string): void {
       ...(draft.env_failures ? { env_failures: draft.env_failures } : {}),
       updated_at: draft.updated_at || new Date().toISOString(),
     };
-    const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+    tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
     writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
     renameSync(tmp, file);
-  } catch { /* Draft persistence must never fail live browser interactions. */ }
+    tmp = '';
+  } catch {
+    if (tmp) {
+      try { unlinkSync(tmp); } catch { /* Ignore temp cleanup errors. */ }
+    }
+    /* Draft persistence must never fail live browser interactions. */
+  }
 }
 
 function normalizeStepTarget(
@@ -1349,6 +1358,7 @@ export function recordRawStep(
             current.steps = [];
           }
         }
+        const prevUrl = current.last_url || current.start_url || '';
         // Nothing recorded yet: the opened page is where this case starts, not a goto step after the old start.
         if (!current.start_url || current.steps.length === 0) {
           current.start_url = url;
@@ -1357,7 +1367,6 @@ export function recordRawStep(
         } else {
           current.steps.push({ action: 'goto', url });
         }
-        const prevUrl = current.last_url || current.start_url || '';
         const sameOriginSwitch = Boolean(prevUrl && sameOriginOrHttpsUpgrade(url, prevUrl));
         const sameRoute = Boolean(prevUrl && routeKey(url) === routeKey(prevUrl));
         current.last_url = url;

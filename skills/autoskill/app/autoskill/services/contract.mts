@@ -296,6 +296,17 @@ function compareConsumerEndpoint(
         actual: 'missing',
         message: `Provider ${key} response is missing consumer-required field "${fieldName}"`,
       });
+    } else if (!providerResp.required.includes(fieldName)) {
+      violations.push({
+        code: 'OPTIONAL_PROVIDER_RESPONSE_FIELD',
+        severity: 'error',
+        target: key,
+        scope: 'response',
+        field: fieldName,
+        expected: 'required in provider response',
+        actual: 'optional',
+        message: `Provider ${key} response field "${fieldName}" is optional but required by consumer`,
+      });
     }
   }
   for (const [fieldName, consumerSpec] of Object.entries(consumerResp.fields)) {
@@ -377,6 +388,33 @@ function verifyConsumerExpectation(
           expected: 'present in provider event',
           actual: 'missing',
           message: `Provider event "${evName}" is missing consumer-required field "${fieldName}"`,
+        });
+      } else if (!providerSchema.required.includes(fieldName)) {
+        violations.push({
+          code: 'OPTIONAL_PROVIDER_EVENT_FIELD',
+          severity: 'error',
+          target: evName,
+          scope: 'event',
+          field: fieldName,
+          expected: 'required in provider event',
+          actual: 'optional',
+          message: `Provider event "${evName}" field "${fieldName}" is optional but required by consumer`,
+        });
+      }
+    }
+    for (const [fieldName, consumerSpec] of Object.entries(consumerSchema.fields)) {
+      const providerSpec = providerSchema.fields[fieldName];
+      if (!providerSpec) continue;
+      if (!isTypeSubset(providerSpec, consumerSpec)) {
+        violations.push({
+          code: 'INCOMPATIBLE_EVENT_TYPE',
+          severity: 'error',
+          target: evName,
+          scope: 'event',
+          field: fieldName,
+          expected: formatTypeSpec(consumerSpec),
+          actual: formatTypeSpec(providerSpec),
+          message: `Provider event "${evName}" field "${fieldName}" type ${formatTypeSpec(providerSpec)} is incompatible with consumer expectation ${formatTypeSpec(consumerSpec)}`,
         });
       }
     }
@@ -491,23 +529,23 @@ function diffOutputSchemas(
       });
       continue;
     }
-    if (isTypeNarrowed(prevSpec, nextSpec)) {
+    if (!isTypeSubset(nextSpec, prevSpec)) {
       breaking.push({
-        code: 'NARROWED_TYPE',
+        code: 'INCOMPATIBLE_OUTPUT_TYPE',
+        target,
+        field: fieldName,
+        previous: formatTypeSpec(prevSpec),
+        next: formatTypeSpec(nextSpec),
+        message: `Changed ${scope} field "${fieldName}" type from ${formatTypeSpec(prevSpec)} to ${formatTypeSpec(nextSpec)} on ${target} in a breaking way`,
+      });
+    } else if (formatTypeSpec(prevSpec) !== formatTypeSpec(nextSpec)) {
+      nonBreaking.push({
+        code: 'NARROWED_OUTPUT_TYPE',
         target,
         field: fieldName,
         previous: formatTypeSpec(prevSpec),
         next: formatTypeSpec(nextSpec),
         message: `Narrowed ${scope} field "${fieldName}" type from ${formatTypeSpec(prevSpec)} to ${formatTypeSpec(nextSpec)} on ${target}`,
-      });
-    } else if (formatTypeSpec(prevSpec) !== formatTypeSpec(nextSpec)) {
-      nonBreaking.push({
-        code: 'WIDENED_TYPE',
-        target,
-        field: fieldName,
-        previous: formatTypeSpec(prevSpec),
-        next: formatTypeSpec(nextSpec),
-        message: `Widened ${scope} field "${fieldName}" type from ${formatTypeSpec(prevSpec)} to ${formatTypeSpec(nextSpec)} on ${target}`,
       });
     }
   }

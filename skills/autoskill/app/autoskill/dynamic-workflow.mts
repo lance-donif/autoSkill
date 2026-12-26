@@ -50,7 +50,6 @@ interface WorkflowState {
   logs: string[];
   workspaces: string[];
   defaultRunner: AgentRunner | null;
-  activeAbortSignal: AbortSignal | null;
 }
 
 interface AgentConfig {
@@ -79,6 +78,7 @@ interface TrajectoryQuery {
 }
 
 const workflowStore = new AsyncLocalStorage<WorkflowState>();
+const signalStore = new AsyncLocalStorage<AbortSignal | null>();
 const ajv = new Ajv({ allErrors: true, strict: false });
 
 function withCode(message: string, code: string): CodedError {
@@ -211,7 +211,7 @@ export function agent(
     if (typeof runner !== 'function') {
       throw new Error(`No agent runner configured for role "${role}"`);
     }
-    const signal = turnOptions.signal || state.activeAbortSignal || null;
+    const signal = turnOptions.signal || signalStore.getStore() || null;
     if (signal?.aborted) {
       throw withCode(`Agent "${role}" canceled`, 'workflow_canceled');
     }
@@ -279,13 +279,10 @@ export async function parallel<T, R>(
       const index = cursor;
       cursor += 1;
       try {
-        const prevSignal = state.activeAbortSignal;
-        state.activeAbortSignal = controller.signal;
-        try {
-          results[index] = await fn(list[index] as T, index, controller.signal);
-        } finally {
-          state.activeAbortSignal = prevSignal;
-        }
+        results[index] = await signalStore.run(
+          controller.signal,
+          () => fn(list[index] as T, index, controller.signal),
+        );
       } catch (error) {
         if (!hasError) {
           hasError = true;
@@ -342,7 +339,6 @@ export async function runWorkflow<T>(
     logs: [],
     workspaces: Array.isArray(options.workspaces) && options.workspaces.length ? options.workspaces : [process.cwd()],
     defaultRunner: options.runner || null,
-    activeAbortSignal: null,
   };
   const trajectory = ({ last = null, tool = null }: TrajectoryQuery = {}) => {
     let filtered = trajectoryItems;
@@ -362,13 +358,13 @@ export async function runWorkflow<T>(
     STEP_INDEX: options.stepIndex ?? 0,
     WORKSPACES: state.workspaces,
   };
-  const output = await workflowStore.run(state, async () => {
+  const output = await workflowStore.run(state, () => signalStore.run(null, async () => {
     try {
       return await workflowFn(ctx);
     } finally {
       closeCurrentPhase(state);
     }
-  });
+  }));
   return {
     ok: true,
     name: state.name,

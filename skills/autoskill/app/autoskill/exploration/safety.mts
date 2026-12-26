@@ -118,10 +118,15 @@ function checkExternalLink(action: NormalizedAction, origin: string): ActionRisk
   if (EXTERNAL_PROTOCOL_RE.test(action.href)) {
     return { category: 'external', reason: '非 HTTP 协议链接在探索模式下被拦截', matchedRule: 'protocol' };
   }
-  if (!origin || !/^https?:\/\//i.test(action.href)) return null;
+  if (!origin) return null;
   try {
-    const linkOrigin = new URL(action.href).origin.toLowerCase();
-    const baseOrigin = new URL(origin).origin.toLowerCase();
+    const baseUrl = new URL(origin);
+    const baseOrigin = baseUrl.origin.toLowerCase();
+    const resolved = new URL(action.href, baseUrl);
+    if (!/^https?:$/i.test(resolved.protocol)) {
+      return { category: 'external', reason: '非 HTTP 协议链接在探索模式下被拦截', matchedRule: 'protocol' };
+    }
+    const linkOrigin = resolved.origin.toLowerCase();
     if (linkOrigin !== baseOrigin) {
       return { category: 'external', reason: `外部站点链接(${linkOrigin})在探索模式下被拦截`, matchedRule: 'cross-origin' };
     }

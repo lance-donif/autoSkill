@@ -14,6 +14,7 @@
 import { execSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(import.meta.dirname, '..');
 const TARGET_DIRS = [
@@ -50,14 +51,75 @@ function collectFiles(dir: string, out: string[]): void {
   }
 }
 
+export function unquoteGitPath(token: string): string {
+  const trimmed = token.trim();
+  if (!(trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2)) {
+    return trimmed;
+  }
+  const inner = trimmed.slice(1, -1);
+  const bytes: number[] = [];
+  const escapes: Record<string, number> = {
+    n: 0x0a,
+    r: 0x0d,
+    t: 0x09,
+    b: 0x08,
+    f: 0x0c,
+    a: 0x07,
+    v: 0x0b,
+    '\\': 0x5c,
+    '"': 0x22,
+  };
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i] ?? '';
+    if (ch === '\\' && i + 1 < inner.length) {
+      const oct = inner.slice(i + 1, i + 4);
+      if (/^[0-7]{3}$/.test(oct)) {
+        bytes.push(Number.parseInt(oct, 8));
+        i += 3;
+        continue;
+      }
+      const nxt = inner[i + 1] ?? '';
+      if (Object.hasOwn(escapes, nxt)) {
+        bytes.push(escapes[nxt] ?? 0);
+        i += 1;
+        continue;
+      }
+    }
+    for (const b of Buffer.from(ch, 'utf8')) bytes.push(b);
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+export function parsePorcelainTarget(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('"')) {
+    let i = 1;
+    while (i < trimmed.length) {
+      if (trimmed[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      if (trimmed[i] === '"') {
+        i += 1;
+        break;
+      }
+      i += 1;
+    }
+    const rest = trimmed.slice(i);
+    if (rest.startsWith(' -> ')) return unquoteGitPath(rest.slice(4));
+    return unquoteGitPath(trimmed.slice(0, i));
+  }
+  const arrow = trimmed.indexOf(' -> ');
+  return arrow >= 0 ? unquoteGitPath(trimmed.slice(arrow + 4)) : trimmed;
+}
+
 function getChangedFiles(): Set<string> | null {
   try {
     const output = execSync('git status --porcelain', { cwd: ROOT, encoding: 'utf8' });
     const set = new Set<string>();
     for (const line of output.split(/\r?\n/)) {
       if (!line.trim()) continue;
-      const raw = line.slice(3).trim();
-      const target = raw.includes(' -> ') ? raw.split(' -> ').pop() ?? raw : raw;
+      const target = parsePorcelainTarget(line.slice(3));
       if (/\.(?:mts|ts)$/.test(target)) {
         set.add(resolve(ROOT, target));
       }
@@ -68,61 +130,198 @@ function getChangedFiles(): Set<string> | null {
   }
 }
 
-// Strip string literals and comments while preserving exact newlines and character offsets.
-function maskCode(source: string): string {
+const REGEX_PREFIX_KEYWORDS = new Set([
+  'return', 'throw', 'case', 'delete', 'void', 'typeof', 'yield', 'await',
+  'in', 'instanceof', 'new', 'of', 'else', 'do',
+]);
+
+// Strip string/regex literals, template literal text, and comments while preserving
+// exact newlines, character offsets, and `${...}` template interpolation expressions.
+export function maskCode(source: string): string {
   const out = source.split('');
   let i = 0;
   const n = source.length;
+  let canStartRegex = true;
+  // Stack of brace depths for active `${...}` interpolations inside template literals.
+  const templateBraceStack: number[] = [];
+
+  const blank = (idx: number): void => {
+    if (idx < n && source[idx] !== '\n') out[idx] = ' ';
+  };
+
+  const scanTemplateText = (): void => {
+    while (i < n) {
+      const c = source[i];
+      if (c === '\\') {
+        blank(i);
+        blank(i + 1);
+        i += 2;
+        continue;
+      }
+      if (c === '`') {
+        blank(i);
+        i += 1;
+        canStartRegex = false;
+        return;
+      }
+      if (c === '$' && source[i + 1] === '{') {
+        blank(i);
+        blank(i + 1);
+        i += 2;
+        templateBraceStack.push(0);
+        canStartRegex = true;
+        return;
+      }
+      blank(i);
+      i += 1;
+    }
+  };
+
   while (i < n) {
-    const ch = source[i];
+    const ch = source[i] ?? '';
     const next = source[i + 1];
     // Line comment
     if (ch === '/' && next === '/') {
-      out[i] = ' ';
-      out[i + 1] = ' ';
+      blank(i);
+      blank(i + 1);
       i += 2;
       while (i < n && source[i] !== '\n') {
-        out[i] = ' ';
-        i++;
+        blank(i);
+        i += 1;
       }
       continue;
     }
     // Block comment
     if (ch === '/' && next === '*') {
-      out[i] = ' ';
-      out[i + 1] = ' ';
+      blank(i);
+      blank(i + 1);
       i += 2;
       while (i < n && !(source[i] === '*' && source[i + 1] === '/')) {
-        if (source[i] !== '\n') out[i] = ' ';
-        i++;
+        blank(i);
+        i += 1;
       }
       if (i < n) {
-        out[i] = ' ';
-        out[i + 1] = ' ';
+        blank(i);
+        blank(i + 1);
         i += 2;
       }
       continue;
     }
-    // Quoted string literal
-    if (ch === '\'' || ch === '"' || ch === '`') {
+    // Regex literal
+    if (ch === '/' && canStartRegex) {
+      blank(i);
+      i += 1;
+      let inCharClass = false;
+      while (i < n) {
+        const cur = source[i];
+        if (cur === '\\') {
+          blank(i);
+          blank(i + 1);
+          i += 2;
+          continue;
+        }
+        if (cur === '\n') break;
+        if (cur === '[') inCharClass = true;
+        else if (cur === ']') inCharClass = false;
+        else if (cur === '/' && !inCharClass) {
+          blank(i);
+          i += 1;
+          while (i < n && /[a-zA-Z]/.test(source[i] ?? '')) {
+            blank(i);
+            i += 1;
+          }
+          break;
+        }
+        blank(i);
+        i += 1;
+      }
+      canStartRegex = false;
+      continue;
+    }
+    // Single/double quoted string literal
+    if (ch === '\'' || ch === '"') {
       const quote = ch;
-      out[i] = ' ';
-      i++;
+      blank(i);
+      i += 1;
       while (i < n) {
         if (source[i] === '\\') {
-          if (source[i] !== '\n') out[i] = ' ';
-          if (i + 1 < n && source[i + 1] !== '\n') out[i + 1] = ' ';
+          blank(i);
+          blank(i + 1);
           i += 2;
           continue;
         }
         const cur = source[i];
-        if (cur !== '\n') out[i] = ' ';
-        i++;
+        blank(i);
+        i += 1;
         if (cur === quote) break;
       }
+      canStartRegex = false;
       continue;
     }
-    i++;
+    // Template literal
+    if (ch === '`') {
+      blank(i);
+      i += 1;
+      scanTemplateText();
+      continue;
+    }
+    // Track braces for template interpolations
+    if (ch === '{') {
+      if (templateBraceStack.length > 0) {
+        templateBraceStack[templateBraceStack.length - 1] = (templateBraceStack[templateBraceStack.length - 1] ?? 0) + 1;
+      }
+      canStartRegex = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '}') {
+      if (templateBraceStack.length > 0) {
+        const top = templateBraceStack[templateBraceStack.length - 1] ?? 0;
+        if (top === 0) {
+          templateBraceStack.pop();
+          blank(i);
+          i += 1;
+          scanTemplateText();
+          continue;
+        }
+        templateBraceStack[templateBraceStack.length - 1] = top - 1;
+      }
+      canStartRegex = true;
+      i += 1;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      const start = i;
+      i += 1;
+      while (i < n && /[\w$]/.test(source[i] ?? '')) i += 1;
+      const word = source.slice(start, i);
+      let prev = start - 1;
+      while (prev >= 0 && /\s/.test(source[prev] ?? '')) prev -= 1;
+      canStartRegex = source[prev] !== '.' && REGEX_PREFIX_KEYWORDS.has(word);
+      continue;
+    }
+    if (/\d/.test(ch)) {
+      i += 1;
+      while (i < n && /[\w.]/.test(source[i] ?? '')) i += 1;
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === ')' || ch === ']') {
+      canStartRegex = false;
+      i += 1;
+      continue;
+    }
+    if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
+      canStartRegex = false;
+      i += 2;
+      continue;
+    }
+    canStartRegex = true;
+    i += 1;
   }
   return out.join('');
 }
@@ -225,29 +424,35 @@ function checkFile(file: string): Finding[] {
   return findings;
 }
 
-const files: string[] = [];
-for (const d of TARGET_DIRS) {
-  collectFiles(join(ROOT, d), files);
-}
-files.sort();
-
-const changedSet = CHANGED_ONLY ? getChangedFiles() : null;
-const scoped = changedSet ? files.filter((f) => changedSet.has(f)) : files;
-
-const findings: Finding[] = [];
-for (const f of scoped) {
-  findings.push(...checkFile(f));
-}
-
-if (JSON_OUT) {
-  console.log(JSON.stringify({ checkedFiles: scoped.length, errorCount: findings.length, findings }, null, 2));
-} else if (findings.length === 0) {
-  console.log(`check-ts-strict: PASS (${scoped.length} TypeScript files checked, 0 violations)`);
-} else {
-  for (const f of findings) {
-    console.error(`${f.file}:${f.line}:${f.column} [${f.rule}] ${f.message}`);
+function main(): number {
+  const files: string[] = [];
+  for (const d of TARGET_DIRS) {
+    collectFiles(join(ROOT, d), files);
   }
-  console.error(`check-ts-strict: FAIL (${findings.length} violation(s) across ${scoped.length} files)`);
+  files.sort();
+
+  const changedSet = CHANGED_ONLY ? getChangedFiles() : null;
+  const scoped = changedSet ? files.filter((f) => changedSet.has(f)) : files;
+
+  const findings: Finding[] = [];
+  for (const f of scoped) {
+    findings.push(...checkFile(f));
+  }
+
+  if (JSON_OUT) {
+    console.log(JSON.stringify({ checkedFiles: scoped.length, errorCount: findings.length, findings }, null, 2));
+  } else if (findings.length === 0) {
+    console.log(`check-ts-strict: PASS (${scoped.length} TypeScript files checked, 0 violations)`);
+  } else {
+    for (const f of findings) {
+      console.error(`${f.file}:${f.line}:${f.column} [${f.rule}] ${f.message}`);
+    }
+    console.error(`check-ts-strict: FAIL (${findings.length} violation(s) across ${scoped.length} files)`);
+  }
+
+  return findings.length === 0 ? 0 : 1;
 }
 
-process.exit(findings.length === 0 ? 0 : 1);
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+  process.exit(main());
+}

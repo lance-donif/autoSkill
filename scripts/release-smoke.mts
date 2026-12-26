@@ -247,6 +247,7 @@ async function download(
   const sumsAsset = assets['SHA256SUMS.txt'];
   requireCond(archive && sumsAsset, `Missing release asset ${archiveName} or SHA256SUMS.txt`);
   const sumsResp = await fetch(sumsAsset.browser_download_url, { signal: AbortSignal.timeout(30_000) });
+  requireCond(sumsResp.ok, `SHA256SUMS.txt download failed (${sumsResp.status})`);
   const sumsText = await sumsResp.text();
   const sums: Record<string, string> = {};
   for (const line of sumsText.split(/\r?\n/)) {
@@ -258,6 +259,7 @@ async function download(
   log(`Downloading ${tag} ${archiveName}, ${archive.size} bytes`);
   const path = join(root, archiveName);
   const binResp = await fetch(archive.browser_download_url, { signal: AbortSignal.timeout(120_000) });
+  requireCond(binResp.ok, `Archive download failed (${binResp.status})`);
   writeFileSync(path, Buffer.from(await binResp.arrayBuffer()));
   requireCond(statSync(path).size === archive.size && digest(path) === expected, 'Downloaded archive differs from the published asset');
 

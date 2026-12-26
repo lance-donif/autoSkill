@@ -322,10 +322,17 @@ export function projectSync(
   if (driver === 'locust' || driver === 'node24') {
     report.thread_events = true;
     const timed = samples.filter((s): s is LoadSample & { start_ms: number } => s.start_ms !== null);
-    const starts = timed.map((s) => s.start_ms);
-    const ends = timed.map((s) => s.start_ms + s.elapsed_ms);
-    const first = starts.length ? Math.min(...starts) : 0;
-    const last = ends.length ? Math.max(...ends) : first;
+    let first = 0;
+    let last = 0;
+    if (timed.length) {
+      first = Infinity;
+      last = -Infinity;
+      for (const s of timed) {
+        if (s.start_ms < first) first = s.start_ms;
+        const end = s.start_ms + s.elapsed_ms;
+        if (end > last) last = end;
+      }
+    }
     report.granularity_ms = last - first < 600_000 ? 1000 : 60_000;
   }
   return report;

@@ -397,8 +397,13 @@ export function metricsSync(run: RunRow, { results = null, samples = null, taskS
     requests = samples.length;
     targets = samples.map((s) => s.elapsed_ms);
     if (samples.length) {
-      const maxEnd = Math.max(...samples.map((s) => s.start_ms + s.elapsed_ms));
-      const minStart = Math.min(...samples.map((s) => s.start_ms));
+      let minStart = Infinity;
+      let maxEnd = -Infinity;
+      for (const s of samples) {
+        if (s.start_ms < minStart) minStart = s.start_ms;
+        const end = s.start_ms + s.elapsed_ms;
+        if (end > maxEnd) maxEnd = end;
+      }
       elapsed = (maxEnd - minStart) / 1000;
     } else {
       elapsed = 0;

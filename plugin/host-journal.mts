@@ -207,8 +207,12 @@ export function mergeLifecycleState(saved: unknown, incoming: unknown): Lifecycl
   const merged: LifecycleRecord = { ...base };
   if (patch.project_id) merged.project_id = patch.project_id;
   if (patch.agent_id) merged.agent_id = patch.agent_id;
-  const baseVer = Number(base.design_version);
-  const patchVer = Number(patch.design_version);
+  const toVersion = (raw: unknown): number =>
+    raw !== null && raw !== undefined && raw !== '' && (typeof raw !== 'string' || raw.trim() !== '')
+      ? Number(raw)
+      : Number.NaN;
+  const baseVer = toVersion(base.design_version);
+  const patchVer = toVersion(patch.design_version);
   const isStaleFrozenReplace =
     patch.replace_frozen_case_ids === true
     && Number.isFinite(baseVer)
@@ -241,6 +245,9 @@ export function mergeLifecycleState(saved: unknown, incoming: unknown): Lifecycl
       continue;
     }
     if (isStaleFrozenReplace && (field === 'design_version' || field === 'design_hash')) {
+      continue;
+    }
+    if (field === 'design_version' && typeof patch[field] === 'string' && !patch[field].trim()) {
       continue;
     }
     if (patch[field] !== undefined && patch[field] !== null) merged[field] = patch[field];

@@ -539,13 +539,19 @@ void test('runner.mts: safeSerializeBody, closeDriverBounded, and execute() iter
   assert.equal(failSlot.handles[0]?.unrefCalled, true);
   assert.equal(failDriver._pooledSlot, null);
 
+  let releaseHang!: () => void;
   const timeoutSlot = { busy: true, lastUsed: 0, handles: [{ unrefCalled: false, unref() { this.unrefCalled = true; } }] };
   const hangDriver = {
     isPooledBrowser: true,
     _pooledSlot: timeoutSlot,
-    close: () => new Promise<void>(() => {}),
+    close: () => new Promise<void>((resolve) => { releaseHang = resolve; }),
   };
   await closeDriverBounded(hangDriver, 30);
+  // While close() is still in flight after timeout, keep the pooled slot busy to prevent concurrent reuse.
+  assert.equal(timeoutSlot.busy, true);
+  assert.equal(hangDriver._pooledSlot, timeoutSlot);
+  releaseHang();
+  await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(timeoutSlot.busy, false);
   assert.equal(timeoutSlot.handles[0]?.unrefCalled, true);
   assert.equal(hangDriver._pooledSlot, null);

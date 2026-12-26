@@ -226,8 +226,37 @@ function ignoreHttpsErrors(config, url) {
   try {
     const u = new URL(raw);
     if (u.protocol !== 'https:' || !u.hostname) return false;
-    const h = u.hostname.replace(/^\\[|\\]$/g, '').toLowerCase();
-    return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h.endsWith('.local') || h.endsWith('.internal') || h.endsWith('.lan');
+    const h = u.hostname.replace(/^\\[|\\]$/g, '').replace(/\\.+$/, '').toLowerCase();
+    if (!h) return false;
+    const ipv4Local = (a, b) => a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && b === 168) || (a === 169 && b === 254);
+    if (/^\\d{1,3}(?:\\.\\d{1,3}){3}$/.test(h)) {
+      const parts = h.split('.').map(Number);
+      if (parts.every((n) => n >= 0 && n <= 255)) return ipv4Local(parts[0], parts[1]);
+    }
+    if (h.includes(':')) {
+      let addr = h.split('%')[0];
+      if (addr.includes('.')) {
+        const lastColon = addr.lastIndexOf(':');
+        const [a = 0, b = 0, c = 0, d = 0] = addr.slice(lastColon + 1).split('.').map(Number);
+        addr = addr.slice(0, lastColon + 1) + ((a << 8) | b).toString(16) + ':' + ((c << 8) | d).toString(16);
+      }
+      const [before, after = ''] = addr.split('::');
+      const toWords = (part) => (part ? part.split(':').map((w) => Number.parseInt(w, 16)) : []);
+      const head = toWords(before);
+      const tail = addr.includes('::') ? toWords(after) : [];
+      const words = addr.includes('::')
+        ? [...head, ...Array.from({ length: Math.max(0, 8 - head.length - tail.length) }, () => 0), ...tail]
+        : head;
+      if (words.slice(0, 5).every((w) => w === 0) && words[5] === 0xffff) {
+        const w6 = words[6] ?? 0;
+        return ipv4Local(w6 >> 8, w6 & 0xff);
+      }
+      const w0 = words[0] ?? 0;
+      return (words.length === 8 && words.slice(0, 7).every((w) => w === 0) && words[7] === 1)
+        || (w0 & 0xffc0) === 0xfe80 || (w0 & 0xfe00) === 0xfc00;
+    }
+    return !h.includes('.') || ['.localhost', '.local', '.internal', '.lan'].some((suffix) => h.endsWith(suffix));
   } catch {
     return false;
   }
@@ -329,7 +358,13 @@ class Tabs {
         const matches = [];
         for (const h of unknown) {
           if (!item.url) continue;
-          if (Tabs.destination(await this.url(h)) === Tabs.destination(item.url)) matches.push(h);
+          const hUrl = await this.url(h);
+          if (!hUrl) continue;
+          try {
+            if (Tabs.destination(hUrl) === Tabs.destination(item.url)) matches.push(h);
+          } catch {
+            // Skip transient unparseable tab URLs while navigation is initializing.
+          }
         }
         let handle = null;
         if (matches.length === 1) handle = matches[0];
@@ -559,7 +594,15 @@ async function evaluateAssertion(driver, step, locator) {
   if (op === 'url_contains') { const u = await driver.url(); return [String(u).includes(String(expected)), u]; }
   if (op === 'title') { const t = await driver.title(); return [sameText(expected, t), t]; }
   const count = await driver.count(locator);
-  if (op === 'count') return [count === Number(expected), count];
+  if (op === 'count') {
+    if (expected && typeof expected === 'object') {
+      const eqOk = !Number.isInteger(expected.eq) || count === expected.eq;
+      const minOk = !Number.isInteger(expected.min) || count >= expected.min;
+      const maxOk = !Number.isInteger(expected.max) || count <= expected.max;
+      return [eqOk && minOk && maxOk, count];
+    }
+    return [count === Number(expected), count];
+  }
   if (op === 'min_count') return [count >= Number(expected), count];
   const stepCtx = locator?.context || step.context || null;
   if (op === 'table_sum_equals') {
@@ -1149,15 +1192,21 @@ const RESERVED_CASE_FN_NAMES = new Set([
   'implements', 'import', 'in', 'instanceof', 'interface', 'let', 'new', 'null', 'package',
   'private', 'protected', 'public', 'return', 'static', 'super', 'switch', 'this', 'throw',
   'true', 'try', 'typeof', 'var', 'void', 'while', 'with', 'yield',
-  'arguments', 'eval', 'undefined', 'NaN', 'Infinity',
-  // Top-level identifiers in generated Playwright and Selenium ESM scripts.
-  'main', 'DOM_JS', 'BASE_URL', 'TIMEOUT', 'RAND', 'PlaywrightAction', 'WebDriverClient',
-  'playwrightTabs', 'seleniumTabs', 'Tabs', 'ignoreHttpsErrors', 'resolveTemplate', 'readSecret',
-  'pick', 'findInDom', 'matchText', 'sameOrigin', 'destinationUrl', 'safeRegex', 'urlExpr',
-  'checkUrl', 'waitCondition', 'chromium', 'spawn', 'randomBytes', 'randomUUID', 'net', 'createInterface',
-  'createBuiltins', 'resetBuiltins', 'builtinVar', 'parseTargetLoc', 'parseNumVal', 'parseDeclaredTotalVal',
-  'calcTolerance', 'evalArithExpr', 'pageNumberSeparators', 'pendingDialogs', 'pageFrameStacks', 'pageFrameWatches', 'within', 'frameHostState', 'settleFrame',
-  'ROLE_SHORTHAND_SET', 'READ_FORM_CONTROL_VALUE_FN', 'READ_SAFE_INPUT_VALUE_FN', 'ensureReady',
+  'arguments', 'eval', 'undefined', 'nan', 'infinity',
+  // Top-level identifiers (lowercased) in generated Playwright and Selenium ESM scripts.
+  'main', 'dom_js', 'base_url', 'timeout', 'rand', 'playwrightaction', 'webdriverclient',
+  'playwrighttabs', 'seleniumtabs', 'tabs', 'ignorehttpserrors', 'resolvetemplate', 'readsecret',
+  'pick', 'findindom', 'matchtext', 'sameorigin', 'destinationurl', 'saferegex', 'urlexpr',
+  'checkurl', 'waitcondition', 'chromium', 'spawn', 'randombytes', 'randomuuid', 'net', 'createinterface',
+  'createbuiltins', '__builtins', 'resetbuiltins', 'builtinvar', 'sleepms', 'poll', 'primary_grace',
+  'locator', 'step_timeout', 'steperror', 'ir', 'env', 'promptcaptcha', 'chooselocator', 'sametext',
+  'parsetargetloc', 'pagenumberseparators', 'parsenumval', 'parsedeclaredtotalval', 'calctolerance',
+  'evalarithexpr', 'readnumerictext', 'islocatorvisible', 'evaluateassertion', 'checkassertion',
+  'performaction', 'execute', 'verify', 'turnstates', 'readturn', 'waitforreply', 'testreply',
+  'sampleturn', 'replayturn', 'pendingdialogs', 'pageframestacks', 'pageframewatches', 'wdframestacks',
+  'within', 'framehoststate', 'settleframe', 'dom_find_fn', 'role_shorthand_set',
+  'read_form_control_value_fn', 'read_safe_input_value_fn', 'normalizeframepath', 'extractframeidentity',
+  'dragbetween', 'assertiondriver', 'ensureready', 'element_key', 'keys', 'findfreeport',
 ]);
 
 function sanitizeCaseFnName(rawId: unknown, usedNames: Set<string>): string {
@@ -1198,7 +1247,7 @@ function buildCaseFunction(caseObj: CodegenCase, engine: string, usedNames: Set<
   for (let flowIdx = 0; flowIdx < flows.length; flowIdx += 1) {
     const flow = flows[flowIdx];
     if (!flow) continue;
-    if (flowIdx > 0 && engine === 'playwright') {
+    if (flowIdx > 0) {
       body.push(`  await new AssertionDriver(${arg}).exitFrame('top');`);
     }
     for (const step of [...(flow.actions ?? []), ...(flow.assertions ?? [])]) {

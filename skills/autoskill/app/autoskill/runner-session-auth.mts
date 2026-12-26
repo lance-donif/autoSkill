@@ -213,16 +213,23 @@ export function loginProbeUrl(
   let assertedUrl = '';
   const exp = String(urlAssertion?.expected || '').trim();
   if (exp) {
-    if (exp.startsWith('/')) {
+    if (exp.startsWith('/') && !exp.startsWith('//')) {
       assertedUrl = exp;
     } else if (/^https?:\/\//i.test(exp) && projects.siteOf(exp) === projects.siteOf(config.base_url)) {
       assertedUrl = exp;
     } else if (config.base_url) {
       const baseSite = projects.siteOf(config.base_url);
-      if (baseSite && exp.toLowerCase().startsWith(baseSite)) {
+      const expLower = exp.toLowerCase();
+      if (baseSite && (
+        expLower === baseSite
+        || expLower.startsWith(`${baseSite}/`)
+        || expLower.startsWith(`${baseSite}?`)
+        || expLower.startsWith(`${baseSite}#`)
+      )) {
         const recActual = String(urlAssertion?.recording_result?.actual || '');
         const scheme = recActual.startsWith('https://') ? 'https://' : `${new URL(config.base_url).protocol}//`;
-        assertedUrl = `${scheme}${exp}`;
+        const candidate = `${scheme}${exp}`;
+        if (projects.siteOf(candidate) === baseSite) assertedUrl = candidate;
       }
     }
   }

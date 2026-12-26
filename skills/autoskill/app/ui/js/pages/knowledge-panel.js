@@ -195,9 +195,15 @@ function summarizeHints(inventory, gaps) {
   const pages = Array.isArray(inventory?.pages) ? inventory.pages : [];
   const featureCount = pages.reduce((sum, page) => sum + (Array.isArray(page.features) ? page.features.length : 0), 0)
     || (Array.isArray(inventory?.features) ? inventory.features.length : 0);
-  const gapItems = gaps?.gaps || gaps?.items || (Array.isArray(gaps) ? gaps : []);
-  const topGaps = Array.isArray(gapItems) ? gapItems.slice(0, 3) : [];
-  return { pageCount: pages.length, featureCount, gapCount: Array.isArray(gapItems) ? gapItems.length : 0, topGaps };
+  const gapItems = Array.isArray(gaps?.gaps?.items)
+    ? gaps.gaps.items
+    : (Array.isArray(gaps?.items)
+      ? gaps.items
+      : (Array.isArray(gaps?.gaps)
+        ? gaps.gaps
+        : (Array.isArray(gaps) ? gaps : [])));
+  const topGaps = gapItems.slice(0, 3);
+  return { pageCount: pages.length, featureCount, gapCount: gapItems.length, topGaps };
 }
 
 function VerifiedHintsBanner({ projectId, hints }) {

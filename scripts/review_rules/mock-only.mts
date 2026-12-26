@@ -272,15 +272,19 @@ function scanXlsxFile(rel: string, full: string, findings: Finding[]): void {
   } catch {
     return;
   }
-  for (const name of archive.namelist()) {
-    if (!name.endsWith('.xml') && !name.endsWith('.rels')) continue;
-    let text: string;
-    try {
-      text = archive.readText(name);
-    } catch {
-      continue;
+  try {
+    for (const name of archive.namelist()) {
+      if (!name.endsWith('.xml') && !name.endsWith('.rels')) continue;
+      let text: string;
+      try {
+        text = archive.readText(name);
+      } catch {
+        continue;
+      }
+      scanTextContent(rel, text, false, findings);
     }
-    scanTextContent(rel, text, false, findings);
+  } finally {
+    archive.close();
   }
 }
 

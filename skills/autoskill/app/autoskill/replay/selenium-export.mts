@@ -2,6 +2,8 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readFormControlValueExpr, readSafeInputValueExpr } from '../core/target-semantics.mts';
+import { extractFrameIdentity, normalizeFramePath } from './frame-helpers.mts';
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 export const DOM_JS = readFileSync(join(THIS_DIR, 'dom.js'), 'utf-8');
@@ -31,6 +33,14 @@ export function seleniumRuntimeSupport() {
   return `
 const ELEMENT_KEY = 'element-6066-11e4-a52e-4f735466cecf';
 const KEYS = ${JSON.stringify(KEYS)};
+const wdFrameStacks = new WeakMap();
+const READ_FORM_CONTROL_VALUE_FN = ${readFormControlValueExpr};
+// sensitive_input_redacted: password, OTP, and payment (cc-*) inputs intentionally read as '' (no plaintext or length leaked).
+const READ_SAFE_INPUT_VALUE_FN = ${readSafeInputValueExpr};
+
+${normalizeFramePath.toString()}
+
+${extractFrameIdentity.toString()}
 
 function findFreePort() {
   return new Promise((resolve, reject) => {
@@ -60,10 +70,15 @@ class WebDriverClient {
       const bin = chromedriver || 'chromedriver';
       const args = ['--port=' + port, '--allowed-ips=127.0.0.1'];
       child = spawn(bin, args, { stdio: 'ignore', windowsHide: true });
+      let spawnError = null;
+      child.on('error', (err) => { spawnError = err; });
       endpoint = 'http://127.0.0.1:' + port;
       const deadline = performance.now() + 15000;
       let ready = false;
       while (performance.now() < deadline) {
+        if (spawnError) {
+          throw new Error('ChromeDriver 启动失败：' + (spawnError.message || spawnError.code || String(spawnError)));
+        }
         try {
           const res = await fetch(endpoint + '/status');
           if (res.ok) {
@@ -73,13 +88,16 @@ class WebDriverClient {
         } catch {
           // Wait for ChromeDriver to listen.
         }
-        if (child.exitCode !== null) {
-          throw new Error('ChromeDriver 启动失败，退出码 ' + child.exitCode);
+        if (spawnError) {
+          throw new Error('ChromeDriver 启动失败：' + (spawnError.message || spawnError.code || String(spawnError)));
+        }
+        if (child.exitCode !== null || child.signalCode !== null) {
+          throw new Error('ChromeDriver 启动失败，' + (child.signalCode ? '信号 ' + child.signalCode : '退出码 ' + child.exitCode));
         }
         await sleepMs(50);
       }
       if (!ready) {
-        if (child.exitCode === null) child.kill();
+        if (child.exitCode === null && child.signalCode === null) child.kill();
         throw new Error('ChromeDriver 启动超时（15s 内未就绪）');
       }
     }
@@ -122,7 +140,7 @@ class WebDriverClient {
       return client;
     } catch (err) {
       if (client) await client.quit().catch(() => {});
-      else if (child && child.exitCode === null) child.kill();
+      else if (child && child.exitCode === null && child.signalCode === null) child.kill();
       throw err;
     }
   }
@@ -143,8 +161,8 @@ class WebDriverClient {
     return data.value;
   }
 
-  async get(url) { await this.cmd('POST', '/url', { url }); }
-  async refresh() { await this.cmd('POST', '/refresh', {}); }
+  async get(url) { wdFrameStacks.set(this, []); await this.cmd('POST', '/url', { url }); }
+  async refresh() { wdFrameStacks.set(this, []); await this.cmd('POST', '/refresh', {}); }
   async currentUrl() { return this.cmd('GET', '/url'); }
   async title() { return this.cmd('GET', '/title'); }
   async windowHandles() { return this.cmd('GET', '/window/handles'); }
@@ -162,7 +180,7 @@ class WebDriverClient {
     } catch {
       // Ignore close failures.
     } finally {
-      if (this.child && this.child.exitCode === null) {
+      if (this.child && this.child.exitCode === null && this.child.signalCode === null) {
         this.child.kill();
       }
     }
@@ -284,7 +302,123 @@ class AssertionDriver {
     }
   }
 
+  get _frameStack() {
+    let stack = wdFrameStacks.get(this.wd);
+    if (!stack) {
+      stack = [];
+      wdFrameStacks.set(this.wd, stack);
+    }
+    return stack;
+  }
+
+  set _frameStack(value) {
+    wdFrameStacks.set(this.wd, value);
+  }
+
+  _frameContextKey(ctx) {
+    const list = Array.isArray(ctx) ? ctx : [];
+    if (!list.length) {
+      return this._frameStack.length > 0
+        ? JSON.stringify({ activeStack: this._frameStack.length })
+        : JSON.stringify({ explicitTop: true });
+    }
+    const frames = list.filter((seg) => seg && seg.kind === 'frame');
+    if (!frames.length) return JSON.stringify({ explicitTop: true });
+    return JSON.stringify({ frames });
+  }
+
+  async _findFrameNode(entry) {
+    for (const cand of entry.candidates || []) {
+      try {
+        const found = await this._query(cand, null);
+        const wanted = cand.nth ?? 0;
+        if (found.length > wanted) {
+          const candidateNode = found[wanted];
+          const tag = String(await this.wd.executeScript('return (arguments[0].tagName || "").toLowerCase();', candidateNode));
+          if (tag === 'iframe' || tag === 'frame') return candidateNode;
+        }
+      } catch {
+        // Retry or fall back to child iframe identity scan.
+      }
+    }
+    try {
+      const matched = await this.wd.executeScript(
+        'const wantedPath = arguments[0], srcHint = arguments[1], hasIdentity = arguments[2];'
+        + 'const norm = ' + normalizeFramePath.toString() + ';'
+        + 'const frames = Array.from(document.querySelectorAll("iframe, frame"));'
+        + 'const nonBlank = frames.filter((f) => { const s = (f.getAttribute("src") || "").trim(); return s && !/^about:blank$/i.test(s); });'
+        + 'if (wantedPath || srcHint) {'
+        + '  const hit = nonBlank.find((f) => { const s = (f.getAttribute("src") || "").trim(); return (wantedPath && norm(s) === wantedPath) || (srcHint && s.includes(srcHint)); });'
+        + '  if (hit) return hit;'
+        + '}'
+        + 'if (!hasIdentity && nonBlank.length === 1) return nonBlank[0];'
+        + 'return null;',
+        entry.wantedPath || '',
+        entry.srcHint || '',
+        Boolean(entry.hasIdentity),
+      );
+      if (matched) return matched;
+    } catch {
+      // Ignore transient frame lookup failure during polling.
+    }
+    return null;
+  }
+
+  async _applyFrameStack() {
+    await this.wd.switchToDefaultContent();
+    for (const entry of this._frameStack) {
+      let switched = false;
+      if (entry.node) {
+        try {
+          await this.wd.switchToFrame(entry.node);
+          switched = true;
+        } catch {
+          entry.node = null;
+        }
+      }
+      if (!switched) {
+        const node = await this._findFrameNode(entry);
+        if (!node) throw new StepError(LOCATOR, '当前 iframe 已不存在或已卸载');
+        entry.node = node;
+        await this.wd.switchToFrame(node);
+      }
+    }
+  }
+
+  async enterFrame(locator, timeoutMs = 20000, step = null) {
+    const deadline = performance.now() + Math.max(0, Number(timeoutMs) || 0);
+    const candidates = [];
+    if (locator) candidates.push(locator);
+    for (const item of (step && step.locators) || []) {
+      if (item !== locator) candidates.push(item);
+    }
+    const { wantedPath, srcHint, hasIdentity } = extractFrameIdentity(candidates, (locator && locator.frame_url) || (step && step.frame_url) || '');
+    const entry = { candidates, wantedPath, srcHint, hasIdentity, node: null };
+    while (true) {
+      await this._applyFrameStack();
+      const node = await this._findFrameNode(entry);
+      if (node) {
+        await this.wd.switchToFrame(node);
+        entry.node = node;
+        this._frameStack.push(entry);
+        return;
+      }
+      if (performance.now() >= deadline) throw new StepError(LOCATOR, '找不到目标 iframe');
+      await sleepMs(100);
+    }
+  }
+
+  async exitFrame(to = 'top') {
+    if (to === 'parent' && this._frameStack.length > 0) this._frameStack.pop();
+    else this._frameStack = [];
+    await this._applyFrameStack();
+  }
+
   async _root(path) {
+    if (!path.length) {
+      await this._applyFrameStack();
+      return null;
+    }
     await this.wd.switchToDefaultContent();
     let root = null;
     for (let i = 0; i < path.length; i += 1) {
@@ -360,12 +494,12 @@ class AssertionDriver {
       return Boolean(await this.wd.cmd('GET', '/element/' + eid + '/enabled'));
     }
     if (what === 'value') {
-      return this.wd.executeScript('return arguments[0].value ?? "";', node);
+      return this.wd.executeScript('return (' + READ_SAFE_INPUT_VALUE_FN + ')(arguments[0]);', node);
     }
     if (what === 'attribute') {
       return this.wd.executeScript('return arguments[0].getAttribute(arguments[1]);', node, arg);
     }
-    return this.wd.executeScript('return arguments[0].innerText ?? arguments[0].textContent ?? "";', node);
+    return this.wd.executeScript('return (' + READ_FORM_CONTROL_VALUE_FN + ')(arguments[0]);', node);
   }
 
   async image(locator) {
@@ -405,6 +539,9 @@ class AssertionDriver {
         } else if (op === 'click') {
           await this.wd.cmd('POST', '/element/' + eid + '/click', {});
         } else if (op === 'drag') {
+          if (this._frameContextKey(locator.context) !== this._frameContextKey(value?.context)) {
+            throw new Error('Selenium 导出暂不支持跨 iframe 拖拽，请改用 Playwright 回放');
+          }
           const destination = await this._one(value);
           await this.wd.cmd('POST', '/actions', {
             actions: [{ type: 'pointer', id: 'mouse', parameters: { pointerType: 'mouse' }, actions: [

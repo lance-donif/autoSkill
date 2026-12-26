@@ -1,7 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { readJsonStrict, sha256 } from './files.mts';
+import { mkdirSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import { atomicWrite, readJsonStrict, sha256 } from './files.mts';
+import { withNamedLock } from './locking.mts';
 
 const sessions = new AsyncLocalStorage<string | null>();
 
@@ -35,13 +36,16 @@ export function setTargetUrl(localDir: string, projectId: string, url: unknown):
   }
   const file = targetFile(localDir);
   mkdirSync(join(localDir, 'session-targets'), { recursive: true });
-  let map: Record<string, unknown> = {};
-  try {
-    const raw: unknown = readJsonStrict(file);
-    if (raw && typeof raw === 'object' && !Array.isArray(raw)) map = raw as Record<string, unknown>;
-  } catch { /* ignore */ }
-  map[projectId] = clean;
-  writeFileSync(file, JSON.stringify(map), 'utf8');
+  const lockRoot = basename(localDir) === '.local' ? dirname(localDir) : localDir;
+  withNamedLock('task-context-target', sessionKey(), () => {
+    let map: Record<string, unknown> = {};
+    try {
+      const raw: unknown = readJsonStrict(file);
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) map = raw as Record<string, unknown>;
+    } catch { /* ignore */ }
+    map[projectId] = clean;
+    atomicWrite(file, JSON.stringify(map));
+  }, lockRoot);
 }
 
 export function getTargetUrl(localDir: string, projectId: string): string | null {

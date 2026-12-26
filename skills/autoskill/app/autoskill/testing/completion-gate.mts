@@ -142,7 +142,7 @@ function isFailingCase(c: Record<string, unknown>): boolean {
       ? (extensions.recording_result as Record<string, unknown>)
       : null;
   const recStatus = normStatus(recordingResult?.status ?? extRecordingResult?.status);
-  return FAIL_STATUSES.has(status) || FAIL_STATUSES.has(outcome) || recStatus === 'fail';
+  return FAIL_STATUSES.has(status) || FAIL_STATUSES.has(outcome) || FAIL_STATUSES.has(recStatus);
 }
 
 function isPermissionDeniedItem(item: unknown): boolean {
@@ -187,13 +187,31 @@ function isStaleDesignEvidence(
   const evCaseHash = textOrEmpty(c.evidence_case_hash ?? c.verified_case_hash).trim();
   const lineage = isRecord(caseLineage) ? (caseLineage as Record<string, CaseLineageEntry | undefined>)[cid] : null;
 
+  const evVersionNum =
+    typeof evVersion === 'number' || (typeof evVersion === 'string' && evVersion.trim() !== '')
+      ? Number(evVersion)
+      : Number.NaN;
+  const hasValidEvVersion = Number.isFinite(evVersionNum);
+  const hasLineageVersion =
+    lineage?.design_version !== null
+    && lineage?.design_version !== undefined
+    && String(lineage.design_version).trim() !== '';
+  const hasCurrentVersion =
+    currentDesignVersion !== null
+    && currentDesignVersion !== undefined
+    && String(currentDesignVersion).trim() !== '';
+
   if (lineage) {
-    if (evVersion !== null && Number(evVersion) < Number(lineage.design_version)) return true;
+    if (hasLineageVersion) {
+      const reqVer = Number(lineage.design_version);
+      if (!hasValidEvVersion || (Number.isFinite(reqVer) && evVersionNum < reqVer)) return true;
+    }
     if (evCaseHash && lineage.case_hash && evCaseHash !== lineage.case_hash) return true;
     return false;
   }
-  if (evVersion !== null && currentDesignVersion !== null && currentDesignVersion !== undefined) {
-    if (Number(evVersion) < Number(currentDesignVersion) && c.design_unchanged !== true) return true;
+  if (hasCurrentVersion && c.design_unchanged !== true) {
+    const curVer = Number(currentDesignVersion);
+    if (!hasValidEvVersion || (Number.isFinite(curVer) && evVersionNum < curVer)) return true;
   }
   if (evHash && currentDesignHash && evHash !== String(currentDesignHash).trim() && c.design_unchanged !== true) {
     return true;

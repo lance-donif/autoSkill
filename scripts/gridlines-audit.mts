@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
+import { isInside } from './lib/path-utils.mts';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const PROBE = join(ROOT, 'scripts', 'gridlines', 'probe.js');
@@ -252,7 +253,7 @@ async function startPreviewServer(): Promise<{ url: string; close: () => Promise
   const server = createServer((req, res) => {
     const cleanUrl = (req.url || '/').split('?')[0] ?? '/';
     const target = resolve(ROOT, cleanUrl.replace(/^\/+/, ''));
-    if (!target.startsWith(ROOT) || !existsSync(target) || !statSync(target).isFile()) {
+    if (!isInside(ROOT, target) || !existsSync(target) || !statSync(target).isFile()) {
       res.writeHead(404);
       res.end();
       return;
@@ -497,7 +498,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   const total = rows.reduce((acc, r) => acc + r.misses, 0);
   const shell = rows.reduce((acc, r) => acc + r.shell_misses, 0);
   process.stdout.write(`参考线检查完成：${rows.length} 张截图，偏离 ${total} 条（外壳 ${shell} 条），未覆盖 ${audit.uncovered.length} 个状态。\n`);
-  return args.failOnMiss && total ? 1 : 0;
+  return args.failOnMiss && (total > 0 || audit.uncovered.length > 0) ? 1 : 0;
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {

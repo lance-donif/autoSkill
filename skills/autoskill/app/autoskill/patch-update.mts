@@ -265,6 +265,12 @@ export function applyPatchZip(zipFilePath: string, { skillDir = paths.SKILL }: {
     if (typeof patchManifest.version !== 'string' || !/^\d+\.\d+\.\d+/.test(patchManifest.version)) {
       throw new Error('增量包版本号无效');
     }
+    if (patchManifest.raw_package_lock_sha256 !== undefined && patchManifest.raw_package_lock_sha256 !== null && typeof patchManifest.raw_package_lock_sha256 !== 'string') {
+      throw new Error('增量包 raw_package_lock_sha256 必须是字符串');
+    }
+    if (patchManifest.deps_lock_sha256 !== undefined && patchManifest.deps_lock_sha256 !== null && typeof patchManifest.deps_lock_sha256 !== 'string') {
+      throw new Error('增量包 deps_lock_sha256 必须是字符串');
+    }
     if (
       current.package_lock_sha256
       && patchManifest.package_lock_sha256
@@ -320,10 +326,32 @@ export function applyPatchZip(zipFilePath: string, { skillDir = paths.SKILL }: {
       }
       staged.set(memberName, { bytes, sha256: actualHash, diskTarget });
     }
+
+    if (patchManifest.deleted_files !== undefined) {
+      if (!Array.isArray(patchManifest.deleted_files)) {
+        throw new Error('增量包 deleted_files 必须是数组');
+      }
+      const realRoot = canonicalPath(layout.root);
+      for (const removed of patchManifest.deleted_files) {
+        if (!isAllowedPatchMember(removed)) {
+          throw new Error(`增量包 deleted_files 包含受保护或越权路径，已拒绝删除：${String(removed)}`);
+        }
+        if (Object.hasOwn(patchManifest.files, removed)) {
+          throw new Error(`增量包 deleted_files 与 files 存在重叠路径：${removed}`);
+        }
+        const diskTarget = mapMemberToDisk(layout, removed);
+        if (!isInside(realRoot, diskTarget)) {
+          throw new Error(`增量包删除目标路径越界：${removed}`);
+        }
+      }
+    }
   } finally {
     archive.close();
   }
 
+  const deletedFiles: string[] = Array.isArray(patchManifest.deleted_files)
+    ? (patchManifest.deleted_files as string[])
+    : [];
   const realRoot = canonicalPath(layout.root);
   const rollback: RollbackEntry[] = [];
   const createdDirs: string[] = [];
@@ -343,6 +371,14 @@ export function applyPatchZip(zipFilePath: string, { skillDir = paths.SKILL }: {
       if (prevHash !== item.sha256) updatedCount += 1;
     }
 
+    for (const removed of deletedFiles) {
+      const diskTarget = mapMemberToDisk(layout, removed);
+      if (isInside(realRoot, diskTarget) && isFile(diskTarget)) {
+        rollback.push({ kind: 'restore', path: diskTarget, bytes: readFileSync(diskTarget) });
+        rmSync(diskTarget, { force: true });
+      }
+    }
+
     // Synchronize offline-manifest.json & package-manifest.json in bundle installs so integrity checks remain valid
     if (layout.kind === 'bundle') {
       const offlineManifestPath = join(layout.skillDir, 'offline-manifest.json');
@@ -358,10 +394,10 @@ export function applyPatchZip(zipFilePath: string, { skillDir = paths.SKILL }: {
         }
         if (offlineObj) {
           offlineObj.autoskill = patchManifest.version;
-          if (patchManifest.raw_package_lock_sha256) {
+          if (typeof patchManifest.raw_package_lock_sha256 === 'string' && patchManifest.raw_package_lock_sha256) {
             offlineObj.package_lock_sha256 = patchManifest.raw_package_lock_sha256;
           }
-          if (patchManifest.deps_lock_sha256) {
+          if (typeof patchManifest.deps_lock_sha256 === 'string' && patchManifest.deps_lock_sha256) {
             offlineObj.deps_lock_sha256 = patchManifest.deps_lock_sha256;
           }
           offlineRaw = Buffer.from(`${JSON.stringify(offlineObj, null, 2)}\n`, 'utf8');
@@ -390,15 +426,8 @@ export function applyPatchZip(zipFilePath: string, { skillDir = paths.SKILL }: {
           if (offlineRaw) {
             filesMap['autoskill/offline-manifest.json'] = sha256Bytes(offlineRaw);
           }
-          for (const removed of Array.isArray(patchManifest.deleted_files) ? patchManifest.deleted_files : []) {
-            if (isAllowedPatchMember(removed)) {
-              const diskTarget = mapMemberToDisk(layout, removed);
-              if (isInside(realRoot, diskTarget) && isFile(diskTarget)) {
-                rollback.push({ kind: 'restore', path: diskTarget, bytes: readFileSync(diskTarget) });
-                rmSync(diskTarget, { force: true });
-              }
-              Reflect.deleteProperty(filesMap, removed);
-            }
+          for (const removed of deletedFiles) {
+            Reflect.deleteProperty(filesMap, removed);
           }
           rollback.push({ kind: 'restore', path: pkgManifestPath, bytes: pkgPrevBytes });
           writeAtomic(pkgManifestPath, Buffer.from(`${JSON.stringify(pkgManifest, null, 2)}\n`, 'utf8'));

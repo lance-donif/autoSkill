@@ -481,9 +481,16 @@ export class PageProbe {
     }
     const script = `JSON.stringify((${DOM_JS})().read(${JSON.stringify(locator)}, ${JSON.stringify(what)}, ${JSON.stringify(arg)}))`;
     const topRes = await evalJson(script);
-    const topMissed = what === 'count'
-      ? Number(topRes || 0) <= (locator.nth ?? 0)
-      : (topRes === null || topRes === undefined || topRes === false || topRes === '');
+    let topMissed = false;
+    if (what === 'count') {
+      topMissed = Number(topRes || 0) <= (locator.nth ?? 0);
+    } else if (topRes === null || topRes === undefined) {
+      topMissed = true;
+    } else if (topRes === false || topRes === '') {
+      const countScript = `JSON.stringify((${DOM_JS})().read(${JSON.stringify(locator)}, "count", null))`;
+      const topCount = Number((await evalJson(countScript)) || 0);
+      topMissed = topCount <= (locator.nth ?? 0);
+    }
     if (topMissed) {
       const childRes = await evalJson(visibleChildFrameReadScript(locator, what, arg));
       if (isRecord(childRes) && childRes.matched) return childRes.value;

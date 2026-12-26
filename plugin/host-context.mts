@@ -96,6 +96,7 @@ interface ContextAgent {
 }
 
 interface ContextService {
+  workspace?: string;
   runtimeContext?: string;
   context: (agent: ContextAgent, query: { limit: number; runs_limit: number }, signal: AbortSignal) => Promise<ContextSnapshot>;
   getCompactionCheckpoint?: (scopeKey: string) => Promise<unknown>;
@@ -435,7 +436,7 @@ export function attachContext(
           context_window_tokens: typeof budgetRec.contextWindow === 'number' ? budgetRec.contextWindow : null,
           budget_strategy: typeof budgetRec.strategy === 'string' ? budgetRec.strategy : null,
           ok: true,
-        });
+        }, service.workspace ? { root: service.workspace } : undefined);
       } catch {
         // Fail-open: telemetry/tokenMeter failures must never suppress context injection.
       }

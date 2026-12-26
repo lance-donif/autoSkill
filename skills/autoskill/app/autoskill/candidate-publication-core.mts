@@ -713,14 +713,26 @@ interface RowQualificationOptions {
   root?: string;
 }
 
+function parseResultDetail(raw: unknown): JsonRecord {
+  if (typeof raw === 'string') {
+    if (!raw.trim()) return {};
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      return asRecord(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  return asRecord(raw) ? raw : {};
+}
+
 function rowQualification(
   c: CaseLike,
   run: JsonRecord,
   row: JsonRecord,
   { coldApi, taskStateMod = null, manifest: cachedManifest = null, sourceChecks = null, root = workspace() }: RowQualificationOptions,
 ): [boolean, string, string, 'pass' | 'fail' | 'blocked'] {
-  const detailRaw = typeof row.detail === 'string' ? JSON.parse(row.detail) : (row.detail ?? {});
-  const detail: JsonRecord = asRecord(detailRaw) ? detailRaw : {};
+  const detail = parseResultDetail(row.detail);
   if (row.status === 'Fail' || detail.business_status === 'Fail' || detail.performance_status === 'Fail') {
     return [false, String(row.reason || '失败用例禁止发布到用例库'), '', 'fail'];
   }
@@ -803,8 +815,7 @@ interface InspectRunResult {
 
 function inspectNonApiColdRows(rows: JsonRecord[], root: string): InspectRunResult {
   for (const row of rows) {
-    const detailRaw = JSON.parse(String(row.detail));
-    const detail: JsonRecord = asRecord(detailRaw) ? detailRaw : {};
+    const detail = parseResultDetail(row.detail);
     if (detail.business_status === 'Fail' || detail.performance_status === 'Fail' || attemptFailed(detail, root)) {
       return { outcomes: [{ status: 'Fail' }], firstError: String(row.reason || '本批已有失败结果，不能被后续冷启动通过覆盖') };
     }
@@ -1612,8 +1623,13 @@ export function discard(candidateId: string, { root = workspace() }: { root?: st
 export function linkSuperseded(oldCandidateId: string, newCandidateId: string, { root = workspace() }: { root?: string } = {}): void {
   if (!oldCandidateId || !newCandidateId || oldCandidateId === newCandidateId) return;
   try {
-    const task = read(oldCandidateId, root);
-    executionInputs.writeJson(candidateFile(oldCandidateId, root), { ...task, superseded_by: newCandidateId });
+    const projectId = read(oldCandidateId, root).project_id;
+    withProjectLock(projectId, () => {
+      const task = read(oldCandidateId, root);
+      if (!task.superseded_by) {
+        executionInputs.writeJson(candidateFile(oldCandidateId, root), { ...task, superseded_by: newCandidateId });
+      }
+    }, root);
   } catch { /* Ignore if prior candidate file was cleaned up. */ }
 }
 
@@ -1691,13 +1707,20 @@ export function resumable(
   return null;
 }
 
+function resolveRewriteTarget(id: string, rewrites: Map<string, string>): string {
+  let cur = id;
+  const seen = new Set<string>();
+  while (rewrites.has(cur) && !seen.has(cur)) {
+    seen.add(cur);
+    cur = rewrites.get(cur)!;
+  }
+  return cur;
+}
+
 function rewriteLoginDeps(caseObj: CaseLike, rewrites: Map<string, string>): CaseLike {
   if (!rewrites.size) return caseObj;
   const next = structuredClone(caseObj);
-  const mapList = (arr: unknown[]): string[] => [...new Set(arr.map((id) => {
-    const s = String(id);
-    return rewrites.get(s) ?? s;
-  }))];
+  const mapList = (arr: unknown[]): string[] => [...new Set(arr.map((id) => resolveRewriteTarget(String(id), rewrites)))];
   if (Array.isArray(next.depends_on)) next.depends_on = mapList(next.depends_on);
   if (asRecord(next.extensions) && Array.isArray(next.extensions.depends_on)) {
     next.extensions.depends_on = mapList(next.extensions.depends_on);
@@ -1736,7 +1759,7 @@ function absorbStagedCase(
     loginByKind[cKind] = rawCase.id;
     mergedAuth[cKind === 'api' ? 'api_case' : 'ui_case'] = rawCase.id;
   }
-  casesMap.set(rawCase.id, rewriteLoginDeps(rawCase, rewrites));
+  casesMap.set(rawCase.id, rawCase);
 }
 
 function mergePendingCaseList(pending: CandidateTask[], projectId: string, root: string): { mergedCases: CaseLike[]; mergedAuth: JsonRecord } {
@@ -1747,6 +1770,11 @@ function mergePendingCaseList(pending: CandidateTask[], projectId: string, root:
   for (const task of pending) {
     for (const rawCase of task.cases ?? []) {
       absorbStagedCase(task, rawCase, casesMap, mergedAuth, loginByKind, rewrites);
+    }
+  }
+  if (rewrites.size > 0) {
+    for (const [id, caseObj] of casesMap) {
+      casesMap.set(id, rewriteLoginDeps(caseObj, rewrites));
     }
   }
   return { mergedCases: [...casesMap.values()], mergedAuth };
@@ -1944,6 +1972,29 @@ function markPromotedCandidatesSuperseded(projectId: string, promotedIds: Set<st
   }
 }
 
+function expectedHashesForRetest(projectId: string, toPromote: readonly CaseLike[], root: string): Record<string, string | null> {
+  const currentMap: Record<string, CaseLike> = Object.fromEntries(
+    projects.cases(projectId, { activeOnly: false, root }).map((c) => [c.id, c]),
+  );
+  const taskExpected = new Map<string, string | null>();
+  const tasks = listCandidateTasks(root)
+    .filter((t) => t.project_id === projectId && !t.superseded_by)
+    .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+  for (const task of tasks) {
+    if (!asRecord(task.expected_hashes)) continue;
+    for (const [cid, expected] of Object.entries(task.expected_hashes)) {
+      if (!taskExpected.has(cid)) taskExpected.set(cid, typeof expected === 'string' ? expected : null);
+    }
+  }
+  const out: Record<string, string | null> = {};
+  for (const c of toPromote) {
+    out[c.id] = taskExpected.has(c.id)
+      ? (taskExpected.get(c.id) ?? null)
+      : (Object.hasOwn(currentMap, c.id) ? executionInputs.contentHash(currentMap[c.id]) : null);
+  }
+  return out;
+}
+
 export function promoteRetestedCandidates(
   run: JsonRecord | null | undefined,
   { root = workspace() }: { root?: string } = {},
@@ -1954,29 +2005,59 @@ export function promoteRetestedCandidates(
   }
   const projectId = String(run.project_id);
   return withProjectLock(projectId, () => {
+    const dbRun = one(
+      'SELECT * FROM runs WHERE id = ?',
+      [run.id] as unknown as Parameters<typeof one>[1],
+      root,
+    ) as JsonRecord | null | undefined;
+    if (!dbRun || String(dbRun.project_id) !== projectId) return { promoted_ids: [] };
+    if (['candidate', 'login', 'stability_observation'].includes(String(dbRun.trigger || ''))) {
+      return { promoted_ids: [] };
+    }
+    if (!FINISHED.includes(String(dbRun.status || '')) || dbRun.status === 'Cancelled') {
+      return { promoted_ids: [] };
+    }
     const candidates = retestableDefectCandidates(projectId, { root });
     if (!candidates.length) return { promoted_ids: [] };
-    const passRows = queryRows(
-      "SELECT case_id, status, detail FROM results WHERE run_id = ? AND prerequisite = 0 AND status = 'Pass'",
-      [run.id] as unknown as Parameters<typeof queryRows>[1],
+    let manifest: ReturnType<typeof executionInputs.load>;
+    try {
+      manifest = executionInputs.load(dbRun, { root });
+    } catch {
+      return { promoted_ids: [] };
+    }
+    const resultRows = queryRows(
+      'SELECT * FROM results WHERE run_id = ? AND prerequisite = 0 ORDER BY id',
+      [dbRun.id] as unknown as Parameters<typeof queryRows>[1],
       root,
     ) as JsonRecord[];
-    const passedSet = new Set<string>();
-    for (const row of passRows) {
-      let detail: JsonRecord = {};
-      try {
-        const parsed = typeof row.detail === 'string' ? JSON.parse(row.detail) : (row.detail ?? {});
-        detail = asRecord(parsed) ? parsed : {};
-      } catch {
-        detail = {};
+    const rowsByCaseId = new Map<string, JsonRecord[]>();
+    for (const row of resultRows) {
+      const cid = String(row.case_id);
+      let bucket = rowsByCaseId.get(cid);
+      if (!bucket) {
+        bucket = [];
+        rowsByCaseId.set(cid, bucket);
       }
-      const total = Number(detail?.assertions_total ?? 0);
-      const passed = Number(detail?.assertions_passed ?? 0);
-      if (total > 0 && passed === total) passedSet.add(String(row.case_id));
+      bucket.push(row);
     }
-    const toPromote = candidates.filter((c) => passedSet.has(c.id));
+    const toPromote = candidates.filter((c) => {
+      const caseRows = rowsByCaseId.get(c.id) ?? [];
+      if (!caseRows.length) return false;
+      return caseRows.every((row) => {
+        const [ok] = rowQualification(c, dbRun, row, { coldApi: false, manifest, root });
+        if (!ok) return false;
+        const detail = parseResultDetail(row.detail);
+        const total = Number(detail.assertions_total ?? 0);
+        const passed = Number(detail.assertions_passed ?? 0);
+        return detail.business_status === 'Pass'
+          && detail.performance_status !== 'Fail'
+          && total > 0
+          && passed === total;
+      });
+    });
     if (!toPromote.length) return { promoted_ids: [] };
-    projects.saveCases(projectId, toPromote, { root });
+    const expectedHashes = expectedHashesForRetest(projectId, toPromote, root);
+    projects.saveCases(projectId, toPromote, { expectedHashes, root });
     const promotedSet = new Set(toPromote.map((c) => c.id));
     markPromotedCandidatesSuperseded(projectId, promotedSet, root);
     const ledger = readStabilityLedger(projectId, root);
@@ -1993,7 +2074,7 @@ export function promoteRetestedCandidates(
           passed: 1,
           total: 1,
           required_runs: 1,
-          stability_ratio: 1,
+          stability_ratio: formatStabilityRatio(1, 1),
           admission_type: ADMISSION_TYPES.CORE,
         },
         stamp,
@@ -2002,7 +2083,7 @@ export function promoteRetestedCandidates(
     executionInputs.writeJson(stabilityFile(projectId, root), ledger);
     logInfo('task', 'candidate.retest_promoted', {
       project_id: projectId,
-      run_id: run.id,
+      run_id: dbRun.id,
       meta: { promoted_ids: [...promotedSet] },
     });
     return { promoted_ids: [...promotedSet] };

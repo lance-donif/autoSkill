@@ -134,6 +134,8 @@ const FROZEN_REQUIRED_PHASES = new Set<string>([
   PHASES.COMPLETED,
 ]);
 
+const PASS_STATUSES = new Set(['pass', 'passed', '通过']);
+
 const SAFE_KEY_RE = /[^A-Za-z0-9._-]/g;
 const DESIGN_APPEND_HOST = 'design.append';
 const VOLATILE_CASE_KEYS = new Set([
@@ -496,6 +498,16 @@ export function transitionPhase(
 
 export const transitionLifecycle = transitionPhase;
 
+function assertLifecycleMutable(current: LifecycleRecord, operation: string): void {
+  if (current.phase === PHASES.COMPLETED) {
+    const err: CodedError = new Error(
+      `Cannot mutate design in terminal COMPLETED phase (${operation}) for ${current.project_id} (${current.task_id}).`,
+    );
+    err.code = 'INVALID_LIFECYCLE_TRANSITION';
+    throw err;
+  }
+}
+
 export function bindDesignFreeze(
   projectId: unknown,
   arg1: string | Record<string, unknown> = {},
@@ -516,6 +528,7 @@ export function bindDesignFreeze(
     safeLockToken(id, scope.scopeKey),
     () => {
       const current = getLifecycle(id, scope);
+      assertLifecycleMutable(current, 'bindDesignFreeze');
       const stamp = now();
       const designPatch = isPlainRecord(scope.design) ? hydrateDesignPlan(scope.design) : current.design;
       const next: LifecycleRecord = {
@@ -862,6 +875,7 @@ function readIdempotentAppendReceipt(
   projectId: string,
   scopeKey: string,
   idempotencyKey: string,
+  payloadHash: string,
   root: string,
 ): Record<string, unknown> | null {
   if (!idempotencyKey || !isFile(databasePath(root))) return null;
@@ -872,10 +886,17 @@ function readIdempotentAppendReceipt(
       const conn = connection as SqliteConnection;
       const row = conn
         .prepare(
-          'SELECT response FROM host_task_requests WHERE host = ? AND host_session_id = ? AND request_key = ? LIMIT 1',
+          'SELECT payload_hash, response FROM host_task_requests WHERE host = ? AND host_session_id = ? AND request_key = ? LIMIT 1',
         )
         .get(DESIGN_APPEND_HOST, sessionScope, idempotencyKey);
       if (!isPlainRecord(row) || typeof row.response !== 'string' || !row.response) return null;
+      if (typeof row.payload_hash === 'string' && row.payload_hash && row.payload_hash !== payloadHash) {
+        const err: CodedError = new Error(
+          `Idempotency key "${idempotencyKey}" was already used with a different design.append payload.`,
+        );
+        err.code = 'IDEMPOTENCY_KEY_CONFLICT';
+        throw err;
+      }
       try {
         const parsed: unknown = JSON.parse(row.response);
         return isPlainRecord(parsed) ? parsed : null;
@@ -933,6 +954,7 @@ function nextPhaseForDesignMutation(
 } {
   const history = [...current.history];
   let phase: LifecyclePhase = current.phase;
+  assertLifecycleMutable(current, 'design.append');
   let round = current.discovery_round;
   let incremental = current.incremental_discovery;
 
@@ -1041,10 +1063,12 @@ export function appendDesignPlan(
     'lifecycles',
     safeLockToken(id, scope.scopeKey),
     () => {
-      const cached = readIdempotentAppendReceipt(id, scope.scopeKey, idemKey, scope.root);
+      const payloadHash = sha256Hex(body);
+      const cached = readIdempotentAppendReceipt(id, scope.scopeKey, idemKey, payloadHash, scope.root);
       if (cached) return { ...cached, idempotent_replay: true };
 
       const current = getLifecycle(id, scope);
+      assertLifecycleMutable(current, 'design.append');
       const prevVersion = toNumericVersion(current.design_version);
       const candidateVersion = prevVersion + 1;
 
@@ -1213,6 +1237,7 @@ export function freezeDesignPlan(
     safeLockToken(id, scope.scopeKey),
     () => {
       const current = getLifecycle(id, scope);
+      assertLifecycleMutable(current, 'design.freeze');
       const hasAnyPlanItem =
         current.design.cases.length > 0
         || current.design.scenarios.length > 0
@@ -1310,14 +1335,18 @@ export function recordCaseVerification(
           : typeof rawVer === 'number' || typeof rawVer === 'string'
             ? rawVer
             : String(rawVer);
+      const status = cleanStr(ev.status) || 'Pass';
+      const isPassing = PASS_STATUSES.has(status.toLowerCase());
+      const rawAssertionVerified = ev.assertion_verified ?? ev.assertionVerified;
+      const rawColdReplay = ev.cold_replay ?? ev.coldReplay;
       const entry: VerificationEvidence = {
         case_id: cid,
-        status: cleanStr(ev.status) || 'Pass',
+        status,
         design_version: designVersion,
         design_hash: cleanStr(ev.design_hash ?? ev.designHash) || current.design_hash,
         case_hash: cleanStr(ev.case_hash ?? ev.caseHash) || cleanStr(lineage?.case_hash) || null,
-        assertion_verified: (ev.assertion_verified ?? ev.assertionVerified) !== false,
-        cold_replay: (ev.cold_replay ?? ev.coldReplay) !== false,
+        assertion_verified: rawAssertionVerified === undefined ? isPassing : rawAssertionVerified === true,
+        cold_replay: rawColdReplay === undefined ? isPassing : rawColdReplay === true,
         verified_at: stamp,
       };
       const verifications: Record<string, unknown> = {
@@ -1347,10 +1376,17 @@ export function isCaseEvidenceValid(
   const lc = getLifecycle(projectId, arg1, arg2);
   const cid = cleanStr(caseId);
   if (!cid || !lc.design_version || !lc.design_hash) return false;
-  const ev = isPlainRecord(evidence) ? evidence : lc.verifications?.[cid];
+  const storedEv = isPlainRecord(lc.verifications?.[cid]) ? lc.verifications[cid] : null;
+  const ev = isPlainRecord(evidence) ? evidence : storedEv;
   if (!isPlainRecord(ev)) return false;
-  if ((ev.assertion_verified ?? ev.assertionVerified) === false) return false;
-  if ((ev.cold_replay ?? ev.coldReplay) === false) return false;
+  const rawStatus = cleanStr(ev.status);
+  if (rawStatus) {
+    if (!PASS_STATUSES.has(rawStatus.toLowerCase())) return false;
+  } else if (!storedEv || !PASS_STATUSES.has(cleanStr(storedEv.status).toLowerCase())) {
+    return false;
+  }
+  if ((ev.assertion_verified ?? ev.assertionVerified ?? storedEv?.assertion_verified ?? storedEv?.assertionVerified) === false) return false;
+  if ((ev.cold_replay ?? ev.coldReplay ?? storedEv?.cold_replay ?? storedEv?.coldReplay) === false) return false;
 
   const rawLineage = lc.design.case_lineage?.[cid];
   const lineage = isPlainRecord(rawLineage) ? rawLineage : null;

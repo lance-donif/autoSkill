@@ -379,8 +379,22 @@ export class StreamingResponse extends Response {
       for await (const chunk of iterator) {
         if (req.isDisconnected()) break;
         const ok = res.write(typeof chunk === 'string' ? chunk : Buffer.from(chunk));
-        if (!ok && !req.isDisconnected()) {
-          await new Promise<void>((done) => res.once('drain', done));
+        if (!ok) {
+          if (req.isDisconnected() || res.destroyed || res.writableEnded) break;
+          const canContinue = await new Promise<boolean>((resolve) => {
+            const cleanup = (): void => {
+              res.off('drain', onDrain);
+              res.off('close', onClose);
+              res.off('error', onError);
+            };
+            const onDrain = (): void => { cleanup(); resolve(true); };
+            const onClose = (): void => { cleanup(); resolve(false); };
+            const onError = (): void => { cleanup(); resolve(false); };
+            res.once('drain', onDrain);
+            res.once('close', onClose);
+            res.once('error', onError);
+          });
+          if (!canContinue) break;
         }
       }
     } catch {

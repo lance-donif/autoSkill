@@ -2,11 +2,13 @@
 import { textOrEmpty } from './core/text.mts';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join, relative, resolve as resolvePath } from 'node:path';
+import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import { RESERVED as DELETED_CASE_IDS_FILE } from './case-catalog.mts';
 import { hasRealAssertion, ROOT, validateWithSchema } from './core/store.mts';
-import { newId, now } from './database.mts';
+import { newId, now, storage, transaction } from './database.mts';
 import { validateProject as validateDomainProject } from './domain.mts';
 import { resultCurrent } from './execution-inputs.mts';
-import { atomicWrite, isDirectory, isFile, isInside, isRecord, readJson, sha256, stableJson } from './files.mts';
+import { atomicWrite, isDirectory, isFile, isInside, isRecord, sha256, stableJson } from './files.mts';
 import { localPath, projectsDir, workspace } from './paths.mts';
 import { listAccounts, listPlatforms } from './platform-accounts.mts';
 import * as projectCatalog from './project-catalog.mts';
@@ -23,7 +25,7 @@ import {
   deleteProject,
 } from './projects.mts';
 import { latestPublishedResults } from './published-case-results.mts';
-import { names as listSecretNames } from './secrets.mts';
+import { names as listSecretNames, references as secretReferences } from './secrets.mts';
 import { ensureInternalId, mergePlatformAccounts, referencedAccountIds, stripPasswords } from './sync-conflicts.mts';
 import { copyWindowsDacl } from './win32.mts';
 import { openZip, packZip } from './zip.mts';
@@ -33,6 +35,28 @@ export const PLATFORM_ACCOUNTS = 'platform-accounts.json';
 export const PASS_STATUSES = new Set(['pass', 'passed', 'ok', 'success']);
 export const SKIP_DIRS = new Set(['__pycache__', '.git', 'node_modules', '.venv']);
 export const DERIVED_DOCUMENTS = new Set(['cases.csv', 'cases.xlsx']);
+const PROJECT_SKIP_FILES = new Set([
+  'project.json',
+  'config.json',
+  'qa-config.json',
+  'auth.json',
+  'cases.json',
+  'testcases/functional-cases.json',
+  'testcases/api-cases.json',
+  DELETED_CASE_IDS_FILE,
+  'cases.csv',
+  'cases.xlsx',
+]);
+const PROJECT_TABLES = [
+  { table: 'projects', col: 'id' },
+  { table: 'project_documents', col: 'project_id' },
+  { table: 'cases', col: 'project_id' },
+  { table: 'case_definitions', col: 'project_id' },
+  { table: 'deleted_cases', col: 'project_id' },
+  { table: 'tasks', col: 'project_id' },
+] as const;
+
+type TableSnapshot = { table: string; col: string; rows: Array<Record<string, SQLInputValue>> };
 
 type JsonRecord = Record<string, unknown>;
 type ZipReader = ReturnType<typeof openZip>;
@@ -84,7 +108,6 @@ function archiveFile(
 function collectProjectExtras(projectDir: string): Array<{ arcRel: string; full: string }> {
   const files: Array<{ arcRel: string; full: string }> = [];
   const rootReal = resolvePath(projectDir);
-  const skipFiles = new Set(['project.json', 'config.json', 'auth.json', 'cases.json', 'cases.csv', 'cases.xlsx']);
   const walk = (current: string): void => {
     for (const entry of readdirSync(current, { withFileTypes: true })) {
       if (SKIP_DIRS.has(entry.name)) continue;
@@ -96,7 +119,7 @@ function collectProjectExtras(projectDir: string): Array<{ arcRel: string; full:
       }
       if (!entry.isFile()) continue;
       const rel = relative(rootReal, full).replaceAll('\\', '/');
-      if (skipFiles.has(rel) || DERIVED_DOCUMENTS.has(rel)) continue;
+      if (PROJECT_SKIP_FILES.has(rel) || DERIVED_DOCUMENTS.has(rel)) continue;
       if (rel.startsWith('domain/staging/')) continue;
       files.push({ arcRel: rel, full });
     }
@@ -111,9 +134,8 @@ function projectSecretRefs(project: { auth?: JsonRecord; config?: JsonRecord; ca
   for (const val of Object.values(secretsObj)) {
     if (typeof val === 'string' && val.trim()) refs.add(val.trim());
   }
-  const text = stableJson({ config: project.config, cases: project.cases || [] });
-  for (const match of text.matchAll(/\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}/g)) {
-    if (match[1]) refs.add(match[1]);
+  for (const ref of secretReferences({ config: project.config, cases: project.cases || [] })) {
+    refs.add(ref);
   }
   return [...refs].sort();
 }
@@ -319,15 +341,31 @@ function readJsonMember(zip: ZipReader, name: string): unknown {
   return JSON.parse(raw);
 }
 
-function _keepLocalReports(projectId: string, rootDir: string): unknown {
-  const locDir = join(localPath(rootDir), 'task-report-locations');
-  const file = join(locDir, `${projectId}.json`);
-  if (!isFile(file)) return null;
-  try {
-    return readJson(file);
-  } catch {
-    return null;
-  }
+function snapshotProjectDb(projectId: string, rootDir: string): TableSnapshot[] {
+  return storage(3, (connection: DatabaseSync) => PROJECT_TABLES.map(({ table, col }) => ({
+    table,
+    col,
+    rows: connection.prepare(`SELECT * FROM ${table} WHERE ${col} = ?`).all(projectId) as Array<Record<string, SQLInputValue>>,
+  })), { root: rootDir }) as TableSnapshot[];
+}
+
+function restoreProjectDb(projectId: string, snapshots: TableSnapshot[], rootDir: string): void {
+  storage(3, (connection: DatabaseSync) => transaction(connection, () => {
+    for (let i = PROJECT_TABLES.length - 1; i >= 0; i -= 1) {
+      const { table, col } = PROJECT_TABLES[i]!;
+      connection.prepare(`DELETE FROM ${table} WHERE ${col} = ?`).run(projectId);
+    }
+    for (const snap of snapshots) {
+      for (const row of snap.rows) {
+        const cols = Object.keys(row);
+        if (!cols.length) continue;
+        const quotedCols = cols.map((c) => `"${c.replaceAll('"', '""')}"`).join(', ');
+        const placeholders = cols.map(() => '?').join(', ');
+        const values = cols.map((c) => row[c] ?? null);
+        connection.prepare(`INSERT INTO ${snap.table} (${quotedCols}) VALUES (${placeholders})`).run(...values);
+      }
+    }
+  }), { root: rootDir });
 }
 
 export function _validateImport(archivePath: string, _rootDir = workspace()) {
@@ -386,17 +424,37 @@ function _importProject(zip: ZipReader, projectId: string, members: string[], ov
   const requirementRecords = members.includes(`${prefix}analysis/requirements.json`)
     ? readJsonMember(zip, `${prefix}analysis/requirements.json`)
     : null;
-  let backupDir: string | null = null;
-  if (hasProject && overwrite) {
-    _keepLocalReports(projectId, rootDir);
-    const existingDir = projectPath(projectId, rootDir);
-    if (existsSync(existingDir)) {
-      backupDir = `${existingDir}.import-backup-${Date.now()}`;
-      renameSync(existingDir, backupDir);
+  const plannedTargetDir = join(projectsDir(rootDir), projectId);
+  const extraMembers: Array<{ rel: string; data: Buffer }> = [];
+  for (const member of members) {
+    if (!member.startsWith(prefix)) continue;
+    const rel = member.slice(prefix.length);
+    if (!rel || PROJECT_SKIP_FILES.has(rel) || DERIVED_DOCUMENTS.has(rel)) {
+      continue;
     }
-    deleteProject(projectId, rootDir);
+    if (!isSafeRel(rel) || !isInside(plannedTargetDir, join(plannedTargetDir, ...rel.split('/')))) {
+      throw new Error(`项目内路径越界：${rel}`);
+    }
+    extraMembers.push({ rel, data: zip.read(member) });
   }
+
+  let backupDir: string | null = null;
+  let originalDir: string | null = null;
+  let dbSnapshot: TableSnapshot[] | null = null;
+  let movedReports = false;
+  let preservedReportsSrc: string | null = null;
+  let preservedReportsDest: string | null = null;
   try {
+    if (hasProject && overwrite) {
+      dbSnapshot = snapshotProjectDb(projectId, rootDir);
+      originalDir = projectPath(projectId, rootDir);
+      if (existsSync(originalDir)) {
+        backupDir = `${originalDir}.import-backup-${newId('bak')}`;
+        renameSync(originalDir, backupDir);
+      }
+      deleteProject(projectId, rootDir);
+    }
+
     createProject(
       String(meta.name || projectId),
       String(meta.start_url || meta.url || config.base_url || ''),
@@ -412,16 +470,11 @@ function _importProject(zip: ZipReader, projectId: string, members: string[], ov
     });
 
     const targetDir = projectPath(projectId, rootDir);
-    for (const member of members) {
-      if (!member.startsWith(prefix)) continue;
-      const rel = member.slice(prefix.length);
-      if (!rel || ['project.json', 'config.json', 'auth.json', 'cases.json'].includes(rel) || DERIVED_DOCUMENTS.has(rel)) {
-        continue;
-      }
-      const target = join(targetDir, ...rel.split('/'));
-      if (!isInside(targetDir, target)) throw new Error(`项目内路径越界：${rel}`);
+    for (const extra of extraMembers) {
+      const target = join(targetDir, ...extra.rel.split('/'));
+      if (!isInside(targetDir, target)) throw new Error(`项目内路径越界：${extra.rel}`);
       mkdirSync(dirname(target), { recursive: true });
-      atomicWrite(target, zip.read(member));
+      atomicWrite(target, extra.data);
     }
 
     validateDomainProject(targetDir);
@@ -434,7 +487,17 @@ function _importProject(zip: ZipReader, projectId: string, members: string[], ov
     const configured = new Set(listSecretNames(rootDir));
     const missingSecrets = projectSecretRefs({ auth, config, cases: normalizedCases }).filter((name) => !configured.has(name));
 
-    if (backupDir && existsSync(backupDir)) rmSync(backupDir, { recursive: true, force: true });
+    if (backupDir && existsSync(backupDir)) {
+      const oldReports = join(backupDir, 'reports');
+      const nextReports = join(targetDir, 'reports');
+      if (isDirectory(oldReports) && !existsSync(nextReports)) {
+        renameSync(oldReports, nextReports);
+        movedReports = true;
+        preservedReportsSrc = oldReports;
+        preservedReportsDest = nextReports;
+      }
+      rmSync(backupDir, { recursive: true, force: true });
+    }
     return {
       id: projectId,
       name: String(meta.name || projectId),
@@ -442,10 +505,24 @@ function _importProject(zip: ZipReader, projectId: string, members: string[], ov
       missing_secrets: missingSecrets,
     };
   } catch (err) {
-    if (backupDir && existsSync(backupDir)) {
-      const targetDir = projectPath(projectId, rootDir);
-      if (existsSync(targetDir)) rmSync(targetDir, { recursive: true, force: true });
-      renameSync(backupDir, targetDir);
+    if (movedReports && preservedReportsSrc && preservedReportsDest && existsSync(preservedReportsDest) && !existsSync(preservedReportsSrc)) {
+      try { renameSync(preservedReportsDest, preservedReportsSrc); } catch { /* ignore */ }
+    }
+    if (hasProject && overwrite) {
+      if (backupDir && existsSync(backupDir)) {
+        const restoreTarget = originalDir ?? join(projectsDir(rootDir), projectId);
+        if (existsSync(restoreTarget)) rmSync(restoreTarget, { recursive: true, force: true });
+        renameSync(backupDir, restoreTarget);
+      }
+      if (dbSnapshot !== null) {
+        restoreProjectDb(projectId, dbSnapshot, rootDir);
+      }
+    } else if (!hasProject) {
+      try {
+        if (projectCatalog.exists(projectId, null, rootDir)) deleteProject(projectId, rootDir);
+      } catch {
+        // Ignore cleanup failure when rolling back a brand-new import.
+      }
     }
     throw err;
   }

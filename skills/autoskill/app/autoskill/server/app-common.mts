@@ -146,7 +146,9 @@ export const RAW_DENIED = new Set([
 ]);
 export const RAW_ALLOWED_COMMANDS = new Set([
   'open', 'navigate', 'goto', 'reload', 'back', 'forward',
-  'snapshot', 'discover', 'diag', 'click', 'dblclick', 'hover', 'focus',
+  'snapshot', 'discover', 'inspect_dialog', 'inspect_dialogs',
+  'inspect_tab', 'inspect_tabs', 'inspect_menu', 'inspect_menus',
+  'diag', 'click', 'dblclick', 'hover', 'focus',
   'fill', 'type', 'select', 'check', 'uncheck', 'press',
   'upload', 'drag', 'wait', 'assert', 'dialog', 'captcha',
   'auth-transfer', 'tab', 'scroll', 'scrollintoview', 'mouse',

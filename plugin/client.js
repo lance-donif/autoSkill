@@ -344,14 +344,25 @@ window.__ModuleLoader__.load({ id: 'dsh-plugin-autoskill', factory: (require) =>
   function parseResult(block) {
     for (const part of list(block?.content)) {
       if (part.type !== 'text' || typeof part.text !== 'string') continue;
+      const raw = part.text;
+      let value;
       try {
-        const value = JSON.parse(part.text);
-        if (object(value) && value.version === 1 && object(value.identity)) {
-          const receipt = value.data;
-          if (value.operation === 'operation' && receipt?.version === 1 && object(receipt.identity)) return receipt;
-          return value;
+        value = JSON.parse(raw);
+      } catch {
+        // renderWithGate appends "\n[...]" status/gate trailers after the JSON envelope.
+        const trailerIdx = raw.indexOf('\n[');
+        if (trailerIdx <= 0) continue;
+        try {
+          value = JSON.parse(raw.slice(0, trailerIdx));
+        } catch {
+          continue;
         }
-      } catch { /* Text tool output need not be JSON. */ }
+      }
+      if (object(value) && value.version === 1 && object(value.identity)) {
+        const receipt = value.data;
+        if (value.operation === 'operation' && receipt?.version === 1 && object(receipt.identity)) return receipt;
+        return value;
+      }
     }
     return null;
   }

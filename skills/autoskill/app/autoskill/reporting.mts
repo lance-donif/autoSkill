@@ -370,7 +370,9 @@ export function assessScope(
     const auto = c.extensions?.automation;
     const assertions = Array.isArray(auto?.assertions) ? auto.assertions : [];
     const actions = Array.isArray(auto?.actions) ? auto.actions : [];
-    const checked = assertions.length > 0 || actions.some((step) => isRecord(step) && Boolean(step.assertion));
+    const checked = assertions.length > 0 || actions.some(
+      (step) => isRecord(step) && (Boolean(step.assertion) || isRecord(step.expect)),
+    );
     return !checked || missingFunctionalFields(c).length > 0;
   }).map((c) => c.id);
   const current = sheet?.project === projectId ? sheet : null;

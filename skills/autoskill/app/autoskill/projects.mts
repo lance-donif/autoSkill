@@ -349,7 +349,7 @@ export function listProjects(root: string = workspace()): JsonRecord[] {
     const secretPayloads = connection.prepare(
       `SELECT d.project_id, d.payload FROM case_definitions d
        JOIN cases c ON c.project_id = d.project_id AND c.case_id = d.case_id
-       WHERE c.lifecycle = 'active' AND instr(d.payload, '\${ENV:') > 0`,
+       WHERE c.lifecycle = 'active' AND (instr(d.payload, '\${ENV:') > 0 OR instr(d.payload, '\${TOTP:') > 0)`,
     ).all();
     for (const rawItem of secretPayloads) {
       if (!asRecord(rawItem)) continue;

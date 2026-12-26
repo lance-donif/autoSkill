@@ -184,6 +184,7 @@ export async function start(session: string, folder: string): Promise<CaptureHan
   const token = randomUUID().replaceAll('-', '');
   const logFd = openSync(join(dir, 'observer.log'), 'w');
   let child: ChildProcess;
+  const spawnState: { error: Error | null } = { error: null };
   try {
     child = spawn(
       process.execPath,
@@ -195,12 +196,17 @@ export async function start(session: string, folder: string): Promise<CaptureHan
         windowsHide: true,
       },
     );
+    child.on('error', (err) => { spawnState.error = err; });
     child.unref();
   } finally {
     closeSync(logFd);
   }
 
-  const pid = child.pid ?? 0;
+  if (child.pid === undefined) {
+    const detail = spawnState.error ? spawnState.error.message : '未获取 PID';
+    throw new Error(`网络证据观察器未能启动（${detail}）；诊断保存在 ${join(dir, 'observer.log')}`);
+  }
+  const pid = child.pid;
   const handle: CaptureHandle = {
     folder: dataRefs.store(dir),
     pid,
@@ -222,6 +228,10 @@ export async function start(session: string, folder: string): Promise<CaptureHan
       } catch {
         // Wait for complete ready write.
       }
+    }
+    if (spawnState.error) {
+      children.delete(pid);
+      throw new Error(`网络证据观察器未能启动（${spawnState.error.message}）；诊断保存在 ${join(dir, 'observer.log')}`);
     }
     if (child.exitCode !== null || child.signalCode !== null) {
       children.delete(pid);
@@ -763,18 +773,32 @@ export class Observer {
     }
     const [selectedEntries, scope] = traffic.selected(this.entries as unknown as traffic.TrafficEntry[]);
     const filtered = join(this.folder, 'events.business.jsonl');
+    let malformedLines = 0;
     if (existsSync(this.eventsPath)) {
       const [keys, replies] = traffic.eventKeys(selectedEntries);
       const lines = readFileSync(this.eventsPath, 'utf-8').split('\n').filter(Boolean);
       const kept: string[] = [];
       for (const line of lines) {
-        if (traffic.selectedEvent(JSON.parse(line) as JsonRecord, keys, replies)) {
+        let parsed: JsonRecord;
+        try {
+          parsed = JSON.parse(line) as JsonRecord;
+        } catch {
+          malformedLines += 1;
+          continue;
+        }
+        if (traffic.selectedEvent(parsed, keys, replies)) {
           kept.push(`${line}\n`);
         }
       }
       const temp = `${filtered}.tmp`;
       writeFileSync(temp, kept.join(''), 'utf-8');
       renameSync(temp, filtered);
+    }
+    const parseWarnings = malformedLines > 0
+      ? [`跳过 ${malformedLines} 行损坏的网络事件日志`]
+      : [];
+    if (malformedLines > 0) {
+      process.stderr.write(`[autoskill capture] ${parseWarnings[0]}\n`);
     }
     return {
       token: this.token,
@@ -783,6 +807,7 @@ export class Observer {
       entries: selectedEntries,
       capture_scope: scope,
       error,
+      ...(parseWarnings.length ? { parse_warnings: parseWarnings, malformed_event_lines: malformedLines } : {}),
       events_path: filtered,
       original_entries: this.entries,
       original_events_path: this.eventsPath,

@@ -167,6 +167,10 @@ function hasCredentialInputStep(actions: readonly JsonRecord[]): boolean {
   });
 }
 
+const LOGIN_PAGE_ONLY_RE = /(?:登录页|登陆页|登录表单|login[\s_-]*page|login[\s_-]*form)/i;
+const POST_LOGIN_INDICATOR_RE = /(?:退出|登出|注销|logout|sign[\s_-]*out|登录成功|登陆成功|login[\s_-]*success|欢迎|welcome|工作台|控制台|仪表盘|首页|dashboard|workbench|overview|个人中心|我的|profile)/i;
+const LOGIN_FORM_LABEL_RE = /(?:用户名|账号|邮箱|手机号|密码|口令|验证码|记住我|自动登录|忘记密码|登录页|登录表单|登录按钮|登录|登陆|username|account|email|phone|password|pwd|captcha|remember[\s_-]*me|forgot[\s_-]*password|login|sign[\s_-]*in|submit)/i;
+
 function assertsLeavingLoginOrSuccess(assertions: readonly JsonRecord[]): boolean {
   if (!assertions.length) return false;
   return assertions.some((a) => {
@@ -176,7 +180,16 @@ function assertsLeavingLoginOrSuccess(assertions: readonly JsonRecord[]): boolea
       return Boolean(expected) && !isAuthRoutePattern(expected);
     }
     if (kind === 'visible' || kind === 'contains' || kind === 'text' || kind === 'appears' || kind === 'title') {
-      return !NEGATIVE_TEXT_RE.test(expected) && !NEGATIVE_TEXT_RE.test(stepTextBlob(a));
+      const targetBlob = stepTextBlob(a).trim();
+      const evidence = (kind === 'contains' || kind === 'text' || kind === 'title')
+        ? expected
+        : (expected || targetBlob);
+      if (!evidence) return false;
+      if (NEGATIVE_TEXT_RE.test(expected) || NEGATIVE_TEXT_RE.test(targetBlob)) return false;
+      if (LOGIN_PAGE_ONLY_RE.test(evidence)) return false;
+      if (POST_LOGIN_INDICATOR_RE.test(evidence)) return true;
+      if (LOGIN_FORM_LABEL_RE.test(evidence)) return false;
+      return true;
     }
     return false;
   });

@@ -687,7 +687,7 @@ async function submitKernel(
       } catch { /* Proceed to stage under project lock. */ }
     }
     const allExistingCases = projects.cases(projectId, { activeOnly: false, root }) as CaseRecord[];
-    const activeCases = allExistingCases.filter((item) => item?.status !== 'deleted' && item?.active !== false);
+    const activeCases = allExistingCases.filter((item) => item?.lifecycle === 'active');
     const activeCaseIds = new Set(activeCases.map((item) => item.id));
     const stagedCases = candidatePublication.projectCandidateCases(projectId, root) as CaseRecord[];
     const fingerprintMap = new Map<string, CaseRecord>();
@@ -715,7 +715,7 @@ async function submitKernel(
         existingIds.add(dup.id);
         continue;
       }
-      const entryKey = typeof entry.case.case_key === 'string' ? entry.case.case_key.trim() : '';
+      const entryKey = textOrEmpty(entry.case.extensions?.case_key ?? entry.case.case_key).trim();
       if (entryKey) {
         const keyHit = findExistingCaseByKey(entryKey, activeCases, stagedCases, candidateAuth);
         if (keyHit?.caseRecord?.id && !builtCases.some((bc) => bc !== entry.case && bc.id === keyHit.caseRecord.id)) {
@@ -897,18 +897,9 @@ async function runPreparedCandidatesInProcess(
 ): Promise<void> {
   const runnerMod = (runner ?? await import('./runner.mts')) as unknown as RunnerLike;
   if (typeof runnerMod.execute !== 'function') return;
-  const prevHeaded = process.env.AUTOSKILL_HEADED;
-  process.env.AUTOSKILL_HEADED = '0';
-  try {
-    for (const rid of runIds) {
-      const execPromise = withWorkspace(root, () => runnerMod.execute?.(rid)) as Promise<unknown>;
-      await execPromise.catch(ignoreHeldRun);
-    }
-  } finally {
-    if (prevHeaded === undefined) delete process.env.AUTOSKILL_HEADED;
-    else {
-      process.env.AUTOSKILL_HEADED = prevHeaded;
-    }
+  for (const rid of runIds) {
+    const execPromise = withWorkspace(root, () => runnerMod.execute?.(rid)) as Promise<unknown>;
+    await execPromise.catch(ignoreHeldRun);
   }
 }
 

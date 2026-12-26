@@ -188,7 +188,9 @@ export function epBvaGapDedupKey(
 
 function normalizeSlotKindToken(raw: string): string {
   const clean = raw.trim().toLowerCase();
-  return Object.hasOwn(BOUNDARY_SUFFIX_TO_SLOT_KIND, clean) ? BOUNDARY_SUFFIX_TO_SLOT_KIND[clean] : clean;
+  return Object.hasOwn(BOUNDARY_SUFFIX_TO_SLOT_KIND, clean)
+    ? (BOUNDARY_SUFFIX_TO_SLOT_KIND[clean] ?? clean)
+    : clean;
 }
 
 function locationMeta(

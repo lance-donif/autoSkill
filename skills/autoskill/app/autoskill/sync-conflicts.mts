@@ -168,12 +168,17 @@ function allocateNextId(existingCases: JsonRecord[], kind: unknown = 'ui'): stri
   return `${prefix}${String(idx).padStart(3, '0')}`;
 }
 
+function redactComparableRecord(value: unknown): JsonRecord {
+  const redacted = sanitizeSecrets(value, { mode: 'strip', keys: BASE_SENSITIVE_KEYS });
+  return isRecord(redacted) ? (redacted as JsonRecord) : {};
+}
+
 export function comparableCase(caseObj: unknown): JsonRecord {
   const copy = structuredClone(isRecord(caseObj) ? (caseObj as JsonRecord) : {});
   for (const field of ['id', 'internal_id', 'updated_at', 'created_at', 'last_run_at', 'last_result', 'edit_revision']) {
     Reflect.deleteProperty(copy, field);
   }
-  return stripPasswordsRecord(copy);
+  return redactComparableRecord(copy);
 }
 
 export function caseContentHash(caseObj: unknown): string {
@@ -214,6 +219,12 @@ export function referencedAccountIds(configPayload: unknown = {}, casesList: unk
     if (!isRecord(item)) continue;
     const rec = item as JsonRecord;
     if (typeof rec.account_id === 'string' && rec.account_id.trim()) ids.add(rec.account_id.trim());
+    const authOverride = isRecord(rec.extensions) && isRecord(rec.extensions.auth_override)
+      ? rec.extensions.auth_override
+      : null;
+    if (authOverride && typeof authOverride.account_id === 'string' && authOverride.account_id.trim()) {
+      ids.add(authOverride.account_id.trim());
+    }
   }
   return [...ids].sort();
 }

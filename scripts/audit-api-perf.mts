@@ -188,7 +188,7 @@ async function main(): Promise<void> {
         if (!url) continue;
         targets.push({ routePath, url });
         if (routePath.endsWith('/coverage/matrix') && !url.includes('summary_only=1')) {
-          targets.push({ routePath, url: `${url}?summary_only=1` });
+          targets.push({ routePath, url: `${url}${url.includes('?') ? '&' : '?'}summary_only=1` });
         }
       }
 
@@ -219,7 +219,12 @@ async function main(): Promise<void> {
         process.stdout.write(`\nAPI Perf Audit: ${targets.length}/${targets.length} endpoints passed.\n`);
       }
     } finally {
-      srv?.close();
+      if (srv?.listening) {
+        srv.closeIdleConnections?.();
+        await new Promise<void>((resolveClose) => {
+          srv!.close(() => resolveClose());
+        });
+      }
       if (teardown) await teardown();
     }
   };
@@ -227,8 +232,14 @@ async function main(): Promise<void> {
     await runAudit();
   } else {
     await withTempDir('autoskill-api-perf-', async (tempRoot: string) => {
+      const prevWorkspace = process.env.AUTOSKILL_WORKSPACE;
       process.env.AUTOSKILL_WORKSPACE = tempRoot;
-      await runAudit();
+      try {
+        await runAudit();
+      } finally {
+        if (prevWorkspace === undefined) delete process.env.AUTOSKILL_WORKSPACE;
+        else process.env.AUTOSKILL_WORKSPACE = prevWorkspace;
+      }
     });
   }
 }

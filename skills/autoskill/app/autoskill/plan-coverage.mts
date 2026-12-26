@@ -184,6 +184,9 @@ export function saveCoverageMetadata(
   const visitedRoutes = Array.isArray(extraMeta.visited_routes)
     ? [...new Set(extraMeta.visited_routes.map((r) => normalizeRoutePath(r)).filter(Boolean))]
     : [];
+  const coverageMode = typeof extraMeta.coverage_mode === 'string' && extraMeta.coverage_mode.trim()
+    ? extraMeta.coverage_mode.trim().toLowerCase()
+    : '';
   const preservedCaseKeys = [
     'module', 'priority', 'preconditions', 'description', 'author',
     'remarks', 'source', 'requirement_ids', 'business_path', 'prefix',
@@ -194,6 +197,7 @@ export function saveCoverageMetadata(
     session: String(sessionId() || ''),
     features: design.features,
     out_of_scope: design.out_of_scope,
+    ...(coverageMode ? { coverage_mode: coverageMode } : {}),
     ...(visitedRoutes.length ? { visited_routes: visitedRoutes } : {}),
     ...(capabilities ? { capabilities } : {}),
     ...(dagNodes ? { dag_nodes: dagNodes } : {}),

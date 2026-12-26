@@ -532,7 +532,7 @@ function CandidateActions({ item }) {
         onClick: (event) => { void rerunCandidate(item, event.currentTarget); } },
       v(Glyph, { name: 'play' }), '重新验真'),
       v(MoreMenu, { label: `更多操作 ${item.case_id}`, floating: true, build: (menu, close) => {
-        if (item.last_run_id) menu.append(h('a', { class: 'menu-item', role: 'menuitem', href: href('runs', { run: item.last_run_id }), onClick: close },
+        if (item.last_run_id) menu.append(h('a', { class: 'menu-item', role: 'menuitem', href: href('runs/' + encodeURIComponent(item.last_run_id)), onClick: close },
           icon('info'), '查看最近运行'), h('div', { class: 'menu-sep', role: 'separator' }));
         menu.append(menuItem('删除', { glyph: 'trash', onPick: () => { close(); void deleteCases([item], null, false); } }));
       } })));

@@ -168,10 +168,15 @@ function collectSecrets(runRecord: RunRecord, rootDir = workspace()): Set<string
 
 function sanitizeText(text: unknown, secrets: Set<string>): string {
   let out = textOrEmpty(text);
-  for (const secret of secrets) {
-    if (secret && out.includes(secret)) out = out.replaceAll(secret, '***');
+  const orderedSecrets = [...secrets].filter(Boolean).sort((a, b) => b.length - a.length);
+  for (const secret of orderedSecrets) {
+    if (out.includes(secret)) out = out.replaceAll(secret, '***');
   }
-  out = out.replace(/((?:authorization|bearer|password|passwd|secret|token)["']?\s*[:=]\s*["']?)([^\s"',}\]]+)/gi, '$1***');
+  out = out.replace(
+    /((?:authorization|bearer|password|passwd|secret|token)["']?\s*[:=]\s*["']?)(?:(?:Bearer|Basic|Token)\s+)?([^\s"',}\]]+)/gi,
+    '$1***',
+  );
+  out = out.replace(/\b(bearer|basic)\s+[^\s"',}\]]+/gi, '$1 ***');
   return out;
 }
 

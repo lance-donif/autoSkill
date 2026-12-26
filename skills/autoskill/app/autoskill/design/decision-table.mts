@@ -53,16 +53,31 @@ function matchesPartial(combo: DecisionCombo, matcher: unknown): boolean {
 
 function expandCartesian(conditions: DecisionCondition[], maxCombinations: number): DecisionCombo[] {
   if (maxCombinations <= 0) return [];
-  let combos: DecisionCombo[] = [{}];
-  for (const cond of conditions) {
-    const next: DecisionCombo[] = [];
-    for (const base of combos) {
-      for (const val of cond.values) {
-        next.push({ ...base, [cond.name]: val });
-        if (next.length >= maxCombinations) return next;
-      }
+  if (conditions.length === 0) return [{}];
+  if (conditions.some((cond) => cond.values.length === 0)) return [];
+  const indices = Array.from({ length: conditions.length }, () => 0);
+  const combos: DecisionCombo[] = [];
+  while (combos.length < maxCombinations) {
+    const combo: DecisionCombo = {};
+    for (let i = 0; i < conditions.length; i += 1) {
+      const cond = conditions[i];
+      const idx = indices[i];
+      if (!cond || idx === undefined) continue;
+      combo[cond.name] = cond.values[idx];
     }
-    combos = next;
+    combos.push(combo);
+    let pos = conditions.length - 1;
+    while (pos >= 0) {
+      const nextIdx = (indices[pos] ?? 0) + 1;
+      const cond = conditions[pos];
+      if (cond && nextIdx < cond.values.length) {
+        indices[pos] = nextIdx;
+        break;
+      }
+      indices[pos] = 0;
+      pos -= 1;
+    }
+    if (pos < 0) break;
   }
   return combos;
 }

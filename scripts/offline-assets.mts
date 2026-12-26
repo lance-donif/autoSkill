@@ -55,7 +55,11 @@ export interface TarEntry {
   data: Buffer;
 }
 
-export async function fetchFile(url: string, target: string): Promise<FetchedAsset> {
+export async function fetchFile(
+  url: string,
+  target: string,
+  options: { verify?: (buf: Buffer, sha256: string) => void } = {},
+): Promise<FetchedAsset> {
   mkdirSync(dirname(target), { recursive: true });
   const sourceFile = `${target}.source.json`;
   let cached: Partial<FetchedAsset> | null = null;
@@ -65,6 +69,15 @@ export async function fetchFile(url: string, target: string): Promise<FetchedAss
     cached = null;
   }
   if (cached && cached.url === url && existsSync(target) && cached.sha256 === sha256(target)) {
+    if (options.verify) {
+      try {
+        options.verify(readFileSync(target), cached.sha256);
+      } catch (err: unknown) {
+        if (existsSync(target)) unlinkSync(target);
+        if (existsSync(sourceFile)) unlinkSync(sourceFile);
+        throw err;
+      }
+    }
     return {
       file: target.split(/[\\/]/).pop(),
       url,
@@ -77,9 +90,12 @@ export async function fetchFile(url: string, target: string): Promise<FetchedAss
     throw new Error(`下载失败 (${response.status}): ${url}`);
   }
   const buf = Buffer.from(await response.arrayBuffer());
+  const digest = sha256Bytes(buf);
+  if (options.verify) {
+    options.verify(buf, digest);
+  }
   const partial = `${target}.part`;
   writeFileSync(partial, buf);
-  const digest = sha256Bytes(buf);
   const result: FetchedAsset = {
     file: target.split(/[\\/]/).pop(),
     url,
@@ -97,8 +113,6 @@ export async function fetchNode(assets: string, platformName: string): Promise<F
   const ext = platformName === 'win-x64' ? 'zip' : 'tar.gz';
   const archiveName = `node-v${NODE_VERSION}-${platformName}.${ext}`;
   const baseUrl = `https://nodejs.org/dist/v${NODE_VERSION}`;
-  const url = `${baseUrl}/${archiveName}`;
-  const item = await fetchFile(url, join(assets, 'node', `node.${ext}`));
   const sumsResp = await fetch(`${baseUrl}/SHASUMS256.txt`, { signal: AbortSignal.timeout(60_000) });
   if (!sumsResp.ok) {
     throw new Error(`无法读取 Node.js SHASUMS256.txt (${sumsResp.status})`);
@@ -106,9 +120,17 @@ export async function fetchNode(assets: string, platformName: string): Promise<F
   const sumsText = await sumsResp.text();
   const line = sumsText.split(/\r?\n/).find((row) => row.trim().endsWith(` ${archiveName}`));
   const expected = line ? line.trim().split(/\s+/)[0] : '';
-  if (!expected || item.sha256 !== expected) {
-    throw new Error(`Node.js 压缩包校验失败：${archiveName}`);
+  if (!expected) {
+    throw new Error(`Node.js 校验清单缺少条目：${archiveName}`);
   }
+  const url = `${baseUrl}/${archiveName}`;
+  const item = await fetchFile(url, join(assets, 'node', `node.${ext}`), {
+    verify: (_buf, digest) => {
+      if (digest !== expected) {
+        throw new Error(`Node.js 压缩包校验失败：${archiveName}`);
+      }
+    },
+  });
   return { ...item, version: NODE_VERSION, archive: archiveName };
 }
 
@@ -144,11 +166,14 @@ export async function fetchLockedNpmPackages(
         throw new Error(`npm tarball missing sha512 integrity: ${entry.name}@${entry.version}`);
       }
       const targetFile = join(npmDir, entry.safe_file);
-      const fetched = await fetchFile(entry.url, targetFile);
-      const actualSri = 'sha512-' + createHash('sha512').update(readFileSync(targetFile)).digest('base64');
-      if (actualSri !== entry.integrity) {
-        throw new Error(`npm tarball integrity mismatch: ${entry.name}@${entry.version}`);
-      }
+      const fetched = await fetchFile(entry.url, targetFile, {
+        verify: (buf) => {
+          const actualSri = 'sha512-' + createHash('sha512').update(buf).digest('base64');
+          if (actualSri !== entry.integrity) {
+            throw new Error(`npm tarball integrity mismatch: ${entry.name}@${entry.version}`);
+          }
+        },
+      });
       inventory[index] = {
         package_path: entry.package_path,
         name: entry.name,
@@ -183,14 +208,16 @@ function readTarString(buf: Buffer | Uint8Array, start: number, len: number): st
 
 function parsePaxHeaders(buf: Buffer | Uint8Array): Record<string, string> {
   const out: Record<string, string> = {};
-  const text = Buffer.from(buf).toString('utf8');
+  const bytes = Buffer.from(buf);
   let pos = 0;
-  while (pos < text.length) {
-    const space = text.indexOf(' ', pos);
+  while (pos < bytes.length) {
+    const space = bytes.indexOf(0x20, pos);
     if (space < 0) break;
-    const len = Number.parseInt(text.slice(pos, space), 10);
-    if (!Number.isFinite(len) || len <= 0) break;
-    const record = text.slice(space + 1, pos + len);
+    const lenStr = bytes.subarray(pos, space).toString('ascii');
+    if (!/^\d+$/.test(lenStr)) break;
+    const len = Number.parseInt(lenStr, 10);
+    if (!Number.isSafeInteger(len) || len <= space - pos + 1 || pos + len > bytes.length) break;
+    const record = bytes.subarray(space + 1, pos + len).toString('utf8');
     const eq = record.indexOf('=');
     if (eq > 0) {
       out[record.slice(0, eq)] = record.slice(eq + 1).replace(/\n$/, '');
@@ -218,7 +245,13 @@ export function readTarGzEntries(archivePath: string): TarEntry[] {
     const sizeStr = readTarString(header, 124, 12).trim();
     const typeFlag = String.fromCharCode(header[156] || 48);
     const prefix = readTarString(header, 345, 155);
+    if (sizeStr && !/^[0-7]+$/.test(sizeStr)) {
+      throw new Error(`Invalid tar entry size: ${sizeStr}`);
+    }
     const size = sizeStr ? Number.parseInt(sizeStr, 8) : 0;
+    if (!Number.isSafeInteger(size) || size < 0 || offset + size > tar.length) {
+      throw new Error(`Corrupt or truncated tar entry "${name}" (size=${sizeStr || '0'})`);
+    }
     const mode = modeStr ? Number.parseInt(modeStr, 8) : 0o644;
     const data = tar.subarray(offset, offset + size);
     offset += Math.ceil(size / 512) * 512;
@@ -256,8 +289,15 @@ export function extractTarGz(
   const resolvedDest = resolve(destDir);
   mkdirSync(resolvedDest, { recursive: true });
   for (const entry of readTarGzEntries(archivePath)) {
-    const parts = entry.name.replaceAll('\\', '/').split('/').filter(Boolean);
-    const relParts = parts.slice(stripComponents);
+    const normalized = entry.name.replaceAll('\\', '/');
+    if (normalized.startsWith('/') || /^[A-Za-z]:/.test(normalized)) {
+      throw new Error(`Unsafe archive member: ${entry.name}`);
+    }
+    const rawParts = normalized.split('/').filter(Boolean);
+    if (rawParts.some((p) => p === '..')) {
+      throw new Error(`Unsafe archive member: ${entry.name}`);
+    }
+    const relParts = rawParts.slice(stripComponents);
     if (!relParts.length) continue;
     if (relParts.some((p) => p === '..' || p === '.')) {
       throw new Error(`Unsafe archive member: ${entry.name}`);

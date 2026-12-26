@@ -1,6 +1,6 @@
 // Check the dashboard's local module and entry-asset graph without running the app.
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isInside } from '../lib/path-utils.mts';
 
 const TOKEN = /\/\/[^\n]*|\/\*[\s\S]*?\*\/|(?<string>'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")|(?<word>[\w$]+)|(?<other>\S)/g;
@@ -189,7 +189,7 @@ function walkJs(dir: string): string[] {
 
 function isRelativeInside(baseDir: string, candidate: string): boolean {
   const rel = relative(baseDir, candidate);
-  return rel !== '' && !rel.startsWith('..') && !resolve(rel).startsWith(resolve(baseDir) + ':');
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('../') && !isAbsolute(rel);
 }
 
 export function run(root: string): BrowserDashboardFinding[] {

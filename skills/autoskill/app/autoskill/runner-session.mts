@@ -450,10 +450,10 @@ export class Session {
   }
 
   async _extractUiVariables(caseObj: RunnerCase): Promise<string[] | RunnerOutcome> {
-    const values = await extractUiVariables(this.driver, caseObj);
-    if (typeof values.status === 'string') return values as RunnerOutcome;
-    this.variables = { ...this.variables, ...values, ...this.explicitInputs };
-    return Object.keys(values);
+    const extracted = await extractUiVariables(this.driver, caseObj);
+    if (!extracted.ok) return extracted.outcome;
+    this.variables = { ...this.variables, ...extracted.values, ...this.explicitInputs };
+    return Object.keys(extracted.values);
   }
 
   _checkUiSessionExpired(

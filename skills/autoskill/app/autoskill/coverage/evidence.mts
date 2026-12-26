@@ -424,11 +424,12 @@ export function isStaleCaseEvidence(
       return true;
     }
   }
-  const evHash = cleanText(
-    execRec?.case_content_hash ?? detail?.case_content_hash ?? (replayRec ? replayRec.case_content_hash : ''),
-  );
+  const execHash = cleanText(execRec?.case_content_hash);
+  const detailHash = cleanText(detail?.case_content_hash);
+  const replayHash = cleanText(replayRec?.case_content_hash);
   const expectedHash = resolveExpectedCaseHash(caseItem, execResult, detail, replayResult);
-  if (!evHash) {
+  const presentHashes = [execHash, detailHash, replayHash].filter(Boolean);
+  if (presentHashes.length === 0) {
     if (hasExplicitExpectedCaseHash(caseItem, execResult, detail, replayResult)) return true;
     const explicitlyEmpty = Boolean(
       (execRec && Object.hasOwn(execRec, 'case_content_hash'))
@@ -437,7 +438,20 @@ export function isStaleCaseEvidence(
     );
     return Boolean(explicitlyEmpty && expectedHash);
   }
-  return Boolean(expectedHash && evHash !== expectedHash);
+  if (expectedHash && presentHashes.some((h) => h !== expectedHash)) {
+    return true;
+  }
+  if (
+    expectedHash
+    && (
+      (execRec && Object.hasOwn(execRec, 'case_content_hash') && !execHash)
+      || (detail && Object.hasOwn(detail, 'case_content_hash') && !detailHash)
+      || (replayRec && Object.hasOwn(replayRec, 'case_content_hash') && !replayHash)
+    )
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function countMapKeys(obj: unknown): number {

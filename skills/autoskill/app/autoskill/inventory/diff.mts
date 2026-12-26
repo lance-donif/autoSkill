@@ -64,6 +64,7 @@ export interface HydratedRevision {
   created_at: string;
   summary: Record<string, unknown>;
   digests: DigestMaps | null;
+  controls?: Array<Record<string, unknown>> | null;
   diff: Record<string, unknown>;
 }
 
@@ -307,6 +308,9 @@ function hydrateRevision(row: Record<string, unknown> | null | undefined): Hydra
       ? summaryPayload.summary
       : summaryPayload) as Record<string, unknown>,
     digests: (summaryPayload.digests || null) as DigestMaps | null,
+    controls: Array.isArray(summaryPayload.controls_snapshot)
+      ? (summaryPayload.controls_snapshot as Array<Record<string, unknown>>)
+      : null,
     diff: diffPayload,
   };
 }
@@ -333,12 +337,28 @@ export function createRevision(projectId: unknown, opts: RevisionOptions = {}) {
   const currentInventory = (opts.snapshot || getInventory(cleanProjectId, { root })) as InventorySnapshotLike;
   const prevRevision = opts.previousSnapshot ? null : getLatestRevision(cleanProjectId, { root });
   const before: InventorySnapshotLike = opts.previousSnapshot
-    || (prevRevision?.digests ? { digests: prevRevision.digests } : { pages: [], features: [], controls: [] });
+    || (prevRevision?.digests
+      ? {
+          digests: prevRevision.digests,
+          ...(prevRevision.controls ? { controls: prevRevision.controls } : {}),
+        }
+      : { pages: [], features: [], controls: [] });
   const computed = diffInventorySnapshots(before, currentInventory);
 
   const revisionId = opts.revisionId || String(newId('rev'));
   const source = normalizeConstraintSource(opts.source, 'dom');
   const createdAt = opts.timestamp || String(now());
+  const controlsSnapshot = Array.isArray(currentInventory.controls)
+    ? currentInventory.controls.map((c) => ({
+        control_id: c.control_id,
+        field: c.field,
+        label: c.label,
+        input_type: c.input_type,
+        constraints_meta: c.constraints_meta,
+        constraints: c.constraints,
+        constraint_sources: c.constraint_sources,
+      }))
+    : [];
   const summaryPayload = {
     summary: computed.summary,
     counts: currentInventory.summary || {
@@ -347,6 +367,7 @@ export function createRevision(projectId: unknown, opts: RevisionOptions = {}) {
       controls: currentInventory.controls?.length || 0,
     },
     digests: computed.digests,
+    controls_snapshot: controlsSnapshot,
   };
   const diffPayload = {
     pages: computed.pages,

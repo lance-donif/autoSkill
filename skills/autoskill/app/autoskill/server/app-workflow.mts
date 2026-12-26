@@ -194,7 +194,5 @@ export function finalizeWorkflowReceipt(
       // Fall through if response payload is non-JSON.
     }
   }
-  if (status >= 400) {
-    clearPendingWorkflowReceipt(track);
-  }
+  clearPendingWorkflowReceipt(track);
 }

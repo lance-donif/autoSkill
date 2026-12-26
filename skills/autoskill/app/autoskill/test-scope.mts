@@ -2,9 +2,10 @@
 // Supports both simple title checklists and structured case_id/feature_id/scenario_id/page/source entries,
 // and synchronizes frozen design bindings with the task lifecycle engine.
 import { textOrEmpty } from './core/text.mts';
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join } from 'node:path';
-import { readJsonStrict, sha256 } from './files.mts';
+import { atomicWrite, readJsonStrict, sha256 } from './files.mts';
+import { withNamedLock } from './locking.mts';
 import { localPath, workspace } from './paths.mts';
 import { is_safe_upload_path } from './replay/ir.mts';
 import { freezeDesignPlan, shouldBlockScopeAutoFreeze } from './testing/lifecycle.mts';
@@ -172,8 +173,7 @@ function writeStored(
     items,
     updated_at: new Date().toISOString(),
   };
-  writeFileSync(`${file}.tmp`, JSON.stringify(payload, null, 2));
-  renameSync(`${file}.tmp`, file);
+  atomicWrite(file, JSON.stringify(payload, null, 2));
 }
 
 function optionalStructuredFields(source: Record<string, unknown>): Partial<ScopeItem> {
@@ -358,51 +358,53 @@ export function setScope(
       'scope.set 需要 items（要测的条目标题或结构化条目数组）或 file（用例/需求文件的绝对路径）',
     );
   }
-  const stored = readStored(projectId, root);
-  const prevBySig = new Map<string, ScopeItem>();
-  for (const prev of stored?.items ?? []) {
-    const sig = itemSpecSignature(prev);
-    if (!prevBySig.has(sig)) prevBySig.set(sig, prev);
-  }
-  const baseItems: ScopeItem[] = append ? [...(stored?.items ?? [])] : [];
-  const seen = new Set(baseItems.map(itemSpecSignature));
-  for (const item of incoming) {
-    const sig = itemSpecSignature(item);
-    if (seen.has(sig)) continue;
-    seen.add(sig);
-    const matchedPrev = !append ? prevBySig.get(sig) : null;
-    baseItems.push(
-      matchedPrev
-        ? {
-            ...item,
-            ...(matchedPrev.done !== undefined ? { done: matchedPrev.done } : {}),
-            ...(matchedPrev.run_ids !== undefined ? { run_ids: matchedPrev.run_ids } : {}),
-          }
-        : item,
-    );
-  }
-  const items = assignDeterministicScopeIds(baseItems);
-  // A persisted design is projected cumulatively after each append, not imported again.
-  const designProjection = source === 'design' && !syncLifecycle;
-  if (!designProjection && items.length > MAX_SCOPE_ITEMS) {
-    throw new ScopeError(`清单最多 ${MAX_SCOPE_ITEMS} 条，这次共 ${items.length} 条：先按模块分批测`);
-  }
-  const syncResult = syncLifecycle
-    ? syncScopeToLifecycleFreeze(projectId, items, root)
-    : {
-        identity: scopeIdentityRegistry.get(projectId) || { projectId },
-        lifecycleFrozen: undefined,
-        freezeBlockedReason: undefined,
-      };
-  writeStored(projectId, append && stored?.source ? stored.source : source, items, syncResult.identity, root);
-  const result = readScope(projectId, { root });
-  if (!result) return null;
-  if (syncResult.lifecycleFrozen === undefined) return result;
-  return {
-    ...result,
-    lifecycle_frozen: syncResult.lifecycleFrozen,
-    ...(syncResult.freezeBlockedReason ? { freeze_blocked_reason: syncResult.freezeBlockedReason } : {}),
-  };
+  return withNamedLock('test-scope', String(projectId || 'default'), () => {
+    const stored = readStored(projectId, root);
+    const prevBySig = new Map<string, ScopeItem>();
+    for (const prev of stored?.items ?? []) {
+      const sig = itemSpecSignature(prev);
+      if (!prevBySig.has(sig)) prevBySig.set(sig, prev);
+    }
+    const baseItems: ScopeItem[] = append ? [...(stored?.items ?? [])] : [];
+    const seen = new Set(baseItems.map(itemSpecSignature));
+    for (const item of incoming) {
+      const sig = itemSpecSignature(item);
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      const matchedPrev = !append ? prevBySig.get(sig) : null;
+      baseItems.push(
+        matchedPrev
+          ? {
+              ...item,
+              ...(matchedPrev.done !== undefined ? { done: matchedPrev.done } : {}),
+              ...(matchedPrev.run_ids !== undefined ? { run_ids: matchedPrev.run_ids } : {}),
+            }
+          : item,
+      );
+    }
+    const items = assignDeterministicScopeIds(baseItems);
+    // A persisted design is projected cumulatively after each append, not imported again.
+    const designProjection = source === 'design' && !syncLifecycle;
+    if (!designProjection && items.length > MAX_SCOPE_ITEMS) {
+      throw new ScopeError(`清单最多 ${MAX_SCOPE_ITEMS} 条，这次共 ${items.length} 条：先按模块分批测`);
+    }
+    const syncResult = syncLifecycle
+      ? syncScopeToLifecycleFreeze(projectId, items, root)
+      : {
+          identity: scopeIdentityRegistry.get(projectId) || { projectId },
+          lifecycleFrozen: undefined,
+          freezeBlockedReason: undefined,
+        };
+    writeStored(projectId, append && stored?.source ? stored.source : source, items, syncResult.identity, root);
+    const result = readScope(projectId, { root });
+    if (!result) return null;
+    if (syncResult.lifecycleFrozen === undefined) return result;
+    return {
+      ...result,
+      lifecycle_frozen: syncResult.lifecycleFrozen,
+      ...(syncResult.freezeBlockedReason ? { freeze_blocked_reason: syncResult.freezeBlockedReason } : {}),
+    };
+  }, root);
 }
 
 function findTickIndex(
@@ -473,48 +475,51 @@ export function tickScope(
   } = {},
   { root = workspace() }: { root?: string } = {},
 ): (ScopeItem & { n: number; ticked_count: number }) | null {
-  const stored = projectId ? readStored(projectId, root) : null;
-  if (!stored || !caseId) return null;
-  const index = findTickIndex(stored.items, {
-    item,
-    title,
-    caseId: designCaseId,
-    scenarioId: scenarioId || scenario_id,
-    featureId: featureId || feature_id,
-  });
-  const coverSet = new Set(Array.isArray(covers) ? covers.map(clean).filter(Boolean) : []);
-  const primaryCovers = index >= 0 && Array.isArray(stored.items[index]?.covers) ? stored.items[index].covers : [];
-  for (const extra of primaryCovers) {
-    const token = clean(extra);
-    if (token) coverSet.add(token);
-  }
-  const tickedIndices: number[] = [];
-  if (index >= 0) tickedIndices.push(index);
-  if (coverSet.size > 0) {
-    for (let idx = 0; idx < stored.items.length; idx += 1) {
-      if (idx === index) continue;
-      const entry = stored.items[idx];
-      if (!entry) continue;
-      if (coverSet.has(clean(entry.scenario_id)) || coverSet.has(clean(entry.case_id))) {
-        tickedIndices.push(idx);
+  if (!projectId || !caseId) return null;
+  return withNamedLock('test-scope', String(projectId || 'default'), () => {
+    const stored = readStored(projectId, root);
+    if (!stored) return null;
+    const index = findTickIndex(stored.items, {
+      item,
+      title,
+      caseId: designCaseId,
+      scenarioId: scenarioId || scenario_id,
+      featureId: featureId || feature_id,
+    });
+    const coverSet = new Set(Array.isArray(covers) ? covers.map(clean).filter(Boolean) : []);
+    const primaryCovers = index >= 0 && Array.isArray(stored.items[index]?.covers) ? stored.items[index].covers : [];
+    for (const extra of primaryCovers) {
+      const token = clean(extra);
+      if (token) coverSet.add(token);
+    }
+    const tickedIndices: number[] = [];
+    if (index >= 0) tickedIndices.push(index);
+    if (coverSet.size > 0) {
+      for (let idx = 0; idx < stored.items.length; idx += 1) {
+        if (idx === index) continue;
+        const entry = stored.items[idx];
+        if (!entry) continue;
+        if (coverSet.has(clean(entry.scenario_id)) || coverSet.has(clean(entry.case_id))) {
+          tickedIndices.push(idx);
+        }
       }
     }
-  }
-  if (!tickedIndices.length) return null;
-  for (const idx of tickedIndices) {
-    const existing = stored.items[idx];
-    if (existing) stored.items[idx] = { ...existing, done: caseId, run_ids: runIds };
-  }
-  const identity = scopeIdentityRegistry.get(projectId) || {
-    projectId: stored.project_id || projectId,
-    taskId: stored.task_id || '',
-    hostId: stored.host_session_id || '',
-  };
-  writeStored(projectId, String(stored.source || 'items'), stored.items, identity, root);
-  const firstIdx = tickedIndices[0] ?? 0;
-  const firstItem = stored.items[firstIdx];
-  if (!firstItem) return null;
-  return { ...firstItem, n: firstIdx + 1, ticked_count: tickedIndices.length };
+    if (!tickedIndices.length) return null;
+    for (const idx of tickedIndices) {
+      const existing = stored.items[idx];
+      if (existing) stored.items[idx] = { ...existing, done: caseId, run_ids: runIds };
+    }
+    const identity = scopeIdentityRegistry.get(projectId) || {
+      projectId: stored.project_id || projectId,
+      taskId: stored.task_id || '',
+      hostId: stored.host_session_id || '',
+    };
+    writeStored(projectId, String(stored.source || 'items'), stored.items, identity, root);
+    const firstIdx = tickedIndices[0] ?? 0;
+    const firstItem = stored.items[firstIdx];
+    if (!firstItem) return null;
+    return { ...firstItem, n: firstIdx + 1, ticked_count: tickedIndices.length };
+  }, root);
 }
 
 export function scopeProgress(scope: ReadScopeResult | null, { next = 3 }: { next?: number } = {}) {

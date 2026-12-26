@@ -139,7 +139,9 @@ export async function settleRuns(target: Rec, waitSeconds: unknown, { assignAll 
   if (!runIds.length) {
     return settledExitCode([], target.publication ?? target, false);
   }
-  const deadlineMs = performance.now() + Math.max(0, Number(waitSeconds)) * 1000;
+  const rawWait = Number(waitSeconds);
+  const clampedWait = Number.isFinite(rawWait) && rawWait > 0 ? rawWait : 0;
+  const deadlineMs = performance.now() + clampedWait * 1000;
   let timedOut = false;
   const runsOut: Rec[] = [];
   const lastIndex = runIds.length - 1;

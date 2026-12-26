@@ -66,6 +66,10 @@ export class StateEvents {
       let lastArtifactCheck = 0;
       let version: Array<{ revision?: number | string }> = [];
       while (!this._closing && this._clients.size > 0) {
+        if (this._revision === null) {
+          lastDb = null;
+          lastArtifacts = null;
+        }
         try {
           const root = paths.workspace();
           const dbStamp = JSON.stringify(database.changeStamp(root));
@@ -137,6 +141,7 @@ export class StateEvents {
       this._clients.delete(client);
       if (this._clients.size === 0) {
         this._revision = null;
+        this._notifyAll();
       }
     }
   }

@@ -483,7 +483,16 @@ function matchesEntry(entry: LogFields, { minRank, category, runId, projectId, s
   if (runId && entry.run_id !== runId) return false;
   if (projectId && entry.project_id !== projectId) return false;
   if (sessionIdFilter && entry.session_id !== sessionIdFilter) return false;
-  if (since && textOrEmpty(entry.ts) < since) return false;
+  if (since) {
+    const entryTs = textOrEmpty(entry.ts);
+    const entryMs = Date.parse(entryTs);
+    const sinceMs = Date.parse(since);
+    if (Number.isFinite(entryMs) && Number.isFinite(sinceMs)) {
+      if (entryMs < sinceMs) return false;
+    } else if (entryTs < since) {
+      return false;
+    }
+  }
   return true;
 }
 

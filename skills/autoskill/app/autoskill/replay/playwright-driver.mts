@@ -590,45 +590,52 @@ export class PlaywrightDriver {
     page.on('requestfinished', clearFinishedReq);
     page.on('requestfailed', clearFinishedReq);
     page.on('response', async (res) => {
-      const req = res.request();
-      clearReq(req);
-      const headers = res.headers?.() || {};
-      const contentType = String(headers['content-type'] || '').toLowerCase();
-      const resourceType = req.resourceType?.() || '';
-      const isSse = contentType.includes('text/event-stream');
-      const isTextLike = !isSse && (
-        contentType.includes('json')
-        || contentType.startsWith('text/')
-        || resourceType === 'xhr'
-        || resourceType === 'fetch'
-      );
-      let bodyText = '';
-      let json: unknown = null;
-      if (isTextLike) {
-        const raw = await within(res.text().catch(() => ''), 3000);
-        if (typeof raw === 'string' && raw.length <= 262144) {
-          bodyText = raw;
-          const trimmed = raw.trim();
-          if (contentType.includes('json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
-            try { json = JSON.parse(trimmed); } catch { json = null; }
+      try {
+        const req = res.request();
+        clearReq(req);
+        const headers = res.headers?.() || {};
+        const contentType = String(headers['content-type'] || '').toLowerCase();
+        const resourceType = req.resourceType?.() || '';
+        const isSse = contentType.includes('text/event-stream');
+        const isTextLike = !isSse && (
+          contentType.includes('json')
+          || contentType.startsWith('text/')
+          || resourceType === 'xhr'
+          || resourceType === 'fetch'
+        );
+        const seq = ++this._networkSeq;
+        const entry: NetworkEntry = {
+          seq,
+          url: String(fromBrowserLoopbackUrl(res.url())),
+          method: req.method?.() || 'GET',
+          resourceType,
+          status: res.status(),
+          ok: res.ok(),
+          contentType,
+          bodyText: '',
+          json: null,
+          timestamp_ms: Date.now(),
+        };
+        this._networkEntries.push(entry);
+        if (this._networkEntries.length > 400) {
+          this._networkEntries.splice(0, this._networkEntries.length - 400);
+        }
+        if (isTextLike) {
+          const raw = await within(res.text().catch(() => ''), 3000);
+          if (typeof raw === 'string' && raw.length <= 262144) {
+            let json: unknown = null;
+            const trimmed = raw.trim();
+            if (contentType.includes('json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
+              try { json = JSON.parse(trimmed); } catch { json = null; }
+            }
+            const idx = this._networkEntries.indexOf(entry);
+            if (idx !== -1) {
+              this._networkEntries[idx] = { ...entry, bodyText: raw, json };
+            }
           }
         }
-      }
-      this._networkSeq += 1;
-      this._networkEntries.push({
-        seq: this._networkSeq,
-        url: String(fromBrowserLoopbackUrl(res.url())),
-        method: req.method?.() || 'GET',
-        resourceType,
-        status: res.status(),
-        ok: res.ok(),
-        contentType,
-        bodyText,
-        json,
-        timestamp_ms: Date.now(),
-      });
-      if (this._networkEntries.length > 400) {
-        this._networkEntries.splice(0, this._networkEntries.length - 400);
+      } catch {
+        // Ignore transient response-observer errors so listeners never trigger unhandled rejections.
       }
     });
   }

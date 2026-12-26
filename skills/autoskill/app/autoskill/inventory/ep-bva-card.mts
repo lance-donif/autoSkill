@@ -394,9 +394,24 @@ export function deriveEpBvaSlots(control: ControlCardInput): EpBvaSlot[] {
         note: `Above max (${max} + ${step})`,
       });
     }
-    const validSample = min !== null && max !== null
-      ? Math.round(((min + max) / 2) / step) * step
-      : (min !== null ? min + step : (max !== null ? max - step : 1));
+    let validSample: number;
+    if (min !== null && max !== null) {
+      const mid = (min + max) / 2;
+      if (step > 0) {
+        const lo = Math.ceil(min / step) * step;
+        const hi = Math.floor(max / step) * step;
+        if (lo <= hi) {
+          const snapped = Math.round(mid / step) * step;
+          validSample = Math.min(hi, Math.max(lo, snapped));
+        } else {
+          validSample = Math.min(max, Math.max(min, mid));
+        }
+      } else {
+        validSample = Math.min(max, Math.max(min, mid));
+      }
+    } else {
+      validSample = min !== null ? min + step : (max !== null ? max - step : 1);
+    }
     slots.push({
       slot_kind: 'valid',
       expect: 'accept',

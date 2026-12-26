@@ -383,6 +383,7 @@ function syncBrowserContextOnBinding(
   data: unknown,
   payload: UnknownRecord,
   context: UnknownRecord,
+  previousBindingId = '',
 ): void {
   if (!operation.startsWith('binding.')) return;
   const dataRec = asRecord(data);
@@ -398,6 +399,16 @@ function syncBrowserContextOnBinding(
   const nextSess =
     getProp(dataRec?.binding, 'task_session_id') ?? matched?.task_session_id ?? payload.task_session_id;
   const nextBind = selId ?? matched?.id ?? payload.binding_token;
+  const prev = map.get(scopeKey);
+  const nextBindId = cleanToken(nextBind);
+  const prevBindId = cleanToken(previousBindingId || prev?.bindingId || prev?.binding_id);
+  if (prev && nextBindId && prevBindId && nextBindId !== prevBindId && !cleanToken(nextProj)) {
+    const cleared: CachedBinding = { ...prev };
+    Reflect.deleteProperty(cleared, 'projectId');
+    Reflect.deleteProperty(cleared, 'project_id');
+    Reflect.deleteProperty(cleared, 'explicitProject');
+    capMap(map, scopeKey, cleared);
+  }
   mergeCachedBinding(
     map,
     scopeKey,
@@ -407,7 +418,7 @@ function syncBrowserContextOnBinding(
       taskSessionId: nextSess,
       bindingToken: payload.binding_token ?? nextBind,
     },
-    { explicitProject: false, clearIfEmpty: true },
+    { explicitProject: true, clearIfEmpty: true },
   );
 }
 
@@ -1160,6 +1171,10 @@ export class HostService {
     const requestId = typeof args.request_id === 'string' ? args.request_id : '';
     const { hostSessionId: id, agentId, scopeKey } = resolveScope(agent);
     const isReadOnly = READ_ONLY_TASK_OPERATIONS.includes(operation);
+    const prevBindingBeforeContext = this.browserContext.get(scopeKey);
+    const prevBindingId = cleanToken(
+      prevBindingBeforeContext?.bindingId ?? prevBindingBeforeContext?.binding_id,
+    );
     const context = await this.context(agent, { binding_id: args.binding_id }, signal);
     const payload = operation === 'case.submit' && Array.isArray(args.payload)
       ? { cases: args.payload }
@@ -1226,7 +1241,15 @@ export class HostService {
         projectId: identity.project_id,
         ...(reqTimeoutMs ? { timeoutMs: reqTimeoutMs } : {}),
       });
-      syncBrowserContextOnBinding(this.browserContext, scopeKey, operation, data, payload, context);
+      syncBrowserContextOnBinding(
+        this.browserContext,
+        scopeKey,
+        operation,
+        data,
+        payload,
+        context,
+        prevBindingId,
+      );
       const result = envelope(operation, requestId, identity, data);
       attachTransportMeta(result, getTransportMeta(data));
       if (!isReadOnly) await this.journal.save(scopeKey, requestId, { ...journal, result });

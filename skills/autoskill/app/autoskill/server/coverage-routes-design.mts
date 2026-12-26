@@ -914,8 +914,8 @@ function patchLifecycleDesignSnapshot(
   try {
     database.withConnection((connection) => database.transaction(connection, () => {
       const row = connection
-        .prepare('SELECT session_id, state_json FROM task_lifecycles WHERE project_id = ? AND (session_id = ? OR session_id LIKE ?) ORDER BY updated_at DESC LIMIT 1')
-        .get(projectId, session, `%${session}%`) as { session_id?: string; state_json?: string } | undefined;
+        .prepare('SELECT session_id, state_json FROM task_lifecycles WHERE project_id = ? AND session_id = ? ORDER BY updated_at DESC LIMIT 1')
+        .get(projectId, session) as { session_id?: string; state_json?: string } | undefined;
       if (!row?.session_id || typeof row.state_json !== 'string' || !row.state_json.trim()) return;
       const parsed: unknown = JSON.parse(row.state_json);
       if (!isJsonRecord(parsed) || !isJsonRecord(parsed.design)) return;

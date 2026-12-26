@@ -113,6 +113,7 @@ interface ToolResult {
 }
 
 interface CallSpan {
+  workspace?: string;
   call_id: string;
   started_at: string;
   started_perf: number;
@@ -144,6 +145,7 @@ interface CallSpan {
 }
 
 interface StatusStore {
+  workspace?: string;
   ctx: Parameters<typeof contextBudget>[1];
   lastAgent: ToolAgent | null;
   budgets: WeakMap<object, BudgetProfile>;
@@ -159,6 +161,7 @@ interface StatusStore {
 }
 
 interface ToolService {
+  workspace?: string;
   read: (agent: unknown, args: ToolArgs, signal: AbortSignal | undefined) => Promise<unknown>;
   task: (agent: unknown, args: ToolArgs, signal: AbortSignal | undefined) => Promise<unknown>;
   browser: (agent: unknown, args: ToolArgs, signal: AbortSignal | undefined) => Promise<unknown>;
@@ -1878,6 +1881,7 @@ function renderWithGate(
   args: ToolArgs | null = null,
   isBrowser: boolean = false,
   offloadCallId: string | null = null,
+  workspace?: string,
 ): { blocks: TextContentBlock[]; truncated: boolean; artifactRef?: string } {
   const valRec = asRecord(value);
   const isCoverage = Boolean(valRec && typeof valRec.operation === 'string' && COVERAGE_OPERATION_SET.has(valRec.operation));
@@ -1892,7 +1896,11 @@ function renderWithGate(
     || queryObj?.all === 'true'
     || payloadObj?.all === true
     || payloadObj?.all === 'true';
-  const wantFullRun = wantFull || queryObj?.include_passed === true || queryObj?.include_passed === 'true';
+  const hasCaseQuery = Boolean(typeof queryObj?.case === 'string' ? queryObj.case.trim() : queryObj?.case);
+  const wantFullRun = wantFull
+    || queryObj?.include_passed === true
+    || queryObj?.include_passed === 'true'
+    || hasCaseQuery;
   const isRunRead = Boolean(
     !isCoverage
     && !isBrowser
@@ -1956,7 +1964,11 @@ function renderWithGate(
   let projectedSource: unknown = value;
   if (wantFull && valRec && rawSerializedLen > FULL_SAFE_CAP_CHARS) {
     fullCapped = true;
-    artifactRef = offloadPluginTelemetryArtifact(offloadCallId ?? randomUUID(), value) ?? undefined;
+    artifactRef = offloadPluginTelemetryArtifact(
+      offloadCallId ?? randomUUID(),
+      value,
+      workspace ? { root: workspace } : undefined,
+    ) ?? undefined;
     const slimmed = isCoverage
       ? slimCoverageResult(value, budgetOrLimit, args)
       : (isBrowser ? slimPageView(value, args) : slimCompactEnvelope(value, budgetOrLimit, args, jsonBudget));
@@ -2107,6 +2119,7 @@ function beginCallSpan(tool: string, args: ToolArgs, agent: ToolAgent | undefine
   const budgetRec = asRecord(contextBudget(agent, store.ctx));
   const payloadRec = asRecord(args?.payload);
   return {
+    workspace: store.workspace,
     call_id: randomUUID(),
     started_at: new Date().toISOString(),
     started_perf: performance.now(),
@@ -2174,7 +2187,7 @@ function emitSpan(span: CallSpan, outputText: string, truncated: boolean, artifa
     failure_reason: span.failure_reason,
     truncated,
     ...(artifactRef ? { artifact_ref: artifactRef } : {}),
-  });
+  }, span.workspace ? { root: span.workspace } : undefined);
 }
 
 function setBoundedSpanMap(map: Map<string, CallSpan>, key: string, span: CallSpan): void {
@@ -2295,7 +2308,7 @@ function createTaskOutput(store: StatusStore) {
       operation: { type: 'string' }, identity: { type: 'object' } }, required: ['version', 'request_state', 'operation', 'identity'], additionalProperties: true },
     render: (args: ToolArgs | null, value: unknown): TextContentBlock[] => {
       const span = consumeSpanForRender(args, value, store);
-      const rendered = renderWithGate(value, lookupStepStatus(args, value, store), resolveRenderBudget(args, value, store), false, args, false, span?.call_id ?? null);
+      const rendered = renderWithGate(value, lookupStepStatus(args, value, store), resolveRenderBudget(args, value, store), false, args, false, span?.call_id ?? null, store.workspace);
       if (span) emitSpan(span, rendered.blocks.map((b) => b.text).join('\n'), rendered.truncated, rendered.artifactRef);
       return rendered.blocks;
     },
@@ -2327,6 +2340,7 @@ function createBrowserOutput(store: StatusStore) {
         args,
         true,
         span?.call_id ?? null,
+        store.workspace,
       );
       if (span) emitSpan(span, rendered.blocks.map((b) => b.text).join('\n'), rendered.truncated, rendered.artifactRef);
       return rendered.blocks;
@@ -2386,6 +2400,7 @@ function cancellationContent(exec: ToolExec, result: ToolResult, observed: unkno
 export function toolDefinitions(service: ToolService, ctx: Parameters<typeof contextBudget>[1] = null) {
   const observed = new WeakMap<object, unknown>();
   const statusStore: StatusStore = {
+    workspace: typeof service.workspace === 'string' && service.workspace.trim() ? service.workspace : undefined,
     ctx,
     lastAgent: null,
     budgets: new WeakMap<object, BudgetProfile>(),

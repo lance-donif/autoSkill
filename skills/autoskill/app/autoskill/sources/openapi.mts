@@ -279,6 +279,19 @@ function derefObject(root: UnknownRecord, obj: unknown): UnknownRecord | null {
   return obj;
 }
 
+function toFiniteNum(value: unknown): number | undefined {
+  if (
+    value === undefined
+    || value === null
+    || typeof value === 'boolean'
+    || (typeof value === 'string' && value.trim() === '')
+  ) {
+    return undefined;
+  }
+  const n = Number(value);
+  return Number.isFinite(n) ? n : undefined;
+}
+
 function buildConstraint(
   field: string,
   schema: UnknownRecord,
@@ -295,10 +308,14 @@ function buildConstraint(
   if (schema.format === 'email' || schema.format === 'date' || schema.format === 'uri') {
     record.type = schema.format;
   }
-  if (schema.minimum !== undefined) record.min = Number(schema.minimum);
-  if (schema.maximum !== undefined) record.max = Number(schema.maximum);
-  if (schema.minLength !== undefined) record.minlength = Number(schema.minLength);
-  if (schema.maxLength !== undefined) record.maxlength = Number(schema.maxLength);
+  const min = toFiniteNum(schema.minimum);
+  const max = toFiniteNum(schema.maximum);
+  const minLen = toFiniteNum(schema.minLength);
+  const maxLen = toFiniteNum(schema.maxLength);
+  if (min !== undefined) record.min = min;
+  if (max !== undefined) record.max = max;
+  if (minLen !== undefined) record.minlength = minLen;
+  if (maxLen !== undefined) record.maxlength = maxLen;
   if (schema.pattern !== undefined) record.pattern = String(schema.pattern);
   if (Array.isArray(schema.enum) && schema.enum.length > 0) record.enum = schema.enum;
   return record;

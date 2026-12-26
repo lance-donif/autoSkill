@@ -200,8 +200,12 @@ export function installNpmPackages(
     }
     const tarball = join(assets, 'npm', entry.file);
     const pkgPath = entry.package_path ?? '';
-    const dest = resolve(nodeModulesDir, '..', pkgPath);
-    if (!isInside(nodeModulesDir, dest)) {
+    const resolvedNodeModules = resolve(nodeModulesDir);
+    const dest = resolve(resolvedNodeModules, '..', pkgPath);
+    const sameAsRoot = process.platform === 'win32'
+      ? dest.toLowerCase() === resolvedNodeModules.toLowerCase()
+      : dest === resolvedNodeModules;
+    if (!isInside(resolvedNodeModules, dest) || sameAsRoot) {
       throw new Error(`Unsafe package destination: ${pkgPath}`);
     }
     extractTarGz(tarball, dest, { stripComponents: 1 });

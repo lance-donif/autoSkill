@@ -309,21 +309,33 @@ export function compilerSource(har: HarObject | null | undefined, evidence: Evid
   return { log };
 }
 
-function networkSources(evidence: EvidenceRecord): Record<string, Buffer> {
-  if (!evidence.source && !(evidence.entries?.length) && !evidence.events_path) return {};
+function networkSources(evidence: EvidenceRecord): { sources: Record<string, Buffer>; warnings: string[] } {
+  if (!evidence.source && !(evidence.entries?.length) && !evidence.events_path) return { sources: {}, warnings: [] };
   const sources: Record<string, Buffer> = { 'source.cdp.json': domain.canonicalBytes(evidence) };
+  const warnings: string[] = [];
   if (evidence.events_path && existsSync(evidence.events_path)) {
     const [keys, replies] = traffic.eventKeys((evidence.entries ?? []) as unknown as traffic.TrafficEntry[]);
     const lines = readFileSync(evidence.events_path, 'utf-8').split('\n').filter(Boolean);
     const filteredLines: string[] = [];
+    let malformedLines = 0;
     for (const line of lines) {
-      if (traffic.selectedEvent(JSON.parse(line), keys, replies)) {
+      let parsed: JsonRecord;
+      try {
+        parsed = JSON.parse(line) as JsonRecord;
+      } catch {
+        malformedLines += 1;
+        continue;
+      }
+      if (traffic.selectedEvent(parsed, keys, replies)) {
         filteredLines.push(`${line}\n`);
       }
     }
+    if (malformedLines > 0) {
+      warnings.push(`跳过 ${malformedLines} 行损坏的网络事件日志`);
+    }
     sources['source.cdp.jsonl'] = Buffer.from(filteredLines.join(''), 'utf-8');
   }
-  return sources;
+  return { sources, warnings };
 }
 
 export function capture(
@@ -360,6 +372,11 @@ export function capture(
     return { requests: 0, capture_scope: scope };
   }
   const requests = entriesList.map((entry, idx) => normalRequest(entry, idx + 1));
+  const { sources: attachments, warnings } = networkSources(evidence);
+  const existingWarnings = Array.isArray(observed.parse_warnings)
+    ? observed.parse_warnings.filter((w): w is string => typeof w === 'string' && Boolean(w))
+    : [];
+  const allWarnings = [...new Set([...existingWarnings, ...warnings])];
   const details = {
     kind: 'recording',
     session_id: rec.session_id ?? null,
@@ -370,9 +387,10 @@ export function capture(
       source: evidence.source ?? null,
       available: evidence.available ?? null,
       error: evidence.error ?? null,
+      ...(allWarnings.length ? { warnings: allWarnings } : {}),
     },
   };
-  const attachments = networkSources(evidence);
+  const captureScope = allWarnings.length ? { ...scope, parse_warnings: allWarnings } : scope;
   attachments['source.original.har'] = originalHar;
   if (observed.source || originalEntries.length) {
     const originalCdp: JsonRecord = {};
@@ -395,7 +413,7 @@ export function capture(
     domain.canonicalBytes(filteredHarObj),
     'source.har',
     details,
-    { attachments, primary, captureScope: scope },
+    { attachments, primary, captureScope },
   );
 }
 

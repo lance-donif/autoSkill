@@ -145,7 +145,7 @@ export class ProjectionCache {
       if (this.versions.has(key)) {
         lruTouch(this.versions, key, this.versions.get(key) ?? 0);
       } else {
-        lruTouch(this.versions, key, 0);
+        lruTouch(this.versions, key, this.generation);
         while (this.versions.size > MAX_VERSIONS) {
           const oldest = this.versions.keys().next().value;
           if (oldest === undefined) break;
@@ -186,7 +186,7 @@ export class ProjectionCache {
       if (name === null) {
         cacheable = false;
       } else if (!dependencies.has(name)) {
-        dependencies.set(name, this.versions.get(name) ?? 0);
+        dependencies.set(name, this.versions.get(name) ?? this.generation);
       }
     };
 

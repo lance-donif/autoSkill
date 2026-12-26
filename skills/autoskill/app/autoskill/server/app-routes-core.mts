@@ -80,7 +80,7 @@ function stripProjectSecretsValue(value: unknown): unknown {
   return out;
 }
 
-function validateSafeDeliveryDir(raw: unknown): string | null {
+export function validateSafeDeliveryDir(raw: unknown): string | null {
   if (raw === null || raw === undefined || raw === '') return null;
   if (typeof raw !== 'string' || raw.includes('\0')) {
     throw new HttpException(400, 'delivery_dir 无效');
@@ -380,6 +380,9 @@ export function registerProjectRoutes(app: RouteApp, state: DemoSiteStateLike): 
   });
 
   app.patch('/api/projects/{project_id}', { body: { required: true } }, ({ request, body }: BodyCtx) => {
+    if (isNonLocalCenterRequest(app, request)) {
+      throw new HttpException(403, 'Center 非本机请求禁止修改项目');
+    }
     const fields: JsonRecord = {};
     for (const key of [
       'name', 'category', 'base_url', 'environments', 'active_environment_id', 'active_account_id',
@@ -394,6 +397,9 @@ export function registerProjectRoutes(app: RouteApp, state: DemoSiteStateLike): 
   app.delete('/api/projects/{project_id}/session', {
     query: { environment_id: { type: 'str', default: null }, account_id: { type: 'str', default: null } },
   }, ({ request, environment_id: environmentId, account_id: accountId }: Pick<RouteQuery, 'request' | 'environment_id' | 'account_id'>) => {
+    if (isNonLocalCenterRequest(app, request)) {
+      throw new HttpException(403, 'Center 非本机请求禁止清除项目会话');
+    }
     const projectId = pathParam(request, 'project_id');
     projects.path(projectId);
     const info = projects.getProject(projectId) as {

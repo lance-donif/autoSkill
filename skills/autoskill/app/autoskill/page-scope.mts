@@ -501,6 +501,29 @@ function matchesStemWithDownstreamAction(entryFeature: string, candidateSegments
   return sawStem && sawDownstream;
 }
 
+function matchesEntityFeatureStem(entryFeature: string, candidateSegments: string[]): boolean {
+  if (!entryFeature) return false;
+  const featureLower = entryFeature.toLowerCase();
+  const stem = singularize(featureLower);
+  if (!stem || stem.length < 2) return false;
+  return candidateSegments.some((seg) => {
+    const lower = seg.toLowerCase();
+    return lower === featureLower
+      || lower === stem
+      || lower.startsWith(`${featureLower}-`)
+      || lower.startsWith(`${featureLower}_`)
+      || lower.startsWith(`${stem}-`)
+      || lower.startsWith(`${stem}_`);
+  });
+}
+
+function sharesParentNamespace(entrySegments: string[], candSegments: string[]): boolean {
+  if (entrySegments.length < 2 || candSegments.length < 2) return false;
+  const entryParent = entrySegments.slice(0, -1).join('/').toLowerCase();
+  const candPrefix = candSegments.slice(0, entrySegments.length - 1).join('/').toLowerCase();
+  return Boolean(entryParent && entryParent === candPrefix);
+}
+
 export function isVerticalSubRoute(entryUrlOrRoute: unknown, candidateUrlOrRoute: unknown): boolean {
   const entry = parseScopeUrl(entryUrlOrRoute);
   const cand = parseScopeUrl(candidateUrlOrRoute);
@@ -508,7 +531,6 @@ export function isVerticalSubRoute(entryUrlOrRoute: unknown, candidateUrlOrRoute
   if (entry.origin && cand.origin && entry.origin !== cand.origin) return false;
   if (entry.route === '/' || entry.route === '/index.html') {
     if (cand.route === '/' || cand.route === '/index.html') return true;
-    if (hasEntityDrilldownParam(cand.params)) return true;
     return cand.segments.length > 0
       && cand.segments.every((seg) => isDownstreamActionToken(seg) || ENTITY_ID_SEGMENT_RE.test(seg));
   }
@@ -521,20 +543,22 @@ export function isVerticalSubRoute(entryUrlOrRoute: unknown, candidateUrlOrRoute
     return true;
   }
 
-  // 2. Entity-linked drill-down query parameters such as ?id=... or ?appId=...
-  if (hasEntityDrilldownParam(cand.params)) return true;
+  // 2. Entity-linked drill-down query parameters such as ?id=... or ?appId=...,
+  //    gated on shared feature stem or parent namespace so unrelated modules do not leak in.
+  if (hasEntityDrilldownParam(cand.params) && (
+    matchesEntityFeatureStem(entry.featureSegment, cand.segments)
+    || sharesParentNamespace(entry.segments, cand.segments)
+  )) {
+    return true;
+  }
 
   // 3. Downstream vertical action routes sharing the feature stem or parent workspace namespace.
   if (matchesStemWithDownstreamAction(entry.featureSegment, cand.segments)) return true;
 
-  if (entry.segments.length >= 2 && cand.segments.length >= 2) {
-    const entryParent = entry.segments.slice(0, -1).join('/').toLowerCase();
-    const candPrefix = cand.segments.slice(0, entry.segments.length - 1).join('/').toLowerCase();
-    if (entryParent && entryParent === candPrefix) {
-      const tail = cand.segments.slice(entry.segments.length - 1);
-      if (tail.length > 0 && tail.every((seg) => isDownstreamActionToken(seg) || ENTITY_ID_SEGMENT_RE.test(seg))) {
-        return true;
-      }
+  if (sharesParentNamespace(entry.segments, cand.segments)) {
+    const tail = cand.segments.slice(entry.segments.length - 1);
+    if (tail.length > 0 && tail.every((seg) => isDownstreamActionToken(seg) || ENTITY_ID_SEGMENT_RE.test(seg))) {
+      return true;
     }
   }
 

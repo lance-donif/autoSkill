@@ -275,6 +275,25 @@ export function assertValidRawTarget(op: string, rawTarget: unknown): string {
 
 export function validateInteractiveActionArgs(args: string[]): void {
   const op = args[0] ?? '';
+  if (
+    op === 'inspect_dialog'
+    || op === 'inspect_dialogs'
+    || op === 'inspect_tab'
+    || op === 'inspect_tabs'
+    || op === 'inspect_menu'
+    || op === 'inspect_menus'
+  ) {
+    if (args.length > 2) {
+      throw new RecordError(
+        `${op} 命令最多接受一个目标选择器参数（收到 ${JSON.stringify(args.slice(1))}）`,
+        { code: 'validation_error' },
+      );
+    }
+    if (args.length === 2 && !(args[1] ?? '').trim()) {
+      throw new RecordError(`${op} 命令的可选选择器参数不能为空`, { code: 'validation_error' });
+    }
+    return;
+  }
   if (RAW_TARGETED_NO_VAL.has(op)) {
     if (args.length < 2) throw new RecordError(`${op} 命令需要目标选择器或 @编号`, { code: 'validation_error' });
     assertValidRawTarget(op, args[1]);

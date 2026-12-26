@@ -19,9 +19,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
-DEFAULT_REPO = Path(
-    "/working_dir/c_c5573025fc5f8376/artifacts/file_generation/ttl=63d/intermediate/autoSkill"
-)
+DEFAULT_REPO = Path(__file__).resolve().parent.parent
 NODE24_BIN = Path.home() / ".local" / "node24" / "bin"
 
 
@@ -908,7 +906,7 @@ def check_http_routes(repo: Path, docs: List[Path]) -> CheckResult:
 def resolve_node24() -> Tuple[Optional[str], Dict[str, str]]:
     env = os.environ.copy()
     if NODE24_BIN.is_dir():
-        env["PATH"] = f"{NODE24_BIN}:{env.get('PATH', '')}"
+        env["PATH"] = f"{NODE24_BIN}{os.pathsep}{env.get('PATH', '')}"
     node = shutil.which("node", path=env.get("PATH"))
     return node, env
 

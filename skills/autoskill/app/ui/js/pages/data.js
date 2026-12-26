@@ -289,11 +289,17 @@ function syncCard(sync, projects, status) {
     error.hidden = true;
     try {
       const receipt = await api('/sync/scan', { method: 'POST' });
-      if (receipt.status === 'ok') {
-        toast(`扫描完成：导入 ${receipt.imported} 个文件`);
+      if (receipt.directory !== null) {
+        const importedCount = Array.isArray(receipt.imported) ? receipt.imported.length : 0;
+        const deferredCount = Array.isArray(receipt.deferred) ? receipt.deferred.length : 0;
+        const errorCount = Array.isArray(receipt.errors) ? receipt.errors.length : 0;
+        const parts = [`导入 ${importedCount} 个文件`];
+        if (deferredCount) parts.push(`延后 ${deferredCount} 个`);
+        if (errorCount) parts.push(`失败 ${errorCount} 个`);
+        toast(`扫描完成：${parts.join('，')}`, { bad: errorCount > 0 });
         replace(state, syncState(await api('/sync')));
       } else {
-        error.textContent = receipt.hint || '请先填写并保存同步目录';
+        error.textContent = '请先填写并保存同步目录';
         error.hidden = false;
       }
     } catch (problem) { toast(problem.message, { bad: true }); }

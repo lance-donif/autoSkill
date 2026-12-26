@@ -1,4 +1,4 @@
-import { resolve } from 'node:path';
+import { isAbsolute, relative, resolve } from 'node:path';
 
 /**
  * Return true when `target` resolves to `root` itself or a descendant inside `root`.
@@ -6,9 +6,8 @@ import { resolve } from 'node:path';
 export function isInside(root: string, target: string): boolean {
   const base = resolve(root);
   const full = resolve(target);
-  return (
-    full === base ||
-    full.startsWith(base + (process.platform === 'win32' ? '\\' : '/')) ||
-    full.startsWith(base + '/')
-  );
+  const normBase = process.platform === 'win32' ? base.toLowerCase() : base;
+  const normFull = process.platform === 'win32' ? full.toLowerCase() : full;
+  const rel = relative(normBase, normFull);
+  return rel === '' || (rel !== '..' && !rel.startsWith('..\\') && !rel.startsWith('../') && !isAbsolute(rel));
 }

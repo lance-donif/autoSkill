@@ -248,7 +248,12 @@ export async function start(
           const prev = findReceipt(connection, scope, idempotencyKey);
           if (prev) {
             matchReceipt(prev, digest);
-            connection.prepare('DELETE FROM runs WHERE id = ?').run(prepared.id);
+            if (prepared.id !== prev.run_id) {
+              const del = connection.prepare("DELETE FROM runs WHERE id = ? AND status = 'Queued' AND claim_token = ''").run(prepared.id);
+              if (Number(del.changes) === 0) {
+                connection.prepare('UPDATE runs SET cancel = 1, delete_requested = 1 WHERE id = ?').run(prepared.id);
+              }
+            }
             const v = view(connection, prev);
             connection.exec('COMMIT');
             return v;
@@ -278,9 +283,14 @@ export async function start(
     // Ensure the orphaned queued run row is removed outside the rolled-back transaction.
     try {
       withConnection((connection) => {
-        connection.prepare(
-          'DELETE FROM runs WHERE id = ? AND NOT EXISTS (SELECT 1 FROM execution_requests WHERE run_id = ?)',
+        const del = connection.prepare(
+          "DELETE FROM runs WHERE id = ? AND status = 'Queued' AND claim_token = '' AND NOT EXISTS (SELECT 1 FROM execution_requests WHERE run_id = ?)",
         ).run(prepared.id, prepared.id);
+        if (Number(del.changes) === 0) {
+          connection.prepare(
+            'UPDATE runs SET cancel = 1, delete_requested = 1 WHERE id = ? AND NOT EXISTS (SELECT 1 FROM execution_requests WHERE run_id = ?)',
+          ).run(prepared.id, prepared.id);
+        }
       }, { root });
     } catch {
       // Preserve the original conflict/transaction error.

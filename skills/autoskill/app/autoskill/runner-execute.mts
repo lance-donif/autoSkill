@@ -403,6 +403,9 @@ export function isParallelizableUiCase(
     || Boolean(loginId)
     || Boolean(session.environment?.login_required)
   );
+  const authOverrideMode = caseObj.extensions?.auth_override?.mode;
+  if (authOverrideMode === 'account' || authOverrideMode === 'none') return false;
+  if (caseObj.extensions?.entry && typeof caseObj.extensions.entry === 'object') return false;
   if (needsAuth) {
     if (caseObj.risk !== 'read') return false;
     if (caseObj.extensions?.auth?.mode === 'override' || caseObj.extensions?.account_id) return false;
@@ -988,6 +991,21 @@ export async function spawn(
   if (!database.claimRun(runId, process.pid, parallelLimit(), token)) {
     return null;
   }
+  const rollbackClaimedSpawn = async (reasonText: string): Promise<void> => {
+    dbExecute(
+      "UPDATE runs SET status = CASE WHEN cancel = 1 THEN 'Cancelled' ELSE 'Blocked' END, "
+      + "reason = CASE WHEN cancel = 1 THEN '' ELSE ? END, finished_at = ?, claim_token = '', pid = NULL "
+      + "WHERE id = ? AND status = 'Running' AND claim_token = ?",
+      [reasonText, database.now(), runId, token],
+    );
+    const current = dbOne('SELECT * FROM runs WHERE id = ?', [runId]);
+    if (current && !current.delete_requested) {
+      await syncPlan(current, { planMod });
+      const taskReports = (taskReportsMod ?? await import('./task-reports.mts').catch(() => null)) as RunnerTaskReportsMod | null;
+      const forRunFn = taskReports?.forRun ?? taskReports?.for_run;
+      if (typeof forRunFn === 'function') forRunFn(runId);
+    }
+  };
   let child: ChildProcess;
   try {
     const baseOpts = {
@@ -1006,25 +1024,20 @@ export async function spawn(
         throw err;
       }
     }
+    child.on('error', (err) => {
+      runtimeLog.error('runner', 'run.child_error', { exc: asErrorLike(err), run_id: runId });
+    });
     child.unref();
   } catch (error) {
     runtimeLog.error('runner', 'run.spawn_failed', { exc: asErrorLike(error), run_id: runId });
-    dbExecute(
-      "UPDATE runs SET status = CASE WHEN cancel = 1 THEN 'Cancelled' ELSE 'Blocked' END, "
-      + "reason = CASE WHEN cancel = 1 THEN '' ELSE ? END, finished_at = ?, claim_token = '', pid = NULL "
-      + "WHERE id = ? AND status = 'Running' AND claim_token = ?",
-      [`无法启动运行进程：${asErrorLike(error).name || 'Error'}`, database.now(), runId, token],
-    );
-    const current = dbOne('SELECT * FROM runs WHERE id = ?', [runId]);
-    if (current && !current.delete_requested) {
-      await syncPlan(current, { planMod });
-      const taskReports = (taskReportsMod ?? await import('./task-reports.mts').catch(() => null)) as RunnerTaskReportsMod | null;
-      const forRunFn = taskReports?.forRun ?? taskReports?.for_run;
-      if (typeof forRunFn === 'function') forRunFn(runId);
-    }
+    await rollbackClaimedSpawn(`无法启动运行进程：${asErrorLike(error).name || 'Error'}`);
     return null;
   }
-  if (typeof child.pid !== 'number') return null;
+  if (typeof child.pid !== 'number') {
+    runtimeLog.error('runner', 'run.spawn_failed', { exc: new Error('spawn returned without pid'), run_id: runId });
+    await rollbackClaimedSpawn('无法启动运行进程：未分配进程号');
+    return null;
+  }
   children.set(child.pid, child);
   const owner = runtimeIdentity.current(child.pid) as JsonRecord;
   const ownerJson = `{${Object.entries(owner).map(([k, v]) => `${JSON.stringify(k)}: ${JSON.stringify(v)}`).join(', ')}}`;

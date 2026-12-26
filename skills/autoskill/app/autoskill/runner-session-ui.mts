@@ -48,20 +48,24 @@ export const dismissPostLoginModals = ui.dismissPostLoginModals as unknown as (
   options: { skipFlow?: UiAutomation | RunnerAutomation | null },
 ) => Promise<void>;
 
+export type ExtractUiVariablesResult =
+  | { ok: true; values: JsonRecord }
+  | { ok: false; outcome: RunnerOutcome };
+
 export async function extractUiVariables(
   driver: RunnerDriver | null,
   caseObj: RunnerCase,
-): Promise<JsonRecord | RunnerOutcome> {
+): Promise<ExtractUiVariablesResult> {
   const values: JsonRecord = Object.create(null) as JsonRecord;
   for (const [name, selector] of Object.entries(caseObj.extensions?.extract ?? {})) {
-    if (!driver) return blocked('浏览器未启动', 'environment');
+    if (!driver) return { ok: false, outcome: blocked('浏览器未启动', 'environment') };
     const loc = { by: 'css', value: ui._require_resolved(ir.expand(selector)) };
-    if (await driver.count(loc) !== 1) return blocked('提取目标不唯一或不存在：' + name, 'missing_variable');
+    if (await driver.count(loc) !== 1) return { ok: false, outcome: blocked('提取目标不唯一或不存在：' + name, 'missing_variable') };
     const value = textOrEmpty(await driver.read(loc, 'text')).trim();
-    if (!value) return blocked('页面没有返回：' + name, 'missing_variable');
+    if (!value) return { ok: false, outcome: blocked('页面没有返回：' + name, 'missing_variable') };
     values[name] = value;
   }
-  return values;
+  return { ok: true, values };
 }
 
 export async function hasVisibleLoginInput(
@@ -242,6 +246,19 @@ export async function verifyCommittedUiWrite(
     const rows = [];
     for (const step of automation.assertions ?? []) {
       rows.push(await checkUiStep(driver as unknown as UiDriver, step, Number(host.config.timeout_seconds ?? 10)));
+    }
+    if (rows.length === 0) {
+      return {
+        status: 'Blocked',
+        category: 'unverified',
+        reason: '重登恢复后缺少可独立校验的断言，未重复提交已成功写操作',
+        actual: '重登后缺少断言，无法确认已提交写操作结果',
+        steps: [{ index: 0, text: `打开 ${String(targetUrl ?? '')}`, status: 'done', ms: 0 }],
+        assertions: rows,
+        duration_ms: 0,
+        relogin: true,
+        write_deduplicated: true,
+      };
     }
     const passed = rows.every((r) => Boolean(asRecord(r).passed));
     return {

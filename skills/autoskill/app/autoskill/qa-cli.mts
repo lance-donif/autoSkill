@@ -211,13 +211,30 @@ export function batch(steps: unknown[], { includeSnapshot = false, delta = false
   const cur = session.current(false) as Record<string, unknown> | null;
   if (cur && !cur.as_login && Array.isArray(steps)) {
     const designHash = typeof cur.design_hash === 'string' ? cur.design_hash : '';
-    const planCase = typeof cur.plan_case === 'string' ? cur.plan_case : '';
-    const mode = typeof cur.mode === 'string' ? cur.mode : '';
+    const planCase = typeof cur.plan_case === 'string'
+      ? cur.plan_case
+      : (typeof cur.plan_case_id === 'string'
+        ? cur.plan_case_id
+        : (typeof cur.planned_case === 'string' ? cur.planned_case : ''));
+    const mode = cur.explore ? 'explore' : (typeof cur.mode === 'string' ? cur.mode : '');
+    const planAtStart = cur.plan_at_start && typeof cur.plan_at_start === 'object'
+      ? (cur.plan_at_start as Record<string, unknown>)
+      : null;
+    const boundSnapshotFrozen = Boolean(
+      designHash
+      && planCase
+      && typeof planAtStart?.design_hash === 'string'
+      && planAtStart.design_hash.trim(),
+    );
+    const phase = typeof cur.phase === 'string' ? cur.phase : undefined;
+    const frozen = cur.frozen === true || boundSnapshotFrozen;
     for (const step of steps) {
       const op = extractBatchStepOp(step);
       if (!op) continue;
       const decision = assertWorkflowGate(op, {
         mode,
+        phase,
+        frozen,
         design_hash: designHash || null,
         case_id: planCase || null,
         is_login: Boolean(cur.as_login),

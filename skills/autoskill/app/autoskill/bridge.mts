@@ -397,6 +397,13 @@ function executeChild(
     } catch (error: unknown) {
       cleanupFds();
       clearTimeout(timer);
+      for (const file of [outPath, errPath, inPath]) {
+        try {
+          unlinkSync(file);
+        } catch {
+          // Ignore unlink errors.
+        }
+      }
       const exc = error instanceof Error ? error : new Error(String(error));
       runtimeLog.error('bridge', 'bridge.failed', { exc, ms: runtimeLog.elapsedMs(started) });
       resolvePromise({
