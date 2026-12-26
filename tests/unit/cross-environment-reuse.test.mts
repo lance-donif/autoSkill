@@ -13,6 +13,7 @@ import * as platformAccounts from '../../skills/autoskill/app/autoskill/platform
 import * as projects from '../../skills/autoskill/app/autoskill/projects.mts';
 import * as ir from '../../skills/autoskill/app/autoskill/replay/ir.mts';
 import * as runner from '../../skills/autoskill/app/autoskill/runner.mts';
+import * as taskReportData from '../../skills/autoskill/app/autoskill/task-report-data.mts';
 import { withTempWorkspace } from '../support/tear-runner.mts';
 
 const HAS_CHROME = Boolean(chrome());
@@ -417,6 +418,176 @@ void describe('Cross-environment zero-rerecord URL, assertion, and login credent
       });
     } finally {
       await Promise.all([devSrv.close(), simSrv.close()]);
+      if (prevHeaded === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_HEADED');
+      else {
+        process.env.AUTOSKILL_HEADED = prevHeaded;
+      }
+      if (prevBrowser === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_BROWSER');
+      else {
+        process.env.AUTOSKILL_BROWSER = prevBrowser;
+      }
+    }
+  });
+
+  void it('replays the exact same recorded case unmodified across same-origin subpath envs (/app-a/, /app-b, /app-c/index.html) with 0 hits on /app-a/', { skip: !HAS_CHROME }, async () => {
+    const prevHeaded = process.env.AUTOSKILL_HEADED;
+    const prevBrowser = process.env.AUTOSKILL_BROWSER;
+    process.env.AUTOSKILL_HEADED = '0';
+    process.env.AUTOSKILL_BROWSER = 'system';
+
+    const hits = { appA: 0, appB: 0, appC: 0, unexpected: [] as string[] };
+    const renderTodoApp = (tag: string, expectedPathname: string): string => `<!doctype html><html><head><title>${tag} App</title></head><body>
+      <div data-testid="app-tag">${tag}</div>
+      <div data-testid="route-state">all</div>
+      <input data-testid="new-item" placeholder="输入待办" />
+      <button data-testid="add-btn" type="button">添加</button>
+      <a data-testid="filter-active" href="#/active">进行中</a>
+      <ul data-testid="item-list"></ul>
+      <script>
+        if (location.pathname !== ${JSON.stringify(expectedPathname)}) {
+          document.body.innerHTML = '<div data-testid="app-tag">WRONG-PATH:' + location.pathname + '</div>';
+        }
+        const updateHash = () => {
+          document.querySelector('[data-testid="route-state"]').textContent = location.hash || '#/all';
+        };
+        window.addEventListener('hashchange', updateHash);
+        updateHash();
+        document.querySelector('[data-testid="add-btn"]').addEventListener('click', () => {
+          const val = document.querySelector('[data-testid="new-item"]').value;
+          const li = document.createElement('li');
+          li.textContent = '${tag}:' + val;
+          document.querySelector('[data-testid="item-list"]').appendChild(li);
+        });
+      </script>
+    </body></html>`;
+
+    const { port, url: origin, close } = await startHttpServer((req, res) => {
+      const parsed = new URL(req.url || '/', 'http://127.0.0.1');
+      if (parsed.pathname === '/app-a/' || parsed.pathname.startsWith('/app-a/')) {
+        hits.appA += 1;
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(renderTodoApp('APP-A', '/app-a/'));
+        return;
+      }
+      if (parsed.pathname === '/app-b') {
+        hits.appB += 1;
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(renderTodoApp('APP-B', '/app-b'));
+        return;
+      }
+      if (parsed.pathname === '/app-c/index.html') {
+        hits.appC += 1;
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(renderTodoApp('APP-C', '/app-c/index.html'));
+        return;
+      }
+      if (parsed.pathname === '/favicon.ico') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      hits.unexpected.push(parsed.pathname);
+      res.writeHead(404);
+      res.end('Not Found: ' + parsed.pathname);
+    });
+
+    try {
+      await withTempWorkspace(async (root) => {
+        const prevSheet = process.env.AUTOSKILL_CASE_SKILL;
+        process.env.AUTOSKILL_CASE_SKILL = join(root, 'case-sheet');
+        try {
+          const authority = `127.0.0.1:${port}`;
+          const recordedCase = {
+            ...builder.ui_case(
+              'TC-UI-SUBPATH-001',
+              '同源子路径免重录添加待办并切换筛选',
+              {
+                start_url: `${origin}/app-a/`,
+                timeout_seconds: 12,
+                actions: [
+                  { action: 'fill', locators: [{ by: 'testid', value: 'new-item' }], value: '子路径测试项' },
+                  { action: 'click', locators: [{ by: 'testid', value: 'add-btn' }] },
+                  { action: 'click', locators: [{ by: 'testid', value: 'filter-active' }] },
+                ],
+                assertions: [
+                  { assertion: 'url_contains', expected: `${authority}/app-a/#/active`, oracle: { source: 'explicit' } },
+                  { assertion: 'contains', locators: [{ by: 'testid', value: 'item-list' }], expected: '子路径测试项', oracle: { source: 'explicit' } },
+                  { assertion: 'contains', locators: [{ by: 'testid', value: 'route-state' }], expected: '#/active', oracle: { source: 'explicit' } },
+                ],
+              },
+              { module: '待办', risk: 'read' },
+            ),
+            requirement_ids: ['REQ-SUBPATH-01'],
+          };
+
+          await paths.withWorkspace(root, async () => {
+            db.init(root);
+            projects.createProject('子路径同源套件', `${origin}/app-a/`, 'SPA', 'subpath-suite', root);
+            // Leave default env origin-only to also verify metadata.start_url subpath rebasing!
+            projects.updateProject('subpath-suite', {
+              environments: [
+                { id: 'default', name: '默认环境', base_url: origin, is_default: true },
+                { id: 'app-a', name: 'App A', base_url: `${origin}/app-a/` },
+                { id: 'app-b', name: 'App B (no slash)', base_url: `${origin}/app-b` },
+                { id: 'app-c', name: 'App C (file)', base_url: `${origin}/app-c/index.html` },
+              ],
+            }, root);
+            projects.saveCases('subpath-suite', [recordedCase], {
+              requirementRecords: [{ id: 'REQ-SUBPATH-01', module: '待办', title: '子路径复用', source: 'spec' }],
+              root,
+            });
+
+            // Replay on app-b (no trailing slash) and app-c (index.html file base) — NEVER touch app-a!
+            for (const envId of ['app-b', 'app-c']) {
+              const [queued] = await queueFlow('subpath-suite', ['TC-UI-SUBPATH-001'], 'playwright', {
+                mode: 'ui',
+                headed: false,
+                environmentId: envId,
+              });
+              assert.ok(queued);
+              await runner.execute(queued.id, false);
+              const runRow = db.one('SELECT * FROM runs WHERE id = ?', [queued.id], root);
+              assert.ok(runRow);
+              const results = db.rows('SELECT * FROM results WHERE run_id = ? ORDER BY id ASC', [queued.id], root);
+              assert.equal(runRow.status, 'Pass', `env=${envId} expected Pass, got ${runRow.status}: ${JSON.stringify(results)}`);
+              for (const row of results) {
+                assert.equal(row.status, 'Pass', `env=${envId} failed: ${row.reason}`);
+                assert.equal(executionInputs.resultEvidence(runRow, row, null, { root }), true);
+              }
+              const expectedBase = envId === 'app-b' ? `${origin}/app-b` : `${origin}/app-c/index.html`;
+              const snapshot = taskReportData.runSnapshot(runRow as unknown as Parameters<typeof taskReportData.runSnapshot>[0], { root });
+              assert.ok(
+                snapshot.environment?.includes(`被测地址：${expectedBase}`),
+                `expected run snapshot environment to show active env base_url ${expectedBase}, got ${JSON.stringify(snapshot.environment)}`,
+              );
+            }
+
+            assert.equal(hits.appA, 0, 'replaying on app-b and app-c must NEVER hit /app-a/');
+            assert.ok(hits.appB > 0, 'app-b must be hit directly without trailing slash');
+            assert.ok(hits.appC > 0, 'app-c/index.html must be hit directly');
+            assert.deepEqual(hits.unexpected, [], `unexpected 404 paths: ${hits.unexpected.join(', ')}`);
+
+            // Also verify app-a itself still runs cleanly on the exact same recorded case.
+            const [queuedA] = await queueFlow('subpath-suite', ['TC-UI-SUBPATH-001'], 'playwright', {
+              mode: 'ui',
+              headed: false,
+              environmentId: 'app-a',
+            });
+            assert.ok(queuedA);
+            await runner.execute(queuedA.id, false);
+            const runRowA = db.one('SELECT * FROM runs WHERE id = ?', [queuedA.id], root);
+            assert.equal(runRowA?.status, 'Pass');
+            assert.ok(hits.appA > 0);
+          });
+        } finally {
+          if (prevSheet === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_CASE_SKILL');
+          else {
+            process.env.AUTOSKILL_CASE_SKILL = prevSheet;
+          }
+        }
+      });
+    } finally {
+      await close();
       if (prevHeaded === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_HEADED');
       else {
         process.env.AUTOSKILL_HEADED = prevHeaded;

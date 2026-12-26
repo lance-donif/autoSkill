@@ -393,7 +393,7 @@ export function projectSettingsTabs(project, { runtime, credentials, sessionNode
           const opt = envBar.querySelector(`option[value="${CSS.escape(env.id)}"]`);
           if (opt) opt.textContent = (env.name || env.id) + (env.is_default ? '（默认）' : '');
         } });
-      const baseInput = h('input', { class: 'input mono', id: 'ps-env-base-' + env.id, value: env.base_url, placeholder: 'https://...', 'aria-label': '环境地址', autocomplete: 'off',
+      const baseInput = h('input', { class: 'input mono', id: 'ps-env-base-' + env.id, value: env.base_url, placeholder: 'https://example.com 或 https://example.com/subpath/', 'aria-label': '环境地址', autocomplete: 'off',
         onInput: () => { env.base_url = baseInput.value.trim(); } });
       const isActive = h('input', { class: 'check', type: 'checkbox', id: 'ps-env-active-' + env.id, checked: activeEnvId === env.id,
         onChange: () => { activeEnvId = isActive.checked ? env.id : ''; } });

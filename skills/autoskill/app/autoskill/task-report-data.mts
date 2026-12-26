@@ -1259,12 +1259,13 @@ export function runSnapshot(run: RunRow, { root = workspace() }: { root?: string
   const [cases, sources, notes] = replaySnapshotCases(run, results, root);
   const projectInfo = readProjectInfo(run.project_id, root);
   const execEnv: Record<string, unknown> = { ...sources.execution_environment };
+  const activeEnvBaseUrl = typeof execEnv.base_url === 'string' ? execEnv.base_url.trim() : '';
   const caseStartUrl = cases
     .map((item) => item.definition?.extensions?.automation?.start_url)
     .find((url): url is string => typeof url === 'string' && /^https?:\/\//i.test(url.trim()));
-  const targetUrl = formatTargetUrl(
+  const targetUrl = activeEnvBaseUrl || formatTargetUrl(
     caseStartUrl || sources.start_url || projectInfo.start_url,
-    String(execEnv.base_url || projectInfo.base_url || ''),
+    String(projectInfo.base_url || ''),
     run.project_id,
   );
   if (targetUrl) execEnv.base_url = targetUrl;

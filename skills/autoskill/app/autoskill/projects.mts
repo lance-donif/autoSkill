@@ -6,7 +6,7 @@ import { dependsOn, validatePostconditionClosure } from './case-graph.mts';
 import * as catalog from './catalog.mts';
 import * as store from './core/store.mts';
 import { databasePath, now, storage, transaction } from './database.mts';
-import { accountOf, environmentList, environmentOf, environmentView, originAddress, updateEnvironmentSelection, withEnvironment } from './environments.mts';
+import { accountOf, baseAddress, environmentList, environmentOf, environmentView, originAddress, updateEnvironmentSelection, withEnvironment } from './environments.mts';
 import { canonicalPath, hexId, isDirectory, isFile, isInside, isRecord, sha256, stableJson } from './files.mts';
 import { withNamedLock } from './locking.mts';
 import { normalizePageGuards } from './page-guards.mts';
@@ -91,6 +91,25 @@ interface CaseSaveOptions {
 
 function asRecord(value: unknown): value is JsonRecord {
   return isRecord(value);
+}
+
+function toOriginOnly(value: unknown): string {
+  if (typeof value !== 'string' || !value.trim()) return '';
+  try {
+    const origin = origin_of(value.trim());
+    return origin && !origin.endsWith('://') ? origin : '';
+  } catch {
+    return '';
+  }
+}
+
+function safeBaseAddress(value: unknown): string {
+  if (typeof value !== 'string' || !value.trim()) return '';
+  try {
+    return baseAddress(value.trim());
+  } catch {
+    return '';
+  }
 }
 
 function asStringArray(value: unknown): string[] {
@@ -317,7 +336,9 @@ function buildProjectView(
     start_url: metadata.start_url || config.base_url || '', allowed_origins: config.allowed_origins ?? [], environments: views,
     active_environment_id: config.active_environment_id || environment?.id || '', active_account_id: account?.id || '',
     environment, account, timeout_seconds: config.timeout_seconds ?? 20, page_load_seconds: config.page_load_seconds ?? 90,
-    ignore_https_errors: ignore_https_errors(withEnvironment(config, selected as unknown as Parameters<typeof withEnvironment>[1])), cases: caseCounts,
+    ignore_https_errors: ignore_https_errors(withEnvironment(config, selected as unknown as Parameters<typeof withEnvironment>[1], {
+      recordedStartUrl: typeof metadata.start_url === 'string' ? metadata.start_url : '',
+    })), cases: caseCounts,
     page_guards: Array.isArray(config.page_guards) ? structuredClone(config.page_guards) : [],
     login: { ui_case: auth.ui_case ?? null, api_case: auth.api_case ?? null }, missing_secrets: missing };
 }
@@ -452,14 +473,14 @@ function updateAddress(config: JsonRecord, fields: UpdateProjectFields, connecti
       }
     }
     config.allowed_origins = origin
-      ? [...new Set([origin, ...asStringArray(config.recorded_origins), ...asStringArray(config.allowed_origins)].filter(Boolean))].sort()
+      ? [...new Set([origin, ...asStringArray(config.recorded_origins).map(toOriginOnly), ...asStringArray(config.allowed_origins).map(toOriginOnly)].filter(Boolean))].sort()
       : [];
   }
   if (fields.allowed_origins != null) {
     const origins = asStringArray(fields.allowed_origins).map((value) => originAddress(value, '「' + value + '」'));
     config.allowed_origins = [...new Set([
-      typeof config.base_url === 'string' ? config.base_url : '',
-      ...asStringArray(config.recorded_origins),
+      toOriginOnly(config.base_url),
+      ...asStringArray(config.recorded_origins).map(toOriginOnly),
       ...origins,
     ].filter(Boolean))].sort();
   }
@@ -497,9 +518,16 @@ export function updateProject(id: string, fields: UpdateProjectFields, root: str
         if (fields[key] != null) documents.metadata[key] = String(fields[key]).trim();
       }
       if (!documents.metadata.name) throw new Error('请填写项目名称');
+      const priorStartUrl = typeof documents.metadata.start_url === 'string' ? documents.metadata.start_url : '';
       updateAddress(documents.config, fields, connection, id);
       if (fields.base_url != null) documents.metadata.start_url = String(fields.base_url).trim();
       updateEnvironmentSelection(documents.config, fields, root);
+      if (fields.environments != null || fields.base_url != null) {
+        const priorStartBase = safeBaseAddress(priorStartUrl);
+        if (priorStartBase) {
+          documents.config.recorded_origins = [...new Set([...asStringArray(documents.config.recorded_origins), priorStartBase].filter(Boolean))];
+        }
+      }
       updateTimeouts(documents.config, fields);
       if (fields.page_guards !== undefined) {
         if (fields.page_guards === null) Reflect.deleteProperty(documents.config, 'page_guards');

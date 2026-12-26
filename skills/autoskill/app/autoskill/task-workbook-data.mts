@@ -19,7 +19,7 @@ export const CONCLUSION_LABELS: Record<string, string> = Object.freeze({
 export const NUMBERED = /^(\d+)\.\s+(.+)$/;
 export const CHAPTER = /^\s*(?:第[一二三四五六七八九十百\d]+[章节]\s*|\d+(?:\.\d+)*(?:[、.)）]\s*|\s+))/;
 export const PENDING_FUNCTION = '【待确认：功能项】';
-export const PLACEHOLDER_QUALITY_RE = /(?:待确认|待补充|\bTBD\b|\bTODO\b)/i;
+export const PLACEHOLDER_QUALITY_RE = /(?:待确认|待补充|\bTBD\b|\bTODO\b)/;
 export const PRIORITY_LABELS: Record<string, string> = Object.freeze({ P0: 'P0（高）', P1: 'P1（中）', P2: 'P2（低）' });
 
 export interface WorkbookDataFragment {

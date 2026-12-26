@@ -33,6 +33,47 @@ const ENV_ID = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const EXTENDED = ['login_required', 'auth_mode', 'platform_id', 'platform_name', 'entry', 'account_ids', 'default_account_id'];
 const ENTRY_MODES = ['direct', 'redirect', 'nav'];
 
+function toOriginOnly(value: unknown): string {
+  if (typeof value !== 'string' || !value.trim()) return '';
+  try {
+    const origin = origin_of(value.trim());
+    return origin && !origin.endsWith('://') ? origin : '';
+  } catch {
+    return '';
+  }
+}
+
+export function baseAddress(value: string | null | undefined, label = '目标地址'): string {
+  const url = (value || '').trim();
+  if (!/^https?:\/\//i.test(url)) throw new Error(label + '需要是完整网址，例如 https://app.example.test');
+  const authMatch = /^https?:\/\/([^/?#]*)/i.exec(url);
+  const rawAuthority = authMatch?.[1] ?? '';
+  if (!rawAuthority || rawAuthority.includes('@')) {
+    throw new Error(label + '格式无效或含内嵌凭据');
+  }
+  const hostPort = rawAuthority.startsWith('[')
+    ? rawAuthority.slice(rawAuthority.indexOf(']') + 1)
+    : rawAuthority.slice(rawAuthority.indexOf(':') === -1 ? rawAuthority.length : rawAuthority.indexOf(':'));
+  if (hostPort.startsWith(':')) {
+    const rawPort = hostPort.slice(1);
+    if (!rawPort || !/^\d+$/.test(rawPort) || Number(rawPort) < 1 || Number(rawPort) > 65535) {
+      throw new Error(label + '端口无效');
+    }
+  }
+  check_origin(url);
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch (error) {
+    throw new Error(label + '格式无效', { cause: error });
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname || parsed.username || parsed.password) {
+    throw new Error(label + '格式无效或含内嵌凭据');
+  }
+  const path = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : '';
+  return `${parsed.origin}${path}`;
+}
+
 export function originAddress(value: string | null | undefined, label = '目标地址'): string {
   const url = (value || '').trim();
   if (!/^https?:\/\//.test(url)) throw new Error(label + '需要是完整网址，例如 https://app.example.test');
@@ -95,7 +136,7 @@ function normalize(item: unknown, number: number): EnvironmentRecord {
   if (!name) throw new Error('第 ' + number + ' 个环境需要填写名称');
   const url = String(item.base_url || '').trim();
   const where = '环境「' + name + '」';
-  return { id, name, base_url: url ? originAddress(url, where + '的地址') : '',
+  return { id, name, base_url: url ? baseAddress(url, where + '的地址') : '',
     variables: cleanVariables(item.variables, '环境') as Rec, is_default: Boolean(item.is_default),
     ...(EXTENDED.some((key) => Object.hasOwn(item, key)) ? extended(item, where) : {}),
     ...(Object.hasOwn(item, 'page_guards')
@@ -172,12 +213,25 @@ export function environmentView(
     accounts: resolveAccounts(ids, { includePassword, includeShared, platformName: label, environmentName: environment.name, root }) };
 }
 
-export function withEnvironment(config: ProjectConfigLike, environment: EnvironmentRecord | null | undefined): Rec {
+export function withEnvironment(
+  config: ProjectConfigLike,
+  environment: EnvironmentRecord | null | undefined,
+  { recordedStartUrl = '' }: { recordedStartUrl?: string } = {},
+): Rec {
   const omitted = new Set(['environments', 'active_environment_id', 'active_account_id']);
   const selected = structuredClone(Object.fromEntries(Object.entries(config).filter(([key]) => !omitted.has(key)))) as Rec;
   const envOrigins = environmentList(config).map((item) => item.base_url).filter(Boolean);
+  let startUrlBase = '';
+  if (recordedStartUrl && typeof recordedStartUrl === 'string' && recordedStartUrl.trim()) {
+    try {
+      startUrlBase = baseAddress(recordedStartUrl);
+    } catch {
+      startUrlBase = '';
+    }
+  }
   const recordedOrigins = [...new Set([
     config.base_url,
+    startUrlBase,
     ...(Array.isArray(config.recorded_origins) ? config.recorded_origins : []),
     ...envOrigins,
   ].filter(Boolean))];
@@ -186,9 +240,9 @@ export function withEnvironment(config: ProjectConfigLike, environment: Environm
     if (recordedOrigins.length) {
       selected.recorded_origins = recordedOrigins;
       selected.allowed_origins = [...new Set([
-        selected.base_url,
-        ...existingAllowed,
-        ...recordedOrigins,
+        toOriginOnly(selected.base_url),
+        ...existingAllowed.map(toOriginOnly),
+        ...recordedOrigins.map(toOriginOnly),
       ].filter(Boolean))].sort();
     }
     return selected;
@@ -196,9 +250,9 @@ export function withEnvironment(config: ProjectConfigLike, environment: Environm
   selected.base_url = environment.base_url || selected.base_url || '';
   selected.recorded_origins = recordedOrigins;
   selected.allowed_origins = [...new Set([
-    selected.base_url,
-    ...existingAllowed,
-    ...recordedOrigins,
+    toOriginOnly(selected.base_url),
+    ...existingAllowed.map(toOriginOnly),
+    ...recordedOrigins.map(toOriginOnly),
   ].filter(Boolean))].sort();
   const envPayload: Rec = {
     id: environment.id,

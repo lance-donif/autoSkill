@@ -1055,20 +1055,160 @@ function joinRelative(baseUrl: string, relativeUrl: string): string {
 }
 
 const WINDOWS_DRIVE_URL = /^#?[A-Za-z]:[\\/]/;
+const WEB_DOC_EXT_RE = /\.(?:html|htm|xhtml|php|jsp|asp|aspx)$/i;
 
-function normalizeRebaseAuthorities(rebase: unknown): Set<string> {
+interface BasePrefixInfo {
+  scheme: string;
+  authority: string;
+  pathPrefix: string;
+  hasTrailingSlash: boolean;
+  isFilePath: boolean;
+  baseDir: string;
+}
+
+function splitBasePrefix(url: string): BasePrefixInfo {
+  const parts = splitUrl(url.trim());
+  const rawPath = parts.path || '';
+  if (!parts.scheme && !parts.authority && rawPath && !rawPath.includes('/')) {
+    return { scheme: '', authority: rawPath.toLowerCase(), pathPrefix: '', hasTrailingSlash: false, isFilePath: false, baseDir: '' };
+  }
+  const authority = parts.authority.toLowerCase();
+  const hasTrailingSlash = rawPath.endsWith('/') && rawPath !== '/';
+  const stripped = rawPath.replace(/\/+$/, '');
+  const pathPrefix = stripped && stripped !== '/' ? (stripped.startsWith('/') ? stripped : '/' + stripped) : '';
+  const lastSeg = pathPrefix ? pathPrefix.slice(pathPrefix.lastIndexOf('/') + 1) : '';
+  const isFilePath = !hasTrailingSlash && Boolean(lastSeg) && WEB_DOC_EXT_RE.test(lastSeg);
+  const baseDir = isFilePath ? pathPrefix.slice(0, pathPrefix.lastIndexOf('/')) : pathPrefix;
+  return { scheme: parts.scheme, authority, pathPrefix, hasTrailingSlash, isFilePath, baseDir };
+}
+
+function matchesPrefixBoundary(path: string, prefix: string): { matched: boolean; remainder: string } {
+  const normPath = path || '/';
+  if (!prefix) return { matched: true, remainder: normPath };
+  if (normPath === prefix) return { matched: true, remainder: '' };
+  if (normPath.startsWith(prefix + '/')) return { matched: true, remainder: normPath.slice(prefix.length) };
+  return { matched: false, remainder: '' };
+}
+
+function rebasePathPrefix(path: string, fromPrefix: string, toBase: BasePrefixInfo): string | null {
+  const { matched, remainder } = matchesPrefixBoundary(path, fromPrefix);
+  if (!matched) return null;
+  if (remainder === '' || remainder === '/') {
+    if (toBase.isFilePath) return toBase.pathPrefix;
+    if (!toBase.pathPrefix) return '/';
+    return toBase.hasTrailingSlash ? `${toBase.pathPrefix}/` : toBase.pathPrefix;
+  }
+  const targetDir = toBase.isFilePath ? toBase.baseDir : toBase.pathPrefix;
+  return `${targetDir}${remainder}`;
+}
+
+function joinBaseRelative(baseUrl: string, relativeUrl: string): string {
+  if (!relativeUrl) return baseUrl;
+  const parts = splitUrl(relativeUrl);
+  if (parts.authority) return joinRelative(baseUrl, relativeUrl);
+  const base = splitBasePrefix(baseUrl);
+  if (!base.pathPrefix) {
+    return joinRelative(baseUrl.replace(/\/+$/, '') + '/', relativeUrl.replace(/^\/+/, ''));
+  }
+  const targetOrigin = `${base.scheme}://${base.authority}`;
+  if (!parts.path || parts.path === '/') {
+    if (base.isFilePath || !base.hasTrailingSlash) {
+      return assembleUrl({
+        scheme: base.scheme,
+        authority: base.authority,
+        path: base.pathPrefix,
+        query: parts.query,
+        fragment: parts.fragment,
+      });
+    }
+    return joinRelative(`${targetOrigin}${base.pathPrefix}/`, relativeUrl.replace(/^\/+/, ''));
+  }
+  const resolveDir = base.isFilePath ? base.baseDir : base.pathPrefix;
+  return joinRelative(`${targetOrigin}${resolveDir}/`, relativeUrl.replace(/^\/+/, ''));
+}
+
+function normalizeRebaseEntries(rebase: unknown): BasePrefixInfo[] {
   const list = Array.isArray(rebase) ? rebase : (rebase ? [rebase] : []);
-  const authorities = new Set<string>();
+  const seen = new Set<string>();
+  const entries: BasePrefixInfo[] = [];
   for (const item of list) {
     if (typeof item !== 'string' || !item.trim()) continue;
-    const rec = splitUrl(item.trim());
-    if (WEB_SCHEMES.includes(rec.scheme) && rec.authority) {
-      authorities.add(rec.authority.toLowerCase());
-    } else if (!rec.scheme && !rec.authority && rec.path && !rec.path.includes('/')) {
-      authorities.add(rec.path.toLowerCase());
+    const trimmed = item.trim();
+    const rec = splitUrl(trimmed);
+    const isWeb = WEB_SCHEMES.includes(rec.scheme) && Boolean(rec.authority);
+    const isBareAuth = !rec.scheme && !rec.authority && Boolean(rec.path) && !rec.path.includes('/');
+    if (!isWeb && !isBareAuth) continue;
+    const info = splitBasePrefix(trimmed);
+    const key = `${info.authority}|${info.pathPrefix}|${info.isFilePath ? 'f' : 'd'}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    entries.push(info);
+  }
+  return entries.sort((a, b) => b.pathPrefix.length - a.pathPrefix.length || b.authority.length - a.authority.length);
+}
+
+function isSameTargetPrefix(entry: BasePrefixInfo, target: BasePrefixInfo): boolean {
+  return entry.authority === target.authority
+    && entry.pathPrefix === target.pathPrefix
+    && entry.isFilePath === target.isFilePath;
+}
+
+function findBestEntryMatch(
+  path: string,
+  entries: readonly BasePrefixInfo[],
+  { requireNonRoot = false, target = null }: { requireNonRoot?: boolean; target?: BasePrefixInfo | null } = {},
+): { entry: BasePrefixInfo; fromPrefix: string; remainder: string; viaBaseDir: boolean } | null {
+  for (const entry of entries) {
+    if (requireNonRoot && !entry.pathPrefix) continue;
+    const direct = matchesPrefixBoundary(path, entry.pathPrefix);
+    if (direct.matched) {
+      return { entry, fromPrefix: entry.pathPrefix, remainder: direct.remainder, viaBaseDir: false };
     }
   }
-  return authorities;
+  // Secondary match: sibling routes sharing a file-path base's non-root directory (e.g. /examples/polymer/orders for /examples/polymer/index.html).
+  const dirCandidates = entries
+    .filter((entry) => entry.isFilePath && entry.baseDir !== '' && !(target && entry.authority === target.authority && entry.baseDir === target.baseDir))
+    .sort((a, b) => b.baseDir.length - a.baseDir.length);
+  for (const entry of dirCandidates) {
+    const dir = matchesPrefixBoundary(path, entry.baseDir);
+    if (dir.matched && dir.remainder && dir.remainder !== '/') {
+      return { entry, fromPrefix: entry.baseDir, remainder: dir.remainder, viaBaseDir: true };
+    }
+  }
+  return null;
+}
+
+function rebaseWithAuthority(
+  parts: ParsedUrl,
+  target: BasePrefixInfo,
+  rebase: unknown,
+  baseUrl: string,
+): string | null {
+  const urlAuth = parts.authority.toLowerCase();
+  const entries = normalizeRebaseEntries(rebase);
+  if (urlAuth !== target.authority) {
+    const authEntries = entries.filter((entry) => entry.authority === urlAuth);
+    const hit = findBestEntryMatch(parts.path, authEntries, { target });
+    if (!hit) return null;
+    const rebasedPath = rebasePathPrefix(parts.path, hit.fromPrefix, target) ?? (parts.path || '/');
+    return assembleUrl({ ...parts, scheme: target.scheme, authority: target.authority, path: rebasedPath });
+  }
+  // On same origin, only match non-root rebase prefixes; check target prefix too so nested prefixes don't double-rebase.
+  const candidates = target.pathPrefix
+    ? normalizeRebaseEntries([...(Array.isArray(rebase) ? rebase : (rebase ? [rebase] : [])), baseUrl])
+    : entries;
+  const authEntries = candidates.filter((entry) => entry.authority === urlAuth);
+  const hit = findBestEntryMatch(parts.path, authEntries, { requireNonRoot: true, target });
+  if (!hit) return null;
+  if (!hit.viaBaseDir && isSameTargetPrefix(hit.entry, target)) {
+    if (parts.scheme && parts.scheme !== target.scheme) {
+      return assembleUrl({ ...parts, scheme: target.scheme, authority: target.authority });
+    }
+    return null;
+  }
+  const rebasedPath = rebasePathPrefix(parts.path, hit.fromPrefix, target);
+  if (rebasedPath === null) return null;
+  return assembleUrl({ ...parts, scheme: target.scheme, authority: target.authority, path: rebasedPath });
 }
 
 export function rebase_origins(config: unknown): string[] | null {
@@ -1078,8 +1218,13 @@ export function rebase_origins(config: unknown): string[] | null {
     env.recorded_base_url,
     ...(Array.isArray(env.recorded_origins) ? env.recorded_origins : []),
     ...(Array.isArray(config.recorded_origins) ? config.recorded_origins : []),
-  ].filter((item): item is string => typeof item === 'string' && Boolean(item.trim()));
-  return list.length ? [...new Set(list)] : null;
+  ].filter((item): item is string => typeof item === 'string' && Boolean(item.trim()))
+    .map((item) => item.trim());
+  if (!list.length) return null;
+  return [...new Set(list)].sort((a, b) => (
+    splitBasePrefix(b).pathPrefix.length - splitBasePrefix(a).pathPrefix.length
+    || b.length - a.length
+  ));
 }
 
 export function absolute_url(url: string, base_url: string | null | undefined, rebase: unknown = null): string {
@@ -1092,18 +1237,37 @@ export function absolute_url(url: string, base_url: string | null | undefined, r
   const parts = splitUrl(url);
   if (parts.scheme) {
     if (base_url && WEB_SCHEMES.includes(parts.scheme) && parts.authority) {
-      const target = splitUrl(base_url);
+      const target = splitBasePrefix(base_url);
       if (WEB_SCHEMES.includes(target.scheme) && target.authority) {
-        const recordedAuthorities = normalizeRebaseAuthorities(rebase);
-        if (recordedAuthorities.has(parts.authority.toLowerCase())) {
-          return assembleUrl({ ...parts, scheme: target.scheme, authority: target.authority });
-        }
+        const rebased = rebaseWithAuthority(parts, target, rebase, base_url);
+        if (rebased !== null) return rebased;
       }
     }
     return url;
   }
   if (!base_url) throw new ValueError('用例使用了相对地址，但项目没有设置目标地址');
-  return joinRelative(base_url.replace(/\/+$/, '') + '/', url.replace(/^\/+/, ''));
+  const target = splitBasePrefix(base_url);
+  if (parts.authority && WEB_SCHEMES.includes(target.scheme) && target.authority) {
+    const rebased = rebaseWithAuthority(parts, target, rebase, base_url);
+    if (rebased !== null) return rebased;
+    return joinBaseRelative(base_url, url);
+  }
+  if (parts.path.startsWith('/') && WEB_SCHEMES.includes(target.scheme) && target.authority) {
+    const combined = target.pathPrefix
+      ? normalizeRebaseEntries([...(Array.isArray(rebase) ? rebase : (rebase ? [rebase] : [])), base_url])
+      : normalizeRebaseEntries(rebase);
+    const hit = findBestEntryMatch(parts.path, combined, { requireNonRoot: true });
+    if (hit) {
+      if ((!hit.viaBaseDir && isSameTargetPrefix(hit.entry, target)) || (hit.viaBaseDir && hit.entry.baseDir === target.baseDir)) {
+        return assembleUrl({ ...parts, scheme: target.scheme, authority: target.authority });
+      }
+      const rebasedPath = rebasePathPrefix(parts.path, hit.fromPrefix, target);
+      if (rebasedPath !== null) {
+        return assembleUrl({ ...parts, scheme: target.scheme, authority: target.authority, path: rebasedPath });
+      }
+    }
+  }
+  return joinBaseRelative(base_url, url);
 }
 
 function escapeRegExpLiteral(value: string): string {
@@ -1123,9 +1287,14 @@ export function normalize_case_url(
     return trimmed;
   }
   const extra = Array.isArray(rebase) ? rebase : (rebase ? [rebase] : []);
-  const authorities = normalizeRebaseAuthorities([base_url, ...extra]);
-  if (!authorities.has(parts.authority.toLowerCase())) return trimmed;
-  const path = parts.path || '/';
+  const entries = normalizeRebaseEntries([base_url, ...extra]);
+  const urlAuth = parts.authority.toLowerCase();
+  const authEntries = entries.filter((entry) => entry.authority === urlAuth);
+  if (!authEntries.length) return trimmed;
+  const hasNonRootForAuth = authEntries.some((entry) => entry.pathPrefix !== '');
+  const hit = findBestEntryMatch(parts.path, authEntries, { requireNonRoot: hasNonRootForAuth });
+  if (!hit) return trimmed;
+  const path = hit.fromPrefix ? (hit.remainder || '/') : (parts.path || '/');
   const query = parts.query ? `?${parts.query}` : '';
   const fragment = parts.fragment ? `#${parts.fragment}` : '';
   return `${path}${query}${fragment}`;
@@ -1138,23 +1307,48 @@ export function normalize_url_assertion(
 ): string {
   if (typeof expected !== 'string' || !expected) return expected;
   const extra = Array.isArray(rebase) ? rebase : (rebase ? [rebase] : []);
-  const authorities = normalizeRebaseAuthorities([base_url, ...extra]);
-  if (!authorities.size) return expected;
+  const entries = normalizeRebaseEntries([base_url, ...extra]);
+  if (!entries.length) return expected;
   if (splitUrl(expected).scheme) {
     const stripped = normalize_case_url(expected, base_url, rebase);
     if (stripped !== expected) return stripped;
+    // If scheme URL shares authority with a non-root prefix entry but didn't match prefix boundary, keep it intact.
+    const expParts = splitUrl(expected);
+    if (entries.some((e) => e.authority === expParts.authority.toLowerCase() && e.pathPrefix !== '')) {
+      return expected;
+    }
   }
-  for (const auth of authorities) {
-    const esc = escapeRegExpLiteral(auth);
-    const originRe = new RegExp(`^https?:\\/\\/${esc}(?=[/?#]|$)`, 'i');
+  const authsWithNonRoot = new Set(entries.filter((e) => e.pathPrefix !== '').map((e) => e.authority));
+  for (const entry of entries) {
+    const escAuth = escapeRegExpLiteral(entry.authority);
+    if (entry.pathPrefix) {
+      const prefixes = entry.isFilePath && entry.baseDir ? [entry.pathPrefix, entry.baseDir] : [entry.pathPrefix];
+      for (const matchPrefix of prefixes) {
+        const escPrefix = escapeRegExpLiteral(matchPrefix);
+        const suffixLookahead = matchPrefix === entry.baseDir && matchPrefix !== entry.pathPrefix ? '(?=\\/[^?#]+)' : '(?=[/?#]|$)';
+        const fullPathPattern = `${escAuth}${escPrefix}${suffixLookahead}`;
+        for (const prefixRe of [
+          new RegExp(`^https?:\\/\\/${fullPathPattern}`, 'i'),
+          new RegExp(`^\\/\\/${fullPathPattern}`, 'i'),
+          new RegExp(`^${fullPathPattern}`, 'i'),
+        ]) {
+          if (prefixRe.test(expected)) {
+            return expected.replace(prefixRe, '') || '/';
+          }
+        }
+      }
+      continue;
+    }
+    if (authsWithNonRoot.has(entry.authority)) continue;
+    const originRe = new RegExp(`^https?:\\/\\/${escAuth}(?=[/?#]|$)`, 'i');
     if (originRe.test(expected)) {
       return expected.replace(originRe, '') || '/';
     }
-    const protoRelRe = new RegExp(`^\\/\\/${esc}(?=[/?#]|$)`, 'i');
+    const protoRelRe = new RegExp(`^\\/\\/${escAuth}(?=[/?#]|$)`, 'i');
     if (protoRelRe.test(expected)) {
       return expected.replace(protoRelRe, '') || '/';
     }
-    const bareAuthRe = new RegExp(`^${esc}(?=[/?#]|$)`, 'i');
+    const bareAuthRe = new RegExp(`^${escAuth}(?=[/?#]|$)`, 'i');
     if (bareAuthRe.test(expected)) {
       return expected.replace(bareAuthRe, '') || '/';
     }
@@ -1212,32 +1406,116 @@ export function locate_login_credential_steps(
   return { fills, user, pass };
 }
 
+function targetExpectedPrefix(target: BasePrefixInfo): string {
+  if (target.isFilePath) return target.pathPrefix;
+  if (!target.pathPrefix) return '';
+  return target.hasTrailingSlash ? `${target.pathPrefix}/` : target.pathPrefix;
+}
+
+function replaceRootExpected(
+  expected: string,
+  pattern: RegExp,
+  replacementOrigin: string,
+  target: BasePrefixInfo,
+): string | null {
+  const m = pattern.exec(expected);
+  if (!m) return null;
+  const matchedPath = m[1] ?? '';
+  const tail = expected.slice(m[0].length);
+  if (!matchedPath) {
+    return `${replacementOrigin}${targetExpectedPrefix(target)}${tail}`;
+  }
+  const rebasedPath = rebasePathPrefix(matchedPath, '', target) ?? matchedPath;
+  return `${replacementOrigin}${rebasedPath}${tail}`;
+}
+
+function rebaseMatchedFragment(
+  expected: string,
+  prefixMatchRe: RegExp,
+  fromPrefix: string,
+  target: BasePrefixInfo,
+  replacementOrigin: string,
+): string {
+  const m = prefixMatchRe.exec(expected);
+  if (!m) return expected;
+  const matchedPath = m[1] ?? '';
+  const tail = expected.slice(m[0].length);
+  const rebasedPath = rebasePathPrefix(matchedPath, fromPrefix, target) ?? matchedPath;
+  const normalizedPath = !target.pathPrefix && !fromPrefix && matchedPath === '' ? '' : rebasedPath;
+  return `${replacementOrigin}${normalizedPath}${tail}`;
+}
+
 export function rebase_expected_url(expected: string, base_url: string | null | undefined, rebase: unknown = null): string {
   if (typeof expected !== 'string' || !expected || !base_url) return expected;
-  const target = splitUrl(base_url);
+  const target = splitBasePrefix(base_url);
   if (!WEB_SCHEMES.includes(target.scheme) || !target.authority) return expected;
-  const authorities = normalizeRebaseAuthorities(rebase);
-  if (!authorities.size) return expected;
+  const entries = normalizeRebaseEntries(rebase);
+  if (!entries.length) return expected;
   if (splitUrl(expected).scheme) {
     const fullRebased = absolute_url(expected, base_url, rebase);
     if (fullRebased !== expected) return fullRebased;
   }
-  for (const auth of authorities) {
-    if (auth === target.authority.toLowerCase()) continue;
-    const esc = escapeRegExpLiteral(auth);
-    const originRe = new RegExp(`https?:\\/\\/${esc}(?=[/?#]|$)`, 'gi');
-    if (originRe.test(expected)) {
-      return expected.replace(originRe, `${target.scheme}://${target.authority}`);
+  const candidates = target.pathPrefix
+    ? normalizeRebaseEntries([...(Array.isArray(rebase) ? rebase : (rebase ? [rebase] : [])), base_url])
+    : entries;
+
+  // Check absolute / protocol-relative / bare-authority expectations with prefix awareness.
+  for (const entry of candidates) {
+    const sameOrigin = entry.authority === target.authority;
+    if (sameOrigin && !entry.pathPrefix) continue;
+    if (sameOrigin && isSameTargetPrefix(entry, target)) {
+      const escAuth = escapeRegExpLiteral(entry.authority);
+      const escPrefix = escapeRegExpLiteral(entry.pathPrefix);
+      const alreadyTarget = new RegExp(`^(?:https?:\\/\\/|\\/\\/)?${escAuth}${escPrefix}(?=[/?#]|$)|^${escPrefix}(?=[/?#]|$)`, 'i');
+      if (alreadyTarget.test(expected)) return expected;
+      continue;
     }
-    const protoRelRe = new RegExp(`^\\/\\/${esc}(?=[/?#]|$)`, 'i');
-    if (protoRelRe.test(expected)) {
-      return expected.replace(protoRelRe, `//${target.authority}`);
+    const escAuth = escapeRegExpLiteral(entry.authority);
+    if (entry.pathPrefix) {
+      const prefixes = entry.isFilePath && entry.baseDir && !(sameOrigin && entry.baseDir === target.baseDir)
+        ? [entry.pathPrefix, entry.baseDir]
+        : [entry.pathPrefix];
+      for (const matchPrefix of prefixes) {
+        const escPrefix = escapeRegExpLiteral(matchPrefix);
+        const pathTail = matchPrefix === entry.baseDir && matchPrefix !== entry.pathPrefix ? '\\/[^?#]+' : '(?:\\/[^?#]*)?';
+        const originWithPath = new RegExp(`^https?:\\/\\/${escAuth}(${escPrefix}${pathTail})(?=[?#]|$)`, 'i');
+        if (originWithPath.test(expected)) {
+          return rebaseMatchedFragment(expected, originWithPath, matchPrefix, target, `${target.scheme}://${target.authority}`);
+        }
+        const protoRelWithPath = new RegExp(`^\\/\\/${escAuth}(${escPrefix}${pathTail})(?=[?#]|$)`, 'i');
+        if (protoRelWithPath.test(expected)) {
+          return rebaseMatchedFragment(expected, protoRelWithPath, matchPrefix, target, `//${target.authority}`);
+        }
+        const bareWithPath = new RegExp(`^${escAuth}(${escPrefix}${pathTail})(?=[?#]|$)`, 'i');
+        if (bareWithPath.test(expected)) {
+          return rebaseMatchedFragment(expected, bareWithPath, matchPrefix, target, target.authority);
+        }
+      }
+      continue;
     }
-    const bareAuthRe = new RegExp(`^${esc}(?=[/?#]|$)`, 'i');
-    if (bareAuthRe.test(expected)) {
-      return expected.replace(bareAuthRe, target.authority);
+    const originRe = new RegExp(`^https?:\\/\\/${escAuth}(\\/[^?#]*)?(?=[?#]|$)`, 'i');
+    const originReplaced = replaceRootExpected(expected, originRe, `${target.scheme}://${target.authority}`, target);
+    if (originReplaced !== null) return originReplaced;
+    const protoRelRe = new RegExp(`^\\/\\/${escAuth}(\\/[^?#]*)?(?=[?#]|$)`, 'i');
+    const protoReplaced = replaceRootExpected(expected, protoRelRe, `//${target.authority}`, target);
+    if (protoReplaced !== null) return protoReplaced;
+    const bareAuthRe = new RegExp(`^${escAuth}(\\/[^?#]*)?(?=[?#]|$)`, 'i');
+    const bareReplaced = replaceRootExpected(expected, bareAuthRe, target.authority, target);
+    if (bareReplaced !== null) return bareReplaced;
+  }
+
+  // Relative path fragment (e.g. /examples/react/dist/#/active or /examples/react/dist/)
+  if (expected.startsWith('/') && !expected.startsWith('//')) {
+    const expParts = splitUrl(expected);
+    const hit = findBestEntryMatch(expParts.path, candidates, { requireNonRoot: true, target });
+    if (hit && (hit.viaBaseDir || !isSameTargetPrefix(hit.entry, target))) {
+      const rebasedPath = rebasePathPrefix(expParts.path, hit.fromPrefix, target);
+      if (rebasedPath !== null) {
+        return assembleUrl({ scheme: '', authority: '', path: rebasedPath, query: expParts.query, fragment: expParts.fragment });
+      }
     }
   }
+
   return expected;
 }
 

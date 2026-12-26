@@ -697,7 +697,7 @@ async function enterProjectEntry(
     row.ms = Math.round(performance.now() - clock);
     navigated = true;
   }
-  await verifyEntryTarget(driver, entry, entryTimeout);
+  await verifyEntryTarget(driver, entry, entryTimeout, config);
   return navigated;
 }
 
@@ -1054,7 +1054,7 @@ export async function prepareEntryAndEnter(
   }
   if (activeEntry && entryMode === 'direct' && !activeEntry.target_url) {
     captureShot = true;
-    await verifyEntryTarget(driver, activeEntry, Math.min(timeout, 5.0));
+    await verifyEntryTarget(driver, activeEntry, Math.min(timeout, 5.0), config);
   }
   return captureShot;
 }

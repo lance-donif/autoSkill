@@ -48,6 +48,7 @@ export interface OverviewSnapshot {
     name?: string | null;
     base_url?: string | null;
   };
+  environment?: readonly string[];
   metadata?: Record<string, unknown>;
 }
 
@@ -329,10 +330,16 @@ export function render(book: Workbook, snapshot: OverviewSnapshot, rows: Overvie
     .map((k) => metadata[k])
     .find((v) => Boolean(v)) ?? null;
   const timestamp = rawTimestamp == null ? null : String(rawTimestamp);
+  const envTargetUrl = Array.isArray(snapshot.environment)
+    ? snapshot.environment
+      .find((line) => typeof line === 'string' && line.startsWith('被测地址：'))
+      ?.slice('被测地址：'.length)
+      .trim()
+    : '';
   const metaRows: Array<[string, string | null | undefined]> = [
     ['项目', project.name],
     ['测试范围', snapshot.title],
-    ['被测地址', project.base_url],
+    ['被测地址', envTargetUrl || project.base_url],
     ['记录时间', timestamp],
   ];
   metaRows.forEach(([label, value], idx) => {

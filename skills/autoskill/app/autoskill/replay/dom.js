@@ -478,10 +478,18 @@
       }
     }
     const testid = el.getAttribute('data-testid');
-    if (testid) push({ by: 'testid', value: testid });
     const r = role(el);
     const name = accessibleName(el);
     const label = labelText(el);
+    const ariaLabelledBy = el.getAttribute('aria-labelledby');
+    const labelledByText = ariaLabelledBy
+      ? norm(ariaLabelledBy.split(/\s+/).map((id) => (root.querySelector('#' + CSS.escape(id)) || {}).textContent || '').join(' '))
+      : '';
+    const htmlLabelText = (el.labels && el.labels.length)
+      ? norm(Array.from(el.labels).map((l) => l.textContent).join(' '))
+      : '';
+    const visibleLabel = labelledByText || htmlLabelText;
+    const ariaLabel = norm(el.getAttribute('aria-label'));
     let field = null;
     if (r && label && (FIELD.test(el.tagName) || checkedState(el) !== null) && find({ by: 'label', value: label }).length > 1) {
       field = { by: 'role', role: r, name, unique: true };
@@ -491,16 +499,23 @@
       const anchor = anchors.find((candidate) => find(candidate).length === 1);
       if (anchor) field.anchor = anchor;
     }
+    // Shopify-style locator priority: human-visible semantic anchors first, data-testid demoted to durable fallback.
     if (FIELD.test(el.tagName)) {
-      if (label && label.length <= 60) push({ by: 'label', value: label });
+      if (visibleLabel && visibleLabel === label && visibleLabel.length <= 60) push({ by: 'label', value: visibleLabel });
       const placeholder = el.getAttribute('placeholder');
       if (placeholder) push({ by: 'placeholder', value: placeholder });
+      if (r && name && name.length <= 80) push({ by: 'role', role: r, name });
+      if (ariaLabel && ariaLabel.length <= 60 && !(visibleLabel && visibleLabel === label && ariaLabel === visibleLabel)) {
+        push({ by: 'label', value: ariaLabel });
+      }
+    } else {
+      if (r && name && name.length <= 80) push({ by: 'role', role: r, name });
+      if (!r && !isFrame) {
+        const text = norm(el.textContent);
+        if (text && text.length <= 60) push({ by: 'text', value: text });
+      }
     }
-    if (r && name && name.length <= 80) push({ by: 'role', role: r, name });
-    if (!FIELD.test(el.tagName) && !r && !isFrame) {
-      const text = norm(el.textContent);
-      if (text && text.length <= 60) push({ by: 'text', value: text });
-    }
+    if (testid) push({ by: 'testid', value: testid });
     if (!frameIdentifiedBySrc) {
       const css = cssPath(el);
       if (css) push({ by: 'css', value: css, ...(isFrame && frameUrl ? { frame_url: frameUrl } : {}) });

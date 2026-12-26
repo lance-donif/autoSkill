@@ -307,12 +307,15 @@ export const INSPECT_ACTIONABILITY_FN = (el: DomElementLike, actionOp: string): 
 
   const elStyle = win.getComputedStyle(el);
   const elRect = el.getBoundingClientRect();
-  const elDirectlyVisible = (elRect.width > 0 && elRect.height > 0)
+  const elHitTestable = (elRect.width > 0 && elRect.height > 0)
     && elStyle.display !== 'none'
     && elStyle.visibility !== 'hidden'
-    && Number(elStyle.opacity) > 0;
+    && elStyle.pointerEvents !== 'none';
+  const elDirectlyVisible = elHitTestable && Number(elStyle.opacity) > 0;
+  // Visually hidden custom toggles (e.g. TodoMVC checkbox/toggle-all with opacity:0) remain directly clickable when their own box receives pointer events.
+  const elOpacityZeroToggle = isToggle && elHitTestable && Number(elStyle.opacity) === 0;
 
-  const hitHost = (!elDirectlyVisible && labelEl) ? labelEl : el;
+  const hitHost = (!elDirectlyVisible && !elOpacityZeroToggle && labelEl && labelEl !== el) ? labelEl : el;
   const hostStyle = win.getComputedStyle(hitHost);
   const rect = hitHost.getBoundingClientRect();
   const clientRects = Array.from(hitHost.getClientRects?.() || []).filter((r) => r.width > 0 && r.height > 0);
@@ -327,12 +330,13 @@ export const INSPECT_ACTIONABILITY_FN = (el: DomElementLike, actionOp: string): 
   const cy = midpoint(sampleRect.top, sampleRect.height, vh);
   const canHover = rect.width > 0 && rect.height > 0 && hostStyle.display !== 'none'
     && (vw <= 0 || vh <= 0 || (cx >= 0 && cy >= 0 && cx < vw && cy < vh));
+  const opacityHidden = Number(hostStyle.opacity) === 0 && !(elOpacityZeroToggle && hitHost === el);
   if (
     rect.width <= 0
     || rect.height <= 0
     || hostStyle.display === 'none'
     || hostStyle.visibility === 'hidden'
-    || Number(hostStyle.opacity) === 0
+    || opacityHidden
     || hostStyle.pointerEvents === 'none'
   ) {
     return {
