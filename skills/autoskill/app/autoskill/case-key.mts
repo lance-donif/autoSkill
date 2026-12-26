@@ -110,6 +110,16 @@ export function detectCasePolarity(payload: JsonRecord, caseObj?: CaseRecord | n
     ? payload.expected.map((v) => textOrEmpty(v)).join(' ')
     : textOrEmpty(payload.expected ?? caseObj?.expected ?? '');
   if (NEGATIVE_TEXT_RE.test(title) || NEGATIVE_TEXT_RE.test(expectedText)) return 'negative';
+  if (kind === 'ui' && ext.as_login !== true) {
+    const { assertions } = extractAutomationSteps(payload, caseObj);
+    const hasNegativeAssertion = assertions.some((a) => {
+      const aKind = textOrEmpty(a.assertion).trim().toLowerCase();
+      if (!['contains', 'text', 'title', 'visible', 'appears'].includes(aKind)) return false;
+      const aExpected = textOrEmpty(a.expected).trim();
+      return Boolean(aExpected) && NEGATIVE_TEXT_RE.test(aExpected);
+    });
+    if (hasNegativeAssertion) return 'negative';
+  }
   return 'positive';
 }
 
@@ -216,6 +226,30 @@ function looksLoginScopedActions(actions: readonly JsonRecord[]): boolean {
   return clickCount <= 4;
 }
 
+function hasMultiplePasswordInputs(actions: readonly JsonRecord[]): boolean {
+  const passwordTargets = new Set<string>();
+  for (const step of actions) {
+    const act = textOrEmpty(step.action).trim().toLowerCase();
+    if (act !== 'fill' && act !== 'type') continue;
+    const blob = stepTextBlob(step);
+    if (PASSWORD_LOCATOR_RE.test(blob)) passwordTargets.add(blob);
+  }
+  return passwordTargets.size >= 2;
+}
+
+function hasEmptyCredentialFill(actions: readonly JsonRecord[]): boolean {
+  const userRe = /(?:user(?:name)?|account|login|email|phone|mobile|账号|用户名|手机|邮箱|工号)/i;
+  for (const step of actions) {
+    const act = textOrEmpty(step.action).trim().toLowerCase();
+    if (act !== 'fill' && act !== 'type') continue;
+    const blob = stepTextBlob(step);
+    if (!PASSWORD_LOCATOR_RE.test(blob) && !userRe.test(blob)) continue;
+    const rawVal = step.value === null || step.value === undefined ? '' : String(step.value);
+    if (rawVal === '') return true;
+  }
+  return false;
+}
+
 export function isPositiveLoginFlow(payload: JsonRecord, caseObj?: CaseRecord | null): boolean {
   const kind = textOrEmpty(payload.kind ?? caseObj?.kind ?? 'ui').trim().toLowerCase();
   const ext = getRec(caseObj?.extensions);
@@ -226,6 +260,7 @@ export function isPositiveLoginFlow(payload: JsonRecord, caseObj?: CaseRecord | 
   if (NON_LOGIN_AUTH_INTENT_RE.test(title)) return false;
 
   const { startUrl, actions, assertions } = extractAutomationSteps(payload, caseObj);
+  if (hasMultiplePasswordInputs(actions) || hasEmptyCredentialFill(actions)) return false;
   const authStart = isAuthRoutePattern(startUrl);
   const fillsPassword = hasCredentialInputStep(actions);
   if (!authStart && !fillsPassword) return false;

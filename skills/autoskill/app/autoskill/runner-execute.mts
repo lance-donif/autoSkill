@@ -528,42 +528,52 @@ async function runIsolatedParallelUiCase(
     worker = driver.createContextWorker();
     if (!worker) return session.runOne(caseObj);
   }
-  const automation = caseObj.extensions?.automation ?? {};
-  const { state, postEnterActions } = parallelAuthStateForCase(session, caseObj);
+  const [authMode, accountMeta, scope] = session._effectiveAuth(caseObj);
+  const { state, signedIn, postEnterActions } = parallelAuthStateForCase(session, caseObj);
+  const effectiveCase = session._resolveEffectiveUiReplayCase(caseObj, { signedIn, authMode, scope });
+  const automation = effectiveCase.extensions?.automation ?? {};
+  const accId = accountMeta?.account_id || '';
+  const irVars = accId ? { ...session.variables, ...session._accountRuntimeVars(accId), ...session.explicitInputs } : session.variables;
+  session.count += 1;
+  const seq = session.count;
   try {
-    if (!keepPage) {
-      await session._resetDriver(worker, state, automation);
-    }
-    const outcome = await session.attempt(caseObj, 'case', (attemptId) => runUiCase(
-      worker as unknown as UiDriver,
-      asUiCase(caseObj),
-      session.config,
-      evidenceDir(session.run.id),
-      session.shot(attemptId),
-      {
-        keepPage,
-        skipPrefixCount: keepPage ? skipPrefixCount : 0,
-        ...(!keepPage && postEnterActions?.length ? { postEnterActions } : {}),
-        projectId: session.run?.project_id || null,
-      },
-    ));
-    if (keepPage && outcome.status !== 'Pass') {
-      await session._resetDriver(worker, state, automation);
-      return await session.attempt(caseObj, 'case', (attemptId) => runUiCase(
+    return await ir.with_expansion_scope(async () => {
+      ir.set_rand(`${String(session.rand)}${seq}`);
+      ir.set_variables(irVars);
+      if (!keepPage) {
+        await session._resetDriver(worker, state, automation);
+      }
+      const outcome = await session.attempt(effectiveCase, 'case', (attemptId) => runUiCase(
         worker as unknown as UiDriver,
-        asUiCase(caseObj),
+        asUiCase(effectiveCase),
         session.config,
         evidenceDir(session.run.id),
         session.shot(attemptId),
         {
-          keepPage: false,
-          skipPrefixCount: 0,
-          ...(postEnterActions?.length ? { postEnterActions } : {}),
+          keepPage,
+          skipPrefixCount: keepPage ? skipPrefixCount : 0,
+          ...(!keepPage && postEnterActions?.length ? { postEnterActions } : {}),
           projectId: session.run?.project_id || null,
         },
       ));
-    }
-    return outcome;
+      if (keepPage && outcome.status !== 'Pass') {
+        await session._resetDriver(worker, state, automation);
+        return await session.attempt(effectiveCase, 'case', (attemptId) => runUiCase(
+          worker as unknown as UiDriver,
+          asUiCase(effectiveCase),
+          session.config,
+          evidenceDir(session.run.id),
+          session.shot(attemptId),
+          {
+            keepPage: false,
+            skipPrefixCount: 0,
+            ...(postEnterActions?.length ? { postEnterActions } : {}),
+            projectId: session.run?.project_id || null,
+          },
+        ));
+      }
+      return outcome;
+    }, { seq });
   } catch (error) {
     const [classifiedCategory, detail] = ui.classify(error, worker as unknown as UiDriver);
     const browserFailureKind = (BROWSER_FAILURE_KINDS.has(classifiedCategory)

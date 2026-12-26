@@ -1,6 +1,8 @@
 // Pure auth, credential override, cookie conversion, and login-probe helpers for Session.
 
 import { textOrEmpty } from './core/text.mts';
+import { isPositiveLoginFlow } from './case-key.mts';
+import type { CaseRecord } from './case-submission-types.mts';
 import * as projects from './projects.mts';
 import * as ir from './replay/ir.mts';
 import { emptyAccountSummary, safeSerializeBody } from './runner-lifecycle.mts';
@@ -85,18 +87,20 @@ export function withLoginCredentialOverrides(
   ctx: AuthResolutionContext,
   caseObj: RunnerCase,
   scope: RunnerAuthScope | null = null,
+  { allowPositionalFallback = true }: { allowPositionalFallback?: boolean } = {},
 ): RunnerCase {
   const { username, password } = resolveLoginCredentialOverride(ctx, scope);
   if (!username && !password) return caseObj;
   const actions = caseObj?.extensions?.automation?.actions;
   if (!Array.isArray(actions) || !actions.length) return caseObj;
 
-  const { fills, user: userEntry, pass: passEntry } = ir.locate_login_credential_steps(actions);
+  const { fills, user: userEntry, pass: passEntry } = ir.locate_login_credential_steps(actions, { allowPositionalFallback });
   if (!fills.length) return caseObj;
 
   const canOverrideStep = (step: RunnerActionStep | undefined): boolean => {
     const raw = textOrEmpty(step?.value);
-    if (/^\{\{[A-Za-z_][A-Za-z0-9_:]*\}\}$/.test(raw)) return false;
+    if (!allowPositionalFallback && raw === '') return false;
+    if (/^(?:\{\{[A-Za-z_][A-Za-z0-9_:]*\}\}|\$\{ENV:[A-Za-z_][A-Za-z0-9_]*\})$/.test(raw)) return false;
     return true;
   };
 
@@ -122,6 +126,24 @@ export function withLoginCredentialOverrides(
     }
   }
   return cloned;
+}
+
+export function resolveEffectiveUiReplayCase(
+  ctx: AuthResolutionContext,
+  caseObj: RunnerCase,
+  {
+    signedIn = false,
+    authMode = 'inherit',
+    scope = null,
+  }: {
+    signedIn?: boolean;
+    authMode?: string;
+    scope?: RunnerAuthScope | null;
+  } = {},
+): RunnerCase {
+  if (authMode === 'none' || signedIn) return caseObj;
+  if (!isPositiveLoginFlow({}, caseObj as unknown as CaseRecord)) return caseObj;
+  return withLoginCredentialOverrides(ctx, caseObj, scope, { allowPositionalFallback: false });
 }
 
 export function effectiveAuth(

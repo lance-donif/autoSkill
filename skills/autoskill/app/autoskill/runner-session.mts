@@ -58,7 +58,9 @@ import {
   buildMixedUiCookies,
   effectiveAuth,
   effectiveEntry,
-  loginProbeUrl,truncateOutcomeResponseBody,
+  loginProbeUrl,
+  resolveEffectiveUiReplayCase,
+  truncateOutcomeResponseBody,
   withLoginCredentialOverrides,
   type AuthResolutionContext,
 } from './runner-session-auth.mts';
@@ -262,6 +264,12 @@ export class Session {
 
   _accountRuntimeVars(accountId: string): JsonRecord { return accountRuntimeVars(this.accountCredentials, accountId); }
   _withLoginCredentialOverrides(caseObj: RunnerCase, scope: RunnerAuthScope | null = null): RunnerCase { return withLoginCredentialOverrides(this._authCtx(), caseObj, scope); }
+  _resolveEffectiveUiReplayCase(
+    caseObj: RunnerCase,
+    options: { signedIn?: boolean; authMode?: string; scope?: RunnerAuthScope | null } = {},
+  ): RunnerCase {
+    return resolveEffectiveUiReplayCase(this._authCtx(), caseObj, options);
+  }
   _effectiveAuth(caseObj: RunnerCase): [string, RunnerAccountSummary, RunnerAuthScope | null, string] { return effectiveAuth(this._authCtx(), caseObj); }
   _effectiveEntry(caseObj: RunnerCase, authMode: string): JsonRecord | null { return effectiveEntry(this.environment, caseObj, authMode); }
 
@@ -797,15 +805,16 @@ export class Session {
     if (authMode === 'none') return this.replay(caseObj, null, { entry });
     const login = this.cases[this.auth.ui_case ?? ''] ?? null;
     const signedIn = Boolean(login) && needs(caseId, login?.id, this.cases);
+    const effectiveCase = this._resolveEffectiveUiReplayCase(caseObj, { signedIn, authMode, scope });
     if (scope !== null && JSON.stringify(scope) !== JSON.stringify(this.sessionScope)) {
-      return this._runOverrideUiCase(driver, caseObj, accountMeta, scope, entry, signedIn, login);
+      return this._runOverrideUiCase(driver, effectiveCase, accountMeta, scope, entry, signedIn, login);
     }
-    const useState = this._resolveUiInitialState(caseObj, signedIn);
-    let outcome = await this._replayWithLoginReuse(driver, caseObj, useState, { entry, scope, signedIn, login });
+    const useState = this._resolveUiInitialState(effectiveCase, signedIn);
+    let outcome = await this._replayWithLoginReuse(driver, effectiveCase, useState, { entry, scope, signedIn, login });
     await this._syncMixedFlowClient(driver, outcome);
     if (outcome.category === 'session_expired' && signedIn && login && !this._reloggedCases.has(caseId) && !this.cancelRequested()) {
       this._reloggedCases.add(caseId);
-      outcome = await this._recoverExpiredUiCase(driver, caseObj, login, {
+      outcome = await this._recoverExpiredUiCase(driver, effectiveCase, login, {
         entry, scope, signedIn, writeCommitted: Boolean(outcome.write_committed),
       });
     }

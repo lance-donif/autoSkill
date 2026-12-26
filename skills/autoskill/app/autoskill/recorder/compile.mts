@@ -2,6 +2,7 @@
 import { textOrEmpty } from '../core/text.mts';
 import * as builder from '../builder.mts';
 import * as candidatePublication from '../candidate-publication.mts';
+import { isPositiveLoginFlow } from '../case-key.mts';
 import * as environments from '../environments.mts';
 import * as executionInputs from '../execution-inputs.mts';
 import * as platformAccounts from '../platform-accounts.mts';
@@ -859,18 +860,39 @@ function parameterizeCompiledLogin(
   projectId: string,
   projectCfg: JsonRecord,
   actions: RecordingStep[],
-  asLogin: boolean,
+  {
+    asLogin,
+    usedLogin,
+    title,
+    startUrl,
+    assertions,
+  }: {
+    asLogin: boolean;
+    usedLogin: boolean;
+    title: string;
+    startUrl: string;
+    assertions: RecordingStep[];
+  },
 ): string[] {
+  const isStandalonePositiveLogin = !asLogin && !usedLogin && isPositiveLoginFlow({
+    kind: 'ui',
+    title,
+    start_url: startUrl,
+    actions,
+    assertions,
+  });
+  const shouldParameterize = asLogin || isStandalonePositiveLogin;
   const { fills, user, pass } = ir.locate_login_credential_steps(actions, { allowPositionalFallback: asLogin });
   if (!user && !pass) return [];
   const isLiteral = (val: string): boolean => Boolean(val) && !TEMPLATE_VALUE_RE.test(val);
   const userLiteral = user && isLiteral(user.value) ? user.value : '';
   const passLiteral = pass && isLiteral(pass.value) ? pass.value : '';
-  if (!asLogin) {
-    return passLiteral
-      ? ['检测到非登录前置用例包含硬编码密码字段；建议改用 {{username}} / {{password}} 或通过 --as-login 录制为登录前置，以便跨环境自动切换。']
+  if (!shouldParameterize) {
+    return passLiteral && !usedLogin
+      ? ['检测到非正向登录用例包含硬编码密码字段（已保留原值，避免破坏负例或业务表单）。']
       : [];
   }
+  if (!asLogin && (!userLiteral || !passLiteral)) return [];
   if (!userLiteral && !passLiteral) return [];
 
   if (userLiteral && user) {
@@ -955,7 +977,13 @@ export function build(
   const startUrl = ir.normalize_case_url(rawStartUrl, baseUrl, allRebase);
   const normalizedActions = normalizeStepUrls(cleanedActions, baseUrl, allRebase);
   const normalizedChecks = normalizeStepUrls(checks, baseUrl, allRebase);
-  const loginNotes = parameterizeCompiledLogin(projectId, projectCfg, normalizedActions, Boolean(rec.as_login));
+  const loginNotes = parameterizeCompiledLogin(projectId, projectCfg, normalizedActions, {
+    asLogin: Boolean(rec.as_login),
+    usedLogin: Boolean(rec.used_login),
+    title,
+    startUrl,
+    assertions: normalizedChecks,
+  });
   const uiId = candidatePublication.nextCaseId(projectId, 'ui');
   const loginUi = rec.as_login ? uiId : (rec.used_login ? (auth.ui_case ?? null) : null);
   const automation: JsonRecord = { start_url: startUrl, actions: normalizedActions, assertions: normalizedChecks };
