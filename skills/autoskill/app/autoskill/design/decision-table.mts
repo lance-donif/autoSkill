@@ -52,6 +52,7 @@ function matchesPartial(combo: DecisionCombo, matcher: unknown): boolean {
 }
 
 function expandCartesian(conditions: DecisionCondition[], maxCombinations: number): DecisionCombo[] {
+  if (maxCombinations <= 0) return [];
   let combos: DecisionCombo[] = [{}];
   for (const cond of conditions) {
     const next: DecisionCombo[] = [];
@@ -119,7 +120,8 @@ export function generateDecisionTableScenarios(ruleSpec: unknown = {}, options: 
 
   const featureId = normalizeFeatureId(ruleSpec);
   const source = cleanText(ruleSpec.constraint_source) || 'rule';
-  const maxCombinations = Number(options.maxCombinations ?? ruleSpec.max_combinations ?? DEFAULT_MAX_COMBINATIONS);
+  const rawMax = Number(options.maxCombinations ?? ruleSpec.max_combinations ?? DEFAULT_MAX_COMBINATIONS);
+  const maxCombinations = Number.isFinite(rawMax) ? Math.max(0, Math.trunc(rawMax)) : DEFAULT_MAX_COMBINATIONS;
   const impossibleList = Array.isArray(ruleSpec.impossible) ? ruleSpec.impossible : [];
   const rules = Array.isArray(ruleSpec.rules) ? ruleSpec.rules : [];
   const defaultAction = cleanText(ruleSpec.default_action) || 'Apply default business rule';

@@ -161,7 +161,8 @@ class FilePreview extends Component {
       const fragment = link.getAttribute('href');
       if (fragment?.startsWith('#')) {
         event.preventDefault();
-        const slug = decodeURIComponent(fragment.slice(1));
+        let slug = fragment.slice(1);
+        try { slug = decodeURIComponent(slug); } catch { return; }
         const heading = document.getElementById('knowledge-' + slug);
         if (event.currentTarget.contains(heading)) heading.scrollIntoView({ block: 'start' });
       }

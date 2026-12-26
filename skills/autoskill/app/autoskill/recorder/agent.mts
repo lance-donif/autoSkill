@@ -131,10 +131,17 @@ function connection(session: string, args: readonly string[], { launch, stdinTex
           };
         }
         if (child.exitCode !== null) {
+          discard(join(folder, session + '.pid'));
+          discard(file);
           throw new AgentError(`录制器启动失败（exit=${child.exitCode}）`);
         }
         sleepSync(20);
       }
+      if (child.pid && child.exitCode === null) {
+        try { process.kill(child.pid, 'SIGTERM'); } catch { /* ignore */ }
+      }
+      discard(join(folder, session + '.pid'));
+      discard(file);
       throw new AgentError('录制器 TCP IPC 启动超时');
     }
     return { endpoint: address, authToken: null };

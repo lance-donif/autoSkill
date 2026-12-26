@@ -150,7 +150,14 @@ function createRequirement(index: number, partial: UnknownRecord = {}): Requirem
 }
 
 export function parseRequirementsJson(input: unknown): RequirementRecord[] {
-  const parsed: unknown = typeof input === 'string' ? JSON.parse(input) : input;
+  let parsed: unknown = input;
+  if (typeof input === 'string') {
+    try {
+      parsed = JSON.parse(input);
+    } catch {
+      return [];
+    }
+  }
   const list: unknown[] = Array.isArray(parsed)
     ? parsed
     : (isRecord(parsed) && Array.isArray(parsed.requirements) ? parsed.requirements : (parsed ? [parsed] : []));

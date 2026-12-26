@@ -740,12 +740,15 @@ function applyCaseAndWriteLists(
   merged: UnknownRecord,
   prior: UnknownRecord | null,
   source: unknown,
+  incomingDesignVersion?: unknown,
 ): void {
   const srcRec = asRecord(source);
   const incomingFrozen = extractFrozenCaseIds(source);
   if (srcRec?.replace_frozen_case_ids === true) {
-    const priorVer = Number(prior?.design_version);
-    const nextVer = Number(srcRec.design_version);
+    const rawPriorVer = prior?.design_version;
+    const rawNextVer = srcRec.design_version ?? incomingDesignVersion;
+    const priorVer = rawPriorVer !== null && rawPriorVer !== undefined && rawPriorVer !== '' ? Number(rawPriorVer) : Number.NaN;
+    const nextVer = rawNextVer !== null && rawNextVer !== undefined && rawNextVer !== '' ? Number(rawNextVer) : Number.NaN;
     const isStale = Number.isFinite(priorVer) && Number.isFinite(nextVer) && nextVer < priorVer;
     if (!isStale) {
       if (incomingFrozen.length) {
@@ -834,7 +837,7 @@ export function compactionCheckpoint(source: unknown, saved: unknown = null): Un
     incomingAgentId,
     inheritedCoverageMode,
   );
-  applyCaseAndWriteLists(merged, prior, source);
+  applyCaseAndWriteLists(merged, prior, source, incomingBase?.design_version);
 
   const nextAction = buildNextActionHint(merged, source);
   if (nextAction) merged.next_action = nextAction;

@@ -1628,10 +1628,12 @@ export class PlaywrightDriver {
       await node.dispose();
       if (watchPopup && this.context) {
         if (succeeded && !openedPage) {
+          let timer: ReturnType<typeof setTimeout> | undefined;
           await new Promise<Page | null>((resolve) => {
             resolvePopup = resolve;
-            setTimeout(() => resolve(null), 300);
+            timer = setTimeout(() => resolve(null), 300);
           });
+          clearTimeout(timer);
           resolvePopup = null;
         }
         this.context.off('page', onPage);

@@ -524,7 +524,11 @@ function saveGapSnapshot({
   now: number;
 }): GapSnapshotEntry {
   pruneGapSnapshots(now);
-  const id = snapshotId || `s_${randomUUID().replaceAll('-', '').slice(0, 10)}`;
+  const existing = snapshotId ? gapSnapshotPool.get(snapshotId) : undefined;
+  const canReuse = Boolean(
+    snapshotId && (!existing || (existing.project_id === projectId && existing.filter_key === filterKey)),
+  );
+  const id = canReuse ? (snapshotId as string) : `s_${randomUUID().replaceAll('-', '').slice(0, 10)}`;
   if (!gapSnapshotPool.has(id) && gapSnapshotPool.size >= GAP_SNAPSHOT_MAX_SIZE) {
     const oldestKey = gapSnapshotPool.keys().next().value;
     if (oldestKey !== undefined) gapSnapshotPool.delete(oldestKey);

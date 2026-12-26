@@ -815,7 +815,6 @@ export function deleteCase(projectId: string, caseId: unknown, root: string = wo
 export function deleteProject(projectId: string, root: string = workspace()): void {
   withProject(projectId, () => {
     const folder = projectPath(projectId, root);
-    rmSync(folder, { recursive: true, force: true });
     storage(3, (connection: SqliteConnection) => transaction(connection, () => {
       connection.prepare('DELETE FROM case_definitions WHERE project_id = ?').run(projectId);
       connection.prepare('DELETE FROM deleted_cases WHERE project_id = ?').run(projectId);
@@ -824,6 +823,7 @@ export function deleteProject(projectId: string, root: string = workspace()): vo
       connection.prepare('DELETE FROM projects WHERE id = ?').run(projectId);
       connection.prepare('DELETE FROM tasks WHERE project_id = ?').run(projectId);
     }), { root });
+    rmSync(folder, { recursive: true, force: true });
   }, root);
 }
 

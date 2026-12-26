@@ -398,7 +398,16 @@ function loadSpecObject(input: unknown): UnknownRecord {
   } catch {
     // Treat input as inline spec text.
   }
-  const parsed: unknown = text.startsWith('{') ? JSON.parse(text) : parseSimpleYaml(text);
+  let parsed: unknown;
+  if (text.startsWith('{')) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return {};
+    }
+  } else {
+    parsed = parseSimpleYaml(text);
+  }
   return isRecord(parsed) ? parsed : {};
 }
 

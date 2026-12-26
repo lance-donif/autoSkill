@@ -715,6 +715,17 @@ async function submitKernel(
         existingIds.add(dup.id);
         continue;
       }
+      const entryKey = typeof entry.case.case_key === 'string' ? entry.case.case_key.trim() : '';
+      if (entryKey) {
+        const keyHit = findExistingCaseByKey(entryKey, activeCases, stagedCases, candidateAuth);
+        if (keyHit?.caseRecord?.id && !builtCases.some((bc) => bc !== entry.case && bc.id === keyHit.caseRecord.id)) {
+          throw makeCodedError(
+            'DUPLICATE_CASE_KEY',
+            `并发提交触发重复业务用例键（${entryKey}），与已存在用例 ${keyHit.caseRecord.id} 冲突；请改用 update 或 upsert`,
+            { existing_case_id: keyHit.caseRecord.id, case_key: entryKey, next_action: { operation: 'case.submit', update: keyHit.caseRecord.id } },
+          );
+        }
+      }
       if (existingIds.has(oldId)) {
         const freshId = allocateCaseId(projectId, entry.case.kind, existingIds, root);
         remapAllocatedCaseId(entry, builtCases, candidateAuth, oldId, freshId);

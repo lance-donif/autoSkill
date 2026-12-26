@@ -537,6 +537,8 @@ export class Request {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       total += buf.length;
       if (total > maxBytes) {
+        this._bodyConsumed = true;
+        this._res.setHeader('Connection', 'close');
         throw new HttpException(413, `请求体超过大小上限（最大 ${maxBytes} 字节）`);
       }
       chunks.push(buf);
@@ -651,7 +653,7 @@ function parseMultipart(
         throw new ValueError(`最多只能上传 ${maxFiles} 个文件`);
       }
       if (payload.length > maxFileSize) {
-        throw new ValueError('资料文件最大为 32 MiB');
+        throw new ValueError(`上传文件超过大小上限（最大 ${Math.round(maxFileSize / (1024 * 1024))} MiB）`);
       }
       const data = Buffer.from(payload);
       fields.set(name, {

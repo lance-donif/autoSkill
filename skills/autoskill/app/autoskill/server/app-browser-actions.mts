@@ -1,5 +1,5 @@
 import { textOrEmpty } from '../core/text.mts';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import * as browserConfig from '../browser-config.mts';
 import * as browserDraft from '../browser-draft.mts';
@@ -662,7 +662,11 @@ export async function prepareInteractiveAction(browserSession: string, args: str
         if (!ir.is_safe_upload_path(filePath)) throw new Error(`禁止上传敏感路径：${filePath}`);
         const abs = resolve(filePath);
         if (!existsSync(abs)) throw new Error(`上传文件不存在：${abs}`);
-        return abs;
+        const real = realpathSync(abs);
+        if (!ir.is_safe_upload_path(abs) || !ir.is_safe_upload_path(real)) {
+          throw new Error(`禁止上传敏感路径：${filePath}`);
+        }
+        return real;
       });
       execArgs = ['upload', toAgentSelector(args[1] ?? ''), ...resolvedFiles];
       draftArgs = ['upload', args[1] ?? '', ...resolvedFiles];

@@ -187,9 +187,13 @@ function resolveWithSnapshot(value: unknown, snap: SecretSnapshot): unknown {
       if (typeof found !== 'string') throw new TypeError(`凭据 ${name} 需要是文字`);
       return found;
     };
-    return value
-      .replace(REF, (_match, name: string) => lookupString(name))
-      .replace(TOTP_REF, (_match, name: string) => generateTotp(lookupString(name)));
+    return value.replace(
+      /\$\{(ENV|TOTP):([A-Za-z_][A-Za-z0-9_]*)\}/g,
+      (_match, kind: string, name: string) => {
+        const secret = lookupString(name);
+        return kind === 'TOTP' ? generateTotp(secret) : secret;
+      },
+    );
   }
   if (Array.isArray(value)) return value.map((item) => resolveWithSnapshot(item, snap));
   if (isRecord(value)) {

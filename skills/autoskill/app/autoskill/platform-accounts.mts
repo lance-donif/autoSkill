@@ -391,8 +391,8 @@ function readLeaseStoreUnlocked(root: string): LeaseStore {
 
 function writeLeaseStoreUnlocked(root: string, store: LeaseStore): void {
   const normalized = isRecord(store) && isRecord(store.projects) ? store : emptyLeaseStore();
-  memoryLeasesByRoot.set(rootCacheKey(root), structuredClone(normalized));
   writeJson(accountLeasesFile(root), normalized);
+  memoryLeasesByRoot.set(rootCacheKey(root), structuredClone(normalized));
 }
 
 function pruneExpiredLeases(store: LeaseStore, nowMs: number): boolean {
@@ -515,9 +515,16 @@ export function acquireAccountLease(
     const projLeases: Record<string, LeaseRecord> = isRecord(existingProjLeases) ? existingProjLeases : {};
     store.projects[proj] = projLeases;
 
+    const leasedByOther = new Set<string>();
+    for (const leases of Object.values(store.projects)) {
+      if (!isRecord(leases)) continue;
+      for (const [accId, rec] of Object.entries(leases)) {
+        if (rec?.holder_id !== holder) leasedByOther.add(accId);
+      }
+    }
     let chosen = pool.find((item) => projLeases[item.id]?.holder_id === holder) ?? null;
     if (!chosen) {
-      chosen = pool.find((item) => !Object.hasOwn(projLeases, item.id)) ?? null;
+      chosen = pool.find((item) => !leasedByOther.has(item.id) && !Object.hasOwn(projLeases, item.id)) ?? null;
     }
     if (!chosen) {
       if (Object.keys(projLeases).length === 0) Reflect.deleteProperty(store.projects, proj);

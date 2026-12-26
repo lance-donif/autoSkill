@@ -545,8 +545,8 @@ function buildNodeRank(
     tier_rank: scheduled?.tier_rank ?? TIER_RANK.remaining_replay,
     priority_weight: priorityWeight(caseObj),
     prerequisite: !targetSet.has(caseId),
-    execution_strategy: EXECUTION_STRATEGIES.MODEL_FREE_REPLAY,
-    ai_calls_required: false,
+    execution_strategy: scheduled?.execution_strategy ?? EXECUTION_STRATEGIES.MODEL_FREE_REPLAY,
+    ai_calls_required: scheduled?.ai_calls_required ?? false,
   };
 }
 

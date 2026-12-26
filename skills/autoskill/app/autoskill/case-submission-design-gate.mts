@@ -845,7 +845,7 @@ export function automationFingerprint(caseObj: unknown): string {
       params: rec.params ?? null,
       json: rec.json ?? null,
       form: rec.form ?? null,
-      assertions: Array.isArray(rec.assertions) ? rec.assertions : [],
+      assertions: rec.assertions ?? null,
     });
   }
   return '';

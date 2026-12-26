@@ -120,8 +120,8 @@ function defaultDirectory(): string {
 
 export function outputPath(value: string, root?: string | null): string {
   const expanded = expandHome(value);
-  const file = resolve(root ? join(root, expanded) : expanded);
-  if (root !== null && root !== undefined && !isInside(file, root)) {
+  const file = root ? resolve(root, expanded) : resolve(expanded);
+  if (root !== null && root !== undefined && !isInside(root, file)) {
     throw new Error(`通过后台服务执行时，输出位置必须在 autoSkill 数据目录内（${root}）；省略输出位置即可使用默认位置`);
   }
   return file;

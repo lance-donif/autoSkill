@@ -141,10 +141,19 @@ export function normalizeConstraintRecord(raw: unknown, defaultSource = 'unknown
   const maxVal = raw.max ?? raw.maximum;
   const minLenVal = raw.minlength ?? raw.minLength;
   const maxLenVal = raw.maxlength ?? raw.maxLength;
-  if (minVal !== undefined) normalized.min = Number(minVal);
-  if (maxVal !== undefined) normalized.max = Number(maxVal);
-  if (minLenVal !== undefined) normalized.minlength = Number(minLenVal);
-  if (maxLenVal !== undefined) normalized.maxlength = Number(maxLenVal);
+  const toFiniteNum = (v: unknown): number | undefined => {
+    if (v === undefined || v === null || (typeof v === 'string' && v.trim() === '')) return undefined;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : undefined;
+  };
+  const minNum = toFiniteNum(minVal);
+  const maxNum = toFiniteNum(maxVal);
+  const minLenNum = toFiniteNum(minLenVal);
+  const maxLenNum = toFiniteNum(maxLenVal);
+  if (minNum !== undefined) normalized.min = minNum;
+  if (maxNum !== undefined) normalized.max = maxNum;
+  if (minLenNum !== undefined) normalized.minlength = minLenNum;
+  if (maxLenNum !== undefined) normalized.maxlength = maxLenNum;
   if (raw.pattern !== undefined) normalized.pattern = String(raw.pattern);
 
   const enumVal = Array.isArray(raw.enum) ? raw.enum : (Array.isArray(raw.options) ? raw.options : null);

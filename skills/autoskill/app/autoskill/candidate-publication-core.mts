@@ -1982,6 +1982,8 @@ export function promoteRetestedCandidates(
     const ledger = readStabilityLedger(projectId, root);
     const stamp = now();
     for (const c of toPromote) {
+      const prev = ledger[c.id] ?? null;
+      if (prev && !canTransitionStability(prev.grade, STABILITY_GRADES.VERIFIED)) continue;
       applyStabilityLedgerEntry(
         ledger,
         projectId,

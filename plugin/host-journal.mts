@@ -171,6 +171,7 @@ export function extractLifecycleState(source: unknown): LifecycleRecord | null {
   }
   if (coverageMode) result.coverage_mode = coverageMode;
   if (frozenIds.size) result.frozen_case_ids = [...frozenIds];
+  if (sourceRecord?.replace_frozen_case_ids === true) result.replace_frozen_case_ids = true;
 
   const designVersion = firstDefined(sources, ['design_version']) ?? dataDesign?.version;
   if (typeof designVersion === 'number' || (typeof designVersion === 'string' && designVersion.trim())) {
@@ -186,7 +187,9 @@ export function extractLifecycleState(source: unknown): LifecycleRecord | null {
   const nextFeature = compactFeatureRef(firstDefined(sources, ['next_pending_feature', 'next_feature']));
   if (nextFeature) result.next_pending_feature = nextFeature;
 
-  return LIFECYCLE_FIELDS.some((field) => result[field] !== undefined) ? result : null;
+  return LIFECYCLE_FIELDS.some((field) => result[field] !== undefined) || result.replace_frozen_case_ids === true
+    ? result
+    : null;
 }
 
 export function mergeLifecycleState(saved: unknown, incoming: unknown): LifecycleRecord | null {
@@ -197,7 +200,9 @@ export function mergeLifecycleState(saved: unknown, incoming: unknown): Lifecycl
   const differentProject = Boolean(patch.project_id && base?.project_id && patch.project_id !== base.project_id);
   const differentAgent = Boolean(patch.agent_id && base?.agent_id && patch.agent_id !== base.agent_id);
   if (!base || differentProject || differentAgent) {
-    return { ...patch };
+    const clean: LifecycleRecord = { ...patch };
+    Reflect.deleteProperty(clean, 'replace_frozen_case_ids');
+    return clean;
   }
   const merged: LifecycleRecord = { ...base };
   if (patch.project_id) merged.project_id = patch.project_id;

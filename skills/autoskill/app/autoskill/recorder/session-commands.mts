@@ -556,7 +556,10 @@ export async function browserBatch(
         completed.push({ index, kind: 'browser', ...outcome });
       }
     } catch (error: unknown) {
-      if (!(error instanceof RecordError || error instanceof agent.AgentError || errorName(error) === 'ValueError')) throw error;
+      if (!(error instanceof RecordError || error instanceof agent.AgentError || errorName(error) === 'ValueError')) {
+        saveRec(rec);
+        throw error;
+      }
       failedIndex = index;
       failureError = errorMessage(error);
       failureCode = errorCode(error) ?? null;
@@ -576,7 +579,10 @@ export async function browserBatch(
     try {
       tree = await snapshot(rec, delta ? { interactive: true, delta: true } : true);
     } catch (error: unknown) {
-      if (exitCode === 0) throw error;
+      if (exitCode === 0) {
+        saveRec(rec);
+        throw error;
+      }
     }
   }
   for (let i = 0; i < completed.length; i += 1) {

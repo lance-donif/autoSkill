@@ -952,7 +952,11 @@ export class HostService {
         taskSessionId: bindingRec.task_session_id,
       });
     }
-    const scopedData: UnknownRecord = { ...data, agent_id: agentId };
+    const scopedData: UnknownRecord = {
+      ...data,
+      agent_id: agentId,
+      ...(data?._step_status !== undefined ? { _step_status: data._step_status } : {}),
+    };
     const savedLifecycle = await this.getCompactionCheckpoint(scopeKey).catch(() => null);
     const lifecycle = compactionCheckpoint(scopedData, savedLifecycle);
     await this.persistLifecycle(scopeKey, scopedData);
@@ -1464,11 +1468,11 @@ export class HostService {
       });
       return;
     }
+    const nextProjectId = projectId ?? prev.projectId ?? prev.project_id;
     capMap(this.browserContext, scopeKey, {
       ...prev,
       session,
-      projectId,
-      project_id: projectId,
+      ...(nextProjectId !== undefined ? { projectId: nextProjectId, project_id: nextProjectId } : {}),
       explicitProject: Boolean(explicitProject || prev.explicitProject),
     });
   }
@@ -1628,7 +1632,11 @@ export class HostService {
         body.args[0] === 'close',
         Boolean(argsRec.project_id),
       );
-      const scopedResult: UnknownRecord = { ...result, agent_id: agentId };
+      const scopedResult: UnknownRecord = {
+        ...result,
+        agent_id: agentId,
+        ...(result?._step_status !== undefined ? { _step_status: result._step_status } : {}),
+      };
       await this.persistLifecycle(scopeKey, scopedResult);
       return result;
     } catch (error) {

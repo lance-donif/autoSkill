@@ -317,7 +317,8 @@ export function simulateXStatePath(compiled: CompiledXStateMachine | null, event
     let acceptedAll = true;
     for (const ev of eventList) {
       const prevKey = String(actor.getSnapshot().value);
-      const canAccept = Boolean(compiled.config.states?.[prevKey]?.on?.[ev]);
+      const stateOn = compiled.config.states?.[prevKey]?.on;
+  const canAccept = Boolean(stateOn && Object.hasOwn(stateOn, ev) && stateOn[ev]);
       actor.send({ type: ev });
       const snap = actor.getSnapshot();
       const nextKey = String(snap.value);

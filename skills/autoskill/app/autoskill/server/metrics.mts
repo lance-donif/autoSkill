@@ -148,8 +148,10 @@ export function normalize(stamp: unknown): string | null {
   let ms = checkDate.getTime();
   if (match[8] && match[8] !== 'Z') {
     const clean = match[8].replace(':', '');
-    const offMin = Number(clean.slice(1, 3)) * 60 + Number(clean.slice(3, 5));
-    if (offMin >= 24 * 60) throw new Error('时间范围格式不正确');
+    const offHours = Number(clean.slice(1, 3));
+    const offMins = Number(clean.slice(3, 5));
+    if (offHours >= 24 || offMins >= 60) throw new Error('时间范围格式不正确');
+    const offMin = offHours * 60 + offMins;
     ms -= (clean[0] === '-' ? -offMin : offMin) * 60_000;
   }
   return new Date(ms).toISOString().replace(/Z$/, '+00:00');
@@ -595,7 +597,10 @@ export function runValues(
     blocked = targetRows.filter((item) => item.status === 'Blocked').length;
     blockedUnstarted = targetRows.filter((item) => {
       if (item.status !== 'Blocked') return false;
-      const parsed = typeof item.detail === 'string' ? (JSON.parse(item.detail) as unknown) : (item.detail || {});
+      let parsed: unknown = item.detail || {};
+      if (typeof item.detail === 'string') {
+        try { parsed = JSON.parse(item.detail) as unknown; } catch { parsed = {}; }
+      }
       const detail = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
       return !detail.target_started;
     }).length;
@@ -637,7 +642,10 @@ export function resultCounts(scope: Scope): SqlRow {
 function attemptOutcomes(row: StateRow): [string, string] {
   const v = row.state.outcome;
   if (row.state.evidence !== 'valid') return [v, v];
-  const detail = typeof row.detail === 'string' ? (JSON.parse(row.detail) as unknown) : row.detail;
+  let detail: unknown = row.detail;
+  if (typeof row.detail === 'string') {
+    try { detail = JSON.parse(row.detail) as unknown; } catch { detail = {}; }
+  }
   const attempts = detail && typeof detail === 'object' ? (detail as Record<string, unknown>).attempts : null;
   if (!Array.isArray(attempts) || !attempts.length) return [v, v];
   return [

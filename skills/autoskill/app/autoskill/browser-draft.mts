@@ -1290,6 +1290,8 @@ export function recordRawStep(
     const current = readDraft(session, { root });
     if (asRecord(tokenValues)) current.token_values = { ...current.token_values, ...tokenValues };
     const stepsBefore = current.steps.length;
+    let tagStart = stepsBefore;
+    let tagEnd: number | null = null;
     if (op === 'close') {
       if (current.write_ops > 0 || current.steps.some((item) => asRecord(item) && Object.hasOwn(item, 'assertion'))) {
         current.refs = {};
@@ -1404,7 +1406,9 @@ export function recordRawStep(
         step.prompt_text = recordedValue !== null ? String(recordedValue) : args.slice(2).join(' ');
       }
       // The dialog is answered after the action that raised it, but replay must know the answer before that action runs.
-      current.steps.splice(Math.max(0, current.steps.length - 1), 0, step);
+      tagStart = Math.max(0, current.steps.length - 1);
+      tagEnd = tagStart + 1;
+      current.steps.splice(tagStart, 0, step);
       changed = true;
     } else if (TARGETED_NO_VAL.has(op)) {
       const targetObj = normalizeStepTarget(args[1], locators, current.refs);
@@ -1437,7 +1441,8 @@ export function recordRawStep(
 
     if (changed) {
       const stepMode = resolveOperationMode(op, current, meta, args, found);
-      for (let index = stepsBefore; index < current.steps.length; index += 1) {
+      const loopEnd = tagEnd !== null ? Math.min(tagEnd, current.steps.length) : current.steps.length;
+      for (let index = tagStart; index < loopEnd; index += 1) {
         const existing = current.steps[index];
         if (!existing) continue;
         current.steps[index] = tagStepMode(templatizeStep(existing, current.token_values), stepMode);

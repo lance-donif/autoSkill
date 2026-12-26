@@ -204,7 +204,7 @@ async function spawnRun(runId: string): Promise<number | undefined | null> {
     await handleSpawnFailure(runId, token, error);
     return null;
   }
-  _executors.set(child.pid, child);
+  if (child.pid !== undefined) _executors.set(child.pid, child);
   child.once('error', (error: unknown) => {
     _executors.delete(child.pid);
     void handleSpawnFailure(runId, token, error).catch((err: unknown) => {
@@ -217,6 +217,7 @@ async function spawnRun(runId: string): Promise<number | undefined | null> {
     _executors.delete(child.pid);
     wakeWorkers();
   });
+  if (child.pid === undefined) return null;
   const owner = runtimeIdentity.current(child.pid) as Record<string, unknown>;
   const ownerJson = `{${Object.entries(owner).map(([k, v]) => `${JSON.stringify(k)}: ${JSON.stringify(v)}`).join(', ')}}`;
   database.execute(

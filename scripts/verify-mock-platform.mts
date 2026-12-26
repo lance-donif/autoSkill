@@ -1547,7 +1547,7 @@ async function recordLoginAndFreezeDesign(
 
   const interactiveRoles = new Set(['textbox', 'searchbox', 'combobox', 'listbox', 'button', 'checkbox', 'radio', 'switch', 'spinbutton']);
   const visibleControls = appControls
-    .filter((c) => Boolean(c.ref) && interactiveRoles.has(String(c.role ?? '').toLowerCase()))
+    .filter((c) => Boolean(c.ref) && interactiveRoles.has(String(c.role ?? '').toLowerCase()) && !/退出|logout|sign\s*out/i.test(String(c.label ?? '')))
     .slice(0, 6)
     .map((c, idx) => ({
       feature_id: 'F01',

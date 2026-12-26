@@ -125,7 +125,7 @@ export function wouldCreateParentCycle(
     if (!isRecord(row)) break;
     cursor = textOrEmpty(row.parent_page_id).trim();
   }
-  return Boolean(cursor && visited.has(cursor));
+  return Boolean(cursor);
 }
 
 export function findReusableStateNode(

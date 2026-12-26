@@ -1287,21 +1287,21 @@ async function main() {
   };
   if (process.env.CHROME_BINARY) options.executablePath = process.env.CHROME_BINARY;
   const browser = await chromium.launch(options);
-  const contextOptions = {
-    ignoreHTTPSErrors: ignoreHttpsErrors(${JSON.stringify(tlsConfig)}, BASE_URL),
-    ...(headless ? { viewport: { width: 1920, height: 1080 } } : { viewport: null }),
-  };
-  const context = await browser.newContext(contextOptions);
-  context.on('dialog', (dialog) => {
-    const source = dialog.page();
-    const choice = pendingDialogs.get(source);
-    pendingDialogs.delete(source);
-    const decision = choice?.response === 'dismiss' ? dialog.dismiss() : dialog.accept(choice?.promptText ?? undefined);
-    decision.catch(() => {});
-  });
-  context.setDefaultTimeout(TIMEOUT * 1000);
-  let page = await context.newPage();
   try {
+    const contextOptions = {
+      ignoreHTTPSErrors: ignoreHttpsErrors(${JSON.stringify(tlsConfig)}, BASE_URL),
+      ...(headless ? { viewport: { width: 1920, height: 1080 } } : { viewport: null }),
+    };
+    const context = await browser.newContext(contextOptions);
+    context.on('dialog', (dialog) => {
+      const source = dialog.page();
+      const choice = pendingDialogs.get(source);
+      pendingDialogs.delete(source);
+      const decision = choice?.response === 'dismiss' ? dialog.dismiss() : dialog.accept(choice?.promptText ?? undefined);
+      decision.catch(() => {});
+    });
+    context.setDefaultTimeout(TIMEOUT * 1000);
+    let page = await context.newPage();
 ${calls}
   } finally {
     await browser.close();

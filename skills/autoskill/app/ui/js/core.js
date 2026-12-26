@@ -197,9 +197,12 @@ export function bounds(s = scope()) {
   if (s.range === '7d') return { start: days(6), end: null };
   if (s.range === '30d') return { start: days(29), end: null };
   if (s.range === 'custom' && s.from && s.to) {
+    const start = startOfDay(new Date(s.from + 'T00:00:00'));
     const end = startOfDay(new Date(s.to + 'T00:00:00'));
-    end.setDate(end.getDate() + 1);
-    return { start: startOfDay(new Date(s.from + 'T00:00:00')), end };
+    if (Number.isFinite(start.getTime()) && Number.isFinite(end.getTime())) {
+      end.setDate(end.getDate() + 1);
+      return { start, end };
+    }
   }
   return { start: null, end: null };
 }

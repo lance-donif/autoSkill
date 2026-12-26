@@ -225,7 +225,7 @@ export function isPositiveLoginFlow(payload: JsonRecord, caseObj?: CaseRecord | 
 
   const hasLoginTitle = LOGIN_TITLE_RE.test(title);
   const leavesLogin = assertsLeavingLoginOrSuccess(assertions);
-  if (hasLoginTitle && looksLoginScopedActions(actions)) return true;
+  if (hasLoginTitle && (fillsPassword || leavesLogin) && looksLoginScopedActions(actions)) return true;
   if (authStart && fillsPassword && leavesLogin && looksLoginScopedActions(actions)) return true;
   // Also catch explicit modal-dismiss-after-login variants even if title emphasizes modal.
   const touchesModal = actions.some((s) => MODAL_DISMISS_HINT_RE.test(stepTextBlob(s)));

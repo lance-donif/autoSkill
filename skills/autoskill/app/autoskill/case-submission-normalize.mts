@@ -701,8 +701,11 @@ export function resolveDependsOn(
     deps = current ? (projects.dependsOn(current) as string[]).filter((item) => item !== caseId) : [];
   }
   const uiLogin = auth.ui_case;
-  const stagedLogin = !uiLogin ? (candidatePublication.findStagedLogin(projectId, 'ui', root) as { case_id?: string } | null)?.case_id : null;
-  const effectiveLogin = uiLogin && activeIds.has(uiLogin) ? uiLogin : stagedLogin;
+  const hasActiveUiLogin = Boolean(uiLogin && activeIds.has(uiLogin));
+  const stagedLogin = !hasActiveUiLogin
+    ? (candidatePublication.findStagedLogin(projectId, 'ui', root) as { case_id?: string } | null)?.case_id
+    : null;
+  const effectiveLogin = hasActiveUiLogin ? uiLogin : stagedLogin;
   if (kind === 'ui' && effectiveLogin && (activeIds.has(effectiveLogin) || effectiveLogin === stagedLogin)) {
     const isLoginTarget = Boolean(payload.as_login) || caseId === effectiveLogin;
     if (payload.no_login) {
@@ -935,8 +938,9 @@ export function applyMetadata(c: CaseRecord, payload: JsonRecord, current: CaseR
   if (Array.isArray(rawReqIds)) {
     const cleanedReqs = cleanStrIds(rawReqIds);
     if (cleanedReqs.length) {
-      c.requirement_ids = cleanedReqs;
-      c.extensions.requirement_ids = cleanedReqs;
+      const mergedReqs = [...new Set([...preservedReqs, ...cleanedReqs])];
+      c.requirement_ids = mergedReqs;
+      c.extensions.requirement_ids = mergedReqs;
     }
   } else if (Array.isArray(current?.extensions?.requirement_ids) && current.extensions.requirement_ids.length) {
     c.extensions.requirement_ids = [...current.extensions.requirement_ids];

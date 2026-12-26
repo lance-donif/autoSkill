@@ -663,7 +663,7 @@ async function launch({ executablePath, stateFile, headed, ignoreHTTPSErrors, or
     viewport: headed ? null : { width: 1920, height: 1080 },
     args: [...QUIET_CHROME_ARGS, '--remote-debugging-port=0', ...(headed ? ['--start-maximized'] : [])],
   });
-  state.context = context;
+  try {
   if (typeof context.addInitScript === 'function') {
     await context.addInitScript(CLOSED_SHADOW_INIT_JS).catch(() => undefined);
   }
@@ -751,6 +751,12 @@ async function launch({ executablePath, stateFile, headed, ignoreHTTPSErrors, or
   context.on('page', track);
   context.on('dialog', (dialog) => { enqueueDialog(state, dialog); });
   context.on('close', () => { if (!stopping) void stop(); });
+  state.context = context;
+  } catch (err) {
+    state.context = undefined;
+    await context.close().catch(() => undefined);
+    throw err;
+  }
 }
 
 async function stop(): Promise<void> {

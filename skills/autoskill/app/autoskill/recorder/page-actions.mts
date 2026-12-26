@@ -546,7 +546,11 @@ async function tabCommand(state: ControllerDiagState, command?: string, value?: 
   } else if (command && command !== 'list') {
     const target = command === 'close' || command === 'switch' ? value : command;
     const ids = await Promise.all(tabs.values());
-    const idx = target == null ? -1 : (ids.includes(target) ? ids.indexOf(target) : Number(target));
+    const idx = target == null
+      ? -1
+      : (ids.includes(target)
+          ? ids.indexOf(target)
+          : (/^\d+$/.test(target.trim()) ? Number.parseInt(target.trim(), 10) : -1));
     const page = target == null ? state.page : [...tabs.keys()][idx];
     if (!page) throw new Error('找不到指定标签页');
     if (command === 'close') {
@@ -557,8 +561,13 @@ async function tabCommand(state: ControllerDiagState, command?: string, value?: 
       state.page = page;
     }
   }
-  return { tabs: await Promise.all([...tabs].map(async ([page, id], index) => ({
-    index, tabId: await id, targetId: await id, title: await page.title(), url: fromBrowserLoopbackUrl(page.url()), active: state.page === page,
+  return { tabs: await Promise.all([...tabs].filter(([page]) => !page.isClosed()).map(async ([page, id], index) => ({
+    index,
+    tabId: await id,
+    targetId: await id,
+    title: await page.title().catch(() => ''),
+    url: fromBrowserLoopbackUrl(page.url()),
+    active: state.page === page,
   }))) };
 }
 

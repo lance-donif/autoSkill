@@ -226,8 +226,11 @@ async function openRecording(
     networkCapture = await capture.start(sessionName(), recordingDir());
     if (!reuse) page = await openUrl(startUrl, Number(config.page_load_seconds ?? 90));
   } catch (error: unknown) {
-    await capture.stop(networkCapture);
-    agent.call(sessionName(), ['close'], { check: false, timeout: 30 });
+    try {
+      await capture.stop(networkCapture);
+    } finally {
+      agent.call(sessionName(), ['close'], { check: false, timeout: 30 });
+    }
     if (rec.setup_status === 'verified') {
       rec.setup_status = 'interrupted';
       saveRec(rec);
@@ -531,7 +534,12 @@ export async function start(
       await capture.stop(rec.network_capture as CaptureHandleLike);
       rec.network_capture = null;
       rec.start_url = relative(startUrl, config.base_url);
-      stateFile = await runManagedLogin(projectId, managedLogin, config, runnerMod);
+      try {
+        stateFile = await runManagedLogin(projectId, managedLogin, config, runnerMod);
+      } catch (error: unknown) {
+        agent.call(sessionName(), ['close'], { check: false, timeout: 30 });
+        throw error;
+      }
       page = await openRecording(rec, config, startUrl, stateFile);
       note = reloginGuard
         ? `命中重登守卫「${reloginGuard.label}」，已用登录用例 ${managedLogin} 重新自动登录`

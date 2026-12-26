@@ -601,8 +601,13 @@ export function resolve(
       const freshId = allocateNextId(nextCases, item.incoming?.kind);
       const freshInternal = `uid-${shortSha256(`${freshId}:${now()}:${Math.random()}`, 32)}`;
       const baseTitle = String(item.incoming?.title || item.incoming?.name || item.case_id);
+      const clonedIncoming = structuredClone(item.incoming);
+      Reflect.deleteProperty(clonedIncoming, 'case_key');
+      if (isRecord(clonedIncoming.extensions)) {
+        Reflect.deleteProperty(clonedIncoming.extensions, 'case_key');
+      }
       const splitCase = withInternalId({
-        ...structuredClone(item.incoming),
+        ...clonedIncoming,
         id: freshId,
         title: `${baseTitle}（同步分支）`,
       }, freshInternal);

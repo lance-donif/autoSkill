@@ -62,10 +62,14 @@ class WebDriverClient {
       child = spawn(bin, args, { stdio: 'ignore', windowsHide: true });
       endpoint = 'http://127.0.0.1:' + port;
       const deadline = performance.now() + 15000;
+      let ready = false;
       while (performance.now() < deadline) {
         try {
           const res = await fetch(endpoint + '/status');
-          if (res.ok) break;
+          if (res.ok) {
+            ready = true;
+            break;
+          }
         } catch {
           // Wait for ChromeDriver to listen.
         }
@@ -73,6 +77,10 @@ class WebDriverClient {
           throw new Error('ChromeDriver 启动失败，退出码 ' + child.exitCode);
         }
         await sleepMs(50);
+      }
+      if (!ready) {
+        if (child.exitCode === null) child.kill();
+        throw new Error('ChromeDriver 启动超时（15s 内未就绪）');
       }
     }
 
@@ -97,20 +105,26 @@ class WebDriverClient {
         },
       },
     };
-    const res = await fetch(endpoint + '/session', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (!res.ok || data.value?.error) {
-      if (child) child.kill();
-      throw new Error('创建 WebDriver 会话失败：' + (data.value?.message || res.status));
+    let client = null;
+    try {
+      const res = await fetch(endpoint + '/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok || data.value?.error) {
+        throw new Error('创建 WebDriver 会话失败：' + (data.value?.message || res.status));
+      }
+      client = new WebDriverClient(endpoint, data.value.sessionId);
+      client.child = child;
+      await client.cmd('POST', '/timeouts', { pageLoad: Math.round(timeoutSeconds * 1000) });
+      return client;
+    } catch (err) {
+      if (client) await client.quit().catch(() => {});
+      else if (child && child.exitCode === null) child.kill();
+      throw err;
     }
-    const client = new WebDriverClient(endpoint, data.value.sessionId);
-    client.child = child;
-    await client.cmd('POST', '/timeouts', { pageLoad: Math.round(timeoutSeconds * 1000) });
-    return client;
   }
 
   async cmd(method, path, body = undefined) {

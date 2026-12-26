@@ -43,8 +43,10 @@ async function loadImage(url) {
 async function embedScreenshot(shot, cache) {
   const image = shot.querySelector('img');
   const url = image.src;
-  const filename = decodeURIComponent(new URL(url).pathname.split('/').at(-1));
+  let filename = 'screenshot';
   try {
+    const rawName = new URL(url).pathname.split('/').at(-1) || filename;
+    try { filename = decodeURIComponent(rawName); } catch { filename = rawName; }
     if (!cache.has(url)) cache.set(url, loadImage(url));
     const embedded = await cache.get(url);
     image.loading = 'eager';

@@ -1102,6 +1102,9 @@ export function appendDesignPlan(
         case_lineage: nextLineage,
       };
       const nextHash = computeCanonicalDesignHash(id, nextDesign);
+      const outOfScopeChanged =
+        Array.isArray(body.out_of_scope)
+        && stableJson(outOfScope) !== stableJson(current.design.out_of_scope);
       const netChanged =
         casesMerged.appended > 0
         || casesMerged.updated > 0
@@ -1109,6 +1112,7 @@ export function appendDesignPlan(
         || fsMerged.addedScenarios > 0
         || removedCases > 0
         || removedScenarios > 0
+        || outOfScopeChanged
         || isReplace;
       const hashChanged = nextHash !== current.design_hash;
 
