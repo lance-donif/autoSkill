@@ -58,6 +58,11 @@ jobs:
         working-directory: blood-rewrite/crates/autoskill_bin
         run: blood build --release -o /tmp/autoskill-blood
 
+      - name: Test real Chromium replay on Linux
+        if: runner.os == 'Linux'
+        shell: pwsh
+        run: ./blood-rewrite/scripts/verify-replay.ps1 -Binary /tmp/autoskill-blood
+
       - name: Upload Linux binary artifact
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
@@ -126,6 +131,7 @@ jobs:
             Copy-Item $_.FullName $dest -Force
           }
           & ./blood-rewrite/scripts/verify-windows.ps1 -SkillDir "$stage\skills\autoskill"
+          & ./blood-rewrite/scripts/verify-replay.ps1 -Binary "$stage\skills\autoskill\autoskill-blood.exe"
           Compress-Archive -Path "$stage\*" -DestinationPath "$env:RUNNER_TEMP\autoskill-blood-windows-x64-bundle.zip" -Force
 
       - name: Upload Windows x64 bundle artifact

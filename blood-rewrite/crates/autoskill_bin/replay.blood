@@ -1,0 +1,152 @@
+namespace autoskill_bin
+
+@derive(std.Json)
+priv struct RecordingList {
+    items: Vec<autoskill_server.RecordingSession>
+}
+
+@derive(std.Json)
+priv struct RunAck {
+    ok: bool
+    status: str
+}
+
+// Recompile the typed steps here. The service's generated_script is never executed.
+priv fn replay_source(rec: autoskill_server.RecordingSession) -> Option<str> {
+    if rec.status != "finalized" || rec.steps.len() < 2 { return .None }
+    if rec.steps[0].action != "goto" { return .None }
+    let last = rec.steps[rec.steps.len() - 1].action
+    if last != "assert_visible" && last != "assert_text" { return .None }
+    for step in rec.steps {
+        if !autoskill_server.validate_recorded_step(step) { return .None }
+        if step.action != std.text.ascii_lower_str(step.action.trim()) { return .None }
+        if step.action == "goto" {
+            let _ = http.parse_url(step.value) ?? return .None
+        }
+    }
+    let script = autoskill_server.compile_recording_to_playwright("autoSkill replay", rec.steps)
+    script.push(r#"
+const browser = await chromium.launch({
+  headless: true, executablePath: process.env.AUTOSKILL_BROWSER_PATH || undefined
+});
+try {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(15000);
+  await run(page);
+} finally {
+  await browser.close();
+}
+process.stdout.write('autoskill:verified');
+"#)
+    .Some(script)
+}
+
+priv fn replay_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for key in ["PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
+                "LOCALAPPDATA", "APPDATA", "TMP", "TEMP", "TMPDIR", "LANG", "LC_ALL",
+                "PLAYWRIGHT_BROWSERS_PATH", "AUTOSKILL_BROWSER_PATH"] {
+        if std.sys.Env.var_non_empty(key) is .Some(v) { env.push("$key=$v") }
+    }
+    env
+}
+
+// Stdin keeps values out of process listings and avoids Windows command-line limits.
+priv fn run_recorded_script(source: str) -> str needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command("node")
+    cmd.args = ["--input-type=module", "-"]
+    cmd.env = .Some(replay_env())
+    cmd.timeout_ns = 120_000_000_000
+    let child = std.sys.spawn_stdin(cmd) ?? return "node_spawn_failed"
+    child.write_all(source) catch {
+        std.sys.IoError { .. } => {
+            std.sys.PipeChild.abort(move child)
+            return "replay_input_failed"
+        }
+    }
+    let out = std.sys.PipeChild.close(move child) ?? return "replay_process_error"
+    if out.timed_out { return "replay_timeout" }
+    if out.status is .Code { code } && code == 0 && out.stdout == "autoskill:verified" { return "" }
+    if out.stderr.contains("assert_text failed:") { return "assert_text_failed" }
+    if out.stderr.contains("assert_visible failed:") { return "assert_visible_failed" }
+    if out.stderr.contains("ERR_MODULE_NOT_FOUND") { return "playwright_core_not_found" }
+    if out.stderr.contains("browserType.launch") { return "browser_launch_failed" }
+    if out.stderr.contains("TimeoutError") { return "replay_timeout" }
+    "replay_failed"
+}
+
+priv fn replay_case(args: Vec<str>) -> ServiceReply needs { std.sys.Env, std.sys.Process, http.Client } {
+    if args.len() != 4 || !autoskill_core.is_valid_session_id(args[1]) ||
+        !autoskill_core.is_valid_session_id(args[2]) || !autoskill_core.is_valid_session_id(args[3]) {
+        return local_error(2, "usage: autoskill-blood replay <project> <case> <run_id>")
+    }
+    let .Some(port) = service_port() else { return local_error(2, "invalid_autoskill_port") }
+    let base = "http://127.0.0.1:$port/api"
+    let listed = call_service(http.ClientRequest.get("$base/recordings?project_id=${args[1]}&case_id=${args[2]}"))
+    if listed.code != 0 { return listed }
+    let rows = std.json.decode<RecordingList>(listed.body) ?? return local_error(3, "invalid_recording_response")
+    let i = rows.items.len()
+    while i > 0 {
+        i -= 1
+        let rec = rows.items[i]
+        if rec.project_id != args[1] || rec.case_id != args[2] || rec.status != "finalized" { continue }
+        let .Some(source) = replay_source(rec) else {
+            return local_error(2, "replay_requires_valid_steps_initial_http_navigation_and_final_assertion")
+        }
+        let start = call_service(http.ClientRequest.post("$base/runs/start").with_json(autoskill_server.RunItem {
+            id: args[3].clone(), project_id: args[1].clone(), case_id: args[2].clone(), status: "running", reason: ""
+        }))
+        if start.code != 0 { return start }
+        let ack = std.json.decode<RunAck>(start.body) ?? return local_error(3, "invalid_start_response")
+        if !ack.ok || ack.status != "running" { return local_error(3, "start_not_confirmed") }
+        let reason = run_recorded_script(source)
+        let status = if reason == "" { "passed" } else { "failed" }
+        let saved = call_service(http.ClientRequest.post("$base/runs/finish").with_json(autoskill_server.FinishRunReq {
+            id: args[3].clone(), pid: std.sys.Process.pid().to_u64(), fencing_epoch: 0, status: status.clone(), reason: reason.clone()
+        }))
+        if saved.code != 0 { return saved }
+        let receipt = std.json.decode<RunAck>(saved.body) ?? return local_error(3, "invalid_finish_response")
+        if !receipt.ok || receipt.status != status { return local_error(3, "finish_not_confirmed") }
+        let body = "{\"id\":${std.json.encode(args[3])},\"status\":\"$status\",\"reason\":${std.json.encode(reason)}}"
+        return ServiceReply { code: if reason == "" { 0 } else { 1 }, body: body }
+    }
+    local_error(2, "no_finalized_recording")
+}
+
+test "replay compiles only validated steps and requires both navigation and a closing assertion" {
+    let rec = autoskill_server.RecordingSession {
+        id: "r", project_id: "p", case_id: "c", title: "T", status: "finalized",
+        steps: [], generated_script: "DO_NOT_RUN_STORED_SOURCE", browser_session: "s"
+    }
+    assert replay_source(rec) is .None
+    rec.steps.push(autoskill_server.RecordedStep { action: "goto", by: "", target: "", value: "http://localhost:8787/" })
+    rec.steps.push(autoskill_server.RecordedStep { action: "click", by: "role", target: "button", value: "" })
+    assert replay_source(rec) is .None
+    rec.steps.push(autoskill_server.RecordedStep { action: "assert_text", by: "testid", target: "info", value: "中文\"\nvalue" })
+    let .Some(source) = replay_source(rec) else {
+        assert false
+        return
+    }
+    assert !source.contains("DO_NOT_RUN_STORED_SOURCE")
+    assert source.contains("getByTestId") && source.contains("assert_text failed:")
+    assert source.contains("await browser.close()") && source.contains("autoskill:verified")
+    rec.status = "recording"
+    assert replay_source(rec) is .None
+    rec.status = "finalized"
+    rec.steps[0].value = "file:///page.html"
+    assert replay_source(rec) is .None
+    rec.steps[0].value = "https://example.org/"
+    rec.steps[1].action = "unknown"
+    assert replay_source(rec) is .None
+    rec.steps[1].action = "click"
+    rec.steps[1].by = "typo"
+    assert replay_source(rec) is .None
+}
+
+test "local client refuses to send credentials to another authority" {
+    provide { std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let foreign = call_service(http.ClientRequest.get("http://example.org:8787/api/recordings"))
+        assert foreign.code == 2 && foreign.body.contains("invalid_service_address")
+        assert call_service(http.ClientRequest.get("http://127.0.0.1:8788/api/runs")).code == 2
+    }
+}

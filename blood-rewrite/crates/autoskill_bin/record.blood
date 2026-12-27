@@ -54,32 +54,16 @@ priv fn record_request(args: Vec<str>, port: u16) -> Option<http.ClientRequest> 
     .None
 }
 
-priv fn record_error(code: u8, reason: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out("{\"error\":${std.json.encode(reason)}}\n") ?? return 1
-    code
-}
-
 priv fn record_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, http.Client } {
     if args.len() == 1 || args[1] == "help" || args[1] == "--help" {
         std.sys.Stdio.write_out(record_usage()) ?? return 1
         return if args.len() == 1 { 2 } else { 0 }
     }
-    let raw_port = std.sys.Env.var("AUTOSKILL_PORT") ?? "8787"
-    let port = std.num.parse_u64(raw_port) ?? return record_error(2, "invalid_autoskill_port")
-    if port == 0 || port > 65535 { return record_error(2, "invalid_autoskill_port") }
-    let .Some(req) = record_request(args, port.to_u16()) else {
-        return record_error(2, "invalid recording arguments, see record help")
+    let .Some(port) = service_port() else { return write_reply(local_error(2, "invalid_autoskill_port")) }
+    let .Some(req) = record_request(args, port) else {
+        return write_reply(local_error(2, "invalid recording arguments, see record help"))
     }
-    let bounded = req.with_timeout(http.ClientTimeout { total_ms: 10_000 }).with_max_response_bytes(8 * 1024 * 1024)
-    let request = if std.sys.Env.var_non_empty("AUTOSKILL_HOST_TOKEN") is .Some(token) {
-        bounded.with_bearer(token) ?? return record_error(2, "invalid_host_token")
-    } else { bounded }
-    let response = http.Client.execute(request) catch {
-        err => return record_error(3, "recording_service_unavailable: ${err.describe()}")
-    }
-    let body = response.text() ?? return record_error(3, "invalid_recording_response")
-    std.sys.Stdio.write_out("$body\n") ?? return 1
-    if response.is_ok() { 0 } else { 1 }
+    write_reply(call_service(move req))
 }
 
 test "record CLI binds only to loopback and rejects extra arguments and query injection" {

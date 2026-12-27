@@ -214,3 +214,14 @@ test "pbt: recording state machine preserves steps and case identity across retr
         }
     }
 }
+
+test "recordings query honors project and case together" {
+    let a = recording_post(empty_state(), "start", r#"{"id":"a","project_id":"p","case_id":"c","title":"A"}"#)
+    let b = recording_post(a.state, "start", r#"{"id":"b","project_id":"p","case_id":"d","title":"B"}"#)
+    let req = parse_http_request("GET /api/recordings?project_id=p&case_id=d HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let listed = route_request_with_state(req, b.state, "")
+    assert !listed.dirty && listed.response.contains("\"total\":1")
+    assert listed.response.contains("\"case_id\":\"d\"") && !listed.response.contains("\"case_id\":\"c\"")
+    let other = parse_http_request("GET /api/recordings?project_id=q&case_id=d HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    assert route_request_with_state(other, b.state, "").response.contains("\"total\":0")
+}

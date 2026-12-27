@@ -1805,10 +1805,12 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     }
     if (req.method == "GET" && req.path == "/api/recordings") {
         let pid = get_query_param(req.query, "project_id")
+        let cid = get_query_param(req.query, "case_id")
         let filtered: Vec<RecordingSession> = []
         let ri: u64 = 0
         while (ri < state.recordings.len()) {
-            if (pid == "" || state.recordings[ri].project_id == pid) {
+            if (pid == "" || state.recordings[ri].project_id == pid) &&
+               (cid == "" || state.recordings[ri].case_id == cid) {
                 filtered.push(state.recordings[ri].clone())
             }
             ri += 1
