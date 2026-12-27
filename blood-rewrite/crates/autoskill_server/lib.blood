@@ -778,15 +778,6 @@ fn extract_project_subpath(path: str, suffix: str) -> str {
     path[start..end].clone()
 }
 
-fn has_recording_id(items: Vec<RecordingSession>, id: str) -> bool {
-    let i: u64 = 0
-    while (i < items.len()) {
-        if (items[i].id == id) { return true }
-        i += 1
-    }
-    false
-}
-
 fn validate_recorded_step(step: RecordedStep) -> bool {
     let act = ascii_lower_key(step.action.trim())
     let by = ascii_lower_key(step.by.trim())
@@ -809,9 +800,9 @@ fn validate_recorded_step(step: RecordedStep) -> bool {
             autoskill_replay_ir.LocatorKind.Text
         } else if (by == "xpath") {
             autoskill_replay_ir.LocatorKind.Xpath
-        } else {
+        } else if by == "css" || by == "" {
             autoskill_replay_ir.LocatorKind.Css
-        }
+        } else { return false }
         let loc_ok = autoskill_replay_ir.validate_locator(autoskill_replay_ir.Locator {
             kind: loc_kind,
             value: step.target.clone(),
@@ -1830,145 +1821,12 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
             dirty: false,
         }
     }
-    if (req.method == "POST" && req.path == "/api/recordings/start") {
-        let parsed = std.json.decode<StartRecordingReq>(req.body) catch {
-            std.json.Bad { .. } => {
-                return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_recording_json\"}"), state: clone_state(state), dirty: false }
-            }
-        }
-        if (!autoskill_core.is_valid_session_id(parsed.id) || !autoskill_core.is_valid_session_id(parsed.case_id) || parsed.title.trim() == "") {
-            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_recording_fields\"}"), state: clone_state(state), dirty: false }
-        }
-        if (has_recording_id(clone_state(state).recordings, parsed.id)) {
-            return RouteResult { response: http_json_response(409, "Conflict", "{\"error\":\"duplicate_id\"}"), state: clone_state(state), dirty: false }
-        }
-        let bsess = parsed.browser_session.trim()
-        if (bsess == "") {
-            bsess = "rec-${parsed.id}"
-        }
-        if (!autoskill_core.is_valid_session_id(bsess)) {
-            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_browser_session\"}"), state: clone_state(state), dirty: false }
-        }
-        let next = clone_state(state)
-        next.recordings.push(RecordingSession {
-            id: parsed.id.clone(),
-            project_id: parsed.project_id.clone(),
-            case_id: parsed.case_id.clone(),
-            title: parsed.title.clone(),
-            status: "recording",
-            steps: [],
-            generated_script: "",
-            browser_session: bsess.clone(),
-        })
-        let n = next.recordings.len()
-        return RouteResult {
-            response: http_json_response(201, "Created", "{\"ok\":true,\"status\":\"recording\",\"browser_session\":\"$bsess\",\"persistent\":true,\"total\":$n,\"backend\":\"blood\"}"),
-            state: next,
-            dirty: true,
-        }
-    }
-    if (req.method == "POST" && req.path == "/api/recordings/step") {
-        let parsed = std.json.decode<RecordStepReq>(req.body) catch {
-            std.json.Bad { .. } => {
-                return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_step_json\"}"), state: clone_state(state), dirty: false }
-            }
-        }
-        let step = RecordedStep {
-            action: parsed.action.clone(),
-            by: parsed.by.clone(),
-            target: parsed.target.clone(),
-            value: parsed.value.clone(),
-        }
-        if (!validate_recorded_step(step)) {
-            return RouteResult { response: http_json_response(422, "Unprocessable Entity", "{\"error\":\"invalid_recorded_step_ir\"}"), state: clone_state(state), dirty: false }
-        }
-        let next = clone_state(state)
-        let idx: u64 = 0
-        let found = false
-        let step_count: u64 = 0
-        while (idx < next.recordings.len()) {
-            if (next.recordings[idx].id == parsed.recording_id) {
-                if (next.recordings[idx].status != "recording") {
-                    return RouteResult { response: http_json_response(409, "Conflict", "{\"error\":\"recording_already_finalized\"}"), state: clone_state(state), dirty: false }
-                }
-                next.recordings[idx].steps.push(RecordedStep {
-                    action: parsed.action.clone(),
-                    by: parsed.by.clone(),
-                    target: parsed.target.clone(),
-                    value: parsed.value.clone(),
-                })
-                step_count = next.recordings[idx].steps.len()
-                found = true
-                break
-            }
-            idx += 1
-        }
-        if (!found) {
-            return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"recording_not_found\"}"), state: clone_state(state), dirty: false }
-        }
-        return RouteResult {
-            response: http_json_response(200, "OK", "{\"ok\":true,\"steps\":$step_count,\"backend\":\"blood\"}"),
-            state: next,
-            dirty: true,
-        }
-    }
-    if (req.method == "POST" && req.path == "/api/recordings/finish") {
-        let parsed = std.json.decode<FinishRecordingReq>(req.body) catch {
-            std.json.Bad { .. } => {
-                return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_finish_json\"}"), state: clone_state(state), dirty: false }
-            }
-        }
-        let next = clone_state(state)
-        let idx: u64 = 0
-        let found = false
-        let script = ""
-        let step_count: u64 = 0
-        let cid = ""
-        let pid = ""
-        let ttl = ""
-        while (idx < next.recordings.len()) {
-            if (next.recordings[idx].id == parsed.recording_id) {
-                if (next.recordings[idx].steps.len() == 0) {
-                    return RouteResult { response: http_json_response(422, "Unprocessable Entity", "{\"error\":\"empty_recording_steps\"}"), state: clone_state(state), dirty: false }
-                }
-                let steps_copy: Vec<RecordedStep> = []
-                let si: u64 = 0
-                while (si < next.recordings[idx].steps.len()) {
-                    steps_copy.push(next.recordings[idx].steps[si].clone())
-                    si += 1
-                }
-                script = compile_recording_to_playwright(next.recordings[idx].title, steps_copy)
-                next.recordings[idx].generated_script = script.clone()
-                next.recordings[idx].status = "finalized"
-                step_count = next.recordings[idx].steps.len()
-                cid = next.recordings[idx].case_id.clone()
-                pid = next.recordings[idx].project_id.clone()
-                ttl = next.recordings[idx].title.clone()
-                found = true
-                break
-            }
-            idx += 1
-        }
-        if (!found) {
-            return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"recording_not_found\"}"), state: clone_state(state), dirty: false }
-        }
-        if (!has_case_id(clone_state(next).cases, cid)) {
-            next.cases.push(CaseItem {
-                id: cid.clone(),
-                project_id: pid,
-                title: ttl,
-                kind: "ui",
-                oracle_status: 0,
-                json_checks: 0,
-                side_effects: 0,
-            })
-        }
-        let esc_script = json_escape(script)
-        return RouteResult {
-            response: http_json_response(200, "OK", "{\"ok\":true,\"status\":\"finalized\",\"case_id\":\"$cid\",\"steps\":$step_count,\"script\":\"$esc_script\",\"backend\":\"blood\"}"),
-            state: next,
-            dirty: true,
-        }
+    if req.method == "POST" {
+        if req.path == "/api/recordings/start" { return start_recording(state, req.body) }
+        if req.path == "/api/recordings/step" { return append_recording_step(state, req.body) }
+        if req.path == "/api/recordings/undo" { return edit_recording(state, req.body, .Undo) }
+        if req.path == "/api/recordings/cancel" { return edit_recording(state, req.body, .Cancel) }
+        if req.path == "/api/recordings/finish" { return edit_recording(state, req.body, .Finish) }
     }
     if (req.method == "GET" && req.path == "/api/state-revision") {
         let rev = state.projects.len() + state.cases.len() + state.runs.len() + state.deliveries.len() + state.knowledge.len() + state.recordings.len()
@@ -2252,18 +2110,20 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         if (parts.len() == 3 && parts[1] == "cases") {
             let sp_pid = parts[0].clone()
             let sp_cid = parts[2].clone()
-            let ri: u64 = 0
-            while (ri < state.recordings.len()) {
-                let rec = state.recordings[ri].clone()
-                if (rec.project_id == sp_pid && rec.case_id == sp_cid && rec.generated_script != "") {
-                    let esc_s = json_escape(rec.generated_script)
+            let ri = state.recordings.len()
+            while ri > 0 {
+                ri -= 1
+                let rec = state.recordings[ri]
+                if rec.project_id == sp_pid && rec.case_id == sp_cid && rec.generated_script != "" {
+                    let script = std.json.encode(rec.generated_script)
+                    let pid = std.json.encode(sp_pid)
+                    let cid = std.json.encode(sp_cid)
                     return RouteResult {
-                        response: http_json_response(200, "OK", "{\"project_id\":\"$sp_pid\",\"case_id\":\"$sp_cid\",\"script\":\"$esc_s\",\"backend\":\"blood\"}"),
-                        state: clone_state(state),
-                        dirty: false,
+                        response: http_json_response(200, "OK", "{\"project_id\":$pid,\"case_id\":$cid,\"script\":$script,\"backend\":\"blood\"}")
+                        state: state.clone()
+                        dirty: false
                     }
                 }
-                ri += 1
             }
             return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"script_not_found\"}"), state: clone_state(state), dirty: false }
         }
@@ -3250,7 +3110,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         let rc = state.runs.len()
         let dc = state.deliveries.len()
         let kc = state.knowledge.len()
-        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":149,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":151,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
     }
     let esc_path = json_escape(req.path)
     RouteResult {

@@ -65,5 +65,9 @@ blood build autoskill_bin.main --release --target windows-x64 -o ..\skills\autos
 | R59 Linux CI | [Actions 作业 160906873067](https://github.com/lance-donif/autoSkill/actions/runs/52040194964/job/160906873067) 找不到 `clang-16` 与 `lld-16`。R60 改用发行版提供的 Clang 与 LLD。 |
 | R60 Linux | Blood 0.0.23，Clang 19，工作区 89/89，VM 属性测试 9 组各 50 个种子，check 和 lint 退出码 0。 |
 | R60 Windows 目标 | 在 Linux 运行 `blood build autoskill_bin.main --emit ir --target windows-x64 -o ir-win`。路径测试覆盖盘符、UNC、扩展前缀。原生链接、运行和入口测试以 Windows 作业为准。 |
+| R60 Windows x64 | [Actions 160915599729](https://github.com/lance-donif/autoSkill/actions/runs/52042908062/job/160915599729) 在原生 Windows 通过 89 项测试、9 组各 50 个种子、release 链接、三种命令行入口和长路径重启检查。 |
+| R78 19ad1af | [Actions 52062658609](https://github.com/lance-donif/autoSkill/actions/runs/52062658609) 两个平台都在 lint 阶段失败。76 条循环内复制、9 条宽泛错误捕获、1 个未使用局部变量。 |
+| 865be24 | [Windows x64 161011348991](https://github.com/lance-donif/autoSkill/actions/runs/52072831918/job/161011348991) 和 [Linux 161011349332](https://github.com/lance-donif/autoSkill/actions/runs/52072831918/job/161011349332) 均成功。Windows 原生 162/162、属性测试 9 组各 50 例、release、CMD 和两种 PowerShell、中文长路径与 bsqlite 重启都已通过。 |
+| a5b3632 | [Windows x64 161012366429](https://github.com/lance-donif/autoSkill/actions/runs/52073149943/job/161012366429) 与 [Linux 161012366814](https://github.com/lance-donif/autoSkill/actions/runs/52073149943/job/161012366814) 均成功。Windows 校验 11 个依赖，包含官方 http 包和传递依赖。162/162、9 组各 50 例、release 和既有 Windows 入口检查均通过。此时尚未在 CLI 中调用该客户端。 |
 
 真实 SMB 共享需要两台机器或配置共享和凭据的 Windows 主机。用单独测试目录验证 `serve` 写入后 `context` 回读，同时检查另一用户无权读取。不可将纯路径测试当作 SMB、NTFS ACL 或 DPAPI 测试。当前数据库写锁由官方 bsqlite 在 Windows 上使用 LockFileEx。未引入 DPAPI。进程树回收还需在 Windows 下验证超时后子进程和孙进程均退出。Blood 0.0.23 的 Windows 支持为实验性，密码学和 TLS 未经第三方审计。

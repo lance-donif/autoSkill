@@ -6,6 +6,8 @@ if (!$IsWindows) { throw 'Native Windows is required' }
 $SkillDir = (Resolve-Path -LiteralPath $SkillDir).Path
 $root = Join-Path ([IO.Path]::GetTempPath()) ("autoskill " + [guid]::NewGuid())
 $old = $env:AUTOSKILL_BLOOD_BIN
+$oldPort = $env:AUTOSKILL_PORT
+$oldToken = $env:AUTOSKILL_HOST_TOKEN
 try {
     New-Item -ItemType Directory -Path $root | Out-Null
     foreach ($leaf in 'autoskill-blood.exe','autoskill.ps1','autoskill.cmd') {
@@ -42,7 +44,7 @@ try {
     $start.RedirectStandardOutput = $true
     $start.Environment['AUTOSKILL_LOG'] = 'info'
     $start.Environment.Remove('AUTOSKILL_HOST_TOKEN') | Out-Null
-    foreach ($arg in 'serve','0','2',$data) { $start.ArgumentList.Add($arg) }
+    foreach ($arg in 'serve','0','9',$data) { $start.ArgumentList.Add($arg) }
     $server = [Diagnostics.Process]::Start($start)
     try {
         $line = $server.StandardOutput.ReadLineAsync().WaitAsync([TimeSpan]::FromSeconds(30)).GetAwaiter().GetResult()
@@ -54,6 +56,29 @@ try {
         if (!$created.ok) { throw "create project failed" }
         $read = Invoke-RestMethod @opts -Method Get -Uri $url
         if ($read.items[0].active_environment_id -ne 'qa') { throw "wrong environment" }
+        $env:AUTOSKILL_PORT = $Matches[1]
+        $env:AUTOSKILL_HOST_TOKEN = $null
+        $cmd = Join-Path $root 'autoskill.cmd'
+        $ps = Join-Path $root 'autoskill.ps1'
+        $rec = & $ps record start rec test first 'Unicode 录制'
+        if ($LASTEXITCODE -or ($rec | ConvertFrom-Json).status -ne 'recording') { throw 'record start failed' }
+        $step = & $cmd record step rec reload
+        if ($LASTEXITCODE -or ($step | ConvertFrom-Json).steps -ne 1) { throw 'record step failed' }
+        $undo = & $cmd record undo rec
+        if ($LASTEXITCODE -or ($undo | ConvertFrom-Json).remaining -ne 0) { throw 'record undo failed' }
+        $step = & $ps record step rec assert_visible role button
+        if ($LASTEXITCODE -or ($step | ConvertFrom-Json).steps -ne 1) { throw 'record assertion failed' }
+        $result = & $ps record stop rec
+        if ($LASTEXITCODE) { throw 'record stop failed' }
+        $script = ($result | ConvertFrom-Json).script
+        if (!$script.Contains('Unicode 录制') -or !$script.Contains('getByRole("button")') -or $script.Contains('page.reload')) {
+            throw 'generated script differs from recorded steps'
+        }
+        $again = & $ps record finish rec
+        if ($LASTEXITCODE -or ($again | ConvertFrom-Json).script -cne $script) { throw 'record finish is not idempotent' }
+        $status = & $ps record status test
+        if ($LASTEXITCODE -or ($status | ConvertFrom-Json).items[0].status -ne 'finalized') { throw 'record status failed' }
+        Write-Output 'Windows record CLI over loopback OK'
         if (!$server.WaitForExit(30000) -or $server.ExitCode) { throw "server failed to exit cleanly" }
     } finally {
         if (!$server.HasExited) { $server.Kill($true); $server.WaitForExit() }
@@ -64,5 +89,7 @@ try {
     Write-Output 'Windows long path, Unicode, bsqlite restart OK'
 } finally {
     $env:AUTOSKILL_BLOOD_BIN = $old
+    $env:AUTOSKILL_PORT = $oldPort
+    $env:AUTOSKILL_HOST_TOKEN = $oldToken
     if (Test-Path -LiteralPath $root) { Remove-Item -Recurse -Force -LiteralPath $root }
 }
