@@ -3,6 +3,7 @@ Package {
     version: "0.1.0"
     entry: "autoskill_bin.main"
     deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "autoskill_cli", source: .Path { path: "../autoskill_cli" } }
         Dep { name: "autoskill_knowledge", source: .Path { path: "../autoskill_knowledge" } }
         Dep { name: "autoskill_codegen", source: .Path { path: "../autoskill_codegen" } }
