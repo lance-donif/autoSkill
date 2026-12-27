@@ -259,6 +259,147 @@ pub fn route_parse_snapshot_args(state: PersistedState, body: str) -> RouteResul
     }
 }
 
+
+@derive(std.Json)
+pub struct RefEntry {
+    pub key: str
+    pub value: str = ""
+}
+
+@derive(std.Json)
+priv struct MergeDeltaRefsReq {
+    existing: Vec<RefEntry> = []
+    incoming: Vec<RefEntry> = []
+    removed_refs: Vec<str> = []
+    unchanged: bool = false
+    delta: bool = false
+    selector_set: bool = false
+    partial: bool = false
+    full: bool = false
+}
+
+@derive(std.Json)
+priv struct MergeDeltaRefsResp {
+    ok: bool
+    mode: str
+    count: u64
+    refs: Vec<RefEntry>
+    backend: str
+}
+
+priv fn strip_leading_at(s: str) -> str {
+    let t = s.trim()
+    if (t.starts_with("@")) { t[1..t.len()].clone() } else { t }
+}
+
+priv fn upsert_ref(list: Vec<RefEntry>, key: str, value: str) -> Vec<RefEntry> {
+    let out: Vec<RefEntry> = []
+    let replaced = false
+    let i: u64 = 0
+    while (i < list.len()) {
+        if (list[i].key == key) {
+            out.push(RefEntry { key: key.clone(), value: value.clone() })
+            replaced = true
+        } else {
+            out.push(list[i].clone())
+        }
+        i += 1
+    }
+    if (!replaced) {
+        out.push(RefEntry { key: key.clone(), value: value.clone() })
+    }
+    out
+}
+
+pub fn merge_delta_refs(
+    existing: Vec<RefEntry>,
+    incoming_raw: Vec<RefEntry>,
+    removed_raw: Vec<str>,
+    unchanged: bool,
+    delta: bool,
+    selector_set: bool,
+    partial: bool,
+    full: bool,
+) -> (str, Vec<RefEntry>) {
+    let incoming: Vec<RefEntry> = []
+    let ii: u64 = 0
+    while (ii < incoming_raw.len()) {
+        let k = strip_leading_at(incoming_raw[ii].key)
+        if (k != "") {
+            incoming = upsert_ref(incoming, k, incoming_raw[ii].value.clone())
+        }
+        ii += 1
+    }
+    if (unchanged && incoming.is_empty()) {
+        return ("unchanged", existing.clone())
+    }
+    let is_scoped = delta || selector_set || partial
+    if (!is_scoped || (!partial && full)) {
+        return ("replace", incoming)
+    }
+    let removed_norm: Vec<str> = []
+    let ri: u64 = 0
+    while (ri < removed_raw.len()) {
+        removed_norm.push(strip_leading_at(removed_raw[ri]))
+        ri += 1
+    }
+    let merged: Vec<RefEntry> = []
+    let ei: u64 = 0
+    while (ei < existing.len()) {
+        let ek = strip_leading_at(existing[ei].key)
+        let is_removed = false
+        let rj: u64 = 0
+        while (rj < removed_norm.len()) {
+            if (removed_norm[rj] == ek) { is_removed = true }
+            rj += 1
+        }
+        if (!is_removed && ek != "") {
+            merged = upsert_ref(merged, ek, existing[ei].value.clone())
+        }
+        ei += 1
+    }
+    let ui: u64 = 0
+    while (ui < incoming.len()) {
+        merged = upsert_ref(merged, incoming[ui].key.clone(), incoming[ui].value.clone())
+        ui += 1
+    }
+    ("merge", merged)
+}
+
+pub fn route_merge_delta_refs(state: PersistedState, body: str) -> RouteResult {
+    let parsed = std.json.decode<MergeDeltaRefsReq>(body) catch {
+        _ => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
+                state: clone_state(state)
+                dirty: false
+            }
+        }
+    }
+    let (mode, refs) = merge_delta_refs(
+        parsed.existing,
+        parsed.incoming,
+        parsed.removed_refs,
+        parsed.unchanged,
+        parsed.delta,
+        parsed.selector_set,
+        parsed.partial,
+        parsed.full,
+    )
+    let resp = MergeDeltaRefsResp {
+        ok: true
+        mode: mode
+        count: refs.len()
+        refs: refs
+        backend: "blood"
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(resp))
+        state: clone_state(state)
+        dirty: false
+    }
+}
+
 test "R66 parse_snapshot_args matches recorder/session-primitives.mts" {
     let p1 = parse_snapshot_args(["-c", "--depth=3", "--grep", "submit", "-C", "2", "--full"]) catch { _ => { assert false; return } }
     assert !p1.interactive && p1.compact && p1.partial && !p1.full
@@ -276,4 +417,25 @@ test "R66 parse_snapshot_args matches recorder/session-primitives.mts" {
 
     let ok_r = route_parse_snapshot_args(empty_state(), "{\"args\":[\"-u\",\"--offset\",\"5\",\"--limit=10\"]}")
     assert ok_r.response.starts_with("HTTP/1.1 200 OK") && ok_r.response.contains("\"partial\":true") && ok_r.response.contains("\"urls\":true")
+}
+
+test "R67 merge_delta_refs matches recorder/session-primitives.mts" {
+    let existing: Vec<RefEntry> = [
+        RefEntry { key: "e1", value: "btn-a" }
+        RefEntry { key: "e2", value: "btn-b" }
+    ]
+    let (m0, r0) = merge_delta_refs(existing.clone(), [], [], true, true, false, false, false)
+    assert m0 == "unchanged" && r0.len() == 2
+
+    let (m1, r1) = merge_delta_refs(existing.clone(), [RefEntry { key: "@e3", value: "new" }], [], false, false, false, false, false)
+    assert m1 == "replace" && r1.len() == 1 && r1[0].key == "e3"
+
+    let (m2, r2) = merge_delta_refs(existing.clone(), [RefEntry { key: "@e2", value: "btn-b2" }, RefEntry { key: "e3", value: "btn-c" }], ["@e1"], false, true, false, false, false)
+    assert m2 == "merge" && r2.len() == 2 && r2[0].key == "e2" && r2[0].value == "btn-b2" && r2[1].key == "e3"
+
+    let (m3, r3) = merge_delta_refs(existing, [RefEntry { key: "e9", value: "keep" }], [], false, true, false, true, true)
+    assert m3 == "merge" && r3.len() == 3
+
+    let http_r = route_merge_delta_refs(empty_state(), "{\"existing\":[{\"key\":\"e1\",\"value\":\"a\"}],\"incoming\":[{\"key\":\"@e2\",\"value\":\"b\"}],\"removed_refs\":[\"@e1\"],\"delta\":true}")
+    assert http_r.response.starts_with("HTTP/1.1 200 OK") && http_r.response.contains("\"mode\":\"merge\"") && http_r.response.contains("\"count\":1") && http_r.response.contains("\"e2\"")
 }
