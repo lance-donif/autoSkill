@@ -1,0 +1,2196 @@
+namespace autoskill_server
+
+// R86: Pure deterministic protocol/validation/state/formatting logic migrated from:
+// - skills/autoskill/app/autoskill/browser-draft.mts
+// Zero fs/SQLite/http/subprocess I/O (Windows-native compatible).
+
+@derive(std.Json)
+pub struct bdp_LocatorSpec {
+    pub by: str = ""
+    pub role: str = ""
+    pub name: str = ""
+    pub value: str = ""
+    pub nth: i64 = 0
+}
+
+@derive(std.Json)
+pub struct bdp_RefEntry {
+    pub id: str = ""
+    pub role: str = ""
+    pub name: str = ""
+    pub nth: i64 = 0
+    pub in_dialog: bool = false
+}
+
+@derive(std.Json)
+pub struct bdp_ExposedRefEntry {
+    pub id: str = ""
+    pub role: str = ""
+    pub name: str = ""
+    pub url: str = ""
+    pub rev: i64 = 0
+    pub stale: bool = false
+    pub stale_reason: str = ""
+}
+
+@derive(std.Json)
+pub struct bdp_FrameSegment {
+    pub frame_url: str = ""
+    pub first_locator_value: str = ""
+}
+
+@derive(std.Json)
+pub struct bdp_TokenPair {
+    pub token: str = ""
+    pub live: str = ""
+}
+
+@derive(std.Json)
+pub struct bdp_StepSummary {
+    pub action: str = ""
+    pub mode: str = ""
+    pub has_assertion: bool = false
+    pub has_recording_result: bool = false
+    pub recording_passed: bool = true
+    pub locator_text: str = ""
+}
+
+@derive(std.Json)
+pub struct bdp_RefValidation {
+    pub ok: bool = true
+    pub is_ref: bool = false
+    pub id: str = ""
+    pub role: str = ""
+    pub name: str = ""
+    pub code: str = ""
+    pub reason: str = ""
+    pub error: str = ""
+    pub snapshot_rev: i64 = 0
+    pub exposed_rev: i64 = 0
+}
+
+@derive(std.Json)
+pub struct bdp_GateResult {
+    pub gate: str = "READ_ONLY"
+    pub can_stop: bool = true
+    pub write_ops: i64 = 0
+    pub step_count: i64 = 0
+    pub has_blocker: bool = false
+    pub blocker_category: str = ""
+    pub blocker_reason: str = ""
+    pub session: str = ""
+}
+
+@derive(std.Json)
+pub struct bdp_WriteGateVerdict {
+    pub allowed: bool = true
+    pub mode: str = "explore"
+    pub login: bool = false
+    pub modal_dismiss: bool = false
+    pub code: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct bdp_ResetSummary {
+    pub start_url: str = ""
+    pub start_url_inherited: bool = false
+    pub step_count: i64 = 0
+    pub write_ops: i64 = 0
+    pub unreported: i64 = 0
+    pub clear_case_context: bool = false
+}
+
+@derive(std.Json)
+pub struct bdp_Req {
+    pub op: str = ""
+    pub session: str = ""
+    pub token: str = ""
+    pub text: str = ""
+    pub value: str = ""
+    pub action_op: str = ""
+    pub url: str = ""
+    pub prev_url: str = ""
+    pub start_url: str = ""
+    pub last_url: str = ""
+    pub current_url: str = ""
+    pub snapshot: str = ""
+    pub code: str = ""
+    pub message: str = ""
+    pub status_code: i64 = 0
+    pub mode: str = ""
+    pub requested_mode: str = ""
+    pub project_id: str = ""
+    pub design_id: str = ""
+    pub scenario_id: str = ""
+    pub design_hash: str = ""
+    pub case_id: str = ""
+    pub has_frozen: bool = false
+    pub has_saved_login: bool = false
+    pub has_credentials: bool = false
+    pub is_login_opt: bool = false
+    pub partial: bool = false
+    pub silent: bool = false
+    pub unchanged: bool = false
+    pub found_role: str = ""
+    pub found_name: str = ""
+    pub found_text: str = ""
+    pub found_selector: str = ""
+    pub found_href: str = ""
+    pub found_in_dialog: bool = false
+    pub found_editable: bool = false
+    pub found_checkable: bool = false
+    pub snapshot_rev: i64 = 0
+    pub exposed_rev: i64 = 0
+    pub write_ops: i64 = 0
+    pub step_count: i64 = 0
+    pub consumed_steps: i64 = 0
+    pub remaining_write_ops: i64 = 0
+    pub unreported: i64 = 0
+    pub saved_case: bool = false
+    pub has_blocker: bool = false
+    pub blocker_category: str = ""
+    pub blocker_reason: str = ""
+    pub bound_case: bool = false
+    pub wanted_binding_id: str = ""
+    pub draft_binding_id: str = ""
+    pub task_id: str = ""
+    pub draft_task_id: str = ""
+    pub args: Vec<str> = []
+    pub res_ref_ids: Vec<str> = []
+    pub refs: Vec<bdp_RefEntry> = []
+    pub exposed_refs: Vec<bdp_ExposedRefEntry> = []
+    pub locators: Vec<bdp_LocatorSpec> = []
+    pub active_frames: Vec<bdp_FrameSegment> = []
+    pub next_frames: Vec<bdp_FrameSegment> = []
+    pub token_values: Vec<bdp_TokenPair> = []
+    pub steps: Vec<bdp_StepSummary> = []
+}
+
+@derive(std.Json)
+pub struct bdp_Res {
+    pub ok: bool = true
+    pub op: str = ""
+    pub code: str = "OK"
+    pub error: str = ""
+    pub value: str = ""
+    pub flag: bool = false
+    pub count: i64 = 0
+    pub score: i64 = 0
+    pub category: str = ""
+    pub reason: str = ""
+    pub next_rev: i64 = 0
+    pub exposed_rev: i64 = 0
+    pub items: Vec<str> = []
+    pub locators: Vec<bdp_LocatorSpec> = []
+    pub refs: Vec<bdp_RefEntry> = []
+    pub exposed_refs: Vec<bdp_ExposedRefEntry> = []
+    pub validation: bdp_RefValidation = bdp_RefValidation {}
+    pub gate: bdp_GateResult = bdp_GateResult {}
+    pub verdict: bdp_WriteGateVerdict = bdp_WriteGateVerdict {}
+    pub reset: bdp_ResetSummary = bdp_ResetSummary {}
+    pub backend: str = "blood"
+}
+
+// --- Safe ASCII & byte helpers (UTF-8 safe, no as casts, no from_byte) ---
+
+fn bdp_is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn bdp_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn bdp_is_ascii_alnum(b: u8) -> bool {
+    bdp_is_ascii_alpha(b) || bdp_is_ascii_digit(b)
+}
+
+fn bdp_is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn bdp_to_lower_byte(b: u8) -> u8 {
+    if (b >= 65 && b <= 90) {
+        b + 32
+    } else {
+        b
+    }
+}
+
+fn bdp_to_lower_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        out.push(bdp_to_lower_byte(bytes[i]))
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn bdp_find_byte(s: str, target: u8) -> (bool, u64) {
+    let bytes = std.bytes.of_str(s)
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (bytes[i] == target) {
+            return (true, i)
+        }
+        i += 1
+    }
+    (false, 0)
+}
+
+fn bdp_starts_with_ci(s: str, prefix: str) -> bool {
+    let sb = std.bytes.of_str(s)
+    let pb = std.bytes.of_str(prefix)
+    if (pb.len() > sb.len()) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < pb.len()) {
+        if (bdp_to_lower_byte(sb[i]) != bdp_to_lower_byte(pb[i])) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn bdp_contains_ci(haystack: str, needle: str) -> bool {
+    let h = std.bytes.of_str(haystack)
+    let n = std.bytes.of_str(needle)
+    if (n.len() == 0) {
+        return true
+    }
+    if (n.len() > h.len()) {
+        return false
+    }
+    let max_start = h.len() - n.len()
+    let i: u64 = 0
+    while (i <= max_start) {
+        let matched = true
+        let j: u64 = 0
+        while (j < n.len()) {
+            if (bdp_to_lower_byte(h[i + j]) != bdp_to_lower_byte(n[j])) {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if (matched) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn bdp_contains_exact(haystack: str, needle: str) -> bool {
+    let h = std.bytes.of_str(haystack)
+    let n = std.bytes.of_str(needle)
+    if (n.len() == 0) {
+        return true
+    }
+    if (n.len() > h.len()) {
+        return false
+    }
+    let max_start = h.len() - n.len()
+    let i: u64 = 0
+    while (i <= max_start) {
+        let matched = true
+        let j: u64 = 0
+        while (j < n.len()) {
+            if (h[i + j] != n[j]) {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if (matched) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn bdp_replace_all_bytes(s: str, from_s: str, to_s: str) -> str {
+    let src = std.bytes.of_str(s)
+    let needle = std.bytes.of_str(from_s)
+    let repl = std.bytes.of_str(to_s)
+    if (needle.len() == 0 || needle.len() > src.len()) {
+        return s.clone()
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let sn = src.len()
+    let nn = needle.len()
+    while (i < sn) {
+        if (i + nn <= sn) {
+            let matched = true
+            let j: u64 = 0
+            while (j < nn) {
+                if (src[i + j] != needle[j]) {
+                    matched = false
+                    break
+                }
+                j += 1
+            }
+            if (matched) {
+                let k: u64 = 0
+                while (k < repl.len()) {
+                    out.push(repl[k])
+                    k += 1
+                }
+                i += nn
+                continue
+            }
+        }
+        out.push(src[i])
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn bdp_truncate_utf8(s: str, max_bytes: u64) -> str {
+    let bytes = std.bytes.of_str(s)
+    if (bytes.len() <= max_bytes) {
+        return s.clone()
+    }
+    let cut = max_bytes
+    while (cut > 0 && (bytes[cut] & 192) == 128) {
+        cut = cut - 1
+    }
+    s[0..cut].clone()
+}
+
+fn bdp_vec_contains_str(items: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (items[i] == target) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn bdp_find_ref_entry(refs: Vec<bdp_RefEntry>, id: str) -> (bool, bdp_RefEntry) {
+    let i: u64 = 0
+    while (i < refs.len()) {
+        let entry = refs[i].clone()
+        if (bdp_strip_leading_at(entry.id.clone()) == id) {
+            return (true, entry)
+        }
+        i += 1
+    }
+    (false, bdp_RefEntry {})
+}
+
+fn bdp_find_exposed_entry(entries: Vec<bdp_ExposedRefEntry>, id: str) -> (bool, bdp_ExposedRefEntry) {
+    let i: u64 = 0
+    while (i < entries.len()) {
+        let entry = entries[i].clone()
+        if (bdp_strip_leading_at(entry.id.clone()) == id) {
+            return (true, entry)
+        }
+        i += 1
+    }
+    (false, bdp_ExposedRefEntry {})
+}
+
+// --- Session & Ref Token Helpers ---
+
+fn bdp_safe_session_key(session: str) -> str {
+    let bytes = std.bytes.of_str(session)
+    if (bytes.len() == 0) {
+        return "default"
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (bdp_is_ascii_alnum(b) || b == 46 || b == 95 || b == 45) {
+            out.push(b)
+        } else {
+            out.push(95)
+        }
+        i += 1
+    }
+    let res = std.text.from_utf8(out) ?? "default"
+    if (res.len() == 0) { "default" } else { res }
+}
+
+fn bdp_strip_leading_at(s: str) -> str {
+    if (s.starts_with("@")) {
+        let n = std.bytes.of_str(s).len()
+        if (n > 1) { s[1..n].clone() } else { "" }
+    } else {
+        s.clone()
+    }
+}
+
+fn bdp_is_ref_id_str(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let i: u64 = 0
+    if (n == 0) {
+        return false
+    }
+    if (bdp_to_lower_byte(bytes[i]) == 102) {
+        i += 1
+        let f_digits: u64 = 0
+        while (i < n && bdp_is_ascii_digit(bytes[i])) {
+            f_digits += 1
+            i += 1
+        }
+        if (f_digits == 0) {
+            return false
+        }
+    }
+    if (i >= n || bdp_to_lower_byte(bytes[i]) != 101) {
+        return false
+    }
+    i += 1
+    let e_digits: u64 = 0
+    while (i < n && bdp_is_ascii_digit(bytes[i])) {
+        e_digits += 1
+        i += 1
+    }
+    e_digits > 0 && i == n
+}
+
+fn bdp_parse_ref_token(token: str) -> (bool, str) {
+    let t = token.trim()
+    let id = bdp_strip_leading_at(t)
+    if (bdp_is_ref_id_str(id.clone())) {
+        (true, id)
+    } else {
+        (false, "")
+    }
+}
+
+fn bdp_extract_exposed_ref_ids(snapshot: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(snapshot)
+    let n = bytes.len()
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < n) {
+        if (bytes[i] == 91) {
+            let j = i + 1
+            while (j < n && bytes[j] != 93) {
+                if (j + 4 < n &&
+                    bdp_to_lower_byte(bytes[j]) == 114 &&
+                    bdp_to_lower_byte(bytes[j + 1]) == 101 &&
+                    bdp_to_lower_byte(bytes[j + 2]) == 102 &&
+                    bytes[j + 3] == 61) {
+                    let prev_ok = (j == i + 1) || (!bdp_is_ascii_alnum(bytes[j - 1]) && bytes[j - 1] != 95)
+                    if (prev_ok) {
+                        let start = j + 4
+                        let end = start
+                        while (end < n && bytes[end] != 93 && bdp_is_ascii_alnum(bytes[end])) {
+                            end += 1
+                        }
+                        if (end > start) {
+                            let next_ok = (end == n) || (!bdp_is_ascii_alnum(bytes[end]) && bytes[end] != 95)
+                            if (next_ok) {
+                                let cand = snapshot[start..end].clone()
+                                if (bdp_is_ref_id_str(cand.clone()) && !bdp_vec_contains_str(out.clone(), cand.clone())) {
+                                    out.push(cand)
+                                }
+                            }
+                        }
+                        j = end
+                        continue
+                    }
+                }
+                j += 1
+            }
+            i = j + 1
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+// --- URL & Origin Helpers ---
+
+fn bdp_is_http_url(s: str) -> bool {
+    let t = s.trim()
+    bdp_starts_with_ci(t.clone(), "http://") || bdp_starts_with_ci(t, "https://")
+}
+
+fn bdp_parse_url_parts(raw_url: str) -> (bool, str, str, str) {
+    let t = raw_url.trim()
+    if (!bdp_is_http_url(t.clone())) {
+        return (false, "", "", "")
+    }
+    let bytes = std.bytes.of_str(t)
+    let n = bytes.len()
+    let scheme = if (bdp_starts_with_ci(t.clone(), "https://")) { "https" } else { "http" }
+    let auth_start: u64 = if (scheme == "https") { 8 } else { 7 }
+    if (auth_start >= n) {
+        return (false, "", "", "")
+    }
+    let i = auth_start
+    while (i < n && bytes[i] != 47 && bytes[i] != 63 && bytes[i] != 35) {
+        i += 1
+    }
+    let host_raw = t[auth_start..i].clone()
+    if (host_raw.len() == 0) {
+        return (false, "", "", "")
+    }
+    let host = bdp_to_lower_ascii(host_raw)
+    let path_end = i
+    while (path_end < n && bytes[path_end] != 63 && bytes[path_end] != 35) {
+        path_end += 1
+    }
+    let path_raw = if (path_end > i) { t[i..path_end].clone() } else { "/" }
+    let pb = std.bytes.of_str(path_raw)
+    let end = pb.len()
+    while (end > 1 && pb[end - 1] == 47) {
+        end = end - 1
+    }
+    let pathname = if (end == 0) { "/" } else { path_raw[0..end].clone() }
+    (true, scheme, host, pathname)
+}
+
+fn bdp_url_origin_path(raw_url: str) -> str {
+    let (ok, scheme, host, pathname) = bdp_parse_url_parts(raw_url)
+    if (!ok) {
+        return ""
+    }
+    "${scheme}://${host}${pathname}"
+}
+
+fn bdp_draft_site_key(raw_url: str) -> str {
+    let (ok, _, host, _) = bdp_parse_url_parts(raw_url)
+    if (!ok) {
+        return ""
+    }
+    if (host.starts_with("www.")) {
+        let hn = std.bytes.of_str(host).len()
+        if (hn > 4) { host[4..hn].clone() } else { host }
+    } else {
+        host
+    }
+}
+
+fn bdp_strip_default_port(scheme: str, host: str) -> str {
+    let bytes = std.bytes.of_str(host)
+    let n = bytes.len()
+    if (scheme == "http" && n > 3 && bytes[n - 3] == 58 && bytes[n - 2] == 56 && bytes[n - 1] == 48) {
+        return host[0..(n - 3)].clone()
+    }
+    if (scheme == "https" && n > 4 && bytes[n - 4] == 58 && bytes[n - 3] == 52 && bytes[n - 2] == 52 && bytes[n - 1] == 51) {
+        return host[0..(n - 4)].clone()
+    }
+    host.clone()
+}
+
+fn bdp_same_origin_or_https_upgrade(next_url: str, prev_url: str) -> bool {
+    let (ok1, s1, h1, _) = bdp_parse_url_parts(next_url)
+    let (ok2, s2, h2, _) = bdp_parse_url_parts(prev_url)
+    if (!ok1 || !ok2) {
+        return false
+    }
+    let norm_h1 = bdp_strip_default_port(s1.clone(), h1)
+    let norm_h2 = bdp_strip_default_port(s2.clone(), h2)
+    if (norm_h1 != norm_h2) {
+        return false
+    }
+    s1 == s2 || (s2 == "http" && s1 == "https")
+}
+
+// --- Locator & Role Parsing ---
+
+fn bdp_is_prefix_locator(kind: str) -> bool {
+    kind == "testid" || kind == "text" || kind == "label" ||
+        kind == "placeholder" || kind == "xpath" || kind == "css"
+}
+
+fn bdp_is_role_shorthand(kind: str) -> bool {
+    kind == "heading" || kind == "button" || kind == "link" ||
+        kind == "textbox" || kind == "tab" || kind == "dialog" ||
+        kind == "checkbox" || kind == "combobox" || kind == "radio" ||
+        kind == "menuitem" || kind == "option" || kind == "switch" ||
+        kind == "img"
+}
+
+fn bdp_parse_role_value(value: str) -> (bool, bdp_LocatorSpec) {
+    let trimmed = value.trim()
+    if (trimmed.len() == 0) {
+        return (false, bdp_LocatorSpec {})
+    }
+    let (has_open, open_pos) = bdp_find_byte(trimmed.clone(), 91)
+    if (has_open && open_pos > 0) {
+        let role_part = trimmed[0..open_pos].trim()
+        let rb = std.bytes.of_str(role_part)
+        let role_ok = rb.len() > 0 && bdp_is_ascii_alpha(rb[0])
+        let ri: u64 = 1
+        while (role_ok && ri < rb.len()) {
+            let ch = rb[ri]
+            if (!bdp_is_ascii_alnum(ch) && ch != 95 && ch != 45) {
+                role_ok = false
+            }
+            ri += 1
+        }
+        if (role_ok) {
+            let tb = std.bytes.of_str(trimmed)
+            let tn = tb.len()
+            let (has_close, close_pos) = bdp_find_byte(trimmed[(open_pos + 1)..tn].clone(), 93)
+            if (has_close) {
+                let inside = trimmed[(open_pos + 1)..(open_pos + 1 + close_pos)].trim()
+                let (has_eq, eq_pos) = bdp_find_byte(inside.clone(), 61)
+                if (has_eq && bdp_to_lower_ascii(inside[0..eq_pos].trim()) == "name") {
+                    let in_n = std.bytes.of_str(inside).len()
+                    let rhs = if (eq_pos + 1 < in_n) { inside[(eq_pos + 1)..in_n].trim() } else { "" }
+                    let rsb = std.bytes.of_str(rhs)
+                    let rsn = rsb.len()
+                    let extracted = rhs.clone()
+                    if (rsn >= 2 && (rsb[0] == 34 || rsb[0] == 39)) {
+                        let q = rsb[0]
+                        let qi: u64 = 1
+                        while (qi < rsn && rsb[qi] != q) {
+                            qi += 1
+                        }
+                        if (qi < rsn) {
+                            extracted = rhs[1..qi].trim()
+                        }
+                    } else if (rsn > 2 && rsb[rsn - 2] == 32 &&
+                        (bdp_to_lower_byte(rsb[rsn - 1]) == 105 || bdp_to_lower_byte(rsb[rsn - 1]) == 115)) {
+                        extracted = rhs[0..(rsn - 2)].trim()
+                    }
+                    return (true, bdp_LocatorSpec { by: "role", role: role_part, name: extracted })
+                }
+            }
+        }
+    }
+    let (has_colon, colon_pos) = bdp_find_byte(value.clone(), 58)
+    let vn = std.bytes.of_str(value).len()
+    let role = if (has_colon) { value[0..colon_pos].trim() } else { value.trim() }
+    let name = if (has_colon && colon_pos + 1 < vn) { value[(colon_pos + 1)..vn].clone() } else { "" }
+    if (role.len() == 0) {
+        return (false, bdp_LocatorSpec {})
+    }
+    (true, bdp_LocatorSpec { by: "role", role: role, name: name })
+}
+
+fn bdp_parse_explicit_target(text: str) -> Vec<bdp_LocatorSpec> {
+    let out: Vec<bdp_LocatorSpec> = []
+    let (has_eq, eq_pos) = bdp_find_byte(text.clone(), 61)
+    let tn = std.bytes.of_str(text).len()
+    if (has_eq) {
+        let kind = text[0..eq_pos].clone()
+        let val = if (eq_pos + 1 < tn) { text[(eq_pos + 1)..tn].clone() } else { "" }
+        if (bdp_is_prefix_locator(kind.clone()) && val.len() > 0) {
+            out.push(bdp_LocatorSpec { by: kind, value: val })
+            return out
+        }
+        if (bdp_is_role_shorthand(kind.clone()) && val.len() > 0) {
+            out.push(bdp_LocatorSpec { by: "role", role: kind, name: val })
+            return out
+        }
+        if (kind == "role" && val.len() > 0) {
+            let (ok, loc) = bdp_parse_role_value(val)
+            if (ok) {
+                out.push(loc)
+                return out
+            }
+        }
+    }
+    if (text.starts_with("//") || text.starts_with(".//")) {
+        out.push(bdp_LocatorSpec { by: "xpath", value: text.clone() })
+        return out
+    }
+    out.push(bdp_LocatorSpec { by: "css", value: text.clone() })
+    out
+}
+
+fn bdp_normalize_step_target(raw_target: str, explicit_locators: Vec<bdp_LocatorSpec>, refs: Vec<bdp_RefEntry>) -> (bool, Vec<bdp_LocatorSpec>) {
+    if (explicit_locators.len() > 0) {
+        return (true, explicit_locators.clone())
+    }
+    let text = raw_target.trim()
+    if (text.len() == 0) {
+        let empty: Vec<bdp_LocatorSpec> = []
+        return (false, empty)
+    }
+    let (is_ref, id) = bdp_parse_ref_token(text.clone())
+    if (is_ref) {
+        let (found, entry) = bdp_find_ref_entry(refs, id)
+        if (found && entry.role.len() > 0 && entry.name.trim().len() > 0) {
+            let out: Vec<bdp_LocatorSpec> = [
+                bdp_LocatorSpec {
+                    by: "role",
+                    role: entry.role.clone(),
+                    name: entry.name.trim(),
+                    nth: if (entry.nth > 0) { entry.nth } else { 0 },
+                },
+            ]
+            return (true, out)
+        }
+        let empty: Vec<bdp_LocatorSpec> = []
+        return (false, empty)
+    }
+    (true, bdp_parse_explicit_target(text))
+}
+
+// --- Refs Normalization, Sync & Validation ---
+
+fn bdp_normalize_saved_refs(raw_refs: Vec<bdp_RefEntry>) -> Vec<bdp_RefEntry> {
+    let counts_keys: Vec<str> = []
+    let counts_vals: Vec<i64> = []
+    let i: u64 = 0
+    while (i < raw_refs.len()) {
+        let entry = raw_refs[i].clone()
+        if (entry.role.len() > 0) {
+            let key = "${entry.role}|${entry.name}"
+            let found = false
+            let k: u64 = 0
+            while (k < counts_keys.len()) {
+                if (counts_keys[k] == key) {
+                    counts_vals[k] = counts_vals[k] + 1
+                    found = true
+                    break
+                }
+                k += 1
+            }
+            if (!found) {
+                counts_keys.push(key)
+                counts_vals.push(1)
+            }
+        }
+        i += 1
+    }
+    let seen_keys: Vec<str> = []
+    let seen_vals: Vec<i64> = []
+    let out: Vec<bdp_RefEntry> = []
+    let j: u64 = 0
+    while (j < raw_refs.len()) {
+        let entry = raw_refs[j].clone()
+        if (entry.role.len() > 0) {
+            let key = "${entry.role}|${entry.name}"
+            let total: i64 = 1
+            let k: u64 = 0
+            while (k < counts_keys.len()) {
+                if (counts_keys[k] == key) {
+                    total = counts_vals[k]
+                    break
+                }
+                k += 1
+            }
+            let idx: i64 = 0
+            let sfound = false
+            let s: u64 = 0
+            while (s < seen_keys.len()) {
+                if (seen_keys[s] == key) {
+                    idx = seen_vals[s]
+                    seen_vals[s] = idx + 1
+                    sfound = true
+                    break
+                }
+                s += 1
+            }
+            if (!sfound) {
+                seen_keys.push(key)
+                seen_vals.push(1)
+            }
+            out.push(bdp_RefEntry {
+                id: bdp_strip_leading_at(entry.id.clone()),
+                role: entry.role.clone(),
+                name: entry.name.clone(),
+                nth: if (total > 1) { idx } else { 0 },
+                in_dialog: entry.in_dialog,
+            })
+        }
+        j += 1
+    }
+    out
+}
+
+fn bdp_sync_exposed_refs(
+    current_refs: Vec<bdp_RefEntry>,
+    prev_exposed: Vec<bdp_ExposedRefEntry>,
+    snapshot_rev: i64,
+    exposed_rev: i64,
+    is_partial: bool,
+    silent: bool,
+    unchanged: bool,
+    url: str,
+    snapshot: str,
+    res_ref_ids: Vec<str>,
+) -> (i64, i64, Vec<bdp_ExposedRefEntry>) {
+    let next_rev = if (snapshot_rev >= 0) { snapshot_rev + 1 } else { 1 }
+    let clean_url = if (bdp_is_http_url(url.clone())) { url.trim() } else { "" }
+    let cur_path = bdp_url_origin_path(clean_url.clone())
+    let next_exposed: Vec<bdp_ExposedRefEntry> = []
+    let i: u64 = 0
+    while (i < prev_exposed.len()) {
+        let exp = prev_exposed[i].clone()
+        let exp_id = bdp_strip_leading_at(exp.id.clone())
+        let exp_path = bdp_url_origin_path(exp.url.clone())
+        let (has_live, live) = bdp_find_ref_entry(current_refs.clone(), exp_id.clone())
+        if (cur_path.len() > 0 && exp_path.len() > 0 && exp_path != cur_path) {
+            next_exposed.push(bdp_ExposedRefEntry {
+                id: exp_id,
+                role: exp.role.clone(),
+                name: exp.name.clone(),
+                url: exp.url.clone(),
+                rev: exp.rev,
+                stale: true,
+                stale_reason: "url_changed",
+            })
+        } else if (!is_partial && !has_live) {
+            next_exposed.push(bdp_ExposedRefEntry {
+                id: exp_id,
+                role: exp.role.clone(),
+                name: exp.name.clone(),
+                url: exp.url.clone(),
+                rev: exp.rev,
+                stale: true,
+                stale_reason: "missing_in_dom",
+            })
+        } else if (has_live) {
+            if (exp.role.trim() != live.role.trim() || exp.name != live.name) {
+                next_exposed.push(bdp_ExposedRefEntry {
+                    id: exp_id,
+                    role: exp.role.clone(),
+                    name: exp.name.clone(),
+                    url: exp.url.clone(),
+                    rev: exp.rev,
+                    stale: true,
+                    stale_reason: "target_drifted",
+                })
+            } else {
+                next_exposed.push(exp)
+            }
+        } else {
+            next_exposed.push(exp)
+        }
+        i += 1
+    }
+    if (silent) {
+        return (next_rev, exposed_rev, next_exposed)
+    }
+    let next_exp_rev = next_rev
+    if (unchanged) {
+        return (next_rev, next_exp_rev, next_exposed)
+    }
+    let exposed_ids: Vec<str> = if (snapshot.len() > 0) {
+        bdp_extract_exposed_ref_ids(snapshot)
+    } else {
+        let cleaned: Vec<str> = []
+        let r: u64 = 0
+        while (r < res_ref_ids.len()) {
+            let cid = bdp_strip_leading_at(res_ref_ids[r].clone())
+            if (cid.len() > 0 && !bdp_vec_contains_str(cleaned.clone(), cid.clone())) {
+                cleaned.push(cid)
+            }
+            r += 1
+        }
+        cleaned
+    }
+    let refreshed: Vec<bdp_ExposedRefEntry> = []
+    if (is_partial) {
+        let p: u64 = 0
+        while (p < next_exposed.len()) {
+            let existing = next_exposed[p].clone()
+            if (!bdp_vec_contains_str(exposed_ids.clone(), existing.id.clone())) {
+                refreshed.push(existing)
+            }
+            p += 1
+        }
+    }
+    let e: u64 = 0
+    while (e < exposed_ids.len()) {
+        let id = exposed_ids[e].clone()
+        let (has_live, live) = bdp_find_ref_entry(current_refs.clone(), id.clone())
+        if (has_live) {
+            refreshed.push(bdp_ExposedRefEntry {
+                id: id,
+                role: live.role.trim(),
+                name: live.name.clone(),
+                url: clean_url.clone(),
+                rev: next_rev,
+                stale: false,
+                stale_reason: "",
+            })
+        }
+        e += 1
+    }
+    (next_rev, next_exp_rev, refreshed)
+}
+
+fn bdp_validate_action_ref(
+    token: str,
+    refs: Vec<bdp_RefEntry>,
+    exposed_refs: Vec<bdp_ExposedRefEntry>,
+    last_url: str,
+    current_url: str,
+    snapshot_rev: i64,
+    exposed_rev: i64,
+) -> bdp_RefValidation {
+    let (is_ref, id) = bdp_parse_ref_token(token)
+    if (!is_ref) {
+        return bdp_RefValidation { ok: true, is_ref: false, snapshot_rev: snapshot_rev, exposed_rev: exposed_rev }
+    }
+    let display = "@${id}"
+    let (has_live, live) = bdp_find_ref_entry(refs, id.clone())
+    if (!has_live) {
+        return bdp_RefValidation {
+            ok: false,
+            is_ref: true,
+            id: id,
+            code: "stale_ref",
+            reason: "missing_ref",
+            error: "引用 ${display} 已失效或不存在；请先重新运行 snapshot 或 snapshot --grep 获取最新 @编号",
+            snapshot_rev: snapshot_rev,
+            exposed_rev: exposed_rev,
+        }
+    }
+    let (has_exp, exp) = bdp_find_exposed_entry(exposed_refs, id.clone())
+    if (has_exp) {
+        let role_mismatch = exp.role.trim() != live.role.trim()
+        let name_mismatch = exp.name != live.name
+        let exp_path = bdp_url_origin_path(exp.url.clone())
+        let eff_url = if (current_url.len() > 0) { current_url.clone() } else { last_url.clone() }
+        let cur_path = bdp_url_origin_path(eff_url.clone())
+        let url_changed = exp_path.len() > 0 && cur_path.len() > 0 && exp_path != cur_path
+        let exp_rev_out = if (exp.rev > 0) { exp.rev } else { exposed_rev }
+        if (url_changed || exp.stale_reason == "url_changed") {
+            let from_label = if (exp_path.len() > 0) { exp_path } else { exp.url.clone() }
+            let to_label = if (cur_path.len() > 0) { cur_path } else if (eff_url.len() > 0) { eff_url } else { "新路径" }
+            return bdp_RefValidation {
+                ok: false,
+                is_ref: true,
+                id: id,
+                role: live.role.clone(),
+                name: live.name.clone(),
+                code: "stale_ref",
+                reason: "url_changed",
+                error: "引用 ${display} 来自旧页面 ${from_label}（当前位于 ${to_label}），跨路径导航后旧 @编号已失效；请先重新运行 snapshot 或 snapshot --grep",
+                snapshot_rev: snapshot_rev,
+                exposed_rev: exp_rev_out,
+            }
+        }
+        if (exp.stale || role_mismatch || name_mismatch) {
+            let reason = if (exp.stale_reason.len() > 0) { exp.stale_reason.clone() } else { "target_drifted" }
+            let prev_role = if (exp.role.trim().len() > 0) { exp.role.trim() } else { "element" }
+            let curr_role = if (live.role.trim().len() > 0) { live.role.trim() } else { "element" }
+            let msg = if (role_mismatch || name_mismatch) {
+                "引用 ${display} 已失效：快照中为 ${prev_role}「${exp.name}」，页面更新后已漂移为 ${curr_role}「${live.name}」；请先重新运行 snapshot 或 snapshot --grep 确认最新 @编号"
+            } else {
+                "引用 ${display}（原 ${prev_role}「${exp.name}」）在页面更新后已失效；请先重新运行 snapshot 或 snapshot --grep 确认最新 @编号"
+            }
+            return bdp_RefValidation {
+                ok: false,
+                is_ref: true,
+                id: id,
+                role: live.role.clone(),
+                name: live.name.clone(),
+                code: "stale_ref",
+                reason: reason,
+                error: msg,
+                snapshot_rev: snapshot_rev,
+                exposed_rev: exp_rev_out,
+            }
+        }
+    }
+    bdp_RefValidation {
+        ok: true,
+        is_ref: true,
+        id: id,
+        role: live.role.clone(),
+        name: live.name.clone(),
+        snapshot_rev: snapshot_rev,
+        exposed_rev: exposed_rev,
+    }
+}
+
+// --- Frame Segments & Template/Secret Helpers ---
+
+fn bdp_same_frame_segment(a: bdp_FrameSegment, b: bdp_FrameSegment) -> bool {
+    let url_a = a.frame_url.trim()
+    let url_b = b.frame_url.trim()
+    if (url_a.len() > 0 && url_b.len() > 0) {
+        return url_a == url_b
+    }
+    a.first_locator_value.len() > 0 && b.first_locator_value.len() > 0 && a.first_locator_value == b.first_locator_value
+}
+
+fn bdp_frame_label(seg: bdp_FrameSegment) -> str {
+    if (seg.frame_url.trim().len() > 0) {
+        seg.frame_url.trim()
+    } else {
+        seg.first_locator_value.clone()
+    }
+}
+
+fn bdp_sync_active_frames(active_frames: Vec<bdp_FrameSegment>, next_frames: Vec<bdp_FrameSegment>) -> Vec<str> {
+    let common: u64 = 0
+    while (common < active_frames.len() && common < next_frames.len() &&
+        bdp_same_frame_segment(active_frames[common].clone(), next_frames[common].clone())) {
+        common += 1
+    }
+    let actions: Vec<str> = []
+    if (common < active_frames.len()) {
+        actions.push("frame_exit:top")
+        let i: u64 = 0
+        while (i < next_frames.len()) {
+            let lbl = bdp_frame_label(next_frames[i].clone())
+            actions.push("frame_enter:${lbl}")
+            i += 1
+        }
+    } else if (common < next_frames.len()) {
+        let j = common
+        while (j < next_frames.len()) {
+            let lbl = bdp_frame_label(next_frames[j].clone())
+            actions.push("frame_enter:${lbl}")
+            j += 1
+        }
+    }
+    actions
+}
+
+fn bdp_is_template_skip_key(key: str) -> bool {
+    key == "action" || key == "assertion" || key == "by" || key == "role" ||
+        key == "key" || key == "key_target" || key == "recording_result" ||
+        key == "oracle" || key == "url" || key == "frame_url" ||
+        key == "files" || key == "response" || key == "mode" || key == "attribute"
+}
+
+fn bdp_is_builtin_token(token: str) -> bool {
+    let bytes = std.bytes.of_str(token)
+    let n = bytes.len()
+    if (n < 5 || bytes[0] != 123 || bytes[1] != 123 || bytes[n - 2] != 125 || bytes[n - 1] != 125) {
+        return false
+    }
+    let first = bytes[2]
+    if (!bdp_is_ascii_alpha(first) && first != 95) {
+        return false
+    }
+    let i: u64 = 3
+    while (i < n - 2) {
+        let b = bytes[i]
+        if (!bdp_is_ascii_alnum(b) && b != 95 && b != 58) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn bdp_is_head_eligible_token(token: str) -> bool {
+    token == "{{random}}" || token == "{{timestamp}}" || token == "{{timestamp_ms}}" || token == "{{uuid}}"
+}
+
+fn bdp_templatize_text(text: str, token_values: Vec<bdp_TokenPair>) -> str {
+    let pairs: Vec<bdp_TokenPair> = []
+    let i: u64 = 0
+    while (i < token_values.len()) {
+        let p = token_values[i].clone()
+        if (std.bytes.of_str(p.live.clone()).len() >= 6 && bdp_is_builtin_token(p.token.clone())) {
+            pairs.push(p)
+        }
+        i += 1
+    }
+    if (pairs.len() == 0) {
+        return text.clone()
+    }
+    // Simple selection sort descending by live length.
+    let a: u64 = 0
+    while (a < pairs.len()) {
+        let best = a
+        let b = a + 1
+        while (b < pairs.len()) {
+            if (std.bytes.of_str(pairs[b].live.clone()).len() > std.bytes.of_str(pairs[best].live.clone()).len()) {
+                best = b
+            }
+            b += 1
+        }
+        if (best != a) {
+            let tmp = pairs[a].clone()
+            pairs[a] = pairs[best].clone()
+            pairs[best] = tmp
+        }
+        a += 1
+    }
+    let out = text.clone()
+    let p_idx: u64 = 0
+    while (p_idx < pairs.len()) {
+        let pair = pairs[p_idx].clone()
+        out = bdp_replace_all_bytes(out, pair.live.clone(), pair.token.clone())
+        p_idx += 1
+    }
+    let h_idx: u64 = 0
+    while (h_idx < pairs.len()) {
+        let pair = pairs[h_idx].clone()
+        if (bdp_is_head_eligible_token(pair.token.clone())) {
+            let live_n = std.bytes.of_str(pair.live.clone()).len()
+            let tok_n = std.bytes.of_str(pair.token.clone()).len()
+            let stem = pair.token[0..(tok_n - 2)].clone()
+            if (live_n > 3) {
+                let size = live_n - 1
+                while (size >= 3) {
+                    let shown = pair.live[0..size].clone()
+                    let size_s = std.text.show(size)
+                    let head = "${stem}_head:${size_s}}}"
+                    let before = out.clone()
+                    out = bdp_replace_all_bytes(out, "${shown}...", "${head}...")
+                    out = bdp_replace_all_bytes(out, "${shown}…", "${head}…")
+                    if (out != before) {
+                        break
+                    }
+                    if (size == 3) {
+                        break
+                    }
+                    size = size - 1
+                }
+            }
+        }
+        h_idx += 1
+    }
+    out
+}
+
+fn bdp_is_valid_secret_name(name: str) -> bool {
+    let bytes = std.bytes.of_str(name)
+    if (bytes.len() == 0) {
+        return false
+    }
+    if (!bdp_is_ascii_alpha(bytes[0]) && bytes[0] != 95) {
+        return false
+    }
+    let i: u64 = 1
+    while (i < bytes.len()) {
+        if (!bdp_is_ascii_alnum(bytes[i]) && bytes[i] != 95) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn bdp_rewrite_secret_value(op: str, value: str) -> str {
+    let op_l = bdp_to_lower_ascii(op.trim())
+    if (op_l != "select" && value.starts_with("secret:")) {
+        let vn = std.bytes.of_str(value).len()
+        if (vn > 7) {
+            let name = value[7..vn].clone()
+            if (bdp_is_valid_secret_name(name.clone())) {
+                return "$${ENV:${name}}"
+            }
+        }
+    }
+    value.clone()
+}
+
+// --- Operation Classification & Gating ---
+
+fn bdp_is_always_write_op(op: str) -> bool {
+    op == "drag" || op == "fill" || op == "type" || op == "select" ||
+        op == "check" || op == "uncheck" || op == "upload" || op == "captcha" ||
+        op == "dialog"
+}
+
+fn bdp_is_exploration_action(op: str) -> bool {
+    let o = bdp_to_lower_ascii(op.trim())
+    o == "open" || o == "navigate" || o == "goto" || o == "reload" ||
+        o == "snapshot" || o == "screenshot" || o == "wait" || o == "hover" ||
+        o == "scroll" || o == "eval" || o == "get" || o == "console" ||
+        o == "network" || o == "cookies" || o == "storage" || o == "tabs" ||
+        o == "back" || o == "forward"
+}
+
+fn bdp_is_nav_click_role(role: str) -> bool {
+    let r = bdp_to_lower_ascii(role.trim())
+    r == "link" || r == "tab" || r == "menuitem" || r == "treeitem"
+}
+
+fn bdp_is_write_operation(
+    op: str,
+    args: Vec<str>,
+    found_role: str,
+    found_editable: bool,
+    found_checkable: bool,
+    found_href: str,
+) -> bool {
+    let o = bdp_to_lower_ascii(op.trim())
+    if (bdp_is_always_write_op(o.clone())) {
+        return true
+    }
+    if (o == "click" || o == "dblclick") {
+        let pure_nav_link = bdp_to_lower_ascii(found_role.trim()) == "link" &&
+            !found_editable && !found_checkable &&
+            found_href.len() > 0 && !bdp_starts_with_ci(found_href, "javascript:")
+        return !pure_nav_link
+    }
+    if (o == "press") {
+        let key_raw = if (args.len() >= 3) {
+            args[2].clone()
+        } else if (args.len() >= 2) {
+            args[1].clone()
+        } else {
+            ""
+        }
+        let kl = bdp_to_lower_ascii(key_raw)
+        return kl == "enter" || kl == "numpadenter" || kl == "return" || kl == "space" || key_raw == " "
+    }
+    false
+}
+
+fn bdp_is_pure_navigation_step(
+    op: str,
+    args: Vec<str>,
+    found_role: str,
+    found_editable: bool,
+    found_checkable: bool,
+    found_href: str,
+    refs: Vec<bdp_RefEntry>,
+) -> bool {
+    let o = bdp_to_lower_ascii(op.trim())
+    if (bdp_is_exploration_action(o.clone())) {
+        return true
+    }
+    if (o == "assert") {
+        return false
+    }
+    if (!bdp_is_write_operation(o.clone(), args.clone(), found_role.clone(), found_editable, found_checkable, found_href)) {
+        return true
+    }
+    if (o != "click") {
+        return false
+    }
+    if (bdp_is_nav_click_role(found_role)) {
+        return true
+    }
+    if (args.len() >= 2) {
+        let (is_ref, id) = bdp_parse_ref_token(args[1].clone())
+        if (is_ref) {
+            let (found, entry) = bdp_find_ref_entry(refs, id)
+            if (found && bdp_is_nav_click_role(entry.role)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn bdp_has_login_url_hint(url: str) -> bool {
+    bdp_contains_ci(url.clone(), "login") ||
+        bdp_contains_ci(url.clone(), "signin") ||
+        bdp_contains_ci(url.clone(), "sign-in") ||
+        bdp_contains_ci(url.clone(), "auth") ||
+        bdp_contains_ci(url.clone(), "passport") ||
+        bdp_contains_ci(url, "sso")
+}
+
+fn bdp_has_password_hint(text: str) -> bool {
+    bdp_contains_ci(text.clone(), "pass") ||
+        bdp_contains_ci(text.clone(), "pwd") ||
+        bdp_contains_exact(text.clone(), "密码") ||
+        bdp_contains_exact(text, "口令")
+}
+
+fn bdp_has_login_field_hint(text: str) -> bool {
+    bdp_has_password_hint(text.clone()) ||
+        bdp_contains_ci(text.clone(), "username") ||
+        bdp_contains_ci(text.clone(), "account") ||
+        bdp_contains_ci(text.clone(), "user") ||
+        bdp_contains_ci(text.clone(), "email") ||
+        bdp_contains_ci(text.clone(), "phone") ||
+        bdp_contains_ci(text.clone(), "login") ||
+        bdp_contains_ci(text.clone(), "sign in") ||
+        bdp_contains_ci(text.clone(), "sign-in") ||
+        bdp_contains_ci(text.clone(), "captcha") ||
+        bdp_contains_exact(text.clone(), "账号") ||
+        bdp_contains_exact(text.clone(), "用户名") ||
+        bdp_contains_exact(text.clone(), "邮箱") ||
+        bdp_contains_exact(text.clone(), "手机") ||
+        bdp_contains_exact(text.clone(), "登录") ||
+        bdp_contains_exact(text, "验证码")
+}
+
+fn bdp_looks_like_login_draft(start_url: str, steps: Vec<bdp_StepSummary>) -> bool {
+    if (steps.len() == 0) {
+        return false
+    }
+    if (bdp_has_login_url_hint(start_url)) {
+        return true
+    }
+    let i: u64 = 0
+    while (i < steps.len()) {
+        let s = steps[i].clone()
+        let act = bdp_to_lower_ascii(s.action.trim())
+        if (act == "captcha") {
+            return true
+        }
+        if ((act == "fill" || act == "type") && bdp_has_password_hint(s.locator_text)) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn bdp_page_has_login_form_refs(refs: Vec<bdp_RefEntry>) -> bool {
+    let i: u64 = 0
+    while (i < refs.len()) {
+        let e = refs[i].clone()
+        let label = e.name.trim()
+        let role = bdp_to_lower_ascii(e.role.trim())
+        let combined = "${label} ${role}"
+        if (bdp_has_password_hint(combined.clone()) || bdp_contains_ci(combined.clone(), "captcha") || bdp_contains_exact(combined, "验证码")) {
+            return true
+        }
+        if (role == "button") {
+            let ll = bdp_to_lower_ascii(label.clone())
+            if (label == "登录" || label == "立即登录" || label == "账号登录" || label == "安全登录" ||
+                ll == "sign in" || ll == "log in" || ll == "sso login") {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn bdp_is_modal_dismiss_selector(hay: str) -> bool {
+    bdp_contains_ci(hay.clone(), "layui-layer") ||
+        bdp_contains_ci(hay.clone(), "el-dialog__close") ||
+        bdp_contains_ci(hay.clone(), "el-message-box__btns") ||
+        bdp_contains_ci(hay.clone(), "ant-modal-close") ||
+        bdp_contains_ci(hay.clone(), "modal-close") ||
+        bdp_contains_ci(hay.clone(), "modal-dismiss") ||
+        bdp_contains_ci(hay.clone(), "modal-ok") ||
+        bdp_contains_ci(hay.clone(), "dialog-close") ||
+        bdp_contains_ci(hay.clone(), "dialog-dismiss") ||
+        bdp_contains_ci(hay.clone(), "notice-close") ||
+        bdp_contains_ci(hay, "popup-close")
+}
+
+fn bdp_is_modal_dismiss_label(label: str) -> bool {
+    let t = label.trim()
+    let tl = bdp_to_lower_ascii(t.clone())
+    t == "确定" || t == "知道了" || t == "我知道了" || t == "关闭" ||
+        t == "好的" || t == "明白了" || t == "跳过" || t == "稍后再说" ||
+        t == "暂不处理" || t == "不再提示" || t == "×" || t == "✕" ||
+        tl == "x" || tl == "ok" || tl == "got it" || tl == "close" ||
+        tl == "dismiss" || tl == "skip"
+}
+
+fn bdp_is_modal_dismissal_step(
+    op: str,
+    args: Vec<str>,
+    found_role: str,
+    found_name: str,
+    found_text: str,
+    found_selector: str,
+    found_in_dialog: bool,
+    refs: Vec<bdp_RefEntry>,
+) -> bool {
+    let o = bdp_to_lower_ascii(op.trim())
+    if (o == "press") {
+        let key_raw = if (args.len() >= 3) {
+            args[2].clone()
+        } else if (args.len() >= 2) {
+            args[1].clone()
+        } else {
+            ""
+        }
+        let kl = bdp_to_lower_ascii(key_raw.trim())
+        return kl == "escape" || kl == "esc"
+    }
+    if (o != "click") {
+        return false
+    }
+    let raw_tgt = if (args.len() >= 2) { args[1].trim() } else { "" }
+    let hay = "${raw_tgt} ${found_selector}"
+    if (bdp_is_modal_dismiss_selector(hay)) {
+        return true
+    }
+    let (is_ref, id) = bdp_parse_ref_token(raw_tgt.clone())
+    let (has_ref, ref_entry) = if (is_ref) { bdp_find_ref_entry(refs, id) } else { (false, bdp_RefEntry {}) }
+    let explicit_text = if (bdp_starts_with_ci(raw_tgt.clone(), "text=")) {
+        let rn = std.bytes.of_str(raw_tgt).len()
+        if (rn > 5) { raw_tgt[5..rn].clone() } else { "" }
+    } else if (bdp_starts_with_ci(raw_tgt.clone(), "button=")) {
+        let rn = std.bytes.of_str(raw_tgt).len()
+        if (rn > 7) { raw_tgt[7..rn].clone() } else { "" }
+    } else if (bdp_starts_with_ci(raw_tgt.clone(), "link=")) {
+        let rn = std.bytes.of_str(raw_tgt).len()
+        if (rn > 5) { raw_tgt[5..rn].clone() } else { "" }
+    } else {
+        ""
+    }
+    let candidate_label = if (found_name.trim().len() > 0) {
+        found_name.trim()
+    } else if (found_text.trim().len() > 0) {
+        found_text.trim()
+    } else if (has_ref && ref_entry.name.trim().len() > 0) {
+        ref_entry.name.trim()
+    } else {
+        explicit_text.trim()
+    }
+    if (candidate_label.len() > 0 && bdp_is_modal_dismiss_label(candidate_label)) {
+        let role = if (found_role.trim().len() > 0) {
+            bdp_to_lower_ascii(found_role.trim())
+        } else if (has_ref) {
+            bdp_to_lower_ascii(ref_entry.role.trim())
+        } else {
+            ""
+        }
+        return role.len() == 0 || role == "button" || role == "link" ||
+            role == "generic" || role == "dialog" || role == "alertdialog" ||
+            role == "img" || found_in_dialog || (has_ref && ref_entry.in_dialog)
+    }
+    false
+}
+
+fn bdp_is_login_interaction(
+    op: str,
+    args: Vec<str>,
+    start_url: str,
+    last_url: str,
+    has_saved_login: bool,
+    is_login_opt: bool,
+    found_name: str,
+    refs: Vec<bdp_RefEntry>,
+    steps: Vec<bdp_StepSummary>,
+) -> bool {
+    if (is_login_opt) {
+        return true
+    }
+    let o = bdp_to_lower_ascii(op.trim())
+    if (o == "captcha" || bdp_looks_like_login_draft(start_url.clone(), steps)) {
+        return true
+    }
+    let cur_url = if (last_url.len() > 0) { last_url.clone() } else { start_url.clone() }
+    if (bdp_has_login_url_hint(cur_url)) {
+        return true
+    }
+    if (has_saved_login) {
+        return false
+    }
+    if (bdp_page_has_login_form_refs(refs.clone())) {
+        return true
+    }
+    let raw_tgt = if (args.len() >= 2) { args[1].clone() } else { "" }
+    let (is_ref, id) = bdp_parse_ref_token(raw_tgt.clone())
+    let (has_ref, ref_entry) = if (is_ref) { bdp_find_ref_entry(refs, id) } else { (false, bdp_RefEntry {}) }
+    let ref_name = if (has_ref) { ref_entry.name.clone() } else { "" }
+    let combined = "${raw_tgt} ${found_name} ${ref_name}"
+    bdp_has_login_field_hint(combined)
+}
+
+fn bdp_is_non_blocker_msg(msg: str) -> bool {
+    bdp_contains_ci(msg.clone(), "Unknown command:") ||
+        bdp_contains_ci(msg.clone(), "Unknown ref") ||
+        bdp_contains_ci(msg.clone(), "covered by") ||
+        bdp_contains_ci(msg.clone(), "intercepts pointer events") ||
+        bdp_contains_ci(msg.clone(), "Illegal return statement") ||
+        bdp_contains_exact(msg.clone(), "已失效") ||
+        bdp_contains_exact(msg.clone(), "找不到") ||
+        bdp_contains_exact(msg, "不是有效元素选择器")
+}
+
+fn bdp_is_network_blocker_msg(msg: str) -> bool {
+    bdp_contains_ci(msg.clone(), "chrome-error:") ||
+        bdp_contains_ci(msg.clone(), "ERR_CONNECTION") ||
+        bdp_contains_ci(msg.clone(), "ERR_NAME_NOT_RESOLVED") ||
+        bdp_contains_ci(msg.clone(), "ERR_ADDRESS_UNREACHABLE") ||
+        bdp_contains_ci(msg.clone(), "ERR_INTERNET_DISCONNECTED") ||
+        bdp_contains_ci(msg.clone(), "ERR_TUNNEL_CONNECTION_FAILED") ||
+        bdp_contains_ci(msg.clone(), "ERR_SSL_") ||
+        bdp_contains_ci(msg.clone(), "ERR_CERT_") ||
+        bdp_contains_ci(msg.clone(), "ERR_HTTP_RESPONSE_CODE_FAILURE") ||
+        bdp_contains_ci(msg.clone(), "Internal Server Error") ||
+        bdp_contains_ci(msg.clone(), "Bad Gateway") ||
+        bdp_contains_ci(msg.clone(), "Service Unavailable") ||
+        bdp_contains_ci(msg, "Gateway Timeout")
+}
+
+fn bdp_is_launch_blocker_msg(msg: str) -> bool {
+    bdp_contains_ci(msg.clone(), "crashpad") ||
+        bdp_contains_ci(msg.clone(), "openprocess") ||
+        bdp_contains_ci(msg.clone(), "failed to launch") ||
+        bdp_contains_ci(msg.clone(), "chrome exited") ||
+        bdp_contains_ci(msg.clone(), "browser process") ||
+        bdp_contains_ci(msg.clone(), "target closed") ||
+        bdp_contains_ci(msg.clone(), "browser has been closed") ||
+        bdp_contains_ci(msg.clone(), "browser disconnected") ||
+        bdp_contains_ci(msg.clone(), "os error 5") ||
+        bdp_contains_ci(msg.clone(), "access is denied") ||
+        bdp_contains_exact(msg.clone(), "拒绝访问") ||
+        bdp_contains_exact(msg.clone(), "当前进程受限") ||
+        bdp_contains_exact(msg.clone(), "没有找到随包") ||
+        bdp_contains_exact(msg.clone(), "图形界面") ||
+        bdp_contains_exact(msg.clone(), "桌面显示") ||
+        bdp_contains_ci(msg.clone(), "DISPLAY") ||
+        bdp_contains_ci(msg, "WAYLAND_DISPLAY")
+}
+
+fn bdp_is_auth_401_403_msg(msg: str) -> bool {
+    bdp_contains_ci(msg.clone(), "HTTP 401") ||
+        bdp_contains_ci(msg.clone(), "HTTP 403") ||
+        bdp_contains_ci(msg.clone(), "401 Unauthorized") ||
+        bdp_contains_ci(msg, "403 Forbidden")
+}
+
+fn bdp_classify_environment_blocker(
+    code: str,
+    message: str,
+    op: str,
+    page_url: str,
+    status_code: i64,
+    has_credentials: bool,
+) -> (bool, str, str) {
+    if (code == "stale_ref" || code == "locator_not_found" ||
+        code == "assertion_failed" || code == "validation_error") {
+        return (false, "", "")
+    }
+    let msg = message.trim()
+    let url_text = page_url.trim()
+    if (bdp_to_lower_ascii(op.trim()) == "captcha" && (msg.len() > 0 || url_text.len() == 0) &&
+        (bdp_contains_exact(msg.clone(), "验证码") || bdp_contains_ci(msg.clone(), "captcha") || bdp_contains_exact(msg.clone(), "未能截取"))) {
+        return (true, "captcha_failed", bdp_truncate_utf8(msg, 300))
+    }
+    if (bdp_is_non_blocker_msg(msg.clone())) {
+        return (false, "", "")
+    }
+    if (url_text.starts_with("chrome-error:") || bdp_is_network_blocker_msg(msg.clone()) ||
+        (status_code >= 500 && status_code < 600)) {
+        let reason = if (msg.len() > 0) {
+            msg.clone()
+        } else if (url_text.len() > 0) {
+            url_text.clone()
+        } else {
+            let sc = std.text.show(status_code)
+            "HTTP ${sc}"
+        }
+        return (true, "network_or_5xx", bdp_truncate_utf8(reason, 300))
+    }
+    if (bdp_is_launch_blocker_msg(msg.clone())) {
+        return (true, "browser_launch_failed", bdp_truncate_utf8(msg, 300))
+    }
+    if ((status_code == 401 || status_code == 403 || bdp_is_auth_401_403_msg(msg.clone())) && !has_credentials) {
+        let reason = if (msg.len() > 0) {
+            msg
+        } else {
+            let sc = std.text.show(status_code)
+            "HTTP ${sc}"
+        }
+        return (true, "auth_missing_credentials", bdp_truncate_utf8(reason, 300))
+    }
+    (false, "", "")
+}
+
+fn bdp_gate_of_draft(
+    write_ops: i64,
+    step_count: i64,
+    has_blocker: bool,
+    blocker_category: str,
+    blocker_reason: str,
+    session: str,
+) -> bdp_GateResult {
+    if (has_blocker) {
+        return bdp_GateResult {
+            gate: "BLOCKED",
+            can_stop: true,
+            write_ops: write_ops,
+            step_count: step_count,
+            has_blocker: true,
+            blocker_category: blocker_category.clone(),
+            blocker_reason: blocker_reason.clone(),
+            session: session.clone(),
+        }
+    }
+    if (write_ops > 0) {
+        return bdp_GateResult {
+            gate: "PENDING_VERIFY",
+            can_stop: false,
+            write_ops: write_ops,
+            step_count: step_count,
+            has_blocker: false,
+            session: session.clone(),
+        }
+    }
+    bdp_GateResult {
+        gate: "READ_ONLY",
+        can_stop: true,
+        write_ops: 0,
+        step_count: step_count,
+        has_blocker: false,
+        session: session.clone(),
+    }
+}
+
+fn bdp_assert_formal_browser_write_allowed(
+    op: str,
+    args: Vec<str>,
+    requested_mode: str,
+    project_id: str,
+    design_id: str,
+    scenario_id: str,
+    design_hash: str,
+    has_frozen: bool,
+    start_url: str,
+    last_url: str,
+    has_saved_login: bool,
+    is_login_opt: bool,
+    found_role: str,
+    found_name: str,
+    found_text: str,
+    found_selector: str,
+    found_href: str,
+    found_in_dialog: bool,
+    found_editable: bool,
+    found_checkable: bool,
+    refs: Vec<bdp_RefEntry>,
+    steps: Vec<bdp_StepSummary>,
+) -> bdp_WriteGateVerdict {
+    let o = bdp_to_lower_ascii(op.trim())
+    let req_mode = bdp_to_lower_ascii(requested_mode.trim())
+    if (bdp_is_login_interaction(o.clone(), args.clone(), start_url, last_url, has_saved_login, is_login_opt, found_name.clone(), refs.clone(), steps.clone())) {
+        return bdp_WriteGateVerdict { allowed: true, mode: "login", login: true }
+    }
+    if (o == "assert") {
+        let i: u64 = 0
+        while (i < steps.len()) {
+            if (steps[i].mode == "login") {
+                return bdp_WriteGateVerdict { allowed: true, mode: "login", login: true }
+            }
+            i += 1
+        }
+    }
+    if (o == "dialog" && args.len() >= 2 && bdp_to_lower_ascii(args[1].trim()) == "dismiss") {
+        return bdp_WriteGateVerdict { allowed: true, mode: "explore" }
+    }
+    if (req_mode != "execute" && bdp_is_modal_dismissal_step(o.clone(), args.clone(), found_role.clone(), found_name, found_text, found_selector, found_in_dialog, refs.clone())) {
+        return bdp_WriteGateVerdict { allowed: true, mode: "explore", modal_dismiss: true }
+    }
+    if (req_mode != "execute" && bdp_is_pure_navigation_step(o.clone(), args.clone(), found_role.clone(), found_editable, found_checkable, found_href.clone(), refs)) {
+        return bdp_WriteGateVerdict { allowed: true, mode: "explore" }
+    }
+    if (req_mode == "explore") {
+        if (bdp_is_write_operation(o, args, found_role, found_editable, found_checkable, found_href)) {
+            return bdp_WriteGateVerdict {
+                allowed: false,
+                mode: "explore",
+                code: "EXPLORE_WRITE_FORBIDDEN",
+                error: "explore 模式下禁止执行页面写操作",
+            }
+        }
+        return bdp_WriteGateVerdict { allowed: true, mode: "explore" }
+    }
+    if (req_mode == "execute") {
+        let bound = design_id.trim().len() > 0 || scenario_id.trim().len() > 0
+        if (!bound) {
+            return bdp_WriteGateVerdict {
+                allowed: false,
+                mode: "execute",
+                code: "MISSING_DESIGN_BINDING",
+                error: "正式业务执行录制（mode: execute）必须绑定非空 case_id / design_id 或 scenario_id",
+            }
+        }
+    }
+    if ((project_id.trim().len() > 0 || req_mode == "execute") && !has_frozen && design_hash.trim().len() == 0) {
+        return bdp_WriteGateVerdict {
+            allowed: false,
+            mode: "execute",
+            code: "DESIGN_NOT_FROZEN",
+            error: "禁止在未冻结测试设计的情况下对页面执行正式业务写操作；请先通过 design.generate -> design.append -> design.review(freeze:true)（或 scope.set / plan.write）冻结测试设计并绑定用例后再执行。",
+        }
+    }
+    bdp_WriteGateVerdict { allowed: true, mode: "execute" }
+}
+
+// --- Draft State Guards & Scoring ---
+
+fn bdp_has_passed_assert(steps: Vec<bdp_StepSummary>) -> bool {
+    let i: u64 = 0
+    while (i < steps.len()) {
+        let s = steps[i].clone()
+        if (s.has_assertion && (!s.has_recording_result || s.recording_passed)) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn bdp_check_plan_open_guard(steps: Vec<bdp_StepSummary>, write_ops: i64, design_id: str, case_id: str) -> (bool, str, str) {
+    if (steps.len() == 0) {
+        return (true, "OK", "")
+    }
+    let has_exec = false
+    let i: u64 = 0
+    while (i < steps.len()) {
+        let s = steps[i].clone()
+        if (s.mode == "execute" && !s.has_assertion) {
+            has_exec = true
+            break
+        }
+        i += 1
+    }
+    let has_formal = write_ops > 0 || bdp_has_passed_assert(steps) || has_exec
+    if (has_formal) {
+        let bound = if (design_id.trim().len() > 0) { "（已绑定 ${design_id}）" } else { "" }
+        return (false, "UNSUBMITTED_DRAFT", "已有未提交草稿${bound}，请先提交（case.submit）或执行 restart 清空草稿，再绑定用例 ${case_id}。")
+    }
+    (true, "OK", "")
+}
+
+fn bdp_check_cross_route_open_guard(
+    start_url: str,
+    last_url: str,
+    target_url: str,
+    steps: Vec<bdp_StepSummary>,
+    bound_case: bool,
+) -> (bool, str, str) {
+    let base = if (start_url.len() > 0) { start_url.clone() } else { last_url.clone() }
+    let prev_route = bdp_url_origin_path(base)
+    let next_route = bdp_url_origin_path(target_url.clone())
+    let cross_route = prev_route.len() > 0 && next_route.len() > 0 && prev_route != next_route
+    if (steps.len() == 0 || !cross_route || bound_case) {
+        return (true, "OK", "")
+    }
+    let has_login = false
+    let i: u64 = 0
+    while (i < steps.len()) {
+        if (steps[i].mode == "login") {
+            has_login = true
+            break
+        }
+        i += 1
+    }
+    if (!has_login && bdp_has_passed_assert(steps)) {
+        return (false, "unsaved_steps", "当前会话在 ${prev_route} 已有通过的断言草稿尚未提交；请先调用 case.submit 保存当前用例、传 [\"open\",\"${target_url}\",\"--plan\",\"<新case_id>\"] 开启新用例，或执行 [\"restart\"] 清空草稿后再跨页打开。")
+    }
+    (true, "OK", "")
+}
+
+fn bdp_check_compile_binding(design_id: str, case_id: str) -> (bool, str) {
+    if (design_id.len() > 0 && design_id != case_id) {
+        return (false, "草稿已绑定 ${design_id}，提交时须使用同一 case_id。")
+    }
+    (true, "")
+}
+
+fn bdp_score_host_session_candidate(
+    write_ops: i64,
+    step_count: i64,
+    has_blocker: bool,
+    wanted_binding_id: str,
+    draft_binding_id: str,
+    task_id: str,
+    draft_task_id: str,
+) -> i64 {
+    let score: i64 = 0
+    if (write_ops > 0 || has_blocker) {
+        score += 4
+    }
+    if (step_count > 0) {
+        score += 2
+    }
+    if (wanted_binding_id.len() > 0 && draft_binding_id == wanted_binding_id) {
+        score += 3
+    }
+    if (task_id.len() > 0 && draft_task_id == task_id) {
+        score += 1
+    }
+    score
+}
+
+fn bdp_reset_after_submit_summary(
+    step_count: i64,
+    consumed_steps: i64,
+    remaining_write_ops: i64,
+    unreported: i64,
+    saved_case: bool,
+    next_start_url: str,
+    old_start_url: str,
+) -> bdp_ResetSummary {
+    let rem_steps = if (consumed_steps >= 0 && step_count > consumed_steps) {
+        step_count - consumed_steps
+    } else {
+        0
+    }
+    let preserved = if (next_start_url.len() > 0) { next_start_url.clone() } else { old_start_url.clone() }
+    let next_unrep = if (saved_case) { unreported + 1 } else { unreported }
+    bdp_ResetSummary {
+        start_url: preserved.clone(),
+        start_url_inherited: preserved.len() > 0 && rem_steps == 0,
+        step_count: rem_steps,
+        write_ops: if (rem_steps > 0) { remaining_write_ops } else { 0 },
+        unreported: next_unrep,
+        clear_case_context: rem_steps == 0,
+    }
+}
+
+fn bdp_supersede_failed_asserts_count(steps: Vec<bdp_StepSummary>) -> i64 {
+    if (steps.len() == 0) {
+        return 0
+    }
+    let last = steps.len() - 1
+    let removed: i64 = 0
+    let i: u64 = 0
+    while (i < last) {
+        let s = steps[i].clone()
+        if (s.has_recording_result && !s.recording_passed) {
+            removed += 1
+        }
+        i += 1
+    }
+    removed
+}
+
+fn bdp_count_closing_asserts(steps: Vec<bdp_StepSummary>) -> i64 {
+    let n = steps.len()
+    let marked: i64 = 0
+    let idx: u64 = 0
+    while (idx < n) {
+        let pos = n - idx - 1
+        if (steps[pos].has_assertion) {
+            marked += 1
+            idx += 1
+        } else {
+            break
+        }
+    }
+    marked
+}
+
+// --- HTTP Route Handler ---
+
+pub fn route_browser_draft_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<bdp_Req>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let op = req.op.trim()
+    let res = bdp_Res { op: op.clone() }
+    if (op == "safe_session_key") {
+        res.value = bdp_safe_session_key(req.session.clone())
+        res.flag = res.value.len() > 0
+    } else if (op == "parse_ref_token") {
+        let (is_ref, id) = bdp_parse_ref_token(req.token.clone())
+        res.flag = is_ref
+        res.value = id
+    } else if (op == "extract_exposed_ref_ids") {
+        res.items = bdp_extract_exposed_ref_ids(req.snapshot.clone())
+        res.count = res.items.len().to_i64()
+    } else if (op == "url_origin_path") {
+        res.value = bdp_url_origin_path(req.url.clone())
+        res.flag = res.value.len() > 0
+    } else if (op == "draft_site_key") {
+        res.value = bdp_draft_site_key(req.url.clone())
+        res.flag = res.value.len() > 0
+    } else if (op == "same_origin_or_https_upgrade") {
+        res.flag = bdp_same_origin_or_https_upgrade(req.url.clone(), req.prev_url.clone())
+    } else if (op == "parse_role_value") {
+        let (ok, loc) = bdp_parse_role_value(req.value.clone())
+        res.flag = ok
+        if (ok) {
+            res.locators = [loc]
+        }
+    } else if (op == "parse_explicit_target") {
+        res.locators = bdp_parse_explicit_target(req.text.clone())
+        res.count = res.locators.len().to_i64()
+    } else if (op == "normalize_step_target") {
+        let (ok, locs) = bdp_normalize_step_target(req.text.clone(), req.locators.clone(), req.refs.clone())
+        res.flag = ok
+        res.locators = locs
+        res.count = res.locators.len().to_i64()
+    } else if (op == "normalize_saved_refs") {
+        res.refs = bdp_normalize_saved_refs(req.refs.clone())
+        res.count = res.refs.len().to_i64()
+    } else if (op == "sync_exposed_refs") {
+        let (nrev, erev, next_exp) = bdp_sync_exposed_refs(
+            req.refs.clone(),
+            req.exposed_refs.clone(),
+            req.snapshot_rev,
+            req.exposed_rev,
+            req.partial,
+            req.silent,
+            req.unchanged,
+            req.url.clone(),
+            req.snapshot.clone(),
+            req.res_ref_ids.clone(),
+        )
+        res.next_rev = nrev
+        res.exposed_rev = erev
+        res.exposed_refs = next_exp
+        res.count = res.exposed_refs.len().to_i64()
+    } else if (op == "validate_action_ref") {
+        let v = bdp_validate_action_ref(
+            req.token.clone(),
+            req.refs.clone(),
+            req.exposed_refs.clone(),
+            req.last_url.clone(),
+            req.current_url.clone(),
+            req.snapshot_rev,
+            req.exposed_rev,
+        )
+        res.validation = v.clone()
+        res.flag = v.ok
+        res.code = if (v.ok) { "OK" } else { v.code }
+        res.error = v.error
+    } else if (op == "sync_active_frames") {
+        res.items = bdp_sync_active_frames(req.active_frames.clone(), req.next_frames.clone())
+        res.count = res.items.len().to_i64()
+    } else if (op == "templatize_text") {
+        res.value = bdp_templatize_text(req.text.clone(), req.token_values.clone())
+        res.flag = res.value != req.text
+    } else if (op == "is_template_skip_key") {
+        res.flag = bdp_is_template_skip_key(req.text.clone())
+    } else if (op == "rewrite_secret_value") {
+        res.value = bdp_rewrite_secret_value(req.action_op.clone(), req.value.clone())
+        res.flag = res.value != req.value
+    } else if (op == "is_write_operation") {
+        res.flag = bdp_is_write_operation(
+            req.action_op.clone(),
+            req.args.clone(),
+            req.found_role.clone(),
+            req.found_editable,
+            req.found_checkable,
+            req.found_href.clone(),
+        )
+    } else if (op == "is_pure_navigation_step") {
+        res.flag = bdp_is_pure_navigation_step(
+            req.action_op.clone(),
+            req.args.clone(),
+            req.found_role.clone(),
+            req.found_editable,
+            req.found_checkable,
+            req.found_href.clone(),
+            req.refs.clone(),
+        )
+    } else if (op == "looks_like_login_draft") {
+        res.flag = bdp_looks_like_login_draft(req.start_url.clone(), req.steps.clone())
+    } else if (op == "is_modal_dismissal_step") {
+        res.flag = bdp_is_modal_dismissal_step(
+            req.action_op.clone(),
+            req.args.clone(),
+            req.found_role.clone(),
+            req.found_name.clone(),
+            req.found_text.clone(),
+            req.found_selector.clone(),
+            req.found_in_dialog,
+            req.refs.clone(),
+        )
+    } else if (op == "is_login_interaction") {
+        res.flag = bdp_is_login_interaction(
+            req.action_op.clone(),
+            req.args.clone(),
+            req.start_url.clone(),
+            req.last_url.clone(),
+            req.has_saved_login,
+            req.is_login_opt,
+            req.found_name.clone(),
+            req.refs.clone(),
+            req.steps.clone(),
+        )
+    } else if (op == "classify_environment_blocker") {
+        let (is_blk, cat, rsn) = bdp_classify_environment_blocker(
+            req.code.clone(),
+            req.message.clone(),
+            req.action_op.clone(),
+            req.current_url.clone(),
+            req.status_code,
+            req.has_credentials,
+        )
+        res.flag = is_blk
+        res.category = cat
+        res.reason = rsn
+    } else if (op == "gate_of_draft") {
+        res.gate = bdp_gate_of_draft(
+            req.write_ops,
+            req.step_count,
+            req.has_blocker,
+            req.blocker_category.clone(),
+            req.blocker_reason.clone(),
+            req.session.clone(),
+        )
+        res.value = res.gate.gate.clone()
+        res.flag = res.gate.can_stop
+    } else if (op == "assert_formal_write_allowed") {
+        let v = bdp_assert_formal_browser_write_allowed(
+            req.action_op.clone(),
+            req.args.clone(),
+            req.requested_mode.clone(),
+            req.project_id.clone(),
+            req.design_id.clone(),
+            req.scenario_id.clone(),
+            req.design_hash.clone(),
+            req.has_frozen,
+            req.start_url.clone(),
+            req.last_url.clone(),
+            req.has_saved_login,
+            req.is_login_opt,
+            req.found_role.clone(),
+            req.found_name.clone(),
+            req.found_text.clone(),
+            req.found_selector.clone(),
+            req.found_href.clone(),
+            req.found_in_dialog,
+            req.found_editable,
+            req.found_checkable,
+            req.refs.clone(),
+            req.steps.clone(),
+        )
+        res.verdict = v.clone()
+        res.flag = v.allowed
+        res.value = v.mode
+        res.code = if (v.allowed) { "OK" } else { v.code }
+        res.error = v.error
+    } else if (op == "check_plan_open_guard") {
+        let (ok, code, err) = bdp_check_plan_open_guard(req.steps.clone(), req.write_ops, req.design_id.clone(), req.case_id.clone())
+        res.flag = ok
+        res.code = code
+        res.error = err
+    } else if (op == "check_cross_route_open_guard") {
+        let (ok, code, err) = bdp_check_cross_route_open_guard(
+            req.start_url.clone(),
+            req.last_url.clone(),
+            req.url.clone(),
+            req.steps.clone(),
+            req.bound_case,
+        )
+        res.flag = ok
+        res.code = code
+        res.error = err
+    } else if (op == "check_compile_binding") {
+        let (ok, err) = bdp_check_compile_binding(req.design_id.clone(), req.case_id.clone())
+        res.flag = ok
+        res.error = err
+        if (!ok) {
+            res.code = "DESIGN_BINDING_MISMATCH"
+        }
+    } else if (op == "score_host_session_candidate") {
+        res.score = bdp_score_host_session_candidate(
+            req.write_ops,
+            req.step_count,
+            req.has_blocker,
+            req.wanted_binding_id.clone(),
+            req.draft_binding_id.clone(),
+            req.task_id.clone(),
+            req.draft_task_id.clone(),
+        )
+    } else if (op == "reset_after_submit_summary") {
+        res.reset = bdp_reset_after_submit_summary(
+            req.step_count,
+            req.consumed_steps,
+            req.remaining_write_ops,
+            req.unreported,
+            req.saved_case,
+            req.url.clone(),
+            req.start_url.clone(),
+        )
+    } else if (op == "supersede_failed_asserts_count") {
+        res.count = bdp_supersede_failed_asserts_count(req.steps.clone())
+    } else if (op == "count_closing_asserts") {
+        res.count = bdp_count_closing_asserts(req.steps.clone())
+    } else {
+        let err_res = bdp_Res {
+            ok: false,
+            op: op.clone(),
+            code: "UNKNOWN_OP",
+            error: "unknown_op:${op}",
+        }
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", std.json.encode(err_res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "autoskill_server.r86 browser_draft_protocol pure helpers" {
+    assert(bdp_safe_session_key("sess:a/b?c") == "sess_a_b_c")
+    assert(bdp_safe_session_key("") == "default")
+    let (r_ok, r_id) = bdp_parse_ref_token("@f1e12")
+    assert(r_ok && r_id == "f1e12")
+    let (r_bad, _) = bdp_parse_ref_token("button=Save")
+    assert(!r_bad)
+
+    let ids = bdp_extract_exposed_ref_ids("- button \"Save\" [ref=e1] [active]\n- link \"Home\" [ref=f2e5]")
+    assert(ids.len() == 2 && ids[0] == "e1" && ids[1] == "f2e5")
+
+    assert(bdp_url_origin_path("https://Example.com/app/list/?a=1") == "https://example.com/app/list")
+    assert(bdp_draft_site_key("https://www.example.com/foo") == "example.com")
+    assert(bdp_same_origin_or_https_upgrade("https://example.com/b", "http://example.com/a"))
+    assert(!bdp_same_origin_or_https_upgrade("http://example.com/b", "https://example.com/a"))
+
+    let (ok_role, loc_role) = bdp_parse_role_value("button[name=\"提交\" i]")
+    assert(ok_role && loc_role.role == "button" && loc_role.name == "提交")
+    let exp_locs = bdp_parse_explicit_target("button=确定")
+    assert(exp_locs.len() == 1 && exp_locs[0].by == "role" && exp_locs[0].name == "确定")
+
+    let raw_refs: Vec<bdp_RefEntry> = [
+        bdp_RefEntry { id: "@e1", role: "button", name: "保存" },
+        bdp_RefEntry { id: "e2", role: "button", name: "保存" },
+    ]
+    let norm = bdp_normalize_saved_refs(raw_refs)
+    assert(norm.len() == 2 && norm[0].id == "e1" && norm[0].nth == 0 && norm[1].nth == 1)
+
+    let exp_refs: Vec<bdp_ExposedRefEntry> = [
+        bdp_ExposedRefEntry { id: "e1", role: "button", name: "保存", url: "https://example.com/a", rev: 1 },
+    ]
+    let v_url = bdp_validate_action_ref("@e1", norm.clone(), exp_refs.clone(), "https://example.com/a", "https://example.com/b", 2, 1)
+    assert(!v_url.ok && v_url.reason == "url_changed")
+    let v_ok = bdp_validate_action_ref("@e1", norm.clone(), exp_refs.clone(), "https://example.com/a", "https://example.com/a", 2, 1)
+    assert(v_ok.ok && v_ok.id == "e1")
+
+    let f_a: Vec<bdp_FrameSegment> = [bdp_FrameSegment { frame_url: "https://example.com/f1" }]
+    let f_b: Vec<bdp_FrameSegment> = [bdp_FrameSegment { frame_url: "https://example.com/f2" }]
+    let f_ops = bdp_sync_active_frames(f_a, f_b)
+    assert(f_ops.len() == 2 && f_ops[0] == "frame_exit:top" && f_ops[1] == "frame_enter:https://example.com/f2")
+
+    let tpairs: Vec<bdp_TokenPair> = [bdp_TokenPair { token: "{{random}}", live: "abc123def" }]
+    assert(bdp_templatize_text("item abc123def ok", tpairs.clone()) == "item {{random}} ok")
+    assert(bdp_templatize_text("abc123…", tpairs) == "{{random_head:6}}…")
+    assert(bdp_rewrite_secret_value("fill", "secret:API_KEY") == "$${ENV:API_KEY}")
+    assert(bdp_rewrite_secret_value("select", "secret:API_KEY") == "secret:API_KEY")
+
+    let click_args: Vec<str> = ["click", "@e1"]
+    assert(bdp_is_write_operation("click", click_args.clone(), "button", false, false, ""))
+    assert(!bdp_is_write_operation("click", click_args, "link", false, false, "/home"))
+    let dismiss_args: Vec<str> = ["click", "text=知道了"]
+    assert(bdp_is_modal_dismissal_step("click", dismiss_args, "button", "知道了", "", "", true, norm.clone()))
+
+    let (is_blk, cat, _) = bdp_classify_environment_blocker("", "HTTP 502 Bad Gateway", "open", "https://example.com", 502, true)
+    assert(is_blk && cat == "network_or_5xx")
+    let (is_auth_blk, auth_cat, _) = bdp_classify_environment_blocker("", "", "open", "https://example.com", 401, false)
+    assert(is_auth_blk && auth_cat == "auth_missing_credentials")
+    let g_pending = bdp_gate_of_draft(2, 5, false, "", "", "s1")
+    assert(g_pending.gate == "PENDING_VERIFY" && !g_pending.can_stop)
+
+    let verdict = bdp_assert_formal_browser_write_allowed("fill", ["fill", "@e1", "x"], "execute", "p1", "", "", "", false, "https://app.test", "https://app.test", true, false, "textbox", "标题", "", "", "", false, true, false, norm, [])
+    assert(!verdict.allowed && verdict.code == "MISSING_DESIGN_BINDING")
+
+    assert(bdp_score_host_session_candidate(1, 3, false, "b1", "b1", "t1", "t1") == 10)
+    let rsum = bdp_reset_after_submit_summary(5, 3, 1, 2, true, "", "https://app.test")
+    assert(rsum.step_count == 2 && rsum.write_ops == 1 && rsum.unreported == 3 && !rsum.clear_case_context)
+
+    let assert_steps: Vec<bdp_StepSummary> = [
+        bdp_StepSummary { action: "click", has_assertion: false },
+        bdp_StepSummary { action: "assert", has_assertion: true, has_recording_result: true, recording_passed: false },
+        bdp_StepSummary { action: "assert", has_assertion: true, has_recording_result: true, recording_passed: true },
+    ]
+    assert(bdp_supersede_failed_asserts_count(assert_steps.clone()) == 1)
+    assert(bdp_count_closing_asserts(assert_steps) == 2)
+}
