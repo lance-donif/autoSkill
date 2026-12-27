@@ -240,19 +240,54 @@ pub fn load_state(data_dir: str) -> PersistedState needs { std.sys.Fs } {
     std.json.decode<PersistedState>(raw) catch { _ => empty_state() }
 }
 
+fn acquire_store_lock(data_dir: str) -> str needs { std.sys.Fs } {
+    let d = autoskill_core.strip_trailing_slash(data_dir)
+    let _ = autoskill_core.is_valid_session_id("store")
+    let _key = autoskill_locks.canonical_lock_key("store", d) catch { _ => "store:default" }
+    let lock_path = "$d/.state.lock"
+    let attempt: u64 = 0
+    let elapsed: u64 = 0
+    while (attempt < 5) {
+        let exists = std.sys.Fs.exists(lock_path) catch { _ => false }
+        if (!exists) {
+            let ok = true
+            std.sys.write_text(lock_path, _key) catch { _ => { ok = false } }
+            if (ok) {
+                return lock_path
+            }
+        }
+        let step = autoskill_locks.next_backoff(attempt, elapsed, 500)
+        if (!step.should_retry) {
+            break
+        }
+        elapsed += step.delay_ms
+        attempt = step.attempt
+    }
+    ""
+}
+
+fn release_store_lock(lock_path: str) needs { std.sys.Fs } {
+    if (lock_path != "") {
+        let _ = std.sys.Fs.remove(lock_path) catch { _ => () }
+    }
+}
+
 pub fn save_state_atomic(data_dir: str, state: PersistedState) -> bool needs { std.sys.Fs } {
     let d = autoskill_core.strip_trailing_slash(data_dir)
     let _ = std.sys.Fs.make_dir_all(d) catch { _ => () }
+    let lock_path = acquire_store_lock(d)
     let final_path = "$d/state.json"
     let tmp_path = "$d/state.json.tmp"
     let json = std.json.encode(state)
     let wrote = true
     std.sys.write_text(tmp_path, json) catch { _ => { wrote = false } }
     if (!wrote) {
+        release_store_lock(lock_path)
         return false
     }
     let renamed = true
     std.sys.Fs.rename(tmp_path, final_path) catch { _ => { renamed = false } }
+    release_store_lock(lock_path)
     renamed
 }
 
@@ -1834,6 +1869,210 @@ pub fn route_request_with_state(req: HttpRequest, state: PersistedState, require
             dirty: false,
         }
     }
+    if (req.method == "GET" && req.path.starts_with("/api/runs/") && req.path != "/api/runs/start" && req.path != "/api/runs/finish" && req.path != "/api/runs/cancel") {
+        let run_id = req.path[10..req.path.len()].clone()
+        if (!autoskill_core.is_valid_session_id(run_id)) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_run_id\"}"), state: clone_state(state), dirty: false }
+        }
+        let ridx: u64 = 0
+        while (ridx < state.runs.len()) {
+            if (state.runs[ridx].id == run_id) {
+                let item_json = std.json.encode(state.runs[ridx].clone())
+                return RouteResult { response: http_json_response(200, "OK", item_json), state: clone_state(state), dirty: false }
+            }
+            ridx += 1
+        }
+        return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"run_not_found\"}"), state: clone_state(state), dirty: false }
+    }
+    if (req.method == "GET" && req.path.starts_with("/api/context/")) {
+        let ctx_pid = req.path[13..req.path.len()].clone()
+        if (!autoskill_core.is_valid_session_id(ctx_pid)) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}"), state: clone_state(state), dirty: false }
+        }
+        if (!has_project_id(clone_state(state).projects, ctx_pid)) {
+            return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"project_not_found\"}"), state: clone_state(state), dirty: false }
+        }
+        let cc: u64 = 0
+        let ci: u64 = 0
+        while (ci < state.cases.len()) {
+            if (state.cases[ci].project_id == ctx_pid) { cc += 1 }
+            ci += 1
+        }
+        let passed: u64 = 0
+        let failed: u64 = 0
+        let ri: u64 = 0
+        while (ri < state.runs.len()) {
+            if (state.runs[ri].project_id == ctx_pid) {
+                let st = autoskill_evidence.normalize_status(state.runs[ri].status)
+                if (st == .Pass) { passed += 1 } else if (st == .Fail) { failed += 1 }
+            }
+            ri += 1
+        }
+        let kc = state.knowledge.len()
+        return RouteResult {
+            response: http_json_response(200, "OK", "{\"project_id\":\"$ctx_pid\",\"cases\":$cc,\"passed\":$passed,\"failed\":$failed,\"knowledge\":$kc,\"backend\":\"blood\"}"),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (req.method == "GET" && req.path.starts_with("/api/failure-context/")) {
+        let fc_pid = req.path[21..req.path.len()].clone()
+        if (!autoskill_core.is_valid_session_id(fc_pid)) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}"), state: clone_state(state), dirty: false }
+        }
+        let failed_runs: Vec<RunItem> = []
+        let ri: u64 = 0
+        while (ri < state.runs.len()) {
+            if (state.runs[ri].project_id == fc_pid && autoskill_evidence.normalize_status(state.runs[ri].status) == .Fail) {
+                failed_runs.push(state.runs[ri].clone())
+            }
+            ri += 1
+        }
+        let fc_n = failed_runs.len()
+        let fr_json = std.json.encode(failed_runs)
+        let kb_json = std.json.encode(state.knowledge)
+        return RouteResult {
+            response: http_json_response(200, "OK", "{\"project_id\":\"$fc_pid\",\"failed_count\":$fc_n,\"failed_runs\":$fr_json,\"knowledge\":$kb_json,\"read_only\":true,\"backend\":\"blood\"}"),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    let pk_pid = extract_project_subpath(req.path, "/knowledge")
+    if (req.method == "GET" && pk_pid != "") {
+        if (!autoskill_core.is_valid_session_id(pk_pid)) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}"), state: clone_state(state), dirty: false }
+        }
+        let kb_json = std.json.encode(state.knowledge)
+        let kn = state.knowledge.len()
+        return RouteResult {
+            response: http_json_response(200, "OK", "{\"project_id\":\"$pk_pid\",\"items\":$kb_json,\"total\":$kn,\"backend\":\"blood\"}"),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    let pks_pid = extract_project_subpath(req.path, "/knowledge-search")
+    if (req.method == "GET" && pks_pid != "") {
+        if (!autoskill_core.is_valid_session_id(pks_pid)) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}"), state: clone_state(state), dirty: false }
+        }
+        let q = ascii_lower_key(get_query_param(req.query, "q"))
+        let matched: Vec<KnowledgeItem> = []
+        let ki: u64 = 0
+        while (ki < state.knowledge.len()) {
+            let item = state.knowledge[ki].clone()
+            let i_low = ascii_lower_key(item.id)
+            let c_low = ascii_lower_key(item.content)
+            if (q == "" || i_low.contains(q) || c_low.contains(q)) {
+                matched.push(item)
+            }
+            ki += 1
+        }
+        let mn = matched.len()
+        let m_json = std.json.encode(matched)
+        return RouteResult {
+            response: http_json_response(200, "OK", "{\"project_id\":\"$pks_pid\",\"items\":$m_json,\"total\":$mn,\"backend\":\"blood\"}"),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    let cov_pid = extract_project_subpath(req.path, "/coverage/matrix")
+    if (req.method == "GET" && cov_pid != "") {
+        if (!autoskill_core.is_valid_session_id(cov_pid)) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}"), state: clone_state(state), dirty: false }
+        }
+        let rows = "["
+        let emitted: u64 = 0
+        let ci: u64 = 0
+        while (ci < state.cases.len()) {
+            let c = state.cases[ci].clone()
+            if (c.project_id == cov_pid) {
+                let cp: u64 = 0
+                let cf: u64 = 0
+                let ri: u64 = 0
+                while (ri < state.runs.len()) {
+                    if (state.runs[ri].project_id == cov_pid && state.runs[ri].case_id == c.id) {
+                        let st = autoskill_evidence.normalize_status(state.runs[ri].status)
+                        if (st == .Pass) { cp += 1 } else if (st == .Fail) { cf += 1 }
+                    }
+                    ri += 1
+                }
+                let st_label = if (cp + cf == 0) { "unrun" } else if (cf > 0) { "failing" } else { "passing" }
+                if (emitted > 0) { rows.push(",") }
+                let esc_cid = json_escape(c.id)
+                let esc_t = json_escape(c.title)
+                rows.push("{\"case_id\":\"$esc_cid\",\"title\":\"$esc_t\",\"passed\":$cp,\"failed\":$cf,\"status\":\"$st_label\"}")
+                emitted += 1
+            }
+            ci += 1
+        }
+        rows.push("]")
+        return RouteResult {
+            response: http_json_response(200, "OK", "{\"project_id\":\"$cov_pid\",\"rows\":$rows,\"total\":$emitted,\"backend\":\"blood\"}"),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    let gap_pid = extract_project_subpath(req.path, "/coverage/gaps")
+    if (req.method == "GET" && gap_pid != "") {
+        if (!autoskill_core.is_valid_session_id(gap_pid)) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}"), state: clone_state(state), dirty: false }
+        }
+        let gaps = "["
+        let gn: u64 = 0
+        let ci: u64 = 0
+        while (ci < state.cases.len()) {
+            let c = state.cases[ci].clone()
+            if (c.project_id == gap_pid) {
+                let cp: u64 = 0
+                let cf: u64 = 0
+                let ri: u64 = 0
+                while (ri < state.runs.len()) {
+                    if (state.runs[ri].project_id == gap_pid && state.runs[ri].case_id == c.id) {
+                        let st = autoskill_evidence.normalize_status(state.runs[ri].status)
+                        if (st == .Pass) { cp += 1 } else if (st == .Fail) { cf += 1 }
+                    }
+                    ri += 1
+                }
+                if (cp == 0 || cf > 0) {
+                    let reason = if (cp + cf == 0) { "never_run" } else { "has_failures" }
+                    if (gn > 0) { gaps.push(",") }
+                    let esc_cid = json_escape(c.id)
+                    let esc_t = json_escape(c.title)
+                    gaps.push("{\"case_id\":\"$esc_cid\",\"title\":\"$esc_t\",\"reason\":\"$reason\",\"passed\":$cp,\"failed\":$cf}")
+                    gn += 1
+                }
+            }
+            ci += 1
+        }
+        gaps.push("]")
+        return RouteResult {
+            response: http_json_response(200, "OK", "{\"project_id\":\"$gap_pid\",\"gaps\":$gaps,\"total\":$gn,\"backend\":\"blood\"}"),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (req.method == "GET" && req.path.starts_with("/api/projects/") && req.path.ends_with("/script")) {
+        let mid = req.path[14..req.path.len() - 7].clone()
+        let parts = mid.split("/")
+        if (parts.len() == 3 && parts[1] == "cases") {
+            let sp_pid = parts[0].clone()
+            let sp_cid = parts[2].clone()
+            let ri: u64 = 0
+            while (ri < state.recordings.len()) {
+                let rec = state.recordings[ri].clone()
+                if (rec.project_id == sp_pid && rec.case_id == sp_cid && rec.generated_script != "") {
+                    let esc_s = json_escape(rec.generated_script)
+                    return RouteResult {
+                        response: http_json_response(200, "OK", "{\"project_id\":\"$sp_pid\",\"case_id\":\"$sp_cid\",\"script\":\"$esc_s\",\"backend\":\"blood\"}"),
+                        state: clone_state(state),
+                        dirty: false,
+                    }
+                }
+                ri += 1
+            }
+            return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"script_not_found\"}"), state: clone_state(state), dirty: false }
+        }
+    }
     let rpt_pid = extract_project_subpath(req.path, "/report")
     if (req.method == "GET" && rpt_pid != "") {
         if (!autoskill_core.is_valid_session_id(rpt_pid)) {
@@ -2022,7 +2261,7 @@ pub fn route_request_with_state(req: HttpRequest, state: PersistedState, require
         let rc = state.runs.len()
         let dc = state.deliveries.len()
         let kc = state.knowledge.len()
-        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"atomic_fs_json\",\"runner\":\"playwright_cli\",\"routes\":53,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"atomic_fs_json\",\"runner\":\"playwright_cli\",\"routes\":61,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
     }
     let esc_path = json_escape(req.path)
     RouteResult {
@@ -2453,4 +2692,44 @@ test "keep-alive negotiation and browser session reuse across recording lifecycl
     assert r_sess.response.contains("\"browser_session\":\"rec-rec_ka1\"")
     assert r_sess.response.contains("\"active\":1")
     assert r_sess.response.contains("\"keep_alive\":true")
+}
+
+test "parity wave R45 covers run lookup, context, failure-context, knowledge search, coverage matrix/gaps, and case script" {
+    let st = empty_state()
+    let r1 = route_request_with_state(
+        parse_http_request("POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"p_cov\",\"name\":\"Shop\",\"base_url\":\"http://127.0.0.1:8792\"}"),
+        st, ""
+    )
+    let r2 = route_request_with_state(
+        parse_http_request("POST /api/recordings/start HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"rc_1\",\"project_id\":\"p_cov\",\"case_id\":\"c_pass\",\"title\":\"Pass flow\"}"),
+        r1.state, ""
+    )
+    let r3 = route_request_with_state(
+        parse_http_request("POST /api/recordings/step HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"recording_id\":\"rc_1\",\"action\":\"goto\",\"by\":\"\",\"target\":\"\",\"value\":\"http://127.0.0.1:8792/\"}"),
+        r2.state, ""
+    )
+    let r4 = route_request_with_state(
+        parse_http_request("POST /api/recordings/finish HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"recording_id\":\"rc_1\"}"),
+        r3.state, ""
+    )
+    let r5 = route_request_with_state(
+        parse_http_request("POST /api/cases HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"c_gap\",\"project_id\":\"p_cov\",\"title\":\"Gap flow\",\"kind\":\"ui\",\"oracle_status\":0,\"json_checks\":0,\"side_effects\":0}"),
+        r4.state, ""
+    )
+    let r6 = route_request_with_state(
+        parse_http_request("POST /api/runs HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"run_ok\",\"project_id\":\"p_cov\",\"case_id\":\"c_pass\",\"status\":\"PASSED\",\"reason\":\"\"}"),
+        r5.state, ""
+    )
+    let r_run = route_request_with_state(parse_http_request("GET /api/runs/run_ok HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r6.state, "")
+    assert r_run.response.starts_with("HTTP/1.1 200 OK") && r_run.response.contains("\"id\":\"run_ok\"")
+    let r_ctx = route_request_with_state(parse_http_request("GET /api/context/p_cov HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r6.state, "")
+    assert r_ctx.response.starts_with("HTTP/1.1 200 OK") && r_ctx.response.contains("\"cases\":2") && r_ctx.response.contains("\"passed\":1")
+    let r_fc = route_request_with_state(parse_http_request("GET /api/failure-context/p_cov HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r6.state, "")
+    assert r_fc.response.starts_with("HTTP/1.1 200 OK") && r_fc.response.contains("\"read_only\":true")
+    let r_mat = route_request_with_state(parse_http_request("GET /api/projects/p_cov/coverage/matrix HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r6.state, "")
+    assert r_mat.response.starts_with("HTTP/1.1 200 OK") && r_mat.response.contains("\"status\":\"passing\"") && r_mat.response.contains("\"status\":\"unrun\"")
+    let r_gap = route_request_with_state(parse_http_request("GET /api/projects/p_cov/coverage/gaps HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r6.state, "")
+    assert r_gap.response.starts_with("HTTP/1.1 200 OK") && r_gap.response.contains("\"case_id\":\"c_gap\"")
+    let r_scr = route_request_with_state(parse_http_request("GET /api/projects/p_cov/cases/c_pass/script HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r6.state, "")
+    assert r_scr.response.starts_with("HTTP/1.1 200 OK") && r_scr.response.contains("goto")
 }

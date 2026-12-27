@@ -20,5 +20,6 @@ Package {
         Dep { name: "autoskill_xlsx", source: .Path { path: "../autoskill_xlsx" } }
         Dep { name: "autoskill_codegen", source: .Path { path: "../autoskill_codegen" } }
         Dep { name: "autoskill_replay_ir", source: .Path { path: "../autoskill_replay_ir" } }
+        Dep { name: "autoskill_locks", source: .Path { path: "../autoskill_locks" } }
     ]
 }
