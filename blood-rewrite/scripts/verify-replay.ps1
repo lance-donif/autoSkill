@@ -87,3 +87,6 @@ try {
     foreach ($key in $old.Keys) { [Environment]::SetEnvironmentVariable($key, $old[$key]) }
     if (Test-Path -LiteralPath $root) { Remove-Item -Recurse -Force -LiteralPath $root }
 }
+# The last native process is the negative control (expected exit 1).
+# Only reach this point after both verdicts, persisted results and cleanup passed.
+exit 0
