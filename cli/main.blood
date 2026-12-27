@@ -105,8 +105,9 @@ pub fn main() -> u8 {
             let pw_args: Vec<str> = []
             let i: u64 = 2
             while i < args.len() { pw_args.push(args[i].clone()); i += 1 }
-            let (code, timed_out, out_s, err_s) = run_pw_checked("", args[1], pw_args)
-            if out_s != "" { let _ = write_json_line(out_s) }
+            let pw_session = std.sys.Env.var_non_empty("AUTOSKILL_PW_SESSION") ?? ""
+            let (code, timed_out, out_s, err_s) = run_pw_checked(pw_session, args[1], pw_args)
+            if out_s != "" { let _ = write_json_line(out_s.trim()) }
             if err_s != "" && code != 0 { let _ = write_json_line(err_s) }
             return if timed_out { 124 } else { code }
         }

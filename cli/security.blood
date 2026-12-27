@@ -185,6 +185,27 @@ priv fn scrub_text(raw: str, max_len: u64) -> str {
     s
 }
 
+priv fn scrub_multiline(raw: str, max_len: u64) -> str {
+    let s = raw.replace("\0", "").replace("\r\n", "\n").replace("\r", "\n")
+    s = redact_span(s, "{{SECRET:", "}}")
+    s = redact_span(s, r"${ENV:", "}")
+    s = redact_span(s, r"${TOTP:", "}")
+    s = redact_bearer(s)
+    s = s.replace("-->", "-- >")
+    s = neutralize_script_tag(s)
+    if s.len() > max_len {
+        if max_len <= 3 {
+            let cut = s.floor_char_boundary(max_len)
+            return s[0..cut].clone()
+        }
+        let cut = s.floor_char_boundary(max_len - 3)
+        let out = s[0..cut].clone()
+        out.push("…")
+        return out
+    }
+    s
+}
+
 priv fn has_shell_metachar(s: str) -> bool {
     s.contains(";") || s.contains("|") || s.contains("&") || s.contains("`")
         || s.contains("$") || s.contains("<") || s.contains(">")
@@ -204,21 +225,31 @@ priv fn validate_pw_command(cmd: str, flag_arg: str) -> bool {
         return false
     }
     if flag_arg != "" {
-        let low = std.text.ascii_lower_str(flag_arg.trim())
-        if has_shell_metachar(low) { return false }
-        let eq = low.find("=") ?? low.len()
-        let col = low.find(":") ?? low.len()
-        let end = if eq < col { eq } else { col }
-        let key = low[0..end].trim()
-        if key == "--provider" || key == "-p" || key == "--proxy" || key == "--cdp"
-            || key == "--auto-connect" || key == "--config" || key == "--executable-path"
-            || key == "--args" || key == "--allowed-domains" || key == "--state"
-            || key == "--profile" || key == "--session" || key == "--headers"
-            || key == "--extension" || key == "--init-script" || key == "--restore"
-            || key == "--capture" || key == "--namespace" || key == "--engine"
-            || key == "--ignore-https-errors" || key == "--insecure" || key == "-k"
-            || key == "--no-verify" {
-            return false
+        let trimmed = flag_arg.trim()
+        if trimmed.contains("\u{0}") { return false }
+        let low = std.text.ascii_lower_str(trimmed)
+        let is_flag = low.starts_with("-")
+        if !is_flag && (base == "open" || base == "goto") && !is_http_url(trimmed) { return false }
+        let allows_data_chars = !is_flag && (
+            base == "eval" || base == "run-code" || base == "fill" || base == "type"
+            || base == "select" || base == "open" || base == "goto"
+        )
+        if !allows_data_chars && has_shell_metachar(low) { return false }
+        if is_flag {
+            let eq = low.find("=") ?? low.len()
+            let col = low.find(":") ?? low.len()
+            let end = if eq < col { eq } else { col }
+            let key = low[0..end].trim()
+            if key == "--provider" || key == "-p" || key == "--proxy" || key == "--cdp"
+                || key == "--auto-connect" || key == "--config" || key == "--executable-path"
+                || key == "--args" || key == "--allowed-domains" || key == "--state"
+                || key == "--profile" || key == "--session" || key == "--headers"
+                || key == "--extension" || key == "--init-script" || key == "--restore"
+                || key == "--capture" || key == "--namespace" || key == "--engine"
+                || key == "--ignore-https-errors" || key == "--insecure" || key == "-k"
+                || key == "--no-verify" {
+                return false
+            }
         }
     }
     true

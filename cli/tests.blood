@@ -19,9 +19,16 @@ test "security primitives enforce id, path, loopback, bearer, scrub, and pw comm
     let scrubbed = scrub_text(r"tok={{SECRET:PW}} env=${ENV:KEY} Bearer abc.def <!-- --> <script>x</script>", 400)
     assert !scrubbed.contains("SECRET:PW") && !scrubbed.contains("abc.def") && !scrubbed.contains("-->") && !scrubbed.contains("<script")
     assert validate_pw_command("open", "http://127.0.0.1:8787")
+    assert validate_pw_command("open", "http://127.0.0.1:3100/finance/invoices?page=1&sort=-amount")
+    assert validate_pw_command("eval", "() => document.title")
+    assert validate_pw_command("fill", "$251,500")
+    assert !validate_pw_command("open", "file:///etc/passwd")
+    assert !validate_pw_command("eval", "--config=/tmp/evil.json")
     assert !validate_pw_command("install", "")
     assert !validate_pw_command("click", "--insecure")
     assert !validate_pw_command("click", "a;rm -rf /")
+    let ml = scrub_multiline("line1\nBearer secret_tok\nline3", 200)
+    assert ml.contains("\n") && !ml.contains("secret_tok")
 }
 
 test "bsqlite persistence round-trip increments revision and preserves data" {

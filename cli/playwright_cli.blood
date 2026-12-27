@@ -57,7 +57,14 @@ priv fn run_pw_checked(session: str, pw_cmd: str, args: Vec<str>) -> (u8, bool, 
     for a in args {
         if !validate_pw_command(pw_cmd, a) { return (126, false, "", "denied_playwright_flag") }
     }
+    let norm_cmd = std.text.ascii_lower_str(pw_cmd.trim())
+    let has_cfg = false
+    let cfg_path: Option<str> = if norm_cmd == "open" { pw_write_config(if session != "" { session } else { "default" }) } else { .None }
     let argv: Vec<str> = [pw_cmd.clone()]
+    if cfg_path is .Some(p) {
+        argv.push("--config=$p")
+        has_cfg = true
+    }
     for a in args { argv.push(a.clone()) }
     let cmd = std.sys.command(pw_bin())
     if session != "" && is_valid_id(session) { cmd.args.push("-s=$session") }
@@ -65,14 +72,26 @@ priv fn run_pw_checked(session: str, pw_cmd: str, args: Vec<str>) -> (u8, bool, 
     cmd.env = .Some(pw_env())
     cmd.timeout_ns = 30_000_000_000
     let out = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { .. } => return (1, false, "", "playwright_cli_spawn_failed")
+        std.sys.IoError { .. } => {
+            if has_cfg {
+                if cfg_path is .Some(p) {
+                    let _removed = try { std.sys.Fs.remove(p)?; true } catch { std.sys.IoError { .. } => false }
+                }
+            }
+            return (1, false, "", "playwright_cli_spawn_failed")
+        }
+    }
+    if has_cfg {
+        if cfg_path is .Some(p) {
+            let _removed = try { std.sys.Fs.remove(p)?; true } catch { std.sys.IoError { .. } => false }
+        }
     }
     let code: u8 = match out.status {
         .Code { code } => code
         .Signal { number } => 128 + number
         .Unknown => 1
     }
-    let clean_out = scrub_text(out.stdout, 4096)
+    let clean_out = scrub_multiline(out.stdout, 16384)
     let clean_err = scrub_text(out.stderr, 2048)
     (code, out.timed_out, clean_out, clean_err)
 }
