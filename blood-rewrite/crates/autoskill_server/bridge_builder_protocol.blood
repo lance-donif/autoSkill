@@ -1,0 +1,1521 @@
+namespace autoskill_server
+
+// R85: Pure protocol, validation, state, and formatting logic extracted from:
+// - skills/autoskill/app/autoskill/bridge.mts
+// - skills/autoskill/app/autoskill/builder.mts
+// - skills/autoskill/app/autoskill/browser-temp.mts
+// - skills/autoskill/app/autoskill/diagnostics-core.mts
+// - skills/autoskill/app/autoskill/directory-rename.mts
+// Zero fs/SQLite/http/subprocess/koffi I/O (Windows-native stateless stdlib/JSON only).
+
+@derive(std.Json)
+pub struct bbp_Req {
+    pub op: str = ""
+    // bridge.mts fields
+    pub reason: str = ""
+    pub why: str = ""
+    pub skill_path: str = ""
+    pub expected_skill_path: str = ""
+    pub env_value: str = ""
+    pub candidate: str = ""
+    pub expected: str = ""
+    pub token: str = ""
+    pub port: i64 = 8787
+    pub pid: i64 = 0
+    pub info_pid: i64 = 0
+    pub path: str = ""
+    pub timeout_sec: i64 = 4
+    pub env_port: str = ""
+    pub announced_ports: Vec<i64> = []
+    pub service_name: str = ""
+    pub has_bridge_field: bool = true
+    pub workspace: str = ""
+    pub expected_workspace: str = ""
+    pub bridge_enabled: bool = true
+    pub session_id: str = ""
+    pub caller_cwd: str = ""
+    pub has_caller_cwd: bool = false
+    pub argv: Vec<str> = []
+    pub command: str = ""
+    pub full: bool = false
+    pub include_secrets: bool = false
+    pub out_path: str = ""
+    pub has_headed: bool = false
+    pub headed_val: str = ""
+    pub has_status: bool = false
+    pub status: i64 = 0
+    pub detail: str = ""
+    pub err_name: str = ""
+    pub timed_out: bool = false
+    pub has_code: bool = false
+    pub exit_code: i64 = 0
+    pub stderr: str = ""
+    // builder.mts fields
+    pub text: str = ""
+    pub title: str = ""
+    pub module: str = ""
+    pub priority: str = ""
+    pub method: str = ""
+    pub risk: str = ""
+    pub case_id: str = ""
+    pub kind: str = ""
+    pub description: str = ""
+    pub has_description: bool = false
+    pub preconditions: str = ""
+    pub has_preconditions: bool = false
+    pub has_expected: bool = false
+    pub expected_list: Vec<str> = []
+    pub has_steps: bool = false
+    pub steps_text: str = ""
+    pub steps_list: Vec<str> = []
+    pub generated_actions: Vec<str> = []
+    pub has_doc: bool = false
+    // browser-temp.mts fields
+    pub platform: str = ""
+    pub tmpdir: str = ""
+    pub uid: i64 = 0
+    pub identity: str = ""
+    pub is_dir: bool = false
+    pub owner_matches: bool = false
+    pub mode: i64 = 0
+    pub is_symlink: bool = false
+    pub link_target: str = ""
+    pub expected_target: str = ""
+    pub error_code: str = ""
+    // diagnostics-core.mts fields
+    pub req_url: str = ""
+    pub vendor_root: str = ""
+    pub manifest_names: Vec<str> = []
+    pub expected_hashes: Vec<str> = []
+    pub actual_hashes: Vec<str> = []
+    pub inside_flags: Vec<bool> = []
+    pub exists_flags: Vec<bool> = []
+    pub page_title: str = ""
+    pub max_len: u64 = 1800
+    pub platform_problems: Vec<str> = []
+    pub failed_modules: Vec<str> = []
+    pub has_chrome: bool = false
+    pub browser_versions_ok: bool = true
+    pub check_launch: bool = false
+    pub launch_results: Vec<str> = []
+    pub bridge_off: bool = false
+    // directory-rename.mts fields
+    pub rc: i64 = 0
+    pub errno_code: i64 = 0
+    pub is_windows: bool = false
+}
+
+@derive(std.Json)
+pub struct bbp_Res {
+    pub ok: bool = true
+    pub op: str = ""
+    pub code: str = "OK"
+    pub error: str = ""
+    pub value: str = ""
+    pub valid: bool = false
+    pub flag: bool = false
+    pub num: i64 = 0
+    pub count: i64 = 0
+    pub nums: Vec<i64> = []
+    pub items: Vec<str> = []
+    pub secondary: Vec<str> = []
+    pub hint: str = ""
+    pub executed_by: str = ""
+    pub flag_a: i64 = 0
+    pub flag_b: i64 = 0
+    pub backend: str = "blood"
+}
+
+// --- Safe ASCII, byte, and overflow-free digest helpers ---
+
+fn bbp_to_lower_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b >= 65 && b <= 90) {
+            out.push(b + 32)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn bbp_to_upper_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b >= 97 && b <= 122) {
+            out.push(b - 32)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn bbp_is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn bbp_is_ascii_hex(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+fn bbp_is_ctrl_or_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12 || (b >= 28 && b <= 31)
+}
+
+fn bbp_strip_ws(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let start: u64 = 0
+    while (start < n && bbp_is_ctrl_or_ws(bytes[start])) {
+        start += 1
+    }
+    let end = n
+    while (end > start && bbp_is_ctrl_or_ws(bytes[end - 1])) {
+        end = end - 1
+    }
+    s[start..end].clone()
+}
+
+fn bbp_is_all_digits(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    if (bytes.len() == 0) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (!bbp_is_ascii_digit(bytes[i])) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn bbp_parse_positive_i64(s: str) -> (bool, i64) {
+    let t = bbp_strip_ws(s)
+    if (!bbp_is_all_digits(t.clone())) {
+        return (false, 0)
+    }
+    let bytes = std.bytes.of_str(t)
+    let acc: i64 = 0
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let d = (bytes[i] - 48).to_i64()
+        if (acc > 922337203685477580) {
+            return (false, 0)
+        }
+        acc = acc * 10 + d
+        i += 1
+    }
+    if (acc <= 0) {
+        return (false, 0)
+    }
+    (true, acc)
+}
+
+fn bbp_contains_sub(haystack: str, needle: str) -> bool {
+    let h = std.bytes.of_str(haystack)
+    let n = std.bytes.of_str(needle)
+    if (n.len() == 0) {
+        return true
+    }
+    if (n.len() > h.len()) {
+        return false
+    }
+    let max_start = h.len() - n.len()
+    let i: u64 = 0
+    while (i <= max_start) {
+        let ok = true
+        let j: u64 = 0
+        while (j < n.len()) {
+            if (h[i + j] != n[j]) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if (ok) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn bbp_replace_first(haystack: str, needle: str, replacement: str) -> str {
+    let h = std.bytes.of_str(haystack)
+    let n = std.bytes.of_str(needle)
+    if (n.len() == 0 || n.len() > h.len()) {
+        return haystack.clone()
+    }
+    let max_start = h.len() - n.len()
+    let i: u64 = 0
+    while (i <= max_start) {
+        let ok = true
+        let j: u64 = 0
+        while (j < n.len()) {
+            if (h[i + j] != n[j]) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if (ok) {
+            let head = haystack[0..i].clone()
+            let tail_start = i + n.len()
+            let tail = if (tail_start < h.len()) { haystack[tail_start..h.len()].clone() } else { "" }
+            return "${head}${replacement}${tail}"
+        }
+        i += 1
+    }
+    haystack.clone()
+}
+
+fn bbp_is_sep(b: u8) -> bool {
+    b == 47 || b == 92
+}
+
+fn bbp_trim_trailing_seps(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let end = bytes.len()
+    while (end > 1 && bbp_is_sep(bytes[end - 1])) {
+        end = end - 1
+    }
+    s[0..end].clone()
+}
+
+fn bbp_trim_leading_seps(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let start: u64 = 0
+    while (start < bytes.len() && bbp_is_sep(bytes[start])) {
+        start += 1
+    }
+    s[start..bytes.len()].clone()
+}
+
+fn bbp_join_path(base: str, child: str, is_windows: bool) -> str {
+    let b = bbp_trim_trailing_seps(bbp_strip_ws(base))
+    let c = bbp_trim_leading_seps(bbp_strip_ws(child))
+    if (b.len() == 0) {
+        return c
+    }
+    if (c.len() == 0) {
+        return b
+    }
+    let sep = if (is_windows) { "\\" } else { "/" }
+    let b_bytes = std.bytes.of_str(b)
+    if (b_bytes.len() > 0 && bbp_is_sep(b_bytes[b_bytes.len() - 1])) {
+        return "${b}${c}"
+    }
+    "${b}${sep}${c}"
+}
+
+fn bbp_normalize_path_key(file: str, is_windows: bool) -> str {
+    let trimmed = bbp_strip_ws(file)
+    let bytes = std.bytes.of_str(trimmed)
+    let n = bytes.len()
+    if (n == 0) {
+        return ""
+    }
+    let sep_byte: u8 = if (is_windows) { 92 } else { 47 }
+    let out: Vec<u8> = []
+    let prev_sep = false
+    let i: u64 = 0
+    while (i < n) {
+        let b = bytes[i]
+        if (bbp_is_sep(b)) {
+            if (!prev_sep) {
+                out.push(sep_byte)
+                prev_sep = true
+            }
+        } else {
+            out.push(b)
+            prev_sep = false
+        }
+        i += 1
+    }
+    let norm = std.text.from_utf8(out) ?? trimmed.clone()
+    let no_trail = bbp_trim_trailing_seps(norm)
+    if (is_windows) {
+        bbp_to_lower_ascii(no_trail)
+    } else {
+        no_trail
+    }
+}
+
+fn bbp_is_inside(root: str, target: str, is_windows: bool) -> bool {
+    let r = bbp_normalize_path_key(root, is_windows)
+    let t = bbp_normalize_path_key(target, is_windows)
+    if (r.len() == 0 || t.len() == 0) {
+        return false
+    }
+    if (t == r) {
+        return true
+    }
+    let sep = if (is_windows) { "\\" } else { "/" }
+    let prefix = "${r}${sep}"
+    t.starts_with(prefix)
+}
+
+fn bbp_hex_digit(v: u64) -> u8 {
+    let d = v & 15
+    if (d < 10) {
+        (48 + d).to_u8()
+    } else {
+        (87 + d).to_u8()
+    }
+}
+
+fn bbp_u32_hex(v: u64) -> str {
+    let out: Vec<u8> = []
+    let shift: u64 = 28
+    let step: u64 = 0
+    while (step < 8) {
+        out.push(bbp_hex_digit((v >> shift) & 15))
+        if (shift >= 4) {
+            shift = shift - 4
+        }
+        step += 1
+    }
+    std.text.from_utf8(out) ?? "00000000"
+}
+
+// Overflow-free 24-hex-char deterministic digest (three masked 32-bit lanes).
+fn bbp_short_digest_24(input: str) -> str {
+    let bytes = std.bytes.of_str(input)
+    let h1: u64 = 2166136261
+    let h2: u64 = 5381
+    let h3: u64 = 31337
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i].to_u64()
+        h1 = (((h1 ^ b) & 4294967295) * 131 + 17) & 4294967295
+        h2 = (((h2 + b) & 4294967295) * 65599 + (i & 255)) & 4294967295
+        h3 = (((h3 ^ (b + (i & 127))) & 4294967295) * 257 + 19) & 4294967295
+        i += 1
+    }
+    let a = bbp_u32_hex(h1)
+    let b = bbp_u32_hex(h2)
+    let c = bbp_u32_hex(h3)
+    "${a}${b}${c}"
+}
+
+fn bbp_json_quote(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = [34]
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b == 34) {
+            out.push(92)
+            out.push(34)
+        } else if (b == 92) {
+            out.push(92)
+            out.push(92)
+        } else if (b == 10) {
+            out.push(92)
+            out.push(110)
+        } else if (b == 13) {
+            out.push(92)
+            out.push(114)
+        } else if (b == 9) {
+            out.push(92)
+            out.push(116)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    out.push(34)
+    std.text.from_utf8(out) ?? "\"\""
+}
+
+fn bbp_vec_contains_i64(items: Vec<i64>, target: i64) -> bool {
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (items[i] == target) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn bbp_tail_bytes(s: str, max_bytes: u64) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    if (n <= max_bytes) {
+        return s.clone()
+    }
+    let start = n - max_bytes
+    s[start..n].clone()
+}
+
+fn bbp_head_bytes(s: str, max_bytes: u64) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    if (n <= max_bytes) {
+        return s.clone()
+    }
+    s[0..max_bytes].clone()
+}
+
+// --- 1. bridge.mts pure protocol helpers ---
+
+fn bbp_default_port() -> i64 {
+    8787
+}
+
+fn bbp_bridge_enabled(env_value: str) -> bool {
+    env_value != "off"
+}
+
+fn bbp_norm_case(value: str, is_windows: bool) -> str {
+    if (is_windows) {
+        bbp_to_lower_ascii(value)
+    } else {
+        value.clone()
+    }
+}
+
+fn bbp_restricted_message(reason: str, why: str, skill_path: str, is_windows: bool) -> str {
+    let tmpl = "当前命令运行在受限沙箱里（{reason}），在这里不能保存数据，也不能启动浏览器。{why}解决办法二选一：1) 让 autoSkill 后台服务在沙箱外运行——在 DeepSeek Harness 里启用 autoSkill 插件，或请用户在自己的终端里运行 {entry} dashboard 并保持窗口不关——然后原样重试本命令，它会自动交给后台服务执行；2) 给当前会话完全访问权限后重试。不要改用 AUTOSKILL_WORKSPACE 换目录或改 USERPROFILE：数据会和仪表盘分家，浏览器也仍然起不来。"
+    let entry = bbp_join_path(skill_path, "autoskill.cmd", is_windows)
+    let r1 = bbp_replace_first(tmpl, "{reason}", reason)
+    let r2 = bbp_replace_first(r1, "{why}", why)
+    bbp_replace_first(r2, "{entry}", entry)
+}
+
+fn bbp_verify_token(candidate: str, expected: str) -> bool {
+    let cb = std.bytes.of_str(candidate)
+    let eb = std.bytes.of_str(expected)
+    if (eb.len() == 0 || cb.len() == 0 || cb.len() != eb.len()) {
+        return false
+    }
+    let diff: u8 = 0
+    let i: u64 = 0
+    while (i < eb.len()) {
+        diff = diff | (cb[i] ^ eb[i])
+        i += 1
+    }
+    diff == 0
+}
+
+fn bbp_validate_token_format(token: str) -> bool {
+    let bytes = std.bytes.of_str(token)
+    if (bytes.len() != 48) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (!bbp_is_ascii_hex(bytes[i])) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn bbp_bridge_timeout_ms(timeout_sec: i64) -> i64 {
+    let ms = timeout_sec * 1000
+    if (ms < 1000) { 1000 } else { ms }
+}
+
+fn bbp_bridge_request_url(port: i64, path: str) -> str {
+    let port_s = std.text.show(port)
+    let p = if (path.starts_with("/")) { path.clone() } else { "/${path}" }
+    "http://127.0.0.1:${port_s}${p}"
+}
+
+fn bbp_collect_candidate_ports(env_port: str, announced_ports: Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let (ok_env, parsed_env) = bbp_parse_positive_i64(env_port)
+    if (ok_env && parsed_env <= 65535 && !bbp_vec_contains_i64(out.clone(), parsed_env)) {
+        out.push(parsed_env)
+    }
+    let i: u64 = 0
+    while (i < announced_ports.len()) {
+        let p = announced_ports[i]
+        if (p > 0 && p <= 65535 && !bbp_vec_contains_i64(out.clone(), p)) {
+            out.push(p)
+        }
+        i += 1
+    }
+    let def_port = bbp_default_port()
+    if (!bbp_vec_contains_i64(out.clone(), def_port)) {
+        out.push(def_port)
+    }
+    out
+}
+
+fn bbp_evaluate_service_status(
+    service_name: str,
+    skill_path: str,
+    expected_skill_path: str,
+    has_bridge_field: bool,
+    workspace: str,
+    expected_workspace: str,
+    bridge_enabled: bool,
+    is_windows: bool,
+) -> (bool, str, str) {
+    if (service_name != "autoSkill" || bbp_norm_case(skill_path, is_windows) != bbp_norm_case(expected_skill_path, is_windows)) {
+        return (false, "MISMATCH", "")
+    }
+    if (!has_bridge_field) {
+        return (false, "OLD_VERSION", "正在运行的 autoSkill 后台服务是旧版本，不能代为执行命令；请重启它（在 DeepSeek Harness 里停用再启用 autoSkill 插件，或关掉后重新运行 autoskill.cmd dashboard）。")
+    }
+    if (bbp_norm_case(workspace, is_windows) != bbp_norm_case(expected_workspace, is_windows)) {
+        return (false, "WRONG_WORKSPACE", "正在运行的 autoSkill 后台服务用的是另一个数据目录（${workspace}）；去掉自己设置的 AUTOSKILL_WORKSPACE 后重试。")
+    }
+    if (!bridge_enabled) {
+        return (false, "BRIDGE_DISABLED", "后台服务关闭了代为执行功能（AUTOSKILL_BRIDGE_SERVER=off）。")
+    }
+    (true, "OK", "")
+}
+
+fn bbp_strip_session_args(argv: Vec<str>) -> Vec<str> {
+    let idx: u64 = 0
+    while (idx < argv.len()) {
+        let a = argv[idx].clone()
+        if (a == "--session") {
+            idx += 2
+        } else if (a.starts_with("--session=")) {
+            idx += 1
+        } else {
+            break
+        }
+    }
+    let out: Vec<str> = []
+    let i = idx
+    while (i < argv.len()) {
+        out.push(argv[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn bbp_build_forwarded_argv(session_id: str, caller_cwd: str, has_caller_cwd: bool, argv: Vec<str>) -> Vec<str> {
+    let cleaned = bbp_strip_session_args(argv)
+    let out: Vec<str> = []
+    if (has_caller_cwd) {
+        out.push("--input-base=${caller_cwd}")
+    }
+    out.push("--session=${session_id}")
+    let i: u64 = 0
+    while (i < cleaned.len()) {
+        out.push(cleaned[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn bbp_check_bridge_command(
+    command: str,
+    full: bool,
+    include_secrets: bool,
+    out_path: str,
+    workspace_root: str,
+    is_windows: bool,
+) -> (bool, str, str) {
+    if (command == "dashboard") {
+        return (false, "DASHBOARD_FORBIDDEN", "后台服务已经在运行，不需要再启动 dashboard")
+    }
+    if (command == "pack" && full) {
+        return (false, "PACK_FULL_FORBIDDEN", "pack --full 需要在沙箱外直接运行（它要把文件写到 autoSkill 目录之外）")
+    }
+    if (command == "pack" && include_secrets) {
+        return (false, "PACK_SECRETS_FORBIDDEN", "带凭据的分享包需要在沙箱外直接运行 autoskill pack --include-secrets")
+    }
+    let trimmed_out = bbp_strip_ws(out_path)
+    if (trimmed_out.len() > 0 && !bbp_is_inside(workspace_root.clone(), trimmed_out, is_windows)) {
+        return (false, "OUTPUT_OUTSIDE_WORKSPACE", "通过后台服务执行时，输出位置必须在 autoSkill 数据目录内（${workspace_root}）；省略输出位置即可使用默认位置")
+    }
+    (true, "OK", "")
+}
+
+fn bbp_normalize_headed_flag(has_headed: bool, headed_val: str) -> (bool, str, str) {
+    if (!has_headed) {
+        return (true, "", "")
+    }
+    if (headed_val == "true" || headed_val == "1") {
+        return (true, "1", "")
+    }
+    if (headed_val == "false" || headed_val == "0") {
+        return (true, "0", "")
+    }
+    (false, "", "显示浏览器窗口需要是布尔值或 0/1")
+}
+
+fn bbp_classify_forward_error(has_status: bool, status: i64, detail: str, err_name: str) -> str {
+    if (has_status) {
+        if (detail.len() > 0) {
+            return detail.clone()
+        }
+        let st_s = std.text.show(status)
+        return "后台服务拒绝了请求（${st_s}）"
+    }
+    let name = if (err_name.len() > 0) { err_name.clone() } else { "Error" }
+    "和 autoSkill 后台服务的连接中断了（${name}）；命令可能已经执行了一部分，先用 autoskill record status 看看再决定是否重试"
+}
+
+fn bbp_classify_child_exit(timed_out: bool, has_code: bool, exit_code: i64, stderr: str) -> (i64, str, bool) {
+    let clipped_err = bbp_tail_bytes(stderr, 2000)
+    if (timed_out || !has_code) {
+        return (2, "{\"error\":\"命令执行超过一小时，已被后台服务终止\"}", true)
+    }
+    if (exit_code != 0 && exit_code != 1) {
+        return (exit_code, clipped_err, true)
+    }
+    (exit_code, clipped_err, false)
+}
+
+fn bbp_should_withdraw(info_pid: i64, current_pid: i64) -> bool {
+    info_pid > 0 && current_pid > 0 && info_pid == current_pid
+}
+
+fn bbp_announcement_json(port: i64, pid: i64, token: str) -> str {
+    let port_s = std.text.show(port)
+    let pid_s = std.text.show(pid)
+    let qt = bbp_json_quote(token)
+    "{\"port\":${port_s},\"pid\":${pid_s},\"token\":${qt}}"
+}
+
+// --- 2. builder.mts pure validation & formatting helpers ---
+
+fn bbp_schema_version() -> str {
+    "1.1.0"
+}
+
+fn bbp_missing_steps() -> str {
+    "【待确认：功能测试步骤尚未提供】；自动化动作和接口请求保留在执行明细。"
+}
+
+fn bbp_missing_expected() -> str {
+    "【待确认：有来源支持的预期结果】；技术断言不是已编写的功能测试预期。"
+}
+
+fn bbp_default_test_data() -> str {
+    "仅合成数据；凭据以 $${ENV:名称} 引用"
+}
+
+fn bbp_has_text(s: str) -> bool {
+    bbp_strip_ws(s).len() > 0
+}
+
+fn bbp_normalize_priority(raw: str) -> str {
+    let t = bbp_strip_ws(raw)
+    if (t == "高") {
+        "P0"
+    } else if (t == "中") {
+        "P1"
+    } else if (t == "低") {
+        "P2"
+    } else if (t.len() > 0) {
+        t
+    } else {
+        "P1"
+    }
+}
+
+fn bbp_default_api_risk(method: str) -> str {
+    let m = bbp_to_upper_ascii(bbp_strip_ws(method))
+    if (m == "GET" || m == "HEAD" || m == "OPTIONS") {
+        "read"
+    } else if (m == "DELETE") {
+        "delete"
+    } else {
+        "write"
+    }
+}
+
+fn bbp_strip_numbered_prefix(line: str) -> (bool, str) {
+    let bytes = std.bytes.of_str(line)
+    let n = bytes.len()
+    let i: u64 = 0
+    while (i < n && bbp_is_ascii_digit(bytes[i])) {
+        i += 1
+    }
+    if (i == 0 || i + 1 >= n || bytes[i] != 46 || !bbp_is_ctrl_or_ws(bytes[i + 1])) {
+        return (false, line.clone())
+    }
+    let j = i + 1
+    while (j < n && bbp_is_ctrl_or_ws(bytes[j])) {
+        j += 1
+    }
+    (true, line[j..n].clone())
+}
+
+fn bbp_starts_with_dest(tail: str) -> bool {
+    let bytes = std.bytes.of_str(tail)
+    let n = bytes.len()
+    if (n == 0 || !bbp_is_ctrl_or_ws(bytes[0])) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < n && bbp_is_ctrl_or_ws(bytes[i])) {
+        i += 1
+    }
+    if (i >= n) {
+        return false
+    }
+    let rest = bbp_to_lower_ascii(tail[i..n].clone())
+    rest.starts_with("http://") || rest.starts_with("https://") || rest.starts_with("/")
+}
+
+fn bbp_is_http_step(step: str) -> bool {
+    let (_, stripped) = bbp_strip_numbered_prefix(bbp_strip_ws(step))
+    let upper = bbp_to_upper_ascii(stripped.clone())
+    let methods: Vec<str> = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+    let n = std.bytes.of_str(upper).len()
+    let i: u64 = 0
+    while (i < methods.len()) {
+        let m = methods[i].clone()
+        let mn = std.bytes.of_str(m).len()
+        if (upper.starts_with(m) && n > mn) {
+            if (bbp_starts_with_dest(stripped[mn..n].clone())) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn bbp_is_technical_title(title: str) -> bool {
+    if (bbp_is_http_step(title.clone())) {
+        return true
+    }
+    let t = bbp_strip_ws(title)
+    let verbs: Vec<str> = ["查询", "提交", "修改", "删除"]
+    let n = std.bytes.of_str(t).len()
+    let i: u64 = 0
+    while (i < verbs.len()) {
+        let v = verbs[i].clone()
+        let vn = std.bytes.of_str(v).len()
+        if (t.starts_with(v) && n > vn) {
+            if (bbp_starts_with_dest(t[vn..n].clone())) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn bbp_normalize_title(title: str) -> str {
+    if (bbp_has_text(title.clone()) && !bbp_is_technical_title(title.clone())) {
+        title.clone()
+    } else {
+        "【待确认：具体功能测试目标】"
+    }
+}
+
+fn bbp_split_lines(value: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(value)
+    let n = bytes.len()
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while (i < n) {
+        let b = bytes[i]
+        if (b == 13 && i + 1 < n && bytes[i + 1] == 10) {
+            out.push(value[start..i].clone())
+            i += 2
+            start = i
+        } else if (b == 10 || b == 13 || b == 11 || b == 12) {
+            out.push(value[start..i].clone())
+            i += 1
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(value[start..n].clone())
+    out
+}
+
+fn bbp_prose_steps(value: str) -> Vec<str> {
+    if (!bbp_has_text(value.clone())) {
+        let empty: Vec<str> = []
+        return empty
+    }
+    let lines = bbp_split_lines(value)
+    if (lines.len() > 0 && lines[lines.len() - 1] == "") {
+        let _ = lines.pop() ?? ""
+    }
+    let has_numbered = false
+    let i: u64 = 0
+    while (i < lines.len()) {
+        let (is_num, _) = bbp_strip_numbered_prefix(lines[i].clone())
+        if (is_num) {
+            has_numbered = true
+            break
+        }
+        i += 1
+    }
+    if (!has_numbered) {
+        return lines
+    }
+    let steps: Vec<str> = []
+    let j: u64 = 0
+    while (j < lines.len()) {
+        let line = lines[j].clone()
+        let (is_num, _) = bbp_strip_numbered_prefix(line.clone())
+        if (is_num || steps.len() == 0) {
+            steps.push(line)
+        } else {
+            let last_idx = steps.len() - 1
+            let prev = steps[last_idx].clone()
+            steps[last_idx] = "${prev}\n${line}"
+        }
+        j += 1
+    }
+    steps
+}
+
+fn bbp_is_technical_steps(steps: Vec<str>, generated_actions: Vec<str>) -> bool {
+    if (steps.len() == 0) {
+        return false
+    }
+    let all_http = true
+    let cleaned: Vec<str> = []
+    let i: u64 = 0
+    while (i < steps.len()) {
+        let (_, no_num) = bbp_strip_numbered_prefix(steps[i].clone())
+        let s = bbp_strip_ws(no_num)
+        if (!bbp_is_http_step(s.clone())) {
+            all_http = false
+        }
+        cleaned.push(s)
+        i += 1
+    }
+    if (all_http) {
+        return true
+    }
+    if (generated_actions.len() > 0 && cleaned.len() == generated_actions.len()) {
+        let all_match = true
+        let j: u64 = 0
+        while (j < cleaned.len()) {
+            if (cleaned[j] != generated_actions[j]) {
+                all_match = false
+                break
+            }
+            j += 1
+        }
+        if (all_match) {
+            return true
+        }
+    }
+    false
+}
+
+fn bbp_join_with_newline(items: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while (i < items.len()) {
+        let item = items[i].clone()
+        if (i == 0) {
+            out = item
+        } else {
+            out = "${out}\n${item}"
+        }
+        i += 1
+    }
+    out
+}
+
+fn bbp_validate_case_document(
+    has_description: bool,
+    description: str,
+    has_preconditions: bool,
+    preconditions: str,
+    has_expected: bool,
+    expected_text: str,
+    expected_list: Vec<str>,
+    has_steps: bool,
+    steps_text: str,
+    steps_list: Vec<str>,
+    generated_actions: Vec<str>,
+    priority: str,
+) -> (bool, str, str, Vec<str>, str) {
+    if (has_description && !bbp_has_text(description)) {
+        let empty: Vec<str> = []
+        return (false, "功能用例设计的 description 必须是非空文字", "", empty, "")
+    }
+    if (has_preconditions && !bbp_has_text(preconditions)) {
+        let empty: Vec<str> = []
+        return (false, "功能用例设计的 preconditions 必须是非空文字", "", empty, "")
+    }
+    let norm_expected = if (expected_list.len() > 0) {
+        bbp_join_with_newline(expected_list.clone())
+    } else {
+        expected_text.clone()
+    }
+    if (has_expected && !bbp_has_text(norm_expected.clone())) {
+        let empty: Vec<str> = []
+        return (false, "功能用例设计的 expected 必须是非空文字或文字数组", "", empty, "")
+    }
+    let steps: Vec<str> = if (steps_list.len() > 0) {
+        steps_list.clone()
+    } else {
+        bbp_prose_steps(steps_text)
+    }
+    if (has_steps && steps.len() == 0) {
+        let empty: Vec<str> = []
+        return (false, "功能用例设计的 steps 必须是非空文字或文字数组", "", empty, "")
+    }
+    if (steps.len() > 0 && bbp_is_technical_steps(steps.clone(), generated_actions)) {
+        let empty: Vec<str> = []
+        return (false, "功能测试步骤需要描述具体业务操作，不能只保存 HTTP 路径或浏览器指令", "", empty, "")
+    }
+    let norm_prio = bbp_normalize_priority(priority)
+    (true, "", norm_prio, steps, norm_expected)
+}
+
+// --- 3. browser-temp.mts pure helpers ---
+
+fn bbp_unix_socket_limit() -> i64 {
+    108
+}
+
+fn bbp_socket_suffix() -> str {
+    "org.chromium.Chromium.XXXXXX/SingletonSocket"
+}
+
+fn bbp_needs_short_tmpdir(tmpdir: str, platform: str) -> (bool, i64) {
+    if (platform != "linux" || bbp_strip_ws(tmpdir.clone()).len() == 0) {
+        return (false, 0)
+    }
+    let joined = bbp_join_path(tmpdir, bbp_socket_suffix(), false)
+    let byte_len = std.bytes.of_str(joined).len().to_i64()
+    (byte_len >= bbp_unix_socket_limit(), byte_len)
+}
+
+fn bbp_short_dir_name(uid: i64, identity: str) -> str {
+    let key = bbp_short_digest_24(identity)
+    let uid_s = std.text.show(uid)
+    "as-chrome-${uid_s}-${key}"
+}
+
+fn bbp_validate_private_dir(is_dir: bool, owner_matches: bool, mode: i64) -> bool {
+    is_dir && owner_matches && (mode & 63) == 0
+}
+
+fn bbp_validate_symlink_target(is_symlink: bool, link_target: str, expected_target: str) -> (bool, str) {
+    if (!is_symlink || link_target != expected_target) {
+        return (false, "临时连接与本次 TMPDIR 不匹配")
+    }
+    (true, "")
+}
+
+fn bbp_should_ignore_release_error(error_code: str) -> bool {
+    error_code == "ENOENT" || error_code == "ENOTEMPTY"
+}
+
+// --- 4. diagnostics-core.mts pure helpers ---
+
+fn bbp_static_mime(path: str) -> str {
+    let lower = bbp_to_lower_ascii(path)
+    let bytes = std.bytes.of_str(lower)
+    let n = bytes.len()
+    let dot_found = false
+    let dot_pos: u64 = 0
+    let i: u64 = 0
+    while (i < n) {
+        if (bytes[i] == 46) {
+            dot_found = true
+            dot_pos = i
+        }
+        i += 1
+    }
+    if (!dot_found) {
+        return "application/octet-stream"
+    }
+    let ext = lower[dot_pos..n].clone()
+    if (ext == ".html") {
+        "text/html; charset=utf-8"
+    } else if (ext == ".js") {
+        "text/javascript; charset=utf-8"
+    } else if (ext == ".css") {
+        "text/css; charset=utf-8"
+    } else if (ext == ".svg") {
+        "image/svg+xml"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn bbp_normalize_static_rel_path(req_url: str) -> str {
+    let bytes = std.bytes.of_str(req_url)
+    let q_pos = bytes.len()
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (bytes[i] == 63) {
+            q_pos = i
+            break
+        }
+        i += 1
+    }
+    let req_path = if (q_pos > 0) { req_url[0..q_pos].clone() } else { "/" }
+    if (req_path == "/" || req_path.len() == 0) {
+        return "index.html"
+    }
+    bbp_trim_leading_seps(req_path)
+}
+
+fn bbp_verify_manifest_entries(
+    names: Vec<str>,
+    expected_hashes: Vec<str>,
+    actual_hashes: Vec<str>,
+    inside_flags: Vec<bool>,
+    exists_flags: Vec<bool>,
+) -> (bool, i64, Vec<str>, Vec<str>) {
+    let missing: Vec<str> = []
+    let changed: Vec<str> = []
+    let total = names.len()
+    let i: u64 = 0
+    while (i < total) {
+        let name = names[i].clone()
+        let inside = if (i < inside_flags.len()) { inside_flags[i] } else { false }
+        let exists = if (i < exists_flags.len()) { exists_flags[i] } else { false }
+        let exp_h = if (i < expected_hashes.len()) { expected_hashes[i].clone() } else { "" }
+        let act_h = if (i < actual_hashes.len()) { actual_hashes[i].clone() } else { "" }
+        if (!inside || !exists) {
+            if (missing.len() < 20) {
+                missing.push(name)
+            }
+        } else if (act_h != exp_h) {
+            if (changed.len() < 20) {
+                changed.push(name)
+            }
+        }
+        i += 1
+    }
+    let ok = missing.len() == 0 && changed.len() == 0
+    (ok, total.to_i64(), missing, changed)
+}
+
+fn bbp_evaluate_launch_title(title: str) -> str {
+    if (bbp_contains_sub(title, "工单")) {
+        "ok"
+    } else {
+        "页面标题不符：${title}"
+    }
+}
+
+fn bbp_summarize_doctor_report(
+    platform_problems: Vec<str>,
+    failed_modules: Vec<str>,
+    has_chrome: bool,
+    browser_versions_ok: bool,
+    check_launch: bool,
+    launch_results: Vec<str>,
+    bridge_off: bool,
+) -> (bool, Vec<str>, str, str) {
+    let problems: Vec<str> = []
+    let i: u64 = 0
+    while (i < platform_problems.len()) {
+        problems.push(platform_problems[i].clone())
+        i += 1
+    }
+    let j: u64 = 0
+    while (j < failed_modules.len()) {
+        problems.push(failed_modules[j].clone())
+        j += 1
+    }
+    if (!has_chrome) {
+        problems.push("chrome")
+    }
+    if (check_launch && problems.len() == 0 && has_chrome && !browser_versions_ok) {
+        problems.push("请查看 browser_versions")
+    }
+    if (check_launch && problems.len() == 0) {
+        let k: u64 = 0
+        while (k < launch_results.len()) {
+            let r = launch_results[k].clone()
+            if (r != "ok") {
+                problems.push("${r} 浏览器")
+            }
+            k += 1
+        }
+    }
+    let ok = problems.len() == 0
+    let hint = if (!ok) {
+        "请使用匹配系统和 CPU 的完整包；Linux / UOS 先运行 sh setup-linux.sh；缺失的部分不会联网下载"
+    } else {
+        ""
+    }
+    let executed_by = if (bridge_off) {
+        "autoSkill 后台服务（发起命令的进程在受限沙箱里，已自动转交）"
+    } else {
+        ""
+    }
+    (ok, problems, hint, executed_by)
+}
+
+// --- 5. directory-rename.mts pure descriptor helpers ---
+
+fn bbp_no_replace_strategy(platform: str) -> (bool, str, i64, i64) {
+    if (platform == "linux") {
+        (true, "renameat2", -100, 1)
+    } else if (platform == "darwin") {
+        (true, "renamex_np", 0, 4)
+    } else {
+        (false, "unsupported", 0, 0)
+    }
+}
+
+fn bbp_interpret_rename_rc(rc: i64, errno_code: i64) -> (bool, i64) {
+    if (rc == 0) {
+        (true, 0)
+    } else {
+        (false, errno_code)
+    }
+}
+
+// --- HTTP Route Handler ---
+
+pub fn route_bridge_builder_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<bbp_Req>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let op = bbp_strip_ws(req.op)
+    let res = bbp_Res { op: op.clone() }
+    if (op == "bridge_restricted_message") {
+        res.value = bbp_restricted_message(req.reason.clone(), req.why.clone(), req.skill_path.clone(), req.is_windows)
+        res.valid = true
+    } else if (op == "bridge_enabled") {
+        res.flag = bbp_bridge_enabled(req.env_value.clone())
+        res.valid = true
+    } else if (op == "bridge_verify_token") {
+        res.flag = bbp_verify_token(req.candidate.clone(), req.expected.clone())
+        res.valid = res.flag
+    } else if (op == "bridge_validate_token_format") {
+        res.valid = bbp_validate_token_format(req.token.clone())
+        res.flag = res.valid
+    } else if (op == "bridge_timeout_ms") {
+        res.num = bbp_bridge_timeout_ms(req.timeout_sec)
+        res.valid = true
+    } else if (op == "bridge_request_url") {
+        res.value = bbp_bridge_request_url(req.port, req.path.clone())
+        res.valid = true
+    } else if (op == "bridge_collect_ports") {
+        res.nums = bbp_collect_candidate_ports(req.env_port.clone(), req.announced_ports.clone())
+        res.count = res.nums.len().to_i64()
+        res.valid = true
+    } else if (op == "bridge_service_status") {
+        let (ok, code, err) = bbp_evaluate_service_status(
+            req.service_name.clone(),
+            req.skill_path.clone(),
+            req.expected_skill_path.clone(),
+            req.has_bridge_field,
+            req.workspace.clone(),
+            req.expected_workspace.clone(),
+            req.bridge_enabled,
+            req.is_windows,
+        )
+        res.valid = ok
+        res.flag = ok
+        res.code = code
+        res.error = err
+    } else if (op == "bridge_build_forwarded_argv") {
+        res.items = bbp_build_forwarded_argv(req.session_id.clone(), req.caller_cwd.clone(), req.has_caller_cwd, req.argv.clone())
+        res.count = res.items.len().to_i64()
+        res.valid = true
+    } else if (op == "bridge_check_command") {
+        let (ok, code, err) = bbp_check_bridge_command(
+            req.command.clone(),
+            req.full,
+            req.include_secrets,
+            req.out_path.clone(),
+            req.workspace.clone(),
+            req.is_windows,
+        )
+        res.valid = ok
+        res.flag = ok
+        res.code = code
+        res.error = err
+    } else if (op == "bridge_normalize_headed") {
+        let (ok, val, err) = bbp_normalize_headed_flag(req.has_headed, req.headed_val.clone())
+        res.valid = ok
+        res.value = val
+        res.error = err
+    } else if (op == "bridge_classify_forward_error") {
+        res.value = bbp_classify_forward_error(req.has_status, req.status, req.detail.clone(), req.err_name.clone())
+        res.valid = true
+    } else if (op == "bridge_classify_child_exit") {
+        let (code, err, warn) = bbp_classify_child_exit(req.timed_out, req.has_code, req.exit_code, req.stderr.clone())
+        res.num = code
+        res.value = err
+        res.flag = warn
+        res.valid = true
+    } else if (op == "bridge_should_withdraw") {
+        res.flag = bbp_should_withdraw(req.info_pid, req.pid)
+        res.valid = true
+    } else if (op == "bridge_announcement_json") {
+        res.value = bbp_announcement_json(req.port, req.pid, req.token.clone())
+        res.valid = true
+    } else if (op == "builder_normalize_priority") {
+        res.value = bbp_normalize_priority(req.priority.clone())
+        res.valid = true
+    } else if (op == "builder_default_api_risk") {
+        res.value = bbp_default_api_risk(req.method.clone())
+        res.valid = true
+    } else if (op == "builder_is_http_step") {
+        res.flag = bbp_is_http_step(req.text.clone())
+        res.valid = true
+    } else if (op == "builder_normalize_title") {
+        res.value = bbp_normalize_title(req.title.clone())
+        res.valid = true
+    } else if (op == "builder_prose_steps") {
+        res.items = bbp_prose_steps(req.text.clone())
+        res.count = res.items.len().to_i64()
+        res.valid = true
+    } else if (op == "builder_validate_document") {
+        let (ok, err, norm_prio, norm_steps, norm_expected) = bbp_validate_case_document(
+            req.has_description,
+            req.description.clone(),
+            req.has_preconditions,
+            req.preconditions.clone(),
+            req.has_expected,
+            req.expected.clone(),
+            req.expected_list.clone(),
+            req.has_steps,
+            req.steps_text.clone(),
+            req.steps_list.clone(),
+            req.generated_actions.clone(),
+            req.priority.clone(),
+        )
+        res.valid = ok
+        res.flag = ok
+        res.error = err
+        res.value = norm_prio
+        res.items = norm_steps
+        res.hint = norm_expected
+        res.count = res.items.len().to_i64()
+    } else if (op == "builder_case_defaults") {
+        res.value = bbp_normalize_title(req.title.clone())
+        res.hint = bbp_default_test_data()
+        res.code = bbp_schema_version()
+        res.valid = true
+    } else if (op == "browser_temp_needs_short") {
+        let (needed, byte_len) = bbp_needs_short_tmpdir(req.tmpdir.clone(), req.platform.clone())
+        res.flag = needed
+        res.num = byte_len
+        res.valid = true
+    } else if (op == "browser_temp_dir_name") {
+        res.value = bbp_short_dir_name(req.uid, req.identity.clone())
+        res.valid = true
+    } else if (op == "browser_temp_validate_private_dir") {
+        res.valid = bbp_validate_private_dir(req.is_dir, req.owner_matches, req.mode)
+        res.flag = res.valid
+    } else if (op == "browser_temp_validate_symlink") {
+        let (ok, err) = bbp_validate_symlink_target(req.is_symlink, req.link_target.clone(), req.expected_target.clone())
+        res.valid = ok
+        res.flag = ok
+        res.error = err
+    } else if (op == "browser_temp_ignore_release_error") {
+        res.flag = bbp_should_ignore_release_error(req.error_code.clone())
+        res.valid = true
+    } else if (op == "diag_static_mime") {
+        res.value = bbp_static_mime(req.path.clone())
+        res.valid = true
+    } else if (op == "diag_static_rel_path") {
+        res.value = bbp_normalize_static_rel_path(req.req_url.clone())
+        res.valid = true
+    } else if (op == "diag_verify_manifest") {
+        let (ok, total, missing, changed) = bbp_verify_manifest_entries(
+            req.manifest_names.clone(),
+            req.expected_hashes.clone(),
+            req.actual_hashes.clone(),
+            req.inside_flags.clone(),
+            req.exists_flags.clone(),
+        )
+        res.valid = ok
+        res.flag = ok
+        res.count = total
+        res.items = missing
+        res.secondary = changed
+    } else if (op == "diag_evaluate_launch_title") {
+        res.value = bbp_evaluate_launch_title(req.page_title.clone())
+        res.valid = res.value == "ok"
+    } else if (op == "diag_truncate_error") {
+        res.value = bbp_head_bytes(req.text.clone(), req.max_len)
+        res.valid = true
+    } else if (op == "diag_doctor_summary") {
+        let (ok, problems, hint, executed_by) = bbp_summarize_doctor_report(
+            req.platform_problems.clone(),
+            req.failed_modules.clone(),
+            req.has_chrome,
+            req.browser_versions_ok,
+            req.check_launch,
+            req.launch_results.clone(),
+            req.bridge_off,
+        )
+        res.valid = ok
+        res.flag = ok
+        res.items = problems
+        res.count = res.items.len().to_i64()
+        res.hint = hint
+        res.executed_by = executed_by
+    } else if (op == "dir_rename_strategy") {
+        let (supported, name, flag_a, flag_b) = bbp_no_replace_strategy(req.platform.clone())
+        res.valid = supported
+        res.flag = supported
+        res.value = name
+        res.flag_a = flag_a
+        res.flag_b = flag_b
+    } else if (op == "dir_rename_interpret_rc") {
+        let (ok, code) = bbp_interpret_rename_rc(req.rc, req.errno_code)
+        res.valid = ok
+        res.flag = ok
+        res.num = code
+    } else {
+        let err_res = bbp_Res {
+            ok: false,
+            op: op.clone(),
+            code: "UNKNOWN_OP",
+            error: "unknown_op:${op}",
+        }
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", std.json.encode(err_res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "autoskill_server.r85 bridge_builder_protocol covers bridge, builder, browser-temp, diagnostics-core, and directory-rename" {
+    // bridge.mts
+    assert(bbp_bridge_enabled("on"))
+    assert(!bbp_bridge_enabled("off"))
+    assert(bbp_verify_token("abcdef1234", "abcdef1234"))
+    assert(!bbp_verify_token("abcdef1234", "abcdef1235"))
+    assert(!bbp_verify_token("", "abc"))
+    assert(bbp_validate_token_format("0123456789abcdef0123456789abcdef0123456789abcdef"))
+    assert(!bbp_validate_token_format("short"))
+    assert(bbp_bridge_timeout_ms(0) == 1000)
+    assert(bbp_bridge_timeout_ms(4) == 4000)
+    assert(bbp_bridge_request_url(8787, "/api/status") == "http://127.0.0.1:8787/api/status")
+    let announced: Vec<i64> = [9001, 8787, 9001]
+    let ports = bbp_collect_candidate_ports("9000", announced)
+    assert(ports.len() == 3)
+    assert(ports[0] == 9000)
+    assert(ports[1] == 9001)
+    assert(ports[2] == 8787)
+    let (svc_ok, svc_code, _) = bbp_evaluate_service_status("autoSkill", "C:\\Skill", "c:\\skill", true, "C:\\ws", "c:\\ws", true, true)
+    assert(svc_ok)
+    assert(svc_code == "OK")
+    let (svc_old, old_code, _) = bbp_evaluate_service_status("autoSkill", "/s", "/s", false, "/w", "/w", true, false)
+    assert(!svc_old)
+    assert(old_code == "OLD_VERSION")
+    let raw_argv: Vec<str> = ["--session", "old", "--session=older", "record", "status"]
+    let fwd = bbp_build_forwarded_argv("sid-1", "/caller", true, raw_argv)
+    assert(fwd[0] == "--input-base=/caller")
+    assert(fwd[1] == "--session=sid-1")
+    assert(fwd[2] == "record")
+    let (chk_ok, chk_code, _) = bbp_check_bridge_command("dashboard", false, false, "", "/ws", false)
+    assert(!chk_ok)
+    assert(chk_code == "DASHBOARD_FORBIDDEN")
+    let (chk_out, out_code, _) = bbp_check_bridge_command("export", false, false, "/other/out.json", "/ws", false)
+    assert(!chk_out)
+    assert(out_code == "OUTPUT_OUTSIDE_WORKSPACE")
+    let (h_ok, h_val, _) = bbp_normalize_headed_flag(true, "true")
+    assert(h_ok && h_val == "1")
+    assert(bbp_should_withdraw(123, 123))
+    assert(!bbp_should_withdraw(123, 456))
+    let (exit_c, _, exit_w) = bbp_classify_child_exit(true, true, 0, "err")
+    assert(exit_c == 2 && exit_w)
+
+    // builder.mts
+    assert(bbp_normalize_priority("高") == "P0")
+    assert(bbp_normalize_priority("中") == "P1")
+    assert(bbp_normalize_priority("低") == "P2")
+    assert(bbp_default_api_risk("GET") == "read")
+    assert(bbp_default_api_risk("DELETE") == "delete")
+    assert(bbp_default_api_risk("POST") == "write")
+    assert(bbp_is_http_step("1. GET /api/items"))
+    assert(!bbp_is_http_step("打开工单列表页面"))
+    assert(bbp_normalize_title("GET /api/items") == "【待确认：具体功能测试目标】")
+    assert(bbp_normalize_title("创建工单") == "创建工单")
+    let grouped = bbp_prose_steps("1. 打开登录页\n补充说明\n2. 输入密码\n")
+    assert(grouped.len() == 2)
+    assert(grouped[0] == "1. 打开登录页\n补充说明")
+    let bad_steps: Vec<str> = ["1. POST https://example.com/login"]
+    let empty_gen: Vec<str> = []
+    let empty_exp: Vec<str> = []
+    let (doc_ok, _, _, _, _) = bbp_validate_case_document(false, "", false, "", false, "", empty_exp, true, "", bad_steps, empty_gen, "高")
+    assert(!doc_ok)
+    let good_steps: Vec<str> = ["打开登录页并输入合成账号"]
+    let (doc_ok2, _, prio2, _, _) = bbp_validate_case_document(true, "登录验证", false, "", true, "登录成功", empty_exp, true, "", good_steps, empty_gen, "高")
+    assert(doc_ok2 && prio2 == "P0")
+
+    // browser-temp.mts
+    let (need_short_win, _) = bbp_needs_short_tmpdir("/a/very/long/path/that/exceeds/one/hundred/and/eight/characters/easily/when/combined/with/socket", "win32")
+    assert(!need_short_win)
+    let (need_short_lin, lin_len) = bbp_needs_short_tmpdir("/a/very/long/path/that/exceeds/one/hundred/and/eight/characters/easily/when/combined", "linux")
+    assert(need_short_lin && lin_len >= 108)
+    let dname = bbp_short_dir_name(1000, "session-1")
+    assert(dname.starts_with("as-chrome-1000-"))
+    assert(bbp_validate_private_dir(true, true, 448))
+    assert(!bbp_validate_private_dir(true, true, 493))
+    let (sym_ok, _) = bbp_validate_symlink_target(true, "/tmp/orig", "/tmp/orig")
+    assert(sym_ok)
+    assert(bbp_should_ignore_release_error("ENOENT"))
+    assert(bbp_should_ignore_release_error("ENOTEMPTY"))
+    assert(!bbp_should_ignore_release_error("EACCES"))
+
+    // diagnostics-core.mts
+    assert(bbp_static_mime("index.html") == "text/html; charset=utf-8")
+    assert(bbp_static_mime("app.JS") == "text/javascript; charset=utf-8")
+    assert(bbp_static_mime("logo.svg") == "image/svg+xml")
+    assert(bbp_static_mime("data.bin") == "application/octet-stream")
+    assert(bbp_normalize_static_rel_path("/?v=1") == "index.html")
+    assert(bbp_normalize_static_rel_path("/assets/app.js?x=2") == "assets/app.js")
+    let m_names: Vec<str> = ["a.js", "b.js", "c.js"]
+    let m_exp: Vec<str> = ["h1", "h2", "h3"]
+    let m_act: Vec<str> = ["h1", "bad", ""]
+    let m_in: Vec<bool> = [true, true, false]
+    let m_ex: Vec<bool> = [true, true, true]
+    let (m_ok, m_total, m_missing, m_changed) = bbp_verify_manifest_entries(m_names, m_exp, m_act, m_in, m_ex)
+    assert(!m_ok && m_total == 3 && m_missing.len() == 1 && m_changed.len() == 1)
+    assert(bbp_evaluate_launch_title("示例工单系统") == "ok")
+    let empty_probs: Vec<str> = []
+    let empty_mods: Vec<str> = []
+    let ok_launch: Vec<str> = ["ok"]
+    let (doc_r_ok, doc_probs, _, doc_exec) = bbp_summarize_doctor_report(empty_probs, empty_mods, true, true, true, ok_launch, true)
+    assert(doc_r_ok && doc_probs.len() == 0 && doc_exec.len() > 0)
+
+    // directory-rename.mts
+    let (lin_sup, lin_name, lin_fd, lin_fl) = bbp_no_replace_strategy("linux")
+    assert(lin_sup && lin_name == "renameat2" && lin_fd == -100 && lin_fl == 1)
+    let (mac_sup, mac_name, _, mac_fl) = bbp_no_replace_strategy("darwin")
+    assert(mac_sup && mac_name == "renamex_np" && mac_fl == 4)
+    let (win_sup, win_name, _, _) = bbp_no_replace_strategy("win32")
+    assert(!win_sup && win_name == "unsupported")
+    let (rc_ok, rc_err) = bbp_interpret_rename_rc(0, 17)
+    assert(rc_ok && rc_err == 0)
+    let (rc_bad, rc_err2) = bbp_interpret_rename_rc(-1, 17)
+    assert(!rc_bad && rc_err2 == 17)
+}

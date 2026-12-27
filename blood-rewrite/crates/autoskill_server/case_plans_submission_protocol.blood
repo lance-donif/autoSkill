@@ -1,0 +1,1560 @@
+namespace autoskill_server
+
+// R85: Pure protocol, validation, state, and formatting logic migrated from:
+// - skills/autoskill/app/autoskill/case-plans.mts
+// - skills/autoskill/app/autoskill/case-submission-await.mts
+// Zero fs/SQLite/http/subprocess I/O (Windows-native compatible).
+
+@derive(std.Json)
+pub struct cps_EvalReq {
+    pub op: str = ""
+    // Common / path / revision fields
+    pub field: str = ""
+    pub status: str = ""
+    pub project_id: str = ""
+    pub project_dir: str = ""
+    pub project_name: str = ""
+    pub session: str = ""
+    pub default_sentinel: str = "__default__"
+    pub registered_folder: str = ""
+    pub is_windows: bool = false
+    pub workbook_hash: str = ""
+    pub metadata_json: str = ""
+    pub version: i64 = 0
+    pub revision: str = ""
+    pub expected_revision: str = ""
+    pub actual_revision: str = ""
+    pub snapshot_hash: str = ""
+    pub is_legacy: bool = false
+    pub doc_name: str = ""
+    pub workflow_id: str = ""
+    pub req_id: str = ""
+    pub module_name: str = ""
+    pub explicit_module: str = ""
+    pub priority: str = ""
+    pub business_path: Vec<str> = []
+    // Row validation fields
+    pub keys: Vec<str> = []
+    pub row_id: str = ""
+    pub title: str = ""
+    pub has_title: bool = false
+    pub update: bool = false
+    pub case_id: str = ""
+    pub has_case_id: bool = false
+    pub known_reqs: Vec<str> = []
+    pub req_ids: Vec<str> = []
+    pub has_req_ids: bool = false
+    pub covers: Vec<str> = []
+    pub has_covers: bool = false
+    pub has_business_path: bool = false
+    pub source_valid: bool = true
+    pub non_string_field: str = ""
+    // Evidence evaluation fields
+    pub replay: str = ""
+    pub row_note: str = ""
+    pub case_exists: bool = false
+    pub binding_design_hash: str = ""
+    pub current_design_hash: str = ""
+    pub binding_case_hash: str = ""
+    pub current_case_hash: str = ""
+    pub has_latest_result: bool = false
+    pub execution_after: str = ""
+    pub result_started_at: str = ""
+    pub has_item_result: bool = false
+    pub item_note: str = ""
+    pub result_status: str = ""
+    pub result_reason: str = ""
+    pub result_actual: str = ""
+    pub result_engine: str = ""
+    pub result_run_id: str = ""
+    pub base_url: str = ""
+    pub screenshots: Vec<str> = []
+    pub design_mapped: bool = false
+    pub evidence_valid: bool = false
+    // Document completeness / apply / binding fields
+    pub description: str = ""
+    pub preconditions: str = ""
+    pub steps: str = ""
+    pub expected: str = ""
+    pub source: str = ""
+    pub materialized_case_id: str = ""
+    pub source_kind: str = ""
+    pub source_case_id: str = ""
+    pub source_file: str = ""
+    pub plan_file: str = ""
+    pub source_upstream: str = ""
+    pub design_sha256: str = ""
+    pub expected_digest: str = ""
+    pub has_assertions: bool = false
+    pub has_explicit_oracle: bool = false
+    pub fields_match: bool = false
+    pub business_path_match: bool = false
+    pub steps_match: bool = false
+    pub statuses: Vec<str> = []
+    pub requested_ids: Vec<str> = []
+    pub found_ids: Vec<str> = []
+    pub all_binding_current: bool = false
+    pub cache_size: i64 = 0
+    pub cache_limit: i64 = 64
+    pub has_key: bool = false
+    pub count: i64 = 0
+    // case-submission-await fields
+    pub message: str = ""
+    pub active_count: i64 = 0
+    pub parallel_limit: i64 = 2
+    pub active_families: Vec<str> = []
+    pub active_project_ids: Vec<str> = []
+    pub active_lock_keys: Vec<str> = []
+    pub run_family: str = ""
+    pub run_lock_key: str = ""
+    pub worker_status: str = ""
+    pub queued_age_ms: i64 = 0
+    pub worker_alive: bool = false
+    pub err_code: str = ""
+    pub after_status: str = ""
+    pub after_reason: str = ""
+    pub allow_fallback: bool = false
+    pub already_attempted: bool = false
+    pub run_status: str = ""
+    pub run_reason: str = ""
+    pub has_execute_fn: bool = false
+    pub remaining_ms: i64 = 0
+    pub elapsed_since_recover_ms: i64 = 0
+    pub has_recover_fn: bool = false
+    pub pub_complete: bool = false
+    pub run_statuses: Vec<str> = []
+    pub task_status: str = ""
+    pub existing_ids: Vec<str> = []
+    pub batch_published_ids: Vec<str> = []
+    pub hash_matched_ids: Vec<str> = []
+    pub last_pub_complete: bool = false
+    pub has_last_pub: bool = false
+    pub is_batch: bool = false
+    pub source_action: str = ""
+    pub binding_case_id: str = ""
+    pub doc_source_kind: str = ""
+    pub doc_source_case_id: str = ""
+    pub binding_design_id: str = ""
+    pub resolved_path: str = ""
+    pub candidate_id: str = ""
+    pub batch_id: str = ""
+    pub run_ids: Vec<str> = []
+    pub has_last_batch: bool = false
+    pub deferred_verify: bool = false
+    pub has_deferred_verify: bool = false
+    pub published_ids: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct cps_EvalRes {
+    pub ok: bool = true
+    pub op: str = ""
+    pub code: str = "OK"
+    pub error: str = ""
+    pub value: str = ""
+    pub label: str = ""
+    pub valid: bool = false
+    pub matched: bool = false
+    pub hash: str = ""
+    pub prefix: str = ""
+    pub name: str = ""
+    pub trace: str = ""
+    pub path: Vec<str> = []
+    pub items: Vec<str> = []
+    pub status: str = ""
+    pub actual: str = ""
+    pub executor: str = ""
+    pub environment: str = ""
+    pub reason: str = ""
+    pub materialized_case_id: str = ""
+    pub linked_project: str = ""
+    pub binding_current: bool = false
+    pub current: bool = false
+    pub evidence_valid: bool = false
+    pub not_run: i64 = 0
+    pub pass_count: i64 = 0
+    pub fail_count: i64 = 0
+    pub delay_ms: i64 = 0
+    pub is_published: bool = false
+    pub in_flight: bool = false
+    pub receipt_json: str = ""
+    pub backend: str = "blood"
+}
+
+// --- Safe ASCII & byte helpers (no from_byte, no as casts) ---
+
+fn cps_to_lower_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b >= 65 && b <= 90) {
+            out.push(b + 32)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn cps_to_upper_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b >= 97 && b <= 122) {
+            out.push(b - 32)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn cps_contains_sub(haystack: str, needle: str) -> bool {
+    let h = std.bytes.of_str(haystack)
+    let n = std.bytes.of_str(needle)
+    if (n.len() == 0) {
+        return true
+    }
+    if (n.len() > h.len()) {
+        return false
+    }
+    let max_start = h.len() - n.len()
+    let i: u64 = 0
+    while (i <= max_start) {
+        let ok = true
+        let j: u64 = 0
+        while (j < n.len()) {
+            if (h[i + j] != n[j]) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if (ok) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn cps_ends_with(s: str, suffix: str) -> bool {
+    let hb = std.bytes.of_str(s)
+    let sb = std.bytes.of_str(suffix)
+    if (sb.len() > hb.len()) {
+        return false
+    }
+    let offset = hb.len() - sb.len()
+    let i: u64 = 0
+    while (i < sb.len()) {
+        if (hb[offset + i] != sb[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn cps_find_byte(s: str, target: u8) -> (bool, u64) {
+    let bytes = std.bytes.of_str(s)
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (bytes[i] == target) {
+            return (true, i)
+        }
+        i += 1
+    }
+    (false, 0)
+}
+
+fn cps_is_sep(b: u8) -> bool {
+    b == 47 || b == 92
+}
+
+fn cps_trim_trailing_seps(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    if (n <= 1) {
+        return s.clone()
+    }
+    let end = n
+    while (end > 1 && cps_is_sep(bytes[end - 1])) {
+        end = end - 1
+    }
+    s[0..end].clone()
+}
+
+fn cps_trim_leading_seps(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let start: u64 = 0
+    while (start < n && cps_is_sep(bytes[start])) {
+        start += 1
+    }
+    s[start..n].clone()
+}
+
+fn cps_join_path(base: str, child: str, is_windows: bool) -> str {
+    let b = cps_trim_trailing_seps(base.trim())
+    let c = cps_trim_leading_seps(child.trim())
+    if (b.len() == 0) {
+        return c
+    }
+    if (c.len() == 0) {
+        return b
+    }
+    let sep = if (is_windows) { "\\" } else { "/" }
+    "${b}${sep}${c}"
+}
+
+fn cps_dirname(path: str, is_windows: bool) -> str {
+    let trimmed = cps_trim_trailing_seps(path.trim())
+    let bytes = std.bytes.of_str(trimmed)
+    let n = bytes.len()
+    if (n == 0) {
+        return "."
+    }
+    let found = false
+    let pos: u64 = 0
+    let i: u64 = 0
+    while (i < n) {
+        if (cps_is_sep(bytes[i])) {
+            found = true
+            pos = i
+        }
+        i += 1
+    }
+    if (!found) {
+        return "."
+    }
+    if (pos == 0) {
+        return if (is_windows) { "\\" } else { "/" }
+    }
+    trimmed[0..pos].clone()
+}
+
+fn cps_normalize_path_cmp(path: str, is_windows: bool) -> str {
+    let t = cps_trim_trailing_seps(path.trim())
+    let bytes = std.bytes.of_str(t)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let prev_sep = false
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (cps_is_sep(b)) {
+            if (!prev_sep) {
+                out.push(if (is_windows) { 92 } else { 47 })
+                prev_sep = true
+            }
+        } else {
+            prev_sep = false
+            if (is_windows && b >= 65 && b <= 90) {
+                out.push(b + 32)
+            } else {
+                out.push(b)
+            }
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? t
+}
+
+fn cps_hex_digit(v: u64) -> u8 {
+    let d = v & 15
+    if (d < 10) {
+        (48 + d).to_u8()
+    } else {
+        (87 + d).to_u8()
+    }
+}
+
+fn cps_u32_hex(v: u64) -> str {
+    let out: Vec<u8> = []
+    let shift: u64 = 28
+    let step: u64 = 0
+    while (step < 8) {
+        out.push(cps_hex_digit((v >> shift) & 15))
+        if (shift >= 4) {
+            shift = shift - 4
+        }
+        step += 1
+    }
+    std.text.from_utf8(out) ?? "00000000"
+}
+
+// Overflow-free deterministic 64-bit digest (two masked 32-bit mixing lanes).
+fn cps_key_digest_hex(input: str) -> str {
+    let bytes = std.bytes.of_str(input)
+    let h1: u64 = 2166136261
+    let h2: u64 = 5381
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i].to_u64()
+        h1 = (((h1 ^ b) & 4294967295) * 131 + 17) & 4294967295
+        h2 = (((h2 + b) & 4294967295) * 65599 + (i & 255)) & 4294967295
+        i += 1
+    }
+    let a = cps_u32_hex(h1)
+    let b = cps_u32_hex(h2)
+    "${a}${b}"
+}
+
+fn cps_slice_prefix(s: str, max_len: u64) -> str {
+    let bytes = std.bytes.of_str(s)
+    if (bytes.len() <= max_len) {
+        return s.clone()
+    }
+    s[0..max_len].clone()
+}
+
+fn cps_vec_contains(items: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (items[i] == target) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn cps_vec_unique(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < items.len()) {
+        let v = items[i].clone()
+        if (!cps_vec_contains(out.clone(), v.clone())) {
+            out.push(v)
+        }
+        i += 1
+    }
+    out
+}
+
+fn cps_vec_join(items: Vec<str>, sep: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (i == 0) {
+            out = items[i].clone()
+        } else {
+            let item = items[i].clone()
+            out = "${out}${sep}${item}"
+        }
+        i += 1
+    }
+    out
+}
+
+fn cps_json_quote(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = [34]
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b == 34) {
+            out.push(92)
+            out.push(34)
+        } else if (b == 92) {
+            out.push(92)
+            out.push(92)
+        } else if (b == 10) {
+            out.push(92)
+            out.push(110)
+        } else if (b == 13) {
+            out.push(92)
+            out.push(114)
+        } else if (b == 9) {
+            out.push(92)
+            out.push(116)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    out.push(34)
+    std.text.from_utf8(out) ?? "\"\""
+}
+
+fn cps_json_str_array(items: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while (i < items.len()) {
+        parts.push(cps_json_quote(items[i].clone()))
+        i += 1
+    }
+    let inner = cps_vec_join(parts, ",")
+    "[${inner}]"
+}
+
+// --- case-plans.mts pure helpers ---
+
+fn cps_is_editable_field(field: str) -> bool {
+    field == "id"
+        || field == "module"
+        || field == "title"
+        || field == "type"
+        || field == "priority"
+        || field == "preconditions"
+        || field == "steps"
+        || field == "expected"
+        || field == "description"
+        || field == "author"
+        || field == "remarks"
+        || field == "requirement_ids"
+        || field == "source"
+        || field == "business_path"
+        || field == "prefix"
+        || field == "covers"
+}
+
+fn cps_is_business_field(field: str) -> bool {
+    field == "id"
+        || field == "module"
+        || field == "title"
+        || field == "type"
+        || field == "preconditions"
+        || field == "steps"
+        || field == "expected"
+        || field == "description"
+        || field == "requirement_ids"
+        || field == "covers"
+}
+
+fn cps_is_string_only_field(field: str) -> bool {
+    cps_is_editable_field(field.clone())
+        && field != "requirement_ids"
+        && field != "source"
+        && field != "business_path"
+        && field != "covers"
+}
+
+fn cps_is_known_status(status: str) -> bool {
+    status == "NotRun" || status == "Pass" || status == "Fail"
+}
+
+fn cps_status_label(status: str) -> str {
+    if (status == "NotRun") {
+        "未执行"
+    } else if (status == "Pass") {
+        "通过"
+    } else if (status == "Fail") {
+        "失败"
+    } else {
+        status.clone()
+    }
+}
+
+fn cps_normalize_session(session: str, default_sentinel: str) -> str {
+    if (session == default_sentinel) {
+        ""
+    } else {
+        session.clone()
+    }
+}
+
+fn cps_lookup_session(actual_session: str, default_sentinel: str) -> str {
+    if (actual_session == "") {
+        default_sentinel.clone()
+    } else {
+        actual_session.clone()
+    }
+}
+
+fn cps_plan_folder(project_dir: str, session: str, default_sentinel: str, registered_folder: str, is_windows: bool) -> str {
+    if (registered_folder.trim().len() > 0) {
+        return registered_folder.trim().clone()
+    }
+    let normalized = cps_normalize_session(session, default_sentinel)
+    let identity = if (normalized.len() > 0) { cps_key_digest_hex(normalized) } else { "default" }
+    let d1 = cps_join_path(project_dir, "testcases", is_windows)
+    let d2 = cps_join_path(d1, "design-plans", is_windows)
+    cps_join_path(d2, identity, is_windows)
+}
+
+fn cps_revision_digest(workbook_hash: str, metadata_json: str) -> str {
+    let wb = if (workbook_hash.len() > 0) { cps_json_quote(workbook_hash) } else { "null" }
+    let payload = "{\"workbook\":${wb},\"metadata\":${metadata_json}}"
+    cps_key_digest_hex(payload)
+}
+
+fn cps_export_prefix(version: i64, revision: str) -> str {
+    let v = std.text.show(version)
+    let rev12 = cps_slice_prefix(revision, 12)
+    "design-${v}-${rev12}"
+}
+
+fn cps_export_filename(version: i64, revision: str, snapshot_hash: str, is_legacy: bool) -> str {
+    let prefix = cps_export_prefix(version, revision)
+    if (is_legacy) {
+        "${prefix}.xlsx"
+    } else {
+        let snap16 = cps_slice_prefix(snapshot_hash, 16)
+        "${prefix}-${snap16}.xlsx"
+    }
+}
+
+fn cps_requirement_row_id(workflow_id: str, req_id: str) -> str {
+    if (workflow_id.len() == 0) {
+        "legacy/${req_id}"
+    } else {
+        "${workflow_id}/${req_id}"
+    }
+}
+
+fn cps_is_workflow_req_doc(name: str) -> (bool, str) {
+    let prefix = "workflows/"
+    let suffix = "/requirements.json"
+    if (!name.starts_with(prefix) || !cps_ends_with(name.clone(), suffix)) {
+        return (false, "")
+    }
+    let nb = std.bytes.of_str(name)
+    let pb = std.bytes.of_str(prefix)
+    let sb = std.bytes.of_str(suffix)
+    if (nb.len() <= pb.len() + sb.len()) {
+        return (false, "")
+    }
+    let inner = name[pb.len()..(nb.len() - sb.len())].clone()
+    let (has_slash, _) = cps_find_byte(inner.clone(), 47)
+    if (has_slash || inner.len() == 0) {
+        return (false, "")
+    }
+    (true, inner)
+}
+
+fn cps_normalize_priority(raw: str) -> str {
+    let u = cps_to_upper_ascii(raw.trim())
+    if (u == "P0" || u == "P1" || u == "P2" || u == "P3") {
+        u
+    } else {
+        "P1"
+    }
+}
+
+fn cps_business_path_name(project_name: str, module_name: str, path: Vec<str>) -> (Vec<str>, str, str) {
+    let effective: Vec<str> = []
+    if (path.len() > 0) {
+        let i: u64 = 0
+        while (i < path.len()) {
+            effective.push(path[i].clone())
+            i += 1
+        }
+    } else {
+        effective.push(project_name.clone())
+        let m = if (module_name.trim().len() > 0) { module_name.clone() } else { "未分组" }
+        effective.push(m)
+    }
+    let joined = cps_vec_join(effective.clone(), "-")
+    let trace = if (effective.len() > 0) { effective[effective.len() - 1].clone() } else { "" }
+    (effective, joined, trace)
+}
+
+fn cps_imported_module(project_name: str, explicit_module: str, raw_module: str, path: Vec<str>) -> str {
+    if (explicit_module.trim().len() > 0) {
+        return explicit_module.clone()
+    }
+    if (path.len() > 0) {
+        let trimmed: Vec<str> = []
+        let start: u64 = if (path[0] == project_name) { 1 } else { 0 }
+        let i = start
+        while (i < path.len()) {
+            trimmed.push(path[i].clone())
+            i += 1
+        }
+        return cps_vec_join(trimmed, "/")
+    }
+    if (raw_module.trim().len() > 0) {
+        raw_module.clone()
+    } else {
+        "未分组"
+    }
+}
+
+fn cps_check_revision(expected_revision: str, actual_revision: str) -> (bool, str, str) {
+    if (expected_revision != actual_revision) {
+        (false, "REVISION_MISMATCH", "设计表已变化，请重新读取后再保存；原内容未覆盖")
+    } else {
+        (true, "OK", "")
+    }
+}
+
+fn cps_validate_row_fields(
+    keys: Vec<str>,
+    row_id: str,
+    title: str,
+    has_title: bool,
+    update: bool,
+    case_id: str,
+    has_case_id: bool,
+    known_reqs: Vec<str>,
+    req_ids: Vec<str>,
+    has_req_ids: bool,
+    covers: Vec<str>,
+    has_covers: bool,
+    has_business_path: bool,
+    business_path: Vec<str>,
+    source_valid: bool,
+    non_string_field: str,
+) -> (bool, str, str) {
+    let i: u64 = 0
+    while (i < keys.len()) {
+        if (!cps_is_editable_field(keys[i].clone())) {
+            return (false, "READONLY_FIELD", "设计只可修改定义、需求关联和备注；执行结果及证据字段只读")
+        }
+        i += 1
+    }
+    if (!update && (row_id.trim().len() == 0 || title.trim().len() == 0)) {
+        return (false, "MISSING_ID_OR_TITLE", "设计需要非空用例编号和标题")
+    }
+    if (has_title && title.trim().len() == 0) {
+        return (false, "EMPTY_TITLE", "用例标题不能为空")
+    }
+    if (non_string_field.len() > 0 && cps_is_string_only_field(non_string_field)) {
+        return (false, "NON_STRING_FIELD", "设计字段需要为文字")
+    }
+    if (has_covers) {
+        let j: u64 = 0
+        while (j < covers.len()) {
+            if (covers[j].trim().len() == 0) {
+                return (false, "INVALID_COVERS", "覆盖场景 covers 需要是文字数组")
+            }
+            j += 1
+        }
+    }
+    if (!source_valid) {
+        return (false, "INVALID_SOURCE", "设计来源需要为文字、JSON 对象或数组")
+    }
+    if (has_business_path) {
+        if (business_path.len() == 0) {
+            return (false, "INVALID_BUSINESS_PATH", "业务层级需要是非空文字数组；保留实际层级，不补造中间分组")
+        }
+        let k: u64 = 0
+        while (k < business_path.len()) {
+            if (business_path[k].trim().len() == 0) {
+                return (false, "INVALID_BUSINESS_PATH", "业务层级需要是非空文字数组；保留实际层级，不补造中间分组")
+            }
+            k += 1
+        }
+    }
+    if (has_req_ids) {
+        let m: u64 = 0
+        while (m < req_ids.len()) {
+            if (!cps_vec_contains(known_reqs.clone(), req_ids[m].clone())) {
+                return (false, "UNKNOWN_REQUIREMENT", "需求关联必须选择当前项目已存在的需求")
+            }
+            m += 1
+        }
+    }
+    if (has_case_id && row_id.len() > 0 && row_id != case_id) {
+        return (false, "CASE_ID_MISMATCH", "编辑设计时保留用例编号，避免历史证据错配")
+    }
+    (true, "OK", "")
+}
+
+fn cps_split_replay(replay: str) -> (str, str) {
+    let (found, idx) = cps_find_byte(replay.clone(), 47)
+    if (!found) {
+        (replay.clone(), "")
+    } else {
+        let n = std.bytes.of_str(replay).len()
+        (replay[0..idx].clone(), replay[(idx + 1)..n].clone())
+    }
+}
+
+fn cps_is_document_complete(description: str, preconditions: str, steps: str, expected: str, source: str) -> bool {
+    let marker = "【待确认"
+    description.len() > 0
+        && preconditions.len() > 0
+        && steps.len() > 0
+        && expected.len() > 0
+        && source.len() > 0
+        && !cps_contains_sub(description, marker)
+        && !cps_contains_sub(preconditions, marker)
+        && !cps_contains_sub(steps, marker)
+        && !cps_contains_sub(expected, marker)
+        && !cps_contains_sub(source, marker)
+}
+
+fn cps_apply_check_fields(
+    description: str,
+    preconditions: str,
+    steps: str,
+    expected: str,
+    source: str,
+    materialized_case_id: str,
+    binding_case_hash: str,
+    current_hash: str,
+) -> (bool, str, str) {
+    if (materialized_case_id.trim().len() == 0) {
+        return (false, "UNLINKED_CASE", "请先选择这条设计所关联的可执行用例")
+    }
+    let marker = "【待确认："
+    if (description.len() == 0 || cps_contains_sub(description, marker)) {
+        return (false, "INCOMPLETE_FIELD", "功能设计仍有待补充的 description；先依据来源完善，原用例未修改")
+    }
+    if (preconditions.len() == 0 || cps_contains_sub(preconditions, marker)) {
+        return (false, "INCOMPLETE_FIELD", "功能设计仍有待补充的 preconditions；先依据来源完善，原用例未修改")
+    }
+    if (steps.len() == 0 || cps_contains_sub(steps, marker)) {
+        return (false, "INCOMPLETE_FIELD", "功能设计仍有待补充的 steps；先依据来源完善，原用例未修改")
+    }
+    if (expected.len() == 0 || cps_contains_sub(expected, marker)) {
+        return (false, "INCOMPLETE_FIELD", "功能设计仍有待补充的 expected；先依据来源完善，原用例未修改")
+    }
+    if (source.len() == 0 || cps_contains_sub(source, marker)) {
+        return (false, "INCOMPLETE_FIELD", "功能设计仍有待补充的 source；先依据来源完善，原用例未修改")
+    }
+    if (binding_case_hash != current_hash) {
+        return (false, "BINDING_STALE", "关联用例的版本已变化，请重新关联后再应用设计")
+    }
+    (true, "OK", "")
+}
+
+fn cps_recorded_binding_matched(
+    source_kind: str,
+    source_case_id: str,
+    case_id: str,
+    source_file: str,
+    plan_file: str,
+    source_upstream: str,
+    row_source: str,
+    design_sha256: str,
+    expected_digest: str,
+    has_assertions: bool,
+    has_explicit_oracle: bool,
+    fields_match: bool,
+    doc_complete: bool,
+    business_path_match: bool,
+    steps_match: bool,
+    is_windows: bool,
+) -> bool {
+    let source_matches = source_kind == "case_plan"
+        && source_case_id == case_id
+        && source_file.len() > 0
+        && cps_normalize_path_cmp(source_file, is_windows) == cps_normalize_path_cmp(plan_file, is_windows)
+        && source_upstream == row_source
+        && design_sha256 == expected_digest
+    has_assertions
+        && has_explicit_oracle
+        && source_matches
+        && fields_match
+        && doc_complete
+        && business_path_match
+        && steps_match
+}
+
+fn cps_summarize_statuses(statuses: Vec<str>) -> (i64, i64, i64) {
+    let not_run: i64 = 0
+    let pass_count: i64 = 0
+    let fail_count: i64 = 0
+    let i: u64 = 0
+    while (i < statuses.len()) {
+        let s = statuses[i].clone()
+        if (s == "NotRun") {
+            not_run += 1
+        } else if (s == "Pass") {
+            pass_count += 1
+        } else if (s == "Fail") {
+            fail_count += 1
+        }
+        i += 1
+    }
+    (not_run, pass_count, fail_count)
+}
+
+fn cps_can_run_selected(requested_ids: Vec<str>, found_ids: Vec<str>, all_binding_current: bool) -> (bool, str, str) {
+    if (requested_ids.len() == 0) {
+        return (false, "EMPTY_SELECTION", "请选择要回放的设计用例编号")
+    }
+    let unique_req = cps_vec_unique(requested_ids)
+    if (found_ids.len() == 0 || found_ids.len() != unique_req.len() || !all_binding_current) {
+        return (false, "INVALID_SELECTION", "请选择已关联且设计未变化的设计行；草稿不能直接执行")
+    }
+    (true, "OK", "")
+}
+
+fn cps_cache_should_evict(cache_size: i64, cache_limit: i64, has_key: bool) -> bool {
+    let limit = if (cache_limit > 0) { cache_limit } else { 64 }
+    cache_size >= limit && !has_key
+}
+
+// --- case-submission-await.mts pure helpers ---
+
+fn cps_is_held_run_error(message: str) -> bool {
+    cps_contains_sub(message, "正在执行中")
+}
+
+fn cps_is_finished_status(status: str) -> bool {
+    status == "Pass"
+        || status == "Fail"
+        || status == "Error"
+        || status == "Blocked"
+        || status == "Cancelled"
+        || status == "Skipped"
+        || status == "Finished"
+        || status == "Completed"
+}
+
+fn cps_is_in_flight_status(status: str) -> bool {
+    status == "Queued" || status == "Running"
+}
+
+fn cps_can_kick_queued_run(
+    active_count: i64,
+    parallel_limit: i64,
+    active_families: Vec<str>,
+    active_project_ids: Vec<str>,
+    active_lock_keys: Vec<str>,
+    run_family: str,
+    run_project_id: str,
+    run_lock_key: str,
+) -> bool {
+    let limit = if (parallel_limit > 0) { parallel_limit } else { 2 }
+    if (active_count >= limit) {
+        return false
+    }
+    if (run_family == "replay") {
+        let i: u64 = 0
+        while (i < active_families.len()) {
+            let fam = active_families[i].clone()
+            let pid = if (i < active_project_ids.len()) { active_project_ids[i].clone() } else { "" }
+            let lkey = if (i < active_lock_keys.len()) { active_lock_keys[i].clone() } else { "" }
+            if (fam == "replay" && (pid == run_project_id || (run_lock_key.len() > 0 && lkey == run_lock_key))) {
+                return false
+            }
+            i += 1
+        }
+    }
+    true
+}
+
+fn cps_needs_spawn_fallback(worker_status: str, queued_age_ms: i64, worker_alive: bool) -> bool {
+    worker_status == "unavailable" || (queued_age_ms > 1500 && !worker_alive)
+}
+
+fn cps_is_sandbox_denied(err_code: str, after_status: str, after_reason: str) -> bool {
+    err_code == "EPERM"
+        || err_code == "EACCES"
+        || (after_status == "Blocked" && after_reason.starts_with("无法启动运行进程"))
+}
+
+fn cps_should_attempt_in_process_fallback(
+    allow_fallback: bool,
+    already_attempted: bool,
+    run_status: str,
+    run_reason: str,
+    has_execute_fn: bool,
+) -> bool {
+    allow_fallback
+        && !already_attempted
+        && run_status == "Blocked"
+        && run_reason.starts_with("无法启动运行进程")
+        && has_execute_fn
+}
+
+fn cps_poll_delay_ms(remaining_ms: i64) -> i64 {
+    let floored = if (remaining_ms > 40) { remaining_ms } else { 40 }
+    if (floored < 200) { floored } else { 200 }
+}
+
+fn cps_should_recover_runs(elapsed_since_recover_ms: i64, has_recover_fn: bool) -> bool {
+    elapsed_since_recover_ms >= 5000 && has_recover_fn
+}
+
+fn cps_should_settle_batch(pub_complete: bool, run_statuses: Vec<str>) -> bool {
+    if (pub_complete || run_statuses.len() == 0) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < run_statuses.len()) {
+        if (!cps_is_finished_status(run_statuses[i].clone())) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn cps_compute_published_state(
+    task_status: str,
+    existing_ids: Vec<str>,
+    batch_published_ids: Vec<str>,
+    hash_matched_ids: Vec<str>,
+    last_pub_complete: bool,
+    has_last_pub: bool,
+) -> (bool, Vec<str>) {
+    let pub_set: Vec<str> = []
+    if (task_status == "published") {
+        let i: u64 = 0
+        while (i < existing_ids.len()) {
+            let id = existing_ids[i].clone()
+            if (id.len() > 0 && !cps_vec_contains(pub_set.clone(), id.clone())) {
+                pub_set.push(id)
+            }
+            i += 1
+        }
+    }
+    let j: u64 = 0
+    while (j < batch_published_ids.len()) {
+        let pid = batch_published_ids[j].clone()
+        if (pid.len() > 0 && !cps_vec_contains(pub_set.clone(), pid.clone())) {
+            pub_set.push(pid)
+        }
+        j += 1
+    }
+    if (existing_ids.len() > 0 && pub_set.len() < existing_ids.len()) {
+        let k: u64 = 0
+        while (k < hash_matched_ids.len()) {
+            let hid = hash_matched_ids[k].clone()
+            if (hid.len() > 0 && !cps_vec_contains(pub_set.clone(), hid.clone())) {
+                pub_set.push(hid)
+            }
+            k += 1
+        }
+    }
+    let all_published = existing_ids.len() > 0
+    let m: u64 = 0
+    while (m < existing_ids.len()) {
+        if (!cps_vec_contains(pub_set.clone(), existing_ids[m].clone())) {
+            all_published = false
+            break
+        }
+        m += 1
+    }
+    let settled_with_published = pub_set.len() > 0 && (!has_last_pub || last_pub_complete)
+    let is_published = task_status == "published" || all_published || settled_with_published
+    let published_list: Vec<str> = []
+    if (task_status == "published" && pub_set.len() == 0) {
+        let n: u64 = 0
+        while (n < existing_ids.len()) {
+            published_list.push(existing_ids[n].clone())
+            n += 1
+        }
+    } else {
+        let n: u64 = 0
+        while (n < existing_ids.len()) {
+            let eid = existing_ids[n].clone()
+            if (cps_vec_contains(pub_set.clone(), eid.clone())) {
+                published_list.push(eid)
+            }
+            n += 1
+        }
+    }
+    (is_published, published_list)
+}
+
+fn cps_resolve_existing_case_action(is_batch: bool, source_action: str, revision: i64) -> str {
+    if (!is_batch && source_action.len() > 0) {
+        source_action.clone()
+    } else if (revision > 1) {
+        "update"
+    } else {
+        "create"
+    }
+}
+
+fn cps_extract_design_case_id(
+    binding_case_id: str,
+    doc_source_kind: str,
+    doc_source_case_id: str,
+    binding_design_id: str,
+) -> str {
+    if (binding_case_id.trim().len() > 0) {
+        binding_case_id.trim().clone()
+    } else if (doc_source_kind == "case_plan" && doc_source_case_id.trim().len() > 0) {
+        doc_source_case_id.trim().clone()
+    } else if (binding_design_id.trim().len() > 0) {
+        binding_design_id.trim().clone()
+    } else {
+        ""
+    }
+}
+
+fn cps_plan_folder_from_file(resolved_path: str, is_windows: bool) -> str {
+    let lower = cps_to_lower_ascii(resolved_path.clone())
+    if (cps_ends_with(lower, ".xlsx")) {
+        cps_dirname(resolved_path, is_windows)
+    } else {
+        resolved_path.clone()
+    }
+}
+
+fn cps_find_in_flight_state(has_last_batch: bool, run_ids: Vec<str>, run_statuses: Vec<str>) -> bool {
+    if (!has_last_batch || run_ids.len() == 0) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < run_statuses.len()) {
+        if (cps_is_in_flight_status(run_statuses[i].clone())) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn cps_build_idempotent_receipt_json(
+    candidate_id: str,
+    is_batch: bool,
+    status: str,
+    has_deferred_verify: bool,
+    deferred_verify: bool,
+    published_ids: Vec<str>,
+    existing_ids: Vec<str>,
+    run_ids: Vec<str>,
+    design_case_id: str,
+    source_action: str,
+    revision: i64,
+) -> str {
+    let first_run = if (run_ids.len() > 0) { cps_json_quote(run_ids[0].clone()) } else { "null" }
+    let first_case = if (existing_ids.len() > 0) { cps_json_quote(existing_ids[0].clone()) } else { "null" }
+    let cid_q = cps_json_quote(candidate_id)
+    let st_q = cps_json_quote(status)
+    let run_ids_j = cps_json_str_array(run_ids)
+    let pub_ids_j = cps_json_str_array(published_ids)
+    let exist_ids_j = cps_json_str_array(existing_ids.clone())
+    let def_part = if (has_deferred_verify) {
+        let dv = if (deferred_verify) { "true" } else { "false" }
+        ",\"deferred_verify\":${dv}"
+    } else {
+        ""
+    }
+    if (is_batch) {
+        "{\"candidate_id\":${cid_q},\"case_ids\":${exist_ids_j},\"run_id\":${first_run},\"run_ids\":${run_ids_j},\"status\":${st_q}${def_part},\"published_ids\":${pub_ids_j},\"resolved_case_ids\":${exist_ids_j},\"unpublished\":{},\"idempotent\":true}"
+    } else {
+        let dcid = if (design_case_id.len() > 0) { cps_json_quote(design_case_id) } else { "null" }
+        let act = cps_json_quote(cps_resolve_existing_case_action(false, source_action, revision))
+        let rev = std.text.show(if (revision > 0) { revision } else { 1 })
+        "{\"candidate_id\":${cid_q},\"case_id\":${first_case},\"design_case_id\":${dcid},\"published_case_id\":${first_case},\"action\":${act},\"revision\":${rev},\"run_id\":${first_run},\"run_ids\":${run_ids_j},\"status\":${st_q}${def_part},\"published_ids\":${pub_ids_j},\"resolved_case_ids\":${exist_ids_j},\"unpublished\":{},\"idempotent\":true}"
+    }
+}
+
+// --- Route entrypoint ---
+
+pub fn route_case_plans_await_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<cps_EvalReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let op = req.op.trim()
+    let res = cps_EvalRes { op: op.clone() }
+    if (op == "is_editable_field") {
+        res.valid = cps_is_editable_field(req.field.clone())
+    } else if (op == "is_business_field") {
+        res.valid = cps_is_business_field(req.field.clone())
+    } else if (op == "status_label") {
+        res.label = cps_status_label(req.status.clone())
+        res.value = res.label.clone()
+        res.valid = cps_is_known_status(req.status.clone())
+    } else if (op == "plan_folder") {
+        res.value = cps_plan_folder(
+            req.project_dir.clone(),
+            req.session.clone(),
+            req.default_sentinel.clone(),
+            req.registered_folder.clone(),
+            req.is_windows,
+        )
+        res.valid = true
+    } else if (op == "normalize_session") {
+        res.value = cps_normalize_session(req.session.clone(), req.default_sentinel.clone())
+        res.valid = true
+    } else if (op == "lookup_session") {
+        res.value = cps_lookup_session(req.session.clone(), req.default_sentinel.clone())
+        res.valid = true
+    } else if (op == "revision_digest") {
+        res.hash = cps_revision_digest(req.workbook_hash.clone(), req.metadata_json.clone())
+        res.value = res.hash.clone()
+        res.valid = true
+    } else if (op == "export_filename") {
+        res.prefix = cps_export_prefix(req.version, req.revision.clone())
+        res.value = cps_export_filename(req.version, req.revision.clone(), req.snapshot_hash.clone(), req.is_legacy)
+        res.valid = true
+    } else if (op == "requirement_row_id") {
+        res.value = cps_requirement_row_id(req.workflow_id.clone(), req.req_id.clone())
+        res.valid = true
+    } else if (op == "is_workflow_req_doc") {
+        let (ok, ident) = cps_is_workflow_req_doc(req.doc_name.clone())
+        res.valid = ok
+        res.matched = ok
+        res.value = ident
+    } else if (op == "normalize_priority") {
+        res.value = cps_normalize_priority(req.priority.clone())
+        res.valid = true
+    } else if (op == "business_path_name") {
+        let (bp, joined, tr) = cps_business_path_name(req.project_name.clone(), req.module_name.clone(), req.business_path.clone())
+        res.path = bp
+        res.name = joined
+        res.trace = tr
+        res.valid = true
+    } else if (op == "imported_module") {
+        res.value = cps_imported_module(req.project_name.clone(), req.explicit_module.clone(), req.module_name.clone(), req.business_path.clone())
+        res.valid = true
+    } else if (op == "check_revision") {
+        let (ok, code, err) = cps_check_revision(req.expected_revision.clone(), req.actual_revision.clone())
+        res.valid = ok
+        res.code = code
+        res.error = err
+    } else if (op == "validate_row") {
+        let (ok, code, err) = cps_validate_row_fields(
+            req.keys.clone(),
+            req.row_id.clone(),
+            req.title.clone(),
+            req.has_title,
+            req.update,
+            req.case_id.clone(),
+            req.has_case_id,
+            req.known_reqs.clone(),
+            req.req_ids.clone(),
+            req.has_req_ids,
+            req.covers.clone(),
+            req.has_covers,
+            req.has_business_path,
+            req.business_path.clone(),
+            req.source_valid,
+            req.non_string_field.clone(),
+        )
+        res.valid = ok
+        res.code = code
+        res.error = err
+    } else if (op == "evaluate_evidence") {
+        let (linked_proj, ident) = cps_split_replay(req.replay.clone())
+        res.linked_project = linked_proj.clone()
+        res.materialized_case_id = ident.clone()
+        res.status = "NotRun"
+        res.reason = "尚未关联可执行用例"
+        if (ident.len() == 0) {
+            if (req.row_note.len() > 0) {
+                let rn = req.row_note.clone()
+                res.reason = "${rn}；没有本行执行回执"
+            }
+        } else if (linked_proj != req.project_id) {
+            res.reason = "关联属于其他项目，不能借用其执行结果"
+        } else if (!req.case_exists) {
+            res.reason = "关联的可执行用例已不存在，需重新关联"
+        } else if (req.binding_design_hash != req.current_design_hash || req.binding_case_hash != req.current_case_hash) {
+            res.reason = "设计或关联用例已修改；需重新关联，并重新回放验证"
+        } else {
+            res.binding_current = true
+            if (!req.has_latest_result) {
+                res.reason = "关联用例尚无真实执行结果"
+            } else if (req.execution_after.len() > 0 && req.result_started_at < req.execution_after) {
+                res.reason = "已有结果早于本次设计关联；请重新回放"
+            } else if (!req.has_item_result) {
+                res.reason = req.item_note.clone()
+            } else {
+                let st = if (req.result_status.len() > 0) { req.result_status.clone() } else { "NotRun" }
+                let rsn = if (req.result_reason.len() > 0) { req.result_reason.clone() } else { req.item_note.clone() }
+                if (st == "Pass" && !req.design_mapped) {
+                    rsn = "已完成关联用例的步骤和已配置检查；功能预期的覆盖关系待确认"
+                }
+                let shots: Vec<str> = []
+                let si: u64 = 0
+                while (si < req.screenshots.len()) {
+                    let sname = req.screenshots[si].clone()
+                    let rrid = req.result_run_id.clone()
+                    shots.push("/api/runs/${rrid}/files/${sname}")
+                    si += 1
+                }
+                let eng = req.result_engine.clone()
+                res.status = st
+                res.actual = if (req.result_actual.len() > 0) { req.result_actual.clone() } else { req.result_reason.clone() }
+                res.executor = "autoSkill / ${eng}"
+                res.environment = req.base_url.clone()
+                res.items = shots
+                res.reason = rsn
+                res.current = true
+                res.evidence_valid = req.evidence_valid
+            }
+        }
+        res.label = cps_status_label(res.status.clone())
+        res.valid = true
+    } else if (op == "is_document_complete") {
+        res.valid = cps_is_document_complete(
+            req.description.clone(),
+            req.preconditions.clone(),
+            req.steps.clone(),
+            req.expected.clone(),
+            req.source.clone(),
+        )
+    } else if (op == "apply_check_fields") {
+        let (ok, code, err) = cps_apply_check_fields(
+            req.description.clone(),
+            req.preconditions.clone(),
+            req.steps.clone(),
+            req.expected.clone(),
+            req.source.clone(),
+            req.materialized_case_id.clone(),
+            req.binding_case_hash.clone(),
+            req.current_case_hash.clone(),
+        )
+        res.valid = ok
+        res.code = code
+        res.error = err
+    } else if (op == "recorded_binding_matched") {
+        res.matched = cps_recorded_binding_matched(
+            req.source_kind.clone(),
+            req.source_case_id.clone(),
+            req.case_id.clone(),
+            req.source_file.clone(),
+            req.plan_file.clone(),
+            req.source_upstream.clone(),
+            req.source.clone(),
+            req.design_sha256.clone(),
+            req.expected_digest.clone(),
+            req.has_assertions,
+            req.has_explicit_oracle,
+            req.fields_match,
+            cps_is_document_complete(
+                req.description.clone(),
+                req.preconditions.clone(),
+                req.steps.clone(),
+                req.expected.clone(),
+                req.source.clone(),
+            ),
+            req.business_path_match,
+            req.steps_match,
+            req.is_windows,
+        )
+        res.valid = true
+    } else if (op == "summarize_statuses") {
+        let (nr, pc, fc) = cps_summarize_statuses(req.statuses.clone())
+        res.not_run = nr
+        res.pass_count = pc
+        res.fail_count = fc
+        res.valid = true
+    } else if (op == "can_run_selected") {
+        let (ok, code, err) = cps_can_run_selected(req.requested_ids.clone(), req.found_ids.clone(), req.all_binding_current)
+        res.valid = ok
+        res.code = code
+        res.error = err
+    } else if (op == "cache_should_evict") {
+        res.matched = cps_cache_should_evict(req.cache_size, req.cache_limit, req.has_key)
+        res.valid = true
+    } else if (op == "watch_file_count_ok") {
+        res.valid = req.count <= 256
+    } else if (op == "is_held_run_error") {
+        res.matched = cps_is_held_run_error(req.message.clone())
+        res.valid = true
+    } else if (op == "can_kick_queued_run") {
+        res.valid = cps_can_kick_queued_run(
+            req.active_count,
+            req.parallel_limit,
+            req.active_families.clone(),
+            req.active_project_ids.clone(),
+            req.active_lock_keys.clone(),
+            req.run_family.clone(),
+            req.project_id.clone(),
+            req.run_lock_key.clone(),
+        )
+        res.matched = res.valid
+    } else if (op == "needs_spawn_fallback") {
+        res.matched = cps_needs_spawn_fallback(req.worker_status.clone(), req.queued_age_ms, req.worker_alive)
+        res.valid = true
+    } else if (op == "is_sandbox_denied") {
+        res.matched = cps_is_sandbox_denied(req.err_code.clone(), req.after_status.clone(), req.after_reason.clone())
+        res.valid = true
+    } else if (op == "should_attempt_in_process_fallback") {
+        res.matched = cps_should_attempt_in_process_fallback(
+            req.allow_fallback,
+            req.already_attempted,
+            req.run_status.clone(),
+            req.run_reason.clone(),
+            req.has_execute_fn,
+        )
+        res.valid = true
+    } else if (op == "poll_delay_ms") {
+        res.delay_ms = cps_poll_delay_ms(req.remaining_ms)
+        res.valid = true
+    } else if (op == "should_recover_runs") {
+        res.matched = cps_should_recover_runs(req.elapsed_since_recover_ms, req.has_recover_fn)
+        res.valid = true
+    } else if (op == "should_settle_batch") {
+        res.matched = cps_should_settle_batch(req.pub_complete, req.run_statuses.clone())
+        res.valid = true
+    } else if (op == "compute_published_state") {
+        let (is_pub, pub_list) = cps_compute_published_state(
+            req.task_status.clone(),
+            req.existing_ids.clone(),
+            req.batch_published_ids.clone(),
+            req.hash_matched_ids.clone(),
+            req.last_pub_complete,
+            req.has_last_pub,
+        )
+        res.is_published = is_pub
+        res.items = pub_list
+        res.valid = true
+    } else if (op == "resolve_existing_case_action") {
+        res.value = cps_resolve_existing_case_action(req.is_batch, req.source_action.clone(), req.version)
+        res.valid = true
+    } else if (op == "extract_design_case_id") {
+        res.value = cps_extract_design_case_id(
+            req.binding_case_id.clone(),
+            req.doc_source_kind.clone(),
+            req.doc_source_case_id.clone(),
+            req.binding_design_id.clone(),
+        )
+        res.valid = res.value.len() > 0
+    } else if (op == "plan_folder_from_file") {
+        res.value = cps_plan_folder_from_file(req.resolved_path.clone(), req.is_windows)
+        res.valid = true
+    } else if (op == "find_in_flight_state") {
+        res.in_flight = cps_find_in_flight_state(req.has_last_batch, req.run_ids.clone(), req.run_statuses.clone())
+        res.valid = true
+    } else if (op == "build_idempotent_receipt") {
+        res.receipt_json = cps_build_idempotent_receipt_json(
+            req.candidate_id.clone(),
+            req.is_batch,
+            req.status.clone(),
+            req.has_deferred_verify,
+            req.deferred_verify,
+            req.published_ids.clone(),
+            req.existing_ids.clone(),
+            req.run_ids.clone(),
+            req.binding_design_id.clone(),
+            req.source_action.clone(),
+            req.version,
+        )
+        res.value = res.receipt_json.clone()
+        res.valid = true
+    } else {
+        let err_res = cps_EvalRes {
+            ok: false,
+            op: op.clone(),
+            code: "UNKNOWN_OP",
+            error: "unknown_op:${op}",
+        }
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", std.json.encode(err_res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "autoskill_server.r85 case_plans_submission_protocol helpers" {
+    // case-plans.mts constants & status
+    assert(cps_is_editable_field("title"))
+    assert(cps_is_editable_field("covers"))
+    assert(!cps_is_editable_field("status"))
+    assert(cps_is_business_field("expected"))
+    assert(!cps_is_business_field("remarks"))
+    assert(cps_status_label("NotRun") == "未执行")
+    assert(cps_status_label("Pass") == "通过")
+    assert(cps_status_label("Fail") == "失败")
+    assert(cps_status_label("Other") == "Other")
+
+    // session, folder, revision, export naming
+    assert(cps_normalize_session("__default__", "__default__") == "")
+    assert(cps_lookup_session("", "__default__") == "__default__")
+    let f_def = cps_plan_folder("/ws/p1", "__default__", "__default__", "", false)
+    assert(f_def == "/ws/p1/testcases/design-plans/default")
+    let f_reg = cps_plan_folder("/ws/p1", "s1", "__default__", "/custom/dir", false)
+    assert(f_reg == "/custom/dir")
+    assert(cps_export_filename(3, "abcdef1234567890", "0123456789abcdef9999", false) == "design-3-abcdef123456-0123456789abcdef.xlsx")
+    assert(cps_export_filename(3, "abcdef1234567890", "0123456789abcdef9999", true) == "design-3-abcdef123456.xlsx")
+
+    // requirements & business path
+    assert(cps_requirement_row_id("", "R1") == "legacy/R1")
+    assert(cps_requirement_row_id("wf1", "R2") == "wf1/R2")
+    let (is_wf, wf_id) = cps_is_workflow_req_doc("workflows/checkout/requirements.json")
+    assert(is_wf)
+    assert(wf_id == "checkout")
+    let (is_wf_bad, _) = cps_is_workflow_req_doc("workflows/a/b/requirements.json")
+    assert(!is_wf_bad)
+    assert(cps_normalize_priority("p2") == "P2")
+    assert(cps_normalize_priority("high") == "P1")
+    let empty_path: Vec<str> = []
+    let (bp, bp_name, bp_trace) = cps_business_path_name("Proj", "Login", empty_path)
+    assert(bp.len() == 2)
+    assert(bp_name == "Proj-Login")
+    assert(bp_trace == "Login")
+
+    // validation & revision checks
+    let (rev_ok, _, _) = cps_check_revision("abc", "abc")
+    assert(rev_ok)
+    let (rev_bad, rev_code, _) = cps_check_revision("abc", "xyz")
+    assert(!rev_bad)
+    assert(rev_code == "REVISION_MISMATCH")
+    let k_ok: Vec<str> = ["id", "title", "requirement_ids"]
+    let known: Vec<str> = ["legacy/R1"]
+    let reqs: Vec<str> = ["legacy/R1"]
+    let empty_str_vec: Vec<str> = []
+    let (v_ok, _, _) = cps_validate_row_fields(k_ok, "C1", "Title", true, false, "", false, known.clone(), reqs, true, empty_str_vec.clone(), false, false, empty_str_vec.clone(), true, "")
+    assert(v_ok)
+    let k_bad: Vec<str> = ["id", "title", "status"]
+    let (v_bad, v_code, _) = cps_validate_row_fields(k_bad, "C1", "Title", true, false, "", false, known, empty_str_vec.clone(), false, empty_str_vec.clone(), false, false, empty_str_vec, true, "")
+    assert(!v_bad)
+    assert(v_code == "READONLY_FIELD")
+
+    // evidence & doc completeness
+    let (lp, lid) = cps_split_replay("projA/case-1")
+    assert(lp == "projA")
+    assert(lid == "case-1")
+    assert(cps_is_document_complete("d", "p", "s", "e", "src"))
+    assert(!cps_is_document_complete("d", "【待确认】", "s", "e", "src"))
+    let (app_ok, _, _) = cps_apply_check_fields("d", "p", "s", "e", "src", "c1", "h1", "h1")
+    assert(app_ok)
+    let (app_bad, app_code, _) = cps_apply_check_fields("d", "p", "s", "e", "src", "c1", "h1", "h2")
+    assert(!app_bad)
+    assert(app_code == "BINDING_STALE")
+    let sts: Vec<str> = ["Pass", "Fail", "NotRun", "Pass"]
+    let (nr, pc, fc) = cps_summarize_statuses(sts)
+    assert(nr == 1)
+    assert(pc == 2)
+    assert(fc == 1)
+    assert(cps_cache_should_evict(64, 64, false))
+    assert(!cps_cache_should_evict(64, 64, true))
+
+    // case-submission-await.mts helpers
+    assert(cps_is_held_run_error("任务正在执行中，请稍后"))
+    assert(!cps_is_held_run_error("network timeout"))
+    let fams: Vec<str> = ["replay"]
+    let pids: Vec<str> = ["p1"]
+    let lkeys: Vec<str> = ["acc1"]
+    assert(!cps_can_kick_queued_run(1, 2, fams.clone(), pids.clone(), lkeys.clone(), "replay", "p1", "acc2"))
+    assert(cps_can_kick_queued_run(1, 2, fams, pids, lkeys, "replay", "p2", "acc2"))
+    assert(cps_needs_spawn_fallback("unavailable", 0, true))
+    assert(cps_needs_spawn_fallback("running", 1600, false))
+    assert(!cps_needs_spawn_fallback("running", 500, false))
+    assert(cps_is_sandbox_denied("EPERM", "", ""))
+    assert(cps_is_sandbox_denied("", "Blocked", "无法启动运行进程: denied"))
+    assert(cps_poll_delay_ms(10) == 40)
+    assert(cps_poll_delay_ms(120) == 120)
+    assert(cps_poll_delay_ms(999) == 200)
+    assert(cps_should_recover_runs(5000, true))
+    assert(!cps_should_recover_runs(4999, true))
+    let fin_sts: Vec<str> = ["Pass", "Fail"]
+    assert(cps_should_settle_batch(false, fin_sts))
+    assert(!cps_should_settle_batch(true, ["Pass"]))
+    let e_ids: Vec<str> = ["c1", "c2"]
+    let b_pub: Vec<str> = ["c1"]
+    let h_mat: Vec<str> = ["c2"]
+    let (is_pub, pub_list) = cps_compute_published_state("staged", e_ids.clone(), b_pub, h_mat, true, true)
+    assert(is_pub)
+    assert(pub_list.len() == 2)
+    assert(cps_resolve_existing_case_action(false, "patch", 1) == "patch")
+    assert(cps_resolve_existing_case_action(true, "patch", 2) == "update")
+    assert(cps_resolve_existing_case_action(true, "", 1) == "create")
+    assert(cps_extract_design_case_id("", "case_plan", "DP-1", "D-2") == "DP-1")
+    assert(cps_plan_folder_from_file("/a/b/cases.xlsx", false) == "/a/b")
+    assert(cps_find_in_flight_state(true, ["r1"], ["Queued"]))
+    assert(!cps_find_in_flight_state(true, ["r1"], ["Pass"]))
+    let rcpt = cps_build_idempotent_receipt_json("cand-1", false, "published", true, false, ["c1"], ["c1"], ["r1"], "DP-1", "create", 1)
+    assert(cps_contains_sub(rcpt, "\"idempotent\":true"))
+}
