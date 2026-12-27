@@ -1,0 +1,300 @@
+namespace autoskill_server
+
+// Track 4 (regression/invalidation.mts + regression/scheduler.mts):
+// - classify_case_invalidation + POST /api/regression/invalidation
+// - resolve_regression_strategy, regression_priority_weight, regression_tier_rank
+
+pub struct CaseInvalidationResult {
+    pub case_id: str
+    pub status: str
+    pub reasons: Vec<str>
+}
+
+fn normalize_inv_path(raw: str) -> str {
+    let t = raw.trim()
+    if (t == "") { return "" }
+    let p = t.clone()
+    if (t.contains("://")) {
+        let (_, ep) = traffic_url_host_and_path(t)
+        p = ep
+    }
+    let q: u64 = 0
+    while (q < p.len() && p.byte(q) != 63 && p.byte(q) != 35) {
+        q += 1
+    }
+    p = traffic_strip_trailing_slashes(p[0..q].clone())
+    ascii_lower(p)
+}
+
+fn vec_contains_str(items: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (items[i] == needle) { return true }
+        i += 1
+    }
+    false
+}
+
+fn lower_vec(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < items.len()) {
+        let t = ascii_lower(items[i].trim())
+        if (t != "") { out.push(t) }
+        i += 1
+    }
+    out
+}
+
+fn path_vec(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < items.len()) {
+        let p = normalize_inv_path(items[i].clone())
+        if (p != "") { out.push(p) }
+        i += 1
+    }
+    out
+}
+
+pub fn classify_case_invalidation(
+    case_id: str,
+    marked_obsolete: bool,
+    marked_needs_repair: bool,
+    case_features: Vec<str>,
+    case_routes: Vec<str>,
+    case_controls: Vec<str>,
+    case_contracts: Vec<str>,
+    removed_features: Vec<str>,
+    changed_features: Vec<str>,
+    removed_routes: Vec<str>,
+    changed_routes: Vec<str>,
+    removed_controls: Vec<str>,
+    changed_controls: Vec<str>,
+    removed_contracts: Vec<str>,
+    changed_contracts: Vec<str>,
+    current_features: Vec<str>,
+    current_routes: Vec<str>,
+    current_controls: Vec<str>,
+    current_contracts: Vec<str>,
+) -> CaseInvalidationResult {
+    let c_feat = lower_vec(case_features)
+    let c_route = path_vec(case_routes)
+    let c_ctrl = lower_vec(case_controls)
+    let c_cont = path_vec(case_contracts)
+
+    let rem_feat = lower_vec(removed_features)
+    let chg_feat = lower_vec(changed_features)
+    let rem_route = path_vec(removed_routes)
+    let chg_route = path_vec(changed_routes)
+    let rem_ctrl = lower_vec(removed_controls)
+    let chg_ctrl = lower_vec(changed_controls)
+    let rem_cont = path_vec(removed_contracts)
+    let chg_cont = path_vec(changed_contracts)
+
+    let cur_feat = lower_vec(current_features)
+    let cur_route = path_vec(current_routes)
+    let cur_ctrl = lower_vec(current_controls)
+    let cur_cont = path_vec(current_contracts)
+
+    let obsolete_reasons: Vec<str> = []
+    let repair_reasons: Vec<str> = []
+
+    // Features
+    let fi: u64 = 0
+    while (fi < c_feat.len()) {
+        let tok = c_feat[fi].clone()
+        if (vec_contains_str(rem_feat.clone(), tok.clone())) {
+            obsolete_reasons.push("removed_feature:$tok")
+        } else if (cur_feat.len() > 0 && !vec_contains_str(cur_feat.clone(), tok.clone())) {
+            obsolete_reasons.push("missing_feature:$tok")
+        } else if (vec_contains_str(chg_feat.clone(), tok.clone())) {
+            repair_reasons.push("changed_feature:$tok")
+        }
+        fi += 1
+    }
+
+    // Routes
+    let ri: u64 = 0
+    while (ri < c_route.len()) {
+        let tok = c_route[ri].clone()
+        if (vec_contains_str(rem_route.clone(), tok.clone())) {
+            obsolete_reasons.push("removed_route:$tok")
+        } else if (cur_route.len() > 0 && !vec_contains_str(cur_route.clone(), tok.clone())) {
+            obsolete_reasons.push("missing_route:$tok")
+        } else if (vec_contains_str(chg_route.clone(), tok.clone())) {
+            repair_reasons.push("changed_route:$tok")
+        }
+        ri += 1
+    }
+
+    // Contracts: all-or-nothing obsolete rule
+    let removed_cont_hits: Vec<str> = []
+    let ki: u64 = 0
+    while (ki < c_cont.len()) {
+        let tok = c_cont[ki].clone()
+        let is_rem = vec_contains_str(rem_cont.clone(), tok.clone())
+        let is_miss = cur_cont.len() > 0 && !vec_contains_str(cur_cont.clone(), tok.clone())
+        if (is_rem || is_miss) {
+            removed_cont_hits.push(tok)
+        } else if (vec_contains_str(chg_cont.clone(), tok.clone())) {
+            repair_reasons.push("changed_contract:$tok")
+        }
+        ki += 1
+    }
+    if (c_cont.len() > 0 && removed_cont_hits.len() == c_cont.len()) {
+        let hi: u64 = 0
+        while (hi < removed_cont_hits.len()) {
+            let tok = removed_cont_hits[hi].clone()
+            obsolete_reasons.push("removed_contract:$tok")
+            hi += 1
+        }
+    } else {
+        let hi: u64 = 0
+        while (hi < removed_cont_hits.len()) {
+            let tok = removed_cont_hits[hi].clone()
+            repair_reasons.push("partial_removed_contract:$tok")
+            hi += 1
+        }
+    }
+
+    // Controls
+    let ci: u64 = 0
+    while (ci < c_ctrl.len()) {
+        let tok = c_ctrl[ci].clone()
+        if (vec_contains_str(rem_ctrl.clone(), tok.clone())) {
+            repair_reasons.push("removed_control:$tok")
+        } else if (vec_contains_str(chg_ctrl.clone(), tok.clone())) {
+            repair_reasons.push("changed_control:$tok")
+        } else if (cur_ctrl.len() > 0 && !vec_contains_str(cur_ctrl.clone(), tok.clone())) {
+            repair_reasons.push("missing_control:$tok")
+        }
+        ci += 1
+    }
+
+    if (obsolete_reasons.len() > 0 || marked_obsolete) {
+        if (obsolete_reasons.len() == 0) { obsolete_reasons.push("marked_obsolete") }
+        return CaseInvalidationResult { case_id: case_id.clone(), status: "obsolete", reasons: obsolete_reasons }
+    }
+    if (repair_reasons.len() > 0 || marked_needs_repair) {
+        if (repair_reasons.len() == 0) { repair_reasons.push("marked_needs_repair") }
+        return CaseInvalidationResult { case_id: case_id.clone(), status: "needs_repair", reasons: repair_reasons }
+    }
+    CaseInvalidationResult { case_id: case_id.clone(), status: "valid_for_replay", reasons: [] }
+}
+
+pub fn resolve_regression_strategy(replay_mode: str, inv_status: str) -> (str, bool) {
+    if (inv_status == "obsolete") { return ("skip_obsolete", false) }
+    if (inv_status == "needs_repair") { return ("ai_repair", true) }
+    if (replay_mode == "direct_replay") { return ("model_free_replay", false) }
+    ("ai_redesign", true)
+}
+
+pub fn regression_priority_weight(priority: str) -> u64 {
+    let p = ascii_lower(priority.trim())
+    if (p == "p0" || p == "高" || p == "critical") { return 0 }
+    if (p == "p1" || p == "中" || p == "high") { return 1 }
+    if (p == "p2" || p == "低" || p == "medium") { return 2 }
+    if (p == "p3" || p == "low") { return 3 }
+    9
+}
+
+pub fn regression_tier_rank(tier: str) -> u64 {
+    if (tier == "prerequisite") { return 0 }
+    if (tier == "last_failed") { return 1 }
+    if (tier == "last_blocked") { return 2 }
+    if (tier == "direct_impact") { return 3 }
+    if (tier == "transitive_impact") { return 4 }
+    if (tier == "core_regression") { return 5 }
+    if (tier == "remaining_replay") { return 6 }
+    9
+}
+
+@derive(std.Json)
+struct InvalidationReq {
+    case_id: str
+    marked_obsolete: bool
+    marked_needs_repair: bool
+    case_features: Vec<str>
+    case_routes: Vec<str>
+    case_controls: Vec<str>
+    case_contracts: Vec<str>
+    removed_features: Vec<str>
+    changed_features: Vec<str>
+    removed_routes: Vec<str>
+    changed_routes: Vec<str>
+    removed_controls: Vec<str>
+    changed_controls: Vec<str>
+    removed_contracts: Vec<str>
+    changed_contracts: Vec<str>
+    current_features: Vec<str>
+    current_routes: Vec<str>
+    current_controls: Vec<str>
+    current_contracts: Vec<str>
+}
+
+pub fn route_regression_invalidation(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<InvalidationReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_invalidation_json\"}")
+                state: clone_state(state)
+                dirty: false
+            }
+        }
+    }
+    let res = classify_case_invalidation(
+        req.case_id,
+        req.marked_obsolete,
+        req.marked_needs_repair,
+        req.case_features,
+        req.case_routes,
+        req.case_controls,
+        req.case_contracts,
+        req.removed_features,
+        req.changed_features,
+        req.removed_routes,
+        req.changed_routes,
+        req.removed_controls,
+        req.changed_controls,
+        req.removed_contracts,
+        req.changed_contracts,
+        req.current_features,
+        req.current_routes,
+        req.current_controls,
+        req.current_contracts,
+    )
+    let ecid = json_escape(res.case_id)
+    let est = json_escape(res.status)
+    let r_json = std.json.encode(res.reasons)
+    RouteResult {
+        response: http_json_response(200, "OK", "{\"ok\":true,\"case_id\":\"$ecid\",\"status\":\"$est\",\"reasons\":$r_json,\"backend\":\"blood\"}")
+        state: clone_state(state)
+        dirty: false
+    }
+}
+
+test "R69 regression invalidation and scheduler strategy" {
+    let r1 = classify_case_invalidation("c_obs_route", false, false, [], ["https://app.test/orders?tab=1"], [], [], [], [], ["/orders/"], [], [], [], [], [], [], [], [], [])
+    assert r1.status == "obsolete" && r1.reasons.len() == 1 && r1.reasons[0] == "removed_route:/orders"
+
+    let r2 = classify_case_invalidation("c_partial", false, false, [], [], [], ["/api/a", "/api/b"], [], [], [], [], [], [], ["/api/a"], [], [], [], [], [])
+    assert r2.status == "needs_repair" && r2.reasons[0] == "partial_removed_contract:/api/a"
+
+    let r3 = classify_case_invalidation("c_all_removed", false, false, [], [], [], ["/api/a"], [], [], [], [], [], [], ["/api/a"], [], [], [], [], [])
+    assert r3.status == "obsolete" && r3.reasons[0] == "removed_contract:/api/a"
+
+    let r4 = classify_case_invalidation("c_ctrl", false, false, [], [], ["btn-pay"], [], [], [], [], [], [], ["BTN-PAY"], [], [], [], [], [], [])
+    assert r4.status == "needs_repair" && r4.reasons[0] == "changed_control:btn-pay"
+
+    let r5 = classify_case_invalidation("c1", false, false, ["billing"], ["/billing"], [], [], [], [], [], [], [], [], [], [], [], [], [], [])
+    assert r5.status == "valid_for_replay" && r5.reasons.len() == 0
+
+    let (s1, ai1) = resolve_regression_strategy("direct_replay", "obsolete")
+    assert s1 == "skip_obsolete" && !ai1
+    let (s2, ai2) = resolve_regression_strategy("direct_replay", "needs_repair")
+    assert s2 == "ai_repair" && ai2
+    let (s3, ai3) = resolve_regression_strategy("direct_replay", "valid_for_replay")
+    assert s3 == "model_free_replay" && !ai3
+    assert regression_priority_weight("P0") == 0 && regression_priority_weight("P2") == 2 && regression_tier_rank("last_failed") == 1
+}

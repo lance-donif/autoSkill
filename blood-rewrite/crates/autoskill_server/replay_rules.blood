@@ -1,0 +1,486 @@
+namespace autoskill_server
+
+// Track 2 (replay/api.mts + replay/action-contract.mts) + Track 5 (case-outcome.mts + schedule-rules.mts):
+// - should_bypass_proxy, resolve_proxy_url
+// - summarize_flow_evidence + POST /api/evidence/summarize
+// - evaluate_case_outcome + POST /api/cases/evaluate-outcome
+// - describe_schedule_rule + next_due_interval
+
+fn parse_url_scheme_host_port(raw_url: str) -> (bool, str, str, str) {
+    let u = raw_url.trim()
+    let sep: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while (i + 2 < u.len()) {
+        if (u.byte(i) == 58 && u.byte(i + 1) == 47 && u.byte(i + 2) == 47) {
+            sep = i
+            found = true
+            break
+        }
+        i += 1
+    }
+    if (!found || sep == 0) {
+        return (false, "", "", "")
+    }
+    let scheme = ascii_lower(u[0..sep].clone())
+    let auth_start = sep + 3
+    let auth_end = auth_start
+    while (auth_end < u.len() && u.byte(auth_end) != 47 && u.byte(auth_end) != 63 && u.byte(auth_end) != 35) {
+        auth_end += 1
+    }
+    let auth = u[auth_start..auth_end].clone()
+    if (auth == "") {
+        return (false, "", "", "")
+    }
+    // strip optional userinfo@
+    let at_pos: u64 = 0
+    let has_at = false
+    let ai: u64 = 0
+    while (ai < auth.len()) {
+        if (auth.byte(ai) == 64) {
+            at_pos = ai
+            has_at = true
+        }
+        ai += 1
+    }
+    let hostport = if (has_at) { auth[(at_pos + 1)..auth.len()].clone() } else { auth }
+    let host = ""
+    let port = ""
+    if (hostport.starts_with("[")) {
+        let rb: u64 = 0
+        let has_rb = false
+        let bi: u64 = 1
+        while (bi < hostport.len()) {
+            if (hostport.byte(bi) == 93) {
+                rb = bi
+                has_rb = true
+                break
+            }
+            bi += 1
+        }
+        if (!has_rb) { return (false, "", "", "") }
+        host = ascii_lower(hostport[1..rb].clone())
+        if (rb + 1 < hostport.len() && hostport.byte(rb + 1) == 58) {
+            port = hostport[(rb + 2)..hostport.len()].clone()
+        }
+    } else {
+        let colon_cnt: u64 = 0
+        let last_colon: u64 = 0
+        let ci: u64 = 0
+        while (ci < hostport.len()) {
+            if (hostport.byte(ci) == 58) {
+                colon_cnt += 1
+                last_colon = ci
+            }
+            ci += 1
+        }
+        if (colon_cnt == 1) {
+            host = ascii_lower(hostport[0..last_colon].clone())
+            port = hostport[(last_colon + 1)..hostport.len()].clone()
+        } else {
+            host = ascii_lower(hostport)
+        }
+    }
+    // strip trailing dots
+    let he = host.len()
+    while (he > 0 && host.byte(he - 1) == 46) {
+        he -= 1
+    }
+    host = host[0..he].clone()
+    if (host == "") { return (false, "", "", "") }
+    if (port == "") {
+        if (scheme == "https") { port = "443" }
+        else if (scheme == "http") { port = "80" }
+    }
+    (true, scheme, host, port)
+}
+
+fn match_no_proxy_entry(raw_entry: str, target_scheme: str, target_host: str, target_port: str) -> bool {
+    let t = raw_entry.trim()
+    if (t == "") { return false }
+    if (t == "*") { return true }
+    let entry_scheme = ""
+    let rest = t
+    let i: u64 = 0
+    while (i + 2 < rest.len()) {
+        if (rest.byte(i) == 58 && rest.byte(i + 1) == 47 && rest.byte(i + 2) == 47) {
+            let sc = ascii_lower(rest[0..i].clone())
+            if (sc != "all") { entry_scheme = sc }
+            rest = rest[(i + 3)..rest.len()].clone()
+            break
+        }
+        i += 1
+    }
+    // strip path from first '/'
+    let sl: u64 = 0
+    while (sl < rest.len() && rest.byte(sl) != 47) {
+        sl += 1
+    }
+    rest = rest[0..sl].clone()
+    if (rest == "") { return false }
+
+    let entry_host = ""
+    let entry_port = ""
+    if (rest.starts_with("[")) {
+        let rb: u64 = 0
+        let has_rb = false
+        let bi: u64 = 1
+        while (bi < rest.len()) {
+            if (rest.byte(bi) == 93) {
+                rb = bi
+                has_rb = true
+                break
+            }
+            bi += 1
+        }
+        if (!has_rb) { return false }
+        entry_host = ascii_lower(rest[1..rb].clone())
+        if (rb + 1 < rest.len()) {
+            if (rest.byte(rb + 1) != 58) { return false }
+            entry_port = rest[(rb + 2)..rest.len()].clone()
+            if (!is_all_digits(entry_port)) { return false }
+        }
+    } else {
+        let colon_cnt: u64 = 0
+        let last_colon: u64 = 0
+        let ci: u64 = 0
+        while (ci < rest.len()) {
+            if (rest.byte(ci) == 58) {
+                colon_cnt += 1
+                last_colon = ci
+            }
+            ci += 1
+        }
+        if (colon_cnt == 1) {
+            let p_cand = rest[(last_colon + 1)..rest.len()].clone()
+            if (is_all_digits(p_cand)) {
+                entry_host = ascii_lower(rest[0..last_colon].clone())
+                entry_port = p_cand
+            } else {
+                entry_host = ascii_lower(rest)
+            }
+        } else {
+            entry_host = ascii_lower(rest)
+        }
+    }
+    let he = entry_host.len()
+    while (he > 0 && entry_host.byte(he - 1) == 46) {
+        he -= 1
+    }
+    entry_host = entry_host[0..he].clone()
+    if (entry_host == "") { return false }
+    if (entry_scheme != "" && entry_scheme != target_scheme) { return false }
+    if (entry_port != "" && entry_port != target_port) { return false }
+    if (entry_host.starts_with(".")) {
+        return target_host.ends_with(entry_host)
+    }
+    let dot_host = "."
+    dot_host.push(entry_host.clone())
+    target_host == entry_host || target_host.ends_with(dot_host)
+}
+
+pub fn should_bypass_proxy(target_url: str, no_proxy_raw: str) -> bool {
+    if (no_proxy_raw.trim() == "") { return false }
+    let (ok, scheme, host, port) = parse_url_scheme_host_port(target_url)
+    if (!ok) { return false }
+    let start: u64 = 0
+    let i: u64 = 0
+    while (i <= no_proxy_raw.len()) {
+        if (i == no_proxy_raw.len() || no_proxy_raw.byte(i) == 44) {
+            let part = no_proxy_raw[start..i].clone()
+            if (match_no_proxy_entry(part, scheme.clone(), host.clone(), port.clone())) {
+                return true
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn resolve_proxy_url(target_url: str, has_specific: bool, specific_val: str, all_proxy: str, no_proxy_raw: str) -> str {
+    let (ok, _, _, _) = parse_url_scheme_host_port(target_url.clone())
+    if (!ok) { return "" }
+    if (should_bypass_proxy(target_url, no_proxy_raw)) { return "" }
+    if (has_specific) {
+        if (specific_val != "") { return specific_val.clone() }
+        // explicit empty disables fallback to all_proxy
+        return ""
+    }
+    all_proxy.clone()
+}
+
+pub struct FlowEvidenceSummary {
+    pub actions_total: u64
+    pub actions_verified: u64
+    pub assertions_total: u64
+    pub assertions_passed: u64
+    pub evidence_complete: bool
+}
+
+pub fn summarize_flow_evidence(
+    actions_total: u64,
+    actions_verified: u64,
+    expect_assertions_total: u64,
+    expect_assertions_passed: u64,
+    explicit_assertions_total: u64,
+    explicit_assertions_passed: u64,
+    status: str,
+) -> FlowEvidenceSummary {
+    let assertions_total = explicit_assertions_total + expect_assertions_total
+    let assertions_passed = explicit_assertions_passed + expect_assertions_passed
+    let complete = status == "Pass"
+        && actions_verified == actions_total
+        && assertions_total > 0
+        && assertions_passed == assertions_total
+    FlowEvidenceSummary {
+        actions_total: actions_total
+        actions_verified: actions_verified
+        assertions_total: assertions_total
+        assertions_passed: assertions_passed
+        evidence_complete: complete
+    }
+}
+
+@derive(std.Json)
+struct EvidenceSummarizeReq {
+    actions_total: u64
+    actions_verified: u64
+    expect_assertions_total: u64
+    expect_assertions_passed: u64
+    explicit_assertions_total: u64
+    explicit_assertions_passed: u64
+    status: str
+}
+
+pub fn route_evidence_summarize(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<EvidenceSummarizeReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_evidence_json\"}")
+                state: clone_state(state)
+                dirty: false
+            }
+        }
+    }
+    let s = summarize_flow_evidence(
+        req.actions_total,
+        req.actions_verified,
+        req.expect_assertions_total,
+        req.expect_assertions_passed,
+        req.explicit_assertions_total,
+        req.explicit_assertions_passed,
+        req.status,
+    )
+    let at = s.actions_total
+    let av = s.actions_verified
+    let ast = s.assertions_total
+    let asp = s.assertions_passed
+    let ec = s.evidence_complete
+    RouteResult {
+        response: http_json_response(200, "OK", "{\"ok\":true,\"actions_total\":$at,\"actions_verified\":$av,\"assertions_total\":$ast,\"assertions_passed\":$asp,\"evidence_complete\":$ec,\"backend\":\"blood\"}")
+        state: clone_state(state)
+        dirty: false
+    }
+}
+
+// Track 5: case-outcome.mts::caseOutcome
+pub fn evaluate_case_outcome(
+    row_status: str,
+    row_duration_ms: u64,
+    detail_duration_ms: u64,
+    any_assertion_failed: bool,
+    any_attempt_failed: bool,
+    business_status: str,
+    performance_status: str,
+    quality_status: str,
+    target_started_known: bool,
+    target_started: bool,
+    steps_count: u64,
+    setup_count: u64,
+    has_req_or_resp: bool,
+    turns_count: u64,
+    assertions_count: u64,
+    reused: bool,
+    execution_only_pass: bool,
+    evidence_valid: bool,
+) -> str {
+    if (any_assertion_failed || any_attempt_failed || business_status == "Fail" || performance_status == "Fail" || quality_status == "Fail") {
+        return "fail"
+    }
+    let st = ascii_lower(row_status.trim())
+    if (st == "notrun" || st == "not_run" || st == "queued" || st == "pending") {
+        return "not_run"
+    }
+    if (st == "blocked" || st == "cancelled" || st == "canceled" || st == "skipped") {
+        if (target_started_known) {
+            return if (target_started) { "fail" } else { "not_run" }
+        }
+        let started = (steps_count > setup_count)
+            || has_req_or_resp
+            || turns_count > 0
+            || assertions_count > 0
+            || (setup_count == 0 && (detail_duration_ms > 0 || row_duration_ms > 0))
+        return if (started) { "fail" } else { "not_run" }
+    }
+    if (st == "pass" && evidence_valid && reused) {
+        return "pass"
+    }
+    if (st != "pass" || !evidence_valid || (business_status != "Pass" && !execution_only_pass)) {
+        return "fail"
+    }
+    "pass"
+}
+
+@derive(std.Json)
+struct CaseOutcomeReq {
+    row_status: str
+    row_duration_ms: u64
+    detail_duration_ms: u64
+    any_assertion_failed: bool
+    any_attempt_failed: bool
+    business_status: str
+    performance_status: str
+    quality_status: str
+    target_started_known: bool
+    target_started: bool
+    steps_count: u64
+    setup_count: u64
+    has_req_or_resp: bool
+    turns_count: u64
+    assertions_count: u64
+    reused: bool
+    execution_only_pass: bool
+    evidence_valid: bool
+}
+
+pub fn route_case_evaluate_outcome(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<CaseOutcomeReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_case_outcome_json\"}")
+                state: clone_state(state)
+                dirty: false
+            }
+        }
+    }
+    let outcome = evaluate_case_outcome(
+        req.row_status,
+        req.row_duration_ms,
+        req.detail_duration_ms,
+        req.any_assertion_failed,
+        req.any_attempt_failed,
+        req.business_status,
+        req.performance_status,
+        req.quality_status,
+        req.target_started_known,
+        req.target_started,
+        req.steps_count,
+        req.setup_count,
+        req.has_req_or_resp,
+        req.turns_count,
+        req.assertions_count,
+        req.reused,
+        req.execution_only_pass,
+        req.evidence_valid,
+    )
+    RouteResult {
+        response: http_json_response(200, "OK", "{\"ok\":true,\"outcome\":\"$outcome\",\"backend\":\"blood\"}")
+        state: clone_state(state)
+        dirty: false
+    }
+}
+
+// Track 5: schedule-rules.mts::describeRule & nextDue (interval)
+pub fn next_due_interval(minutes: i64, now_ms: i64, has_prev: bool, prev_ms: i64) -> i64 {
+    if (minutes < 1) { return -1 }
+    let step = minutes * 60000
+    let anchor = if (has_prev) { prev_ms } else { now_ms }
+    let diff = now_ms - anchor
+    let ticks = if (diff < 0) { 1 } else { (diff / step) + 1 }
+    let n = if (ticks < 1) { 1 } else { ticks }
+    anchor + n * step
+}
+
+pub fn describe_schedule_rule(kind: str, minutes: u64, time_str: str, days: Vec<u64>) -> str {
+    if (kind == "interval") {
+        return "每 $minutes 分钟"
+    }
+    if (kind == "daily") {
+        return "每天 $time_str"
+    }
+    if (kind != "weekly") {
+        return "仅一次"
+    }
+    // sort days ascending (small Vec <= 7)
+    let sorted: Vec<u64> = []
+    let i: u64 = 0
+    while (i < days.len()) {
+        sorted.push(days[i])
+        i += 1
+    }
+    let a: u64 = 0
+    while (a < sorted.len()) {
+        let b = a + 1
+        while (b < sorted.len()) {
+            if (sorted[b] < sorted[a]) {
+                let tmp = sorted[a]
+                sorted[a] = sorted[b]
+                sorted[b] = tmp
+            }
+            b += 1
+        }
+        a += 1
+    }
+    if (sorted.len() == 5 && sorted[0] == 0 && sorted[1] == 1 && sorted[2] == 2 && sorted[3] == 3 && sorted[4] == 4) {
+        return "每周工作日 $time_str"
+    }
+    let out = "每周 "
+    let k: u64 = 0
+    while (k < sorted.len()) {
+        if (k > 0) { out.push("、") }
+        let d = sorted[k]
+        if (d == 0) { out.push("周一") }
+        else if (d == 1) { out.push("周二") }
+        else if (d == 2) { out.push("周三") }
+        else if (d == 3) { out.push("周四") }
+        else if (d == 4) { out.push("周五") }
+        else if (d == 5) { out.push("周六") }
+        else { out.push("周日") }
+        k += 1
+    }
+    out.push(" ")
+    out.push(time_str)
+    out
+}
+
+test "R69 replay proxy, flow evidence, case outcome, and schedule rules" {
+    assert should_bypass_proxy("https://api.example.com/v1", "example.com")
+    assert !should_bypass_proxy("https://example.com/", ".example.com")
+    assert !should_bypass_proxy("https://example.com:8443/", "https://example.com:443")
+    assert !should_bypass_proxy("https://internal.local/", "")
+    assert resolve_proxy_url("https://a.com", true, "", "socks5://127.0.0.1:1080", "") == ""
+    assert resolve_proxy_url("http://a.com", false, "", "socks5://127.0.0.1:1080", "") == "socks5://127.0.0.1:1080"
+    assert resolve_proxy_url("https://localhost/", true, "http://p1:8080", "", "localhost") == ""
+
+    let e1 = summarize_flow_evidence(1, 1, 1, 1, 0, 0, "Pass")
+    assert e1.evidence_complete && e1.assertions_total == 1
+    let e2 = summarize_flow_evidence(1, 1, 0, 0, 0, 0, "Pass")
+    assert !e2.evidence_complete
+    let e3 = summarize_flow_evidence(1, 0, 1, 0, 1, 1, "Pass")
+    assert !e3.evidence_complete && e3.assertions_total == 2 && e3.assertions_passed == 1
+
+    assert evaluate_case_outcome("pass", 0, 0, true, false, "Pass", "", "", false, false, 0, 0, false, 0, 1, false, false, true) == "fail"
+    assert evaluate_case_outcome("queued", 0, 0, false, false, "", "", "", false, false, 0, 0, false, 0, 0, false, false, false) == "not_run"
+    assert evaluate_case_outcome("blocked", 0, 0, false, false, "", "", "", false, false, 2, 1, false, 0, 0, false, false, true) == "fail"
+    assert evaluate_case_outcome("cancelled", 0, 0, false, false, "", "", "", false, false, 0, 0, false, 0, 0, false, false, true) == "not_run"
+    assert evaluate_case_outcome("pass", 0, 0, false, false, "", "", "", false, false, 0, 0, false, 0, 0, true, false, true) == "pass"
+    assert evaluate_case_outcome("pass", 0, 0, false, false, "", "", "", false, false, 0, 0, false, 0, 0, false, true, true) == "pass"
+    assert evaluate_case_outcome("pass", 0, 0, false, false, "Pass", "", "", false, false, 0, 0, false, 0, 0, false, false, false) == "fail"
+
+    assert next_due_interval(15, 1000000, true, 1000000) == 1900000
+    assert next_due_interval(10, 1500000, true, 0) == 1800000
+    assert next_due_interval(0, 1000, false, 0) == -1
+    assert describe_schedule_rule("weekly", 0, "09:30", [4, 2, 0, 1, 3]) == "每周工作日 09:30"
+    assert describe_schedule_rule("weekly", 0, "10:00", [0, 6]) == "每周 周一、周日 10:00"
+}

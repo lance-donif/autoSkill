@@ -1,0 +1,334 @@
+namespace autoskill_server
+
+// Track 1 (recorder/traffic.mts + recorder/har.mts):
+// - business-traffic-v2 protocol & category classifier
+// - har.mts correlatable & stableFields leaf classifiers
+
+fn traffic_url_scheme(raw_url: str) -> str {
+    let u = ascii_lower(raw_url.trim())
+    let i: u64 = 0
+    while (i < u.len()) {
+        if (u.byte(i) == 58) { // ':'
+            return u[0..i].clone()
+        }
+        i += 1
+    }
+    ""
+}
+
+fn traffic_url_host_and_path(raw_url: str) -> (str, str) {
+    let u = raw_url.trim()
+    let scheme_end: u64 = 0
+    let found_sep = false
+    let i: u64 = 0
+    while (i + 2 < u.len()) {
+        if (u.byte(i) == 58 && u.byte(i + 1) == 47 && u.byte(i + 2) == 47) {
+            scheme_end = i + 3
+            found_sep = true
+            break
+        }
+        i += 1
+    }
+    if (!found_sep) {
+        return ("", u.clone())
+    }
+    let j = scheme_end
+    while (j < u.len() && u.byte(j) != 47 && u.byte(j) != 63 && u.byte(j) != 35) {
+        j += 1
+    }
+    let host = ascii_lower(u[scheme_end..j].clone())
+    let k = j
+    while (k < u.len() && u.byte(k) != 63 && u.byte(k) != 35) {
+        k += 1
+    }
+    let path = if (j < k) { u[j..k].clone() } else { "/" }
+    (host, path)
+}
+
+fn traffic_strip_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while (end > 1 && path.byte(end - 1) == 47) {
+        end -= 1
+    }
+    path[0..end].clone()
+}
+
+fn is_auth_path(pathname: str) -> bool {
+    let p = ascii_lower(pathname)
+    p.contains("/login")
+        || p.contains("/signin")
+        || p.contains("/sign-in")
+        || p.contains("/logout")
+        || p.contains("/auth")
+        || p.contains("/oauth")
+        || p.contains("/sso")
+        || p.contains("/session")
+        || p.contains("/token")
+}
+
+pub fn classify_traffic_protocol(url: str, resource_type: str, upgrade_hdr: str, content_type: str, has_ws_msgs: bool) -> str {
+    let scheme = traffic_url_scheme(url)
+    let rt = ascii_lower(resource_type.trim())
+    let up = ascii_lower(upgrade_hdr.trim())
+    let ct = ascii_lower(content_type.trim())
+    if (scheme == "ws" || scheme == "wss" || rt == "websocket" || up == "websocket" || has_ws_msgs) {
+        return "websocket"
+    }
+    if (ct.contains("text/event-stream")) {
+        return "sse"
+    }
+    "http"
+}
+
+pub fn classify_traffic_category(
+    url: str,
+    method: str,
+    resource_type: str,
+    status: u64,
+    mime: str,
+    x_requested_with: str,
+    acrm: str,
+    sec_fetch_dest: str,
+    upgrade_hdr: str,
+    content_disp: str,
+    content_length: str,
+    has_set_cookie: bool,
+    body_is_sourcemap: bool,
+) -> str {
+    let scheme = traffic_url_scheme(url)
+    let rt = ascii_lower(resource_type.trim())
+    let m = ascii_lower(method.trim())
+    let mi = ascii_lower(mime.trim())
+    let sfd = ascii_lower(sec_fetch_dest.trim())
+    let up = ascii_lower(upgrade_hdr.trim())
+    let cd = ascii_lower(content_disp.trim())
+    let xrw = ascii_lower(x_requested_with.trim())
+
+    // 1. transportCategory
+    if (scheme == "ws" || scheme == "wss" || rt == "websocket") {
+        return "business"
+    }
+    if (scheme != "http" && scheme != "https") {
+        return "non_http"
+    }
+    if (rt == "preflight" || (m == "options" && acrm.trim() != "")) {
+        return "cors_preflight"
+    }
+    let (host, raw_path) = traffic_url_host_and_path(url)
+    let path = traffic_strip_trailing_slashes(ascii_lower(raw_path))
+    if (path == "/cdn-cgi/rum" || path == "/g/collect" || path == "/j/collect" || path == "/pagead/ping") {
+        return "telemetry"
+    }
+    if (path == "/collect" && (host == "analytics" || host == "telemetry" || host.starts_with("analytics.") || host.starts_with("telemetry.") || host.contains(".analytics.") || host.contains(".telemetry."))) {
+        return "telemetry"
+    }
+    if (rt == "ping" || rt == "beacon") {
+        return "unclassified_beacon"
+    }
+
+    // 2. BUSINESS_TYPES or XHR
+    if (rt == "xhr" || rt == "fetch" || rt == "eventsource" || rt == "websocket" || xrw == "xmlhttprequest") {
+        return "business"
+    }
+    // 3. Upgrade websocket
+    if (up == "websocket") {
+        return "business"
+    }
+    // 4. RESOURCE_TYPES or RESOURCE_DESTINATIONS
+    if (rt == "script" || rt == "stylesheet" || rt == "image" || rt == "font" || rt == "media" || rt == "manifest" || rt == "texttrack" || rt == "prefetch" || rt == "signedexchange") {
+        return "page_resource"
+    }
+    if (sfd == "script" || sfd == "style" || sfd == "image" || sfd == "font" || sfd == "audio" || sfd == "video" || sfd == "track" || sfd == "manifest" || sfd == "audioworklet" || sfd == "paintworklet" || sfd == "xslt") {
+        return "page_resource"
+    }
+    // 5. SSE or attachment
+    if (mi.contains("text/event-stream") || cd.contains("attachment")) {
+        return "business"
+    }
+    // 6. Document / iframe
+    if (rt == "document" || rt == "iframe" || sfd == "document" || sfd == "iframe" || sfd == "frame") {
+        if (m != "get" && m != "head" && m != "options") {
+            return if (is_auth_path(path)) { "authentication" } else { "business" }
+        }
+        if (status == 401 || status == 407 || (is_auth_path(path) && has_set_cookie)) {
+            return "authentication"
+        }
+        if (m == "HEAD" || m == "options" || status == 204 || (status >= 300 && status < 400)) {
+            return "page_navigation"
+        }
+        if (mi == "image/svg+xml" || mi == "application/pdf" || mi == "application/xml" || mi == "text/xml") {
+            return "page_resource"
+        }
+        let zero_len = content_length.trim() == "0"
+        let non_html = mi != "" && !mi.starts_with("text/html") && !mi.starts_with("application/xhtml+xml") && !mi.starts_with("text/plain")
+        if (status >= 400 || zero_len || non_html) {
+            return "navigation_anomaly"
+        }
+        return "page_navigation"
+    }
+    // 7. GET 204/3xx with empty mime
+    if (m == "get" && (status == 204 || (status >= 300 && status < 400)) && mi == "") {
+        return "page_navigation"
+    }
+    // 8. Non-GET
+    if (m != "get") {
+        return "business"
+    }
+    // 9. favicon
+    if (path == "/favicon.ico") {
+        return "page_resource"
+    }
+    // 10. Static MIME
+    if (mi.starts_with("image/") || mi.starts_with("font/") || mi.starts_with("audio/") || mi.starts_with("video/")
+        || mi == "text/css" || mi == "text/javascript" || mi == "application/javascript"
+        || mi == "application/x-javascript" || mi == "application/wasm"
+        || mi == "application/font-woff" || mi == "application/vnd.ms-fontobject"
+        || mi == "application/manifest+json") {
+        return "page_resource"
+    }
+    // 11. HTML
+    if (mi.starts_with("text/html") || mi.starts_with("application/xhtml+xml")) {
+        return "page_navigation"
+    }
+    // 12. Source map
+    if (path.ends_with(".map") && body_is_sourcemap) {
+        return "page_resource"
+    }
+    // 13. Fallback
+    "business"
+}
+
+fn is_all_digits(s: str) -> bool {
+    if (s.len() == 0) { return false }
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b < 48 || b > 57) { return false }
+        i += 1
+    }
+    true
+}
+
+fn traffic_parse_u64(s: str) -> u64 {
+    if (!is_all_digits(s)) { return 0 }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while (i < s.len()) {
+        acc = acc * 10 + (s.byte(i) - 48).to_u64()
+        i += 1
+    }
+    acc
+}
+
+// har.mts::correlatable leaf predicate
+// val_kind: "string" | "int" | "bool"
+pub fn is_correlatable_leaf(key: str, val_kind: str, str_val: str, int_val: i64) -> bool {
+    if (val_kind == "bool") { return false }
+    if (val_kind == "string") {
+        if (str_val.len() >= 16) { return true }
+        if (is_id_key(key) && str_val.len() >= 4) { return true }
+        if (is_strict_id_key(key) && is_all_digits(str_val) && traffic_parse_u64(str_val) >= 1) { return true }
+        return false
+    }
+    if (val_kind == "int") {
+        if (is_id_key(key) && int_val >= 1000) { return true }
+        if (is_strict_id_key(key) && int_val >= 1) { return true }
+        return false
+    }
+    false
+}
+
+// har.mts::stableFields leaf predicate
+// val_kind: "string" | "int" | "bool"
+pub fn is_stable_field_leaf(ptr: str, key: str, val_kind: str, str_val: str, is_echoed: bool) -> bool {
+    if (ptr.contains("/0")) { return false }
+    if (is_sensitive_key(key)) { return false }
+    if (val_kind == "string" && str_val.len() > 80) { return false }
+    let is_echo = val_kind == "string" && is_echoed && str_val.len() >= 2
+    let kl = ascii_lower(key.trim())
+    let is_enum = is_enum_key(key) && (val_kind == "bool" || val_kind == "string" || kl == "code" || kl == "errno" || kl == "status")
+    is_echo || is_enum
+}
+
+@derive(std.Json)
+struct TrafficClassifyReq {
+    url: str
+    method: str
+    resource_type: str
+    status: u64
+    mime: str
+    x_requested_with: str
+    acrm: str
+    sec_fetch_dest: str
+    upgrade_hdr: str
+    content_disp: str
+    content_length: str
+    has_set_cookie: bool
+    has_ws_msgs: bool
+    body_is_sourcemap: bool
+}
+
+pub fn route_traffic_classify(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<TrafficClassifyReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_traffic_json\"}")
+                state: clone_state(state)
+                dirty: false
+            }
+        }
+    }
+    let proto = classify_traffic_protocol(req.url.clone(), req.resource_type.clone(), req.upgrade_hdr.clone(), req.mime.clone(), req.has_ws_msgs)
+    let cat = classify_traffic_category(
+        req.url,
+        req.method,
+        req.resource_type,
+        req.status,
+        req.mime,
+        req.x_requested_with,
+        req.acrm,
+        req.sec_fetch_dest,
+        req.upgrade_hdr,
+        req.content_disp,
+        req.content_length,
+        req.has_set_cookie,
+        req.body_is_sourcemap,
+    )
+    let selected = cat == "business" || cat == "authentication" || cat == "navigation_anomaly"
+    let ep = json_escape(proto)
+    let ec = json_escape(cat)
+    RouteResult {
+        response: http_json_response(200, "OK", "{\"ok\":true,\"policy\":\"business-traffic-v2\",\"protocol\":\"$ep\",\"category\":\"$ec\",\"selected\":$selected,\"backend\":\"blood\"}")
+        state: clone_state(state)
+        dirty: false
+    }
+}
+
+test "R69 traffic.mts business-traffic-v2 and har.mts correlatable/stableFields" {
+    assert classify_traffic_protocol("wss://app.test/ws", "websocket", "", "", false) == "websocket"
+    assert classify_traffic_category("wss://app.test/ws", "GET", "websocket", 101, "", "", "", "", "", "", "", false, false) == "business"
+    assert classify_traffic_category("data:text/plain,hi", "GET", "", 200, "", "", "", "", "", "", "", false, false) == "non_http"
+    assert classify_traffic_category("https://app.test/api", "OPTIONS", "", 204, "", "", "POST", "", "", "", "", false, false) == "cors_preflight"
+    assert classify_traffic_category("https://app.test/cdn-cgi/rum", "POST", "", 204, "", "", "", "", "", "", "", false, false) == "telemetry"
+    assert classify_traffic_category("https://app.test/api/orders", "GET", "", 200, "application/json", "XMLHttpRequest", "", "", "", "", "", false, false) == "business"
+    assert classify_traffic_category("https://app.test/account", "GET", "document", 401, "text/html", "", "", "", "", "", "", false, false) == "authentication"
+    assert classify_traffic_category("https://app.test/page", "GET", "document", 200, "text/html", "", "", "", "", "", "0", false, false) == "navigation_anomaly"
+    assert classify_traffic_category("https://app.test/app.js.map", "GET", "", 200, "application/json", "", "", "", "", "", "", false, true) == "page_resource"
+    assert classify_traffic_protocol("https://app.test/events", "", "", "text/event-stream", false) == "sse"
+
+    // har.mts correlatable vectors
+    assert !is_correlatable_leaf("ok", "bool", "", 0)
+    assert is_correlatable_leaf("user_id", "int", "", 1)
+    assert is_correlatable_leaf("itemId", "string", "42", 0)
+    assert !is_correlatable_leaf("order_no", "int", "", 999)
+    assert is_correlatable_leaf("invoice_no", "int", "", 1000)
+    assert is_correlatable_leaf("code", "string", "ABCD", 0)
+    assert !is_correlatable_leaf("shortCode", "string", "AB", 0)
+    assert is_correlatable_leaf("opaque", "string", "1234567890abcdef", 0)
+
+    // har.mts stableFields vectors
+    assert is_stable_field_leaf("/code", "code", "int", "", false)
+    assert is_stable_field_leaf("/user", "user", "string", "alice", true)
+    assert !is_stable_field_leaf("/auth_token", "auth_token", "string", "secret", true)
+    assert !is_stable_field_leaf("/items/0/status", "status", "string", "ok", false)
+}
