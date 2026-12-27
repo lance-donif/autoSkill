@@ -41,40 +41,6 @@ process.stdout.write('autoskill:verified');
     .Some(script)
 }
 
-priv fn replay_env() -> Vec<str> needs { std.sys.Env } {
-    let env: Vec<str> = []
-    for key in ["PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
-                "LOCALAPPDATA", "APPDATA", "TMP", "TEMP", "TMPDIR", "LANG", "LC_ALL",
-                "PLAYWRIGHT_BROWSERS_PATH", "AUTOSKILL_BROWSER_PATH"] {
-        if std.sys.Env.var_non_empty(key) is .Some(v) { env.push("$key=$v") }
-    }
-    env
-}
-
-// Stdin keeps values out of process listings and avoids Windows command-line limits.
-priv fn run_recorded_script(source: str) -> str needs { std.sys.Env, std.sys.Process } {
-    let cmd = std.sys.command("node")
-    cmd.args = ["--input-type=module", "-"]
-    cmd.env = .Some(replay_env())
-    cmd.timeout_ns = 120_000_000_000
-    let child = std.sys.spawn_stdin(cmd) ?? return "node_spawn_failed"
-    child.write_all(source) catch {
-        std.sys.IoError { .. } => {
-            std.sys.PipeChild.abort(move child)
-            return "replay_input_failed"
-        }
-    }
-    let out = std.sys.PipeChild.close(move child) ?? return "replay_process_error"
-    if out.timed_out { return "replay_timeout" }
-    if out.status is .Code { code } && code == 0 && out.stdout == "autoskill:verified" { return "" }
-    if out.stderr.contains("assert_text failed:") { return "assert_text_failed" }
-    if out.stderr.contains("assert_visible failed:") { return "assert_visible_failed" }
-    if out.stderr.contains("ERR_MODULE_NOT_FOUND") { return "playwright_core_not_found" }
-    if out.stderr.contains("browserType.launch") { return "browser_launch_failed" }
-    if out.stderr.contains("TimeoutError") { return "replay_timeout" }
-    "replay_failed"
-}
-
 priv fn replay_case(args: Vec<str>) -> ServiceReply needs { std.sys.Env, std.sys.Process, http.Client } {
     if args.len() != 4 || !autoskill_core.is_valid_session_id(args[1]) ||
         !autoskill_core.is_valid_session_id(args[2]) || !autoskill_core.is_valid_session_id(args[3]) {
@@ -99,7 +65,8 @@ priv fn replay_case(args: Vec<str>) -> ServiceReply needs { std.sys.Env, std.sys
         if start.code != 0 { return start }
         let ack = std.json.decode<RunAck>(start.body) ?? return local_error(3, "invalid_start_response")
         if !ack.ok || ack.status != "running" { return local_error(3, "start_not_confirmed") }
-        let reason = run_recorded_script(source)
+        let (error, output) = browser_process(source)
+        let reason = if error != "" { error } else if output != "autoskill:verified" { "missing_replay_receipt" } else { "" }
         let status = if reason == "" { "passed" } else { "failed" }
         let saved = call_service(http.ClientRequest.post("$base/runs/finish").with_json(autoskill_server.FinishRunReq {
             id: args[3].clone(), pid: std.sys.Process.pid().to_u64(), fencing_epoch: 0, status: status.clone(), reason: reason.clone()

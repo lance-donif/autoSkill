@@ -1,0 +1,98 @@
+namespace autoskill_server
+
+@derive(std.Json)
+pub struct InventoryPage {
+    pub page_id: str
+    pub url: str
+    pub title: str
+}
+
+@derive(std.Json)
+pub struct InventorySnapshot {
+    pub page: InventoryPage
+    pub controls: Vec<InvControlInput>
+}
+
+@derive(std.Json)
+pub struct InventoryEntry {
+    pub project_id: str
+    pub snapshot: InventorySnapshot
+}
+
+priv fn drop_project_inventory(mut st: PersistedState, project_id: str) {
+    let i = st.inventory.len()
+    while i > 0 {
+        i -= 1
+        if st.inventory[i].project_id == project_id {
+            let _ = st.inventory.remove(i) ?? return
+        }
+    }
+}
+
+pub fn route_project_inventory(state: PersistedState, pid: str) -> RouteResult {
+    if !autoskill_core.is_valid_session_id(pid) { return project_error(state, 400, "invalid_project_id") }
+    if !has_project_id(state.projects, pid) { return project_error(state, 404, "project_not_found") }
+    let pages: Vec<InventoryPage> = []
+    let controls: Vec<InvControlInput> = []
+    for item in state.inventory {
+        if item.project_id != pid { continue }
+        pages.push(item.snapshot.page.clone())
+        for control in item.snapshot.controls { controls.push(control.clone()) }
+    }
+    let np = pages.len()
+    let nc = controls.len()
+    let page_json = std.json.encode(pages)
+    let control_json = std.json.encode(controls)
+    RouteResult {
+        response: http_json_response(200, "OK", "{\"ok\":true,\"project_id\":\"$pid\",\"pages\":$page_json,\"controls\":$control_json,\"total_pages\":$np,\"total_controls\":$nc,\"backend\":\"blood\"}")
+        state: state.clone()
+        dirty: false
+    }
+}
+
+priv fn inventory_control_id(page_id: str, c: InvControlInput) -> str {
+    let parts: Vec<str> = [page_id.clone(), std.json.encode(c.frame_path), std.json.encode(c.shadow_path), c.selector.clone()]
+    let digest = sha256_hex_str(std.json.encode(parts))
+    "ctrl_${digest[0..24]}"
+}
+
+priv fn put_inventory_page(state: PersistedState, pid: str, body: str) -> RouteResult {
+    if !autoskill_core.is_valid_session_id(pid) { return project_error(state, 400, "invalid_project_id") }
+    if !has_project_id(state.projects, pid) { return project_error(state, 404, "project_not_found") }
+    let data = std.json.decode<InventorySnapshot>(body) ?? return project_error(state, 400, "invalid_inventory_json")
+    let page_id = data.page.page_id.clone()
+    let url = data.page.url
+    if !autoskill_core.is_valid_session_id(page_id) || !(url.starts_with("http://") || url.starts_with("https://")) ||
+       url.contains("@") || url.contains("?") || url.contains("#") || url_origin_path(url) == "" {
+        return project_error(state, 400, "invalid_inventory_page")
+    }
+    for c in mut data.controls {
+        if c.selector.trim_view() == "" || (c.page_id != "" && c.page_id != page_id) {
+            return project_error(state, 400, "invalid_inventory_control")
+        }
+        c.page_id = page_id.clone()
+        if c.control_id == "" { c.control_id = inventory_control_id(page_id, c) }
+        if !autoskill_core.is_valid_session_id(c.control_id) { return project_error(state, 400, "invalid_control_id") }
+        if c.constraints_json != "" {
+            let _ = std.json.decode<EpControlInput>(c.constraints_json) ?? return project_error(state, 400, "invalid_constraints")
+        }
+    }
+    let dedup = it_deduplicate_controls(InvControlsDedupReq { incoming: data.controls })
+    let snapshot = InventorySnapshot { page: data.page, controls: dedup.controls }
+    let i = state.inventory.find_index({ item => item.project_id == pid && item.snapshot.page.page_id == page_id })
+    let next = state.clone()
+    let changed = true
+    if i is .Some(idx) {
+        changed = std.json.encode(state.inventory[idx].snapshot) != std.json.encode(snapshot)
+        next.inventory[idx].snapshot = snapshot
+    } else {
+        next.inventory.push(InventoryEntry { project_id: pid.clone(), snapshot: snapshot })
+    }
+    let count = dedup.output_count
+    let merged = dedup.merged_count
+    RouteResult {
+        response: http_json_response(200, "OK", "{\"ok\":true,\"project_id\":\"$pid\",\"page_id\":\"$page_id\",\"total_controls\":$count,\"merged\":$merged,\"changed\":$changed}")
+        state: next
+        dirty: changed
+    }
+}

@@ -1,0 +1,108 @@
+namespace autoskill_bin
+
+// Keep the input URL in stdin. Never persist the query, fragment, or field values.
+priv fn inventory_source(url: str, page_id: str) -> str {
+    let code = "import {chromium} from 'playwright-core';\nconst target=${std.json.encode(url)}, page_id=${std.json.encode(page_id)};\n"
+    code.push(r##"
+const browser = await chromium.launch({
+  headless: true, executablePath: process.env.AUTOSKILL_BROWSER_PATH || undefined
+});
+try {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(15000);
+  const response = await page.goto(target);
+  if (!response || !response.ok()) throw new Error('inventory_navigation_failed');
+  const dest = new URL(page.url());
+  const controls = [];
+  for (const frame of page.frames()) {
+    const path = [];
+    for (let f = frame; f.parentFrame(); f = f.parentFrame()) {
+      path.unshift(String(f.parentFrame().childFrames().indexOf(f)));
+    }
+    const found = await frame.evaluate(frame_path => {
+      const results = [];
+      const clean = text => String(text || '').trim().replace(/\s+/g, ' ').slice(0, 256);
+      function selector(el) {
+        const parts = [];
+        for (let node = el; node; node = node.parentElement) {
+          if (node.id && node.getRootNode().querySelectorAll('#' + CSS.escape(node.id)).length === 1) {
+            parts.unshift('#' + CSS.escape(node.id));
+            break;
+          }
+          let n = 1;
+          for (let sib = node.previousElementSibling; sib; sib = sib.previousElementSibling) {
+            if (sib.localName === node.localName) n++;
+          }
+          parts.unshift(CSS.escape(node.localName) + ':nth-of-type(' + n + ')');
+        }
+        return parts.join(' > ');
+      }
+      function collect(root, shadow_path) {
+        for (const el of root.querySelectorAll('*')) {
+          if (el.shadowRoot) collect(el.shadowRoot, [...shadow_path, selector(el)]);
+          if (!el.matches('a[href],button,input,select,textarea,summary,[contenteditable=true],[role=button],[role=link],[role=textbox],[role=combobox],[role=checkbox],[role=radio],[role=slider],[role=tab],[role=switch]')) continue;
+          const tag = el.localName;
+          if (tag === 'input' && el.type === 'hidden') continue;
+          const input_type = tag === 'input' ? el.type : '';
+          const role = el.getAttribute('role') || '';
+          const label = clean(el.getAttribute('aria-label') || el.labels?.[0]?.innerText ||
+            el.getAttribute('placeholder') || (el.matches('button,a,summary') && el.innerText) || el.name || el.id);
+          const spec = {
+            label, tag, input_type, role, required: el.matches(':required,[aria-required=true]'),
+            disabled: el.matches(':disabled,[aria-disabled=true]'), readonly: !!el.readOnly,
+            accept: el.accept || '', pattern: el.pattern || '',
+            options: tag === 'select' ? Array.from(el.options, option => clean(option.text)) : []
+          };
+          for (const key of ['min','max','step']) {
+            if (input_type === 'date' && key !== 'step' && el[key]) spec[key + '_date'] = el[key];
+            else if (el[key] && Number.isFinite(Number(el[key]))) {
+              spec['has_' + key] = true;
+              spec[key] = Number(el[key]);
+            }
+          }
+          for (const key of ['min','max']) {
+            const length = el[key + 'Length'];
+            if (length >= 0) {
+              spec['has_' + key + '_length'] = true;
+              spec[key + '_length'] = length;
+            }
+          }
+          results.push({tag, role, input_type, control_kind: role || input_type || tag, label,
+            field: el.name || '', selector: selector(el), frame_path, shadow_path,
+            source: 'browser', constraints_json: JSON.stringify(spec)});
+        }
+      }
+      collect(document, []);
+      return results;
+    }, path);
+    controls.push(...found);
+  }
+  const snapshot = {page: {page_id, url: dest.origin + dest.pathname, title: await page.title()}, controls};
+  process.stdout.write(JSON.stringify(snapshot));
+} finally {
+  await browser.close();
+}
+"##)
+    code
+}
+
+priv fn inventory_cli(args: Vec<str>) -> ServiceReply needs { std.sys.Env, std.sys.Process, http.Client } {
+    if args.len() < 3 || !autoskill_core.is_valid_session_id(args[2]) {
+        return local_error(2, "usage: autoskill-blood inventory list <project> | inventory scan <project> <page_id> <url>")
+    }
+    let .Some(port) = service_port() else { return local_error(2, "invalid_autoskill_port") }
+    let uri = "http://127.0.0.1:$port/api/projects/${args[2]}/inventory"
+    if args[1] == "list" && args.len() == 3 { return call_service(http.ClientRequest.get(uri)) }
+    if args[1] != "scan" || args.len() != 5 || !autoskill_core.is_valid_session_id(args[3]) {
+        return local_error(2, "invalid_inventory_arguments")
+    }
+    let _ = http.parse_url(args[4]) ?? return local_error(2, "invalid_inventory_url")
+    let current = call_service(http.ClientRequest.get(uri))
+    if current.code != 0 { return current }
+    let source = inventory_source(args[4], args[3])
+    let (error, output) = browser_process(source)
+    if error != "" { return local_error(1, error) }
+    let data = std.json.decode<autoskill_server.InventorySnapshot>(output) ?? return local_error(1, "invalid_inventory_output")
+    if data.page.page_id != args[3] { return local_error(1, "wrong_inventory_page") }
+    call_service(http.ClientRequest.put(uri).with_json(data))
+}

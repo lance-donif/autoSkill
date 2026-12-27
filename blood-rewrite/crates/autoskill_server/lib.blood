@@ -285,6 +285,7 @@ pub struct PersistedState {
     pub settings: SettingsItem = SettingsItem { theme: "system", browser: "chromium", loopback_only: true, default_timeout_ms: 30000, runner: "blood" }
     pub secrets: Vec<SecretMetaItem> = []
     pub folders: Vec<FolderItem> = []
+    pub inventory: Vec<InventoryEntry> = []
 }
 
 @derive(std.Json)
@@ -1436,17 +1437,8 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
                 dirty: false,
             }
         }
-        let next = PersistedState {
-            projects: cur.projects,
-            cases: cur.cases,
-            runs: cur.runs,
-            deliveries: cur.deliveries,
-            knowledge: cur.knowledge,
-            recordings: cur.recordings,
-            tasks: cur.tasks,
-            settings: cur.settings,
-            secrets: cur.secrets,
-        }
+        let next = cur
+        drop_project_inventory(mut next, parsed.id)
         let n = next.projects.len()
         return RouteResult {
             response: http_json_response(200, "OK", "{\"ok\":true,\"deleted\":\"${parsed.id}\",\"total\":$n,\"backend\":\"blood\"}"),
@@ -1679,16 +1671,13 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         let i: u64 = 0
         while (i < cur.cases.len()) {
             if (cur.cases[i].id == parsed.id) { removed = true } else {
-                kept.push(CaseItem {
-                    id: cur.cases[i].id.clone(), project_id: cur.cases[i].project_id.clone(),
-                    title: cur.cases[i].title.clone(), kind: cur.cases[i].kind.clone(),
-                    oracle_status: cur.cases[i].oracle_status, json_checks: cur.cases[i].json_checks, side_effects: cur.cases[i].side_effects,
-                })
+                kept.push(cur.cases[i].clone())
             }
             i += 1
         }
         if (!removed) { return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"case_not_found\"}"), state: clone_state(state), dirty: false } }
-        let next = PersistedState { projects: cur.projects, cases: kept, runs: cur.runs, deliveries: cur.deliveries, knowledge: cur.knowledge, recordings: cur.recordings, tasks: cur.tasks, settings: cur.settings, secrets: cur.secrets, folders: cur.folders }
+        let next = cur
+        next.cases = kept
         let n = next.cases.len()
         return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"deleted\":\"${parsed.id}\",\"total\":$n,\"backend\":\"blood\"}"), state: next, dirty: true }
     }
@@ -1709,7 +1698,8 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
             i += 1
         }
         if (!removed) { return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"run_not_found\"}"), state: clone_state(state), dirty: false } }
-        let next = PersistedState { projects: cur.projects, cases: cur.cases, runs: kept, deliveries: cur.deliveries, knowledge: cur.knowledge, recordings: cur.recordings, tasks: cur.tasks, settings: cur.settings, secrets: cur.secrets, folders: cur.folders }
+        let next = cur
+        next.runs = kept
         let n = next.runs.len()
         return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"deleted\":\"${parsed.id}\",\"total\":$n,\"backend\":\"blood\"}"), state: next, dirty: true }
     }
@@ -1781,7 +1771,8 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
             i += 1
         }
         if (!removed) { return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"knowledge_not_found\"}"), state: clone_state(state), dirty: false } }
-        let next = PersistedState { projects: cur.projects, cases: cur.cases, runs: cur.runs, deliveries: cur.deliveries, knowledge: kept, recordings: cur.recordings, tasks: cur.tasks, settings: cur.settings, secrets: cur.secrets, folders: cur.folders }
+        let next = cur
+        next.knowledge = kept
         let n = next.knowledge.len()
         return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"deleted\":\"${parsed.id}\",\"total\":$n,\"backend\":\"blood\"}"), state: next, dirty: true }
     }
@@ -2714,6 +2705,10 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     if (req.method == "POST" && req.path == "/api/har/analyze") {
         return route_har_analyze(state, req.body)
     }
+    if req.method == "PUT" {
+        let pid = extract_project_subpath(req.path, "/inventory")
+        if pid != "" { return put_inventory_page(state, pid, req.body) }
+    }
     if (req.method == "GET") {
         let inv_pid = extract_project_subpath(req.path, "/inventory")
         if (inv_pid != "") {
@@ -2833,18 +2828,8 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
                 if (!found) {
                     return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"folder_not_found\"}"), state: clone_state(state), dirty: false }
                 }
-                let next = PersistedState {
-                    projects: cur.projects,
-                    cases: cur.cases,
-                    runs: cur.runs,
-                    deliveries: cur.deliveries,
-                    knowledge: cur.knowledge,
-                    recordings: cur.recordings,
-                    tasks: cur.tasks,
-                    settings: cur.settings,
-                    secrets: cur.secrets,
-                    folders: kept,
-                }
+                let next = cur
+                next.folders = kept
                 return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"deleted\":\"$fid\"}"), state: next, dirty: true }
             }
         }
@@ -2909,7 +2894,8 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         if (!removed) {
             return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"task_not_found\"}"), state: clone_state(state), dirty: false }
         }
-        let next = PersistedState { projects: cur.projects, cases: cur.cases, runs: cur.runs, deliveries: cur.deliveries, knowledge: cur.knowledge, recordings: cur.recordings, tasks: kept, settings: cur.settings, secrets: cur.secrets, folders: cur.folders }
+        let next = cur
+        next.tasks = kept
         return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"deleted\":true,\"backend\":\"blood\"}"), state: next, dirty: true }
     }
     if (req.method == "GET" && req.path == "/api/secrets") {
@@ -3069,18 +3055,8 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
             if (!found) {
                 return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"secret_not_found\"}"), state: clone_state(state), dirty: false }
             }
-            let next = PersistedState {
-                projects: cur.projects,
-                cases: cur.cases,
-                runs: cur.runs,
-                deliveries: cur.deliveries,
-                knowledge: cur.knowledge,
-                recordings: cur.recordings,
-                tasks: cur.tasks,
-                settings: cur.settings,
-                secrets: kept,
-                folders: cur.folders,
-            }
+            let next = cur
+            next.secrets = kept
             let rem = next.secrets.len()
             return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"deleted\":\"$sname\",\"total\":$rem}"), state: next, dirty: true }
         }
@@ -3112,7 +3088,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         let rc = state.runs.len()
         let dc = state.deliveries.len()
         let kc = state.knowledge.len()
-        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":151,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":152,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
     }
     let esc_path = json_escape(req.path)
     RouteResult {

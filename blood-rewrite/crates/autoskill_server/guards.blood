@@ -123,51 +123,6 @@ pub fn check_workflow_gate(op: str, explore_mode: bool, design_frozen: bool, has
     (true, "ok")
 }
 
-pub fn route_project_inventory(state: PersistedState, pid: str) -> RouteResult {
-    if (!autoskill_core.is_valid_session_id(pid)) {
-        return RouteResult {
-            response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}")
-            state: clone_state(state)
-            dirty: false
-        }
-    }
-    if (!has_project_id(state.projects.clone(), pid)) {
-        return RouteResult {
-            response: http_json_response(404, "Not Found", "{\"error\":\"project_not_found\"}")
-            state: clone_state(state)
-            dirty: false
-        }
-    }
-    let pages_json = "["
-    let controls_json = "["
-    let c_count: u64 = 0
-    let ci: u64 = 0
-    while (ci < state.cases.len()) {
-        let c = state.cases[ci].clone()
-        if (c.project_id == pid) {
-            if (c_count > 0) {
-                pages_json.push(",")
-                controls_json.push(",")
-            }
-            let ecid = json_escape(c.id)
-            let etitle = json_escape(c.title)
-            let ekind = json_escape(c.kind)
-            pages_json.push("{\"page_id\":\"$ecid\",\"title\":\"$etitle\",\"kind\":\"$ekind\"}")
-            controls_json.push("{\"control_id\":\"ctrl_$ecid\",\"label\":\"$etitle\",\"kind\":\"$ekind\"}")
-            c_count += 1
-        }
-        ci += 1
-    }
-    pages_json.push("]")
-    controls_json.push("]")
-    let epid = json_escape(pid)
-    RouteResult {
-        response: http_json_response(200, "OK", "{\"ok\":true,\"project_id\":\"$epid\",\"pages\":$pages_json,\"controls\":$controls_json,\"total_pages\":$c_count,\"total_controls\":$c_count,\"backend\":\"blood\"}")
-        state: clone_state(state)
-        dirty: false
-    }
-}
-
 pub fn route_project_execution_tree(state: PersistedState, pid: str) -> RouteResult {
     if (!autoskill_core.is_valid_session_id(pid)) {
         return RouteResult {
@@ -235,7 +190,11 @@ test "R68 consolidated guards and UI inventory/execution-tree routes" {
     let st = empty_state()
     let p1 = route_request_with_state(parse_http_request("POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"p_r68\",\"name\":\"Shop\",\"base_url\":\"http://127.0.0.1:8792\"}"), st, "")
     let c1 = route_request_with_state(parse_http_request("POST /api/cases HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"c_r68\",\"project_id\":\"p_r68\",\"title\":\"Search\",\"kind\":\"ui\",\"oracle_status\":0,\"json_checks\":0,\"side_effects\":0}"), p1.state, "")
-    let inv = route_project_inventory(c1.state, "p_r68")
+    let unscanned = route_project_inventory(c1.state, "p_r68")
+    assert unscanned.response.contains("\"total_pages\":0") && unscanned.response.contains("\"total_controls\":0")
+    let scan = put_inventory_page(c1.state, "p_r68", r#"{"page":{"page_id":"search","url":"http://127.0.0.1:8792/","title":"Search"},"controls":[{"control_id":"ctrl_c_r68","selector":"input"}]}"#)
+    assert scan.dirty
+    let inv = route_project_inventory(scan.state, "p_r68")
     assert inv.response.starts_with("HTTP/1.1 200 OK") && inv.response.contains("\"total_pages\":1") && inv.response.contains("ctrl_c_r68")
     let tr = route_project_execution_tree(c1.state, "p_r68")
     assert tr.response.starts_with("HTTP/1.1 200 OK") && tr.response.contains("\"total\":1") && tr.response.contains("\"node_kind\":\"case\"")

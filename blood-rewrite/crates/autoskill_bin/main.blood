@@ -64,7 +64,7 @@ fn parse_phase(raw: str) -> Option<autoskill_lifecycle.Phase> {
 }
 
 pub fn help_text() -> str {
-    "autoskill-blood commands: version | serve [port] [max_reqs] [data_dir] | record help | replay <project> <case> <run_id> | context <project_id> [data_dir] | run-pw <cmd> [args...] | doctor | scrub | validate | lock-key | xlsx-cell | evidence | grade | gate | emit-mjs | emit-e2e-py | preserve-reason | ipc-encode | dom-classify | gateway-check | secret-check | sec-audit | lifecycle-check <from> <to> | normalize-route <url> | prioritize <json> | case-graph <json> | redact <json> | infer-schema <json> | unwrap-constraints <json> [input_type] | boundary <json> | risk-profile <json> | execution-order <json> | pairwise <json> | state-transition <json> | coverage-gate <json> | har-leaves <json> | effective-gate <json> | folders-validate <json> | decision-table <json> | workflow-gate <json> | schedule-eval <json> | design-validate <json> | state-graph <json> | knowledge-tokenize <json> | ep-bva-card <json> | regression-impact <json> | dependency-graph <json> | stair-search <json> | load-report <json> | design-gate <json> | help\n"
+    "autoskill-blood commands: version | serve [port] [max_reqs] [data_dir] | inventory list <project> | inventory scan <project> <page_id> <url> | record help | replay <project> <case> <run_id> | context <project_id> [data_dir] | run-pw <cmd> [args...] | doctor | scrub | validate | lock-key | xlsx-cell | evidence | grade | gate | emit-mjs | emit-e2e-py | preserve-reason | ipc-encode | dom-classify | gateway-check | secret-check | sec-audit | lifecycle-check <from> <to> | normalize-route <url> | prioritize <json> | case-graph <json> | redact <json> | infer-schema <json> | unwrap-constraints <json> [input_type] | boundary <json> | risk-profile <json> | execution-order <json> | pairwise <json> | state-transition <json> | coverage-gate <json> | har-leaves <json> | effective-gate <json> | folders-validate <json> | decision-table <json> | workflow-gate <json> | schedule-eval <json> | design-validate <json> | state-graph <json> | knowledge-tokenize <json> | ep-bva-card <json> | regression-impact <json> | dependency-graph <json> | stair-search <json> | load-report <json> | design-gate <json> | help\n"
 }
 
 fn grade_name(g: autoskill_stability.StabilityGrade) -> str {
@@ -138,10 +138,11 @@ pub fn main() -> u8 {
             let port = if (port_u64 > 65535) { 8787u16 } else { port_u64.to_u16() }
             return autoskill_server.serve_loopback(port, max_reqs, data_dir)
         }
-        if verb == "record" || verb == "replay" {
+        if verb == "record" || verb == "replay" || verb == "inventory" {
             // Requests use a fixed IPv4 loopback authority and the single-hop client.
             let local = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
             provide { http.DnsLookup, http.ClientFetch(local) } {
+                if verb == "inventory" { return write_reply(inventory_cli(args)) }
                 if verb == "replay" { return write_reply(replay_case(args)) }
                 return record_cli(args)
             }
