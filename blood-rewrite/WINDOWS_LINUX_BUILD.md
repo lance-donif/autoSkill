@@ -13,7 +13,7 @@
   - `blood test --engine vm` → **全绿**
   - `BLOOD_CC=clang-16 blood test --engine native` → **全绿（见 `计划.md` 最新计数）**
   - `blood build --release` → **`ok: built autoskill_bin.main -> /tmp/autoskill-blood`（100K 原生 x86_64 ELF，已实测运行）**
-  - `node blood-rewrite/scripts/verify-parity.mts` → **`PARITY OK: 6/6 checks passed`**
+  - ~~`blood-rewrite/scripts/verify-parity.mts`~~（已于 R54 移除，`blood-rewrite/` 实现 JS/TS/Python 清零）
 
 ## 3. 在 Parity 与重写中实际发现并记录的缺陷
 
