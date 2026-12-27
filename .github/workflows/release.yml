@@ -22,6 +22,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  npm_config_offline: 'false'
+  pnpm_config_offline: 'false'
   BLOOD_VERSION: '0.0.23'
   MARROW_COMMIT: 'c2a2aa50c06d362eb791c9b1b33fb9e4efcfec84'
   NODE_VERSION: '24.24.0'
@@ -46,7 +48,7 @@ jobs:
           cache-dependency-path: pnpm-lock.yaml
 
       - name: Install locked npm dependencies
-        run: pnpm install --frozen-lockfile --ignore-scripts
+        run: pnpm install --frozen-lockfile --ignore-scripts --config.node-linker=hoisted
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         shell: pwsh
@@ -206,7 +208,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends clang lld zip unzip xz-utils curl
 
       - name: Install locked npm dependencies
-        run: pnpm install --frozen-lockfile --ignore-scripts
+        run: pnpm install --frozen-lockfile --ignore-scripts --config.node-linker=hoisted
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: |
