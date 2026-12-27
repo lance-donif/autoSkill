@@ -1,0 +1,946 @@
+namespace autoskill_server
+
+// R82: Pure deterministic logic migrated from:
+// - skills/autoskill/app/autoskill/in-page-asserter.mts
+// Zero fs/SQLite/http/async I/O (Windows-native compatible).
+
+@derive(std.Json)
+pub struct ipa_VarEntry {
+    pub key: str = ""
+    pub value: str = ""
+}
+
+@derive(std.Json)
+pub struct ipa_EvalReq {
+    pub op: str = ""
+    pub prd_path: str = ""
+    pub prd_content: str = ""
+    pub raw: str = ""
+    pub value_kind: str = "currency"
+    pub has_separators: bool = false
+    pub sep_group: str = ","
+    pub sep_decimal: str = "."
+    pub row_count: i64 = 1
+    pub has_tolerance: bool = false
+    pub tolerance: f64 = 0.0
+    pub row_values: Vec<str> = []
+    pub summary_value: str = ""
+    pub pagination_mode: str = "auto_detect"
+    pub collect_all_pages: bool = false
+    pub has_next_page: bool = false
+    pub declared_total: i64 = 0
+    pub has_current_row_count: bool = false
+    pub current_row_count: i64 = 0
+    pub expression: str = ""
+    pub variables: Vec<ipa_VarEntry> = []
+    pub actual_value: str = ""
+}
+
+@derive(std.Json)
+pub struct ipa_EvalRes {
+    pub ok: bool = true
+    pub op: str = ""
+    pub code: str = "OK"
+    pub error: str = ""
+    pub track: str = ""
+    pub label: str = ""
+    pub prd_path: str = ""
+    pub has_prd_path: bool = false
+    pub valid: bool = false
+    pub numeric_value: f64 = 0.0
+    pub integer_value: i64 = 0
+    pub tolerance: f64 = 0.0
+    pub passed: bool = false
+    pub skipped: bool = false
+    pub reason: str = ""
+    pub skipped_reason: str = ""
+    pub expected: f64 = 0.0
+    pub actual: f64 = 0.0
+    pub actual_text: str = ""
+    pub diff: f64 = 0.0
+    pub backend: str = "blood"
+}
+
+struct ipa_Token {
+    kind: str
+    text: str
+    num: f64
+}
+
+struct ipa_ParseState {
+    tokens: Vec<ipa_Token>
+    pos: u64
+    variables: Vec<ipa_VarEntry>
+    has_separators: bool
+    sep_group: str
+    sep_decimal: str
+    error: str
+    has_error: bool
+}
+
+fn ipa_abs_f64(x: f64) -> f64 {
+    if (x < 0.0) { 0.0 - x } else { x }
+}
+
+fn ipa_round_f64(x: f64) -> f64 {
+    if (x >= 0.0) {
+        (x + 0.5).to_i64().to_f64()
+    } else {
+        (x - 0.5).to_i64().to_f64()
+    }
+}
+
+fn ipa_floor_f64(x: f64) -> f64 {
+    let truncated = x.to_i64()
+    if (x < 0.0 && truncated.to_f64() > x) {
+        (truncated - 1).to_f64()
+    } else {
+        truncated.to_f64()
+    }
+}
+
+fn ipa_round4(x: f64) -> f64 {
+    ipa_round_f64(x * 10000.0) / 10000.0
+}
+
+fn ipa_is_ws_byte(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn ipa_is_digit_byte(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn ipa_is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn ipa_is_ident_cont(b: u8) -> bool {
+    ipa_is_ident_start(b) || ipa_is_digit_byte(b)
+}
+
+fn ipa_ascii_lower_byte(b: u8) -> u8 {
+    if (b >= 65 && b <= 90) { b + 32 } else { b }
+}
+
+fn ipa_ascii_lower(s: str) -> str {
+    let b = std.bytes.of_str(s.clone())
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < b.len()) {
+        out.push(ipa_ascii_lower_byte(b[i]))
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn ipa_bytes_match_at(hay: Vec<u8>, pos: u64, needle: Vec<u8>) -> bool {
+    if (needle.len() == 0) {
+        return false
+    }
+    if (pos + needle.len() > hay.len()) {
+        return false
+    }
+    let j: u64 = 0
+    while (j < needle.len()) {
+        if (hay[pos + j] != needle[j]) {
+            return false
+        }
+        j += 1
+    }
+    true
+}
+
+fn ipa_replace_all(src: str, pattern: str, replacement: str) -> str {
+    if (pattern.len() == 0) {
+        return src.clone()
+    }
+    let hay = std.bytes.of_str(src.clone())
+    let pat = std.bytes.of_str(pattern.clone())
+    let rep = std.bytes.of_str(replacement.clone())
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < hay.len()) {
+        if (ipa_bytes_match_at(hay.clone(), i, pat.clone())) {
+            let k: u64 = 0
+            while (k < rep.len()) {
+                out.push(rep[k])
+                k += 1
+            }
+            i += pat.len()
+        } else {
+            out.push(hay[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8(out) ?? src.clone()
+}
+
+fn ipa_strip_ascii_ws(src: str) -> str {
+    let b = std.bytes.of_str(src.clone())
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < b.len()) {
+        if (!ipa_is_ws_byte(b[i])) {
+            out.push(b[i])
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? src.clone()
+}
+
+fn ipa_strip_leading_currency_code(src: str) -> str {
+    let lower = ipa_ascii_lower(src.clone())
+    let codes: Vec<str> = ["cny", "rmb", "usd", "eur", "gbp"]
+    let i: u64 = 0
+    while (i < codes.len()) {
+        let code = codes[i].clone()
+        if (lower.starts_with(code.clone()) && src.len() >= code.len()) {
+            let rest = src[code.len()..src.len()].clone()
+            return rest.trim()
+        }
+        i += 1
+    }
+    src.clone()
+}
+
+fn ipa_strip_currency_symbols(src: str) -> str {
+    let s1 = ipa_replace_all(src, "¥", "")
+    let s2 = ipa_replace_all(s1, "￥", "")
+    let s3 = ipa_replace_all(s2, "$", "")
+    let s4 = ipa_replace_all(s3, "€", "")
+    let s5 = ipa_replace_all(s4, "£", "")
+    ipa_strip_ascii_ws(s5)
+}
+
+fn ipa_strip_trailing_unit(src: str) -> str {
+    let ascii_units: Vec<str> = ["cny", "rmb", "usd", "eur", "gbp"]
+    let lower = ipa_ascii_lower(src.clone())
+    let i: u64 = 0
+    while (i < ascii_units.len()) {
+        let u = ascii_units[i].clone()
+        if (lower.ends_with(u.clone()) && src.len() >= u.len()) {
+            return src[0..(src.len() - u.len())].clone()
+        }
+        i += 1
+    }
+    let units: Vec<str> = [
+        "人民币", "%", "元", "件", "笔", "个", "条", "单", "份", "项", "张", "台", "套", "人", "次",
+    ]
+    let j: u64 = 0
+    while (j < units.len()) {
+        let u = units[j].clone()
+        if (src.ends_with(u.clone()) && src.len() >= u.len()) {
+            return src[0..(src.len() - u.len())].clone()
+        }
+        j += 1
+    }
+    src.clone()
+}
+
+fn ipa_parse_decimal_strict(src: str) -> (bool, f64) {
+    let b = std.bytes.of_str(src.clone())
+    if (b.len() == 0) {
+        return (false, 0.0)
+    }
+    let i: u64 = 0
+    let sign: f64 = 1.0
+    if (b[i] == 43) {
+        i += 1
+    } else if (b[i] == 45) {
+        sign = -1.0
+        i += 1
+    }
+    let int_digits: u64 = 0
+    let value: f64 = 0.0
+    while (i < b.len() && ipa_is_digit_byte(b[i])) {
+        let d = (b[i] - 48).to_i64().to_f64()
+        value = value * 10.0 + d
+        int_digits += 1
+        i += 1
+    }
+    if (int_digits == 0) {
+        return (false, 0.0)
+    }
+    if (i < b.len()) {
+        if (b[i] != 46) {
+            return (false, 0.0)
+        }
+        i += 1
+        let frac_digits: u64 = 0
+        let scale: f64 = 0.1
+        while (i < b.len() && ipa_is_digit_byte(b[i])) {
+            let d = (b[i] - 48).to_i64().to_f64()
+            value = value + d * scale
+            scale = scale * 0.1
+            frac_digits += 1
+            i += 1
+        }
+        if (frac_digits == 0) {
+            return (false, 0.0)
+        }
+    }
+    if (i != b.len()) {
+        return (false, 0.0)
+    }
+    (true, sign * value)
+}
+
+fn ipa_parse_token_number(src: str) -> (bool, f64) {
+    let b = std.bytes.of_str(src.clone())
+    if (b.len() == 0) {
+        return (false, 0.0)
+    }
+    let i: u64 = 0
+    let int_digits: u64 = 0
+    let value: f64 = 0.0
+    while (i < b.len() && ipa_is_digit_byte(b[i])) {
+        let d = (b[i] - 48).to_i64().to_f64()
+        value = value * 10.0 + d
+        int_digits += 1
+        i += 1
+    }
+    let frac_digits: u64 = 0
+    if (i < b.len() && b[i] == 46) {
+        i += 1
+        let scale: f64 = 0.1
+        while (i < b.len() && ipa_is_digit_byte(b[i])) {
+            let d = (b[i] - 48).to_i64().to_f64()
+            value = value + d * scale
+            scale = scale * 0.1
+            frac_digits += 1
+            i += 1
+        }
+    }
+    if (i != b.len() || (int_digits == 0 && frac_digits == 0)) {
+        return (false, 0.0)
+    }
+    (true, value)
+}
+
+fn ipa_select_report_track(prd_path: str, prd_content: str) -> (str, str, str, bool) {
+    let trimmed_path = prd_path.trim()
+    let trimmed_content = prd_content.trim()
+    let has_prd = trimmed_path.len() > 0 || trimmed_content.len() > 0
+    let track = if (has_prd) { "prd_formula" } else { "in_page_consistency" }
+    let label = if (has_prd) { "Track-A（PRD 公式校验）" } else { "Track-B（无 PRD 页内自洽）" }
+    let has_path = trimmed_path.len() > 0
+    (track, label, trimmed_path, has_path)
+}
+
+fn ipa_parse_numeric_value(
+    raw: str,
+    value_kind: str,
+    has_separators: bool,
+    sep_group: str,
+    sep_decimal: str,
+) -> (bool, f64) {
+    let text = raw.trim()
+    if (text.len() == 0) {
+        return (false, 0.0)
+    }
+    let s1 = ipa_strip_leading_currency_code(text)
+    let s2 = ipa_strip_currency_symbols(s1)
+    let s3 = ipa_strip_trailing_unit(s2)
+    let group = if (has_separators) { sep_group.clone() } else { "," }
+    let decimal = if (has_separators) { sep_decimal.clone() } else { "." }
+    let s4 = if (group.len() > 0) { ipa_replace_all(s3, group, "") } else { s3 }
+    let s5 = if (decimal != "." && decimal.len() > 0) { ipa_replace_all(s4, decimal, ".") } else { s4 }
+    let (ok, parsed) = ipa_parse_decimal_strict(s5)
+    if (!ok) {
+        return (false, 0.0)
+    }
+    if (value_kind == "integer") {
+        return (true, ipa_round_f64(parsed))
+    }
+    (true, parsed)
+}
+
+fn ipa_parse_digits_ignoring_commas(b: Vec<u8>, start: u64) -> (bool, i64) {
+    let i: u64 = start
+    let digits: u64 = 0
+    let val: i64 = 0
+    while (i < b.len()) {
+        let ch = b[i]
+        if (ipa_is_digit_byte(ch)) {
+            val = val * 10 + (ch - 48).to_i64()
+            digits += 1
+            i += 1
+        } else if (ch == 44) {
+            i += 1
+        } else {
+            break
+        }
+    }
+    if (digits == 0) {
+        return (false, 0)
+    }
+    (true, val)
+}
+
+fn ipa_extract_total_after_keyword(raw: str) -> (bool, i64) {
+    let lower = ipa_ascii_lower(raw.clone())
+    let b = std.bytes.of_str(lower)
+    let kw_list: Vec<str> = ["共", "总计", "总数", "total"]
+    let i: u64 = 0
+    while (i < b.len()) {
+        let k: u64 = 0
+        while (k < kw_list.len()) {
+            let kw_bytes = std.bytes.of_str(kw_list[k].clone())
+            if (ipa_bytes_match_at(b.clone(), i, kw_bytes.clone())) {
+                let j: u64 = i + kw_bytes.len()
+                while (j < b.len() && (ipa_is_ws_byte(b[j]) || b[j] == 58)) {
+                    j += 1
+                }
+                let (ok, val) = ipa_parse_digits_ignoring_commas(b.clone(), j)
+                if (ok && val >= 0) {
+                    return (true, val)
+                }
+            }
+            k += 1
+        }
+        i += 1
+    }
+    (false, 0)
+}
+
+fn ipa_extract_total_before_unit(raw: str) -> (bool, i64) {
+    let b = std.bytes.of_str(raw.clone())
+    let unit_list: Vec<str> = ["条", "项", "笔", "行", "记录"]
+    let i: u64 = 0
+    while (i < b.len()) {
+        if (ipa_is_digit_byte(b[i])) {
+            let start = i
+            let val: i64 = 0
+            let digits: u64 = 0
+            while (i < b.len() && (ipa_is_digit_byte(b[i]) || b[i] == 44)) {
+                if (ipa_is_digit_byte(b[i])) {
+                    val = val * 10 + (b[i] - 48).to_i64()
+                    digits += 1
+                }
+                i += 1
+            }
+            let j = i
+            while (j < b.len() && ipa_is_ws_byte(b[j])) {
+                j += 1
+            }
+            let u: u64 = 0
+            while (u < unit_list.len()) {
+                let u_bytes = std.bytes.of_str(unit_list[u].clone())
+                if (digits > 0 && ipa_bytes_match_at(b.clone(), j, u_bytes)) {
+                    return (true, val)
+                }
+                u += 1
+            }
+            if (i == start) {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    (false, 0)
+}
+
+fn ipa_parse_declared_total(raw: str) -> (bool, i64) {
+    let (ok_direct, direct_val) = ipa_parse_numeric_value(raw.clone(), "integer", false, ",", ".")
+    if (ok_direct && direct_val >= 0.0) {
+        return (true, ipa_floor_f64(direct_val).to_i64())
+    }
+    let text = raw.trim()
+    if (text.len() == 0) {
+        return (false, 0)
+    }
+    let (ok_kw, kw_val) = ipa_extract_total_after_keyword(text.clone())
+    if (ok_kw) {
+        return (true, kw_val)
+    }
+    ipa_extract_total_before_unit(text)
+}
+
+fn ipa_get_tolerance(value_kind: str, row_count: i64, has_custom: bool, custom_tol: f64) -> f64 {
+    if (has_custom && custom_tol >= 0.0) {
+        return custom_tol
+    }
+    if (value_kind == "integer") {
+        return 0.0
+    }
+    if (value_kind == "percentage") {
+        return 0.05
+    }
+    if (value_kind == "percentage_sum") {
+        let count = if (row_count > 1) { row_count } else { 1 }
+        let raw_tol = ipa_round4(0.01 * count.to_f64())
+        return if (raw_tol < 0.5) { raw_tol } else { 0.5 }
+    }
+    0.01
+}
+
+fn ipa_tokenize_arithmetic(expr: str) -> (bool, Vec<ipa_Token>, str) {
+    let tokens: Vec<ipa_Token> = []
+    let b = std.bytes.of_str(expr.clone())
+    let i: u64 = 0
+    while (i < b.len()) {
+        let ch = b[i]
+        if (ipa_is_ws_byte(ch)) {
+            i += 1
+        } else if (ch == 43 || ch == 45 || ch == 42 || ch == 47 || ch == 40 || ch == 41) {
+            let op_text = expr[i..(i + 1)].clone()
+            tokens.push(ipa_Token { kind: "op", text: op_text, num: 0.0 })
+            i += 1
+        } else if (ipa_is_digit_byte(ch) || ch == 46) {
+            let start = i
+            i += 1
+            while (i < b.len() && (ipa_is_digit_byte(b[i]) || b[i] == 46)) {
+                i += 1
+            }
+            let num_text = expr[start..i].clone()
+            let (ok_num, val) = ipa_parse_token_number(num_text.clone())
+            if (!ok_num) {
+                return (false, tokens, "Invalid number in formula: ${num_text}")
+            }
+            tokens.push(ipa_Token { kind: "num", text: num_text, num: val })
+        } else if (ipa_is_ident_start(ch)) {
+            let start = i
+            i += 1
+            while (i < b.len() && ipa_is_ident_cont(b[i])) {
+                i += 1
+            }
+            let ident = expr[start..i].clone()
+            tokens.push(ipa_Token { kind: "var", text: ident, num: 0.0 })
+        } else {
+            let bad = expr[i..(i + 1)].clone()
+            return (false, tokens, "Unsupported token in formula: ${bad}")
+        }
+    }
+    (true, tokens, "")
+}
+
+fn ipa_lookup_var(vars: Vec<ipa_VarEntry>, name: str) -> (bool, str) {
+    let i: u64 = 0
+    while (i < vars.len()) {
+        if (vars[i].key == name) {
+            return (true, vars[i].value.clone())
+        }
+        i += 1
+    }
+    (false, "")
+}
+
+fn ipa_parse_primary(st_in: ipa_ParseState) -> (f64, ipa_ParseState) {
+    let st = st_in.clone()
+    if (st.has_error) {
+        return (0.0, st)
+    }
+    if (st.pos >= st.tokens.len()) {
+        st.has_error = true
+        st.error = "Unexpected end of formula"
+        return (0.0, st)
+    }
+    let tok = st.tokens[st.pos]
+    let tok_kind = tok.kind.clone()
+    let tok_text = tok.text.clone()
+    let tok_num = tok.num
+    if (tok_kind == "op" && (tok_text == "+" || tok_text == "-")) {
+        st.pos += 1
+        let (val, st2) = ipa_parse_primary(st)
+        if (tok_text == "-") {
+            return (0.0 - val, st2)
+        }
+        return (val, st2)
+    }
+    if (tok_kind == "op" && tok_text == "(") {
+        st.pos += 1
+        let (val, st2) = ipa_parse_add_sub(st)
+        if (st2.has_error) {
+            return (0.0, st2)
+        }
+        if (st2.pos >= st2.tokens.len() || st2.tokens[st2.pos].text != ")") {
+            st2.has_error = true
+            st2.error = "Unmatched parenthesis in formula"
+            return (0.0, st2)
+        }
+        st2.pos += 1
+        return (val, st2)
+    }
+    if (tok_kind == "num") {
+        st.pos += 1
+        return (tok_num, st)
+    }
+    if (tok_kind == "var") {
+        st.pos += 1
+        let (found, raw_val) = ipa_lookup_var(st.variables.clone(), tok_text.clone())
+        if (!found) {
+            st.has_error = true
+            st.error = "Missing formula variable: ${tok_text}"
+            return (0.0, st)
+        }
+        let (ok_val, parsed) = ipa_parse_numeric_value(
+            raw_val.clone(),
+            "currency",
+            st.has_separators,
+            st.sep_group.clone(),
+            st.sep_decimal.clone(),
+        )
+        if (!ok_val) {
+            st.has_error = true
+            st.error = "Non-numeric formula variable ${tok_text}: ${raw_val}"
+            return (0.0, st)
+        }
+        return (parsed, st)
+    }
+    st.has_error = true
+    st.error = "Unexpected token: ${tok_text}"
+    (0.0, st)
+}
+
+fn ipa_parse_mul_div(st: ipa_ParseState) -> (f64, ipa_ParseState) {
+    let (left, cur) = ipa_parse_primary(st)
+    while (!cur.has_error && cur.pos < cur.tokens.len()) {
+        let next = cur.tokens[cur.pos]
+        if (next.kind != "op" || (next.text != "*" && next.text != "/")) {
+            break
+        }
+        let op = next.text.clone()
+        cur.pos += 1
+        let (right, next_st) = ipa_parse_primary(cur)
+        cur = next_st
+        if (cur.has_error) {
+            return (0.0, cur)
+        }
+        if (op == "/") {
+            if (right == 0.0) {
+                cur.has_error = true
+                cur.error = "Division by zero in formula"
+                return (0.0, cur)
+            }
+            left = left / right
+        } else {
+            left = left * right
+        }
+    }
+    (left, cur)
+}
+
+fn ipa_parse_add_sub(st: ipa_ParseState) -> (f64, ipa_ParseState) {
+    let (left, cur) = ipa_parse_mul_div(st)
+    while (!cur.has_error && cur.pos < cur.tokens.len()) {
+        let next = cur.tokens[cur.pos]
+        if (next.kind != "op" || (next.text != "+" && next.text != "-")) {
+            break
+        }
+        let op = next.text.clone()
+        cur.pos += 1
+        let (right, next_st) = ipa_parse_mul_div(cur)
+        cur = next_st
+        if (cur.has_error) {
+            return (0.0, cur)
+        }
+        if (op == "+") {
+            left = left + right
+        } else {
+            left = left - right
+        }
+    }
+    (left, cur)
+}
+
+fn ipa_eval_arithmetic(
+    expr: str,
+    variables: Vec<ipa_VarEntry>,
+    has_separators: bool,
+    sep_group: str,
+    sep_decimal: str,
+) -> (bool, f64, str) {
+    let (ok_tok, tokens, tok_err) = ipa_tokenize_arithmetic(expr)
+    if (!ok_tok) {
+        return (false, 0.0, tok_err)
+    }
+    let st = ipa_ParseState {
+        tokens: tokens,
+        pos: 0,
+        variables: variables.clone(),
+        has_separators: has_separators,
+        sep_group: sep_group.clone(),
+        sep_decimal: sep_decimal.clone(),
+        error: "",
+        has_error: false,
+    }
+    let (val, end_st) = ipa_parse_add_sub(st)
+    if (end_st.has_error) {
+        return (false, 0.0, end_st.error)
+    }
+    if (end_st.pos < end_st.tokens.len()) {
+        let trailing = end_st.tokens[end_st.pos].text.clone()
+        return (false, 0.0, "Unexpected trailing token: ${trailing}")
+    }
+    (true, val, "")
+}
+
+fn ipa_eval_table_sum(req: ipa_EvalReq) -> ipa_EvalRes {
+    let mode = if (req.pagination_mode.trim().len() > 0) { req.pagination_mode.trim() } else { "auto_detect" }
+    let declared_total = req.declared_total
+    let cur_row_count = if (req.has_current_row_count) { req.current_row_count } else { req.row_values.len().to_i64() }
+    let is_truncated = !req.collect_all_pages && (req.has_next_page || (declared_total > 0 && cur_row_count < declared_total))
+    let res = ipa_EvalRes { op: "evaluate_table_sum_equals", valid: true }
+    if (is_truncated) {
+        let cur_s = std.text.show(cur_row_count)
+        if (mode == "require_single_page") {
+            let tot_s = if (declared_total > 0) { std.text.show(declared_total) } else { "未知" }
+            res.passed = false
+            res.skipped = false
+            res.reason = "pagination_truncated"
+            res.actual_text = "当前页 ${cur_s} 条少于总计 ${tot_s} 条，未加载全量数据"
+        } else {
+            let tot_s = if (declared_total > 0) { std.text.show(declared_total) } else { "多页" }
+            res.passed = true
+            res.skipped = true
+            res.skipped_reason = "pagination_truncated"
+            res.actual_text = "当前页 ${cur_s} 条 < 总计 ${tot_s} 条，跳过全表累加防误报"
+        }
+        return res
+    }
+    let kind = if (req.value_kind.trim().len() > 0) { req.value_kind.trim() } else { "currency" }
+    let (ok_sum, parsed_summary) = ipa_parse_numeric_value(
+        req.summary_value.clone(),
+        kind.clone(),
+        req.has_separators,
+        req.sep_group.clone(),
+        req.sep_decimal.clone(),
+    )
+    if (!ok_sum) {
+        res.passed = false
+        res.skipped = false
+        res.reason = "invalid_summary_value"
+        res.actual_text = req.summary_value.clone()
+        return res
+    }
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    while (i < req.row_values.len()) {
+        let cell = req.row_values[i].clone()
+        let (ok_cell, cell_val) = ipa_parse_numeric_value(
+            cell.clone(),
+            kind.clone(),
+            req.has_separators,
+            req.sep_group.clone(),
+            req.sep_decimal.clone(),
+        )
+        if (!ok_cell) {
+            res.passed = false
+            res.skipped = false
+            res.reason = "invalid_row_value"
+            res.actual_text = cell
+            return res
+        }
+        sum = sum + cell_val
+        i += 1
+    }
+    let tol = ipa_get_tolerance(kind.clone(), req.row_values.len().to_i64(), req.has_tolerance, req.tolerance)
+    let diff = ipa_abs_f64(sum - parsed_summary)
+    let passed = if (kind == "integer") {
+        ipa_round_f64(sum) == parsed_summary
+    } else {
+        diff <= tol + 0.000000001
+    }
+    res.passed = passed
+    res.skipped = false
+    res.expected = ipa_round4(sum)
+    res.actual = parsed_summary
+    res.diff = ipa_round4(diff)
+    res.tolerance = tol
+    res
+}
+
+fn ipa_eval_prd_formula(req: ipa_EvalReq) -> ipa_EvalRes {
+    let res = ipa_EvalRes { op: "evaluate_prd_formula", valid: true }
+    let (ok_expr, expected, expr_err) = ipa_eval_arithmetic(
+        req.expression.clone(),
+        req.variables.clone(),
+        req.has_separators,
+        req.sep_group.clone(),
+        req.sep_decimal.clone(),
+    )
+    if (!ok_expr) {
+        res.ok = false
+        res.valid = false
+        res.passed = false
+        res.code = "INVALID_FORMULA"
+        res.error = expr_err
+        return res
+    }
+    let kind = if (req.value_kind.trim().len() > 0) { req.value_kind.trim() } else { "currency" }
+    let (ok_act, actual) = ipa_parse_numeric_value(
+        req.actual_value.clone(),
+        kind.clone(),
+        req.has_separators,
+        req.sep_group.clone(),
+        req.sep_decimal.clone(),
+    )
+    if (!ok_act) {
+        res.passed = false
+        res.reason = "invalid_actual_value"
+        res.expected = ipa_round4(expected)
+        res.actual_text = req.actual_value.clone()
+        return res
+    }
+    let tol = ipa_get_tolerance(kind.clone(), 1, req.has_tolerance, req.tolerance)
+    let diff = ipa_abs_f64(expected - actual)
+    let passed = if (kind == "integer") {
+        ipa_round_f64(expected) == actual
+    } else {
+        diff <= tol + 0.000000001
+    }
+    res.passed = passed
+    res.expected = ipa_round4(expected)
+    res.actual = actual
+    res.diff = ipa_round4(diff)
+    res.tolerance = tol
+    res
+}
+
+pub fn route_in_page_asserter_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<ipa_EvalReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let op = req.op.trim()
+    let res = ipa_EvalRes { op: op.clone() }
+    if (op == "select_report_track") {
+        let (track, label, pp, has_pp) = ipa_select_report_track(req.prd_path.clone(), req.prd_content.clone())
+        res.track = track
+        res.label = label
+        res.prd_path = pp
+        res.has_prd_path = has_pp
+        res.valid = true
+    } else if (op == "parse_numeric_value") {
+        let kind = if (req.value_kind.trim().len() > 0) { req.value_kind.trim() } else { "currency" }
+        let (ok_num, val) = ipa_parse_numeric_value(
+            req.raw.clone(),
+            kind,
+            req.has_separators,
+            req.sep_group.clone(),
+            req.sep_decimal.clone(),
+        )
+        res.valid = ok_num
+        res.numeric_value = val
+    } else if (op == "parse_declared_total") {
+        let (ok_tot, tot) = ipa_parse_declared_total(req.raw.clone())
+        res.valid = ok_tot
+        res.integer_value = tot
+    } else if (op == "get_tolerance") {
+        let kind = if (req.value_kind.trim().len() > 0) { req.value_kind.trim() } else { "currency" }
+        res.tolerance = ipa_get_tolerance(kind, req.row_count, req.has_tolerance, req.tolerance)
+        res.valid = true
+    } else if (op == "evaluate_table_sum_equals") {
+        res = ipa_eval_table_sum(req)
+    } else if (op == "evaluate_arithmetic_expression") {
+        let (ok_expr, val, err) = ipa_eval_arithmetic(
+            req.expression.clone(),
+            req.variables.clone(),
+            req.has_separators,
+            req.sep_group.clone(),
+            req.sep_decimal.clone(),
+        )
+        res.valid = ok_expr
+        res.numeric_value = val
+        if (!ok_expr) {
+            res.ok = false
+            res.code = "INVALID_FORMULA"
+            res.error = err
+        }
+    } else if (op == "evaluate_prd_formula") {
+        res = ipa_eval_prd_formula(req)
+    } else {
+        let err_res = ipa_EvalRes {
+            ok: false,
+            op: op.clone(),
+            code: "UNKNOWN_OP",
+            error: "unknown_op:${op}",
+            valid: false,
+        }
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", std.json.encode(err_res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "r82 in_page_asserter_rules track, numeric parsing, table sum, and formula evaluation" {
+    let (t1, l1, pp1, has1) = ipa_select_report_track(" docs/prd.md ", "")
+    assert(t1 == "prd_formula" && l1 == "Track-A（PRD 公式校验）" && pp1 == "docs/prd.md" && has1)
+    let (t2, l2, _, has2) = ipa_select_report_track("", "  ")
+    assert(t2 == "in_page_consistency" && l2 == "Track-B（无 PRD 页内自洽）" && !has2)
+
+    let (ok_cny, v_cny) = ipa_parse_numeric_value("CNY 1,234.56元", "currency", false, ",", ".")
+    assert(ok_cny && ipa_abs_f64(v_cny - 1234.56) < 0.0001)
+    let (ok_eu, v_eu) = ipa_parse_numeric_value("€ 1.234,50", "currency", true, ".", ",")
+    assert(ok_eu && ipa_abs_f64(v_eu - 1234.5) < 0.0001)
+    let (ok_int, v_int) = ipa_parse_numeric_value("12.6件", "integer", false, ",", ".")
+    assert(ok_int && v_int == 13.0)
+    let (ok_bad, _) = ipa_parse_numeric_value("N/A", "currency", false, ",", ".")
+    assert(!ok_bad)
+
+    let (ok_tot1, tot1) = ipa_parse_declared_total("共 1,250 条")
+    assert(ok_tot1 && tot1 == 1250)
+    let (ok_tot2, tot2) = ipa_parse_declared_total("Total: 42")
+    assert(ok_tot2 && tot2 == 42)
+    let (ok_tot3, tot3) = ipa_parse_declared_total("88 项")
+    assert(ok_tot3 && tot3 == 88)
+
+    assert(ipa_abs_f64(ipa_get_tolerance("integer", 5, false, 0.0)) < 0.0001)
+    assert(ipa_abs_f64(ipa_get_tolerance("percentage", 1, false, 0.0) - 0.05) < 0.0001)
+    assert(ipa_abs_f64(ipa_get_tolerance("percentage_sum", 10, false, 0.0) - 0.1) < 0.0001)
+    assert(ipa_abs_f64(ipa_get_tolerance("currency", 1, true, 0.25) - 0.25) < 0.0001)
+
+    let sum_req = ipa_EvalReq {
+        op: "evaluate_table_sum_equals",
+        row_values: ["¥100.10", "¥200.20"],
+        summary_value: "¥300.30",
+        value_kind: "currency",
+    }
+    let sum_res = ipa_eval_table_sum(sum_req)
+    assert(sum_res.passed && !sum_res.skipped && ipa_abs_f64(sum_res.expected - 300.3) < 0.0001)
+
+    let trunc_req = ipa_EvalReq {
+        op: "evaluate_table_sum_equals",
+        row_values: ["10", "20"],
+        summary_value: "100",
+        declared_total: 10,
+        pagination_mode: "auto_detect",
+    }
+    let trunc_res = ipa_eval_table_sum(trunc_req)
+    assert(trunc_res.passed && trunc_res.skipped && trunc_res.skipped_reason == "pagination_truncated")
+
+    let vars: Vec<ipa_VarEntry> = [
+        ipa_VarEntry { key: "price", value: "¥20.00" },
+        ipa_VarEntry { key: "qty", value: "3" },
+        ipa_VarEntry { key: "discount", value: "5" },
+    ]
+    let (ok_expr, expr_val, _) = ipa_eval_arithmetic("(price * qty) - discount", vars.clone(), false, ",", ".")
+    assert(ok_expr && ipa_abs_f64(expr_val - 55.0) < 0.0001)
+
+    let (ok_div0, _, err_div0) = ipa_eval_arithmetic("10 / 0", [], false, ",", ".")
+    assert(!ok_div0 && err_div0 == "Division by zero in formula")
+
+    let prd_req = ipa_EvalReq {
+        op: "evaluate_prd_formula",
+        expression: "(price * qty) - discount",
+        variables: vars,
+        actual_value: "¥55.00",
+        value_kind: "currency",
+    }
+    let prd_res = ipa_eval_prd_formula(prd_req)
+    assert(prd_res.passed && ipa_abs_f64(prd_res.expected - 55.0) < 0.0001)
+}

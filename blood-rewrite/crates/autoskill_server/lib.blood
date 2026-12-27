@@ -2762,6 +2762,24 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     if (req.method == "POST" && req.path == "/api/data-preferences/eval") {
         return route_data_preferences_eval(state, req.body)
     }
+    if (req.method == "POST" && req.path == "/api/captcha/image/eval") {
+        return route_captcha_image_eval(state, req.body)
+    }
+    if (req.method == "POST" && req.path == "/api/replay/in-page-asserter/eval") {
+        return route_in_page_asserter_eval(state, req.body)
+    }
+    if (req.method == "POST" && req.path == "/api/flow/eval") {
+        return route_flow_eval(state, req.body)
+    }
+    if (req.method == "POST" && req.path == "/api/replay/driver-pool/eval") {
+        return route_driver_pool_eval(state, req.body)
+    }
+    if (req.method == "POST" && req.path == "/api/inventory/collector/eval") {
+        return route_inventory_collector_eval(state, req.body)
+    }
+    if (req.method == "POST" && req.path == "/api/recorder/dom-discover/eval") {
+        return route_recorder_dom_discover_eval(state, req.body)
+    }
     if (req.method == "POST" && req.path == "/api/traffic/classify") {
         return route_traffic_classify(state, req.body)
     }
@@ -3166,7 +3184,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         let rc = state.runs.len()
         let dc = state.deliveries.len()
         let kc = state.knowledge.len()
-        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":178,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":184,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
     }
     let esc_path = json_escape(req.path)
     RouteResult {

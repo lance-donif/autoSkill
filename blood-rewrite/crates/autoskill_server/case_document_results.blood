@@ -1411,6 +1411,17 @@ pub fn cli_cases_document_json(raw_json: str) -> (i64, str) {
     (code, std.json.encode(res))
 }
 
+pub fn cli_published_results_json(raw_json: str) -> (i64, str) {
+    let req = std.json.decode<CdrPubResReq>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"ok\":false,\"error\":\"invalid_json\"}")
+        }
+    }
+    let res = cdr_eval_pub_res(req)
+    let code: i64 = if (res.ok) { 0 } else { 1 }
+    (code, std.json.encode(res))
+}
+
 test "r80 case_document_results doc readability, stale checks, and receipt rules" {
     let extracted = cdr_extract_steps_from_text("1. 打开登录页\n补充说明\n2. 点击提交\n")
     assert(extracted.len() == 2)

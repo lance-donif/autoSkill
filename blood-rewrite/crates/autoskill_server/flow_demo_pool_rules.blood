@@ -1,0 +1,1420 @@
+namespace autoskill_server
+
+// R82: Pure deterministic migration of:
+// - skills/autoskill/app/autoskill/flow.mts
+// - skills/autoskill/app/autoskill/demo.mts
+// - skills/autoskill/app/autoskill/replay/playwright-driver-pool.mts
+// Zero fs/http/async/POSIX calls; Windows-native compatible.
+
+// --- Shared JSON DTOs for flow & demo routes ---
+
+@derive(std.Json)
+pub struct fdp_RouteEntry {
+    pub kind: str = ""
+    pub ids: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct fdp_FlowCase {
+    pub id: str = ""
+    pub lifecycle: str = "active"
+    pub replayable: bool = true
+    pub kind: str = ""
+    pub has_flow: bool = false
+    pub flow_routes: Vec<fdp_RouteEntry> = []
+    pub auth_override_mode: str = ""
+    pub depends_on: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct fdp_LaneAssignment {
+    pub lane_index: i64 = 0
+    pub account_id: str = ""
+    pub ids: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct fdp_DemoCaseSummary {
+    pub id: str = ""
+    pub title: str = ""
+    pub kind: str = ""
+    pub module: str = ""
+    pub category: str = ""
+    pub risk: str = ""
+    pub depends_on: Vec<str> = []
+    pub start_url: str = ""
+    pub method: str = ""
+    pub path: str = ""
+    pub expected_status: i64 = 0
+    pub password_placeholder: str = ""
+    pub extract_keys: Vec<str> = []
+    pub description: str = ""
+    pub preconditions: str = ""
+    pub steps: Vec<str> = []
+    pub expected: str = ""
+}
+
+@derive(std.Json)
+pub struct fdp_DemoAuth {
+    pub ui_case: str = ""
+    pub api_case: str = ""
+    pub api_check_case: str = ""
+    pub auth_header: str = ""
+}
+
+@derive(std.Json)
+pub struct fdp_DemoProject {
+    pub project_id: str = ""
+    pub title: str = ""
+    pub tag: str = ""
+    pub base_url: str = ""
+    pub auth: fdp_DemoAuth = fdp_DemoAuth {}
+    pub case_count: i64 = 0
+    pub ui_count: i64 = 0
+    pub api_count: i64 = 0
+    pub already_installed: bool = false
+}
+
+@derive(std.Json)
+pub struct fdp_FlowEvalReq {
+    pub op: str = ""
+    pub routes: Vec<fdp_RouteEntry> = []
+    pub cases: Vec<fdp_FlowCase> = []
+    pub selected: Vec<str> = []
+    pub has_selected: bool = false
+    pub mode: str = "selected"
+    pub width: i64 = 1
+    pub parallel: i64 = 1
+    pub max_parallel: i64 = 32
+    pub pool: bool = false
+    pub env_account_ids: Vec<str> = []
+    pub busy_account_ids: Vec<str> = []
+    pub account_id: str = ""
+    pub login_ids: Vec<str> = []
+    pub kind: str = ""
+    pub module: str = ""
+    pub case_id: str = ""
+    pub base_url: str = ""
+    pub project_id: str = ""
+    pub existing_project_ids: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct fdp_FlowEvalRes {
+    pub ok: bool = true
+    pub op: str = ""
+    pub code: str = ""
+    pub error: str = ""
+    pub routes: Vec<fdp_RouteEntry> = []
+    pub lanes: Vec<Vec<str>> = []
+    pub assignments: Vec<fdp_LaneAssignment> = []
+    pub sorted_accounts: Vec<str> = []
+    pub effective_width: i64 = 0
+    pub needs_batch_id: bool = false
+    pub pinned: bool = false
+    pub demo_cases: Vec<fdp_DemoCaseSummary> = []
+    pub demo_project: fdp_DemoProject = fdp_DemoProject {}
+}
+
+// --- JSON DTOs for Playwright warm browser pool route ---
+
+@derive(std.Json)
+pub struct fdp_PoolSlot {
+    pub slot_id: str = ""
+    pub exe_path: str = ""
+    pub temp_folder: str = ""
+    pub connected: bool = true
+    pub busy: bool = false
+    pub last_used_ms: i64 = 0
+    pub handle_count: i64 = 0
+    pub handles_reffed: bool = true
+}
+
+@derive(std.Json)
+pub struct fdp_PoolEvalReq {
+    pub op: str = ""
+    pub enabled: bool = true
+    pub slots: Vec<fdp_PoolSlot> = []
+    pub slot_id: str = ""
+    pub exe_path: str = ""
+    pub temp_folder: str = ""
+    pub handle_count: i64 = 0
+    pub now_ms: i64 = 0
+    pub idle_ms: i64 = 0
+}
+
+@derive(std.Json)
+pub struct fdp_PoolEvalRes {
+    pub ok: bool = true
+    pub op: str = ""
+    pub code: str = ""
+    pub error: str = ""
+    pub enabled: bool = true
+    pub max_warm_browsers: i64 = 6
+    pub idle_ms: i64 = 45000
+    pub reap_interval_ms: i64 = 15000
+    pub slots: Vec<fdp_PoolSlot> = []
+    pub found: bool = false
+    pub stored: bool = false
+    pub slot: fdp_PoolSlot = fdp_PoolSlot {}
+    pub has_slot: bool = false
+    pub released_folders: Vec<str> = []
+    pub closed_slot_ids: Vec<str> = []
+    pub should_schedule_reap: bool = false
+    pub total: i64 = 0
+    pub busy_count: i64 = 0
+    pub idle_count: i64 = 0
+    pub disconnected_count: i64 = 0
+}
+
+// --- Generic small helpers ---
+
+fn fdp_str_vec_contains(xs: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0
+    while (i < xs.len()) {
+        if (xs[i] == needle) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn fdp_str_vec_dedup(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < xs.len()) {
+        let item = xs[i].clone()
+        if (!fdp_str_vec_contains(out, item.clone())) {
+            out.push(item)
+        }
+        i += 1
+    }
+    out
+}
+
+fn fdp_str_vec_index(xs: Vec<str>, needle: str) -> i64 {
+    let i: u64 = 0
+    while (i < xs.len()) {
+        if (xs[i] == needle) {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+fn fdp_is_valid_route_kind(kind: str) -> bool {
+    kind == "ui" || kind == "api" || kind == "mixed"
+}
+
+fn fdp_is_valid_mode(mode: str) -> bool {
+    mode == "selected" || mode == "ui" || mode == "api" || mode == "mixed"
+}
+
+fn fdp_upper_mode(mode: str) -> str {
+    if (mode == "ui") {
+        "UI"
+    } else if (mode == "api") {
+        "API"
+    } else if (mode == "mixed") {
+        "MIXED"
+    } else {
+        mode.clone()
+    }
+}
+
+fn fdp_clone_route_entry(entry: fdp_RouteEntry) -> fdp_RouteEntry {
+    let ids: Vec<str> = []
+    let i: u64 = 0
+    while (i < entry.ids.len()) {
+        ids.push(entry.ids[i].clone())
+        i += 1
+    }
+    fdp_RouteEntry {
+        kind: entry.kind.clone(),
+        ids: ids,
+    }
+}
+
+fn fdp_clone_route_entries(entries: Vec<fdp_RouteEntry>) -> Vec<fdp_RouteEntry> {
+    let out: Vec<fdp_RouteEntry> = []
+    let i: u64 = 0
+    while (i < entries.len()) {
+        out.push(fdp_clone_route_entry(entries[i].clone()))
+        i += 1
+    }
+    out
+}
+
+// --- Flow.mts pure logic ---
+
+fn fdp_validate_routes(routes: Vec<fdp_RouteEntry>) -> (bool, str, Vec<fdp_RouteEntry>) {
+    if (routes.len() == 0) {
+        return (false, "流程缺少执行路径", [])
+    }
+    let seen_kinds: Vec<str> = []
+    let out: Vec<fdp_RouteEntry> = []
+    let i: u64 = 0
+    while (i < routes.len()) {
+        let entry = routes[i].clone()
+        if (!fdp_is_valid_route_kind(entry.kind.clone())) {
+            return (false, "流程路径只接受 ui、api、mixed，值为有序且不重复的用例编号数组", [])
+        }
+        if (fdp_str_vec_contains(seen_kinds, entry.kind.clone())) {
+            return (false, "流程路径只接受 ui、api、mixed，值为有序且不重复的用例编号数组", [])
+        }
+        seen_kinds.push(entry.kind.clone())
+        if (entry.ids.len() == 0) {
+            return (false, "流程路径只接受 ui、api、mixed，值为有序且不重复的用例编号数组", [])
+        }
+        let seen_ids: Vec<str> = []
+        let clean_ids: Vec<str> = []
+        let j: u64 = 0
+        while (j < entry.ids.len()) {
+            let cid = entry.ids[j].clone()
+            if (cid.trim() == "") {
+                return (false, "流程路径只接受 ui、api、mixed，值为有序且不重复的用例编号数组", [])
+            }
+            if (fdp_str_vec_contains(seen_ids, cid.clone())) {
+                return (false, "流程路径只接受 ui、api、mixed，值为有序且不重复的用例编号数组", [])
+            }
+            seen_ids.push(cid.clone())
+            clean_ids.push(cid)
+            j += 1
+        }
+        out.push(fdp_RouteEntry { kind: entry.kind.clone(), ids: clean_ids })
+        i += 1
+    }
+    (true, "", out)
+}
+
+fn fdp_find_case_idx(cases: Vec<fdp_FlowCase>, id: str) -> i64 {
+    let i: u64 = 0
+    while (i < cases.len()) {
+        if (cases[i].id == id) {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+fn fdp_is_case_replayable(c: fdp_FlowCase) -> bool {
+    c.lifecycle == "active" && c.replayable
+}
+
+fn fdp_find_route_ids(routes: Vec<fdp_RouteEntry>, kind: str) -> (bool, Vec<str>) {
+    let i: u64 = 0
+    while (i < routes.len()) {
+        if (routes[i].kind == kind) {
+            let ids: Vec<str> = []
+            let j: u64 = 0
+            while (j < routes[i].ids.len()) {
+                ids.push(routes[i].ids[j].clone())
+                j += 1
+            }
+            return (true, ids)
+        }
+        i += 1
+    }
+    (false, [])
+}
+
+fn fdp_build_plan_dfs(
+    id: str,
+    cases: Vec<fdp_FlowCase>,
+    visiting_in: Vec<str>,
+    visited_in: Vec<str>,
+    out_in: Vec<str>,
+) -> (bool, str, Vec<str>, Vec<str>) {
+    let visiting = visiting_in.clone()
+    let visited = visited_in.clone()
+    let out = out_in.clone()
+    if (fdp_str_vec_contains(visited, id.clone())) {
+        return (true, "", visited, out)
+    }
+    if (fdp_str_vec_contains(visiting, id.clone())) {
+        return (false, "用例依赖存在循环: ${id}", visited, out)
+    }
+    let idx = fdp_find_case_idx(cases, id.clone())
+    if (idx < 0) {
+        return (false, "流程缺少可回放用例 ${id}", visited, out)
+    }
+    visiting.push(id.clone())
+    let deps = cases[idx.to_u64()].depends_on.clone()
+    let i: u64 = 0
+    while (i < deps.len()) {
+        let dep = deps[i].clone()
+        let (ok, err, nv, no) = fdp_build_plan_dfs(dep, cases, visiting.clone(), visited, out)
+        if (!ok) {
+            return (false, err, nv, no)
+        }
+        visited = nv
+        out = no
+        i += 1
+    }
+    let _ = visiting.pop() ?? ""
+    visited.push(id.clone())
+    out.push(id.clone())
+    (true, "", visited, out)
+}
+
+fn fdp_build_plan(path: Vec<str>, cases: Vec<fdp_FlowCase>) -> (bool, str, Vec<str>) {
+    let visited: Vec<str> = []
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < path.len()) {
+        let (ok, err, nv, no) = fdp_build_plan_dfs(path[i].clone(), cases, [], visited, out)
+        if (!ok) {
+            return (false, err, [])
+        }
+        visited = nv
+        out = no
+        i += 1
+    }
+    (true, "", out)
+}
+
+struct fdp_Kv {
+    key: str
+    val: str
+}
+
+fn fdp_kv_get(pairs: Vec<fdp_Kv>, key: str) -> (bool, str) {
+    let i: u64 = 0
+    while (i < pairs.len()) {
+        if (pairs[i].key == key) {
+            return (true, pairs[i].val.clone())
+        }
+        i += 1
+    }
+    (false, "")
+}
+
+fn fdp_kv_set(pairs_in: Vec<fdp_Kv>, key: str, val: str) -> Vec<fdp_Kv> {
+    let pairs = pairs_in.clone()
+    let i: u64 = 0
+    while (i < pairs.len()) {
+        if (pairs[i].key == key) {
+            pairs[i].val = val.clone()
+            return pairs
+        }
+        i += 1
+    }
+    pairs.push(fdp_Kv { key: key.clone(), val: val.clone() })
+    pairs
+}
+
+fn fdp_uf_root(parent: Vec<fdp_Kv>, key: str) -> (str, Vec<fdp_Kv>) {
+    let id = key.clone()
+    let steps: u64 = 0
+    let max_steps = parent.len() + 2
+    while (steps < max_steps) {
+        let (has_p, p) = fdp_kv_get(parent, id.clone())
+        if (!has_p || p == id) {
+            break
+        }
+        id = p
+        steps += 1
+    }
+    if (key != id) {
+        let updated = fdp_kv_set(parent, key, id.clone())
+        return (id, updated)
+    }
+    (id.clone(), parent.clone())
+}
+
+fn fdp_plan_flow(
+    cases: Vec<fdp_FlowCase>,
+    selected: Vec<str>,
+    has_selected: bool,
+    mode: str,
+    width: i64,
+    login_ids: Vec<str>,
+) -> (bool, str, Vec<Vec<str>>, bool) {
+    if (!fdp_is_valid_mode(mode.clone())) {
+        return (false, "未知回放模式", [], false)
+    }
+    if (width < 1 || width > 32) {
+        return (false, "并发数必须为 1 到 32 的整数", [], false)
+    }
+
+    let roots: Vec<str> = []
+    if (has_selected && selected.len() > 0) {
+        roots = fdp_str_vec_dedup(selected)
+    } else {
+        let i: u64 = 0
+        while (i < cases.len()) {
+            let c = cases[i].clone()
+            let mode_ok = mode == "selected" || mode == "mixed" || c.kind == mode
+            if (fdp_is_case_replayable(c.clone()) && mode_ok) {
+                roots.push(c.id.clone())
+            }
+            i += 1
+        }
+    }
+    if (roots.len() == 0) {
+        return (false, "没有可回放的用例", [], false)
+    }
+
+    let login: Vec<str> = []
+    let li: u64 = 0
+    while (li < login_ids.len()) {
+        let lid = login_ids[li].clone()
+        if (lid.trim() != "" && !fdp_str_vec_contains(login, lid.clone())) {
+            login.push(lid)
+        }
+        li += 1
+    }
+
+    let owners: Vec<fdp_Kv> = []
+    let parent: Vec<fdp_Kv> = []
+    let ordered: Vec<str> = []
+    let pinned = false
+
+    let ri: u64 = 0
+    while (ri < roots.len()) {
+        let rid = roots[ri].clone()
+        let cidx = fdp_find_case_idx(cases, rid.clone())
+        if (cidx < 0) {
+            return (false, "流程缺少可回放用例 ${rid}", [], false)
+        }
+        let c = cases[cidx.to_u64()].clone()
+        if (!fdp_is_case_replayable(c.clone())) {
+            return (false, "流程缺少可回放用例 ${rid}", [], false)
+        }
+
+        let valid_routes: Vec<fdp_RouteEntry> = []
+        if (c.has_flow || c.flow_routes.len() > 0) {
+            let (rok, rerr, vr) = fdp_validate_routes(c.flow_routes.clone())
+            if (!rok) {
+                return (false, rerr, [], false)
+            }
+            valid_routes = vr
+        }
+
+        let path: Vec<str> = []
+        if (mode == "selected") {
+            path.push(rid.clone())
+        } else {
+            let (has_mode_route, mode_ids) = fdp_find_route_ids(valid_routes, mode.clone())
+            if (has_mode_route) {
+                path = mode_ids
+            } else if (mode == "mixed") {
+                let (has_api_route, api_ids) = fdp_find_route_ids(valid_routes, "api")
+                if (has_api_route) {
+                    path = api_ids
+                } else {
+                    path.push(rid.clone())
+                }
+            } else {
+                path.push(rid.clone())
+            }
+        }
+
+        let (pok, perr, plan) = fdp_build_plan(path.clone(), cases)
+        if (!pok) {
+            return (false, perr, [], false)
+        }
+
+        let pi: u64 = 1
+        while (pi < path.len()) {
+            let step_id = path[pi].clone()
+            let prev_id = path[pi - 1].clone()
+            let sidx = fdp_find_case_idx(cases, step_id.clone())
+            if (sidx < 0 || !fdp_str_vec_contains(cases[sidx.to_u64()].depends_on, prev_id.clone())) {
+                return (false, "${step_id} 需通过 depends_on 声明上一步 ${prev_id}", [], false)
+            }
+            pi += 1
+        }
+
+        let oi: u64 = 0
+        while (oi < path.len()) {
+            let key = path[oi].clone()
+            if (!fdp_str_vec_contains(ordered, key.clone())) {
+                ordered.push(key)
+            }
+            oi += 1
+        }
+
+        let ki: u64 = 0
+        while (ki < plan.len()) {
+            let key = plan[ki].clone()
+            let sidx = fdp_find_case_idx(cases, key.clone())
+            if (sidx < 0) {
+                return (false, "流程缺少可回放用例 ${key}", [], false)
+            }
+            let step = cases[sidx.to_u64()].clone()
+            if (!fdp_is_case_replayable(step.clone())) {
+                return (false, "流程缺少可回放用例 ${key}", [], false)
+            }
+            if ((mode == "ui" || mode == "api") && step.kind != mode) {
+                return (false, "${key} 不满足纯 ${fdp_upper_mode(mode.clone())} 路径", [], false)
+            }
+            if (step.auth_override_mode == "account") {
+                pinned = true
+            }
+            let is_shared_login = fdp_str_vec_contains(login, key.clone())
+                && !fdp_str_vec_contains(roots, key.clone())
+                && !fdp_str_vec_contains(ordered, key.clone())
+            if (!is_shared_login) {
+                let (has_owner, owner) = fdp_kv_get(owners, key.clone())
+                if (has_owner) {
+                    let (r_owner, p1) = fdp_uf_root(parent, owner)
+                    let (r_id, p2) = fdp_uf_root(p1, rid.clone())
+                    parent = p2
+                    if (r_owner != r_id) {
+                        parent = fdp_kv_set(parent, r_id, r_owner)
+                    }
+                }
+                owners = fdp_kv_set(owners, key, rid.clone())
+            }
+            ki += 1
+        }
+        ri += 1
+    }
+
+    let max_lanes: u64 = if (pinned) { 1u64 } else { width.to_u64() }
+    let lanes: Vec<Vec<str>> = []
+    let group_names: Vec<str> = []
+    let group_lanes: Vec<u64> = []
+
+    let oi: u64 = 0
+    while (oi < ordered.len()) {
+        let cid = ordered[oi].clone()
+        let (_, owner) = fdp_kv_get(owners, cid.clone())
+        let (group, p_next) = fdp_uf_root(parent, owner)
+        parent = p_next
+        let gidx = fdp_str_vec_index(group_names, group.clone())
+        let lane_idx: u64 = 0
+        if (gidx < 0) {
+            if (lanes.len() < max_lanes) {
+                lanes.push([])
+            }
+            let best: u64 = 0
+            let bi: u64 = 1
+            while (bi < lanes.len()) {
+                if (lanes[bi].len() < lanes[best].len()) {
+                    best = bi
+                }
+                bi += 1
+            }
+            group_names.push(group)
+            group_lanes.push(best)
+            lane_idx = best
+        } else {
+            lane_idx = group_lanes[gidx.to_u64()]
+        }
+        lanes[lane_idx].push(cid)
+        oi += 1
+    }
+    (true, "", lanes, pinned)
+}
+
+fn fdp_sort_accounts_by_busy(accounts: Vec<str>, busy: Vec<str>) -> Vec<str> {
+    let free: Vec<str> = []
+    let used: Vec<str> = []
+    let i: u64 = 0
+    while (i < accounts.len()) {
+        let acc = accounts[i].clone()
+        if (fdp_str_vec_contains(busy, acc.clone())) {
+            used.push(acc)
+        } else {
+            free.push(acc)
+        }
+        i += 1
+    }
+    let out: Vec<str> = []
+    let fi: u64 = 0
+    while (fi < free.len()) {
+        out.push(free[fi].clone())
+        fi += 1
+    }
+    let ui: u64 = 0
+    while (ui < used.len()) {
+        out.push(used[ui].clone())
+        ui += 1
+    }
+    out
+}
+
+fn fdp_queue_preflight(req: fdp_FlowEvalReq) -> fdp_FlowEvalRes {
+    let res = fdp_FlowEvalRes { ok: false, op: "queue_preflight" }
+    if (req.has_selected) {
+        let si: u64 = 0
+        while (si < req.selected.len()) {
+            if (req.selected[si].trim() == "") {
+                res.code = "INVALID_SELECTED"
+                res.error = "用例编号必须是字符串数组"
+                return res
+            }
+            si += 1
+        }
+    }
+    if (req.parallel > 1 && !req.pool) {
+        res.code = "POOL_REQUIRED"
+        res.error = "并发回放需开启自动分配账号（--pool）"
+        return res
+    }
+    if (req.pool && req.account_id.trim() != "") {
+        res.code = "ACCOUNT_CONFLICT"
+        res.error = "指定账号和自动分配不能同时使用"
+        return res
+    }
+    let raw_accounts: Vec<str> = []
+    if (req.pool) {
+        raw_accounts = fdp_str_vec_dedup(req.env_account_ids.clone())
+    } else {
+        raw_accounts.push(req.account_id.clone())
+    }
+    if (raw_accounts.len() == 0) {
+        res.code = "NO_ACCOUNTS"
+        res.error = "请先为当前环境添加可分配账号"
+        return res
+    }
+    let accounts = if (req.pool) {
+        fdp_sort_accounts_by_busy(raw_accounts, req.busy_account_ids.clone())
+    } else {
+        raw_accounts
+    }
+    if (req.parallel < 1 || req.parallel > 32) {
+        res.code = "INVALID_PARALLEL"
+        res.error = "并发数必须为 1 到 32 的整数"
+        return res
+    }
+    let limit = if (req.max_parallel > 0) { req.max_parallel } else { 32 }
+    let eff = req.parallel
+    let acc_len = accounts.len().to_i64()
+    if (acc_len < eff) {
+        eff = acc_len
+    }
+    if (limit < eff) {
+        eff = limit
+    }
+    let (ok, err, lanes, pinned) = fdp_plan_flow(
+        req.cases.clone(),
+        req.selected.clone(),
+        req.has_selected,
+        req.mode.clone(),
+        eff,
+        req.login_ids.clone(),
+    )
+    if (!ok) {
+        res.code = "PLAN_ERROR"
+        res.error = err
+        return res
+    }
+    let assignments: Vec<fdp_LaneAssignment> = []
+    let li: u64 = 0
+    while (li < lanes.len()) {
+        let acc = if (li < accounts.len()) { accounts[li].clone() } else { "" }
+        assignments.push(fdp_LaneAssignment {
+            lane_index: li.to_i64(),
+            account_id: acc,
+            ids: lanes[li].clone(),
+        })
+        li += 1
+    }
+    res.ok = true
+    res.lanes = lanes
+    res.assignments = assignments
+    res.sorted_accounts = accounts
+    res.effective_width = eff
+    res.needs_batch_id = res.lanes.len() > 1
+    res.pinned = pinned
+    res
+}
+
+// --- Demo.mts pure catalog & metadata ---
+
+fn fdp_demo_cases_all() -> Vec<fdp_DemoCaseSummary> {
+    let out: Vec<fdp_DemoCaseSummary> = []
+    // UI cases (TC-UI-001 .. TC-UI-005)
+    out.push(fdp_DemoCaseSummary {
+        id: "TC-UI-001",
+        title: "管理员登录",
+        kind: "ui",
+        module: "登录",
+        category: "登录",
+        risk: "",
+        depends_on: [],
+        start_url: "/",
+        password_placeholder: "$${ENV:TD_PASSWORD}",
+        description: "验证管理员在登录页输入正确账号和密码后可成功登录系统",
+        preconditions: "示例工单系统已启动且管理员账号 mock_admin 可正常访问",
+        steps: ["打开工单系统首页并输入管理员账号与密码", "点击【登录】按钮提交登录请求"],
+        expected: "登录成功，页面右上角显示当前用户为「测试管理员」",
+    })
+    out.push(fdp_DemoCaseSummary {
+        id: "TC-UI-002",
+        title: "新建高优先级工单",
+        kind: "ui",
+        module: "工单",
+        depends_on: ["TC-UI-001"],
+        start_url: "/",
+        description: "验证已登录管理员创建高优先级工单后列表正确展示工单标题与优先级",
+        preconditions: "管理员已登录示例工单系统并进入工单列表页",
+        steps: ["点击【新建工单】按钮打开创建表单", "输入工单标题「回放创建的工单」并选择优先级「高」", "点击【保存】按钮提交工单"],
+        expected: "页面提示「已创建」，工单列表首行展示「回放创建的工单」且优先级显示为「高」",
+    })
+    out.push(fdp_DemoCaseSummary {
+        id: "TC-UI-003",
+        title: "标题为空时不能保存",
+        kind: "ui",
+        module: "工单",
+        risk: "read",
+        depends_on: ["TC-UI-001"],
+        start_url: "/",
+        description: "验证新建工单未填写标题时被前端校验拦截并提示错误",
+        preconditions: "管理员已登录示例工单系统并进入工单列表页",
+        steps: ["点击【新建工单】按钮打开创建表单", "保持标题为空并点击【保存】按钮"],
+        expected: "工单未保存，标题输入框下方显示错误提示「请填写标题」",
+    })
+    out.push(fdp_DemoCaseSummary {
+        id: "TC-UI-004",
+        title: "按状态筛选已解决工单",
+        kind: "ui",
+        module: "工单",
+        risk: "read",
+        depends_on: ["TC-UI-001"],
+        start_url: "/",
+        description: "验证按「已解决」状态筛选工单后仅显示已解决状态的工单记录",
+        preconditions: "管理员已登录示例工单系统且列表存在待处理与已解决工单",
+        steps: ["在工单列表顶部状态筛选框中选择「已解决」"],
+        expected: "工单列表展示「帮助文档链接失效」，且不再显示待处理状态徽标",
+    })
+    out.push(fdp_DemoCaseSummary {
+        id: "TC-UI-005",
+        title: "未登录时显示登录表单",
+        kind: "ui",
+        module: "登录",
+        risk: "read",
+        depends_on: [],
+        start_url: "/",
+        description: "验证未登录用户访问工单系统首页时展示登录表单",
+        preconditions: "浏览器处于未登录会话状态且示例工单系统可访问",
+        steps: ["未登录状态下访问示例工单系统首页"],
+        expected: "页面展示登录表单并可见【登录】提交按钮",
+    })
+
+    // API cases (TC-API-001 .. TC-API-006)
+    out.push(fdp_DemoCaseSummary {
+        id: "TC-API-001",
+        title: "登录接口",
+        kind: "api",
+        module: "登录",
+        category: "登录",
+        depends_on: [],
+        method: "POST",
+        path: "/api/login",
+        expected_status: 200,
+        password_placeholder: "$${ENV:TD_PASSWORD}",
+        extract_keys: ["token"],
+        description: "验证使用有效管理员凭据调用登录接口返回认证令牌与管理员角色",
+        preconditions: "示例工单系统接口服务已启动且管理员账号凭据有效",
+        steps: ["使用管理员账号和密码发起登录业务请求并提取认证令牌"],
+        expected: "接口返回状态码 200，且响应用户信息角色为 admin",
+    })
+    out.push(fdp_DemoCaseSummary {
+        id: "TC-API-002",
+        title: "查询当前用户",
+        kind: "api",
+        module: "登录",
+        depends_on: ["TC-API-001"],
+        method: "GET",
+        path: "/api/me",
+        expected_status: 200,
+        description: "验证携带有效认证令牌查询当前登录用户信息接口返回正确账号",
+        preconditions: "已通过登录接口获取有效管理员认证令牌",
+        steps: ["携带管理员认证令牌发起当前用户信息查询请求"],
+        expected: "接口返回状态码 200，且响应用户名为 mock_admin",
+    })
+    out.push(fdp_DemoCaseSummary {
+        id: "TC-API-003",
+        title: "新建工单接口",
+        kind: "api",
+        module: "工单",
+        depends_on: ["TC-API-001"],
+        method: "POST",
+        path: "/api/tickets",
+        expected_status: 201,
+        extract_keys: ["ticket_id"],
+        description: "验证携带有效认证令牌提交高优先级工单创建请求成功入库",
+        preconditions: "已通过登录接口获取有效管理员认证令牌",
+        steps: ["携带认证令牌提交标题为「接口回放工单」、优先级为高的工单创建请求"],
+        expected: "接口返回状态码 201，工单状态为 open 且优先级为 high，并返回新工单标识",
+    })
+    out.push(fdp_DemoCaseSummary {
+        id: "TC-API-004",
+        title: "工单详情接口",
+        kind: "api",
+        module: "工单",
+        depends_on: ["TC-API-003"],
+        method: "GET",
+        path: "/api/tickets/{{ticket_id}}",
+        expected_status: 200,
+        description: "验证按新建工单返回的标识查询工单详情接口返回一致的标题数据",
+        preconditions: "已通过新建工单接口创建工单并提取有效工单标识",
+        steps: ["携带管理员认证令牌按已创建工单标识查询工单详情"],
+        expected: "接口返回状态码 200，且详情标题为「接口回放工单」",
+    })
+    out.push(fdp_DemoCaseSummary {
+        id: "TC-API-005",
+        title: "标题为空被拒绝",
+        kind: "api",
+        module: "工单",
+        depends_on: ["TC-API-001"],
+        method: "POST",
+        path: "/api/tickets",
+        expected_status: 422,
+        description: "验证新建工单接口在标题为空时返回参数校验错误",
+        preconditions: "已通过登录接口获取有效管理员认证令牌",
+        steps: ["携带认证令牌提交空标题工单创建请求"],
+        expected: "接口返回状态码 422，且错误码为 VALIDATION",
+    })
+    out.push(fdp_DemoCaseSummary {
+        id: "TC-API-006",
+        title: "未登录访问被拒绝",
+        kind: "api",
+        module: "登录",
+        depends_on: [],
+        method: "GET",
+        path: "/api/tickets",
+        expected_status: 401,
+        description: "验证未携带认证令牌访问工单列表接口返回未认证错误",
+        preconditions: "示例工单系统接口服务已启动且请求未携带认证令牌",
+        steps: ["不携带认证令牌直接请求工单列表接口"],
+        expected: "接口返回状态码 401，且错误码为 UNAUTHENTICATED",
+    })
+    out
+}
+
+fn fdp_demo_filter_cases(kind: str, module_name: str, case_id: str) -> Vec<fdp_DemoCaseSummary> {
+    let all = fdp_demo_cases_all()
+    let fk = kind.trim()
+    let fm = module_name.trim()
+    let fid = case_id.trim()
+    let out: Vec<fdp_DemoCaseSummary> = []
+    let i: u64 = 0
+    while (i < all.len()) {
+        let c = all[i].clone()
+        let ok_k = fk == "" || c.kind == fk
+        let ok_m = fm == "" || c.module == fm
+        let ok_id = fid == "" || c.id == fid
+        if (ok_k && ok_m && ok_id) {
+            out.push(c)
+        }
+        i += 1
+    }
+    out
+}
+
+fn fdp_demo_project_info(base_url: str, project_id: str, existing: Vec<str>) -> fdp_DemoProject {
+    let pid = if (project_id.trim() != "") { project_id.trim() } else { "ticket-desk" }
+    let url = if (base_url.trim() != "") { base_url.trim() } else { "http://127.0.0.1:8790" }
+    fdp_DemoProject {
+        project_id: pid.clone(),
+        title: "示例工单系统",
+        tag: "示例",
+        base_url: url,
+        auth: fdp_DemoAuth {
+            ui_case: "TC-UI-001",
+            api_case: "TC-API-001",
+            api_check_case: "TC-API-002",
+            auth_header: "Bearer {{token}}",
+        },
+        case_count: 11,
+        ui_count: 5,
+        api_count: 6,
+        already_installed: fdp_str_vec_contains(existing, pid),
+    }
+}
+
+// --- playwright-driver-pool.mts pure state machine ---
+
+fn fdp_pool_max_browsers() -> i64 { 6 }
+fn fdp_pool_default_idle_ms() -> i64 { 45000 }
+fn fdp_pool_reap_interval_ms() -> i64 { 15000 }
+
+fn fdp_pool_has_idle(slots: Vec<fdp_PoolSlot>) -> bool {
+    let i: u64 = 0
+    while (i < slots.len()) {
+        if (!slots[i].busy) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn fdp_pool_remove_at(slots: Vec<fdp_PoolSlot>, remove_idx: u64) -> Vec<fdp_PoolSlot> {
+    let out: Vec<fdp_PoolSlot> = []
+    let i: u64 = 0
+    while (i < slots.len()) {
+        if (i != remove_idx) {
+            out.push(slots[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+fn fdp_pool_fill_counts(res_in: fdp_PoolEvalRes) -> fdp_PoolEvalRes {
+    let res = res_in.clone()
+    let busy: i64 = 0
+    let idle: i64 = 0
+    let disc: i64 = 0
+    let i: u64 = 0
+    while (i < res.slots.len()) {
+        let s = res.slots[i].clone()
+        if (s.busy) {
+            busy += 1
+        } else {
+            idle += 1
+        }
+        if (!s.connected) {
+            disc += 1
+        }
+        i += 1
+    }
+    res.total = res.slots.len().to_i64()
+    res.busy_count = busy
+    res.idle_count = idle
+    res.disconnected_count = disc
+    res.should_schedule_reap = idle > 0
+    res
+}
+
+fn fdp_pool_acquire(req: fdp_PoolEvalReq) -> fdp_PoolEvalRes {
+    let res = fdp_PoolEvalRes {
+        ok: true,
+        op: "acquire",
+        enabled: req.enabled,
+        max_warm_browsers: fdp_pool_max_browsers(),
+        idle_ms: fdp_pool_default_idle_ms(),
+        reap_interval_ms: fdp_pool_reap_interval_ms(),
+    }
+    let slots = req.slots.clone()
+    let released: Vec<str> = []
+    let closed: Vec<str> = []
+    let n = slots.len()
+    let offset: u64 = 0
+    let found = false
+    let acquired = fdp_PoolSlot {}
+    let keep_rev: Vec<fdp_PoolSlot> = []
+
+    while (offset < n) {
+        let idx = n - offset - 1
+        let s = slots[idx].clone()
+        if (!found && !s.connected) {
+            closed.push(s.slot_id.clone())
+            if (s.temp_folder != "") {
+                released.push(s.temp_folder.clone())
+            }
+        } else if (!found && !s.busy && s.exe_path == req.exe_path) {
+            s.busy = true
+            s.last_used_ms = req.now_ms
+            s.handles_reffed = true
+            acquired = s.clone()
+            found = true
+            keep_rev.push(s)
+        } else {
+            keep_rev.push(s)
+        }
+        offset += 1
+    }
+
+    let kept: Vec<fdp_PoolSlot> = []
+    let kn = keep_rev.len()
+    let ki: u64 = 0
+    while (ki < kn) {
+        kept.push(keep_rev[kn - ki - 1].clone())
+        ki += 1
+    }
+    res.slots = kept
+    res.found = found
+    res.has_slot = found
+    res.slot = acquired
+    res.released_folders = released
+    res.closed_slot_ids = closed
+    fdp_pool_fill_counts(res)
+}
+
+fn fdp_pool_try_store(req: fdp_PoolEvalReq) -> fdp_PoolEvalRes {
+    let res = fdp_PoolEvalRes {
+        ok: true,
+        op: "try_store",
+        enabled: req.enabled,
+        max_warm_browsers: fdp_pool_max_browsers(),
+        idle_ms: fdp_pool_default_idle_ms(),
+        reap_interval_ms: fdp_pool_reap_interval_ms(),
+        slots: req.slots.clone(),
+    }
+    if (!req.enabled) {
+        res.stored = false
+        res.code = "POOL_DISABLED"
+        res.error = "warm browser pool is disabled"
+        return fdp_pool_fill_counts(res)
+    }
+    if (res.slots.len().to_i64() >= fdp_pool_max_browsers()) {
+        res.stored = false
+        res.code = "POOL_FULL"
+        res.error = "warm browser pool reached max capacity"
+        return fdp_pool_fill_counts(res)
+    }
+    let sid = if (req.slot_id.trim() != "") {
+        req.slot_id.trim()
+    } else {
+        "slot-${std.text.show(res.slots.len().to_i64() + 1)}"
+    }
+    let slot = fdp_PoolSlot {
+        slot_id: sid,
+        exe_path: req.exe_path.clone(),
+        temp_folder: req.temp_folder.clone(),
+        connected: true,
+        busy: true,
+        last_used_ms: req.now_ms,
+        handle_count: if (req.handle_count >= 0) { req.handle_count } else { 0 },
+        handles_reffed: true,
+    }
+    res.slots.push(slot.clone())
+    res.stored = true
+    res.has_slot = true
+    res.slot = slot
+    fdp_pool_fill_counts(res)
+}
+
+fn fdp_pool_return_slot(req: fdp_PoolEvalReq) -> fdp_PoolEvalRes {
+    let res = fdp_PoolEvalRes {
+        ok: true,
+        op: "return_slot",
+        enabled: req.enabled,
+        max_warm_browsers: fdp_pool_max_browsers(),
+        idle_ms: fdp_pool_default_idle_ms(),
+        reap_interval_ms: fdp_pool_reap_interval_ms(),
+    }
+    let out: Vec<fdp_PoolSlot> = []
+    let released: Vec<str> = []
+    let closed: Vec<str> = []
+    let found = false
+    let updated = fdp_PoolSlot {}
+    let i: u64 = 0
+    while (i < req.slots.len()) {
+        let s = req.slots[i].clone()
+        if (s.slot_id == req.slot_id && !found) {
+            found = true
+            if (s.connected) {
+                s.busy = false
+                s.last_used_ms = req.now_ms
+                s.handles_reffed = false
+                updated = s.clone()
+                out.push(s)
+            } else {
+                closed.push(s.slot_id.clone())
+                if (s.temp_folder != "") {
+                    released.push(s.temp_folder.clone())
+                }
+            }
+        } else {
+            out.push(s)
+        }
+        i += 1
+    }
+    res.slots = out
+    res.found = found
+    res.has_slot = found && updated.slot_id != ""
+    res.slot = updated
+    res.released_folders = released
+    res.closed_slot_ids = closed
+    fdp_pool_fill_counts(res)
+}
+
+fn fdp_pool_release_slot(req: fdp_PoolEvalReq) -> fdp_PoolEvalRes {
+    let res = fdp_PoolEvalRes {
+        ok: true,
+        op: "release_slot",
+        enabled: req.enabled,
+        max_warm_browsers: fdp_pool_max_browsers(),
+        idle_ms: fdp_pool_default_idle_ms(),
+        reap_interval_ms: fdp_pool_reap_interval_ms(),
+    }
+    let out: Vec<fdp_PoolSlot> = []
+    let released: Vec<str> = []
+    let closed: Vec<str> = []
+    let found = false
+    let i: u64 = 0
+    while (i < req.slots.len()) {
+        let s = req.slots[i].clone()
+        if (s.slot_id == req.slot_id && !found) {
+            found = true
+            closed.push(s.slot_id.clone())
+            if (s.temp_folder != "") {
+                released.push(s.temp_folder.clone())
+            }
+        } else {
+            out.push(s)
+        }
+        i += 1
+    }
+    res.slots = out
+    res.found = found
+    res.released_folders = released
+    res.closed_slot_ids = closed
+    fdp_pool_fill_counts(res)
+}
+
+fn fdp_pool_reap(req: fdp_PoolEvalReq) -> fdp_PoolEvalRes {
+    let idle_ms = if (req.idle_ms > 0) { req.idle_ms } else { fdp_pool_default_idle_ms() }
+    let cutoff = req.now_ms - idle_ms
+    let res = fdp_PoolEvalRes {
+        ok: true,
+        op: "reap",
+        enabled: req.enabled,
+        max_warm_browsers: fdp_pool_max_browsers(),
+        idle_ms: idle_ms,
+        reap_interval_ms: fdp_pool_reap_interval_ms(),
+    }
+    let out: Vec<fdp_PoolSlot> = []
+    let released: Vec<str> = []
+    let closed: Vec<str> = []
+    let i: u64 = 0
+    while (i < req.slots.len()) {
+        let s = req.slots[i].clone()
+        if (!s.busy && (s.last_used_ms <= cutoff || !s.connected)) {
+            closed.push(s.slot_id.clone())
+            if (s.temp_folder != "") {
+                released.push(s.temp_folder.clone())
+            }
+        } else {
+            out.push(s)
+        }
+        i += 1
+    }
+    res.slots = out
+    res.released_folders = released
+    res.closed_slot_ids = closed
+    fdp_pool_fill_counts(res)
+}
+
+fn fdp_pool_close_all(req: fdp_PoolEvalReq) -> fdp_PoolEvalRes {
+    let res = fdp_PoolEvalRes {
+        ok: true,
+        op: "close_pool",
+        enabled: req.enabled,
+        max_warm_browsers: fdp_pool_max_browsers(),
+        idle_ms: fdp_pool_default_idle_ms(),
+        reap_interval_ms: fdp_pool_reap_interval_ms(),
+        slots: [],
+    }
+    let released: Vec<str> = []
+    let closed: Vec<str> = []
+    let i: u64 = 0
+    while (i < req.slots.len()) {
+        let s = req.slots[i].clone()
+        closed.push(s.slot_id.clone())
+        if (s.temp_folder != "") {
+            released.push(s.temp_folder.clone())
+        }
+        i += 1
+    }
+    res.released_folders = released
+    res.closed_slot_ids = closed
+    fdp_pool_fill_counts(res)
+}
+
+// --- Public Route Handlers ---
+
+pub fn route_flow_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<fdp_FlowEvalReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"code\":\"INVALID_JSON\",\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let op = req.op.trim()
+    let res = fdp_FlowEvalRes { op: op.clone() }
+    if (op == "validate_routes") {
+        let (ok, err, valid) = fdp_validate_routes(req.routes.clone())
+        res.ok = ok
+        if (!ok) {
+            res.code = "INVALID_ROUTES"
+            res.error = err
+        } else {
+            res.routes = valid
+        }
+    } else if (op == "plan_flow") {
+        let (ok, err, lanes, pinned) = fdp_plan_flow(
+            req.cases.clone(),
+            req.selected.clone(),
+            req.has_selected,
+            req.mode.clone(),
+            req.width,
+            req.login_ids.clone(),
+        )
+        res.ok = ok
+        if (!ok) {
+            res.code = "PLAN_ERROR"
+            res.error = err
+        } else {
+            res.lanes = lanes
+            res.pinned = pinned
+            res.needs_batch_id = res.lanes.len() > 1
+        }
+    } else if (op == "queue_preflight") {
+        res = fdp_queue_preflight(req)
+    } else if (op == "demo_catalog") {
+        res.demo_cases = fdp_demo_filter_cases(req.kind.clone(), req.module.clone(), req.case_id.clone())
+    } else if (op == "demo_project") {
+        res.demo_project = fdp_demo_project_info(req.base_url.clone(), req.project_id.clone(), req.existing_project_ids.clone())
+    } else {
+        let err_res = fdp_FlowEvalRes {
+            ok: false,
+            op: op.clone(),
+            code: "UNKNOWN_OP",
+            error: "unknown_op:${op}",
+        }
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", std.json.encode(err_res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+pub fn route_driver_pool_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<fdp_PoolEvalReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"code\":\"INVALID_JSON\",\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let op = req.op.trim()
+    let res = fdp_PoolEvalRes { op: op.clone() }
+    if (op == "acquire") {
+        res = fdp_pool_acquire(req)
+    } else if (op == "try_store") {
+        res = fdp_pool_try_store(req)
+    } else if (op == "return_slot") {
+        res = fdp_pool_return_slot(req)
+    } else if (op == "release_slot") {
+        res = fdp_pool_release_slot(req)
+    } else if (op == "reap") {
+        res = fdp_pool_reap(req)
+    } else if (op == "close_pool") {
+        res = fdp_pool_close_all(req)
+    } else if (op == "stats") {
+        let idle_ms = if (req.idle_ms > 0) { req.idle_ms } else { fdp_pool_default_idle_ms() }
+        res.ok = true
+        res.enabled = req.enabled
+        res.max_warm_browsers = fdp_pool_max_browsers()
+        res.idle_ms = idle_ms
+        res.reap_interval_ms = fdp_pool_reap_interval_ms()
+        res.slots = req.slots.clone()
+        res = fdp_pool_fill_counts(res)
+    } else {
+        let err_res = fdp_PoolEvalRes {
+            ok: false,
+            op: op.clone(),
+            code: "UNKNOWN_OP",
+            error: "unknown_op:${op}",
+        }
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", std.json.encode(err_res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "r82 flow_demo_pool_rules validate plan demo catalog and warm pool" {
+    // 1. validate_routes: valid & invalid
+    let (v_ok, _, v_out) = fdp_validate_routes([
+        fdp_RouteEntry { kind: "api", ids: ["TC-API-001", "TC-API-002"] },
+        fdp_RouteEntry { kind: "ui", ids: ["TC-UI-001"] },
+    ])
+    assert(v_ok && v_out.len() == 2)
+    let (v_bad_kind, _, _) = fdp_validate_routes([fdp_RouteEntry { kind: "e2e", ids: ["A"] }])
+    assert(!v_bad_kind)
+    let (v_bad_dup, _, _) = fdp_validate_routes([fdp_RouteEntry { kind: "api", ids: ["A", "A"] }])
+    assert(!v_bad_dup)
+
+    // 2. plan_flow: shared login across two independent roots splits into 2 lanes
+    let cases: Vec<fdp_FlowCase> = [
+        fdp_FlowCase { id: "LOGIN", kind: "api", lifecycle: "active", replayable: true },
+        fdp_FlowCase { id: "A", kind: "api", lifecycle: "active", replayable: true, depends_on: ["LOGIN"] },
+        fdp_FlowCase { id: "B", kind: "api", lifecycle: "active", replayable: true, depends_on: ["LOGIN"] },
+    ]
+    let (p_ok, _, lanes, pinned) = fdp_plan_flow(cases.clone(), ["A", "B"], true, "api", 2, ["LOGIN"])
+    assert(p_ok && !pinned && lanes.len() == 2)
+
+    // 3. plan_flow: account auth_override pins to 1 lane
+    let pinned_cases: Vec<fdp_FlowCase> = [
+        fdp_FlowCase { id: "LOGIN", kind: "api", lifecycle: "active", replayable: true },
+        fdp_FlowCase { id: "A", kind: "api", lifecycle: "active", replayable: true, depends_on: ["LOGIN"], auth_override_mode: "account" },
+        fdp_FlowCase { id: "B", kind: "api", lifecycle: "active", replayable: true, depends_on: ["LOGIN"] },
+    ]
+    let (pp_ok, _, pp_lanes, pp_pinned) = fdp_plan_flow(pinned_cases, ["A", "B"], true, "api", 2, ["LOGIN"])
+    assert(pp_ok && pp_pinned && pp_lanes.len() == 1)
+
+    // 4. demo catalog & project metadata
+    let all_demo = fdp_demo_cases_all()
+    assert(all_demo.len() == 11)
+    assert(fdp_demo_filter_cases("ui", "", "").len() == 5)
+    assert(fdp_demo_filter_cases("api", "", "").len() == 6)
+    let proj = fdp_demo_project_info("", "", ["ticket-desk"])
+    assert(proj.project_id == "ticket-desk" && proj.already_installed)
+
+    // 5. warm browser pool state machine: store -> return -> acquire -> reap -> close
+    let s1 = fdp_pool_try_store(fdp_PoolEvalReq {
+        op: "try_store",
+        enabled: true,
+        slot_id: "s1",
+        exe_path: "/usr/bin/chromium",
+        temp_folder: "/tmp/p1",
+        now_ms: 1000,
+    })
+    assert(s1.stored && s1.busy_count == 1)
+    let r1 = fdp_pool_return_slot(fdp_PoolEvalReq {
+        op: "return_slot",
+        slots: s1.slots.clone(),
+        slot_id: "s1",
+        now_ms: 2000,
+    })
+    assert(r1.found && r1.idle_count == 1 && r1.should_schedule_reap)
+    let a1 = fdp_pool_acquire(fdp_PoolEvalReq {
+        op: "acquire",
+        slots: r1.slots.clone(),
+        exe_path: "/usr/bin/chromium",
+        now_ms: 3000,
+    })
+    assert(a1.found && a1.slot.slot_id == "s1" && a1.busy_count == 1)
+    let reaped = fdp_pool_reap(fdp_PoolEvalReq {
+        op: "reap",
+        slots: r1.slots.clone(),
+        now_ms: 50000,
+        idle_ms: 45000,
+    })
+    assert(reaped.total == 0 && reaped.released_folders.len() == 1)
+    let closed = fdp_pool_close_all(fdp_PoolEvalReq {
+        op: "close_pool",
+        slots: s1.slots.clone(),
+    })
+    assert(closed.total == 0 && closed.closed_slot_ids.len() == 1)
+}

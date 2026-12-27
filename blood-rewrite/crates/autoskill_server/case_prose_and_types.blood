@@ -2248,6 +2248,17 @@ pub fn route_cases_prose_synthesize(state: PersistedState, body: str) -> RouteRe
     }
 }
 
+pub fn cli_prose_synthesize_json(raw_json: str) -> (i64, str) {
+    let req = std.json.decode<cpt_ProseReq>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"ok\":false,\"error\":\"invalid_json\"}")
+        }
+    }
+    let res = cpt_eval_req(req)
+    let code: i64 = if (res.code == "unknown_op") { 1 } else { 0 }
+    (code, std.json.encode(res))
+}
+
 test "r81 case_prose_and_types synthesizes Chinese prose and type helpers" {
     assert(cpt_humanize_page_name("https://example.com/login.html", "", "") == "登录页面")
     assert(cpt_humanize_page_name("https://example.com/004-form-controls.html", "", "") == "表单控件综合页")

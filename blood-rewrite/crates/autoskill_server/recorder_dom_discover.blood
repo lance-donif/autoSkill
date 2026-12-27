@@ -1,0 +1,1609 @@
+namespace autoskill_server
+
+// R82: Pure deterministic logic migrated from
+// - skills/autoskill/app/autoskill/recorder/dom-discover.mts
+// Zero DOM/Playwright/fs/network/async I/O. Windows-native compatible.
+
+pub const RDD_MAX_VISIBLE: u64 = 80
+pub const RDD_MAX_GLOBAL_NAV_VISIBLE: u64 = 25
+pub const RDD_MAX_DISABLED_VISIBLE: u64 = 20
+pub const RDD_MAX_HOVER_HINTS: u64 = 30
+pub const RDD_MAX_GLOBAL_NAV_HOVER_HINTS: u64 = 5
+pub const RDD_MAX_FILE_INPUTS: u64 = 15
+pub const RDD_MAX_IFRAMES: u64 = 10
+pub const RDD_MAX_SELECT_OPTIONS: u64 = 30
+pub const RDD_MAX_HOVER_REVEALED: u64 = 20
+pub const RDD_COMPACT_STR_MAX: u64 = 160
+pub const RDD_COMPACT_OPTION_MAX: u64 = 8
+pub const RDD_PAYLOAD_MAX_CHARS: u64 = 15000
+
+@derive(std.Json)
+pub struct RddBoundOut {
+    pub kind: str = "none"
+    pub num_value: str = ""
+    pub str_value: str = ""
+}
+
+@derive(std.Json)
+pub struct RddFieldNamesOut {
+    pub name: str = ""
+    pub field: str = ""
+}
+
+@derive(std.Json)
+pub struct RddLocatorOut {
+    pub by: str = ""
+    pub value: str = ""
+    pub role: str = ""
+    pub name: str = ""
+}
+
+@derive(std.Json)
+pub struct RddBudgetState {
+    pub main_visible_count: u64 = 0
+    pub nav_visible_count: u64 = 0
+    pub global_nav_count: u64 = 0
+    pub in_global_nav: bool = false
+    pub in_dialog: bool = false
+}
+
+@derive(std.Json)
+pub struct RddBudgetOut {
+    pub allowed: bool = false
+    pub main_visible_count: u64 = 0
+    pub nav_visible_count: u64 = 0
+    pub global_nav_count: u64 = 0
+}
+
+@derive(std.Json)
+pub struct RddControlInput {
+    pub tag: str = ""
+    pub role: str = ""
+    pub name: str = ""
+    pub label: str = ""
+    pub field: str = ""
+    pub selector: str = ""
+    pub input_type: str = ""
+    pub control_kind: str = ""
+    pub click_target: str = ""
+    pub source: str = ""
+    pub in_shadow: bool = false
+    pub in_frame: bool = false
+    pub in_global_nav: bool = false
+    pub in_dialog: bool = false
+    pub dialog_label: str = ""
+    pub frame_path: Vec<str> = []
+    pub shadow_path: Vec<str> = []
+    pub frame_selector: str = ""
+    pub options: Vec<str> = []
+    pub has_options: bool = false
+    pub has_constraints: bool = false
+    pub required: bool = false
+    pub disabled: bool = false
+    pub readonly: bool = false
+    pub multiple: bool = false
+    pub draggable: bool = false
+}
+
+@derive(std.Json)
+pub struct RddSlimControlOut {
+    pub tag: str = ""
+    pub role: str = ""
+    pub name: str = ""
+    pub label: str = ""
+    pub field: str = ""
+    pub selector: str = ""
+    pub input_type: str = ""
+    pub control_kind: str = ""
+    pub click_target: str = ""
+    pub source: str = ""
+    pub in_shadow: bool = false
+    pub in_frame: bool = false
+    pub in_global_nav: bool = false
+    pub in_dialog: bool = false
+    pub dialog_label: str = ""
+    pub frame_path: Vec<str> = []
+    pub shadow_path: Vec<str> = []
+    pub options: Vec<str> = []
+    pub options_count: u64 = 0
+    pub required: bool = false
+    pub disabled: bool = false
+    pub readonly: bool = false
+    pub multiple: bool = false
+    pub draggable: bool = false
+    pub has_locator: bool = false
+}
+
+@derive(std.Json)
+pub struct RddFitControlsOut {
+    pub controls: Vec<RddSlimControlOut> = []
+    pub total_count: u64 = 0
+    pub kept_count: u64 = 0
+    pub truncated: bool = false
+}
+
+@derive(std.Json)
+pub struct RddCompactItemCapsOut {
+    pub cap: u64 = 0
+    pub found: bool = false
+}
+
+@derive(std.Json)
+pub struct RecorderDomDiscoverReq {
+    pub op: str = ""
+    pub text: str = ""
+    pub tag: str = ""
+    pub role: str = ""
+    pub input_type: str = ""
+    pub name: str = ""
+    pub field: str = ""
+    pub label: str = ""
+    pub selector: str = ""
+    pub click_target: str = ""
+    pub id: str = ""
+    pub src: str = ""
+    pub class_name: str = ""
+    pub testid: str = ""
+    pub exact_text: str = ""
+    pub contenteditable: str = ""
+    pub has_contenteditable: bool = false
+    pub has_href: bool = false
+    pub has_download: bool = false
+    pub has_multiple: bool = false
+    pub size: u64 = 0
+    pub has_aria_sort: bool = false
+    pub has_data_sort_field: bool = false
+    pub has_aria_multiselectable: bool = false
+    pub has_aria_haspopup: bool = false
+    pub has_constraints_attr: bool = false
+    pub has_options: bool = false
+    pub is_disabled_attr: bool = false
+    pub is_draggable_attr: bool = false
+    pub is_unique_visible_text: bool = false
+    pub is_menu_or_tab_hint: bool = false
+    pub has_nested_form_el: bool = false
+    pub child_count: u64 = 0
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub max_len: u64 = 160
+    pub max_options: u64 = 8
+    pub max_chars: u64 = 15000
+    pub frame_path: Vec<str> = []
+    pub shadow_path: Vec<str> = []
+    pub frame_selector: str = ""
+    pub in_dialog: bool = false
+    pub in_global_nav: bool = false
+    pub attr_name: str = ""
+    pub attr_data_field: str = ""
+    pub attr_data_sort_field: str = ""
+    pub attr_data_testid: str = ""
+    pub budget: RddBudgetState = RddBudgetState {}
+    pub control: RddControlInput = RddControlInput {}
+    pub controls: Vec<RddControlInput> = []
+    pub key: str = ""
+}
+
+@derive(std.Json)
+pub struct RecorderDomDiscoverRes {
+    pub ok: bool = true
+    pub op: str = ""
+    pub flag: bool = false
+    pub count: u64 = 0
+    pub text: str = ""
+    pub bound: RddBoundOut = RddBoundOut {}
+    pub field_names: RddFieldNamesOut = RddFieldNamesOut {}
+    pub locator: RddLocatorOut = RddLocatorOut {}
+    pub budget: RddBudgetOut = RddBudgetOut {}
+    pub slim: RddSlimControlOut = RddSlimControlOut {}
+    pub fit: RddFitControlsOut = RddFitControlsOut {}
+    pub cap_info: RddCompactItemCapsOut = RddCompactItemCapsOut {}
+    pub backend: str = "blood"
+}
+
+fn rdd_is_ascii_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+fn rdd_is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn rdd_is_ascii_upper(b: u8) -> bool {
+    b >= 65 && b <= 90
+}
+
+fn rdd_is_ascii_lower(b: u8) -> bool {
+    b >= 97 && b <= 122
+}
+
+fn rdd_is_ascii_alnum(b: u8) -> bool {
+    rdd_is_ascii_digit(b) || rdd_is_ascii_upper(b) || rdd_is_ascii_lower(b)
+}
+
+fn rdd_is_word_byte(b: u8) -> bool {
+    rdd_is_ascii_alnum(b) || b == 95
+}
+
+fn rdd_is_css_unshifted(b: u8) -> bool {
+    rdd_is_word_byte(b) || b == 45
+}
+
+fn rdd_ascii_lower(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b >= 65 && b <= 90) {
+            out.push(b + 32u8)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn rdd_norm_text(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let pending_space = false
+    let started = false
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (rdd_is_ascii_space(b)) {
+            if (started) {
+                pending_space = true
+            }
+        } else {
+            if (pending_space) {
+                out.push(32u8)
+                pending_space = false
+            }
+            out.push(b)
+            started = true
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+fn rdd_utf8_char_count(s: str) -> u64 {
+    let bytes = std.bytes.of_str(s)
+    let count: u64 = 0
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b < 128 || b >= 192) {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+fn rdd_utf8_prefix_chars(s: str, max_chars: u64) -> str {
+    if (max_chars == 0) {
+        return ""
+    }
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let chars: u64 = 0
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        let is_lead = b < 128 || b >= 192
+        if (is_lead) {
+            if (chars >= max_chars) {
+                break
+            }
+            chars += 1
+        }
+        out.push(b)
+        i += 1
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+fn rdd_truncate_discover_text(raw: str, max_len: u64) -> str {
+    let trimmed = raw.trim()
+    let cap = if (max_len == 0) { RDD_COMPACT_STR_MAX } else { max_len }
+    if (rdd_utf8_char_count(trimmed.clone()) <= cap) {
+        return trimmed
+    }
+    if (cap <= 1) {
+        return "…"
+    }
+    let head = rdd_utf8_prefix_chars(trimmed, cap - 1)
+    "${head}…"
+}
+
+fn rdd_css_escape(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (!rdd_is_css_unshifted(b)) {
+            out.push(92u8)
+        }
+        out.push(b)
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn rdd_escape_attr_value(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b == 92u8 || b == 34u8) {
+            out.push(92u8)
+        }
+        out.push(b)
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn rdd_contains_any_punct(s: str) -> bool {
+    s.contains(";") || s.contains("{") || s.contains("}") || s.contains("(") || s.contains(")")
+}
+
+fn rdd_has_ident_word_after_prefix(s: str, prefix: str) -> bool {
+    if (!s.contains(prefix.clone())) {
+        return false
+    }
+    let segs = s.split(prefix.clone())
+    let idx: u64 = 1
+    while (idx < segs.len()) {
+        let before = segs[idx - 1]
+        let ok_boundary = if (before == "") {
+            true
+        } else {
+            let bb = std.bytes.of_str(before)
+            bb.len() > 0 && rdd_is_ascii_space(bb[bb.len() - 1])
+        }
+        if (ok_boundary) {
+            let after = segs[idx]
+            let ab = std.bytes.of_str(after)
+            let p: u64 = 0
+            while (p < ab.len() && rdd_is_word_byte(ab[p])) {
+                p += 1
+            }
+            if (p > 0) {
+                while (p < ab.len() && rdd_is_ascii_space(ab[p])) {
+                    p += 1
+                }
+                if (p < ab.len() && ab[p] == 61u8) {
+                    return true
+                }
+            }
+        }
+        idx += 1
+    }
+    false
+}
+
+fn rdd_looks_like_script_text(raw: str) -> bool {
+    let s = raw.trim()
+    if (s == "") {
+        return false
+    }
+    if (!rdd_contains_any_punct(s.clone())) {
+        return false
+    }
+    if (s.contains("document.getElementById")
+        || s.contains("document.querySelector")
+        || s.contains("document.write")
+        || s.contains("window.location")
+        || s.contains("window.onload")
+        || s.contains("window.addEventListener")
+        || s.contains("console.log(")
+        || s.contains("console.warn(")
+        || s.contains("console.error(")
+        || s.contains("console.info(")
+        || s.contains("=>{")
+        || s.contains("=> {")) {
+        return true
+    }
+    if (s.starts_with("function(") || s.starts_with("function (") || s.contains(" function(") || s.contains(" function (")) {
+        return true
+    }
+    if (s.starts_with("function ") && s.contains("(")) {
+        return true
+    }
+    if (s.contains(" function ") && s.contains("(")) {
+        return true
+    }
+    if (rdd_has_ident_word_after_prefix(s.clone(), "var ")) {
+        return true
+    }
+    if (rdd_has_ident_word_after_prefix(s.clone(), "let ")) {
+        return true
+    }
+    if (rdd_has_ident_word_after_prefix(s.clone(), "const ")) {
+        return true
+    }
+    false
+}
+
+fn rdd_is_numeric_bound(raw: str) -> bool {
+    let bytes = std.bytes.of_str(raw)
+    if (bytes.len() == 0) {
+        return false
+    }
+    let i: u64 = 0
+    if (bytes[i] == 45u8) {
+        i += 1
+        if (i >= bytes.len()) {
+            return false
+        }
+    }
+    let int_digits: u64 = 0
+    while (i < bytes.len() && rdd_is_ascii_digit(bytes[i])) {
+        int_digits += 1
+        i += 1
+    }
+    if (int_digits == 0) {
+        return false
+    }
+    if (i == bytes.len()) {
+        return true
+    }
+    if (bytes[i] != 46u8) {
+        return false
+    }
+    i += 1
+    let frac_digits: u64 = 0
+    while (i < bytes.len() && rdd_is_ascii_digit(bytes[i])) {
+        frac_digits += 1
+        i += 1
+    }
+    frac_digits > 0 && i == bytes.len()
+}
+
+fn rdd_parse_bound(raw: str) -> RddBoundOut {
+    let trimmed = raw.trim()
+    if (trimmed == "") {
+        return RddBoundOut { kind: "none", num_value: "", str_value: "" }
+    }
+    if (rdd_is_numeric_bound(trimmed.clone())) {
+        return RddBoundOut { kind: "number", num_value: trimmed.clone(), str_value: "" }
+    }
+    RddBoundOut { kind: "string", num_value: "", str_value: trimmed }
+}
+
+fn rdd_read_length(raw: str) -> (bool, u64) {
+    let trimmed = raw.trim()
+    if (trimmed == "") {
+        return (false, 0)
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let i: u64 = 0
+    if (bytes[0] == 45u8) {
+        return (false, 0)
+    }
+    let val: u64 = 0
+    let digits: u64 = 0
+    while (i < bytes.len() && rdd_is_ascii_digit(bytes[i])) {
+        let d = (bytes[i] - 48u8).to_u64()
+        val = val * 10 + d
+        digits += 1
+        i += 1
+    }
+    if (digits == 0) {
+        return (false, 0)
+    }
+    if (i < bytes.len()) {
+        if (bytes[i] != 46u8) {
+            return (false, 0)
+        }
+        i += 1
+        let fdigits: u64 = 0
+        while (i < bytes.len() && rdd_is_ascii_digit(bytes[i])) {
+            fdigits += 1
+            i += 1
+        }
+        if (fdigits == 0 || i != bytes.len()) {
+            return (false, 0)
+        }
+    }
+    (true, val)
+}
+
+fn rdd_is_button_input_type(t: str) -> bool {
+    t == "button" || t == "submit" || t == "reset" || t == "image"
+}
+
+fn rdd_is_date_input_type(t: str) -> bool {
+    t == "date" || t == "datetime" || t == "datetime-local" || t == "month" || t == "time" || t == "week"
+}
+
+fn rdd_is_number_input_type(t: str) -> bool {
+    t == "number" || t == "range" || t == "integer" || t == "decimal" || t == "float"
+}
+
+fn rdd_is_icon_tag(tag: str) -> bool {
+    tag == "svg" || tag == "i" || tag == "img"
+}
+
+fn rdd_is_sibling_tag(tag: str) -> bool {
+    tag == "div" || tag == "li" || tag == "a" || tag == "span"
+}
+
+fn rdd_is_constraint_tag(tag: str) -> bool {
+    tag == "input" || tag == "select" || tag == "textarea"
+}
+
+fn rdd_is_constraint_role(role: str) -> bool {
+    role == "textbox"
+        || role == "searchbox"
+        || role == "combobox"
+        || role == "listbox"
+        || role == "spinbutton"
+        || role == "slider"
+        || role == "checkbox"
+        || role == "radio"
+        || role == "switch"
+}
+
+fn rdd_role_to_type(role: str) -> str {
+    if (role == "spinbutton") { return "number" }
+    if (role == "slider") { return "range" }
+    if (role == "searchbox") { return "search" }
+    if (role == "combobox" || role == "listbox") { return "select" }
+    if (role == "checkbox" || role == "switch") { return "checkbox" }
+    if (role == "radio") { return "radio" }
+    if (role == "textbox") { return "text" }
+    ""
+}
+
+fn rdd_input_type_to_role(input_type: str) -> str {
+    if (input_type == "number") { return "spinbutton" }
+    if (input_type == "range") { return "slider" }
+    if (input_type == "search") { return "searchbox" }
+    if (input_type == "checkbox") { return "checkbox" }
+    if (input_type == "radio") { return "radio" }
+    if (input_type == "file") { return "file" }
+    "textbox"
+}
+
+fn rdd_is_content_editable(has_attr: bool, val: str) -> bool {
+    if (!has_attr) {
+        return false
+    }
+    let lv = rdd_ascii_lower(val.trim())
+    lv == "" || lv == "true" || lv == "plaintext-only"
+}
+
+fn rdd_resolve_input_type(
+    tag: str,
+    raw_type: str,
+    role: str,
+    has_download: bool,
+    has_ce: bool,
+    ce_val: str,
+) -> str {
+    let lt = rdd_ascii_lower(tag.trim())
+    if (lt == "input") {
+        let rt = rdd_ascii_lower(raw_type.trim())
+        let resolved = if (rt == "") { "text" } else { rt }
+        if (rdd_is_button_input_type(resolved.clone())) {
+            return ""
+        }
+        return resolved
+    }
+    if (lt == "select" || lt == "textarea") {
+        return lt
+    }
+    if (lt == "a" && has_download) {
+        return "download"
+    }
+    let lr = rdd_ascii_lower(role.trim())
+    let mapped = rdd_role_to_type(lr)
+    if (mapped != "") {
+        return mapped
+    }
+    if (rdd_is_content_editable(has_ce, ce_val)) {
+        return "richtext"
+    }
+    ""
+}
+
+fn rdd_resolve_role(
+    tag: str,
+    raw_role: str,
+    raw_type: str,
+    input_type: str,
+    has_href: bool,
+    multiple: bool,
+    size: u64,
+) -> str {
+    let explicit = rdd_ascii_lower(rdd_norm_text(raw_role))
+    if (explicit != "") {
+        return explicit
+    }
+    let lt = rdd_ascii_lower(tag.trim())
+    if (lt == "th") { return "columnheader" }
+    if (lt == "a" && has_href) { return "link" }
+    if (lt == "button") { return "button" }
+    if (lt == "textarea") { return "textbox" }
+    if (lt == "select") {
+        if (multiple || size > 1) { return "listbox" }
+        return "combobox"
+    }
+    if (lt != "input") {
+        return lt
+    }
+    let rt = rdd_ascii_lower(raw_type.trim())
+    let resolved_t = if (rt == "") { "text" } else { rt }
+    if (rdd_is_button_input_type(resolved_t)) {
+        return "button"
+    }
+    rdd_input_type_to_role(input_type)
+}
+
+fn rdd_should_extract_constraints(
+    tag: str,
+    raw_type: str,
+    role: str,
+    has_ce: bool,
+    ce_val: str,
+    has_aria_multi: bool,
+    has_download: bool,
+    has_constraints_attr: bool,
+) -> bool {
+    let lt = rdd_ascii_lower(tag.trim())
+    if (lt == "input") {
+        let rt = rdd_ascii_lower(raw_type.trim())
+        let resolved_t = if (rt == "") { "text" } else { rt }
+        if (rdd_is_button_input_type(resolved_t)) {
+            return false
+        }
+    }
+    let lr = rdd_ascii_lower(role.trim())
+    if (rdd_is_constraint_tag(lt.clone()) || rdd_is_constraint_role(lr)) {
+        return true
+    }
+    if (rdd_is_content_editable(has_ce, ce_val)) {
+        return true
+    }
+    if (has_aria_multi) {
+        return true
+    }
+    if (lt == "a" && has_download) {
+        return true
+    }
+    has_constraints_attr
+}
+
+fn rdd_infer_action_kind(blob: str, has_aria_sort: bool, has_data_sort_field: bool) -> str {
+    let lb = rdd_ascii_lower(blob)
+    if (blob.contains("上一页") || blob.contains("下一页") || blob.contains("首页")
+        || blob.contains("末页") || blob.contains("尾页") || blob.contains("跳至")
+        || blob.contains("分页") || lb.contains("prev page") || lb.contains("previous page")
+        || lb.contains("next page") || lb.contains("pagination") || lb.contains("pager")) {
+        return "pagination"
+    }
+    if (has_aria_sort || has_data_sort_field
+        || blob.contains("排序") || blob.contains("升序") || blob.contains("降序")
+        || lb.contains("sort by") || lb.contains("sort_by") || lb.contains("sort-by")
+        || lb == "sort" || lb.starts_with("sort ") || lb.ends_with(" sort") || lb.contains(" sort ")) {
+        return "sort"
+    }
+    if (blob.contains("筛选") || blob.contains("过滤") || blob.contains("重置筛选")
+        || lb == "filter" || lb.starts_with("filter ") || lb.ends_with(" filter") || lb.contains(" filter ")
+        || lb.contains("filter_") || lb.contains("filter-")) {
+        return "filter"
+    }
+    if (blob.contains("权限") || blob.contains("授权") || blob.contains("审批")
+        || blob.contains("角色分配") || blob.contains("访问控制") || blob.contains("登录解锁")
+        || lb.contains("permission") || lb.contains("authorize")
+        || lb.contains("role guard") || lb.contains("role-guard") || lb.contains("role_guard")
+        || lb.contains("access control") || lb.contains("access-control") || lb.contains("access_control")) {
+        return "permission_gate"
+    }
+    if (blob.contains("发布") || blob.contains("上架") || blob.contains("下架")
+        || blob.contains("启用") || blob.contains("停用") || blob.contains("禁用")
+        || blob.contains("激活") || blob.contains("归档") || blob.contains("撤回")
+        || blob.contains("审核") || blob.contains("驳回") || blob.contains("提交审核")
+        || blob.contains("开启") || blob.contains("关闭")
+        || lb.contains("unpublish") || lb.contains("publish")
+        || lb.contains("disable") || lb.contains("enable")
+        || lb.contains("deactivate") || lb.contains("activate")
+        || lb.contains("archive") || lb.contains("approve") || lb.contains("reject")) {
+        return "state_action"
+    }
+    "action"
+}
+
+fn rdd_is_search_hint(blob: str) -> bool {
+    let lb = rdd_ascii_lower(blob.trim())
+    blob.starts_with("搜索") || blob.starts_with("查询") || blob.starts_with("检索")
+        || lb.starts_with("search") || blob.contains("搜索关键词")
+        || (blob.contains("请输入") && (blob.contains("搜索") || blob.contains("查询") || blob.contains("关键词")))
+        || lb.contains("search input") || lb.contains("search box") || lb.contains("search keyword")
+}
+
+fn rdd_infer_control_kind(
+    tag: str,
+    role: str,
+    input_type: str,
+    label: str,
+    name: str,
+    selector: str,
+    has_download: bool,
+    has_ce: bool,
+    ce_val: str,
+    has_aria_multi: bool,
+    multiple: bool,
+    has_options: bool,
+    has_aria_sort: bool,
+    has_data_sort_field: bool,
+) -> str {
+    let lt = rdd_ascii_lower(tag.trim())
+    let lr = rdd_ascii_lower(role.trim())
+    let it = rdd_ascii_lower(input_type.trim())
+    let parts: Vec<str> = []
+    if (label != "") { parts.push(label.clone()) }
+    if (name != "") { parts.push(name.clone()) }
+    if (selector != "") { parts.push(selector.clone()) }
+    let blob = rdd_join_str(parts, " ")
+    if (it == "color") { return "color" }
+    if (it == "range" || lr == "slider") { return "range" }
+    if (rdd_is_content_editable(has_ce, ce_val) || it == "richtext") { return "richtext" }
+    if ((lt == "a" && has_download) || it == "download") { return "download" }
+    if (it == "file" || lr == "file") { return "file" }
+    if (rdd_is_number_input_type(it.clone()) || lr == "spinbutton") { return "number" }
+    if (rdd_is_date_input_type(it.clone())) { return "date" }
+    if (lr == "switch") { return "switch" }
+    if (lr == "checkbox" || it == "checkbox") { return "checkbox" }
+    if (lr == "radio" || it == "radio") { return "radio" }
+    if (it == "search" || lr == "searchbox" || ((lt == "input" || lr == "textbox") && rdd_is_search_hint(blob.clone()))) {
+        return "search"
+    }
+    if (has_aria_multi || ((lt == "select" || lr == "listbox" || lr == "combobox") && multiple)) {
+        return "multiselect"
+    }
+    if (lt == "select" || it == "select" || it == "radio" || lr == "combobox" || lr == "listbox" || lr == "radio" || has_options) {
+        return "enum"
+    }
+    if (lt == "textarea" || lr == "textbox" || (lt == "input" && it != "")) {
+        return "textbox"
+    }
+    rdd_infer_action_kind(blob, has_aria_sort, has_data_sort_field)
+}
+
+fn rdd_join_str(items: Vec<str>, sep: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (i == 0) {
+            out = items[i].clone()
+        } else {
+            out = "${out}${sep}${items[i]}"
+        }
+        i += 1
+    }
+    out
+}
+
+fn rdd_non_empty_join(items: Vec<str>, sep: str) -> str {
+    let kept: Vec<str> = []
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (items[i] != "") {
+            kept.push(items[i].clone())
+        }
+        i += 1
+    }
+    rdd_join_str(kept, sep)
+}
+
+fn rdd_class_tokens(class_name: str) -> Vec<str> {
+    let norm = rdd_norm_text(class_name)
+    if (norm == "") {
+        return []
+    }
+    norm.split(" ")
+}
+
+fn rdd_is_exact_ui_item_class(tok: str) -> bool {
+    tok == "el-menu-item"
+        || tok == "el-sub-menu__title"
+        || tok == "el-submenu__title"
+        || tok == "el-tabs__item"
+        || tok == "el-dropdown-menu__item"
+        || tok == "el-segmented__item"
+        || tok == "el-radio-button"
+        || tok == "ant-menu-item"
+        || tok == "ant-menu-submenu-title"
+        || tok == "ant-tabs-tab"
+        || tok == "ant-dropdown-menu-item"
+        || tok == "ant-segmented-item"
+        || tok == "layui-nav-item"
+}
+
+fn rdd_is_custom_ui_item_token(tok: str) -> bool {
+    let lt = rdd_ascii_lower(tok)
+    let suffixes: Vec<str> = ["menu-item", "nav-item", "tab-item", "sidebar-item", "sider-item"]
+    let i: u64 = 0
+    while (i < suffixes.len()) {
+        let suf = suffixes[i].clone()
+        if (lt == suf) {
+            return true
+        }
+        let dash_suf = "-${suf}"
+        if (lt.ends_with(dash_suf.clone())) {
+            let prefix_len = lt.len() - dash_suf.len()
+            let pb = std.bytes.of_str(lt)
+            if (prefix_len > 0) {
+                let all_alnum = true
+                let k: u64 = 0
+                while (k < prefix_len) {
+                    if (!rdd_is_ascii_alnum(pb[k])) {
+                        all_alnum = false
+                        break
+                    }
+                    k += 1
+                }
+                if (all_alnum) {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn rdd_is_non_clickable_token(tok: str) -> bool {
+    let lt = rdd_ascii_lower(tok)
+    let words: Vec<str> = [
+        "group", "divider", "title", "header", "icon", "badge",
+        "extra", "content", "wrapper", "container", "panel", "pane",
+    ]
+    let i: u64 = 0
+    while (i < words.len()) {
+        let w = words[i].clone()
+        if (lt.ends_with(w.clone())
+            || lt.contains("${w}__")
+            || lt.contains("${w}--")
+            || lt.contains("${w}-")) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn rdd_has_ui_item_class(class_name: str) -> bool {
+    let toks = rdd_class_tokens(class_name)
+    let i: u64 = 0
+    while (i < toks.len()) {
+        let tok = toks[i].clone()
+        if (rdd_is_exact_ui_item_class(tok.clone())) {
+            return true
+        }
+        if (rdd_is_custom_ui_item_token(tok.clone()) && !rdd_is_non_clickable_token(tok)) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn rdd_is_structural_only(role: str, class_name: str) -> bool {
+    let lr = rdd_ascii_lower(role.trim())
+    if (lr == "separator" || lr == "presentation" || lr == "none" || lr == "group") {
+        return true
+    }
+    let toks = rdd_class_tokens(class_name)
+    let i: u64 = 0
+    while (i < toks.len()) {
+        let lt = rdd_ascii_lower(toks[i].clone())
+        if (lt.contains("item-group")
+            || lt.contains("menu-group")
+            || lt.contains("group__title")
+            || lt.contains("group-title")
+            || lt.contains("divider")
+            || lt.contains("separator")) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn rdd_is_disabled_control(is_disabled_attr: bool, class_name: str) -> bool {
+    if (is_disabled_attr) {
+        return true
+    }
+    let toks = rdd_class_tokens(class_name)
+    let i: u64 = 0
+    while (i < toks.len()) {
+        let tok = toks[i].clone()
+        if (tok == "is-disabled"
+            || tok == "disabled"
+            || tok == "ant-menu-item-disabled"
+            || tok == "ant-tabs-tab-disabled"
+            || tok == "el-menu-item-disabled") {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn rdd_is_draggable(is_draggable_attr: bool, class_name: str) -> bool {
+    if (is_draggable_attr) {
+        return true
+    }
+    let toks = rdd_class_tokens(class_name)
+    let i: u64 = 0
+    while (i < toks.len()) {
+        let lt = rdd_ascii_lower(toks[i].clone())
+        if (lt == "ui-draggable" || lt == "draggable" || lt == "dragme" || lt == "drag-handle" || lt == "sortable-item") {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn rdd_is_more_hint(label: str) -> bool {
+    let ll = rdd_ascii_lower(label.trim())
+    ll == "..."
+        || ll == "…"
+        || ll == "⋯"
+        || ll == "⋮"
+        || ll == "更多"
+        || ll == "操作"
+        || ll == "展开"
+        || ll == "菜单"
+        || ll == "more"
+        || ll == "action"
+        || ll == "actions"
+}
+
+fn rdd_is_hover_class(class_name: str) -> bool {
+    let lc = rdd_ascii_lower(class_name)
+    lc.contains("group-hover")
+        || lc.contains("hover:")
+        || lc.contains("card-action")
+        || lc.contains("row-action")
+        || lc.contains("item-action")
+        || lc.contains("hover-action")
+        || lc.contains("oper")
+        || lc.contains("toolbar")
+}
+
+fn rdd_is_card_container(class_name: str, tag: str) -> bool {
+    if (rdd_ascii_lower(tag.trim()) == "tr") {
+        return true
+    }
+    let lc = rdd_ascii_lower(class_name)
+    lc.contains("card")
+        || lc.contains("item")
+        || lc.contains("tile")
+        || lc.contains("row")
+        || lc.contains("agent")
+        || lc.contains("product")
+        || lc.contains("record")
+        || lc.contains("entry")
+}
+
+fn rdd_should_record_tab_or_menu(role: str, label: str, is_menu_or_tab_hint: bool, has_aria_haspopup: bool) -> bool {
+    if (is_menu_or_tab_hint || role == "tab" || role == "menuitem") {
+        return true
+    }
+    rdd_is_more_hint(label) || has_aria_haspopup
+}
+
+fn rdd_strip_image_ext(base: str) -> str {
+    let bytes = std.bytes.of_str(base)
+    let len = bytes.len()
+    let ext_len: u64 = 2
+    while (ext_len <= 5) {
+        if (len > ext_len + 1) {
+            let dot_idx = len - ext_len - 1
+            if (bytes[dot_idx] == 46u8) {
+                let all_alnum = true
+                let k = dot_idx + 1
+                while (k < len) {
+                    if (!rdd_is_ascii_alnum(bytes[k])) {
+                        all_alnum = false
+                        break
+                    }
+                    k += 1
+                }
+                if (all_alnum) {
+                    return base[0..dot_idx].clone()
+                }
+            }
+        }
+        ext_len += 1
+    }
+    base.clone()
+}
+
+fn rdd_fallback_visual_label(tag: str, id: str, src: str, is_draggable_attr: bool, class_name: str) -> str {
+    let norm_id = rdd_norm_text(id)
+    if (norm_id != "") {
+        return rdd_utf8_prefix_chars(norm_id, 80)
+    }
+    let lt = rdd_ascii_lower(tag.trim())
+    if (lt == "img") {
+        let s = rdd_norm_text(src)
+        let ls = rdd_ascii_lower(s.clone())
+        if (s != "" && !ls.starts_with("data:")) {
+            let no_query = s.split("?")[0]
+            let no_hash = no_query.split("#")[0]
+            let parts = no_hash.split("/")
+            let base = if (parts.len() > 0) { parts[parts.len() - 1].clone() } else { "" }
+            let stem = rdd_norm_text(rdd_strip_image_ext(base))
+            if (stem != "") {
+                return rdd_utf8_prefix_chars(stem, 60)
+            }
+        }
+    }
+    if (rdd_is_draggable(is_draggable_attr, class_name)) {
+        return "draggable_item"
+    }
+    if (rdd_is_icon_tag(lt.clone())) {
+        return "${lt}_icon"
+    }
+    ""
+}
+
+fn rdd_build_field_names(
+    attr_name: str,
+    attr_data_field: str,
+    attr_data_sort_field: str,
+    attr_data_testid: str,
+    id: str,
+    label: str,
+) -> RddFieldNamesOut {
+    let n_name = rdd_norm_text(attr_name)
+    let n_df = rdd_norm_text(attr_data_field)
+    let n_sf = rdd_norm_text(attr_data_sort_field)
+    let n_ti = rdd_norm_text(attr_data_testid)
+    let n_id = rdd_norm_text(id)
+    let field = if (n_name != "") { n_name.clone() }
+        else if (n_df != "") { n_df }
+        else if (n_sf != "") { n_sf }
+        else if (n_ti != "") { n_ti }
+        else if (n_id != "") { n_id }
+        else { label.clone() }
+    let name = if (n_name != "") { n_name }
+        else if (label != "") { label.clone() }
+        else { field.clone() }
+    RddFieldNamesOut { name: name, field: field }
+}
+
+fn rdd_resolve_click_target(
+    testid: str,
+    exact_text: str,
+    label: str,
+    selector: str,
+    is_unique_visible_text: bool,
+    shadow_path: Vec<str>,
+) -> str {
+    let shadow_prefix = rdd_non_empty_join(shadow_path, " >> ")
+    let leaf = if (testid != "") {
+        if (shadow_prefix != "") {
+            let escaped = rdd_escape_attr_value(testid)
+            "css=[data-testid=\"${escaped}\"]"
+        } else {
+            "testid=${testid}"
+        }
+    } else if (exact_text != "" && exact_text == label && rdd_utf8_char_count(exact_text.clone()) <= 40 && is_unique_visible_text) {
+        "text=${exact_text}"
+    } else if (selector != "") {
+        "css=${selector}"
+    } else {
+        ""
+    }
+    if (leaf == "") {
+        return ""
+    }
+    if (shadow_prefix != "") {
+        if (leaf.starts_with("css=")) {
+            let rest = leaf[4..leaf.len()].clone()
+            return "css=${shadow_prefix} >> ${rest}"
+        }
+        return "${shadow_prefix} >> ${leaf}"
+    }
+    leaf
+}
+
+fn rdd_build_locator(
+    testid: str,
+    role: str,
+    label: str,
+    selector: str,
+    click_target: str,
+) -> RddLocatorOut {
+    let norm_ti = rdd_norm_text(testid)
+    if (norm_ti != "") {
+        return RddLocatorOut { by: "testid", value: norm_ti, role: "", name: "" }
+    }
+    if (click_target.starts_with("text=")) {
+        let rest = click_target[5..click_target.len()].clone()
+        return RddLocatorOut { by: "text", value: rest, role: "", name: "" }
+    }
+    if (selector != "") {
+        return RddLocatorOut { by: "css", value: selector.clone(), role: "", name: "" }
+    }
+    if (role != "" && label != "") {
+        return RddLocatorOut { by: "role", value: "", role: role.clone(), name: label.clone() }
+    }
+    RddLocatorOut {}
+}
+
+fn rdd_control_visit_key(
+    frame_path: Vec<str>,
+    frame_selector: str,
+    shadow_path: Vec<str>,
+    in_dialog: bool,
+    role: str,
+    label: str,
+    selector: str,
+) -> str {
+    let shadow = rdd_join_str(shadow_path, ">>")
+    let frame = if (frame_path.len() > 0) { rdd_join_str(frame_path, ">>") } else { frame_selector }
+    let scope = if (in_dialog) { "dlg" } else { "page" }
+    "${frame}|${shadow}|${scope}|${role}|${label}|${selector}"
+}
+
+fn rdd_reserve_visible_budget(state: RddBudgetState) -> RddBudgetOut {
+    let main_c = state.main_visible_count
+    let nav_c = state.nav_visible_count
+    let global_c = state.global_nav_count
+    if (!state.in_global_nav && !state.in_dialog && main_c >= RDD_MAX_VISIBLE) {
+        return RddBudgetOut {
+            allowed: false,
+            main_visible_count: main_c,
+            nav_visible_count: nav_c,
+            global_nav_count: global_c,
+        }
+    }
+    if (!state.in_global_nav) {
+        return RddBudgetOut {
+            allowed: true,
+            main_visible_count: main_c + 1,
+            nav_visible_count: nav_c,
+            global_nav_count: global_c,
+        }
+    }
+    let next_global = global_c + 1
+    if (nav_c >= RDD_MAX_GLOBAL_NAV_VISIBLE) {
+        return RddBudgetOut {
+            allowed: false,
+            main_visible_count: main_c,
+            nav_visible_count: nav_c,
+            global_nav_count: next_global,
+        }
+    }
+    RddBudgetOut {
+        allowed: true,
+        main_visible_count: main_c,
+        nav_visible_count: nav_c + 1,
+        global_nav_count: next_global,
+    }
+}
+
+fn rdd_is_eligible_sibling_item(
+    tag: str,
+    width: u64,
+    height: u64,
+    child_count: u64,
+    label: str,
+    has_nested_form_el: bool,
+) -> bool {
+    let lt = rdd_ascii_lower(tag.trim())
+    if (!rdd_is_sibling_tag(lt)) {
+        return false
+    }
+    if (width < 24 || width > 420 || height < 16 || height > 84) {
+        return false
+    }
+    if (child_count > 4 || label == "" || rdd_utf8_char_count(label) > 32) {
+        return false
+    }
+    !has_nested_form_el
+}
+
+fn rdd_compact_array_cap(key: str) -> RddCompactItemCapsOut {
+    if (key == "visible_controls") { return RddCompactItemCapsOut { cap: 60, found: true } }
+    if (key == "hover_revealed") { return RddCompactItemCapsOut { cap: 20, found: true } }
+    if (key == "hover_candidates") { return RddCompactItemCapsOut { cap: 15, found: true } }
+    if (key == "file_inputs") { return RddCompactItemCapsOut { cap: 20, found: true } }
+    if (key == "tabs_and_menus") { return RddCompactItemCapsOut { cap: 25, found: true } }
+    if (key == "dialogs") { return RddCompactItemCapsOut { cap: 10, found: true } }
+    if (key == "iframes") { return RddCompactItemCapsOut { cap: 15, found: true } }
+    if (key == "closed_shadow_hosts") { return RddCompactItemCapsOut { cap: 10, found: true } }
+    if (key == "required_playbooks") { return RddCompactItemCapsOut { cap: 15, found: true } }
+    RddCompactItemCapsOut { cap: 0, found: false }
+}
+
+fn rdd_playbook_nested_cap(key: str) -> RddCompactItemCapsOut {
+    if (key == "trigger_controls") { return RddCompactItemCapsOut { cap: 10, found: true } }
+    if (key == "required_scenarios") { return RddCompactItemCapsOut { cap: 8, found: true } }
+    if (key == "deterministic_scenarios") { return RddCompactItemCapsOut { cap: 6, found: true } }
+    if (key == "unknown_bounds") { return RddCompactItemCapsOut { cap: 6, found: true } }
+    RddCompactItemCapsOut { cap: 0, found: false }
+}
+
+fn rdd_is_compact_item_key(key: str) -> bool {
+    key == "ref" || key == "tag" || key == "type" || key == "input_type"
+        || key == "name" || key == "id" || key == "label" || key == "role"
+        || key == "selector" || key == "locator" || key == "click_target"
+        || key == "required" || key == "min" || key == "max" || key == "step"
+        || key == "pattern" || key == "accept" || key == "minlength" || key == "maxlength"
+        || key == "disabled" || key == "readonly" || key == "multiple" || key == "checked"
+        || key == "draggable" || key == "frame_path" || key == "frame_selector"
+        || key == "shadow_path" || key == "in_shadow" || key == "in_frame"
+        || key == "in_iframe" || key == "in_global_nav" || key == "src" || key == "title"
+        || key == "nested" || key == "page_url" || key == "url" || key == "source"
+        || key == "container" || key == "container_selector"
+        || key == "controls_count" || key == "control_count"
+}
+
+fn rdd_slim_control(ctrl: RddControlInput, max_options: u64, truncate_strings: bool) -> RddSlimControlOut {
+    let name_out = if (ctrl.label != "" && ctrl.name == ctrl.label) { "" } else {
+        if (truncate_strings) { rdd_truncate_discover_text(ctrl.name.clone(), RDD_COMPACT_STR_MAX) } else { ctrl.name.clone() }
+    }
+    let label_out = if (truncate_strings) { rdd_truncate_discover_text(ctrl.label.clone(), RDD_COMPACT_STR_MAX) } else { ctrl.label.clone() }
+    let opts: Vec<str> = []
+    let cap = if (max_options == 0) { ctrl.options.len() } else { max_options }
+    let i: u64 = 0
+    while (i < ctrl.options.len() && i < cap) {
+        let opt_val = if (truncate_strings) { rdd_truncate_discover_text(ctrl.options[i].clone(), 60) } else { ctrl.options[i].clone() }
+        opts.push(opt_val)
+        i += 1
+    }
+    let fp: Vec<str> = []
+    let j: u64 = 0
+    while (j < ctrl.frame_path.len()) {
+        fp.push(ctrl.frame_path[j].clone())
+        j += 1
+    }
+    let sp: Vec<str> = []
+    let k: u64 = 0
+    while (k < ctrl.shadow_path.len()) {
+        sp.push(ctrl.shadow_path[k].clone())
+        k += 1
+    }
+    RddSlimControlOut {
+        tag: ctrl.tag.clone(),
+        role: ctrl.role.clone(),
+        name: name_out,
+        label: label_out,
+        field: ctrl.field.clone(),
+        selector: ctrl.selector.clone(),
+        input_type: ctrl.input_type.clone(),
+        control_kind: ctrl.control_kind.clone(),
+        click_target: ctrl.click_target.clone(),
+        source: ctrl.source.clone(),
+        in_shadow: ctrl.in_shadow,
+        in_frame: ctrl.in_frame,
+        in_global_nav: ctrl.in_global_nav,
+        in_dialog: ctrl.in_dialog,
+        dialog_label: ctrl.dialog_label.clone(),
+        frame_path: fp,
+        shadow_path: sp,
+        options: opts,
+        options_count: ctrl.options.len(),
+        required: ctrl.required,
+        disabled: ctrl.disabled,
+        readonly: ctrl.readonly,
+        multiple: ctrl.multiple,
+        draggable: ctrl.draggable,
+        has_locator: ctrl.selector == "",
+    }
+}
+
+fn rdd_is_scoped_control(ctrl: RddSlimControlOut) -> bool {
+    ctrl.in_frame || ctrl.frame_path.len() > 0 || ctrl.in_shadow || ctrl.shadow_path.len() > 0
+}
+
+fn rdd_clone_slim_control(c: RddSlimControlOut) -> RddSlimControlOut {
+    let fp: Vec<str> = []
+    let i: u64 = 0
+    while (i < c.frame_path.len()) { fp.push(c.frame_path[i].clone()); i += 1 }
+    let sp: Vec<str> = []
+    let j: u64 = 0
+    while (j < c.shadow_path.len()) { sp.push(c.shadow_path[j].clone()); j += 1 }
+    let op: Vec<str> = []
+    let k: u64 = 0
+    while (k < c.options.len()) { op.push(c.options[k].clone()); k += 1 }
+    RddSlimControlOut {
+        tag: c.tag.clone(),
+        role: c.role.clone(),
+        name: c.name.clone(),
+        label: c.label.clone(),
+        field: c.field.clone(),
+        selector: c.selector.clone(),
+        input_type: c.input_type.clone(),
+        control_kind: c.control_kind.clone(),
+        click_target: c.click_target.clone(),
+        source: c.source.clone(),
+        in_shadow: c.in_shadow,
+        in_frame: c.in_frame,
+        in_global_nav: c.in_global_nav,
+        in_dialog: c.in_dialog,
+        dialog_label: c.dialog_label.clone(),
+        frame_path: fp,
+        shadow_path: sp,
+        options: op,
+        options_count: c.options_count,
+        required: c.required,
+        disabled: c.disabled,
+        readonly: c.readonly,
+        multiple: c.multiple,
+        draggable: c.draggable,
+        has_locator: c.has_locator,
+    }
+}
+
+fn rdd_fit_visible_controls(controls: Vec<RddControlInput>, max_chars: u64) -> RddFitControlsOut {
+    let limit = if (max_chars == 0) { RDD_PAYLOAD_MAX_CHARS } else { max_chars }
+    let total = controls.len()
+    let scoped: Vec<RddSlimControlOut> = []
+    let top_level: Vec<RddSlimControlOut> = []
+    let i: u64 = 0
+    while (i < total) {
+        let s = rdd_slim_control(controls[i].clone(), RDD_COMPACT_OPTION_MAX, true)
+        if (rdd_is_scoped_control(s.clone())) {
+            scoped.push(s)
+        } else {
+            top_level.push(s)
+        }
+        i += 1
+    }
+    let prioritized: Vec<RddSlimControlOut> = []
+    let a: u64 = 0
+    while (a < scoped.len()) {
+        prioritized.push(rdd_clone_slim_control(scoped[a].clone()))
+        a += 1
+    }
+    let b: u64 = 0
+    while (b < top_level.len()) {
+        prioritized.push(rdd_clone_slim_control(top_level[b].clone()))
+        b += 1
+    }
+    let full_enc = std.json.encode(prioritized.clone())
+    if (std.bytes.of_str(full_enc).len() <= limit) {
+        return RddFitControlsOut {
+            controls: prioritized,
+            total_count: total,
+            kept_count: total,
+            truncated: false,
+        }
+    }
+    let lo: u64 = 0
+    let hi: u64 = prioritized.len()
+    let best: u64 = 0
+    while (lo <= hi) {
+        let mid = lo + (hi - lo) / 2
+        let cand: Vec<RddSlimControlOut> = []
+        let m: u64 = 0
+        while (m < mid) {
+            cand.push(rdd_clone_slim_control(prioritized[m].clone()))
+            m += 1
+        }
+        let enc_len = std.bytes.of_str(std.json.encode(cand)).len()
+        if (enc_len <= limit) {
+            best = mid
+            lo = mid + 1
+        } else {
+            if (mid == 0) {
+                break
+            }
+            hi = mid - 1
+        }
+    }
+    let kept: Vec<RddSlimControlOut> = []
+    let k: u64 = 0
+    while (k < best) {
+        kept.push(rdd_clone_slim_control(prioritized[k].clone()))
+        k += 1
+    }
+    RddFitControlsOut {
+        controls: kept,
+        total_count: total,
+        kept_count: best,
+        truncated: best < total,
+    }
+}
+
+pub fn route_recorder_dom_discover_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<RecorderDomDiscoverReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let res = RecorderDomDiscoverRes { op: req.op.clone() }
+    if (req.op == "norm_text") {
+        res.text = rdd_norm_text(req.text.clone())
+    } else if (req.op == "looks_like_script_text") {
+        res.flag = rdd_looks_like_script_text(req.text.clone())
+    } else if (req.op == "css_escape") {
+        res.text = rdd_css_escape(req.text.clone())
+    } else if (req.op == "parse_bound") {
+        res.bound = rdd_parse_bound(req.text.clone())
+    } else if (req.op == "read_length") {
+        let (ok_len, val) = rdd_read_length(req.text.clone())
+        res.flag = ok_len
+        res.count = val
+    } else if (req.op == "truncate_text") {
+        res.text = rdd_truncate_discover_text(req.text.clone(), req.max_len)
+    } else if (req.op == "is_content_editable") {
+        res.flag = rdd_is_content_editable(req.has_contenteditable, req.contenteditable.clone())
+    } else if (req.op == "resolve_input_type") {
+        res.text = rdd_resolve_input_type(
+            req.tag.clone(), req.input_type.clone(), req.role.clone(),
+            req.has_download, req.has_contenteditable, req.contenteditable.clone(),
+        )
+    } else if (req.op == "resolve_role") {
+        let resolved_it = rdd_resolve_input_type(
+            req.tag.clone(), req.input_type.clone(), req.role.clone(),
+            req.has_download, req.has_contenteditable, req.contenteditable.clone(),
+        )
+        res.text = rdd_resolve_role(
+            req.tag.clone(), req.role.clone(), req.input_type.clone(),
+            resolved_it, req.has_href, req.has_multiple, req.size,
+        )
+    } else if (req.op == "should_extract_constraints") {
+        res.flag = rdd_should_extract_constraints(
+            req.tag.clone(), req.input_type.clone(), req.role.clone(),
+            req.has_contenteditable, req.contenteditable.clone(),
+            req.has_aria_multiselectable, req.has_download, req.has_constraints_attr,
+        )
+    } else if (req.op == "infer_action_kind") {
+        res.text = rdd_infer_action_kind(req.text.clone(), req.has_aria_sort, req.has_data_sort_field)
+    } else if (req.op == "infer_control_kind") {
+        res.text = rdd_infer_control_kind(
+            req.tag.clone(), req.role.clone(), req.input_type.clone(),
+            req.label.clone(), req.name.clone(), req.selector.clone(),
+            req.has_download, req.has_contenteditable, req.contenteditable.clone(),
+            req.has_aria_multiselectable, req.has_multiple, req.has_options,
+            req.has_aria_sort, req.has_data_sort_field,
+        )
+    } else if (req.op == "has_ui_item_class") {
+        res.flag = rdd_has_ui_item_class(req.class_name.clone())
+    } else if (req.op == "is_structural_only") {
+        res.flag = rdd_is_structural_only(req.role.clone(), req.class_name.clone())
+    } else if (req.op == "is_disabled_control") {
+        res.flag = rdd_is_disabled_control(req.is_disabled_attr, req.class_name.clone())
+    } else if (req.op == "is_draggable") {
+        res.flag = rdd_is_draggable(req.is_draggable_attr, req.class_name.clone())
+    } else if (req.op == "is_more_hint") {
+        res.flag = rdd_is_more_hint(req.label.clone())
+    } else if (req.op == "is_hover_class") {
+        res.flag = rdd_is_hover_class(req.class_name.clone())
+    } else if (req.op == "is_card_container") {
+        res.flag = rdd_is_card_container(req.class_name.clone(), req.tag.clone())
+    } else if (req.op == "should_record_tab_or_menu") {
+        res.flag = rdd_should_record_tab_or_menu(
+            req.role.clone(), req.label.clone(), req.is_menu_or_tab_hint, req.has_aria_haspopup,
+        )
+    } else if (req.op == "fallback_visual_label") {
+        res.text = rdd_fallback_visual_label(
+            req.tag.clone(), req.id.clone(), req.src.clone(),
+            req.is_draggable_attr, req.class_name.clone(),
+        )
+    } else if (req.op == "build_field_names") {
+        res.field_names = rdd_build_field_names(
+            req.attr_name.clone(), req.attr_data_field.clone(),
+            req.attr_data_sort_field.clone(), req.attr_data_testid.clone(),
+            req.id.clone(), req.label.clone(),
+        )
+    } else if (req.op == "resolve_click_target") {
+        res.text = rdd_resolve_click_target(
+            req.testid.clone(), req.exact_text.clone(), req.label.clone(),
+            req.selector.clone(), req.is_unique_visible_text, req.shadow_path,
+        )
+    } else if (req.op == "build_locator") {
+        res.locator = rdd_build_locator(
+            req.testid.clone(), req.role.clone(), req.label.clone(),
+            req.selector.clone(), req.click_target.clone(),
+        )
+    } else if (req.op == "control_visit_key") {
+        res.text = rdd_control_visit_key(
+            req.frame_path, req.frame_selector.clone(), req.shadow_path,
+            req.in_dialog, req.role.clone(), req.label.clone(), req.selector.clone(),
+        )
+    } else if (req.op == "reserve_visible_budget") {
+        res.budget = rdd_reserve_visible_budget(req.budget.clone())
+        res.flag = res.budget.allowed
+    } else if (req.op == "is_eligible_sibling_item") {
+        res.flag = rdd_is_eligible_sibling_item(
+            req.tag.clone(), req.width, req.height,
+            req.child_count, req.label.clone(), req.has_nested_form_el,
+        )
+    } else if (req.op == "compact_array_cap") {
+        res.cap_info = rdd_compact_array_cap(req.key.clone())
+        res.flag = res.cap_info.found
+        res.count = res.cap_info.cap
+    } else if (req.op == "playbook_nested_cap") {
+        res.cap_info = rdd_playbook_nested_cap(req.key.clone())
+        res.flag = res.cap_info.found
+        res.count = res.cap_info.cap
+    } else if (req.op == "is_compact_item_key") {
+        res.flag = rdd_is_compact_item_key(req.key.clone())
+    } else if (req.op == "slim_control") {
+        res.slim = rdd_slim_control(req.control.clone(), req.max_options, true)
+    } else if (req.op == "fit_visible_controls") {
+        res.fit = rdd_fit_visible_controls(req.controls, req.max_chars)
+        res.count = res.fit.kept_count
+        res.flag = res.fit.truncated
+    } else {
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"unknown_op\"}"),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "r82 recorder_dom_discover normalization, classification, selectors, and budget" {
+    assert(rdd_norm_text("  hello \t\n  world  ") == "hello world")
+    assert(rdd_looks_like_script_text("function foo() { return 1; }"))
+    assert(!rdd_looks_like_script_text("Save Changes"))
+    assert(rdd_css_escape("a:b.c-1_2") == "a\\:b\\.c-1_2")
+
+    let b_num = rdd_parse_bound("-12.5")
+    assert(b_num.kind == "number" && b_num.num_value == "-12.5")
+    let b_str = rdd_parse_bound("2026-01-01")
+    assert(b_str.kind == "string" && b_str.str_value == "2026-01-01")
+    let (ok_l, len_v) = rdd_read_length("42.9")
+    assert(ok_l && len_v == 42)
+    let (bad_l, _) = rdd_read_length("-5")
+    assert(!bad_l)
+
+    assert(rdd_resolve_input_type("input", "submit", "", false, false, "") == "")
+    assert(rdd_resolve_input_type("input", "number", "", false, false, "") == "number")
+    assert(rdd_resolve_role("select", "", "", "select", false, true, 1) == "listbox")
+    assert(rdd_infer_control_kind("input", "textbox", "text", "搜索关键词", "", "", false, false, "", false, false, false, false, false) == "search")
+    assert(rdd_infer_action_kind("下一页", false, false) == "pagination")
+    assert(rdd_infer_action_kind("发布商品", false, false) == "state_action")
+
+    assert(rdd_has_ui_item_class("foo ant-menu-item"))
+    assert(rdd_has_ui_item_class("my-nav-item"))
+    assert(!rdd_has_ui_item_class("my-menu-item-group"))
+    assert(rdd_is_structural_only("separator", ""))
+    assert(rdd_is_disabled_control(false, "el-menu-item-disabled"))
+    assert(rdd_fallback_visual_label("img", "", "https://ex.com/assets/avatar.png?v=1", false, "") == "avatar")
+    assert(rdd_resolve_click_target("save-btn", "", "Save", "#save", false, ["app-root"]) == "css=app-root >> [data-testid=\"save-btn\"]")
+    assert(rdd_resolve_click_target("", "Submit", "Submit", "#sub", true, []) == "text=Submit")
+
+    let loc = rdd_build_locator("", "", "Submit", "#sub", "text=Submit")
+    assert(loc.by == "text" && loc.value == "Submit")
+
+    let b1 = rdd_reserve_visible_budget(RddBudgetState { main_visible_count: 80, in_global_nav: false, in_dialog: false })
+    assert(!b1.allowed)
+    let b2 = rdd_reserve_visible_budget(RddBudgetState { main_visible_count: 80, in_global_nav: false, in_dialog: true })
+    assert(b2.allowed && b2.main_visible_count == 81)
+    let b3 = rdd_reserve_visible_budget(RddBudgetState { nav_visible_count: 25, global_nav_count: 25, in_global_nav: true, in_dialog: false })
+    assert(!b3.allowed && b3.global_nav_count == 26)
+
+    assert(rdd_compact_array_cap("visible_controls").cap == 60)
+    assert(rdd_playbook_nested_cap("required_scenarios").cap == 8)
+    assert(rdd_is_compact_item_key("click_target"))
+    assert(!rdd_is_compact_item_key("unknown_key"))
+}

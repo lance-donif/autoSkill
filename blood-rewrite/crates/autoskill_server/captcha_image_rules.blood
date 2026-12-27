@@ -1,0 +1,805 @@
+namespace autoskill_server
+
+// R82: Pure deterministic logic migrated from:
+// - skills/autoskill/app/autoskill/captcha-image.mts
+// Zero fs/SQLite/http/async I/O (Windows-native compatible).
+
+@derive(std.Json)
+pub struct CirMultiOtsuResult {
+    pub t1: i64 = 0
+    pub t2: i64 = 0
+    pub nonzero_levels: i64 = 0
+    pub exact_candidates: i64 = 0
+    pub score_tolerance: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct CirPaletteDetails {
+    pub t1: i64 = 0
+    pub t2: i64 = 0
+    pub nonzero_levels: i64 = 0
+    pub exact_candidates: i64 = 0
+    pub score_tolerance: f64 = 0.0
+    pub a0: i64 = 0
+    pub a1: i64 = 0
+    pub a2: i64 = 0
+    pub has_global_mode: bool = false
+    pub global_mode: i64 = 0
+    pub has_remaining_peak: bool = false
+    pub remaining_peak: i64 = 0
+    pub has_column_stats: bool = false
+    pub low_mode_columns: i64 = 0
+    pub middle_mode_columns: i64 = 0
+    pub width: i64 = 0
+    pub low_mode_coverage: f64 = 0.0
+    pub middle_mode_coverage: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct CirEvalReq {
+    pub op: str = ""
+    pub width: i64 = 0
+    pub height: i64 = 0
+    pub rgb_data: Vec<i64> = []
+    pub gray_data: Vec<i64> = []
+    pub histogram: Vec<i64> = []
+    pub has_thresholds: bool = false
+    pub t1: i64 = 0
+    pub t2: i64 = 0
+    pub nonzero_levels: i64 = 0
+    pub exact_candidates: i64 = 0
+    pub score_tolerance: f64 = 0.0
+    pub a1: i64 = 0
+    pub a2: i64 = 0
+    pub tensor_data: Vec<f64> = []
+    pub tensor_height: i64 = 0
+    pub tensor_width: i64 = 0
+}
+
+@derive(std.Json)
+pub struct CirEvalRes {
+    pub ok: bool = true
+    pub op: str = ""
+    pub code: str = "OK"
+    pub error: str = ""
+    pub found: bool = false
+    pub valid: bool = false
+    pub reason: str = ""
+    pub width: i64 = 0
+    pub height: i64 = 0
+    pub data: Vec<i64> = []
+    pub histogram: Vec<i64> = []
+    pub thresholds: CirMultiOtsuResult = CirMultiOtsuResult {}
+    pub details: CirPaletteDetails = CirPaletteDetails {}
+    pub is_sparse: bool = false
+    pub recovered: bool = false
+    pub backend: str = "blood"
+}
+
+fn cir_min_i64(a: i64, b: i64) -> i64 {
+    if (a < b) { a } else { b }
+}
+
+fn cir_max_i64(a: i64, b: i64) -> i64 {
+    if (a > b) { a } else { b }
+}
+
+fn cir_floor_i64(value: f64) -> i64 {
+    let t = value.to_i64()
+    if (t.to_f64() > value) { t - 1 } else { t }
+}
+
+fn cir_rint(value: f64) -> i64 {
+    let floor = cir_floor_i64(value)
+    let diff = value - floor.to_f64()
+    if (diff < 0.5) { return floor }
+    if (diff > 0.5) { return floor + 1 }
+    if (floor % 2 == 0) { floor } else { floor + 1 }
+}
+
+fn cir_get_i64(arr: Vec<i64>, idx: u64) -> i64 {
+    if (idx < arr.len()) { arr[idx] } else { 0 }
+}
+
+fn cir_get_f64(arr: Vec<f64>, idx: u64) -> f64 {
+    if (idx < arr.len()) { arr[idx] } else { 0.0 }
+}
+
+// Base-10^9 unsigned big-integer helpers for exact multi-Otsu tie-breaking
+// (avoids u64 overflow while matching JS BigInt numerator/denominator comparison).
+fn cir_bu_trim(a: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = a.clone()
+    while (out.len() > 0) {
+        let last_idx = out.len() - 1
+        if (out[last_idx] == 0) {
+            let _ = out.pop() ?? 0
+        } else {
+            return out
+        }
+    }
+    out
+}
+
+fn cir_bu_from_u64(v_in: u64) -> Vec<u64> {
+    let base: u64 = 1000000000
+    let out: Vec<u64> = []
+    let v = v_in
+    while (v > 0) {
+        out.push(v % base)
+        v = v / base
+    }
+    out
+}
+
+fn cir_bu_add(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let base: u64 = 1000000000
+    let max_len = if (a.len() > b.len()) { a.len() } else { b.len() }
+    let out: Vec<u64> = []
+    let carry: u64 = 0
+    let i: u64 = 0
+    while (i < max_len || carry > 0) {
+        let av: u64 = if (i < a.len()) { a[i] } else { 0 }
+        let bv: u64 = if (i < b.len()) { b[i] } else { 0 }
+        let sum = av + bv + carry
+        out.push(sum % base)
+        carry = sum / base
+        i += 1
+    }
+    cir_bu_trim(out)
+}
+
+fn cir_bu_mul(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    if (a.len() == 0 || b.len() == 0) {
+        return []
+    }
+    let base: u64 = 1000000000
+    let out: Vec<u64> = []
+    let total_len = a.len() + b.len()
+    let k: u64 = 0
+    while (k < total_len) {
+        out.push(0)
+        k += 1
+    }
+    let i: u64 = 0
+    while (i < a.len()) {
+        let carry: u64 = 0
+        let j: u64 = 0
+        while (j < b.len() || carry > 0) {
+            let bv: u64 = if (j < b.len()) { b[j] } else { 0 }
+            let cur = out[i + j] + a[i] * bv + carry
+            out[i + j] = cur % base
+            carry = cur / base
+            j += 1
+        }
+        i += 1
+    }
+    cir_bu_trim(out)
+}
+
+fn cir_bu_cmp(a_in: Vec<u64>, b_in: Vec<u64>) -> i64 {
+    let a = cir_bu_trim(a_in)
+    let b = cir_bu_trim(b_in)
+    if (a.len() < b.len()) { return -1 }
+    if (a.len() > b.len()) { return 1 }
+    let n = a.len()
+    let idx: u64 = 0
+    while (idx < n) {
+        let pos = n - idx - 1
+        if (a[pos] < b[pos]) { return -1 }
+        if (a[pos] > b[pos]) { return 1 }
+        idx += 1
+    }
+    0
+}
+
+fn cir_rgb_to_gray_bt601(rgb_data: Vec<i64>, width: i64, height: i64) -> Vec<i64> {
+    if (width <= 0 || height <= 0) {
+        return []
+    }
+    let total = (width * height).to_u64()
+    let gray: Vec<i64> = []
+    let i: u64 = 0
+    let p: u64 = 0
+    while (i < total) {
+        let r = cir_get_i64(rgb_data.clone(), p)
+        let g = cir_get_i64(rgb_data.clone(), p + 1)
+        let b = cir_get_i64(rgb_data.clone(), p + 2)
+        let v = (r * 19595 + g * 38470 + b * 7471 + 32768) / 65536
+        gray.push(v)
+        i += 1
+        p += 3
+    }
+    gray
+}
+
+fn cir_gray_to_rgb(gray_data: Vec<i64>, width: i64, height: i64) -> Vec<i64> {
+    if (width <= 0 || height <= 0) {
+        return []
+    }
+    let total = (width * height).to_u64()
+    let rgb: Vec<i64> = []
+    let i: u64 = 0
+    while (i < total) {
+        let g = cir_get_i64(gray_data.clone(), i)
+        rgb.push(g)
+        rgb.push(g)
+        rgb.push(g)
+        i += 1
+    }
+    rgb
+}
+
+fn cir_histogram_256(gray_data: Vec<i64>) -> Vec<i64> {
+    let hist: Vec<i64> = []
+    let k: u64 = 0
+    while (k < 256) {
+        hist.push(0)
+        k += 1
+    }
+    let i: u64 = 0
+    while (i < gray_data.len()) {
+        let bucket = gray_data[i]
+        if (bucket >= 0 && bucket < 256) {
+            let bu = bucket.to_u64()
+            hist[bu] = hist[bu] + 1
+        }
+        i += 1
+    }
+    hist
+}
+
+fn cir_multi_otsu_three(histogram: Vec<i64>) -> Option<CirMultiOtsuResult> {
+    let levels: Vec<i64> = []
+    let li: u64 = 0
+    while (li < 256) {
+        if (cir_get_i64(histogram.clone(), li) > 0) {
+            levels.push(li.to_i64())
+        }
+        li += 1
+    }
+    if (levels.len() < 3) {
+        return .None
+    }
+
+    let n = levels.len()
+    let counts: Vec<i64> = []
+    let sums: Vec<i64> = []
+    let count: i64 = 0
+    let total: i64 = 0
+    let pi: u64 = 0
+    while (pi < n) {
+        let gray = levels[pi]
+        let value = cir_get_i64(histogram.clone(), gray.to_u64())
+        count += value
+        total += gray * value
+        counts.push(count)
+        sums.push(total)
+        pi += 1
+    }
+
+    let first: Vec<u64> = []
+    let second: Vec<u64> = []
+    let scores: Vec<f64> = []
+    let max_score: f64 = -1.0
+    let has_max = false
+    let i: u64 = 0
+    while (i + 2 < n) {
+        let w0 = counts[i]
+        let s0 = sums[i]
+        let j = i + 1
+        while (j + 1 < n) {
+            let cj = counts[j]
+            let sj = sums[j]
+            let w1 = cj - w0
+            let s1 = sj - s0
+            let w2 = count - cj
+            let s2 = total - sj
+            let score = (s0.to_f64() * s0.to_f64()) / w0.to_f64()
+                + (s1.to_f64() * s1.to_f64()) / w1.to_f64()
+                + (s2.to_f64() * s2.to_f64()) / w2.to_f64()
+            first.push(i)
+            second.push(j)
+            scores.push(score)
+            if (!has_max || score > max_score) {
+                has_max = true
+                max_score = score
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    let eps: f64 = 0.0000000000000002220446049250313
+    let tolerance = 16.0 * eps * count.to_f64() * 255.0 * 255.0
+    let cutoff = max_score - tolerance
+    let exact_candidates: i64 = 0
+    let best_num: Vec<u64> = []
+    let best_den: Vec<u64> = []
+    let best_t1: i64 = 0
+    let best_t2: i64 = 0
+    let has_best = false
+
+    let k: u64 = 0
+    while (k < scores.len()) {
+        if (scores[k] >= cutoff) {
+            exact_candidates += 1
+            let low = first[k]
+            let middle = second[k]
+            let c_low = counts[low]
+            let c_mid = counts[middle]
+            let s_low = sums[low]
+            let s_mid = sums[middle]
+
+            let a = cir_bu_from_u64(c_low.to_u64())
+            let b = cir_bu_from_u64((c_mid - c_low).to_u64())
+            let c = cir_bu_from_u64((count - c_mid).to_u64())
+            let x = cir_bu_from_u64(s_low.to_u64())
+            let y = cir_bu_from_u64((s_mid - s_low).to_u64())
+            let z = cir_bu_from_u64((total - s_mid).to_u64())
+
+            let ab = cir_bu_mul(a.clone(), b.clone())
+            let ac = cir_bu_mul(a, c.clone())
+            let bc = cir_bu_mul(b, c)
+
+            let t0 = cir_bu_mul(cir_bu_mul(x.clone(), x), bc.clone())
+            let t1_term = cir_bu_mul(cir_bu_mul(y.clone(), y), ac)
+            let t2_term = cir_bu_mul(cir_bu_mul(z.clone(), z), ab.clone())
+            let numerator = cir_bu_add(cir_bu_add(t0, t1_term), t2_term)
+            let denominator = cir_bu_mul(cir_bu_from_u64(c_low.to_u64()), bc)
+
+            let is_better = false
+            if (!has_best) {
+                is_better = true
+            } else {
+                let lhs = cir_bu_mul(numerator.clone(), best_den.clone())
+                let rhs = cir_bu_mul(best_num.clone(), denominator.clone())
+                if (cir_bu_cmp(lhs, rhs) > 0) {
+                    is_better = true
+                }
+            }
+            if (is_better) {
+                has_best = true
+                best_num = numerator
+                best_den = denominator
+                best_t1 = levels[low]
+                best_t2 = levels[middle]
+            }
+        }
+        k += 1
+    }
+
+    .Some(CirMultiOtsuResult {
+        t1: best_t1,
+        t2: best_t2,
+        nonzero_levels: n.to_i64(),
+        exact_candidates: exact_candidates,
+        score_tolerance: tolerance,
+    })
+}
+
+fn cir_argmax_range(arr: Vec<i64>, start: u64, end_excl: u64) -> i64 {
+    let best_idx: i64 = 0
+    let best_val = cir_get_i64(arr.clone(), start)
+    let i = start + 1
+    while (i < end_excl) {
+        let val = cir_get_i64(arr.clone(), i)
+        if (val > best_val) {
+            best_val = val
+            best_idx = (i - start).to_i64()
+        }
+        i += 1
+    }
+    best_idx
+}
+
+fn cir_palette_validation(
+    rgb_data: Vec<i64>,
+    gray_data: Vec<i64>,
+    width: i64,
+    height: i64,
+    histogram: Vec<i64>,
+    thresholds: CirMultiOtsuResult,
+) -> (str, CirPaletteDetails) {
+    let t1 = thresholds.t1
+    let t2 = thresholds.t2
+    let t1_u = if (t1 >= 0) { t1.to_u64() } else { 0 }
+    let t2_u = if (t2 >= 0) { t2.to_u64() } else { 0 }
+
+    let a0 = cir_argmax_range(histogram.clone(), 0, t1_u + 1)
+    let a1 = cir_argmax_range(histogram.clone(), t1_u + 1, t2_u + 1) + t1 + 1
+    let a2 = cir_argmax_range(histogram.clone(), t2_u + 1, 256) + t2 + 1
+
+    let details = CirPaletteDetails {
+        t1: thresholds.t1,
+        t2: thresholds.t2,
+        nonzero_levels: thresholds.nonzero_levels,
+        exact_candidates: thresholds.exact_candidates,
+        score_tolerance: thresholds.score_tolerance,
+        a0: a0,
+        a1: a1,
+        a2: a2,
+    }
+
+    if (!(a0 < a1 && a1 < a2)) {
+        return ("modes_not_ordered", details)
+    }
+
+    let global_mode = cir_argmax_range(histogram.clone(), 0, 256)
+    details.has_global_mode = true
+    details.global_mode = global_mode
+    if (a2 != global_mode) {
+        return ("background_not_global_mode", details)
+    }
+
+    let remaining: Vec<i64> = []
+    let ri: u64 = 0
+    while (ri < 256) {
+        remaining.push(cir_get_i64(histogram.clone(), ri))
+        ri += 1
+    }
+    if (a0 >= 0 && a0 < 256) {
+        remaining[a0.to_u64()] = 0
+    }
+    if (a2 >= 0 && a2 < 256) {
+        remaining[a2.to_u64()] = 0
+    }
+    let peak = cir_argmax_range(remaining, 0, 256)
+    details.has_remaining_peak = true
+    details.remaining_peak = peak
+    if (!(t1 < peak && peak <= t2)) {
+        return ("remaining_peak_outside_middle", details)
+    }
+
+    let low_columns: i64 = 0
+    let middle_columns: i64 = 0
+    let w_u = if (width > 0) { width.to_u64() } else { 0 }
+    let h_u = if (height > 0) { height.to_u64() } else { 0 }
+    let x: u64 = 0
+    while (x < w_u) {
+        let has_low = false
+        let has_mid = false
+        let y: u64 = 0
+        while (y < h_u) {
+            let idx = y * w_u + x
+            let g = cir_get_i64(gray_data.clone(), idx)
+            if (g == a0 || g == a1) {
+                let p = idx * 3
+                let r = cir_get_i64(rgb_data.clone(), p)
+                let gr = cir_get_i64(rgb_data.clone(), p + 1)
+                let b = cir_get_i64(rgb_data.clone(), p + 2)
+                let max_c = cir_max_i64(cir_max_i64(r, gr), b)
+                let min_c = cir_min_i64(cir_min_i64(r, gr), b)
+                if (max_c - min_c <= 16) {
+                    if (g == a0) { has_low = true }
+                    if (g == a1) { has_mid = true }
+                    if (has_low && has_mid) {
+                        y = h_u
+                    }
+                }
+            }
+            y += 1
+        }
+        if (has_low) { low_columns += 1 }
+        if (has_mid) { middle_columns += 1 }
+        x += 1
+    }
+
+    details.has_column_stats = true
+    details.low_mode_columns = low_columns
+    details.middle_mode_columns = middle_columns
+    details.width = width
+    if (width > 0) {
+        details.low_mode_coverage = low_columns.to_f64() / width.to_f64()
+        details.middle_mode_coverage = middle_columns.to_f64() / width.to_f64()
+    }
+    if (low_columns * 10 < width * 9) {
+        return ("low_mode_not_fullwidth", details)
+    }
+    if (middle_columns * 10 >= width * 9) {
+        return ("middle_mode_fullwidth", details)
+    }
+    ("", details)
+}
+
+fn cir_restore_pixels(gray_data: Vec<i64>, t1: i64, a1: i64, a2: i64) -> Vec<i64> {
+    let recovered: Vec<i64> = []
+    let span = a2 - a1
+    let i: u64 = 0
+    while (i < gray_data.len()) {
+        let g = gray_data[i]
+        if (g <= t1) {
+            recovered.push(255)
+        } else if (span == 0) {
+            recovered.push(0)
+        } else {
+            let scaled = (255.0 * (g - a1).to_f64()) / span.to_f64()
+            let clamped = if (scaled < 0.0) { 0.0 } else if (scaled > 255.0) { 255.0 } else { scaled }
+            recovered.push(cir_rint(clamped))
+        }
+        i += 1
+    }
+    recovered
+}
+
+fn cir_sparse_gray_line(tensor_data: Vec<f64>, height_in: i64, max_width_in: i64) -> bool {
+    let h = if (height_in > 0) { height_in } else { 48 }
+    let w = if (max_width_in > 0) { max_width_in } else { 320 }
+    let h_u = h.to_u64()
+    let w_u = w.to_u64()
+    let plane = h_u * w_u
+    let c0: u64 = 0
+    let c1 = plane
+    let c2 = plane * 2
+
+    let valid: Vec<u64> = []
+    let columns: i64 = 0
+    let x: u64 = 0
+    while (x < w_u) {
+        let any_nonzero = false
+        let y: u64 = 0
+        while (y < h_u) {
+            let off = y * w_u + x
+            let v0 = cir_get_f64(tensor_data.clone(), c0 + off)
+            let v1 = cir_get_f64(tensor_data.clone(), c1 + off)
+            let v2 = cir_get_f64(tensor_data.clone(), c2 + off)
+            if (v0 != 0.0 || v1 != 0.0 || v2 != 0.0) {
+                any_nonzero = true
+                y = h_u
+            }
+            y += 1
+        }
+        if (any_nonzero) {
+            valid.push(1)
+            columns += 1
+        } else {
+            valid.push(0)
+        }
+        x += 1
+    }
+    if (columns == 0) {
+        return false
+    }
+
+    let covered: i64 = 0
+    let pixels: i64 = 0
+    let scale: f64 = 127.5
+    let x2: u64 = 0
+    while (x2 < w_u) {
+        if (valid[x2] == 1) {
+            let col_dark = false
+            let y2: u64 = 0
+            while (y2 < h_u) {
+                let off = y2 * w_u + x2
+                let r0 = cir_rint(scale * (cir_get_f64(tensor_data.clone(), c0 + off) + 1.0))
+                let r1 = cir_rint(scale * (cir_get_f64(tensor_data.clone(), c1 + off) + 1.0))
+                let r2 = cir_rint(scale * (cir_get_f64(tensor_data.clone(), c2 + off) + 1.0))
+                let max_r = cir_max_i64(cir_max_i64(r0, r1), r2)
+                let min_r = cir_min_i64(cir_min_i64(r0, r1), r2)
+                if (max_r < 128 && (max_r - min_r) <= 16) {
+                    pixels += 1
+                    col_dark = true
+                }
+                y2 += 1
+            }
+            if (col_dark) {
+                covered += 1
+            }
+        }
+        x2 += 1
+    }
+
+    covered * 10 >= columns * 9 && pixels * 2 <= columns * h
+}
+
+pub fn route_captcha_image_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<CirEvalReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let op = req.op.trim()
+    let res = CirEvalRes { op: op.clone() }
+    if (op == "rgb_to_gray_bt601") {
+        res.width = req.width
+        res.height = req.height
+        res.data = cir_rgb_to_gray_bt601(req.rgb_data, req.width, req.height)
+        res.found = true
+    } else if (op == "gray_to_rgb") {
+        res.width = req.width
+        res.height = req.height
+        res.data = cir_gray_to_rgb(req.gray_data, req.width, req.height)
+        res.found = true
+    } else if (op == "histogram_256") {
+        res.histogram = cir_histogram_256(req.gray_data)
+        res.found = true
+    } else if (op == "multi_otsu_three") {
+        let maybe_th = cir_multi_otsu_three(req.histogram)
+        match maybe_th {
+            .Some(th) => {
+                res.found = true
+                res.thresholds = th
+            }
+            .None => {
+                res.found = false
+                res.reason = "insufficient_gray_levels"
+            }
+        }
+    } else if (op == "palette_validation") {
+        let th = CirMultiOtsuResult {
+            t1: req.t1,
+            t2: req.t2,
+            nonzero_levels: req.nonzero_levels,
+            exact_candidates: req.exact_candidates,
+            score_tolerance: req.score_tolerance,
+        }
+        let (reason, details) = cir_palette_validation(
+            req.rgb_data,
+            req.gray_data,
+            req.width,
+            req.height,
+            req.histogram,
+            th,
+        )
+        res.found = true
+        res.valid = reason == ""
+        res.reason = reason
+        res.details = details
+    } else if (op == "restore_pixels") {
+        res.data = cir_restore_pixels(req.gray_data, req.t1, req.a1, req.a2)
+        res.found = true
+    } else if (op == "sparse_gray_line") {
+        res.is_sparse = cir_sparse_gray_line(req.tensor_data, req.tensor_height, req.tensor_width)
+        res.found = true
+    } else if (op == "recover_light_text") {
+        let is_sp = cir_sparse_gray_line(req.tensor_data, req.tensor_height, req.tensor_width)
+        res.is_sparse = is_sp
+        if (!is_sp) {
+            res.recovered = false
+            res.reason = "not_sparse_gray_line"
+        } else {
+            let gray = cir_rgb_to_gray_bt601(req.rgb_data.clone(), req.width, req.height)
+            let hist = cir_histogram_256(gray.clone())
+            let maybe_th = cir_multi_otsu_three(hist.clone())
+            match maybe_th {
+                .None => {
+                    res.recovered = false
+                    res.reason = "insufficient_gray_levels"
+                }
+                .Some(th) => {
+                    let (reason, details) = cir_palette_validation(
+                        req.rgb_data,
+                        gray.clone(),
+                        req.width,
+                        req.height,
+                        hist,
+                        th.clone(),
+                    )
+                    res.thresholds = th
+                    res.details = details.clone()
+                    if (reason != "") {
+                        res.recovered = false
+                        res.reason = reason
+                    } else if (details.a1 < 128) {
+                        res.recovered = false
+                        res.reason = "middle_mode_too_dark"
+                    } else {
+                        let restored_gray = cir_restore_pixels(gray, res.thresholds.t1, details.a1, details.a2)
+                        res.data = cir_gray_to_rgb(restored_gray, req.width, req.height)
+                        res.width = req.width
+                        res.height = req.height
+                        res.recovered = true
+                        res.found = true
+                        res.valid = true
+                    }
+                }
+            }
+        }
+    } else {
+        let err_res = CirEvalRes {
+            ok: false,
+            op: op.clone(),
+            code: "UNKNOWN_OP",
+            error: "unknown_op:${op}",
+        }
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", std.json.encode(err_res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "r82 captcha_image_rules deterministic color, otsu, palette, restore, and sparse checks" {
+    // Banker's rounding (round half to even)
+    assert(cir_rint(0.5) == 0)
+    assert(cir_rint(1.5) == 2)
+    assert(cir_rint(2.5) == 2)
+    assert(cir_rint(3.5) == 4)
+
+    // BT.601 RGB <-> Gray round-trip on uniform pixels
+    let rgb: Vec<i64> = [0, 0, 0, 255, 255, 255, 128, 128, 128]
+    let gray = cir_rgb_to_gray_bt601(rgb, 3, 1)
+    assert(gray.len() == 3 && gray[0] == 0 && gray[1] == 255 && gray[2] == 128)
+    let rgb_rt = cir_gray_to_rgb(gray.clone(), 3, 1)
+    assert(rgb_rt.len() == 9 && rgb_rt[3] == 255 && rgb_rt[4] == 255 && rgb_rt[5] == 255)
+
+    // Histogram256
+    let hist = cir_histogram_256(gray.clone())
+    assert(hist.len() == 256 && hist[0] == 1 && hist[128] == 1 && hist[255] == 1)
+
+    // Multi-Otsu with < 3 levels returns None
+    let flat_hist: Vec<i64> = []
+    let z: u64 = 0
+    while (z < 256) {
+        flat_hist.push(0)
+        z += 1
+    }
+    flat_hist[10] = 5
+    flat_hist[200] = 5
+    match cir_multi_otsu_three(flat_hist) {
+        .Some(_) => assert(false),
+        .None => assert(true),
+    }
+
+    // 3-mode image (width=10, height=4): dark gray line on every column, middle ink on 4 cols, bright bg everywhere else
+    let img_rgb: Vec<i64> = []
+    let y: i64 = 0
+    while (y < 4) {
+        let x: i64 = 0
+        while (x < 10) {
+            let v: i64 = if (y == 0) {
+                30
+            } else if (y == 1 && x < 4) {
+                160
+            } else {
+                240
+            }
+            img_rgb.push(v)
+            img_rgb.push(v)
+            img_rgb.push(v)
+            x += 1
+        }
+        y += 1
+    }
+    let img_gray = cir_rgb_to_gray_bt601(img_rgb.clone(), 10, 4)
+    let img_hist = cir_histogram_256(img_gray.clone())
+    let th = cir_multi_otsu_three(img_hist.clone()) ?? CirMultiOtsuResult {}
+    assert(th.nonzero_levels == 3 && th.t1 == 30 && th.t2 == 160)
+
+    let (reason, details) = cir_palette_validation(img_rgb, img_gray.clone(), 10, 4, img_hist, th.clone())
+    assert(reason == "" && details.a0 == 30 && details.a1 == 160 && details.a2 == 240)
+    assert(details.low_mode_columns == 10 && details.middle_mode_columns == 4)
+
+    // Restore pixels maps <= t1 to 255, a1 to 0, a2 to 255
+    let restored = cir_restore_pixels(img_gray, th.t1, details.a1, details.a2)
+    assert(restored[0] == 255)
+    assert(restored[10] == 0)
+    assert(restored[30] == 255)
+
+    // Sparse gray line tensor check (3x4x10): row 0 dark gray (-0.75 -> ~32), rest white (+0.9 -> ~242)
+    let t_data: Vec<f64> = []
+    let c: i64 = 0
+    while (c < 3) {
+        let ty: i64 = 0
+        while (ty < 4) {
+            let tx: i64 = 0
+            while (tx < 10) {
+                let tv: f64 = if (ty == 0) { -0.75 } else { 0.9 }
+                t_data.push(tv)
+                tx += 1
+            }
+            ty += 1
+        }
+        c += 1
+    }
+    assert(cir_sparse_gray_line(t_data, 4, 10))
+}

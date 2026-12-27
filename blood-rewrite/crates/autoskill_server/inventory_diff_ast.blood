@@ -812,6 +812,16 @@ pub fn cli_html_ast_analyze_json(raw_json: str) -> (i64, str) {
     (0, std.json.encode(res))
 }
 
+pub fn cli_inventory_diff_json(raw_json: str) -> (i64, str) {
+    let req = std.json.decode<InvDiffEvalReq>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"ok\":false,\"error\":\"invalid_json\"}")
+        }
+    }
+    let res = ida_eval_diff(req)
+    (0, std.json.encode(res))
+}
+
 test "r79 inventory_diff_ast diff evaluation and html archetype scanner" {
     let d1 = ida_eval_diff(InvDiffEvalReq {
         before: InvDiffSnapshotInput {
