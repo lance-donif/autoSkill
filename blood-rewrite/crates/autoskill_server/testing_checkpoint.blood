@@ -541,3 +541,13 @@ test "R77 testing_checkpoint design gate and exploration checkpoint" {
     let cp_ver = evaluate_checkpoint(CheckpointEvalReq { op: "validate", project_id: "p1", session_id: "s1", version: 2 })
     assert(!cp_ver.ok && cp_ver.code == "INVALID_VERSION")
 }
+
+pub fn cli_design_gate_json(raw_json: str) -> (i64, str) {
+    let req = std.json.decode<DesignGateEvalReq>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"ok\":false,\"error\":\"invalid_json\"}")
+        }
+    }
+    let res = evaluate_design_gate(req)
+    (0, std.json.encode(res))
+}

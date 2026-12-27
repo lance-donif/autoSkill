@@ -718,3 +718,23 @@ test "R77 knowledge_search_load BM25F ranking and load report granularity" {
     })
     assert(lr2.thread_events && lr2.granularity_ms == 60000 && lr2.summary.verdict == "fail" && lr2.samples[1].error == "HTTP 500")
 }
+
+pub fn cli_stair_search_json(raw_json: str) -> (i64, str) {
+    let req = std.json.decode<KnowledgeStairSearchReq>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"ok\":false,\"error\":\"invalid_json\"}")
+        }
+    }
+    let res = search_knowledge_stair(req)
+    (0, std.json.encode(res))
+}
+
+pub fn cli_load_report_json(raw_json: str) -> (i64, str) {
+    let req = std.json.decode<LoadReportReq>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"ok\":false,\"error\":\"invalid_json\"}")
+        }
+    }
+    let res = build_load_report(req)
+    (0, std.json.encode(res))
+}

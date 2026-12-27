@@ -1,0 +1,859 @@
+namespace autoskill_server
+
+// R78 Track 1: Pure deterministic helpers from
+// - skills/autoskill/app/autoskill/recorder/session-state.mts
+// - skills/autoskill/app/autoskill/recorder/turn.mts
+// - skills/autoskill/app/autoskill/recorder/transport.mts
+// Windows-native compatible, zero fs/network/Playwright I/O.
+
+pub const SS_PAGE_STATE_JS: str = "JSON.stringify({url: String(location.href || ''), state: document.readyState || '', password: !!document.querySelector('input[type=password]')})"
+pub const SS_DIALOG_BLOCKED: str = "请先处理浏览器对话框"
+pub const SS_MAX_VERIFICATION_SCREENSHOTS: u64 = 50
+pub const SS_MAX_CANDIDATE_HUBS: u64 = 5
+pub const SS_MAX_CANDIDATES_PER_HUB: u64 = 8
+pub const SS_DEFAULT_TURN_WAIT_TIMEOUT_SECONDS: f64 = 300.0
+pub const SS_TRANSPORT_RETRY_DELAY_MS: u64 = 20
+pub const SS_TRANSPORT_CONN_ERROR: str = "录制器连接失败，请重新启动浏览器"
+
+@derive(std.Json)
+pub struct SsKvPair {
+    pub key: str = ""
+    pub value: str = ""
+}
+
+@derive(std.Json)
+pub struct SsSetupResultItem {
+    pub case_id: str = ""
+    pub revision: u64 = 0
+    pub has_revision: bool = false
+    pub content_hash: str = ""
+    pub status: str = ""
+    pub reason: str = ""
+}
+
+@derive(std.Json)
+pub struct SsVerificationShot {
+    pub target: str = ""
+    pub reference: str = ""
+    pub sha256: str = ""
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub doc: str = ""
+}
+
+@derive(std.Json)
+pub struct SsIdentityOut {
+    pub has_session_id: bool = false
+    pub session_id: str = ""
+    pub browser_session: str = ""
+    pub has_headed: bool = false
+    pub headed: bool = false
+    pub has_tab: bool = false
+    pub tab: str = ""
+}
+
+@derive(std.Json)
+pub struct SsSetupSummaryOut {
+    pub has_setup: bool = false
+    pub status: str = ""
+    pub cases: Vec<SsSetupResultItem> = []
+    pub evidence: str = ""
+}
+
+@derive(std.Json)
+pub struct SsCandidateHubsOut {
+    pub updated: bool = false
+    pub hubs: Vec<CandidateHubInput> = []
+}
+
+@derive(std.Json)
+pub struct SsVisitedUrlsOut {
+    pub added: bool = false
+    pub norm_url: str = ""
+    pub visited_urls: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct SsTurnArmOut {
+    pub ok: bool = true
+    pub error: str = ""
+    pub action: str = ""
+    pub reply_selector: str = ""
+    pub done_selector: str = ""
+    pub busy_selector: str = ""
+    pub error_selector: str = ""
+}
+
+@derive(std.Json)
+pub struct SsTurnBaselineOut {
+    pub ok: bool = true
+    pub error: str = ""
+    pub count: u64 = 0
+    pub id: str = ""
+    pub turn_id: str = ""
+    pub message_ids: Vec<str> = []
+    pub turn_ids: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct SsTurnWaitArgsOut {
+    pub ok: bool = true
+    pub error: str = ""
+    pub timeout_seconds: f64 = 300.0
+}
+
+@derive(std.Json)
+pub struct SsTurnWaitStepOut {
+    pub ok: bool = true
+    pub error: str = ""
+    pub action: str = ""
+    pub observed_seconds: f64 = 0.0
+    pub timeout_seconds: f64 = 0.0
+    pub quiet_ms: u64 = 0
+    pub reply: str = ""
+    pub message_id: str = ""
+    pub turn_id: str = ""
+}
+
+@derive(std.Json)
+pub struct SsTurnAssertOut {
+    pub ok: bool = true
+    pub error: str = ""
+    pub assertion: str = ""
+    pub expected: str = ""
+    pub passed: bool = false
+    pub has_passed: bool = false
+}
+
+@derive(std.Json)
+pub struct SsTransportEndpointOut {
+    pub is_tcp: bool = false
+    pub attach_auth_token: bool = false
+    pub host: str = ""
+    pub port: u64 = 0
+    pub path: str = ""
+}
+
+@derive(std.Json)
+pub struct SsTransportRetryOut {
+    pub retry: bool = false
+    pub rethrow: bool = false
+    pub delay_ms: u64 = 0
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct RecorderSessionStateReq {
+    pub op: str = ""
+    pub has_session_id: bool = false
+    pub session_id: str = ""
+    pub browser_session: str = ""
+    pub has_headed: bool = false
+    pub headed: bool = false
+    pub active_tab: str = ""
+    pub tab_map: Vec<SsKvPair> = []
+    pub setup_case_count: u64 = 0
+    pub setup_status: str = ""
+    pub setup_results: Vec<SsSetupResultItem> = []
+    pub setup_evidence: str = ""
+    pub hubs: Vec<CandidateHubInput> = []
+    pub url: str = ""
+    pub items: Vec<CandidateHubItemInput> = []
+    pub visited_urls: Vec<str> = []
+    pub shots: Vec<SsVerificationShot> = []
+    pub shot: SsVerificationShot = SsVerificationShot {}
+    pub has_current: bool = false
+    pub current_started_at: str = ""
+    pub before_started_at: str = ""
+    pub args: Vec<str> = []
+    pub actual_reply: str = ""
+    pub busy: bool = false
+    pub count: u64 = 0
+    pub id: str = ""
+    pub turn_id: str = ""
+    pub message_ids: Vec<str> = []
+    pub turn_ids: Vec<str> = []
+    pub has_baseline: bool = false
+    pub has_spec: bool = false
+    pub timed_out: bool = false
+    pub observed_seconds: f64 = 0.0
+    pub timeout_seconds: f64 = 0.0
+    pub quiet_ms: u64 = 0
+    pub endpoint: str = ""
+    pub has_auth_token: bool = false
+    pub error_code: str = ""
+    pub now_ms: u64 = 0
+    pub deadline_ms: u64 = 0
+    pub launch: bool = false
+}
+
+@derive(std.Json)
+pub struct RecorderSessionStateRes {
+    pub ok: bool = true
+    pub op: str = ""
+    pub flag: bool = false
+    pub text: str = ""
+    pub identity: SsIdentityOut = SsIdentityOut {}
+    pub setup_summary: SsSetupSummaryOut = SsSetupSummaryOut {}
+    pub candidate_hubs: SsCandidateHubsOut = SsCandidateHubsOut {}
+    pub visited: SsVisitedUrlsOut = SsVisitedUrlsOut {}
+    pub shots: Vec<SsVerificationShot> = []
+    pub turn_arm: SsTurnArmOut = SsTurnArmOut {}
+    pub turn_baseline: SsTurnBaselineOut = SsTurnBaselineOut {}
+    pub turn_wait_args: SsTurnWaitArgsOut = SsTurnWaitArgsOut {}
+    pub turn_wait_step: SsTurnWaitStepOut = SsTurnWaitStepOut {}
+    pub turn_assert: SsTurnAssertOut = SsTurnAssertOut {}
+    pub transport_endpoint: SsTransportEndpointOut = SsTransportEndpointOut {}
+    pub transport_retry: SsTransportRetryOut = SsTransportRetryOut {}
+    pub backend: str = "blood"
+}
+
+fn ss_is_http_url(s: str) -> bool {
+    let lo = utf8_ascii_lower(s.clone())
+    lo.starts_with("http://") || lo.starts_with("https://")
+}
+
+fn ss_parse_u64_strict(s: str) -> (bool, u64) {
+    let t = s.trim()
+    if (t.len() == 0) {
+        return (false, 0)
+    }
+    let bs = std.bytes.of_str(t)
+    let val: u64 = 0
+    let i: u64 = 0
+    while (i < bs.len()) {
+        let b = bs[i]
+        if (b < 48 || b > 57) {
+            return (false, 0)
+        }
+        val = val * 10 + (b - 48).to_u64()
+        i += 1
+    }
+    (true, val)
+}
+
+fn ss_parse_f64_simple(s: str, fallback: f64) -> f64 {
+    let t = s.trim()
+    if (t.len() == 0) {
+        return fallback
+    }
+    let bs = std.bytes.of_str(t)
+    let i: u64 = 0
+    let neg = false
+    if (bs[0] == 45) {
+        neg = true
+        i = 1
+    } else if (bs[0] == 43) {
+        i = 1
+    }
+    if (i >= bs.len()) {
+        return fallback
+    }
+    let int_part: f64 = 0.0
+    let frac_part: f64 = 0.0
+    let frac_div: f64 = 1.0
+    let seen_dot = false
+    let seen_digit = false
+    while (i < bs.len()) {
+        let b = bs[i]
+        if (b >= 48 && b <= 57) {
+            seen_digit = true
+            let d = (b - 48).to_f64()
+            if (!seen_dot) {
+                int_part = int_part * 10.0 + d
+            } else {
+                frac_div = frac_div * 10.0
+                frac_part = frac_part + d / frac_div
+            }
+        } else if (b == 46 && !seen_dot) {
+            seen_dot = true
+        } else {
+            return fallback
+        }
+        i += 1
+    }
+    if (!seen_digit) {
+        return fallback
+    }
+    let out = int_part + frac_part
+    if (neg) { -out } else { out }
+}
+
+pub fn ss_build_identity(
+    has_session_id: bool,
+    session_id: str,
+    browser_session: str,
+    has_headed: bool,
+    headed: bool,
+    active_tab: str,
+    tab_map: Vec<SsKvPair>,
+) -> SsIdentityOut {
+    let found_tab = false
+    let tab_val = ""
+    if (active_tab != "") {
+        let i: u64 = 0
+        while (i < tab_map.len()) {
+            if (tab_map[i].key == active_tab) {
+                found_tab = true
+                tab_val = tab_map[i].value.clone()
+                break
+            }
+            i += 1
+        }
+    }
+    SsIdentityOut {
+        has_session_id: has_session_id,
+        session_id: if (has_session_id) { session_id.clone() } else { "" },
+        browser_session: browser_session.clone(),
+        has_headed: has_headed,
+        headed: if (has_headed) { headed } else { false },
+        has_tab: found_tab,
+        tab: tab_val,
+    }
+}
+
+pub fn ss_build_setup_summary(
+    setup_case_count: u64,
+    setup_status: str,
+    setup_results: Vec<SsSetupResultItem>,
+    setup_evidence: str,
+) -> SsSetupSummaryOut {
+    if (setup_case_count == 0) {
+        return SsSetupSummaryOut { has_setup: false, status: "", cases: [], evidence: "" }
+    }
+    let out_cases: Vec<SsSetupResultItem> = []
+    let i: u64 = 0
+    while (i < setup_results.len()) {
+        let r = setup_results[i]
+        out_cases.push(SsSetupResultItem {
+            case_id: r.case_id.clone(),
+            revision: r.revision,
+            has_revision: r.has_revision,
+            content_hash: r.content_hash.clone(),
+            status: r.status.clone(),
+            reason: r.reason.clone(),
+        })
+        i += 1
+    }
+    SsSetupSummaryOut {
+        has_setup: true,
+        status: setup_status.clone(),
+        cases: out_cases,
+        evidence: setup_evidence.clone(),
+    }
+}
+
+fn ss_clone_hub_item(it: CandidateHubItemInput) -> CandidateHubItemInput {
+    CandidateHubItemInput {
+        text: it.text.clone(),
+        url: it.url.clone(),
+        target: it.target.clone(),
+    }
+}
+
+fn ss_clone_hub(h: CandidateHubInput) -> CandidateHubInput {
+    let cs: Vec<CandidateHubItemInput> = []
+    let i: u64 = 0
+    while (i < h.candidates.len()) {
+        cs.push(ss_clone_hub_item(h.candidates[i]))
+        i += 1
+    }
+    CandidateHubInput {
+        url: h.url.clone(),
+        norm_url: h.norm_url.clone(),
+        candidates: cs,
+    }
+}
+
+pub fn ss_append_candidate_hub(
+    hubs: Vec<CandidateHubInput>,
+    cur_url: str,
+    items: Vec<CandidateHubItemInput>,
+) -> SsCandidateHubsOut {
+    let norm = norm_url(cur_url.clone())
+    if (norm == "" || !ss_is_http_url(norm.clone()) || items.len() < 2) {
+        let unchanged: Vec<CandidateHubInput> = []
+        let i: u64 = 0
+        while (i < hubs.len()) {
+            unchanged.push(ss_clone_hub(hubs[i]))
+            i += 1
+        }
+        return SsCandidateHubsOut { updated: false, hubs: unchanged }
+    }
+    let next: Vec<CandidateHubInput> = []
+    let i: u64 = 0
+    while (i < hubs.len()) {
+        let h = hubs[i]
+        if (h.norm_url != "" && h.norm_url != norm) {
+            next.push(ss_clone_hub(h))
+        }
+        i += 1
+    }
+    let capped: Vec<CandidateHubItemInput> = []
+    let limit = if (items.len() < SS_MAX_CANDIDATES_PER_HUB) { items.len() } else { SS_MAX_CANDIDATES_PER_HUB }
+    let j: u64 = 0
+    while (j < limit) {
+        capped.push(ss_clone_hub_item(items[j]))
+        j += 1
+    }
+    next.push(CandidateHubInput {
+        url: cur_url.clone(),
+        norm_url: norm,
+        candidates: capped,
+    })
+    let trimmed: Vec<CandidateHubInput> = []
+    let start: u64 = if (next.len() > SS_MAX_CANDIDATE_HUBS) { next.len() - SS_MAX_CANDIDATE_HUBS } else { 0 }
+    let k: u64 = start
+    while (k < next.len()) {
+        trimmed.push(ss_clone_hub(next[k]))
+        k += 1
+    }
+    SsCandidateHubsOut { updated: true, hubs: trimmed }
+}
+
+pub fn ss_append_visited_url(visited_urls: Vec<str>, url: str) -> SsVisitedUrlsOut {
+    let norm = norm_url(url.clone())
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < visited_urls.len()) {
+        out.push(visited_urls[i].clone())
+        i += 1
+    }
+    if (norm != "" && ss_is_http_url(norm.clone()) && !ri_vec_has(out.clone(), norm.clone())) {
+        out.push(norm.clone())
+        return SsVisitedUrlsOut { added: true, norm_url: norm, visited_urls: out }
+    }
+    SsVisitedUrlsOut { added: false, norm_url: norm, visited_urls: out }
+}
+
+pub fn ss_append_verification_screenshot(
+    shots: Vec<SsVerificationShot>,
+    shot: SsVerificationShot,
+) -> Vec<SsVerificationShot> {
+    let all: Vec<SsVerificationShot> = []
+    let i: u64 = 0
+    while (i < shots.len()) {
+        let s = shots[i]
+        all.push(SsVerificationShot {
+            target: s.target.clone(),
+            reference: s.reference.clone(),
+            sha256: s.sha256.clone(),
+            width: s.width,
+            height: s.height,
+            doc: s.doc.clone(),
+        })
+        i += 1
+    }
+    all.push(SsVerificationShot {
+        target: shot.target.clone(),
+        reference: shot.reference.clone(),
+        sha256: shot.sha256.clone(),
+        width: shot.width,
+        height: shot.height,
+        doc: shot.doc.clone(),
+    })
+    let start: u64 = if (all.len() > SS_MAX_VERIFICATION_SCREENSHOTS) {
+        all.len() - SS_MAX_VERIFICATION_SCREENSHOTS
+    } else {
+        0
+    }
+    let out: Vec<SsVerificationShot> = []
+    let j = start
+    while (j < all.len()) {
+        let s = all[j]
+        out.push(SsVerificationShot {
+            target: s.target.clone(),
+            reference: s.reference.clone(),
+            sha256: s.sha256.clone(),
+            width: s.width,
+            height: s.height,
+            doc: s.doc.clone(),
+        })
+        j += 1
+    }
+    out
+}
+
+pub fn ss_should_rollback_verification(
+    has_current: bool,
+    current_started_at: str,
+    before_started_at: str,
+) -> bool {
+    has_current && current_started_at == before_started_at
+}
+
+pub fn ss_turn_command(args: Vec<str>) -> bool {
+    if (args.len() >= 2 && args[0] == "assert") {
+        let a1 = args[1].clone()
+        return a1 == "reply_contains" || a1 == "reply_equals" || a1 == "reply_json" || a1 == "reply_completed"
+    }
+    args.len() >= 2 && args[0] == "wait" && args[1] == "ai"
+}
+
+fn ss_opt_selector(args: Vec<str>, idx: u64) -> str {
+    if (idx >= args.len()) {
+        return ""
+    }
+    let v = args[idx].clone()
+    if (v == "" || v == "-") {
+        return ""
+    }
+    v
+}
+
+pub fn ss_parse_turn_arm_spec(args: Vec<str>) -> SsTurnArmOut {
+    if (args.len() < 4 || args[3].trim() == "" || args.len() > 7) {
+        return SsTurnArmOut {
+            ok: false,
+            error: "请提供助手消息的 CSS 选择器",
+            action: "",
+            reply_selector: "",
+            done_selector: "",
+            busy_selector: "",
+            error_selector: "",
+        }
+    }
+    SsTurnArmOut {
+        ok: true,
+        error: "",
+        action: "ai_begin",
+        reply_selector: args[3].clone(),
+        done_selector: ss_opt_selector(args.clone(), 4),
+        busy_selector: ss_opt_selector(args.clone(), 5),
+        error_selector: ss_opt_selector(args.clone(), 6),
+    }
+}
+
+pub fn ss_build_turn_baseline(
+    count: u64,
+    id: str,
+    turn_id: str,
+    message_ids: Vec<str>,
+    turn_ids: Vec<str>,
+    busy: bool,
+) -> SsTurnBaselineOut {
+    if (busy) {
+        return SsTurnBaselineOut {
+            ok: false,
+            error: "上一轮仍在生成",
+            count: 0,
+            id: "",
+            turn_id: "",
+            message_ids: [],
+            turn_ids: [],
+        }
+    }
+    let mids: Vec<str> = []
+    let i: u64 = 0
+    while (i < message_ids.len()) {
+        mids.push(message_ids[i].clone())
+        i += 1
+    }
+    let tids: Vec<str> = []
+    let j: u64 = 0
+    while (j < turn_ids.len()) {
+        tids.push(turn_ids[j].clone())
+        j += 1
+    }
+    SsTurnBaselineOut {
+        ok: true,
+        error: "",
+        count: count,
+        id: id.clone(),
+        turn_id: turn_id.clone(),
+        message_ids: mids,
+        turn_ids: tids,
+    }
+}
+
+pub fn ss_parse_turn_wait_args(args: Vec<str>, has_baseline: bool, has_spec: bool) -> SsTurnWaitArgsOut {
+    if (!has_baseline || !has_spec) {
+        return SsTurnWaitArgsOut {
+            ok: false,
+            error: "发送前请先用 wait ai arm 标记本轮回复起点，请勿重复发送",
+            timeout_seconds: SS_DEFAULT_TURN_WAIT_TIMEOUT_SECONDS,
+        }
+    }
+    if (args.len() > 3) {
+        return SsTurnWaitArgsOut {
+            ok: false,
+            error: "本轮等待只能指定超时秒数",
+            timeout_seconds: SS_DEFAULT_TURN_WAIT_TIMEOUT_SECONDS,
+        }
+    }
+    let timeout = if (args.len() == 3) {
+        ss_parse_f64_simple(args[2].clone(), SS_DEFAULT_TURN_WAIT_TIMEOUT_SECONDS)
+    } else {
+        SS_DEFAULT_TURN_WAIT_TIMEOUT_SECONDS
+    }
+    SsTurnWaitArgsOut { ok: true, error: "", timeout_seconds: timeout }
+}
+
+pub fn ss_build_turn_wait_step(
+    timed_out: bool,
+    observed_seconds: f64,
+    timeout_seconds: f64,
+    quiet_ms: u64,
+    reply: str,
+    message_id: str,
+    turn_id: str,
+) -> SsTurnWaitStepOut {
+    if (timed_out) {
+        return SsTurnWaitStepOut {
+            ok: false,
+            error: "等待超时，未确认本轮回复完成。请核对原任务，勿重复发送",
+            action: "",
+            observed_seconds: observed_seconds,
+            timeout_seconds: timeout_seconds,
+            quiet_ms: quiet_ms,
+            reply: "",
+            message_id: "",
+            turn_id: "",
+        }
+    }
+    SsTurnWaitStepOut {
+        ok: true,
+        error: "",
+        action: "wait_ai_idle",
+        observed_seconds: observed_seconds,
+        timeout_seconds: timeout_seconds,
+        quiet_ms: quiet_ms,
+        reply: reply.clone(),
+        message_id: message_id.clone(),
+        turn_id: turn_id.clone(),
+    }
+}
+
+pub fn ss_validate_turn_assert(args: Vec<str>, actual_reply: str) -> SsTurnAssertOut {
+    if (actual_reply == "" || args.len() != 3 || args[1] == "" || args[2].trim() == "") {
+        return SsTurnAssertOut {
+            ok: false,
+            error: "请先等待本轮回复，再提供一个非空预期",
+            assertion: "",
+            expected: "",
+            passed: false,
+            has_passed: false,
+        }
+    }
+    let assertion = args[1].clone()
+    let expected = args[2].clone()
+    if (assertion == "reply_contains" || assertion == "reply_completed") {
+        return SsTurnAssertOut {
+            ok: true,
+            error: "",
+            assertion: assertion,
+            expected: expected.clone(),
+            passed: actual_reply.contains(expected),
+            has_passed: true,
+        }
+    }
+    if (assertion == "reply_equals") {
+        return SsTurnAssertOut {
+            ok: true,
+            error: "",
+            assertion: assertion,
+            expected: expected.clone(),
+            passed: actual_reply == expected,
+            has_passed: true,
+        }
+    }
+    if (assertion == "reply_json") {
+        let (ok_a, va) = parse_json_val(actual_reply.clone())
+        let (ok_e, ve) = parse_json_val(expected.clone())
+        let passed = ok_a && ok_e && canonicalize_json_val(va) == canonicalize_json_val(ve)
+        return SsTurnAssertOut {
+            ok: true,
+            error: "",
+            assertion: assertion,
+            expected: expected,
+            passed: passed,
+            has_passed: true,
+        }
+    }
+    SsTurnAssertOut {
+        ok: true,
+        error: "",
+        assertion: assertion,
+        expected: expected,
+        passed: false,
+        has_passed: false,
+    }
+}
+
+pub fn ss_classify_transport_endpoint(endpoint: str, has_auth_token: bool) -> SsTransportEndpointOut {
+    if (endpoint.starts_with("tcp://")) {
+        let rest = endpoint[6..endpoint.len()].clone()
+        let colon = rest.find(":") ?? 999999
+        let host = if (colon < rest.len()) { rest[0..colon].clone() } else { rest.clone() }
+        let port: u64 = 0
+        if (colon < rest.len()) {
+            let port_str = rest[(colon + 1)..rest.len()].clone()
+            let (ok_p, p) = ss_parse_u64_strict(port_str)
+            if (ok_p) {
+                port = p
+            }
+        }
+        return SsTransportEndpointOut {
+            is_tcp: true,
+            attach_auth_token: has_auth_token,
+            host: host,
+            port: port,
+            path: "",
+        }
+    }
+    SsTransportEndpointOut {
+        is_tcp: false,
+        attach_auth_token: false,
+        host: "",
+        port: 0,
+        path: endpoint.clone(),
+    }
+}
+
+pub fn ss_should_retry_transport_error(
+    error_code: str,
+    now_ms: u64,
+    deadline_ms: u64,
+    launch: bool,
+) -> SsTransportRetryOut {
+    if (error_code != "ENOENT" && error_code != "ECONNREFUSED") {
+        return SsTransportRetryOut {
+            retry: false,
+            rethrow: true,
+            delay_ms: 0,
+            error: "",
+        }
+    }
+    if (now_ms > deadline_ms || !launch) {
+        return SsTransportRetryOut {
+            retry: false,
+            rethrow: false,
+            delay_ms: 0,
+            error: SS_TRANSPORT_CONN_ERROR,
+        }
+    }
+    SsTransportRetryOut {
+        retry: true,
+        rethrow: false,
+        delay_ms: SS_TRANSPORT_RETRY_DELAY_MS,
+        error: "",
+    }
+}
+
+pub fn route_recorder_session_state_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<RecorderSessionStateReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let res = RecorderSessionStateRes { ok: true, op: req.op.clone(), backend: "blood" }
+    if (req.op == "build_identity") {
+        res.identity = ss_build_identity(
+            req.has_session_id, req.session_id.clone(), req.browser_session.clone(),
+            req.has_headed, req.headed, req.active_tab.clone(), req.tab_map,
+        )
+    } else if (req.op == "build_setup_summary") {
+        res.setup_summary = ss_build_setup_summary(
+            req.setup_case_count, req.setup_status.clone(), req.setup_results, req.setup_evidence.clone(),
+        )
+    } else if (req.op == "append_candidate_hub") {
+        res.candidate_hubs = ss_append_candidate_hub(req.hubs, req.url.clone(), req.items)
+    } else if (req.op == "append_visited_url") {
+        res.visited = ss_append_visited_url(req.visited_urls, req.url.clone())
+    } else if (req.op == "append_verification_screenshot") {
+        res.shots = ss_append_verification_screenshot(req.shots, req.shot)
+    } else if (req.op == "should_rollback_verification") {
+        res.flag = ss_should_rollback_verification(
+            req.has_current, req.current_started_at.clone(), req.before_started_at.clone(),
+        )
+    } else if (req.op == "turn_command") {
+        res.flag = ss_turn_command(req.args)
+    } else if (req.op == "parse_turn_arm_spec") {
+        res.turn_arm = ss_parse_turn_arm_spec(req.args)
+        res.ok = res.turn_arm.ok
+    } else if (req.op == "build_turn_baseline") {
+        res.turn_baseline = ss_build_turn_baseline(
+            req.count, req.id.clone(), req.turn_id.clone(), req.message_ids, req.turn_ids, req.busy,
+        )
+        res.ok = res.turn_baseline.ok
+    } else if (req.op == "parse_turn_wait_args") {
+        res.turn_wait_args = ss_parse_turn_wait_args(req.args, req.has_baseline, req.has_spec)
+        res.ok = res.turn_wait_args.ok
+    } else if (req.op == "build_turn_wait_step") {
+        res.turn_wait_step = ss_build_turn_wait_step(
+            req.timed_out, req.observed_seconds, req.timeout_seconds, req.quiet_ms,
+            req.actual_reply.clone(), req.id.clone(), req.turn_id.clone(),
+        )
+        res.ok = res.turn_wait_step.ok
+    } else if (req.op == "validate_turn_assert") {
+        res.turn_assert = ss_validate_turn_assert(req.args, req.actual_reply.clone())
+        res.ok = res.turn_assert.ok
+    } else if (req.op == "classify_transport_endpoint") {
+        res.transport_endpoint = ss_classify_transport_endpoint(req.endpoint.clone(), req.has_auth_token)
+    } else if (req.op == "should_retry_transport_error") {
+        res.transport_retry = ss_should_retry_transport_error(
+            req.error_code.clone(), req.now_ms, req.deadline_ms, req.launch,
+        )
+    } else {
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"unknown_op\"}"),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "r78 recorder_session_state candidate hub, turn, and transport" {
+    let items: Vec<CandidateHubItemInput> = []
+    let i: u64 = 0
+    while (i < 10) {
+        items.push(CandidateHubItemInput { text: "Item" })
+        i += 1
+    }
+    let existing: Vec<CandidateHubInput> = [
+        CandidateHubInput { url: "https://example.com/hub", norm_url: "https://example.com/hub", candidates: [] }
+    ]
+    let hub_out = ss_append_candidate_hub(existing, "https://example.com/hub///#top", items)
+    assert(hub_out.updated)
+    assert(hub_out.hubs.len() == 1)
+    assert(hub_out.hubs[0].norm_url == "https://example.com/hub")
+    assert(hub_out.hubs[0].candidates.len() == 8)
+
+    let a_json: Vec<str> = ["assert", "reply_json", "{}"]
+    let a_txt: Vec<str> = ["assert", "text_contains", "x"]
+    let w_ai: Vec<str> = ["wait", "ai", "arm", ".reply", "-", ".busy", ".err"]
+    let w_load: Vec<str> = ["wait", "load"]
+    assert(ss_turn_command(a_json))
+    assert(!ss_turn_command(a_txt))
+    assert(ss_turn_command(w_ai.clone()))
+    assert(!ss_turn_command(w_load))
+
+    let arm = ss_parse_turn_arm_spec(w_ai)
+    assert(arm.ok)
+    assert(arm.action == "ai_begin")
+    assert(arm.reply_selector == ".reply")
+    assert(arm.done_selector == "")
+    assert(arm.busy_selector == ".busy")
+    assert(arm.error_selector == ".err")
+
+    let r1 = ss_should_retry_transport_error("ECONNREFUSED", 100, 500, true)
+    assert(r1.retry && !r1.rethrow && r1.delay_ms == 20)
+    let r2 = ss_should_retry_transport_error("ENOENT", 501, 500, true)
+    assert(!r2.retry && !r2.rethrow && r2.error == SS_TRANSPORT_CONN_ERROR)
+    let r3 = ss_should_retry_transport_error("EPIPE", 100, 500, true)
+    assert(!r3.retry && r3.rethrow)
+
+    let ep_tcp = ss_classify_transport_endpoint("tcp://127.0.0.1:43123", true)
+    assert(ep_tcp.is_tcp && ep_tcp.attach_auth_token && ep_tcp.host == "127.0.0.1" && ep_tcp.port == 43123)
+    let ep_sock = ss_classify_transport_endpoint("/tmp/autoskill.sock", true)
+    assert(!ep_sock.is_tcp && !ep_sock.attach_auth_token && ep_sock.path == "/tmp/autoskill.sock")
+}
