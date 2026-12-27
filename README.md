@@ -42,7 +42,7 @@
 ## 快速开始（离线包）
 
 - **Windows**：解压即用。
-- **Linux / UOS**：先参考 [Linux-DSH.md](docs/Linux-DSH.md) 运行 `sh setup-linux.sh`。
+- **Linux / UOS**：运行 `sh setup-linux.sh`。
 
 ### 1. 启动与自检
 
@@ -77,8 +77,6 @@ autoskill --session "需求测试" qa finish --title "用例标题" --wait
 
 - [skills/autoskill/SKILL.md](skills/autoskill/SKILL.md) — AI 技能主契约
 - [命令手册](skills/autoskill/references/commands.md) — 完整 CLI 命令与参数
-- 进阶指南：[设计与需求维护](docs/设计与需求维护.md) · [接口压测使用](docs/接口压测使用.md) · [升级与数据保留](docs/升级与数据保留.md) · [平台与第三方支持](docs/平台与第三方支持.md)
-- [交付验证报告](reports/交付验证报告.md) — 历史验收边界与发布校验记录
 
 ---
 
