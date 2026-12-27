@@ -27,7 +27,7 @@ jobs:
         run: |
           curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz -o /tmp/blood.tgz
           mkdir -p /tmp/blood-home/toolchains/v0.0.23 /tmp/blood-home/bin
-          tar -xzf /tmp/blood.tgz -C /tmp/blood-home/toolchains/v0.0.23 --strip-components=1
+          tar -xzf /tmp/blood.tgz -C /tmp/blood-home/toolchains/v0.0.23
           ln -sf /tmp/blood-home/toolchains/v0.0.23/blood /tmp/blood-home/bin/blood
           echo "BLOOD_HOME=/tmp/blood-home" >> "$GITHUB_ENV"
           echo "/tmp/blood-home/bin" >> "$GITHUB_PATH"
