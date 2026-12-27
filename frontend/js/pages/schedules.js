@@ -11,7 +11,7 @@ const DAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周�
 const ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai';
 
 function calendarZone(rule) {
-  return ['daily', 'weekly'].includes(rule.kind) ? rule.timezone || 'Asia/Shanghai' : null;
+  return rule && ['daily', 'weekly'].includes(rule.kind) ? rule.timezone || 'Asia/Shanghai' : null;
 }
 
 export async function readView() {
@@ -108,11 +108,12 @@ export class View extends Component {
 }
 
 function taskDescription(task) {
-  if (task.kind === 'maintenance') return `${task.project_name} · 旧工作流任务已停用`;
+  if (task.kind === 'maintenance') return `${task.project_name || task.project_id} · 旧工作流任务已停用`;
   const headed = task.headed ?? task.effective_headed ?? preferredHeaded();
   const context = [task.environment_name, task.account_label].filter(Boolean);
-  return [task.project_name, ...context, task.case_ids.length ? task.case_ids.length + ' 条用例' : '全部用例',
-    ENGINE[task.engine], headed ? '显示浏览器窗口' : '隐藏浏览器窗口'].join(' · ');
+  const cids = Array.isArray(task.case_ids) ? task.case_ids : [];
+  return [task.project_name || task.project_id, ...context, cids.length ? cids.length + ' 条用例' : '全部用例',
+    ENGINE[task.engine] || 'playwright-cli', headed ? '显示浏览器窗口' : '隐藏浏览器窗口'].join(' · ');
 }
 
 function projectEnvs(project) {
@@ -193,8 +194,8 @@ function scheduleContextEditor(task, projectSelect, projects) {
 
 function editor(task, done, projects) {
   if (!projects.length) { toast('先创建项目，再安排定时任务', { bad: true }); return; }
-  const rule = task ? task.rule : { kind: 'daily', time: '09:00' };
-  const picked = new Set(task ? task.case_ids : []);
+  const rule = task?.rule || { kind: 'daily', time: '09:00' };
+  const picked = new Set(Array.isArray(task?.case_ids) ? task.case_ids : []);
   let cases = [];
   let caseLoadVersion = 0;
 

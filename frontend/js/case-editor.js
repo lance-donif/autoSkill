@@ -68,7 +68,7 @@ export async function editCase(projectId, caseId, onSaved) {
       errorBox.scrollIntoView({ block: 'nearest' });
     } finally { saving = false; save.disabled = false; save.textContent = '保存修改'; }
   } }, '保存修改');
-  const panel = drawer({ title: '编辑用例', subtitle: `${draft.id} · ${draft.kind === 'ui' ? '页面用例' : '接口用例'} · 第 ${draft.revision} 版`, wide: true,
+  const panel = drawer({ title: '编辑用例', subtitle: `${draft.id} · ${draft.kind === 'ui' ? '页面用例' : '接口用例'} · 第 ${draft.revision ?? 1} 版`, wide: true,
     beforeClose, onClose: () => { releaseRoute(); window.removeEventListener('beforeunload', beforeUnload); },
     body: [departure, errorBox, h('p', { class: 'hint' }, '用例 ID、类型、版本与实际结果只读。保存后请手动运行，确认业务预期仍然成立。'), common.node, execute.node],
     foot: [status, h('button', { class: 'btn', type: 'button', onClick: () => closeOverlay() }, '取消'), save] });

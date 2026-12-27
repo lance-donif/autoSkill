@@ -49,19 +49,27 @@ metadata:
 5. **UI + API 交叉校验与缺陷挖掘**：同时覆盖 UI 流程用例与核心数据/状态接口用例（401/404/422 负例 + 业务计算/库存/幂等断言），发现任何异常都真实记录并归档至知识库。
 6. **面向测试同学的 Excel 交付铁律**：完成后执行 `report <project> [out_dir] [meta.json]` 导出 **`测试用例.xlsx`**（14 列）、**`测试简报.md`** 与 **`Bug清单.md`**。用例标题、前置条件、操作步骤与预期结果必须用**真人可读的业务语言**（如「点击「加入购物车」按钮」「输入数量 2」），**严禁写入 XPath、`//div...`、`css=...`、`#id`、`data-testid`、`@e12` 等技术定位串**（技术定位只保留在 `autoskill.db` 的回放步骤中）。
 
-## 典型工作流
+## 典型闭环工作流（硬门禁，禁止半途停止）
 
-1. **建项目 & 盘点页面**：`project add shop-demo "星选商城" http://127.0.0.1:8792` → `inventory scan shop-demo home http://127.0.0.1:8792/`
-2. **探路 & 设计深度用例（UI 长链路 + API 正/反例）**：
-   - **UI 用例**：`record start r1 shop-demo c_e2e "下单与库存闭环"` → `record steps r1 steps.json`（或逐条 `record step`） → `record stop r1`
-   - **API 用例**：`case add-api shop-demo api_health "健康检查" GET http://127.0.0.1:8792/api/status 200 ok`（仅断言状态码的弱断言会被拒绝）
-3. **执行回放（正/反基线）**：
-   - `replay shop-demo c_e2e run_ui_1`（通过返回 `0`，断言失败返回 `1` 并输出步骤序号、目标与脱敏报错摘要，同时归档知识库 `failure`）
-   - `replay shop-demo api_health run_api_1`
-4. **导出 QA 交付物 & 检索知识库**：
-   - `report shop-demo ./交付报告 meta.json`
-   - `kb search shop-demo failure`
-   - 需要图形界面时再运行 `serve 8787 0` 并访问 `http://127.0.0.1:8787/`
+不要测完首页 2–5 步就汇报结束，也不要遇到第 1 个报错就停下来等用户催促！按以下 4 阶段一次闭环跑完：
+
+1. **全量盘点清单（开测前必做）**：
+   - 建项目：`project add <id> "<名称>" <base_url>` → `inventory scan <id> <page_id> <url>`
+   - 先一次性枚举被测系统的 **全部页面路由 / 核心表单与交互 / 关键 API / 角色边界**，写入任务清单。
+2. **分层批量执行（遇到问题先记录，不中断其余模块）**：
+   - **UI 长链路用例**：`record start r1 <id> c_e2e "<业务闭环>"` → `record steps r1 steps.json`（或逐条 `record step`）→ `record stop r1`
+   - **API 正/反例用例**：`case add-api <id> api_health "<标题>" GET <url> 200 <needle>`（仅断言状态码的弱断言会被拒绝）
+   - **全量回放**：`replay <id> <case_id> <run_id>`（UI + API 均跑完；失败项自动归档 `kb` 并继续跑下一条）
+3. **硬停止门禁（Stop Gate — 任一项不达标不得宣告完成）**：
+   - 页面路由可达率 = `100%`（无白屏、无崩溃）
+   - Console Error / 未捕获异常 = `0`
+   - 意外 HTTP `4xx`/`5xx`（非负例测试预期）= `0`
+   - 核心交互（新增/编辑/查询/删除/边界与负例）均已覆盖且至少 1 条长链路回放通过
+   - 所有发现的缺陷已归档至 `kb` 并写入 Bug 清单（未修项如实标注，严禁隐瞒或虚报覆盖率）
+4. **统一交付 QA 报告**：
+   - `report <id> ./交付报告 meta.json` → 产出 **`测试用例.xlsx`**（14 列人类可读）、**`测试简报.md`** 与 **`Bug清单.md`**
+   - 回复时必须附带**量化覆盖率摘要**（路由 `X/Y`、交互 `X/Y`、API `X/Y`、Console Error 数、缺陷数）
+   - `kb search <id> failure`；需要图形界面时运行 `serve 8787 0` 并访问 `http://127.0.0.1:8787/`
 
 ## 安全与边界
 

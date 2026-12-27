@@ -164,6 +164,44 @@ test "serve router enforces loopback, bearer auth, static traversal guard, and C
     // P1: data/status must return root and data_id
     let r_dstat = route_request(parse_http_request("GET /api/data/status HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r_case.state, "", "/tmp/as-test")
     assert r_dstat.response.contains("\"root\":\"/tmp/as-test\"") && r_dstat.response.contains("\"data_id\":\"bsqlite-local\"")
+    // Batch A: project patch, case definition get/put, task CRUD, coverage gaps, design generate, session clear, diagnostics get
+    let r_ppatch = route_request(parse_http_request("PATCH /api/projects/p1 HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"name\":\"Demo Renamed\",\"active_environment_id\":\"e1\"}"), r_case.state, "", "/tmp/as-test")
+    assert r_ppatch.dirty && r_ppatch.state.projects[0].name == "Demo Renamed" && r_ppatch.state.projects[0].active_environment_id == "e1"
+    let r_cdef = route_request(parse_http_request("GET /api/case-definitions/p1/c1 HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r_ppatch.state, "", "/tmp/as-test")
+    assert r_cdef.response.starts_with("HTTP/1.1 200") && r_cdef.response.contains("\"content_revision\":") && r_cdef.response.contains("\"title\":\"UI\"")
+    let r_cput = route_request(parse_http_request("PUT /api/projects/p1/cases/c1 HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"case\":{\"id\":\"c1\",\"project_id\":\"p1\",\"title\":\"UI Updated\",\"kind\":\"ui\"}}"), r_ppatch.state, "", "/tmp/as-test")
+    assert r_cput.dirty && r_cput.response.contains("\"changed\":true") && r_cput.state.cases[0].title == "UI Updated"
+    let r_cdet = route_request(parse_http_request("GET /api/projects/p1/cases/c1 HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r_cput.state, "", "/tmp/as-test")
+    assert r_cdet.response.starts_with("HTTP/1.1 200") && r_cdet.response.contains("\"title\":\"UI Updated\"") && r_cdet.response.contains("\"revision\":")
+    let r_tadd = route_request(parse_http_request("POST /api/tasks HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"project_id\":\"p1\",\"title\":\"Nightly\",\"case_ids\":[\"c1\"]}"), r_cput.state, "", "/tmp/as-test")
+    assert r_tadd.dirty && r_tadd.state.tasks.len() == 1 && r_tadd.state.tasks[0].id != ""
+    let tid = r_tadd.state.tasks[0].id.clone()
+    let r_tpat = route_request(parse_http_request("PATCH /api/tasks/$tid HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"enabled\":false,\"title\":\"Nightly Paused\"}"), r_tadd.state, "", "/tmp/as-test")
+    assert r_tpat.dirty && !r_tpat.state.tasks[0].enabled && r_tpat.state.tasks[0].title == "Nightly Paused" && r_tpat.state.tasks[0].revision == 2
+    let r_tdel = route_request(parse_http_request("DELETE /api/tasks/$tid HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r_tpat.state, "", "/tmp/as-test")
+    assert r_tdel.dirty && r_tdel.state.tasks.len() == 0
+    let with_inv = r_tdel.state.clone()
+    with_inv.inventory.push(InventoryEntry {
+        project_id: "p1",
+        snapshot: InventorySnapshot {
+            page: InventoryPage { page_id: "home", url: "http://127.0.0.1:8787/", title: "Home" },
+            controls: [
+                InvControlInput { control_id: "btn_buy", label: "Buy", control_kind: "button" },
+                InvControlInput { control_id: "c1", label: "Covered", control_kind: "link" }
+            ]
+        }
+    })
+    let r_gaps = route_request(parse_http_request("GET /api/projects/p1/coverage/gaps HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), with_inv, "", "/tmp/as-test")
+    assert r_gaps.response.contains("\"btn_buy\"") && !r_gaps.response.contains("\"control_id\":\"c1\"") && r_gaps.response.contains("\"total\":1")
+    let r_dgen = route_request(parse_http_request("POST /api/projects/p1/design/generate HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{}"), with_inv, "", "/tmp/as-test")
+    assert r_dgen.response.contains("\"page_id\":\"home\"") && r_dgen.response.contains("\"total\":1")
+    let with_rec = with_inv.clone()
+    let (rc_ok, _, _) = rec_start(mut with_rec, StartRecBody { id: "r1", project_id: "p1", case_id: "c1", title: "Rec" })
+    assert rc_ok == 200
+    let r_sdel = route_request(parse_http_request("DELETE /api/projects/p1/session HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), with_rec, "", "/tmp/as-test")
+    assert r_sdel.dirty && r_sdel.response.contains("\"cleared\":1") && r_sdel.state.recordings.len() == 0
+    let r_dget = route_request(parse_http_request("GET /api/diagnostics/diag-1 HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r_sdel.state, "", "/tmp/as-test")
+    assert r_dget.response.starts_with("HTTP/1.1 200") && r_dget.response.contains("\"status\":\"Completed\"")
 }
 
 test "pbt: scrub_text is idempotent and strips secret tokens" (seed: u64, mut t: std.Tape) {

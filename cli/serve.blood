@@ -155,6 +155,39 @@ priv struct ImportMetaProbe {
     confirm_replace: bool = false
 }
 
+@derive(std.Json)
+priv struct ProjectPatchBody {
+    name: Option<str> = .None
+    base_url: Option<str> = .None
+    active_environment_id: Option<str> = .None
+    active_account_id: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct TaskCreateBody {
+    id: str = ""
+    project_id: str = ""
+    title: str = ""
+    case_ids: Vec<str> = []
+    enabled: bool = true
+    rule_text: str = ""
+    next_due: str = ""
+}
+
+@derive(std.Json)
+priv struct TaskPatchBody {
+    title: Option<str> = .None
+    enabled: Option<bool> = .None
+    rule_text: Option<str> = .None
+    next_due: Option<str> = .None
+    case_ids: Option<Vec<str>> = .None
+}
+
+@derive(std.Json)
+priv struct CasePutBody {
+    case: Option<CaseItem> = .None
+}
+
 priv fn trim_cr(line: str) -> str {
     if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
 }
@@ -643,8 +676,18 @@ priv fn route_request(req: HttpRequest, state: PersistedState, required_token: s
     }
     if m == "GET" && p == "/api/tasks" { return rr(200, "OK", "{\"items\":${std.json.encode(state.tasks)},\"total\":${state.tasks.len()}}", state, false) }
     if m == "POST" && p == "/api/tasks" {
-        let t = std.json.decode<TaskItem>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        let raw = std.json.decode<TaskCreateBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        if raw.project_id == "" || raw.title.trim() == "" {
+            return rr_err(400, "Bad Request", "invalid_task_payload", state)
+        }
         let next = state.clone()
+        let tid = if raw.id != "" { raw.id.clone() } else { "task_${next.revision}_${next.tasks.len() + 1}" }
+        let t = TaskItem {
+            id: tid, project_id: raw.project_id, title: raw.title.trim().clone(),
+            case_ids: raw.case_ids, enabled: raw.enabled,
+            rule_text: if raw.rule_text != "" { raw.rule_text } else { "手动/定时" },
+            next_due: raw.next_due, revision: 1
+        }
         next.tasks.push(t.clone())
         return rr(200, "OK", std.json.encode(t), next, true)
     }
@@ -781,15 +824,60 @@ priv fn route_request(req: HttpRequest, state: PersistedState, required_token: s
     let cov_pid = extract_project_subpath(p, "/coverage/matrix")
     if m == "GET" && cov_pid != "" { return rr(200, "OK", build_coverage_matrix_json(state, cov_pid), state, false) }
     let gap_pid = extract_project_subpath(p, "/coverage/gaps")
-    if m == "GET" && gap_pid != "" { return rr(200, "OK", "{\"ok\":true,\"project_id\":${std.json.encode(gap_pid)},\"gaps\":[]}", state, false) }
+    if m == "GET" && gap_pid != "" {
+        let gitems = ""
+        let gcnt: u64 = 0
+        for inv in state.inventory {
+            if inv.project_id != gap_pid { continue }
+            for ctl in inv.snapshot.controls {
+                let cid_key = if ctl.control_id != "" { ctl.control_id.clone() } else { ctl.label.clone() }
+                if cid_key == "" { continue }
+                let covered = for c in state.cases {
+                    if c.project_id == gap_pid && (c.id.contains(cid_key) || c.title.contains(cid_key)) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !covered {
+                    if gcnt > 0 { gitems.push(",") }
+                    gitems.push("{\"page_id\":${std.json.encode(inv.snapshot.page.page_id)},\"control_id\":${std.json.encode(cid_key)},\"label\":${std.json.encode(ctl.label)},\"kind\":${std.json.encode(ctl.control_kind)}}")
+                    gcnt += 1
+                }
+            }
+        }
+        return rr(200, "OK", "{\"ok\":true,\"project_id\":${std.json.encode(gap_pid)},\"gaps\":[$gitems],\"total\":$gcnt}", state, false)
+    }
     let et_pid = extract_project_subpath(p, "/execution-tree")
     if m == "GET" && et_pid != "" { return rr(200, "OK", build_coverage_matrix_json(state, et_pid), state, false) }
     let dg_pid = extract_project_subpath(p, "/design/generate")
-    if m == "POST" && dg_pid != "" { return rr(200, "OK", "{\"ok\":true,\"project_id\":${std.json.encode(dg_pid)},\"scenarios\":[]}", state, false) }
+    if m == "POST" && dg_pid != "" {
+        let sitems = ""
+        let scnt: u64 = 0
+        for inv in state.inventory {
+            if inv.project_id != dg_pid { continue }
+            if scnt > 0 { sitems.push(",") }
+            let pg = inv.snapshot.page.page_id.clone()
+            sitems.push("{\"page_id\":${std.json.encode(pg)},\"title\":${std.json.encode("验证页面: $pg")},\"url\":${std.json.encode(inv.snapshot.page.url)},\"controls\":${inv.snapshot.controls.len()}}")
+            scnt += 1
+        }
+        return rr(200, "OK", "{\"ok\":true,\"project_id\":${std.json.encode(dg_pid)},\"scenarios\":[$sitems],\"total\":$scnt}", state, false)
+    }
     let rpt_pid = extract_project_subpath(p, "/report")
     if m == "GET" && rpt_pid != "" {
         let (ct, body) = build_report(state, rpt_pid, query_param(req.query, "part"))
         return RouteResult { response: http_typed_response(200, "OK", ct, body), state: state.clone(), dirty: false }
+    }
+    let sess_pid = extract_project_subpath(p, "/session")
+    if m == "DELETE" && sess_pid != "" {
+        let next = state.clone()
+        let kept: Vec<RecordingSession> = []
+        let removed: u64 = 0
+        for r in next.recordings {
+            if r.project_id == sess_pid { removed += 1 } else { kept.push(r.clone()) }
+        }
+        next.recordings = kept
+        return rr(200, "OK", "{\"ok\":true,\"cleared\":$removed}", next, removed > 0)
     }
     let fl_pid = extract_project_subpath(p, "/folders")
     if fl_pid != "" {
@@ -816,6 +904,85 @@ priv fn route_request(req: HttpRequest, state: PersistedState, required_token: s
         }
         return rr(200, "OK", "{\"ok\":true}", next, true)
     }
+    if m == "GET" && p.starts_with("/api/case-definitions/") && p.len() > 22 {
+        let inner = p[22..p.len()].clone()
+        let parts = inner.split("/")
+        if parts.len() == 2 {
+            for c in state.cases {
+                if c.project_id == parts[0] && c.id == parts[1] {
+                    return rr(200, "OK", "{\"case\":${std.json.encode(c)},\"content_revision\":${state.revision},\"editing\":{}}", state, false)
+                }
+            }
+            return rr_err(404, "Not Found", "case_not_found", state)
+        }
+    }
+    if p.starts_with("/api/projects/") && p.contains("/cases/") && !p.ends_with("/script") {
+        let inner = p[14..p.len()].clone()
+        let parts = inner.split("/cases/")
+        if parts.len() == 2 && is_valid_id(parts[0]) && is_valid_id(parts[1]) {
+            if m == "GET" {
+                for c in state.cases {
+                    if c.project_id == parts[0] && c.id == parts[1] {
+                        let replayable = c.kind == "api" || (for r in state.recordings { if r.project_id == c.project_id && r.case_id == c.id && r.steps.len() > 0 { break true } } else { false })
+                        let req_json = match c.api {
+                            .Some(a) => "{\"method\":${std.json.encode(a.method)},\"path\":${std.json.encode(a.url)}}"
+                            .None => "{\"method\":\"GET\",\"path\":\"\"}"
+                        }
+                        let assert_json = match c.api {
+                            .Some(a) => {
+                                let je = if a.expect_json_key != "" { "{\"${a.expect_json_key}\":${std.json.encode(a.expect_json_value)}}" } else { "{}" }
+                                "{\"status\":${a.expect_status},\"body_contains\":${std.json.encode(a.expect_contains)},\"json_equals\":$je}"
+                            }
+                            .None => "{\"status\":${c.oracle_status}}"
+                        }
+                        let body = "{\"id\":${std.json.encode(c.id)},\"case_id\":${std.json.encode(c.id)},\"project_id\":${std.json.encode(c.project_id)},\"title\":${std.json.encode(c.title)},\"kind\":${std.json.encode(c.kind)},\"module\":\"默认模块\",\"revision\":${state.revision},\"replayable\":$replayable,\"folder_id\":${std.json.encode(c.folder_id)},\"request\":$req_json,\"assertions\":$assert_json}"
+                        return rr(200, "OK", body, state, false)
+                    }
+                }
+                return rr_err(404, "Not Found", "case_not_found", state)
+            }
+            if m == "PUT" {
+                let wrap = std.json.decode<CasePutBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+                let incoming = match wrap.case {
+                    .Some(c) => c
+                    .None => std.json.decode<CaseItem>(req.body) ?? return rr_err(400, "Bad Request", "invalid_case_payload", state)
+                }
+                let fixed = CaseItem {
+                    id: parts[1].clone(), project_id: parts[0].clone(), title: incoming.title,
+                    kind: incoming.kind, oracle_status: incoming.oracle_status, json_checks: incoming.json_checks,
+                    side_effects: incoming.side_effects, folder_id: incoming.folder_id, api: incoming.api
+                }
+                let next = state.clone()
+                let (ok, err) = upsert_case(mut next, fixed)
+                if !ok { return rr_err(if err == "api_oracle_status_only" { 422 } else { 400 }, "Unprocessable Entity", err, state) }
+                return rr(200, "OK", "{\"ok\":true,\"changed\":true,\"id\":${std.json.encode(parts[1])}}", next, true)
+            }
+        }
+    }
+    if p.starts_with("/api/tasks/") && p.len() > 11 && !p[11..p.len()].contains("/") {
+        let tid = p[11..p.len()].clone()
+        if m == "PATCH" {
+            let patch = std.json.decode<TaskPatchBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+            let next = state.clone()
+            let .Some(idx) = next.tasks.find_index({ t => t.id == tid }) else { return rr_err(404, "Not Found", "task_not_found", state) }
+            if patch.title is .Some(v) { next.tasks[idx].title = v.clone() }
+            if patch.enabled is .Some(v) { next.tasks[idx].enabled = v }
+            if patch.rule_text is .Some(v) { next.tasks[idx].rule_text = v.clone() }
+            if patch.next_due is .Some(v) { next.tasks[idx].next_due = v.clone() }
+            if patch.case_ids is .Some(v) { next.tasks[idx].case_ids = v.clone() }
+            next.tasks[idx].revision += 1
+            return rr(200, "OK", std.json.encode(next.tasks[idx]), next, true)
+        }
+        if m == "DELETE" {
+            let next = state.clone()
+            let .Some(idx) = next.tasks.find_index({ t => t.id == tid }) else { return rr_err(404, "Not Found", "task_not_found", state) }
+            let _ = next.tasks.remove(idx) ?? return rr_err(500, "Internal Server Error", "delete_failed", state)
+            return rr(200, "OK", "{\"ok\":true,\"deleted\":${std.json.encode(tid)}}", next, true)
+        }
+    }
+    if m == "GET" && p.starts_with("/api/diagnostics/") && p.len() > 17 {
+        return rr(200, "OK", "{\"id\":${std.json.encode(p[17..p.len()])},\"status\":\"Completed\",\"result\":{\"ok\":true,\"workspace\":${std.json.encode(data_dir)}}}", state, false)
+    }
     if m == "GET" && p.starts_with("/api/projects/") && p.ends_with("/script") {
         let inner = p[14..p.len() - 7].clone()
         let parts = inner.split("/cases/")
@@ -824,10 +991,22 @@ priv fn route_request(req: HttpRequest, state: PersistedState, required_token: s
             return rr(200, "OK", "{\"ok\":true,\"script\":${std.json.encode(scr)}}", state, false)
         }
     }
-    if m == "GET" && p.starts_with("/api/projects/") && !p[14..p.len()].contains("/") {
-        let pid = p[14..p.len()]
-        let .Some(idx) = find_project_index(state.projects, pid) else { return rr_err(404, "Not Found", "project_not_found", state) }
-        return rr(200, "OK", std.json.encode(state.projects[idx]), state, false)
+    if p.starts_with("/api/projects/") && !p[14..p.len()].contains("/") {
+        let pid = p[14..p.len()].clone()
+        if m == "GET" {
+            let .Some(idx) = find_project_index(state.projects, pid) else { return rr_err(404, "Not Found", "project_not_found", state) }
+            return rr(200, "OK", std.json.encode(state.projects[idx]), state, false)
+        }
+        if m == "PATCH" {
+            let patch = std.json.decode<ProjectPatchBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+            let next = state.clone()
+            let .Some(idx) = find_project_index(next.projects, pid) else { return rr_err(404, "Not Found", "project_not_found", state) }
+            if patch.name is .Some(v) && v.trim() != "" { next.projects[idx].name = v.clone() }
+            if patch.base_url is .Some(v) && (v.trim() == "" || is_http_url(v)) { next.projects[idx].base_url = v.clone() }
+            if patch.active_environment_id is .Some(v) { next.projects[idx].active_environment_id = v.clone() }
+            if patch.active_account_id is .Some(v) { next.projects[idx].active_account_id = v.clone() }
+            return rr(200, "OK", std.json.encode(next.projects[idx]), next, true)
+        }
     }
     rr_err(404, "Not Found", "not_found", state)
 }
@@ -913,6 +1092,52 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                 else { resp_out = http_json_response(200, "OK", "{\"ok\":true,\"status\":\"running\"}") }
                             } else {
                                 resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_run_payload\"}")
+                            }
+                        }
+                    } else if req.method == "POST" && req.path == "/api/diagnostics" {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else if token != "" && !verify_host_bearer(token, req.auth) {
+                            resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
+                        } else {
+                            let has_browser = browser_installed()
+                            let db_ok = writable_directory(data_dir)
+                            let has_pw = (std.sys.Fs.exists(bundle_path("node_modules/@playwright/cli/playwright-cli.js")) ?? false)
+                                || (std.sys.Fs.exists(bundle_path("node_modules/.bin/playwright-cli")) ?? false)
+                                || (std.sys.which("playwright-cli", .BinaryOnly) is .Some(_))
+                            let has_marrow = (match std.sys.Env.var_non_empty("AUTOSKILL_MARROW_BIN") { .Some(mp) => std.sys.Fs.exists(mp) ?? false, .None => false })
+                                || (std.sys.Fs.exists(bundle_path("marrow_run")) ?? false)
+                                || (std.sys.Fs.exists("/tmp/autoskill-marrow-run") ?? false)
+                                || (std.sys.which("marrow_run", .BinaryOnly) is .Some(_))
+                            let ok_all = has_browser && db_ok && has_pw
+                            let body = "{\"id\":\"diag-$served\",\"status\":\"Completed\",\"result\":{\"ok\":$ok_all,\"bundled_runtime\":true,\"workspace\":${std.json.encode(data_dir)},\"modules\":{\"browser\":$has_browser,\"db_writable\":$db_ok,\"playwright_cli\":$has_pw,\"marrow_captcha\":$has_marrow}}}"
+                            resp_out = http_json_response(200, "OK", body)
+                        }
+                    } else if req.method == "POST" && req.path.starts_with("/api/tasks/") && req.path.ends_with("/run") {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else if token != "" && !verify_host_bearer(token, req.auth) {
+                            resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
+                        } else {
+                            let tid = req.path[11..req.path.len() - 4].clone()
+                            let fresh = load_state(data_dir)
+                            if fresh.tasks.find_index({ t => t.id == tid }) is .Some(tidx) {
+                                let task = fresh.tasks[tidx].clone()
+                                let results = ""
+                                let ri: u64 = 0
+                                let first_rid = "task_${tid}_${served}_0"
+                                for cid in task.case_ids {
+                                    let rid = "task_${tid}_${served}_${ri}"
+                                    let (_, rb) = execute_case_replay(data_dir, ReplayTarget {
+                                        project_id: task.project_id.clone(), case_id: cid.clone(), run_id: rid
+                                    })
+                                    if ri > 0 { results.push(",") }
+                                    results.push(rb)
+                                    ri += 1
+                                }
+                                resp_out = http_json_response(200, "OK", "{\"ok\":true,\"id\":${std.json.encode(first_rid)},\"task_id\":${std.json.encode(tid)},\"items\":[$results]}")
+                            } else {
+                                resp_out = http_json_response(404, "Not Found", "{\"error\":\"task_not_found\"}")
                             }
                         }
                     } else {

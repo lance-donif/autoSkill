@@ -58,58 +58,28 @@ function importPanel(status, shared) {
 }
 
 
-function patchPanel(patchStatus, shared) {
-  const curVer = patchStatus?.current_version || '未知';
-  const fileInput = h('input', {
-    id: 'patch-upload-input',
-    class: 'input',
-    type: 'file',
-    accept: '.zip,application/zip',
-    'aria-label': '选择增量更新包',
-    'data-testid': 'patch-file-input',
-  });
-  const fields = h('div', { class: 'stack' },
-    h('p', { class: 'sub' }, `当前程序版本：v${curVer} · 仅更新前端与核心脚本（约 1~2MB），保留随包浏览器、Node 运行时与全部本地测试数据。`),
-    h('div', { class: 'field' }, h('label', { htmlFor: 'patch-upload-input' }, '增量更新包（autoSkill-Incremental.zip）'), fileInput));
-  return card('增量包升级', operation({
-    ...shared,
-    label: '上传并应用增量包',
-    fields,
-    run: async () => {
-      const file = fileInput.files?.[0];
-      if (!file) throw new Error('请先选择 autoSkill-Incremental.zip 增量包文件');
-      const form = new FormData();
-      form.append('file', file);
-      const response = await fetch('/api/system/apply-patch', { method: 'POST', body: form });
-      let data = null;
-      try { data = await response.json(); } catch { /* ignore */ }
-      if (!response.ok) throw new Error(data?.detail || data?.error || `应用增量包失败（HTTP ${response.status}）`);
-      return data;
-    },
-    receipt: (value) => {
-      if (value?.status !== 'applied') throw new Error('服务未返回增量更新完成回执');
-      toast(`已升级至 v${value.version}（更新 ${value.updated_files} 个文件）`);
-      return h('div', { class: 'stack', role: 'status', 'data-testid': 'patch-applied-receipt' },
-        h('h3', {}, `已应用增量包：v${value.previous_version} → v${value.version}`),
-        h('p', { class: 'sub' }, `共核验 ${value.total_files} 个程序文件，实际更新 ${value.updated_files} 个文件。`),
-        h('p', { class: 'sub' }, value.hint || '请在 DSH 插件管理中重新启用一次插件或重启服务以加载新版本代码。'));
-    },
-  }));
-}
-
 function exportPanel(shared) {
-  const destination = field('data-export-destination', 'ZIP 文件路径（可选）', '', '默认导出位置');
   return card('导出全部数据', operation({
-    ...shared, label: '导出全部数据', fields: h('details', {}, h('summary', {}, '指定导出位置'), destination.node),
-    run: () => api('/data/export', { method: 'POST', body: destination.input.value.trim() ? { destination: destination.input.value.trim() } : {} }),
-    receipt: (value) => {
-      if (value?.status !== 'exported' || typeof value.download_url !== 'string') throw new Error('服务未返回完成的导出回执，请重试');
-      const download = new URL(value.download_url, location.href);
-      if (download.origin !== location.origin || !download.pathname.startsWith('/api/data/exports/')) throw new Error('服务返回的下载地址无效');
-      return h('div', { class: 'stack', role: 'status' }, h('h3', {}, '完整数据 ZIP 已生成'),
-        value.archive && h('pre', { class: 'code', 'data-testid': 'exported-data-archive' }, value.archive),
-        h('div', { class: 'row wrap' }, h('a', { class: 'btn primary', href: download.href, download: '' }, '下载完整数据 ZIP')));
+    ...shared, label: '导出全部数据（JSON）', fields: h('p', { class: 'sub' }, '直接从本地 bsqlite 数据库导出完整 JSON 备份文件。'),
+    run: async () => {
+      const data = await api('/data/export');
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'autoskill-backup.json';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      return {
+        status: 'exported',
+        projects: Array.isArray(data?.projects) ? data.projects.length : 0,
+        cases: Array.isArray(data?.cases) ? data.cases.length : 0,
+        knowledge: Array.isArray(data?.knowledge) ? data.knowledge.length : 0,
+      };
     },
+    receipt: (value) => h('div', { class: 'stack', role: 'status' },
+      h('h3', {}, '备份 JSON 已开始下载'),
+      h('p', { class: 'sub' }, `包含 ${value.projects} 个项目、${value.cases} 条用例、${value.knowledge} 条知识。`)),
   }));
 }
 
@@ -417,9 +387,10 @@ export async function render(view) {
     card('当前数据目录', [
       h('pre', { class: 'code', 'data-testid': 'current-data-root' }, status.root),
       h('div', { class: 'row wrap' }, h('button', { class: 'btn', onClick: () => copyText(status.root) }, icon('copy'), '复制当前目录'),
-        h('span', { class: 'sub' }, '数据集标识：'), h('code', { class: 'mono', 'data-testid': 'current-data-id' }, status.data_id || '尚未初始化')),
+        h('span', { class: 'sub' }, '数据集标识：'), h('code', { class: 'mono', 'data-testid': 'current-data-id' }, status.data_id || '尚未初始化'),
+        patchStatus?.current_version && h('span', { class: 'tag' }, 'v' + patchStatus.current_version)),
       typeof caseSkill === 'string' && h('p', { class: 'sub' }, '用例设计表：' + caseSkill),
     ]),
     h('div', { class: 'data-grid' }, syncCard(sync, projects, status),
-      h('div', { class: 'stack' }, patchPanel(patchStatus, shared), exportPanel(shared), importPanel(status, shared), clearPanel(status, shared))));
+      h('div', { class: 'stack' }, exportPanel(shared), importPanel(status, shared), clearPanel(status, shared))));
 }

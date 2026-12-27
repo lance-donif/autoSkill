@@ -73,6 +73,7 @@ jobs:
           node --check plugin/client.js
           node --check skills/autoskill/scripts/captcha-marrow.mjs
           node --check skills/autoskill/scripts/export-report.mjs
+          node scripts/check-api-contracts.mjs
           node --input-type=module -e "
             import assert from 'node:assert/strict';
             import { readFileSync } from 'node:fs';
