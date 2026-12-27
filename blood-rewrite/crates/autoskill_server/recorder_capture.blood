@@ -1,0 +1,500 @@
+namespace autoskill_server
+
+// R76 Track 1: recorder/capture.mts, recorder/session-snapshot.mts, core/target-semantics.mts
+// Pure deterministic capture budgets, post-data merge, snapshot slicing, sensitive input & selector normalization.
+// - POST /api/recorder/capture/eval
+
+pub const RC_MAX_TOTAL_BUFFER_SIZE: u64 = 16777216
+pub const RC_MAX_RESOURCE_BUFFER_SIZE: u64 = 2097152
+pub const RC_MAX_RESPONSE_BODY_BYTES: u64 = 262144
+pub const RC_MAX_WEBSOCKET_FRAMES: u64 = 200
+
+@derive(std.Json)
+pub struct RcHeaderPair {
+    pub name: str = ""
+    pub value: str = ""
+}
+
+@derive(std.Json)
+pub struct RcStreamBudgetOut {
+    pub accepted_bytes: u64 = 0
+    pub truncated: bool = false
+    pub remaining_bytes: u64 = 0
+}
+
+@derive(std.Json)
+pub struct RcPostDataMergeOut {
+    pub merged_text: str = ""
+    pub request_body_complete: Option<bool> = .None
+    pub note: str = ""
+}
+
+@derive(std.Json)
+pub struct RcSnapshotSliceMeta {
+    pub has_content: bool = false
+    pub total_lines: u64 = 0
+    pub returned_lines: u64 = 0
+    pub truncated: bool = false
+    pub source_field: str = ""
+    pub preview: str = ""
+}
+
+@derive(std.Json)
+pub struct RcSelectOption {
+    pub value: str = ""
+    pub label: str = ""
+    pub selected: bool = false
+}
+
+@derive(std.Json)
+pub struct RcFormControlReq {
+    pub tag: str = ""
+    pub input_type: str = ""
+    pub autocomplete: str = ""
+    pub value: str = ""
+    pub checked: bool = false
+    pub options: Vec<RcSelectOption> = []
+}
+
+@derive(std.Json)
+pub struct RecorderCaptureReq {
+    pub op: str = ""
+    pub headers: Vec<RcHeaderPair> = []
+    pub header_name: str = ""
+    pub mime_type: str = ""
+    pub traffic_category: str = ""
+    pub resource_type: str = ""
+    pub finished: bool = false
+    pub truncated: bool = false
+    pub current_bytes: u64 = 0
+    pub incoming_bytes: u64 = 0
+    pub max_bytes: u64 = 0
+    pub existing_post_data: str = ""
+    pub incoming_post_data: str = ""
+    pub content_type: str = ""
+    pub tab_urls: Vec<str> = []
+    pub snapshot: str = ""
+    pub unchanged: str = ""
+    pub delta: str = ""
+    pub tree_change: str = ""
+    pub max_lines: u64 = 0
+    pub has_blocking_overlays: bool = false
+    pub has_selector: bool = false
+    pub autocomplete: str = ""
+    pub tag: str = ""
+    pub input_type: str = ""
+    pub ref_token: str = ""
+    pub nested_ref_keys: Vec<str> = []
+    pub selector_chain: str = ""
+    pub raw_text: str = ""
+    pub control: RcFormControlReq = RcFormControlReq {}
+}
+
+@derive(std.Json)
+pub struct RecorderCaptureRes {
+    pub ok: bool = true
+    pub op: str = ""
+    pub text: str = ""
+    pub flag: bool = false
+    pub budget: Option<RcStreamBudgetOut> = .None
+    pub post_data: Option<RcPostDataMergeOut> = .None
+    pub slice_meta: Option<RcSnapshotSliceMeta> = .None
+    pub backend: str = "blood"
+}
+
+fn rc_ascii_upper(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw.trim())
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b >= 97 && b <= 122) {
+            out.push(b - 32u8)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? raw.trim()
+}
+
+pub fn find_header(headers: Vec<RcHeaderPair>, name: str) -> str {
+    let target = ascii_lower(name.trim())
+    if (target.len() == 0) {
+        return ""
+    }
+    let i: u64 = 0
+    while (i < headers.len()) {
+        let h = headers[i]
+        if (ascii_lower(h.name.trim()) == target) {
+            return h.value.clone()
+        }
+        i += 1
+    }
+    ""
+}
+
+pub fn is_textual_mime(mime_type: str) -> bool {
+    let m = ascii_lower(mime_type.trim())
+    if (m.len() == 0) {
+        return true
+    }
+    if (m.starts_with("text/")) {
+        return true
+    }
+    if (m.contains("json") || m.contains("xml") || m.contains("javascript") || m.contains("x-www-form-urlencoded")) {
+        return true
+    }
+    false
+}
+
+pub fn should_fetch_response_body(traffic_category: str, resource_type: str) -> bool {
+    let cat = ascii_lower(traffic_category.trim())
+    let rtype = ascii_lower(resource_type.trim())
+    if (rtype == "websocket") {
+        return false
+    }
+    cat == "business" || cat == "authentication"
+}
+
+pub fn is_body_complete(finished: bool, truncated: bool) -> bool {
+    finished && !truncated
+}
+
+pub fn compute_stream_body_budget(current_bytes: u64, incoming_bytes: u64, max_bytes: u64) -> RcStreamBudgetOut {
+    let limit = if (max_bytes == 0) { RC_MAX_RESOURCE_BUFFER_SIZE } else { max_bytes }
+    if (current_bytes >= limit) {
+        return RcStreamBudgetOut {
+            accepted_bytes: 0,
+            truncated: incoming_bytes > 0,
+            remaining_bytes: 0,
+        }
+    }
+    let avail = limit - current_bytes
+    if (incoming_bytes <= avail) {
+        return RcStreamBudgetOut {
+            accepted_bytes: incoming_bytes,
+            truncated: false,
+            remaining_bytes: avail - incoming_bytes,
+        }
+    }
+    RcStreamBudgetOut {
+        accepted_bytes: avail,
+        truncated: true,
+        remaining_bytes: 0,
+    }
+}
+
+pub fn compute_response_body_budget(current_bytes: u64, incoming_bytes: u64, max_bytes: u64) -> RcStreamBudgetOut {
+    let limit = if (max_bytes == 0) { RC_MAX_RESPONSE_BODY_BYTES } else { max_bytes }
+    compute_stream_body_budget(current_bytes, incoming_bytes, limit)
+}
+
+pub fn eval_request_post_data_merge(existing: str, incoming: str, content_type: str) -> RcPostDataMergeOut {
+    let ct = ascii_lower(content_type.trim())
+    let is_multipart = ct.contains("multipart/form-data")
+    let merged = if (incoming.len() > existing.len()) { incoming.clone() } else { existing.clone() }
+    if (is_multipart) {
+        return RcPostDataMergeOut {
+            merged_text: merged,
+            request_body_complete: .None,
+            note: "multipart/form-data postData may be truncated or omitted by CDP",
+        }
+    }
+    let has_body = merged.len() > 0
+    RcPostDataMergeOut {
+        merged_text: merged,
+        request_body_complete: .Some(has_body),
+        note: "",
+    }
+}
+
+pub fn is_blank_tab_reset(tab_urls: Vec<str>) -> bool {
+    if (tab_urls.len() == 0) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < tab_urls.len()) {
+        let u = ascii_lower(tab_urls[i].trim())
+        if (u.len() > 0 && u != "about:blank") {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn snapshot_tree_text(snapshot: str, unchanged: str, delta: str, tree_change: str) -> (str, str) {
+    if (snapshot.trim().len() > 0) {
+        return (snapshot.clone(), "snapshot")
+    }
+    if (unchanged.trim().len() > 0) {
+        return (unchanged.clone(), "unchanged")
+    }
+    if (delta.trim().len() > 0) {
+        return (delta.clone(), "delta")
+    }
+    if (tree_change.trim().len() > 0) {
+        return (tree_change.clone(), "tree_change")
+    }
+    ("", "")
+}
+
+pub fn extract_snapshot_slice_meta(snapshot: str, unchanged: str, delta: str, tree_change: str, max_lines: u64) -> RcSnapshotSliceMeta {
+    let pair = snapshot_tree_text(snapshot, unchanged, delta, tree_change)
+    let text = pair.0
+    let src = pair.1
+    if (text.len() == 0) {
+        return RcSnapshotSliceMeta {
+            has_content: false,
+            total_lines: 0,
+            returned_lines: 0,
+            truncated: false,
+            source_field: "",
+            preview: "",
+        }
+    }
+    let lines = text.split("\n")
+    let total = lines.len()
+    let cap = if (max_lines == 0 || max_lines >= total) { total } else { max_lines }
+    let truncated = cap < total
+    let preview = ""
+    let i: u64 = 0
+    while (i < cap) {
+        if (i > 0) {
+            preview = "$preview\n"
+        }
+        preview = "$preview${lines[i]}"
+        i += 1
+    }
+    RcSnapshotSliceMeta {
+        has_content: true,
+        total_lines: total,
+        returned_lines: cap,
+        truncated: truncated,
+        source_field: src,
+        preview: preview,
+    }
+}
+
+pub fn should_clear_blocking_overlays(has_blocking_overlays: bool, has_selector: bool) -> bool {
+    !has_blocking_overlays && !has_selector
+}
+
+pub fn is_sensitive_autocomplete(autocomplete: str) -> bool {
+    let ac = ascii_lower(autocomplete.trim())
+    if (ac.len() == 0) {
+        return false
+    }
+    let parts = ac.split(" ")
+    let i: u64 = 0
+    while (i < parts.len()) {
+        let tok = parts[i].trim()
+        if (tok == "current-password" || tok == "new-password" || tok == "password" || tok == "one-time-code" || tok.starts_with("cc-")) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn is_sensitive_input_spec(tag: str, input_type: str, autocomplete: str) -> bool {
+    let t = rc_ascii_upper(tag)
+    if (t.len() > 0 && t != "INPUT") {
+        return false
+    }
+    let ty = ascii_lower(input_type.trim())
+    if (ty == "password") {
+        return true
+    }
+    is_sensitive_autocomplete(autocomplete)
+}
+
+pub fn is_nested_ref(ref_token: str, nested_ref_keys: Vec<str>) -> bool {
+    let norm = ref_token.trim()
+    if (!norm.starts_with("@") || norm.len() <= 1) {
+        return false
+    }
+    let key = norm[1..norm.len()]
+    let i: u64 = 0
+    while (i < nested_ref_keys.len()) {
+        if (nested_ref_keys[i].trim() == key) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn strip_outer_quotes(raw: str) -> str {
+    let s = raw.trim()
+    if (s.len() >= 2) {
+        let b = std.bytes.of_str(s)
+        let first = b[0]
+        let last = b[b.len() - 1]
+        if ((first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8)) {
+            return s[1..s.len() - 1].clone()
+        }
+    }
+    s.clone()
+}
+
+pub fn translate_chain_testid_segment(segment: str) -> str {
+    let s = segment.trim()
+    if (s.starts_with("testid=")) {
+        let raw_val = strip_outer_quotes(s[7..s.len()])
+        let escaped = json_escape(raw_val)
+        return "[data-testid=\"$escaped\"]"
+    }
+    s.clone()
+}
+
+pub fn normalize_agent_selector_chain(chain: str) -> str {
+    let parts = split_selector_chain(chain)
+    if (parts.len() == 0) {
+        return ""
+    }
+    let out = ""
+    let i: u64 = 0
+    while (i < parts.len()) {
+        let seg = translate_chain_testid_segment(parts[i])
+        if (i > 0) {
+            out = "$out >> "
+        }
+        out = "$out$seg"
+        i += 1
+    }
+    out
+}
+
+pub fn eval_form_control_value(ctrl: RcFormControlReq) -> str {
+    let tag = rc_ascii_upper(ctrl.tag)
+    if (tag == "SELECT") {
+        let selected: Vec<str> = []
+        let i: u64 = 0
+        while (i < ctrl.options.len()) {
+            let opt = ctrl.options[i]
+            if (opt.selected) {
+                let v = if (opt.value.len() > 0) { opt.value.clone() } else { opt.label.clone() }
+                selected.push(v)
+            }
+            i += 1
+        }
+        if (selected.len() == 0) {
+            return ctrl.value.clone()
+        }
+        let joined = ""
+        let j: u64 = 0
+        while (j < selected.len()) {
+            if (j > 0) {
+                joined = "$joined,"
+            }
+            joined = "$joined${selected[j]}"
+            j += 1
+        }
+        return joined
+    }
+    if (tag == "INPUT" || tag.len() == 0) {
+        if (is_sensitive_input_spec(tag, ctrl.input_type, ctrl.autocomplete)) {
+            return ""
+        }
+        let ty = ascii_lower(ctrl.input_type.trim())
+        if (ty == "checkbox" || ty == "radio") {
+            return if (ctrl.checked) { "true" } else { "false" }
+        }
+        return ctrl.value.clone()
+    }
+    ctrl.value.clone()
+}
+
+pub fn eval_safe_input_value(tag: str, input_type: str, autocomplete: str, value: str) -> str {
+    if (is_sensitive_input_spec(tag, input_type, autocomplete)) {
+        return ""
+    }
+    value.clone()
+}
+
+pub fn route_recorder_capture_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<RecorderCaptureReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let op = ascii_lower(req.op.trim())
+    let res = RecorderCaptureRes { ok: true, op: op.clone(), backend: "blood" }
+    if (op == "find_header") {
+        res.text = find_header(req.headers, req.header_name)
+    } else if (op == "is_textual_mime") {
+        res.flag = is_textual_mime(req.mime_type)
+    } else if (op == "should_fetch_response_body") {
+        res.flag = should_fetch_response_body(req.traffic_category, req.resource_type)
+    } else if (op == "is_body_complete") {
+        res.flag = is_body_complete(req.finished, req.truncated)
+    } else if (op == "stream_body_budget") {
+        let b = compute_stream_body_budget(req.current_bytes, req.incoming_bytes, req.max_bytes)
+        res.flag = !b.truncated
+        res.budget = .Some(b)
+    } else if (op == "response_body_budget") {
+        let b = compute_response_body_budget(req.current_bytes, req.incoming_bytes, req.max_bytes)
+        res.flag = !b.truncated
+        res.budget = .Some(b)
+    } else if (op == "merge_post_data") {
+        let m = eval_request_post_data_merge(req.existing_post_data, req.incoming_post_data, req.content_type)
+        res.text = m.merged_text.clone()
+        res.post_data = .Some(m)
+    } else if (op == "is_blank_tab_reset") {
+        res.flag = is_blank_tab_reset(req.tab_urls)
+    } else if (op == "snapshot_slice_meta") {
+        let sm = extract_snapshot_slice_meta(req.snapshot, req.unchanged, req.delta, req.tree_change, req.max_lines)
+        res.flag = sm.has_content
+        res.text = sm.preview.clone()
+        res.slice_meta = .Some(sm)
+    } else if (op == "should_clear_blocking_overlays") {
+        res.flag = should_clear_blocking_overlays(req.has_blocking_overlays, req.has_selector)
+    } else if (op == "is_sensitive_autocomplete") {
+        res.flag = is_sensitive_autocomplete(req.autocomplete)
+    } else if (op == "is_sensitive_input_spec") {
+        res.flag = is_sensitive_input_spec(req.tag, req.input_type, req.autocomplete)
+    } else if (op == "is_nested_ref") {
+        res.flag = is_nested_ref(req.ref_token, req.nested_ref_keys)
+    } else if (op == "normalize_selector_chain") {
+        res.text = normalize_agent_selector_chain(req.selector_chain)
+    } else if (op == "form_control_value") {
+        res.text = eval_form_control_value(req.control)
+    } else if (op == "safe_input_value") {
+        res.text = eval_safe_input_value(req.tag, req.input_type, req.autocomplete, req.raw_text)
+    } else {
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"unknown_op\"}"),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    let out = std.json.encode(res)
+    RouteResult {
+        response: http_json_response(200, "OK", out),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "test_recorder_capture_budgets_and_selectors" {
+    let b = compute_stream_body_budget(100, 50, 120)
+    assert(b.accepted_bytes == 20)
+    assert(b.truncated)
+    assert(b.remaining_bytes == 0)
+    assert(is_textual_mime("application/json; charset=utf-8"))
+    assert(!is_textual_mime("image/png"))
+    assert(should_fetch_response_body("business", "xhr"))
+    assert(!should_fetch_response_body("business", "websocket"))
+    assert(is_blank_tab_reset(["about:blank", ""]))
+    assert(!is_blank_tab_reset(["about:blank", "https://example.com"]))
+    assert(is_sensitive_input_spec("input", "text", "section-pay cc-number"))
+    assert(normalize_agent_selector_chain("testid='login-btn' >> button") == "[data-testid=\"login-btn\"] >> button")
+    let merged = eval_request_post_data_merge("a=1", "a=1&b=2", "multipart/form-data; boundary=x")
+    assert(merged.merged_text == "a=1&b=2")
+}

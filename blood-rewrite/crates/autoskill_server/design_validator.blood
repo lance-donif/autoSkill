@@ -85,6 +85,7 @@ pub struct DesignValidateReq {
     pub branch_quota: BranchQuotaReq = BranchQuotaReq {}
 }
 
+@derive(std.Json)
 pub struct DesignValidationIssue {
     pub code: str
     pub severity: str
@@ -733,6 +734,7 @@ pub struct StateGraphAnalyzeReq {
     pub transitions: Vec<SgTransitionInput> = []
 }
 
+@derive(std.Json)
 pub struct SgNodeOut {
     pub page_id: str
     pub route_pattern: str
@@ -746,6 +748,7 @@ pub struct SgNodeOut {
     pub reachable: bool
 }
 
+@derive(std.Json)
 pub struct SgEdgeOut {
     pub transition_id: str
     pub from_page_id: str
@@ -757,6 +760,7 @@ pub struct SgEdgeOut {
     pub last_seen_at: str
 }
 
+@derive(std.Json)
 pub struct StateGraphAnalyzeResult {
     pub project_id: str
     pub start_node_id: str
@@ -1296,4 +1300,30 @@ test "R75 inventory state_graph inferred nodes, reachability, and cycle detectio
         ],
     })
     assert g2.nodes[1].node_kind == "modal" && g2.has_cycle && g2.dead_end_nodes.len() == 0 && g2.max_depth == 1
+}
+
+
+pub fn cli_design_validate_json(body: str) -> (u64, str) {
+    let req = std.json.decode<DesignValidateReq>(body) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"ok\":false,\"error\":\"invalid_json\"}")
+        }
+    }
+    let res = validate_design(req)
+    let iss_json = std.json.encode(res.issues)
+    let out = "{\"ok\":true,\"valid\":${res.valid},\"error_count\":${res.error_count},\"warning_count\":${res.warning_count},\"issues\":$iss_json,\"backend\":\"blood\"}"
+    if (res.valid) {
+        return (0, out)
+    }
+    (1, out)
+}
+
+pub fn cli_state_graph_json(body: str) -> (u64, str) {
+    let req = std.json.decode<StateGraphAnalyzeReq>(body) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"ok\":false,\"error\":\"invalid_json\"}")
+        }
+    }
+    let res = analyze_state_graph(req)
+    (0, std.json.encode(res))
 }

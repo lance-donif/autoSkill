@@ -1,0 +1,356 @@
+namespace autoskill_server
+
+// R76 Track 5: dependency-graph.mts pure deterministic DAG, PRD formula extraction,
+// page role/capability classification, upstream entry discovery, and transitive impact BFS.
+// - POST /api/dependency-graph/analyze
+
+@derive(std.Json)
+pub struct DgNavItem {
+    pub label: str = ""
+    pub url: str = ""
+}
+
+@derive(std.Json)
+pub struct DgEdgeInput {
+    pub from: str = ""
+    pub to: str = ""
+}
+
+@derive(std.Json)
+pub struct DgAnalyzeReq {
+    pub target_url: str = ""
+    pub page_title: str = ""
+    pub prd_text: str = ""
+    pub knowledge_entries: Vec<DgNavItem> = []
+    pub dom_nav_items: Vec<DgNavItem> = []
+    pub cross_end_entries: Vec<DgNavItem> = []
+    pub graph_edges: Vec<DgEdgeInput> = []
+    pub seed_nodes: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct DgUpstreamEntryOut {
+    pub found: bool = false
+    pub layer: str = "unreachable"
+    pub label: str = ""
+    pub url: str = ""
+}
+
+@derive(std.Json)
+pub struct DgDagNodeOut {
+    pub id: str = ""
+    pub label: str = ""
+    pub kind: str = ""
+}
+
+@derive(std.Json)
+pub struct DgDagEdgeOut {
+    pub from: str = ""
+    pub to: str = ""
+}
+
+@derive(std.Json)
+pub struct DgImpactDistance {
+    pub node_id: str = ""
+    pub distance: u64 = 0
+    pub direction: str = ""
+}
+
+@derive(std.Json)
+pub struct DgAnalyzeRes {
+    pub ok: bool = true
+    pub page_role: str = "general_page"
+    pub capabilities: Vec<str> = []
+    pub formulas: Vec<str> = []
+    pub upstream_entry: DgUpstreamEntryOut = DgUpstreamEntryOut {}
+    pub dag_mode: str = "single"
+    pub dag_nodes: Vec<DgDagNodeOut> = []
+    pub dag_edges: Vec<DgDagEdgeOut> = []
+    pub upstream_impact: Vec<str> = []
+    pub downstream_impact: Vec<str> = []
+    pub distances: Vec<DgImpactDistance> = []
+    pub backend: str = "blood"
+}
+
+fn dg_is_upper_snake(s: str) -> bool {
+    let t = s.trim()
+    if (t.len() == 0) {
+        return false
+    }
+    let b = std.bytes.of_str(t)
+    let i: u64 = 0
+    while (i < b.len()) {
+        let c = b[i]
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+        if (!ok) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn dg_has_math_op(s: str) -> bool {
+    s.contains("+") || s.contains("-") || s.contains("*") || s.contains("/") || s.contains("×") || s.contains("÷") || s.contains("(")
+}
+
+pub fn extract_prd_formulas(prd_text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = prd_text.split("\n")
+    let in_fence = false
+    let i: u64 = 0
+    while (i < lines.len()) {
+        let raw = lines[i].trim()
+        if (raw.starts_with("```")) {
+            in_fence = !in_fence
+        } else if (!in_fence && raw.len() > 0) {
+            if (!raw.contains("http://") && !raw.contains("https://") && !raw.contains("==") && !raw.contains("!=") && !raw.contains(">=") && !raw.contains("<=")) {
+                let eq_pos = raw.find("=") ?? raw.len()
+                if (eq_pos < raw.len()) {
+                    let lhs = raw[0..eq_pos].trim()
+                    let rhs = raw[eq_pos + 1..raw.len()].trim()
+                    if (lhs.len() > 0 && rhs.len() > 0) {
+                        let skip_const = dg_is_upper_snake(lhs) && !dg_has_math_op(rhs)
+                        if (!skip_const && dg_has_math_op(rhs)) {
+                            if (!ri_vec_has(out, raw)) {
+                                out.push(raw.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn infer_target_page_role(target_url: str, page_title: str, prd_text: str) -> str {
+    let combined = ascii_lower("$target_url $page_title $prd_text")
+    if (combined.contains("report") || combined.contains("analytics") || combined.contains("dashboard") || combined.contains("summary") || combined.contains("报表") || combined.contains("统计")) {
+        return "report_page"
+    }
+    if (combined.contains("order") || combined.contains("checkout") || combined.contains("cart") || combined.contains("payment") || combined.contains("订单") || combined.contains("结算")) {
+        return "order_page"
+    }
+    if (combined.contains("create") || combined.contains("manage") || combined.contains("crud") || combined.contains("lifecycle") || combined.contains("管理") || combined.contains("新增")) {
+        return "entity_lifecycle"
+    }
+    "general_page"
+}
+
+pub fn classify_page_capabilities(role: str, formulas: Vec<str>) -> Vec<str> {
+    let caps: Vec<str> = []
+    if (role == "order_page" || role == "entity_lifecycle") {
+        caps.push("stateful_flow")
+    }
+    if (role == "report_page" || formulas.len() > 0) {
+        caps.push("analytical_calc")
+    }
+    if (caps.len() == 0) {
+        caps.push("stateful_flow")
+    }
+    caps
+}
+
+pub fn discover_upstream_entry(knowledge: Vec<DgNavItem>, dom_nav: Vec<DgNavItem>, cross_end: Vec<DgNavItem>) -> DgUpstreamEntryOut {
+    if (knowledge.len() > 0) {
+        let k = knowledge[0]
+        return DgUpstreamEntryOut { found: true, layer: "L1_knowledge", label: k.label.clone(), url: k.url.clone() }
+    }
+    if (dom_nav.len() > 0) {
+        let d = dom_nav[0]
+        return DgUpstreamEntryOut { found: true, layer: "L2_dom_nav", label: d.label.clone(), url: d.url.clone() }
+    }
+    if (cross_end.len() > 0) {
+        let c = cross_end[0]
+        return DgUpstreamEntryOut { found: true, layer: "L3_cross_end", label: c.label.clone(), url: c.url.clone() }
+    }
+    DgUpstreamEntryOut { found: false, layer: "unreachable", label: "", url: "" }
+}
+
+pub fn build_bounded_dag(role: str, upstream: DgUpstreamEntryOut) -> (str, Vec<DgDagNodeOut>, Vec<DgDagEdgeOut>) {
+    let nodes: Vec<DgDagNodeOut> = []
+    let edges: Vec<DgDagEdgeOut> = []
+    if (role == "order_page") {
+        if (upstream.found) {
+            nodes.push(DgDagNodeOut { id: "N1_upstream", label: upstream.label.clone(), kind: "entry" })
+            nodes.push(DgDagNodeOut { id: "N2_order", label: "Order Action", kind: "action" })
+            nodes.push(DgDagNodeOut { id: "N3_verify", label: "Verify Order State", kind: "verify" })
+            nodes.push(DgDagNodeOut { id: "N4_cleanup", label: "Cleanup Order", kind: "cleanup" })
+            edges.push(DgDagEdgeOut { from: "N1_upstream", to: "N2_order" })
+            edges.push(DgDagEdgeOut { from: "N2_order", to: "N3_verify" })
+            edges.push(DgDagEdgeOut { from: "N3_verify", to: "N4_cleanup" })
+            return ("closed_loop", nodes, edges)
+        }
+        nodes.push(DgDagNodeOut { id: "N1_order_direct", label: "Direct Order Check", kind: "action" })
+        nodes.push(DgDagNodeOut { id: "N2_verify", label: "Verify Order State", kind: "verify" })
+        edges.push(DgDagEdgeOut { from: "N1_order_direct", to: "N2_verify" })
+        return ("graceful_degradation", nodes, edges)
+    }
+    if (role == "entity_lifecycle") {
+        nodes.push(DgDagNodeOut { id: "N1_create", label: "Create Entity", kind: "create" })
+        nodes.push(DgDagNodeOut { id: "N2_read", label: "Read Entity", kind: "read" })
+        nodes.push(DgDagNodeOut { id: "N3_update", label: "Update Entity", kind: "update" })
+        nodes.push(DgDagNodeOut { id: "N4_verify", label: "Verify Mutation", kind: "verify" })
+        nodes.push(DgDagNodeOut { id: "N5_delete", label: "Delete Cleanup", kind: "cleanup" })
+        edges.push(DgDagEdgeOut { from: "N1_create", to: "N2_read" })
+        edges.push(DgDagEdgeOut { from: "N2_read", to: "N3_update" })
+        edges.push(DgDagEdgeOut { from: "N3_update", to: "N4_verify" })
+        edges.push(DgDagEdgeOut { from: "N4_verify", to: "N5_delete" })
+        return ("entity_lifecycle", nodes, edges)
+    }
+    nodes.push(DgDagNodeOut { id: "N1_target", label: "Target Page", kind: "target" })
+    ("single", nodes, edges)
+}
+
+pub fn transitive_impact(edges: Vec<DgEdgeInput>, seeds_in: Vec<str>) -> (Vec<str>, Vec<str>, Vec<DgImpactDistance>) {
+    let seeds = ri_sort_strings(seeds_in)
+    let distances: Vec<DgImpactDistance> = []
+    let i: u64 = 0
+    while (i < seeds.len()) {
+        distances.push(DgImpactDistance { node_id: seeds[i].clone(), distance: 0, direction: "seed" })
+        i += 1
+    }
+    // Downstream BFS
+    let ds: Vec<str> = []
+    let q: Vec<str> = []
+    let d: Vec<u64> = []
+    let s0: u64 = 0
+    while (s0 < seeds.len()) {
+        q.push(seeds[s0].clone())
+        d.push(0)
+        s0 += 1
+    }
+    let head: u64 = 0
+    while (head < q.len()) {
+        let cur = q[head].clone()
+        let dist = d[head]
+        head += 1
+        let nbrs: Vec<str> = []
+        let ei: u64 = 0
+        while (ei < edges.len()) {
+            if (edges[ei].from == cur) {
+                ri_push_unique(mut nbrs, edges[ei].to)
+            }
+            ei += 1
+        }
+        nbrs = ri_sort_strings(nbrs)
+        let k: u64 = 0
+        while (k < nbrs.len()) {
+            let nb = nbrs[k].clone()
+            if (!ri_vec_has(seeds, nb) && !ri_vec_has(ds, nb)) {
+                ds.push(nb.clone())
+                q.push(nb.clone())
+                d.push(dist + 1)
+                distances.push(DgImpactDistance { node_id: nb.clone(), distance: dist + 1, direction: "downstream" })
+            }
+            k += 1
+        }
+    }
+    // Upstream BFS
+    let us: Vec<str> = []
+    let uq: Vec<str> = []
+    let ud: Vec<u64> = []
+    let u0: u64 = 0
+    while (u0 < seeds.len()) {
+        uq.push(seeds[u0].clone())
+        ud.push(0)
+        u0 += 1
+    }
+    let uhead: u64 = 0
+    while (uhead < uq.len()) {
+        let cur = uq[uhead].clone()
+        let dist = ud[uhead]
+        uhead += 1
+        let nbrs: Vec<str> = []
+        let ei: u64 = 0
+        while (ei < edges.len()) {
+            if (edges[ei].to == cur) {
+                ri_push_unique(mut nbrs, edges[ei].from)
+            }
+            ei += 1
+        }
+        nbrs = ri_sort_strings(nbrs)
+        let k: u64 = 0
+        while (k < nbrs.len()) {
+            let nb = nbrs[k].clone()
+            if (!ri_vec_has(seeds, nb) && !ri_vec_has(us, nb)) {
+                us.push(nb.clone())
+                uq.push(nb.clone())
+                ud.push(dist + 1)
+                distances.push(DgImpactDistance { node_id: nb.clone(), distance: dist + 1, direction: "upstream" })
+            }
+            k += 1
+        }
+    }
+    (ri_sort_strings(us), ri_sort_strings(ds), distances)
+}
+
+pub fn analyze_dependency_graph(req: DgAnalyzeReq) -> DgAnalyzeRes {
+    let formulas = extract_prd_formulas(req.prd_text)
+    let role = infer_target_page_role(req.target_url, req.page_title, req.prd_text)
+    let caps = classify_page_capabilities(role, formulas)
+    let upstream = discover_upstream_entry(req.knowledge_entries, req.dom_nav_items, req.cross_end_entries)
+    let dag = build_bounded_dag(role, upstream)
+    let imp = transitive_impact(req.graph_edges, req.seed_nodes)
+    DgAnalyzeRes {
+        ok: true,
+        page_role: role,
+        capabilities: caps,
+        formulas: formulas,
+        upstream_entry: upstream,
+        dag_mode: dag.0,
+        dag_nodes: dag.1,
+        dag_edges: dag.2,
+        upstream_impact: imp.0,
+        downstream_impact: imp.1,
+        distances: imp.2,
+        backend: "blood",
+    }
+}
+
+pub fn cli_dependency_graph_analyze_json(body: str) -> (u64, str) {
+    let req = std.json.decode<DgAnalyzeReq>(body) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"ok\":false,\"error\":\"invalid_json\"}")
+        }
+    }
+    let res = analyze_dependency_graph(req)
+    (0, std.json.encode(res))
+}
+
+pub fn route_dependency_graph_analyze(state: PersistedState, body: str) -> RouteResult {
+    let r = cli_dependency_graph_analyze_json(body)
+    if (r.0 != 0) {
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", r.1),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", r.1),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "test_dependency_graph_analyze" {
+    let prd = "total = price * qty\nAPI_KEY = secret\n```\nignored = a + b\n```\nhttps://example.com?a=1+2"
+    let f = extract_prd_formulas(prd)
+    assert(f.len() == 1 && f[0] == "total = price * qty")
+    let res = analyze_dependency_graph(DgAnalyzeReq {
+        target_url: "/orders/checkout",
+        page_title: "Order Checkout",
+        prd_text: prd,
+        knowledge_entries: [DgNavItem { label: "Cart", url: "/cart" }],
+        graph_edges: [DgEdgeInput { from: "A", to: "B" }, DgEdgeInput { from: "B", to: "C" }, DgEdgeInput { from: "C", to: "A" }],
+        seed_nodes: ["B"],
+    })
+    assert(res.page_role == "order_page")
+    assert(res.dag_mode == "closed_loop")
+    assert(res.dag_nodes.len() == 4)
+    assert(res.upstream_impact.len() == 2)
+    assert(res.downstream_impact.len() == 2)
+}

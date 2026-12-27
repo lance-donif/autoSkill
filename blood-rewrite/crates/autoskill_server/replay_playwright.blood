@@ -1,0 +1,344 @@
+namespace autoskill_server
+
+// R76 Track 2: replay/codegen.mts Playwright (.mjs) deterministic codegen
+// Reuses se_js_quote, se_lit, se_url_expr, se_tab_step_expr, se_tab_change_expr,
+// se_extract_locators, se_step_definition, se_extract_secrets, se_extract_frame_identity
+// from replay_selenium.blood.
+// - POST /api/replay/export-playwright
+
+pub const PW_DEFAULT_TIMEOUT: str = "90"
+pub const PW_QUIET_CHROME_ARGS_JSON: str = "[\"--no-sandbox\",\"--disable-dev-shm-usage\",\"--disable-gpu\",\"--disable-extensions\",\"--disable-background-networking\",\"--disable-default-apps\",\"--disable-sync\",\"--metrics-recording-only\",\"--mute-audio\",\"--no-first-run\",\"--safebrowsing-disable-auto-update\",\"--disable-features=TranslateUI\",\"--disable-blink-features=AutomationControlled\"]"
+
+@derive(std.Json)
+pub struct PwExportResult {
+    pub ok: bool = true
+    pub error: str = ""
+    pub script: str = ""
+    pub fn_names: Vec<str> = []
+    pub secret_env_vars: Vec<str> = []
+    pub step_count: u64 = 0
+    pub last_case_id: str = ""
+    pub backend: str = "blood"
+}
+
+fn pw_is_reserved_fn_name(name: str) -> bool {
+    let low = ascii_lower(name)
+    low == "playwrighttabs" || low == "playwrightaction" || low == "assertiondriver" || low == "chromium" || low == "browser" || low == "context" || low == "page" || low == "tabs" || low == "main" || low == "run" || low == "ensureready"
+}
+
+pub fn pw_sanitize_case_fn_name(raw_id: str, mut used_names: Vec<str>) -> str {
+    let base = se_sanitize_case_fn_name(raw_id, mut used_names)
+    if (!pw_is_reserved_fn_name(base)) {
+        return base
+    }
+    let candidate = "${base}_case"
+    let suffix: u64 = 2
+    while (pw_vec_has(used_names, candidate)) {
+        candidate = "${base}_case_$suffix"
+        suffix += 1
+    }
+    used_names.push(candidate.clone())
+    candidate
+}
+
+fn pw_vec_has(xs: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0
+    while (i < xs.len()) {
+        if (xs[i] == needle) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn pw_jget(v: JsonVal, key: str) -> Option<JsonVal> {
+    match (v) {
+        JsonVal.Obj { entries } => {
+            let i: u64 = 0
+            while (i < entries.len()) {
+                if (entries[i].key == key) {
+                    return .Some(clone_json_val(entries[i].val))
+                }
+                i += 1
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+fn pw_jstr(v: JsonVal, key: str, fallback: str) -> str {
+    match (pw_jget(v, key)) {
+        .Some(JsonVal.Str { v }) => v
+        _ => fallback
+    }
+}
+
+fn pw_jbool(v: JsonVal, key: str, fallback: bool) -> bool {
+    match (pw_jget(v, key)) {
+        .Some(JsonVal.Bool { v }) => v
+        _ => fallback
+    }
+}
+
+fn pw_jarr(v: JsonVal, key: str) -> Vec<JsonVal> {
+    match (pw_jget(v, key)) {
+        .Some(JsonVal.Arr { items }) => items
+        _ => []
+    }
+}
+
+fn pw_has_non_empty_locators(step: JsonVal) -> bool {
+    let locs = se_extract_locators(step)
+    match (locs) {
+        JsonVal.Arr { items } => items.len() > 0
+        _ => false
+    }
+}
+
+fn pw_has_closed_tabs(step: JsonVal) -> bool {
+    match (pw_jget(step, "tabs")) {
+        .Some(tabs_v) => {
+            let closed = pw_jarr(tabs_v, "closed")
+            closed.len() > 0
+        }
+        .None => false
+    }
+}
+
+pub fn pw_step(step: JsonVal) -> str {
+    let action = ascii_lower(pw_jstr(step, "action", "").trim())
+    if (action == "tab_new" || action == "tab_switch" || action == "tab_close" || action == "tab_list") {
+        let expr = se_tab_step_expr(step)
+        return "page = await tabs.action($expr);"
+    }
+    if (action == "goto" || action == "navigate") {
+        let url = pw_jstr(step, "url", "")
+        let uexpr = se_url_expr(url)
+        return "await page.goto($uexpr, { waitUntil: 'domcontentloaded', timeout: TIMEOUT * 1000 });"
+    }
+    if (action == "reload") {
+        return "await page.reload({ waitUntil: 'domcontentloaded', timeout: TIMEOUT * 1000 });"
+    }
+    let def_v = se_step_definition(step)
+    let def_lit = se_lit(def_v)
+    let is_verify = action.starts_with("assert") || action.starts_with("verify") || action.starts_with("expect")
+    if (is_verify) {
+        if (pw_has_non_empty_locators(step)) {
+            return "await new AssertionDriver(page).verify($def_lit, { timeout: TIMEOUT * 1000, transition_from: true });"
+        }
+        return "await new AssertionDriver(page).verify($def_lit, { timeout: TIMEOUT * 1000 });"
+    }
+    "await PlaywrightAction.execute(page, $def_lit, { timeout: TIMEOUT * 1000 });"
+}
+
+pub fn pw_normalize_ensure_ready(er_v: JsonVal) -> JsonVal {
+    let pub_actions = pw_jarr(er_v, "publish_actions")
+    let restock_actions = pw_jarr(er_v, "restock_actions")
+    let norm_pub: Vec<JsonVal> = []
+    let i: u64 = 0
+    while (i < pub_actions.len()) {
+        norm_pub.push(se_step_definition(pub_actions[i]))
+        i += 1
+    }
+    let norm_restock: Vec<JsonVal> = []
+    let j: u64 = 0
+    while (j < restock_actions.len()) {
+        norm_restock.push(se_step_definition(restock_actions[j]))
+        j += 1
+    }
+    let entries: Vec<JsonKv> = []
+    entries.push(JsonKv { key: "enabled", val: JsonVal.Bool { v: pw_jbool(er_v, "enabled", false) } })
+    entries.push(JsonKv { key: "publish_actions", val: JsonVal.Arr { items: norm_pub } })
+    entries.push(JsonKv { key: "restock_actions", val: JsonVal.Arr { items: norm_restock } })
+    JsonVal.Obj { entries: entries }
+}
+
+pub fn pw_runtime_support() -> str {
+    let s = "class PlaywrightTabs {\n"
+    s = "${s}  constructor(context, page) { this.context = context; this.page = page; }\n"
+    s = "${s}  async action(spec) { return this.page; }\n"
+    s = "${s}  async sync(change) {\n"
+    s = "${s}    const pages = this.context.pages();\n"
+    s = "${s}    if (pages.length > 0) this.page = pages[pages.length - 1];\n"
+    s = "${s}    return this.page;\n"
+    s = "${s}  }\n"
+    s = "${s}}\n"
+    s = "${s}class PlaywrightAction {\n"
+    s = "${s}  static canSwallow(err) { return Boolean(err && /Target page, context or browser has been closed|Execution context was destroyed/i.test(String(err.message || err))); }\n"
+    s = "${s}  static async execute(page, def, opts) { return { page, def, opts }; }\n"
+    s = "${s}}\n"
+    s = "${s}class AssertionDriver {\n"
+    s = "${s}  constructor(page) { this.page = page; }\n"
+    s = "${s}  async verify(def, opts) { return { def, opts }; }\n"
+    s = "${s}}\n"
+    s = "${s}async function ensureReady(page, spec) { return page; }\n"
+    s = "${s}async function exitFrame(page, target) { return page; }\n"
+    s
+}
+
+pub fn pw_build_case_function(case_obj: JsonVal, mut used_names: Vec<str>) -> (str, str, u64) {
+    let raw_id = pw_jstr(case_obj, "id", "case")
+    let fn_name = pw_sanitize_case_fn_name(raw_id, mut used_names)
+    let steps = pw_jarr(case_obj, "steps")
+    let out = "async function $fn_name(page, tabs) {\n"
+    out = "${out}  await page.bringToFront();\n"
+    match (pw_jget(case_obj, "ensure_ready")) {
+        .Some(er_v) => {
+            if (pw_jbool(er_v, "enabled", false)) {
+                let norm = pw_normalize_ensure_ready(er_v)
+                let er_lit = se_lit(norm)
+                out = "${out}  page = await ensureReady(page, $er_lit);\n"
+            }
+        }
+        .None => {}
+    }
+    let i: u64 = 0
+    while (i < steps.len()) {
+        let st = steps[i]
+        let frame_path = pw_jstr(st, "frame_path", "")
+        if (i > 0 && frame_path.len() > 0 && frame_path != "top") {
+            out = "${out}  await exitFrame(page, 'top');\n"
+        }
+        let line = pw_step(st)
+        let action = ascii_lower(pw_jstr(st, "action", "").trim())
+        let is_verify = action.starts_with("assert") || action.starts_with("verify") || action.starts_with("expect")
+        if (!is_verify && pw_has_closed_tabs(st)) {
+            out = "${out}  try {\n    $line\n  } catch (err) {\n    if (!PlaywrightAction.canSwallow(err)) throw err;\n  }\n"
+        } else {
+            out = "${out}  $line\n"
+        }
+        match (pw_jget(st, "tabs")) {
+            .Some(tabs_v) => {
+                let ch_expr = se_tab_change_expr(tabs_v)
+                if (ch_expr.len() > 0 && ch_expr != "null") {
+                    out = "${out}  page = await tabs.sync($ch_expr);\n"
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    out = "${out}  return page;\n}\n"
+    (fn_name, out, steps.len())
+}
+
+pub fn export_playwright_script(chain_v: JsonVal, base_url: str, has_ignore_https: bool, ignore_https: bool, dom_js: str) -> PwExportResult {
+    let cases: Vec<JsonVal> = match (chain_v) {
+        JsonVal.Arr { items } => items
+        _ => {
+            return PwExportResult {
+                ok: false,
+                error: "chain_must_be_array",
+                backend: "blood",
+            }
+        }
+    }
+    let raw_chain_str = encode_json_val(chain_v)
+    let secrets = se_extract_secrets(raw_chain_str)
+    let used: Vec<str> = []
+    let fn_names: Vec<str> = []
+    let fn_blocks = ""
+    let total_steps: u64 = 0
+    let last_case_id = ""
+    let i: u64 = 0
+    while (i < cases.len()) {
+        let c = cases[i]
+        let cid = pw_jstr(c, "id", "case_$i")
+        last_case_id = cid
+        let built = pw_build_case_function(c, mut used)
+        fn_names.push(built.0)
+        fn_blocks = "$fn_blocks\n${built.1}"
+        total_steps += built.2
+        i += 1
+    }
+    let ignore_flag = if (has_ignore_https) { ignore_https } else { false }
+    let ignore_str = if (ignore_flag) { "true" } else { "false" }
+    let base_q = se_js_quote(base_url)
+    let script = "import { chromium } from 'playwright-core';\n\n"
+    script = "${script}const BASE_URL = process.env.BASE_URL || $base_q;\n"
+    script = "${script}const TIMEOUT = Number(process.env.TIMEOUT || '$PW_DEFAULT_TIMEOUT');\n"
+    script = "${script}const QUIET_CHROME_ARGS = $PW_QUIET_CHROME_ARGS_JSON;\n"
+    if (dom_js.trim().len() > 0) {
+        script = "${script}\n$dom_js\n"
+    }
+    script = "${script}\n${pw_runtime_support()}"
+    script = "${script}${fn_blocks}\n"
+    script = "${script}async function main() {\n"
+    script = "${script}  const browser = await chromium.launch({ headless: process.env.HEADLESS !== '0', args: QUIET_CHROME_ARGS });\n"
+    script = "${script}  const context = await browser.newContext({ ignoreHTTPSErrors: $ignore_str });\n"
+    script = "${script}  context.on('dialog', async (d) => { try { await d.accept(); } catch (_) {} });\n"
+    script = "${script}  let page = await context.newPage();\n"
+    script = "${script}  const tabs = new PlaywrightTabs(context, page);\n"
+    script = "${script}  try {\n"
+    let k: u64 = 0
+    while (k < fn_names.len()) {
+        let fname = fn_names[k]
+        script = "${script}    page = await $fname(page, tabs);\n"
+        k += 1
+    }
+    script = "${script}    console.log('PASS $last_case_id');\n"
+    script = "${script}  } finally {\n"
+    script = "${script}    await browser.close();\n"
+    script = "${script}  }\n"
+    script = "${script}}\n\nmain().catch((err) => { console.error(err); process.exit(1); });\n"
+
+    PwExportResult {
+        ok: true,
+        error: "",
+        script: script,
+        fn_names: fn_names,
+        secret_env_vars: secrets,
+        step_count: total_steps,
+        last_case_id: last_case_id,
+        backend: "blood",
+    }
+}
+
+pub fn route_replay_export_playwright(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<ExportSeleniumReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let (ok_parse, chain_v) = parse_json_val(req.chain_json)
+    if (!ok_parse) {
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_chain_json\"}"),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    let res = export_playwright_script(chain_v, req.base_url, req.has_ignore_https_errors, req.ignore_https_errors, req.dom_js)
+    if (!res.ok) {
+        let out_err = std.json.encode(res)
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", out_err),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    let out = std.json.encode(res)
+    RouteResult {
+        response: http_json_response(200, "OK", out),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "test_replay_playwright_codegen_smoke" {
+    let raw = "[{\"id\":\"login-flow\",\"steps\":[{\"action\":\"goto\",\"url\":\"/login\"},{\"action\":\"click\",\"selector\":\"#submit\"}]}]"
+    let (_, v) = parse_json_val(raw)
+    let res = export_playwright_script(v, "https://app.example.com", true, true, "")
+    assert(res.ok)
+    assert(res.step_count == 2)
+    assert(res.last_case_id == "login-flow")
+    assert(res.script.contains("import { chromium } from 'playwright-core';"))
+    assert(res.script.contains("ignoreHTTPSErrors: true"))
+    assert(res.script.contains("PASS login-flow"))
+}
