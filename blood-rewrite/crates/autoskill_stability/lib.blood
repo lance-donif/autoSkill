@@ -133,11 +133,11 @@ test "tightened stability graph blocks skipping Verified" {
 
 test "side_effect requires reset hook for repetitions > 1" {
     let blocked = false
-    let _ = resolve_policy(.SideEffect, 2, true, false) catch { StabilityError.SideEffectRepetitionBlocked => { blocked = true; AdmissionPolicy { kind: .SideEffect, required_repetitions: 1, target_grade: .Verified, isolated_resettable: false, dirty_repetition_blocked: true } }, _ => AdmissionPolicy { kind: .SideEffect, required_repetitions: 1, target_grade: .Verified, isolated_resettable: false, dirty_repetition_blocked: true } }
+    let _ = resolve_policy(.SideEffect, 2, true, false) catch { StabilityError.SideEffectRepetitionBlocked => { blocked = true; AdmissionPolicy { kind: .SideEffect, required_repetitions: 1, target_grade: .Verified, isolated_resettable: false, dirty_repetition_blocked: true } }, _ => ? }
     assert blocked
-    let def_p = resolve_policy(.SideEffect, 0, false, false) catch { _ => AdmissionPolicy { kind: .Readonly, required_repetitions: 0, target_grade: .Draft, isolated_resettable: false, dirty_repetition_blocked: false } }
+    let def_p = resolve_policy(.SideEffect, 0, false, false)?
     assert def_p.required_repetitions == 1 && def_p.dirty_repetition_blocked
-    let ok_p = resolve_policy(.SideEffect, 5, true, true) catch { _ => AdmissionPolicy { kind: .Readonly, required_repetitions: 0, target_grade: .Draft, isolated_resettable: false, dirty_repetition_blocked: false } }
+    let ok_p = resolve_policy(.SideEffect, 5, true, true)?
     assert ok_p.target_grade == .Stable && !ok_p.dirty_repetition_blocked
 }
 

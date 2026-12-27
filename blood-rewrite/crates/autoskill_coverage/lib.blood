@@ -95,6 +95,6 @@ test "downgrade from rich to weak feature kind is rejected" {
     let perm_blocked = false
     let _ = check_kind_update(.Permission, .Link) catch { CoverageError.FeatureKindDowngradeConflict => { perm_blocked = true; false } }
     assert perm_blocked
-    assert (check_kind_update(.Input, .Input) catch { _ => false })
-    assert (check_kind_update(.Action, .Input) catch { _ => false })
+    assert (check_kind_update(.Input, .Input)?)
+    assert (check_kind_update(.Action, .Input)?)
 }

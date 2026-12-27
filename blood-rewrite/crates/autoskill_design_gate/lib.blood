@@ -62,33 +62,33 @@ pub fn validate_permission_feature(has_positive: bool, has_denied_case: bool) ->
 
 test "reject prose-only UI oracle" {
     let rejected = false
-    let _ = validate_ui_case_oracle(0, true) catch { GateError.OracleProseOnly => { rejected = true; false }, _ => false }
+    let _ = validate_ui_case_oracle(0, true) catch { GateError.OracleProseOnly => { rejected = true; false }, _ => ? }
     assert rejected
-    assert (validate_ui_case_oracle(1, false) catch { _ => false })
+    assert (validate_ui_case_oracle(1, false)?)
 }
 
 test "reject status-only API oracle and accept payload check" {
     let bad = false
-    let _ = validate_api_oracle(ApiAssertionSpec { status: 200, json_path_checks: 0, side_effect_checks: 0 }) catch { GateError.ApiOracleStatusOnly => { bad = true; false }, _ => false }
+    let _ = validate_api_oracle(ApiAssertionSpec { status: 200, json_path_checks: 0, side_effect_checks: 0 }) catch { GateError.ApiOracleStatusOnly => { bad = true; false }, _ => ? }
     assert bad
-    let ok = validate_api_oracle(ApiAssertionSpec { status: 201, json_path_checks: 2, side_effect_checks: 0 }) catch { _ => false }
+    let ok = validate_api_oracle(ApiAssertionSpec { status: 201, json_path_checks: 2, side_effect_checks: 0 })?
     assert ok
 }
 
 test "strong UI contract assertion and hollow visible rejection" {
     let hollow = false
-    let _ = is_strong_ui_assertion(UiAssertionSpec { assertion: "visible", target: "#row", expected: "" }) catch { GateError.AssertionMissingTargetOrExpected => { hollow = true; false }, _ => false }
+    let _ = is_strong_ui_assertion(UiAssertionSpec { assertion: "visible", target: "#row", expected: "" }) catch { GateError.AssertionMissingTargetOrExpected => { hollow = true; false }, _ => ? }
     assert hollow
     let ws = false
-    let _ = is_strong_ui_assertion(UiAssertionSpec { assertion: "   ", target: "#row", expected: "ok" }) catch { GateError.AssertionMissingTargetOrExpected => { ws = true; false }, _ => false }
+    let _ = is_strong_ui_assertion(UiAssertionSpec { assertion: "   ", target: "#row", expected: "ok" }) catch { GateError.AssertionMissingTargetOrExpected => { ws = true; false }, _ => ? }
     assert ws
-    let strong = is_strong_ui_assertion(UiAssertionSpec { assertion: "persisted", target: "order-status", expected: "已审核" }) catch { _ => false }
+    let strong = is_strong_ui_assertion(UiAssertionSpec { assertion: "persisted", target: "order-status", expected: "已审核" })?
     assert strong
 }
 
 test "permission feature requires denied scenario" {
     let bad = false
-    let _ = validate_permission_feature(true, false) catch { GateError.MissingRequiredPermissionNegative => { bad = true; false }, _ => false }
+    let _ = validate_permission_feature(true, false) catch { GateError.MissingRequiredPermissionNegative => { bad = true; false }, _ => ? }
     assert bad
-    assert (validate_permission_feature(true, true) catch { _ => false })
+    assert (validate_permission_feature(true, true)?)
 }

@@ -134,8 +134,8 @@ pub fn is_denied_flag(arg: str) -> bool {
     if (has_shell_metachar(trimmed)) {
         return true
     }
-    let eq = trimmed.find("=") catch { _ => trimmed.len() }
-    let colon = trimmed.find(":") catch { _ => trimmed.len() }
+    let eq = trimmed.find("=") ?? trimmed.len()
+    let colon = trimmed.find(":") ?? trimmed.len()
     let end = if (eq < colon) { eq } else { colon }
     let key = trimmed[0..end].trim()
     key == "--provider" || key == "-p" || key == "--proxy" || key == "--cdp"
@@ -166,16 +166,16 @@ pub fn is_valid_element_ref(r: str) -> bool {
 }
 
 test "routes all 17 LLM operations and blocks plan.write" {
-    assert (route_operation("binding.put") catch { _ => AtomicTool.ScopeSet }) == .SessionBind
-    assert (route_operation("coverage.gaps") catch { _ => AtomicTool.ScopeSet }) == .CoverageQuery
-    assert (route_operation("knowledge.upsert") catch { _ => AtomicTool.ScopeSet }) == .ReportAndKnowledge
+    assert (route_operation("binding.put")?) == .SessionBind
+    assert (route_operation("coverage.gaps")?) == .CoverageQuery
+    assert (route_operation("knowledge.upsert")?) == .ReportAndKnowledge
     assert is_read_only_op("coverage.status")
     assert !is_read_only_op("case.submit")
 
     let blocked = false
     let _ = route_operation("plan.write") catch {
         GatewayError.InternalOnlyOperation => { blocked = true; AtomicTool.ScopeSet }
-        _ => AtomicTool.ScopeSet
+        _ => ?
     }
     assert blocked
 }
@@ -184,21 +184,21 @@ test "blocks denied commands, equals-style denied flags, and insecure_tls" {
     let c_err = false
     let _ = validate_raw_command("cookies", "", false) catch {
         GatewayError.DeniedCommand => { c_err = true; false }
-        _ => false
+        _ => ?
     }
     assert c_err
 
     let f_err = false
     let _ = validate_raw_command("open", "--proxy=http://127.0.0.1:8080", false) catch {
         GatewayError.DeniedFlag => { f_err = true; false }
-        _ => false
+        _ => ?
     }
     assert f_err
 
     let tls_err = false
     let _ = validate_raw_command("open", "", true) catch {
         GatewayError.InsecureTlsBlocked => { tls_err = true; false }
-        _ => false
+        _ => ?
     }
     assert tls_err
 

@@ -117,9 +117,9 @@ test "expired lease becomes unknown and allows late ack with matching token" {
     let unk = expire_if_needed(d, 100)
     assert unk.state == .Unknown && unk.token == "tok-1"
     let ws_err = false
-    let _ = ack_delivery(unk, "tok-1", "   ") catch { OutboxError.EmptyReason => { ws_err = true; unk }, _ => unk }
+    let _ = ack_delivery(unk, "tok-1", "   ") catch { OutboxError.EmptyReason => { ws_err = true; unk }, _ => ? }
     assert ws_err
-    let ok = ack_delivery(unk, "tok-1", "rcpt-42") catch { _ => unk }
+    let ok = ack_delivery(unk, "tok-1", "rcpt-42")?
     assert ok.state == .Delivered && ok.receipt == "rcpt-42"
 }
 
@@ -128,12 +128,12 @@ test "delivered ack is idempotent on same receipt and errors on conflict" {
         state: .Delivered, owner: "a", token: "t", lease_until: 0,
         attempts: 1, receipt: "rcpt-1", reason: "",
     }
-    let idem = ack_delivery(done, "t", "rcpt-1") catch { _ => DeliveryRow { state: .Pending, owner: "", token: "", lease_until: 0, attempts: 0, receipt: "", reason: "" } }
+    let idem = ack_delivery(done, "t", "rcpt-1")?
     assert idem.state == .Delivered
     let conflict = false
     let _ = ack_delivery(done, "t", "rcpt-other") catch {
         OutboxError.ReceiptConflict => { conflict = true; done }
-        _ => done
+        _ => ?
     }
     assert conflict
 }
@@ -146,15 +146,15 @@ test "resolve_unknown enforces xor with trimmed receipt" {
     let ambig = false
     let _ = resolve_unknown(unk, "rcpt-1", true, "both") catch {
         OutboxError.AmbiguousResolution => { ambig = true; unk }
-        _ => unk
+        _ => ?
     }
     assert ambig
     let ws_ambig = false
     let _ = resolve_unknown(unk, "   ", false, "blank") catch {
         OutboxError.AmbiguousResolution => { ws_ambig = true; unk }
-        _ => unk
+        _ => ?
     }
     assert ws_ambig
-    let retried = resolve_unknown(unk, "", true, "confirmed not delivered") catch { _ => unk }
+    let retried = resolve_unknown(unk, "", true, "confirmed not delivered")?
     assert retried.state == .Pending && retried.token == "" && retried.owner == ""
 }

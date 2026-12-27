@@ -48,17 +48,17 @@ test "constant_time_eq checks exact match" {
 
 test "verify_host_bearer requires real token and rejects missing/wrong header" {
     let tok = "0123456789abcdef0123456789abcdef"
-    assert (verify_host_bearer(tok, "Bearer $tok") catch { _ => false })
+    assert (verify_host_bearer(tok, "Bearer $tok")?)
     let miss = false
     let _ = verify_host_bearer(tok, "") catch {
         AuthError.MissingToken => { miss = true; false }
-        _ => false
+        _ => ?
     }
     assert miss
     let bad = false
     let _ = verify_host_bearer(tok, "Bearer wrong-token-value-1234567890") catch {
         AuthError.InvalidToken => { bad = true; false }
-        _ => false
+        _ => ?
     }
     assert bad
 }

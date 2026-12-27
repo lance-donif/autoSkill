@@ -165,30 +165,30 @@ pub fn transition(s: LifecycleState, to: Phase) -> LifecycleState fails { Lifecy
 test "happy path 9 phases with freeze and verified cases" {
     let s = new_state()
     assert s.discovery_round == 0
-    let s = transition(s, .Discovering) catch { _ => s }
-    let s = transition(s, .Designing) catch { _ => s }
-    let s = transition(s, .Reviewing) catch { _ => s }
-    let s = bind_design_freeze(s, 1, "sha256:abc", 2) catch { _ => s }
-    let s = transition(s, .Ready) catch { _ => s }
-    let s = transition(s, .Executing) catch { _ => s }
-    let s = transition(s, .Verifying) catch { _ => s }
-    let s = transition(s, .Auditing) catch { _ => s }
-    let s = record_case_verification(s, 1) catch { _ => s }
-    let s = record_case_verification(s, 1) catch { _ => s }
-    let s = transition(s, .Completed) catch { _ => s }
+    let s = transition(s, .Discovering)?
+    let s = transition(s, .Designing)?
+    let s = transition(s, .Reviewing)?
+    let s = bind_design_freeze(s, 1, "sha256:abc", 2)?
+    let s = transition(s, .Ready)?
+    let s = transition(s, .Executing)?
+    let s = transition(s, .Verifying)?
+    let s = transition(s, .Auditing)?
+    let s = record_case_verification(s, 1)?
+    let s = record_case_verification(s, 1)?
+    let s = transition(s, .Completed)?
     assert s.phase == .Completed
 }
 
 test "re-freeze resets stale verified count and rejects empty plan" {
     let s = LifecycleState { phase: .Auditing, design_version: 1, design_hash: "h1", discovery_round: 0, incremental_discovery: false, frozen_cases_total: 2, frozen_cases_verified: 2 }
-    let v2 = bind_design_freeze(s, 2, "h2", 2) catch { _ => s }
+    let v2 = bind_design_freeze(s, 2, "h2", 2)?
     assert v2.frozen_cases_verified == 0
     let blocked = false
-    let _ = transition(v2, .Completed) catch { LifecycleError.UnverifiedFrozenCases => { blocked = true; v2 }, _ => v2 }
+    let _ = transition(v2, .Completed) catch { LifecycleError.UnverifiedFrozenCases => { blocked = true; v2 }, _ => ? }
     assert blocked
 
     let empty_err = false
-    let _ = bind_design_freeze(s, 2, "h2", 0) catch { LifecycleError.EmptyDesignPlan => { empty_err = true; s }, _ => s }
+    let _ = bind_design_freeze(s, 2, "h2", 0) catch { LifecycleError.EmptyDesignPlan => { empty_err = true; s }, _ => ? }
     assert empty_err
 }
 
@@ -198,31 +198,31 @@ test "reject unfrozen ready and forward skip" {
     assert !can_transition(.Completed, .Discovering)
     let r = LifecycleState { phase: .Reviewing, design_version: 1, design_hash: "   ", discovery_round: 0, incremental_discovery: false, frozen_cases_total: 0, frozen_cases_verified: 0 }
     let got_err = false
-    let _ = transition(r, .Ready) catch { LifecycleError.DesignNotFrozen => { got_err = true; r }, _ => r }
+    let _ = transition(r, .Ready) catch { LifecycleError.DesignNotFrozen => { got_err = true; r }, _ => ? }
     assert got_err
 }
 
 test "reject unverified completed and terminal mutation" {
     let a = LifecycleState { phase: .Auditing, design_version: 1, design_hash: "h1", discovery_round: 0, incremental_discovery: false, frozen_cases_total: 3, frozen_cases_verified: 2 }
     let unv = false
-    let _ = transition(a, .Completed) catch { LifecycleError.UnverifiedFrozenCases => { unv = true; a }, _ => a }
+    let _ = transition(a, .Completed) catch { LifecycleError.UnverifiedFrozenCases => { unv = true; a }, _ => ? }
     assert unv
     let done = LifecycleState { phase: .Completed, design_version: 1, design_hash: "h1", discovery_round: 0, incremental_discovery: false, frozen_cases_total: 3, frozen_cases_verified: 3 }
     let term = false
-    let _ = bind_design_freeze(done, 2, "h2", 3) catch { LifecycleError.TerminalImmutable => { term = true; done }, _ => done }
+    let _ = bind_design_freeze(done, 2, "h2", 3) catch { LifecycleError.TerminalImmutable => { term = true; done }, _ => ? }
     assert term
 }
 
 test "incremental rollback increments round and saturates at MAX" {
     let e = LifecycleState { phase: .Executing, design_version: 1, design_hash: "h1", discovery_round: 0, incremental_discovery: false, frozen_cases_total: 1, frozen_cases_verified: 0 }
-    let d = transition(e, .Discovering) catch { _ => e }
+    let d = transition(e, .Discovering)?
     assert d.discovery_round == 1 && d.incremental_discovery
-    let d2 = transition(d, .Designing) catch { _ => d }
-    let r = transition(d2, .Reviewing) catch { _ => d2 }
-    let ready = transition(r, .Ready) catch { _ => r }
-    let e2 = transition(ready, .Executing) catch { _ => ready }
+    let d2 = transition(d, .Designing)?
+    let r = transition(d2, .Reviewing)?
+    let ready = transition(r, .Ready)?
+    let e2 = transition(ready, .Executing)?
     assert e2.discovery_round == 1 && !e2.incremental_discovery
     let m = LifecycleState { phase: .Executing, design_version: 1, design_hash: "h1", discovery_round: std.u64.MAX, incremental_discovery: false, frozen_cases_total: 1, frozen_cases_verified: 0 }
-    let md = transition(m, .Discovering) catch { _ => m }
+    let md = transition(m, .Discovering)?
     assert md.discovery_round == std.u64.MAX
 }

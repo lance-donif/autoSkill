@@ -8,7 +8,6 @@ import * as builder from '../../skills/autoskill/app/autoskill/builder.mts';
 import * as candidatePublication from '../../skills/autoskill/app/autoskill/candidate-publication.mts';
 import { buildStructuredEvidence } from '../../skills/autoskill/app/autoskill/coverage/evidence.mts';
 import * as db from '../../skills/autoskill/app/autoskill/database.mts';
-import * as executionRequests from '../../skills/autoskill/app/autoskill/execution-requests.mts';
 import { upsertAccount } from '../../skills/autoskill/app/autoskill/platform-accounts.mts';
 import * as projects from '../../skills/autoskill/app/autoskill/projects.mts';
 import * as reporting from '../../skills/autoskill/app/autoskill/reporting.mts';
@@ -847,8 +846,7 @@ void describe('Agent 06 — 用例稳定性分级准入、增量回归真实 Wor
     });
   }));
 
-  void test('6. 任务取消及时释放浏览器/临时目录/账号锁、孤儿 Worker PID (SIGKILL) 恢复与重复请求幂等', browserTest, () => withTempWorkspace(async (root) => {
-    let apiExecCount = 0;
+  void test('6. 任务取消及时释放浏览器/临时目录/账号锁、孤儿 Worker PID (SIGKILL) 恢复', browserTest, () => withTempWorkspace(async (root) => {
     let slowRequestNotify: (() => void) | null = null;
 
     await withHttpServer((req, res) => {
@@ -864,7 +862,6 @@ void describe('Agent 06 — 用例稳定性分级准入、增量回归真实 Wor
         return;
       }
       if (req.url === '/fast-api') {
-        apiExecCount += 1;
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end('{"status":"FAST_OK"}');
         return;
@@ -941,32 +938,6 @@ void describe('Agent 06 — 用例稳定性分级准入、增量回归真实 Wor
 
       const finishedFollowUp = await waitForRunStatus(queuedFollowUp.id, (r) => db.FINISHED.includes(String(r.status ?? '')), 15_000);
       assert.equal(finishedFollowUp.status, 'Pass');
-
-      // (C) Concurrent duplicate execution-requests idempotency: 6 concurrent requests -> 1 run_id, 1 execution
-      const beforeApiHits = apiExecCount;
-      const reqPayload = {
-        family: 'replay',
-        project_id: pid,
-        case_ids: [fastApi.id],
-        environment_id: 'qa',
-        account_id: 'buyer_a',
-      };
-      const submissions = await Promise.all(
-        Array.from({ length: 6 }, () => executionRequests.start('ci-gate', 'idem-req-2026-001', reqPayload, {
-          jobs: { ensureWorker: () => ({ status: 'running', pid: process.pid, reason: '' }) },
-          root,
-        } as unknown as Parameters<typeof executionRequests.start>[3])),
-      );
-      const uniqueRunIds = new Set(submissions.map((s) => s.run_id));
-      assert.equal(uniqueRunIds.size, 1);
-      const [onlyRunId] = [...uniqueRunIds];
-      assert.ok(onlyRunId);
-      const runRows = db.rows('SELECT id FROM runs WHERE id = ?', [String(onlyRunId)], root);
-      assert.equal(runRows.length, 1);
-
-      const idemFinished = await runner.execute(String(onlyRunId));
-      assert.equal(idemFinished.status, 'Pass');
-      assert.equal(apiExecCount - beforeApiHits, 1, 'idempotent request must trigger replay strictly once');
     });
   }));
 

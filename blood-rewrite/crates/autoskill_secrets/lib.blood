@@ -132,16 +132,16 @@ test "blocks implicit host env fallback without existence oracle" {
     let missing_blocked = false
     let _ = resolve_from_store("HOST_ONLY_TOKEN", false, "", false, "super-secret") catch {
         SecretError.MissingSecret => { missing_blocked = true; "" }
-        _ => ""
+        _ => ?
     }
     assert missing_blocked
     let dep = false
     let _ = resolve_from_store("OLD_KEY", true, "  ENC:V1:deadbeef", false, "") catch {
         SecretError.DeprecatedCiphertext => { dep = true; "" }
-        _ => ""
+        _ => ?
     }
     assert dep
-    let ok = resolve_from_store("HOST_ONLY_TOKEN", false, "", true, "allowed-val") catch { _ => "" }
+    let ok = resolve_from_store("HOST_ONLY_TOKEN", false, "", true, "allowed-val")?
     assert ok == "allowed-val"
 }
 
@@ -152,30 +152,30 @@ test "rejects invalid names and corrupt store" {
     let bad = false
     let _ = resolve_from_store("1ABC", true, "v", false, "") catch {
         SecretError.InvalidName => { bad = true; "" }
-        _ => ""
+        _ => ?
     }
     assert bad
     let corrupt = false
     let _ = validate_storage_format("[]") catch {
         SecretError.CorruptStore => { corrupt = true; false }
-        _ => false
+        _ => ?
     }
     assert corrupt
 }
 
 test "validates totp base32 including lowercase and rejects misplaced padding" {
-    assert (validate_totp_secret("JBSW Y3DP-EHPK 3PXP=") catch { _ => false })
-    assert (validate_totp_secret("jbswy3dpehpk3pxp") catch { _ => false })
+    assert (validate_totp_secret("JBSW Y3DP-EHPK 3PXP=")?)
+    assert (validate_totp_secret("jbswy3dpehpk3pxp")?)
     let bad = false
     let _ = validate_totp_secret("not!base32@secret") catch {
         SecretError.CorruptStore => { bad = true; false }
-        _ => false
+        _ => ?
     }
     assert bad
     let bad_pad = false
     let _ = validate_totp_secret("JBSW=Y3DP") catch {
         SecretError.CorruptStore => { bad_pad = true; false }
-        _ => false
+        _ => ?
     }
     assert bad_pad
 }

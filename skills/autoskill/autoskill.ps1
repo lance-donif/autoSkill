@@ -4,19 +4,19 @@ param(
   [string[]]$PassArgs
 )
 
-if ($env:AUTOSKILL_BLOOD_BIN -and (Test-Path -LiteralPath $env:AUTOSKILL_BLOOD_BIN)) {
+if ($env:AUTOSKILL_BLOOD_BIN -and (Test-Path -PathType Leaf -LiteralPath $env:AUTOSKILL_BLOOD_BIN)) {
   & $env:AUTOSKILL_BLOOD_BIN @PassArgs
   exit $LASTEXITCODE
 }
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $localExe = Join-Path $here 'autoskill-blood.exe'
-if (Test-Path -LiteralPath $localExe) {
+if (Test-Path -PathType Leaf -LiteralPath $localExe) {
   & $localExe @PassArgs
   exit $LASTEXITCODE
 }
 
-$cmd = Get-Command autoskill-blood -ErrorAction SilentlyContinue
+$cmd = Get-Command autoskill-blood.exe -CommandType Application -ErrorAction SilentlyContinue
 if ($cmd) {
   & $cmd.Source @PassArgs
   exit $LASTEXITCODE

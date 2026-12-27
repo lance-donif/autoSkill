@@ -48,28 +48,28 @@ pub fn should_stream_compress(content_bytes: u64, already_compressed: bool) -> b
 }
 
 test "loopback host and origin validation" {
-    assert (validate_request_boundary("127.0.0.1:8787", "") catch { _ => false })
-    assert (validate_request_boundary("localhost:3000", "http://localhost:3000") catch { _ => false })
+    assert (validate_request_boundary("127.0.0.1:8787", "")?)
+    assert (validate_request_boundary("localhost:3000", "http://localhost:3000")?)
     let bad_host = false
     let _ = validate_request_boundary("evil.example.com", "") catch {
         HttpSecurityError.UntrustedHost => { bad_host = true; false }
-        _ => false
+        _ => ?
     }
     assert bad_host
     let bad_origin = false
     let _ = validate_request_boundary("127.0.0.1:8787", "https://attacker.test") catch {
         HttpSecurityError.CrossOriginRejected => { bad_origin = true; false }
-        _ => false
+        _ => ?
     }
     assert bad_origin
 }
 
 test "multipart hard limits and csp" {
-    assert (validate_multipart_limits(5, 20, 1024) catch { _ => false })
+    assert (validate_multipart_limits(5, 20, 1024)?)
     let too_many = false
     let _ = validate_multipart_limits(25, 10, 1024) catch {
         HttpSecurityError.MultipartLimitExceeded => { too_many = true; false }
-        _ => false
+        _ => ?
     }
     assert too_many
     let csp = default_csp_header()

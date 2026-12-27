@@ -1,6 +1,4 @@
 import assert from 'node:assert/strict';
-import type { IncomingMessage, ServerResponse } from 'node:http';
-import { startHttpServer } from '../support/http-harness.mts';
 import { describe, test } from 'node:test';
 import { boundJson, contextBudget, fitJsonObject } from '../../plugin/context-budget.mts';
 import { attachContext } from '../../plugin/host-context.mts';
@@ -8,90 +6,12 @@ import { agentIdentity, agentScopeKey, HostService } from '../../plugin/host-ser
 import { toolDefinitions } from '../../plugin/host-tools.mts';
 import * as browserDraft from '../../skills/autoskill/app/autoskill/browser-draft.mts';
 import * as caseSubmission from '../../skills/autoskill/app/autoskill/case-submission.mts';
-import * as jevExplore from '../../skills/autoskill/app/autoskill/jev-explore.mts';
 import * as platformAccounts from '../../skills/autoskill/app/autoskill/platform-accounts.mts';
 import * as projects from '../../skills/autoskill/app/autoskill/projects.mts';
 import * as pageActions from '../../skills/autoskill/app/autoskill/recorder/page-actions.mts';
 import * as testingMod from '../../skills/autoskill/app/autoskill/testing/index.mts';
 import { parseRenderedJsonBody } from '../support/dsh-assertions.mts';
 import { startTestServer, withTempWorkspace } from '../support/tear-runner.mts';
-
-interface MockJevCfg {
-  url: string;
-  key: string;
-  model: string;
-  auto: boolean;
-}
-
-type JevChooseFn = (
-  payload: Record<string, unknown>,
-  criteria: Record<string, unknown>,
-  keys: string[],
-) => string;
-
-async function withMockJevServer<T>(
-  chooseFn: JevChooseFn,
-  callback: (cfg: MockJevCfg) => Promise<T>,
-): Promise<T> {
-  const srv = await startHttpServer(async (req: IncomingMessage, res: ServerResponse) => {
-    let raw = '';
-    for await (const chunk of req) {
-      raw += chunk;
-    }
-    const payload = JSON.parse(raw) as { questions: { next: { criteria: Record<string, unknown> } } };
-    const criteria = payload.questions.next.criteria;
-    const keys = Object.keys(criteria);
-    const picked = chooseFn(payload, criteria, keys);
-    const restProb = keys.length > 1 ? 0.08 / (keys.length - 1) : 0;
-    const probabilities: Record<string, number> = {};
-    for (const key of keys) {
-      probabilities[key] = key === picked ? (keys.length > 1 ? 0.92 : 1) : restProb;
-    }
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({
-      model: 'jev-local-v1',
-      answers: {
-        next: {
-          type: 'choice',
-          choice: picked,
-          confidence: 0.92,
-          probabilities,
-        },
-      },
-    }));
-  });
-  const url = `${srv.url}/jev`;
-  try {
-    return await callback({ url, key: 'mock-jev-token-local', model: 'jev-local-v1', auto: true });
-  } finally {
-    await srv.close();
-  }
-}
-
-function buildOrderTableSnapshot(): string {
-  return [
-    '- heading "订单履约列表" [ref=e1]',
-    '- table "订单列表":',
-    '  - row "SO001 张三 待发货 查看详情":',
-    '    - cell "SO001"',
-    '    - cell "张三"',
-    '    - cell "待发货"',
-    '    - cell:',
-    '      - button "查看详情" [ref=e11]',
-    '  - row "SO002 李四 待审核 查看详情":',
-    '    - cell "SO002"',
-    '    - cell "李四"',
-    '    - cell "待审核"',
-    '    - cell:',
-    '      - button "查看详情" [ref=e22]',
-    '  - row "SO003 王五 已完成 查看详情":',
-    '    - cell "SO003"',
-    '    - cell "王五"',
-    '    - cell "已完成"',
-    '    - cell:',
-    '      - button "查看详情" [ref=e33]',
-  ].join('\n');
-}
 
 function seedMultiAgentProject(root: string, projectId: string): string[] {
   projects.createProject('十智能体并发商城', 'https://shop.test', '电商', projectId, root);
@@ -136,8 +56,8 @@ function seedMultiAgentProject(root: string, projectId: string): string[] {
   return accountIds;
 }
 
-void describe('Multi-Agent Isolation, Jev Sliding Bigram Disambiguation, Stale-Ref Guard, and Offline DSH Compatibility', () => {
-  void test('T05: filterSnapshotLines supports --grep/--context 3/--offset/--limit and jev-explore recalls "退款" & "审核" from "去退款审核"', async () => {
+void describe('Multi-Agent Isolation, Stale-Ref Guard, and Offline DSH Compatibility', () => {
+  void test('T05: filterSnapshotLines supports --grep/--context 3/--offset/--limit', async () => {
     const sampleLines = Array.from({ length: 20 }, (_, idx) => {
       if (idx === 8) return '- menuitem "售后退款中心" [ref=e9]';
       if (idx === 15) return '- button "提交审核单" [ref=e16]';
@@ -172,85 +92,6 @@ void describe('Multi-Agent Isolation, Jev Sliding Bigram Disambiguation, Stale-R
     })) as { partial?: boolean; snapshot: string };
     assert.equal(perfOut.partial, true);
     assert.equal(perfOut.snapshot.split('\n').length, 4);
-
-    const tokens = jevExplore.extractGoalTokens('去退款审核');
-    assert.ok(tokens.bigrams.includes('退款'));
-    assert.ok(tokens.bigrams.includes('审核'));
-
-    const noisyMenuLines = Array.from({ length: 125 }, (_, i) => `- link "常规导航菜单_${i + 1}" [ref=e${i + 1}]`);
-    noisyMenuLines.push('- menuitem "退款管理工作台" [ref=e201]');
-    noisyMenuLines.push('- tab "财务审核看板" [ref=e202]');
-    const crowdedPage = noisyMenuLines.join('\n');
-
-    let clickedRefs: Array<string | undefined> = [];
-    let arrived = false;
-    await withMockJevServer((_payload, criteria) => (arrived ? 'DONE' : (Object.hasOwn(criteria, 'a0') ? 'a0' : 'DONE')), async (cfg) => {
-      const res = await jevExplore.explore({
-        goal: '去退款审核',
-        cfg,
-        exec: (cmd: string[]) => {
-          if (cmd[0] === 'snapshot') {
-            return {
-              ok: true,
-              data: {
-                origin: 'https://shop.test/admin',
-                snapshot: arrived ? '- heading "退款审核详情" [ref=e300]' : crowdedPage,
-              },
-            };
-          }
-          if (cmd[0] === 'click') {
-            clickedRefs = [...clickedRefs, cmd[1]];
-            arrived = true;
-            return { ok: true, data: {} };
-          }
-          return { ok: true, data: {} };
-        },
-      });
-      assert.equal(res.status, 'done');
-      assert.ok(clickedRefs[0] === '@e201' || clickedRefs[0] === '@e202');
-    });
-  });
-
-  void test('T06: dynamic order table preserves all 3 same-name "查看详情" @eN buttons and accurately hits SO002 / 李四', async () => {
-    const snapshotText = buildOrderTableSnapshot();
-    const parsed = jevExplore.parseSnapshot(snapshotText);
-    const detailButtons = parsed.clickable.filter((item) => item.name === '查看详情');
-
-    assert.equal(detailButtons.length, 3);
-    assert.deepEqual(detailButtons.map((item) => item.ref), ['e11', 'e22', 'e33']);
-    assert.match(detailButtons[0]?.ctx ?? '', /SO001.*张三/);
-    assert.match(detailButtons[1]?.ctx ?? '', /SO002.*李四/);
-    assert.match(detailButtons[2]?.ctx ?? '', /SO003.*王五/);
-
-    const ranked = jevExplore.rankCandidates(parsed.clickable, '查看 SO002 李四 的订单详情', new Set<string>());
-    assert.equal(ranked[0]?.ref, 'e22');
-
-    const clicks: Array<string | undefined> = [];
-    let openedDetail = false;
-    await withMockJevServer(() => (openedDetail ? 'DONE' : 'a0'), async (cfg) => {
-      const outcome = await jevExplore.explore({
-        goal: '查看 SO002 李四 的订单详情',
-        cfg,
-        exec: (cmd: string[]) => {
-          if (cmd[0] === 'snapshot') {
-            return {
-              ok: true,
-              data: {
-                origin: 'https://shop.test/orders',
-                snapshot: openedDetail ? '- heading "订单 SO002 李四 详情" [ref=e90]' : snapshotText,
-              },
-            };
-          }
-          if (cmd[0] === 'click') {
-            clicks.push(cmd[1]);
-            openedDetail = true;
-          }
-          return { ok: true, data: {} };
-        },
-      });
-      assert.equal(outcome.status, 'done');
-      assert.deepEqual(clicks, ['@e22']);
-    });
   });
 
   void test('T07: partial --grep snapshot preserves full-page draft.refs and DOM role/name drift triggers stale_ref guard', async () => {
@@ -514,13 +355,6 @@ void describe('Multi-Agent Isolation, Jev Sliding Bigram Disambiguation, Stale-R
         );
         assert.equal(stepDecision.kind, 'accept');
 
-        // Offline Jev disabled fallback makes zero network requests
-        const offlineJev = await jevExplore.explore({
-          goal: '进入订单列表',
-          cfg: null,
-          exec: async () => ({ ok: true, data: { snapshot: '' } }),
-        });
-        assert.equal(offlineJev.status, 'disabled');
         assert.ok(observedUrls.length > 0 && observedUrls.every((host) => host === '127.0.0.1'));
       } finally {
         await srv.close();

@@ -15,7 +15,6 @@ import {
   verifyAllTuplesCovered,
 } from '../../skills/autoskill/app/autoskill/design/pairwise.mts';
 import * as executionInputs from '../../skills/autoskill/app/autoskill/execution-inputs.mts';
-import * as executionRequests from '../../skills/autoskill/app/autoskill/execution-requests.mts';
 import { queueFlow } from '../../skills/autoskill/app/autoskill/flow.mts';
 import * as paths from '../../skills/autoskill/app/autoskill/paths.mts';
 import * as projects from '../../skills/autoskill/app/autoskill/projects.mts';
@@ -176,13 +175,6 @@ const queueFlowTyped = queueFlow as (
 const verifyIsolationTyped = verifyCrossProjectIsolation as (
   snapshots: unknown[],
 ) => { ok: boolean; crossProjectContaminationCount: number; crossTenantLeakCount: number };
-
-const startExecRequest = executionRequests.start as (
-  scope: string,
-  idempotencyKey: string,
-  payload: Record<string, unknown>,
-  opts: { jobs: { ensureWorker: () => { status: string } }; root: string },
-) => Promise<{ payload_hash: string; run_id: string }>;
 
 function makeSeededPermuter(seed: number): () => number {
   let state = (Number(seed) >>> 0) || 20261213;
@@ -1018,7 +1010,7 @@ void describe('Layer 2 Tear PBT — 16-Class AI Parameter Mutations, IPO/IPOG-t 
   );
 
   propTest(
-    'MR-2 (default parameter omission vs explicit defaults + tri-state & non-empty requirement_ids guard): priority P1, method GET, and force_login false match omitted defaults while requirement_ids [] is rejected',
+    'MR-2 (default parameter omission vs explicit defaults + tri-state & non-empty requirement_ids guard): priority P1 and method GET match omitted defaults while requirement_ids [] is rejected',
     property(
       gen.int({ min: 1, max: 9999 }),
       gen.constantFrom('/api/items', '/api/health', '/api/me'),
@@ -1071,36 +1063,6 @@ void describe('Layer 2 Tear PBT — 16-Class AI Parameter Mutations, IPO/IPOG-t 
             /requirement_ids 必须是非空字符串数组/,
           );
 
-          const savedCase = candidatePublication.read(String(omittedSub.candidate_id), root).cases[0];
-          assert.ok(savedCase, 'expected saved case in candidate publication');
-          projects.saveCases(projOmit, [savedCase], { root });
-
-          const reqOmit = await startExecRequest(
-            'mr2-scope',
-            `idem-omit-${seqNum}`,
-            { family: 'replay', project_id: projOmit, case_ids: [savedCase.id] },
-            { jobs: { ensureWorker: () => ({ status: 'mock' }) }, root },
-          );
-          const reqExplicitFalse = await startExecRequest(
-            'mr2-scope',
-            `idem-false-${seqNum}`,
-            { family: 'replay', project_id: projOmit, case_ids: [savedCase.id], force_login: false },
-            { jobs: { ensureWorker: () => ({ status: 'mock' }) }, root },
-          );
-          const reqExplicitTrue = await startExecRequest(
-            'mr2-scope',
-            `idem-true-${seqNum}`,
-            { family: 'replay', project_id: projOmit, case_ids: [savedCase.id], force_login: true },
-            { jobs: { ensureWorker: () => ({ status: 'mock' }) }, root },
-          );
-
-          assert.equal(reqOmit.payload_hash, reqExplicitFalse.payload_hash);
-          assert.notEqual(reqOmit.payload_hash, reqExplicitTrue.payload_hash);
-          const dbOne = database.one as (sql: string, params: unknown[], dbRoot: string) => { force_login?: number } | null;
-          const runFalseRow = dbOne('SELECT force_login FROM runs WHERE id = ?', [reqExplicitFalse.run_id], root);
-          const runTrueRow = dbOne('SELECT force_login FROM runs WHERE id = ?', [reqExplicitTrue.run_id], root);
-          assert.equal(runFalseRow?.force_login, 0);
-          assert.equal(runTrueRow?.force_login, 1);
         });
       },
     ).withOptions({ maxRuns: 8, slowCaseMs: 10_000 }),

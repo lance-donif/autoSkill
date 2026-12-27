@@ -21,7 +21,6 @@ import { navigationCommands } from '../../skills/autoskill/app/autoskill/recorde
 import { AttachedPage } from '../../skills/autoskill/app/autoskill/recorder/context.mts';
 import { recordTurn, type TurnRecord } from '../../skills/autoskill/app/autoskill/recorder/turn.mts';
 import { perform, type ControllerDiagState } from '../../skills/autoskill/app/autoskill/recorder/page-actions.mts';
-import { explore } from '../../skills/autoskill/app/autoskill/jev-explore.mts';
 import * as scope from '../../skills/autoskill/app/autoskill/test-scope.mts';
 import { validate } from '../../skills/autoskill/app/autoskill/replay/ir.mts';
 import * as browserDraft from '../../skills/autoskill/app/autoskill/browser-draft.mts';
@@ -276,21 +275,8 @@ void test('同项目不同任务隔离，相同清单保留进度，同名不同
   assert.ok(!updatedSecond.items[0].done);
 }));
 
-void test('私有 Jev 测试服务只选可用站内入口，录制步骤能在无模型时执行', browserTest, async () => {
-  const requests: Array<Record<string, unknown>> = [];
-  const { server, url: base } = await startHttpServer(async (req, res) => {
-    if (req.url === '/decide') {
-      let body = '';
-      for await (const chunk of req) {
-        body += chunk;
-      }
-      const request = JSON.parse(body) as { model: string; questions: { next: { criteria: Record<string, unknown> } } };
-      const criteria = request.questions.next.criteria;
-      requests.push(criteria);
-      const choice = requests.length === 1 ? 'a0' : 'DONE';
-      const probabilities = Object.fromEntries(Object.keys(criteria).map(id => [id, Number(id === choice)]));
-      return res.end(JSON.stringify({ model: request.model, answers: { next: { type: 'choice', choice, confidence: 1, probabilities } } }));
-    }
+void test('录制站内导航、过滤站外链接后可在无模型时回放', browserTest, async () => {
+  const { server, url: base } = await startHttpServer((req, res) => {
     res.writeHead(200, { 'content-type': 'text/html; charset=UTF-8' });
     res.end(req.url === '/orders' ? '<h1>订单列表</h1>' :
       '<a href="/orders">我的订单</a><button>清空</button><a href="http://127.0.0.1:1">外部</a>');
@@ -302,19 +288,20 @@ void test('私有 Jev 测试服务只选可用站内入口，录制步骤能在�
     await page.goto(toBrowserLoopbackUrl(base));
     const steps: Array<Record<string, unknown>> = [];
     const nav = navigationCommands(page, async step => { steps.push(step); });
-    const result = await explore({ goal: '打开订单', exec: nav.exec,
-      cfg: { auto: true, key: 'local-only-key', model: 'test', url: base + '/decide' } });
-    await nav.release();
-    assert.equal(result.status, 'done', JSON.stringify(result));
-    const firstReq = requests[0];
-    assert.ok(firstReq);
-    assert.deepEqual(Object.keys(firstReq).filter(key => key.startsWith('a')), ['a0']);
+    try {
+      const snapshot = await nav.exec(['snapshot']);
+      assert.ok('data' in snapshot && snapshot.data);
+      assert.match(snapshot.data.snapshot, /我的订单/);
+      assert.doesNotMatch(snapshot.data.snapshot, /外部/);
+      await nav.exec(['click', '@e1']);
+    } finally {
+      await nav.release();
+    }
     assert.equal(steps.length, 1);
     await page.goto(toBrowserLoopbackUrl(base));
     const driver = (await PlaywrightDriver.attached(page, { timeout_seconds: 3 })) as unknown as UiDriver;
     await ui.perform(driver, steps[0] as unknown as UiStep, base, [base], 3);
     assert.equal(fromBrowserLoopbackUrl(page.url()), base + '/orders');
-    assert.equal(requests.length, 2);
 
     const attachment = new AttachedPage('local', {});
     attachment.page = page;

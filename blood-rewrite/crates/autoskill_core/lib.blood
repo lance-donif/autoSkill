@@ -201,12 +201,12 @@ test "compute_case_key positive login and partition filter" {
 }
 
 test "compute_page window and errors" {
-    let w = compute_page(3, 0, 2, false, false, "r1", "r1") catch { _ => PageWindow { offset: 99, end: 99, has_more: false } }
+    let w = compute_page(3, 0, 2, false, false, "r1", "r1")?
     assert w.offset == 0 && w.end == 2 && w.has_more
-    let sat = compute_page(10, 5, 18446744073709551615, false, false, "r1", "r1") catch { _ => PageWindow { offset: 99, end: 99, has_more: false } }
+    let sat = compute_page(10, 5, 18446744073709551615, false, false, "r1", "r1")?
     assert sat.offset == 5 && sat.end == 10 && !sat.has_more
-    let expired = compute_page(3, 2, 2, false, true, "r1", "r2") catch { PageError.CursorExpired => PageWindow { offset: 7, end: 7, has_more: false }, _ => PageWindow { offset: 0, end: 0, has_more: false } }
+    let expired = compute_page(3, 2, 2, false, true, "r1", "r2") catch { PageError.CursorExpired => PageWindow { offset: 7, end: 7, has_more: false }, _ => ? }
     assert expired.offset == 7
-    let conflict = compute_page(3, 0, 2, true, true, "r1", "r1") catch { PageError.AllItemsWithCursor => PageWindow { offset: 8, end: 8, has_more: false }, _ => PageWindow { offset: 0, end: 0, has_more: false } }
+    let conflict = compute_page(3, 0, 2, true, true, "r1", "r1") catch { PageError.AllItemsWithCursor => PageWindow { offset: 8, end: 8, has_more: false }, _ => ? }
     assert conflict.offset == 8
 }

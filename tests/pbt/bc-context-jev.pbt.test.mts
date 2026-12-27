@@ -4,7 +4,6 @@ import { gen, property } from '@anomaly/tear/pbt';
 import { propTest } from '@anomaly/tear/pbt/node';
 import { toolDefinitions } from '../../plugin/host-tools.mts';
 import { GAP_CATEGORIES, GAP_PRIORITIES } from '../../skills/autoskill/app/autoskill/coverage/gaps.mts';
-import * as jevExplore from '../../skills/autoskill/app/autoskill/jev-explore.mts';
 import * as pageActions from '../../skills/autoskill/app/autoskill/recorder/page-actions.mts';
 
 const TRAILER_SPLIT_RE = /\n(?=\[(?:最小合法示例|交付|回放|未入库告警|进度|步骤状态|未完成门禁|阻塞放行)\])/;
@@ -112,7 +111,7 @@ function buildTableSnapshot(rows: Array<{ code: string; customer: string }>, act
   return lines.join('\n');
 }
 
-void describe('Layer 2 PBT — B/C Snapshot Paging, Context Projection JSON Integrity, and Jev Bigram Disambiguation', () => {
+void describe('Layer 2 PBT — B/C Snapshot Paging and Context Projection JSON Integrity', () => {
   propTest(
     'Property 1: arbitrary 0..500 gaps and oversized noisy strings always render 100% JSON.parse-valid body and retain stop gate when can_stop is false',
     property(
@@ -160,56 +159,6 @@ void describe('Layer 2 PBT — B/C Snapshot Paging, Context Projection JSON Inte
         } else {
           assert.doesNotMatch(renderedText, /\[未完成门禁\]/);
         }
-      },
-    ).withOptions({ maxRuns: 80 }),
-  );
-
-  const cjkPhraseGen = gen.constantFrom(
-    '去退款审核',
-    '前往售后订单详情',
-    '进入商品库存配置中心',
-    '打开财务对账审批列表',
-    '查看客户退款申请单',
-    '切换到物流异常监控面板',
-  );
-  const engWordGen = gen.constantFrom('order', 'refund', 'audit', 'sku', 'detail', 'panel');
-  const codeNumGen = gen.int({ min: 1, max: 9999 });
-
-  propTest(
-    'Property 2: mixed CJK/ASCII/code goals cover 100% of adjacent Chinese bigrams and multi-row same-name table buttons never overwrite one another',
-    property(
-      cjkPhraseGen,
-      engWordGen,
-      codeNumGen,
-      gen.int({ min: 1, max: 24 }),
-      gen.constantFrom('查看详情', '编辑配置', '查看日志', '售后处理'),
-      (cjkPhrase, engWord, codeNum, rowCount, btnLabel, cx) => {
-        cx.collect(rowCount === 1 ? 'single-row' : 'multi-row');
-        const targetOffset = codeNum % rowCount;
-        const targetCode = `SO${String(1000 + targetOffset)}`;
-        const mixedGoal = `${cjkPhrase} ${engWord} ${targetCode}`;
-        const extracted = jevExplore.extractGoalTokens(mixedGoal);
-
-        for (const bg of expectedChineseBigrams(mixedGoal)) {
-          assert.ok((extracted.bigrams as string[]).includes(bg), `missing sliding bigram ${bg} in ${mixedGoal}`);
-          assert.ok((extracted.tokens as string[]).includes(bg), `missing token ${bg} in ${mixedGoal}`);
-        }
-        assert.ok((extracted.codes as string[]).includes(targetCode.toLowerCase()));
-
-        const rows = Array.from({ length: rowCount }, (_, i) => ({
-          code: `SO${String(1000 + i)}`,
-          customer: `客户_${i + 1}`,
-        }));
-        const snapshotText = buildTableSnapshot(rows, btnLabel);
-        const parsed = jevExplore.parseSnapshot(snapshotText);
-
-        assert.equal(parsed.clickable.length, rowCount);
-        const refs = parsed.clickable.map((item) => item.ref);
-        const expectedRefs = Array.from({ length: rowCount }, (_, i) => `e${i + 1}`);
-        assert.deepEqual(refs, expectedRefs);
-
-        const ranked = jevExplore.rankCandidates(parsed.clickable, mixedGoal, undefined);
-        assert.equal(ranked[0]?.ref, `e${targetOffset + 1}`);
       },
     ).withOptions({ maxRuns: 80 }),
   );

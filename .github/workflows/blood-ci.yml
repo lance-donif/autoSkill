@@ -16,34 +16,37 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install clang-16 and lld-16 (Linux)
+      - name: Install distro Clang and LLD (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-16 lld-16
+          sudo apt-get install -y clang lld
 
       - name: Install Blood 0.0.23 (Linux)
         if: runner.os == 'Linux'
         run: |
           curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz -o /tmp/blood.tgz
+          echo "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a  /tmp/blood.tgz" | sha256sum -c -
           mkdir -p /tmp/blood-home/toolchains/v0.0.23 /tmp/blood-home/bin
           tar -xzf /tmp/blood.tgz -C /tmp/blood-home/toolchains/v0.0.23
           ln -sf /tmp/blood-home/toolchains/v0.0.23/blood /tmp/blood-home/bin/blood
           echo "BLOOD_HOME=/tmp/blood-home" >> "$GITHUB_ENV"
           echo "/tmp/blood-home/bin" >> "$GITHUB_PATH"
-          echo "BLOOD_CC=clang-16" >> "$GITHUB_ENV"
+          echo "BLOOD_CC=clang" >> "$GITHUB_ENV"
 
       - name: Check workspace (Linux)
         if: runner.os == 'Linux'
         working-directory: blood-rewrite
         run: |
           blood --version
+          blood pkg fetch
           blood check
+          blood lint
 
-      - name: Run native unit tests (Linux)
+      - name: Run workspace tests (Linux)
         if: runner.os == 'Linux'
         working-directory: blood-rewrite
-        run: blood test --engine native
+        run: blood test
 
       - name: Run VM PBT suite (Linux)
         if: runner.os == 'Linux'
@@ -69,6 +72,10 @@ jobs:
           $bloodZip = "$env:RUNNER_TEMP\blood-win.zip"
           $bloodDir = "$env:RUNNER_TEMP\blood-home\toolchains\v0.0.23"
           Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-windows-x86_64.zip" -OutFile $bloodZip
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $bloodZip).Hash -ne '5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc') {
+            throw "Unexpected Blood 0.0.23 archive digest"
+          }
+          Get-Command clang.exe, lld-link.exe -ErrorAction Stop
           New-Item -ItemType Directory -Force -Path $bloodDir | Out-Null
           Expand-Archive -Path $bloodZip -DestinationPath $bloodDir -Force
           $bloodExe = Get-ChildItem -Path $bloodDir -Recurse -Filter "blood.exe" | Select-Object -First 1
@@ -81,26 +88,34 @@ jobs:
         shell: pwsh
         working-directory: blood-rewrite
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:GIT_CONFIG_COUNT = '2'
+          $env:GIT_CONFIG_KEY_0 = 'core.autocrlf'
+          $env:GIT_CONFIG_VALUE_0 = 'false'
+          $env:GIT_CONFIG_KEY_1 = 'core.longpaths'
+          $env:GIT_CONFIG_VALUE_1 = 'true'
           blood --version
+          blood pkg fetch
           blood check
-          blood test --engine native
+          blood lint
+          blood test
           blood test --engine vm --seeds 0:50 -k "pbt:"
 
       - name: Build and package Windows x64 bundle
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           Push-Location blood-rewrite/crates/autoskill_bin
           blood build --release --target windows-x64 -o "$env:RUNNER_TEMP\autoskill-blood.exe"
           Pop-Location
           & "$env:RUNNER_TEMP\autoskill-blood.exe" version
           $stage = "$env:RUNNER_TEMP\autoskill-bundle"
-          New-Item -ItemType Directory -Force -Path "$stage\plugin", "$stage\skills\autoskill", "$stage\blood-rewrite\scripts", "$stage\blood-rewrite\schema" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$stage\plugin", "$stage\skills\autoskill", "$stage\blood-rewrite\schema" | Out-Null
           Copy-Item cordis.patch.yml "$stage\cordis.patch.yml"
           Copy-Item plugin/index.mts "$stage\plugin\index.mts"
           Copy-Item plugin/client.js "$stage\plugin\client.js"
           Copy-Item "$env:RUNNER_TEMP\autoskill-blood.exe" "$stage\skills\autoskill\autoskill-blood.exe"
-          Copy-Item blood-rewrite/scripts/sqlite_bridge.py "$stage\blood-rewrite\scripts\sqlite_bridge.py"
           Copy-Item blood-rewrite/schema/database-schema.sql "$stage\blood-rewrite\schema\database-schema.sql"
           Get-ChildItem -Path skills/autoskill -Recurse -File | Where-Object {
             $_.FullName -notmatch "\\(node_modules|\.git|__pycache__|examples)\\" -and $_.Extension -notin @(".mts", ".pyc")
@@ -110,6 +125,7 @@ jobs:
             New-Item -ItemType Directory -Force -Path (Split-Path $dest -Parent) | Out-Null
             Copy-Item $_.FullName $dest -Force
           }
+          & ./blood-rewrite/scripts/verify-windows.ps1 -SkillDir "$stage\skills\autoskill"
           Compress-Archive -Path "$stage\*" -DestinationPath "$env:RUNNER_TEMP\autoskill-blood-windows-x64-bundle.zip" -Force
 
       - name: Upload Windows x64 bundle artifact

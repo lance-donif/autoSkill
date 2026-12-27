@@ -32,7 +32,7 @@ case "$MODE" in
     "$BLOOD_BIN" --version
     ;;
   test)
-    "$BLOOD_BIN" test --engine vm "$@"
+    "$BLOOD_BIN" test "$@"
     ;;
   native)
     "$BLOOD_BIN" test --engine native "$@"
@@ -40,7 +40,7 @@ case "$MODE" in
   build)
     OUT="${1:-/tmp/autoskill-blood}"
     shift || true
-    "$BLOOD_BIN" build crates/autoskill_bin/main.blood --release -o "$OUT" "$@"
+    "$BLOOD_BIN" build autoskill_bin.main --release -o "$OUT" "$@"
     ;;
   check)
     "$BLOOD_BIN" check "$@"
@@ -51,8 +51,8 @@ case "$MODE" in
   gate)
     "$BLOOD_BIN" check "$@"
     "$BLOOD_BIN" lint "$@"
-    "$BLOOD_BIN" test --engine vm "$@"
-    "$BLOOD_BIN" test --engine native "$@"
+    "$BLOOD_BIN" test "$@"
+    "$BLOOD_BIN" test --engine vm --seeds 0:50 -k "pbt:"
     ;;
   *)
     echo "usage: $0 {version|test|native|build|check|lint|gate} [args...]" >&2

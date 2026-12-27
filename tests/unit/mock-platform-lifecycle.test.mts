@@ -7,7 +7,6 @@ import { chrome } from '../../skills/autoskill/app/autoskill/browser-config.mts'
 import * as builder from '../../skills/autoskill/app/autoskill/builder.mts';
 import * as db from '../../skills/autoskill/app/autoskill/database.mts';
 import { queueFlow } from '../../skills/autoskill/app/autoskill/flow.mts';
-import * as jevExplore from '../../skills/autoskill/app/autoskill/jev-explore.mts';
 import * as paths from '../../skills/autoskill/app/autoskill/paths.mts';
 import * as platformAccounts from '../../skills/autoskill/app/autoskill/platform-accounts.mts';
 import * as projects from '../../skills/autoskill/app/autoskill/projects.mts';
@@ -713,7 +712,7 @@ void describe('Layer 1 Unit & Live Playwright R1-R12 — Model-Free Full-Chain L
   });
 
   void test(
-    'R1-R7: 3-env 4-role mock_* account pool, Cordis/MockJev black-box agents (A01/A04/A07/A08/A10), live Chromium cold-start & replay, and concurrent env/account switch',
+    'R1-R7: 3-env 4-role mock_* account pool, Cordis black-box agents (A01/A04/A07/A08/A10), live Chromium cold-start & replay, and concurrent env/account switch',
     { skip: !HAS_CHROMIUM && '需安装 Chromium' },
     async () => {
       // R1: Initialize 3 projects, 3 environments (dev/test/staging), and 4 role mock_* accounts
@@ -733,32 +732,6 @@ void describe('Layer 1 Unit & Live Playwright R1-R12 — Model-Free Full-Chain L
         projects.createProject('异步流式验收项目', aiSys.origin, '智能助手', AI_PROJ, aiRoot);
       });
       seedThreeEnvsAndFourRoles(aiRoot, AI_PROJ, aiSys, 'plat-aichat');
-
-      // R2-R3: Verify Mock Jev local HTTP disambiguation + drive black-box Agents A01, A04, A07, A10
-      let jevClicked = '';
-      const jevOutcome = await jevExplore.explore({
-        goal: '查看 ORD002 订单详情',
-        cfg: { url: jevServer.url, key: jevServer.key, model: jevServer.model, auto: true },
-        exec: async (cmd) => {
-          await Promise.resolve();
-          if (cmd[0] === 'snapshot') {
-            return {
-              ok: true,
-              data: {
-                origin: `${ecomSys.origin}/app`,
-                snapshot: jevClicked
-                  ? '- heading "详情 [ORD002]" [ref=e50]'
-                  : '- row "ORD001 待支付":\n  - button "查看详情" [ref=e11]\n- row "ORD002 已支付":\n  - button "查看详情" [ref=e22]',
-              },
-            };
-          }
-          if (cmd[0] === 'click') jevClicked = cmd[1] ?? '';
-          return { ok: true, data: {} };
-        },
-      });
-      assert.equal(jevOutcome.status, 'done');
-      assert.equal(jevClicked, '@e22');
-      assert.ok(jevServer.requests.length >= 1);
 
       // A04 pre-snapshot guessing guard on Cordis simulator (zero draft pollution)
       const a04BareGuess = await managedSim.callTool('autoskill_browser', { args: ['click', 'e12'] });

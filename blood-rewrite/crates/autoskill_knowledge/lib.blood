@@ -33,10 +33,10 @@ fn redact_placeholder(s: str, open: str, close: str) -> str {
     let rest = s.clone()
     let guard: u64 = 0
     while (guard < 256) {
-        let start = rest.find(open) catch { _ => { out.push(rest); return out } }
+        let start = rest.find(open) catch { NotFound => { out.push(rest); return out } }
         out.push(rest[0..start])
         let after_open = rest[start..rest.len()]
-        let end = after_open.find(close) catch { _ => { out.push(after_open); return out } }
+        let end = after_open.find(close) catch { NotFound => { out.push(after_open); return out } }
         out.push("[REDACTED]")
         let next_pos = start + end + close.len()
         rest = rest[next_pos..rest.len()].clone()

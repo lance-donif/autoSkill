@@ -275,24 +275,24 @@ test "locator priority order" {
 }
 
 test "action validation accepts valid and rejects bad inputs" {
-    assert (validate_action(.Goto, false, "https://example.com", 0) catch { _ => false })
-    assert (validate_action(.Fill, true, "alice", 0) catch { _ => false })
+    assert (validate_action(.Goto, false, "https://example.com", 0)?)
+    assert (validate_action(.Fill, true, "alice", 0)?)
     let miss_target = false
-    let _ = validate_action(.Click, false, "", 0) catch { IrError.MissingTarget => { miss_target = true; false }, _ => false }
+    let _ = validate_action(.Click, false, "", 0) catch { IrError.MissingTarget => { miss_target = true; false }, _ => ? }
     assert miss_target
     let sensitive = false
-    let _ = validate_action(.Upload, true, "~/.ssh/id_rsa", 0) catch { IrError.SensitiveUploadBlocked => { sensitive = true; false }, _ => false }
+    let _ = validate_action(.Upload, true, "~/.ssh/id_rsa", 0) catch { IrError.SensitiveUploadBlocked => { sensitive = true; false }, _ => ? }
     assert sensitive
     let bad_quiet = false
-    let _ = validate_action(.WaitAiIdle, false, "", 50) catch { IrError.InvalidQuietMs => { bad_quiet = true; false }, _ => false }
+    let _ = validate_action(.WaitAiIdle, false, "", 50) catch { IrError.InvalidQuietMs => { bad_quiet = true; false }, _ => ? }
     assert bad_quiet
 }
 
 test "anchored xpath must start with dot" {
-    let ok = validate_locator(Locator { kind: .Xpath, value: ".//input", xpath_anchor: "#form" }) catch { _ => false }
+    let ok = validate_locator(Locator { kind: .Xpath, value: ".//input", xpath_anchor: "#form" })?
     assert ok
     let bad = false
-    let _ = validate_locator(Locator { kind: .Xpath, value: "//input", xpath_anchor: "#form" }) catch { IrError.InvalidAnchoredXpath => { bad = true; false }, _ => false }
+    let _ = validate_locator(Locator { kind: .Xpath, value: "//input", xpath_anchor: "#form" }) catch { IrError.InvalidAnchoredXpath => { bad = true; false }, _ => ? }
     assert bad
 }
 
@@ -300,6 +300,6 @@ test "count assertion requires target" {
     assert assertion_needs_target(.Count)
     assert !assertion_needs_target(.UrlContains)
     let miss = false
-    let _ = validate_assertion(.Count, false, "1") catch { IrError.MissingTarget => { miss = true; false }, _ => false }
+    let _ = validate_assertion(.Count, false, "1") catch { IrError.MissingTarget => { miss = true; false }, _ => ? }
     assert miss
 }

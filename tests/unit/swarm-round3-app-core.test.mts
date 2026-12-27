@@ -15,9 +15,7 @@ import * as caseSubmissionRuntime from '../../skills/autoskill/app/autoskill/cas
 import * as dataStore from '../../skills/autoskill/app/autoskill/data-store.mts';
 import * as database from '../../skills/autoskill/app/autoskill/database.mts';
 import * as deletion from '../../skills/autoskill/app/autoskill/deletion.mts';
-import * as dynamicWorkflow from '../../skills/autoskill/app/autoskill/dynamic-workflow.mts';
-import * as executionInputs from '../../skills/autoskill/app/autoskill/execution-inputs.mts';
-import * as executionRequests from '../../skills/autoskill/app/autoskill/execution-requests.mts';
+import * as dynamicWorkflow from '../../scripts/dynamic-workflow.mts';
 import * as failureArchive from '../../skills/autoskill/app/autoskill/failure-archive.mts';
 import * as loadReport from '../../skills/autoskill/app/autoskill/load-report.mts';
 import * as loadTesting from '../../skills/autoskill/app/autoskill/load-testing.mts';
@@ -381,44 +379,6 @@ describe('Swarm Round 3 app-core regressions', () => {
     } finally {
       await server.close();
     }
-  });
-
-  it('execution-requests guards orphan cleanup deletes when a worker already claimed the run', async () => {
-    await withTempWorkspace(async (root) => {
-      const proj = projects.create('execreq-proj', 'http://127.0.0.1:3000', '', null, root);
-      const pid = String(proj.id);
-      database.init(root);
-      const reqPayload = { family: 'replay', project_id: pid, trigger: 'manual', engine: 'playwright' };
-      const reqHash = executionInputs.contentHash(reqPayload);
-
-      // Simulate idempotency race where another request won receipt creation AND worker already claimed run-raced.
-      const racedRunner = {
-        async prepare() {
-          return { id: 'run-raced' };
-        },
-        enqueue(prepared: { id: string }) {
-          insertRunRow(root, { id: prepared.id, projectId: pid, status: 'Running', claimToken: 'worker-tok' });
-          database.withConnection((conn) => {
-            conn.prepare(
-              `INSERT INTO execution_requests (id, scope, idempotency_key, payload_hash, payload, run_id, created_at)
-               VALUES ('er-winner', 'scope-a', 'key-1', ?, ?, 'run-winner', '2026-01-01T00:00:00.000Z')`,
-            ).run(reqHash, JSON.stringify(reqPayload));
-          }, { root });
-        },
-      };
-      // Insert winner run so view() resolves it.
-      insertRunRow(root, { id: 'run-winner', projectId: pid, status: 'Queued' });
-
-      await assert.rejects(
-        () => executionRequests.start('scope-a', 'key-1', reqPayload, { runner: racedRunner, root }),
-        /idempotency|已用于不同/i,
-      );
-      // Verify raced run row was NOT deleted, instead marked cancel=1, delete_requested=1.
-      const racedRow = database.one('SELECT id, status, cancel, delete_requested FROM runs WHERE id = ?', ['run-raced'], root) as Record<string, unknown> | null;
-      assert.ok(racedRow);
-      assert.equal(Number(racedRow.cancel), 1);
-      assert.equal(Number(racedRow.delete_requested), 1);
-    });
   });
 
   it('dynamic-workflow isolates AbortSignal per parallel task via AsyncLocalStorage', async () => {

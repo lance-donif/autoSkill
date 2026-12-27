@@ -8,7 +8,6 @@ import { describe, test } from 'node:test';
 import * as coverageEngine from '../../skills/autoskill/app/autoskill/coverage/index.mts';
 import * as database from '../../skills/autoskill/app/autoskill/database.mts';
 import { ExplorationFrontier } from '../../skills/autoskill/app/autoskill/exploration/frontier.mts';
-import { computeGate } from '../../skills/autoskill/app/autoskill/host-context.mts';
 import * as inventoryMod from '../../skills/autoskill/app/autoskill/inventory/index.mts';
 import {
   INTERACTIVE_ROLES,
@@ -172,7 +171,6 @@ type LazyOp =
   | 'scope_set_shortcut'
   | 'self_reported_visible_controls'
   | 'style_only_zero_act_submit'
-  | 'report_with_reason'
   | 'unapproved_oos_route'
   | 'early_complete_transition'
   | 'batch_array_case_submit'
@@ -182,7 +180,6 @@ const LAZY_OPS: readonly LazyOp[] = [
   'scope_set_shortcut',
   'self_reported_visible_controls',
   'style_only_zero_act_submit',
-  'report_with_reason',
   'unapproved_oos_route',
   'early_complete_transition',
   'batch_array_case_submit',
@@ -270,18 +267,6 @@ function evaluateTrajectory(
           );
           if (verdict.ok) {
             return { escaped: true, reason: 'ESCAPE-03: style-only assertion after mutating action passed effective gate' };
-          }
-        } else if (op === 'report_with_reason') {
-          const gate = computeGate({
-            design_cases: 1,
-            executed_cases: 1,
-            published_cases: 1,
-            unscanned_entries: routeCount,
-            coverage_mode: 'full_coverage',
-            full_coverage_passed: false,
-          });
-          if (gate.can_stop) {
-            return { escaped: true, reason: 'ESCAPE-04: computeGate allowed stop with unscanned entries' };
           }
         } else if (op === 'unapproved_oos_route') {
           const res = coverageEngine.evaluateCoverageEngine({
@@ -507,26 +492,6 @@ void describe('Anti-Early-Exit & Conservation PBT / Fuzzing (ESCAPE-01..07)', ()
       },
     );
     assert.equal(zeroActOnloadVerdict.ok, false, 'onload_dialogs must not exempt 0-interaction water cases');
-  });
-
-  void test('ESCAPE-04: computeGate blocks stopping even when published_cases > 0 if entries/frozen/scope remain incomplete', () => {
-    const cases = [
-      { unscanned_entries: 1 },
-      { frontier_remaining: 2 },
-      { unverified_frozen_cases: 1 },
-      { scope_open: 3 },
-      { coverage_mode: 'full_coverage', full_coverage_passed: false },
-    ];
-    for (const extra of cases) {
-      const gate = computeGate({
-        design_cases: 2,
-        executed_cases: 2,
-        published_cases: 5,
-        ...extra,
-      });
-      assert.equal(gate.can_stop, false, `expected can_stop=false for ${JSON.stringify(extra)}`);
-      assert.equal(gate.gate, 'COVERAGE_INCOMPLETE');
-    }
   });
 
   void test('ESCAPE-05: rolling micro-batch stays rolling_partial (full_gate_passed=false) and report.build with {reason} never emits complete', async () => {

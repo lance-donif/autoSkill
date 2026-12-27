@@ -31,9 +31,9 @@ pub fn emit_e2e_py(url: str) -> str {
 }
 
 pub fn emit_mjs_case(url: str) -> str {
-    let goto_ok = autoskill_replay_ir.validate_action(.Goto, false, url, 0) catch { _ => false }
+    let goto_ok = autoskill_replay_ir.validate_action(.Goto, false, url, 0) ?? false
     let save_loc = autoskill_replay_ir.Locator { kind: .TestId, value: "save-btn", xpath_anchor: "" }
-    let loc_ok = autoskill_replay_ir.validate_locator(save_loc) catch { _ => false }
+    let loc_ok = autoskill_replay_ir.validate_locator(save_loc) ?? false
     if (!goto_ok || !loc_ok) {
         return ""
     }
@@ -64,7 +64,7 @@ fn parse_phase(raw: str) -> Option<autoskill_lifecycle.Phase> {
 }
 
 pub fn help_text() -> str {
-    "autoskill-blood commands: version | serve [port] [max_reqs] [data_dir] | run-pw <cmd> [args...] | doctor | scrub | validate | lock-key | xlsx-cell | evidence | grade | gate | emit-mjs | emit-e2e-py | preserve-reason | ipc-encode | dom-classify | gateway-check | secret-check | sec-audit | lifecycle-check <from> <to> | help\n"
+    "autoskill-blood commands: version | serve [port] [max_reqs] [data_dir] | context <project_id> [data_dir] | run-pw <cmd> [args...] | doctor | scrub | validate | lock-key | xlsx-cell | evidence | grade | gate | emit-mjs | emit-e2e-py | preserve-reason | ipc-encode | dom-classify | gateway-check | secret-check | sec-audit | lifecycle-check <from> <to> | help\n"
 }
 
 fn grade_name(g: autoskill_stability.StabilityGrade) -> str {
@@ -79,174 +79,213 @@ fn grade_name(g: autoskill_stability.StabilityGrade) -> str {
     }
 }
 
+priv fn data_directory(args: Vec<str>, index: u64) -> str needs { std.sys.Env } {
+    if args.get_view(index) is .Some(dir) && dir.trim_view() != "" { return dir.to_owned() }
+    if std.sys.Env.var_non_empty("AUTOSKILL_DATA_DIR") is .Some(dir) { return dir.clone() }
+    std.path.join(std.sys.temp_dir(), "autoskill-blood-data")
+}
+
+priv fn browser_installed() -> bool needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var_non_empty("AUTOSKILL_BROWSER_PATH") is .Some(path) {
+        return std.sys.Fs.exists(path) ?? false
+    }
+    for name in ["chromium", "google-chrome", "chrome", "msedge"] {
+        if std.sys.which(name, .BinaryOnly) is .Some(_) { return true }
+    }
+    if std.os.target() is .Windows {
+        for var_name in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            if std.sys.Env.var_non_empty(var_name) is .Some(base) {
+                for rel in [r"Google\Chrome\Application\chrome.exe", r"Microsoft\Edge\Application\msedge.exe"] {
+                    if (std.sys.Fs.exists(std.path.join(base, rel)) ?? false) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn writable_directory(dir: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dir) ?? return false
+    let probe = std.test.TempDir.new_in(dir, "autoskill-probe") ?? return false
+    std.test.TempDir.close(move probe) ?? return false
+    true
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         if (args.len() == 0) {
-            let _ = std.sys.Stdio.write_out(banner()) catch { _ => () }
+            std.sys.Stdio.write_out(banner()) catch { std.sys.IoError { .. } => return 1 }
             return 0
         }
         let verb = args[0].clone()
         if (verb == "version" || verb == "--version") {
-            let _ = std.sys.Stdio.write_out(banner()) catch { _ => () }
+            std.sys.Stdio.write_out(banner()) catch { std.sys.IoError { .. } => return 1 }
             return 0
         }
         if (verb == "serve") {
             let port_u64: u64 = if (args.len() >= 2) {
-                std.num.parse_u64(args[1]) catch { _ => 8787 }
+                std.num.parse_u64(args[1]) ?? 8787
             } else {
                 8787
             }
             let max_reqs: u64 = if (args.len() >= 3) {
-                std.num.parse_u64(args[2]) catch { _ => 0 }
+                std.num.parse_u64(args[2]) ?? 0
             } else {
                 0
             }
-            let data_dir = if (args.len() >= 4) {
-                args[3].clone()
-            } else {
-                "/tmp/autoskill-blood-data"
-            }
+            let data_dir = data_directory(args, 3)
             let port = if (port_u64 > 65535) { 8787u16 } else { port_u64.to_u16() }
             return autoskill_server.serve_loopback(port, max_reqs, data_dir)
         }
-        if (verb == "doctor") {
-            let has_chr = std.sys.Fs.exists("/usr/bin/chromium") catch { _ => false }
-            let has_gc = std.sys.Fs.exists("/usr/bin/google-chrome") catch { _ => false }
-            let has_browser = has_chr || has_gc
-            let db_ok = std.sys.Fs.exists("/tmp") catch { _ => false }
+        if verb == "context" {
+            if args.len() < 2 || args.len() > 3 || args[1].trim_view() == "" {
+                std.sys.Stdio.write_out("usage: autoskill-blood context <project_id> [data_dir]\n") catch { std.sys.IoError { .. } => return 1 }
+                return 2
+            }
+            let state = autoskill_server.load_state_bsqlite(data_directory(args, 2))
+            let .Some(body) = autoskill_server.read_context(state, args[1]) else {
+                std.sys.Stdio.write_out("{\"error\":\"project_not_found\"}\n") catch { std.sys.IoError { .. } => return 1 }
+                return 3
+            }
+            std.sys.Stdio.write_out("$body\n") catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        if verb == "doctor" {
+            let has_browser = browser_installed()
+            let db_ok = writable_directory(data_directory(args, 1))
             let code = autoskill_cli.doctor_exit_code(autoskill_cli.DoctorCheck {
                 has_browser: has_browser
                 db_writable: db_ok
                 ipc_ready: true
                 orphan_count: 0
             })
-            let _ = std.sys.Stdio.write_out("doctor: has_browser=$has_browser db_writable=$db_ok exit=$code\n") catch { _ => () }
+            std.sys.Stdio.write_out("doctor: has_browser=$has_browser db_writable=$db_ok exit=$code\n") catch { std.sys.IoError { .. } => return 1 }
             return code
         }
         if (verb == "scrub") {
             if (args.len() < 2) {
-                let _ = std.sys.Stdio.write_out("usage: autoskill-blood scrub <text>\n") catch { _ => () }
+                std.sys.Stdio.write_out("usage: autoskill-blood scrub <text>\n") catch { std.sys.IoError { .. } => return 1 }
                 return 2
             }
             let cleaned = autoskill_knowledge.scrub_text(args[1], 600)
-            let _ = std.sys.Stdio.write_out("$cleaned\n") catch { _ => () }
+            std.sys.Stdio.write_out("$cleaned\n") catch { std.sys.IoError { .. } => return 1 }
             return 0
         }
         if (verb == "validate") {
             if (args.len() < 2) {
-                let _ = std.sys.Stdio.write_out("usage: autoskill-blood validate <session_id>\n") catch { _ => () }
+                std.sys.Stdio.write_out("usage: autoskill-blood validate <session_id>\n") catch { std.sys.IoError { .. } => return 1 }
                 return 2
             }
             let ok = autoskill_core.is_valid_session_id(args[1])
-            let _ = std.sys.Stdio.write_out("valid=$ok\n") catch { _ => () }
+            std.sys.Stdio.write_out("valid=$ok\n") catch { std.sys.IoError { .. } => return 1 }
             return if (ok) { 0 } else { 1 }
         }
         if (verb == "lock-key") {
             if (args.len() < 3) {
-                let _ = std.sys.Stdio.write_out("usage: autoskill-blood lock-key <scope> <key>\n") catch { _ => () }
+                std.sys.Stdio.write_out("usage: autoskill-blood lock-key <scope> <key>\n") catch { std.sys.IoError { .. } => return 1 }
                 return 2
             }
-            let k = autoskill_locks.canonical_lock_key(args[1], args[2]) catch { _ => "" }
+            let k = autoskill_locks.canonical_lock_key(args[1], args[2]) ?? ""
             if (k == "") {
                 return 1
             }
-            let _ = std.sys.Stdio.write_out("$k\n") catch { _ => () }
+            std.sys.Stdio.write_out("$k\n") catch { std.sys.IoError { .. } => return 1 }
             return 0
         }
         if (verb == "xlsx-cell") {
             if (args.len() < 4) {
-                let _ = std.sys.Stdio.write_out("usage: autoskill-blood xlsx-cell <row> <col> <text>\n") catch { _ => () }
+                std.sys.Stdio.write_out("usage: autoskill-blood xlsx-cell <row> <col> <text>\n") catch { std.sys.IoError { .. } => return 1 }
                 return 2
             }
-            let row = std.num.parse_u64(args[1]) catch { _ => 0 }
-            let col = std.num.parse_u64(args[2]) catch { _ => 0 }
+            let row = std.num.parse_u64(args[1]) ?? 0
+            let col = std.num.parse_u64(args[2]) ?? 0
             let cell = autoskill_xlsx.emit_inline_string_cell(row, col, args[3])
-            let _ = std.sys.Stdio.write_out("$cell\n") catch { _ => () }
+            std.sys.Stdio.write_out("$cell\n") catch { std.sys.IoError { .. } => return 1 }
             return 0
         }
         if (verb == "evidence") {
             if (args.len() < 3) {
-                let _ = std.sys.Stdio.write_out("usage: autoskill-blood evidence <passed> <failed>\n") catch { _ => () }
+                std.sys.Stdio.write_out("usage: autoskill-blood evidence <passed> <failed>\n") catch { std.sys.IoError { .. } => return 1 }
                 return 2
             }
-            let passed = std.num.parse_u64(args[1]) catch { _ => 0 }
-            let failed = std.num.parse_u64(args[2]) catch { _ => 0 }
+            let passed = std.num.parse_u64(args[1]) ?? 0
+            let failed = std.num.parse_u64(args[2]) ?? 0
             let rate = autoskill_evidence.pass_rate_bps(passed, failed)
             let out = match rate { .Some(v) => "$v", .None => "none" }
-            let _ = std.sys.Stdio.write_out("pass_rate_bps=$out\n") catch { _ => () }
+            std.sys.Stdio.write_out("pass_rate_bps=$out\n") catch { std.sys.IoError { .. } => return 1 }
             return 0
         }
         if (verb == "grade") {
             if (args.len() < 6) {
-                let _ = std.sys.Stdio.write_out("usage: autoskill-blood grade <valid:0|1> <passed> <failed> <blocked> <required>\n") catch { _ => () }
+                std.sys.Stdio.write_out("usage: autoskill-blood grade <valid:0|1> <passed> <failed> <blocked> <required>\n") catch { std.sys.IoError { .. } => return 1 }
                 return 2
             }
             let valid = args[1] == "1" || args[1] == "true"
-            let p = std.num.parse_u64(args[2]) catch { _ => 0 }
-            let f = std.num.parse_u64(args[3]) catch { _ => 0 }
-            let b = std.num.parse_u64(args[4]) catch { _ => 0 }
-            let req = std.num.parse_u64(args[5]) catch { _ => 1 }
+            let p = std.num.parse_u64(args[2]) ?? 0
+            let f = std.num.parse_u64(args[3]) ?? 0
+            let b = std.num.parse_u64(args[4]) ?? 0
+            let req = std.num.parse_u64(args[5]) ?? 1
             let g = grade_name(autoskill_stability.evaluate_grade(valid, p, f, b, req))
-            let _ = std.sys.Stdio.write_out("grade=$g\n") catch { _ => () }
+            std.sys.Stdio.write_out("grade=$g\n") catch { std.sys.IoError { .. } => return 1 }
             return 0
         }
         if (verb == "gate") {
             if (args.len() < 4) {
-                let _ = std.sys.Stdio.write_out("usage: autoskill-blood gate <status> <json_checks> <side_effects>\n") catch { _ => () }
+                std.sys.Stdio.write_out("usage: autoskill-blood gate <status> <json_checks> <side_effects>\n") catch { std.sys.IoError { .. } => return 1 }
                 return 2
             }
-            let st = std.num.parse_u64(args[1]) catch { _ => 0 }
-            let jc = std.num.parse_u64(args[2]) catch { _ => 0 }
-            let se = std.num.parse_u64(args[3]) catch { _ => 0 }
+            let st = std.num.parse_u64(args[1]) ?? 0
+            let jc = std.num.parse_u64(args[2]) ?? 0
+            let se = std.num.parse_u64(args[3]) ?? 0
             let ok = autoskill_design_gate.validate_api_oracle(autoskill_design_gate.ApiAssertionSpec {
                 status: st,
                 json_path_checks: jc,
                 side_effect_checks: se,
-            }) catch { _ => false }
-            let _ = std.sys.Stdio.write_out("api_oracle_ok=$ok\n") catch { _ => () }
+            }) ?? false
+            std.sys.Stdio.write_out("api_oracle_ok=$ok\n") catch { std.sys.IoError { .. } => return 1 }
             return if (ok) { 0 } else { 1 }
         }
         if (verb == "emit-mjs") {
             if (args.len() < 3) {
-                let _ = std.sys.Stdio.write_out("usage: autoskill-blood emit-mjs <url> <out_path>\n") catch { _ => () }
+                std.sys.Stdio.write_out("usage: autoskill-blood emit-mjs <url> <out_path>\n") catch { std.sys.IoError { .. } => return 1 }
                 return 2
             }
             let code = emit_mjs_case(args[1])
             let ok = true
-            std.sys.write_text(args[2], code) catch { _ => { ok = false } }
+            std.sys.write_text(args[2], code) catch { std.sys.IoError { .. } => { ok = false } }
             if (!ok) {
                 return 4
             }
-            let _ = std.sys.Stdio.write_out("ok: wrote ${args[2]}\n") catch { _ => () }
+            std.sys.Stdio.write_out("ok: wrote ${args[2]}\n") catch { std.sys.IoError { .. } => return 1 }
             return 0
         }
         if (verb == "emit-e2e-py") {
             if (args.len() < 3) {
-                let _ = std.sys.Stdio.write_out("usage: autoskill-blood emit-e2e-py <url> <out_path>\n") catch { _ => () }
+                std.sys.Stdio.write_out("usage: autoskill-blood emit-e2e-py <url> <out_path>\n") catch { std.sys.IoError { .. } => return 1 }
                 return 2
             }
             let script = emit_e2e_py(args[1])
             let ok = true
-            std.sys.write_text(args[2], script) catch { _ => { ok = false } }
+            std.sys.write_text(args[2], script) catch { std.sys.IoError { .. } => { ok = false } }
             if (!ok) {
                 return 4
             }
-            let _ = std.sys.Stdio.write_out("ok: wrote ${args[2]}\n") catch { _ => () }
+            std.sys.Stdio.write_out("ok: wrote ${args[2]}\n") catch { std.sys.IoError { .. } => return 1 }
             return 0
         }
         if (verb == "preserve-reason") {
             if (args.len() < 2) { return 2 }
             let kept = autoskill_failure.preserve_reason(args[1], 2048)
-            let _ = std.sys.Stdio.write_out("$kept\n") catch { _ => () }
+            std.sys.Stdio.write_out("$kept\n") catch { std.sys.IoError { .. } => return 1 }
             return 0
         }
         if (verb == "ipc-encode") {
             if (args.len() < 4) { return 2 }
-            let req_id = std.num.parse_u64(args[1]) catch { _ => 0 }
-            let wire = autoskill_ipc.encode_frame(autoskill_ipc.IpcFrame { request_id: req_id, auth_token: args[2].clone(), payload: args[3].clone() }, 65536) catch { _ => "" }
+            let req_id = std.num.parse_u64(args[1]) ?? 0
+            let wire = autoskill_ipc.encode_frame(autoskill_ipc.IpcFrame { request_id: req_id, auth_token: args[2].clone(), payload: args[3].clone() }, 65536) ?? ""
             if (wire == "") { return 1 }
-            let _ = std.sys.Stdio.write_out(wire) catch { _ => () }
+            std.sys.Stdio.write_out(wire) catch { std.sys.IoError { .. } => return 1 }
             return 0
         }
         if (verb == "dom-classify") {
@@ -254,48 +293,48 @@ pub fn main() -> u8 {
             let cls = if (args.len() >= 3) { args[2].clone() } else { "" }
             let src = autoskill_dom_contract.classify_node(autoskill_dom_contract.CandidateNode { tag: args[1].clone(), role: "", class_name: cls, has_aria: false, visible: true })
             let label = match src { .Some(.AxTree) => "axtree", .Some(.LegacyDomFallback) => "legacy_dom_fallback", .None => "none" }
-            let _ = std.sys.Stdio.write_out("source=$label\n") catch { _ => () }
+            std.sys.Stdio.write_out("source=$label\n") catch { std.sys.IoError { .. } => return 1 }
             return 0
         }
         if (verb == "gateway-check") {
             if (args.len() < 2) { return 2 }
             let flag = if (args.len() >= 3) { args[2].clone() } else { "" }
             let insecure = args.len() >= 4 && (args[3] == "1" || args[3] == "true")
-            let ok = autoskill_tool_gateway.validate_raw_command(args[1], flag, insecure) catch { _ => false }
-            let _ = std.sys.Stdio.write_out("gateway_ok=$ok\n") catch { _ => () }
+            let ok = autoskill_tool_gateway.validate_raw_command(args[1], flag, insecure) ?? false
+            std.sys.Stdio.write_out("gateway_ok=$ok\n") catch { std.sys.IoError { .. } => return 1 }
             return if (ok) { 0 } else { 1 }
         }
         if (verb == "secret-check") {
             if (args.len() < 2) { return 2 }
             let ok = autoskill_secrets.is_valid_name(args[1])
-            let _ = std.sys.Stdio.write_out("valid_secret_name=$ok\n") catch { _ => () }
+            std.sys.Stdio.write_out("valid_secret_name=$ok\n") catch { std.sys.IoError { .. } => return 1 }
             return if (ok) { 0 } else { 1 }
         }
         if (verb == "sec-audit") {
             let text = if (args.len() >= 2) { args[1].clone() } else { "" }
-            let kb_ok = autoskill_security_suite.check_kb_safe_for_prompt(text) catch { _ => false }
-            let tri_ok = !(autoskill_security_suite.verify_trifecta_separated(true, true, true) catch { _ => false })
-            let auth_ok = !(autoskill_security_suite.check_host_auth(false, true) catch { _ => false })
+            let kb_ok = autoskill_security_suite.check_kb_safe_for_prompt(text) ?? false
+            let tri_ok = !(autoskill_security_suite.verify_trifecta_separated(true, true, true) ?? false)
+            let auth_ok = !(autoskill_security_suite.check_host_auth(false, true) ?? false)
             let ok = kb_ok && tri_ok && auth_ok
-            let _ = std.sys.Stdio.write_out("sec-audit: kb_ok=$kb_ok tri_isolated=$tri_ok spoof_rejected=$auth_ok\n") catch { _ => () }
+            std.sys.Stdio.write_out("sec-audit: kb_ok=$kb_ok tri_isolated=$tri_ok spoof_rejected=$auth_ok\n") catch { std.sys.IoError { .. } => return 1 }
             return if (ok) { 0 } else { 1 }
         }
         if (verb == "run-pw") {
             if (args.len() < 2) {
-                let _ = std.sys.Stdio.write_out("usage: autoskill-blood run-pw <subcommand> [args...]\n") catch { _ => () }
+                std.sys.Stdio.write_out("usage: autoskill-blood run-pw <subcommand> [args...]\n") catch { std.sys.IoError { .. } => return 1 }
                 return 2
             }
             let pw_cmd = args[1].clone()
-            let cmd_ok = autoskill_tool_gateway.validate_raw_command(pw_cmd, "", false) catch { _ => false }
+            let cmd_ok = autoskill_tool_gateway.validate_raw_command(pw_cmd, "", false) ?? false
             if (!cmd_ok) {
-                let _ = std.sys.Stdio.write_out("error: denied playwright command: $pw_cmd\n") catch { _ => () }
+                std.sys.Stdio.write_out("error: denied playwright command: $pw_cmd\n") catch { std.sys.IoError { .. } => return 1 }
                 return 3
             }
             let i: u64 = 2
             while (i < args.len()) {
-                let arg_ok = autoskill_tool_gateway.validate_raw_command(pw_cmd, args[i], false) catch { _ => false }
+                let arg_ok = autoskill_tool_gateway.validate_raw_command(pw_cmd, args[i], false) ?? false
                 if (!arg_ok) {
-                    let _ = std.sys.Stdio.write_out("error: denied playwright flag: ${args[i]}\n") catch { _ => () }
+                    std.sys.Stdio.write_out("error: denied playwright flag: ${args[i]}\n") catch { std.sys.IoError { .. } => return 1 }
                     return 3
                 }
                 i += 1
@@ -311,15 +350,15 @@ pub fn main() -> u8 {
             c.timeout_ns = 30000000000
             let out = std.sys.Process.run_status(c) catch {
                 _ => {
-                    let _ = std.sys.Stdio.write_out("error: failed to spawn $bin\n") catch { _ => () }
+                    std.sys.Stdio.write_out("error: failed to spawn $bin\n") catch { std.sys.IoError { .. } => return 1 }
                     return 5
                 }
             }
             if (out.stdout != "") {
-                let _ = std.sys.Stdio.write_out(out.stdout) catch { _ => () }
+                std.sys.Stdio.write_out(out.stdout) catch { std.sys.IoError { .. } => return 1 }
             }
             if (out.stderr != "") {
-                let _ = std.sys.Stdio.write_err_bytes(out.stderr) catch { _ => () }
+                std.sys.Stdio.write_err_bytes(out.stderr) catch { std.sys.IoError { .. } => return 1 }
             }
             if (out.timed_out) {
                 return 124
@@ -332,7 +371,7 @@ pub fn main() -> u8 {
         }
         if (verb == "lifecycle-check") {
             if (args.len() < 3) {
-                let _ = std.sys.Stdio.write_out("usage: autoskill-blood lifecycle-check <from_phase> <to_phase>\n") catch { _ => () }
+                std.sys.Stdio.write_out("usage: autoskill-blood lifecycle-check <from_phase> <to_phase>\n") catch { std.sys.IoError { .. } => return 1 }
                 return 2
             }
             let from_opt = parse_phase(args[1])
@@ -340,20 +379,20 @@ pub fn main() -> u8 {
             match (from_opt, to_opt) {
                 (.Some(fp), .Some(tp)) => {
                     let ok = autoskill_lifecycle.can_transition(fp, tp)
-                    let _ = std.sys.Stdio.write_out("allowed=$ok\n") catch { _ => () }
+                    std.sys.Stdio.write_out("allowed=$ok\n") catch { std.sys.IoError { .. } => return 1 }
                     return if (ok) { 0 } else { 1 }
                 }
                 _ => {
-                    let _ = std.sys.Stdio.write_out("error: unknown phase\n") catch { _ => () }
+                    std.sys.Stdio.write_out("error: unknown phase\n") catch { std.sys.IoError { .. } => return 1 }
                     return 2
                 }
             }
         }
         if (verb == "help" || verb == "--help") {
-            let _ = std.sys.Stdio.write_out(help_text()) catch { _ => () }
+            std.sys.Stdio.write_out(help_text()) catch { std.sys.IoError { .. } => return 1 }
             return 0
         }
-        let _ = std.sys.Stdio.write_out("unknown command: $verb\n") catch { _ => () }
+        std.sys.Stdio.write_out("unknown command: $verb\n") catch { std.sys.IoError { .. } => return 1 }
         2
     }
 }
@@ -380,6 +419,7 @@ test "R55 lifecycle-check parser and full help listing" {
     assert h.contains("gateway-check")
     assert h.contains("dom-classify")
     assert h.contains("preserve-reason")
+    assert h.contains("context <project_id>")
     assert h.contains("ipc-encode")
     let f = parse_phase("INITIALIZED")
     let t = parse_phase("DISCOVERING")
@@ -391,5 +431,14 @@ test "R55 lifecycle-check parser and full help listing" {
     match (f, bad) {
         (.Some(fp), .Some(tp)) => assert !autoskill_lifecycle.can_transition(fp, tp)
         _ => assert false
+    }
+}
+
+test "R60 data directory preserves verbatim paths and host defaults" {
+    provide { std.sys.Env.Empty } {
+        for path in [r"C:\Data Dir\集成", r"\\server\share\test", r"\\?\UNC\server\share\test"] {
+            assert data_directory(["context", "p", path.clone()], 2) == path
+        }
+        assert data_directory(["serve"], 3) == std.path.join(std.sys.temp_dir(), "autoskill-blood-data")
     }
 }

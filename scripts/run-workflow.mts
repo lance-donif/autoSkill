@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { runWorkflow, type WorkflowContext } from '../skills/autoskill/app/autoskill/dynamic-workflow.mts';
+import { runWorkflow, type WorkflowContext } from './dynamic-workflow.mts';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 

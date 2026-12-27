@@ -5,8 +5,6 @@ import { closeHttpServer, startHttpServer } from '../support/http-harness.mts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import * as hostBindings from '../../skills/autoskill/app/autoskill/host-bindings.mts';
-import * as hostContext from '../../skills/autoskill/app/autoskill/host-context.mts';
 import * as knowledge from '../../skills/autoskill/app/autoskill/knowledge.mts';
 import * as knowledgeSync from '../../skills/autoskill/app/autoskill/knowledge-sync.mts';
 import * as paths from '../../skills/autoskill/app/autoskill/paths.mts';
@@ -307,47 +305,6 @@ void describe('Closed-loop knowledge distillation, STAIR retrieval, runtime rule
 
     const regHints = knowledge.queryRegressionHints(mainProjectId, { case_id: 'TC-AUTH-1' });
     assert.equal(regHints.length, 1);
-  });
-
-  void it('host-context fixes refs.knowledge route and attaches bounded site_quirks', async () => {
-    const host = 'dsh';
-    const hostSessionId = 'sess-kb-ctx-1';
-    const created = hostBindings.upsert({
-      host,
-      host_session_id: hostSessionId,
-      idempotency_key: 'kb-bind-main',
-      project_id: mainProjectId,
-      task_session_id: 'task-kb-1',
-      label: 'KB Context Test',
-    }, workDir);
-
-    const ctx = await hostContext.read(host, hostSessionId, {
-      bindingId: created.binding.id,
-      root: workDir,
-    });
-    assert.ok('refs' in ctx && 'site_quirks' in ctx);
-    const ctxRefs = ctx.refs as Record<string, unknown>;
-    assert.equal(ctxRefs.knowledge, `/api/projects/${mainProjectId}/knowledge`);
-    assert.ok(typeof ctx.site_quirks === 'string');
-    assert.ok(ctx.site_quirks.length > 0 && ctx.site_quirks.length <= 300);
-
-    // Stub-only project yields site_quirks === null.
-    const stubBinding = hostBindings.upsert({
-      host,
-      host_session_id: 'sess-kb-stub',
-      idempotency_key: 'kb-bind-stub',
-      project_id: stubProjectId,
-      task_session_id: 'task-stub-1',
-      label: 'Stub Context Test',
-    }, workDir);
-    const stubCtx = await hostContext.read(host, 'sess-kb-stub', {
-      bindingId: stubBinding.binding.id,
-      root: workDir,
-    });
-    assert.ok('refs' in stubCtx && 'site_quirks' in stubCtx);
-    const stubCtxRefs = stubCtx.refs as Record<string, unknown>;
-    assert.equal(stubCtxRefs.knowledge, `/api/projects/${stubProjectId}/knowledge`);
-    assert.equal(stubCtx.site_quirks, null);
   });
 
   void it('coverage-routes wires regression hints into regression.prepare and runtime rules into inventory & design.generate', async () => {

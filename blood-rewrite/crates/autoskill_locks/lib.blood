@@ -57,13 +57,13 @@ pub fn next_backoff(attempt: u64, elapsed_ms: u64, timeout_ms: u64) -> BackoffSt
 }
 
 test "canonical_lock_key is injective and rejects empty scope or key" {
-    let k1 = canonical_lock_key("a::b", "c") catch { _ => "" }
-    let k2 = canonical_lock_key("a", "b::c") catch { _ => "" }
+    let k1 = canonical_lock_key("a::b", "c")?
+    let k2 = canonical_lock_key("a", "b::c")?
     assert k1 != k2
     assert k1 == "4:a::b|1:c"
     assert k2 == "1:a|4:b::c"
     let bad = false
-    let _ = canonical_lock_key("", "k") catch { LockError.InvalidScope => { bad = true; "" }, _ => "" }
+    let _ = canonical_lock_key("", "k") catch { LockError.InvalidScope => { bad = true; "" }, _ => ? }
     assert bad
 }
 

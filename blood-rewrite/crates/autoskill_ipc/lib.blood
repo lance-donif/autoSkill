@@ -39,7 +39,7 @@ pub fn is_complete_line(buf: str) -> bool {
 
 test "encode_frame rejects CRLF injection, checks wire max_bytes, and validates token" {
     let f = IpcFrame { request_id: 7, auth_token: "tok-12345678", payload: "{\"op\":\"ping\"}" }
-    let wire = encode_frame(f, 1024) catch { _ => "" }
+    let wire = encode_frame(f, 1024)?
     assert wire == "AS1|7|13|{\"op\":\"ping\"}\n"
     assert is_complete_line(wire)
     assert !is_complete_line("\n")
@@ -48,21 +48,21 @@ test "encode_frame rejects CRLF injection, checks wire max_bytes, and validates 
     let inj = false
     let _ = encode_frame(IpcFrame { request_id: 1, auth_token: "tok-12345678", payload: "ok\nAS1|9|1|x" }, 1024) catch {
         IpcError.InvalidFrameChar => { inj = true; "" }
-        _ => ""
+        _ => ?
     }
     assert inj
 
     let too_big = false
     let _ = encode_frame(IpcFrame { request_id: 1, auth_token: "tok-12345678", payload: "123456" }, 8) catch {
         IpcError.FrameTooLarge => { too_big = true; "" }
-        _ => ""
+        _ => ?
     }
     assert too_big
 
     let no_tok = false
     let _ = encode_frame(IpcFrame { request_id: 1, auth_token: "short", payload: "ok" }, 64) catch {
         IpcError.MissingAuthToken => { no_tok = true; "" }
-        _ => ""
+        _ => ?
     }
     assert no_tok
 }

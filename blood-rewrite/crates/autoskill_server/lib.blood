@@ -1,11 +1,23 @@
 namespace autoskill_server
 
+// Only non-secret account metadata belongs in the project list.
+@derive(std.Json)
+pub struct AccountItem {
+    pub id: str
+    pub label: str = ""
+    pub username: str = ""
+}
+
 @derive(std.Json)
 pub struct EnvItem {
     pub id: str
     pub name: str
     pub base_url: str
     pub is_default: bool = false
+    pub login_required: bool = false
+    pub account_ids: Vec<str> = []
+    pub default_account_id: str = ""
+    pub accounts: Option<Vec<AccountItem>> = .None
 }
 
 @derive(std.Json)
@@ -21,6 +33,8 @@ pub struct ProjectItem {
     pub base_url: str
     pub environments: Vec<EnvItem> = []
     pub active_environment_id: str = ""
+    pub active_account_id: str = ""
+    pub accounts: Vec<AccountItem> = []
     pub lifecycle_phase: str = "Initialized"
     pub design_version: u64 = 0
     pub design_hash: str = ""
@@ -310,89 +324,44 @@ pub fn empty_state() -> PersistedState {
 }
 
 pub fn clone_state(s: PersistedState) -> PersistedState {
-    let encoded = std.json.encode(s)
-    std.json.decode<PersistedState>(encoded) catch { _ => empty_state() }
+    s.clone()
 }
 
 pub fn state_file_path(data_dir: str) -> str {
-    let d = autoskill_core.strip_trailing_slash(data_dir)
-    "$d/state.json"
+    std.path.join(data_dir, "state.json")
 }
 
 pub fn load_state(data_dir: str) -> PersistedState needs { std.sys.Fs } {
     let path = state_file_path(data_dir)
-    let exists = std.sys.Fs.exists(path) catch { _ => false }
+    let exists = std.sys.Fs.exists(path) ?? false
     if (!exists) {
         return empty_state()
     }
-    let raw = std.sys.Fs.read_text(path) catch { _ => "" }
+    let raw = std.sys.Fs.read_text(path) ?? ""
     if (raw.trim() == "") {
         return empty_state()
     }
-    std.json.decode<PersistedState>(raw) catch { _ => empty_state() }
+    std.json.decode<PersistedState>(raw) ?? empty_state()
 }
 
-fn acquire_store_lock(data_dir: str) -> str needs { std.sys.Fs } {
-    let d = autoskill_core.strip_trailing_slash(data_dir)
-    let _ = autoskill_core.is_valid_session_id("store")
-    let _key = autoskill_locks.canonical_lock_key("store", d) catch { _ => "store:default" }
-    let lock_path = "$d/.state.lock"
-    let attempt: u64 = 0
-    let elapsed: u64 = 0
-    while (attempt < 5) {
-        let exists = std.sys.Fs.exists(lock_path) catch { _ => false }
-        if (!exists) {
-            let ok = true
-            std.sys.write_text(lock_path, _key) catch { _ => { ok = false } }
-            if (ok) {
-                return lock_path
-            }
-        }
-        let step = autoskill_locks.next_backoff(attempt, elapsed, 500)
-        if (!step.should_retry) {
-            break
-        }
-        elapsed += step.delay_ms
-        attempt = step.attempt
-    }
-    ""
-}
-
-fn release_store_lock(lock_path: str) needs { std.sys.Fs } {
-    if (lock_path != "") {
-        let _ = std.sys.Fs.remove(lock_path) catch { _ => () }
-    }
-}
-
-pub fn save_state_atomic(data_dir: str, state: PersistedState) -> bool needs { std.sys.Fs } {
-    let d = autoskill_core.strip_trailing_slash(data_dir)
-    let _ = std.sys.Fs.make_dir_all(d) catch { _ => () }
-    let lock_path = acquire_store_lock(d)
-    let final_path = "$d/state.json"
-    let tmp_path = "$d/state.json.tmp"
-    let json = std.json.encode(state)
-    let wrote = true
-    std.sys.write_text(tmp_path, json) catch { _ => { wrote = false } }
-    if (!wrote) {
-        release_store_lock(lock_path)
-        return false
-    }
-    let renamed = true
-    std.sys.Fs.rename(tmp_path, final_path) catch { _ => { renamed = false } }
-    release_store_lock(lock_path)
-    renamed
+priv fn save_state_atomic(data_dir: str, state: PersistedState) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(data_dir) ?? return false
+    let path = state_file_path(data_dir)
+    let .Some(lock) = std.sys.Fs.try_lock_path(path) ?? return false else { return false }
+    defer std.sys.Fs.Lock.release(move lock)
+    std.sys.Fs.write_atomic(path, std.json.encode(state)) ?? return false
+    true
 }
 
 pub fn load_state_bsqlite(data_dir: str) -> PersistedState needs { std.sys.Fs } {
-    let d = autoskill_core.strip_trailing_slash(data_dir)
-    let db_path = "$d/autoskill.db"
-    let exists = std.sys.Fs.exists(db_path) catch { _ => false }
+    let db_path = std.path.join(data_dir, "autoskill.db")
+    let exists = std.sys.Fs.exists(db_path) ?? false
     if (!exists) {
         return load_state(data_dir)
     }
-    let db = bsqlite.Database.open_rw(db_path) catch { _ => { return load_state(data_dir) } }
-    db.exec("CREATE TABLE IF NOT EXISTS autoskill_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)") catch { _ => { db.close(); return load_state(data_dir) } }
-    let rs = db.query("SELECT value FROM autoskill_kv WHERE key = 'state' LIMIT 1") catch { _ => { db.close(); return load_state(data_dir) } }
+    let db = bsqlite.Database.open(db_path) ?? return load_state(data_dir)
+    defer db.close()
+    let rs = db.query("SELECT value FROM autoskill_kv WHERE key = 'state' LIMIT 1") ?? return load_state(data_dir)
     let raw = ""
     if (rs.len() > 0) {
         match rs.cell(0, 0) {
@@ -405,59 +374,21 @@ pub fn load_state_bsqlite(data_dir: str) -> PersistedState needs { std.sys.Fs } 
             .None => ()
         }
     }
-    db.close()
     if (raw.trim() == "") {
         return load_state(data_dir)
     }
-    std.json.decode<PersistedState>(raw) catch { _ => empty_state() }
+    std.json.decode<PersistedState>(raw) ?? empty_state()
 }
 
 pub fn save_state_bsqlite(data_dir: str, state: PersistedState) -> bool needs { std.sys.Fs } {
-    let d = autoskill_core.strip_trailing_slash(data_dir)
-    let _ = std.sys.Fs.make_dir_all(d) catch { _ => () }
-    let lock_path = acquire_store_lock(d)
-    let db_path = "$d/autoskill.db"
-    let json = std.json.encode(state)
-    let db = bsqlite.Database.open_rw(db_path) catch {
-        _ => {
-            release_store_lock(lock_path)
-            return false
-        }
-    }
-    db.exec("CREATE TABLE IF NOT EXISTS autoskill_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)") catch {
-        _ => {
-            db.close()
-            release_store_lock(lock_path)
-            return false
-        }
-    }
-    let params: Vec<bsqlite.OwnedVal> = []
-    params.push(bsqlite.OwnedVal.text(json))
-    db.exec_params("DELETE FROM autoskill_kv WHERE key = 'state'", []) catch {
-        _ => {
-            db.close()
-            release_store_lock(lock_path)
-            return false
-        }
-    }
-    db.exec_params("INSERT INTO autoskill_kv (key, value) VALUES ('state', ?)", params.view_of()) catch {
-        _ => {
-            db.close()
-            release_store_lock(lock_path)
-            return false
-        }
-    }
-    db.close()
-    release_store_lock(lock_path)
+    std.sys.Fs.make_dir_all(data_dir) ?? return false
+    // bsqlite holds the writer lease (LockFileEx on Windows) until close.
+    let db = bsqlite.Database.open_rw(std.path.join(data_dir, "autoskill.db")) ?? return false
+    defer db.close()
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS autoskill_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)") ?? return false
+    let params = [bsqlite.OwnedVal.text(std.json.encode(state))]
+    let _ = db.exec_params("INSERT OR REPLACE INTO autoskill_kv (key, value) VALUES ('state', ?)", params) ?? return false
     true
-}
-
-pub fn load_state_with_bridge(data_dir: str, _unused: str) -> PersistedState needs { std.sys.Fs } {
-    load_state_bsqlite(data_dir)
-}
-
-pub fn save_state_with_bridge(data_dir: str, _unused: str, state: PersistedState) -> bool needs { std.sys.Fs } {
-    save_state_bsqlite(data_dir, state)
 }
 
 pub struct HttpRequest {
@@ -471,12 +402,12 @@ pub struct HttpRequest {
 }
 
 fn strip_query(target: str) -> str {
-    let q = target.find("?") catch { _ => target.len() }
+    let q = target.find("?") ?? target.len()
     target[0..q].clone()
 }
 
 fn extract_query(target: str) -> str {
-    let q = target.find("?") catch { _ => target.len() }
+    let q = target.find("?") ?? target.len()
     if (q + 1 < target.len()) {
         target[q + 1..target.len()].clone()
     } else {
@@ -492,7 +423,7 @@ pub fn get_query_param(query: str, key: str) -> str {
     let i: u64 = 0
     while (i < parts.len()) {
         let p = parts[i]
-        let eq = p.find("=") catch { _ => p.len() }
+        let eq = p.find("=") ?? p.len()
         if (eq < p.len()) {
             let k = p[0..eq].trim()
             if (k == key) {
@@ -558,7 +489,7 @@ fn ascii_lower_key(s: str) -> str {
 }
 
 pub fn parse_http_request(raw: str) -> HttpRequest {
-    let body_sep = raw.find("\r\n\r\n") catch { _ => raw.len() }
+    let body_sep = raw.find("\r\n\r\n") ?? raw.len()
     let head = raw[0..body_sep].clone()
     let body = if (body_sep + 4 <= raw.len()) { raw[body_sep + 4..raw.len()].clone() } else { "" }
     let lines = head.split("\n")
@@ -583,7 +514,7 @@ pub fn parse_http_request(raw: str) -> HttpRequest {
     let i: u64 = 1
     while (i < lines.len()) {
         let line = trim_cr(lines[i])
-        let colon = line.find(":") catch { _ => line.len() }
+        let colon = line.find(":") ?? line.len()
         if (colon < line.len()) {
             let k = ascii_lower_key(line[0..colon].trim())
             let v = line[colon + 1..line.len()].trim().clone()
@@ -696,7 +627,7 @@ pub fn run_playwright_cli_checked(req: RunPwReq) -> RouteResult needs { std.sys.
             dirty: false,
         }
     }
-    let cmd_ok = autoskill_tool_gateway.validate_raw_command(req.cmd, "", false) catch { _ => false }
+    let cmd_ok = autoskill_tool_gateway.validate_raw_command(req.cmd, "", false) ?? false
     if (!cmd_ok) {
         return RouteResult {
             response: http_json_response(403, "Forbidden", "{\"error\":\"denied_playwright_command\",\"backend\":\"blood\"}"),
@@ -706,7 +637,7 @@ pub fn run_playwright_cli_checked(req: RunPwReq) -> RouteResult needs { std.sys.
     }
     let i: u64 = 0
     while (i < req.args.len()) {
-        let arg_ok = autoskill_tool_gateway.validate_raw_command(req.cmd, req.args[i], false) catch { _ => false }
+        let arg_ok = autoskill_tool_gateway.validate_raw_command(req.cmd, req.args[i], false) ?? false
         if (!arg_ok) {
             return RouteResult {
                 response: http_json_response(403, "Forbidden", "{\"error\":\"denied_playwright_flag\",\"backend\":\"blood\"}"),
@@ -737,7 +668,7 @@ pub fn run_playwright_cli_checked(req: RunPwReq) -> RouteResult needs { std.sys.
     }
     cmd.timeout_ns = 30000000000
     let out = std.sys.Process.run_status(cmd) catch {
-        _ => {
+        std.sys.IoError { .. } => {
             return RouteResult {
                 response: http_json_response(500, "Internal Server Error", "{\"error\":\"playwright_spawn_failed\",\"backend\":\"blood\"}"),
                 state: empty,
@@ -860,7 +791,7 @@ fn validate_recorded_step(step: RecordedStep) -> bool {
     let act = ascii_lower_key(step.action.trim())
     let by = ascii_lower_key(step.by.trim())
     if (act == "goto") {
-        return autoskill_replay_ir.validate_action(.Goto, false, step.value, 0) catch { _ => false }
+        return autoskill_replay_ir.validate_action(.Goto, false, step.value, 0) ?? false
     }
     if (act == "reload") {
         return true
@@ -885,24 +816,24 @@ fn validate_recorded_step(step: RecordedStep) -> bool {
             kind: loc_kind,
             value: step.target.clone(),
             xpath_anchor: "",
-        }) catch { _ => false }
+        }) ?? false
         if (!loc_ok) {
             return false
         }
         if (act == "click") {
-            return autoskill_replay_ir.validate_action(.Click, true, "", 0) catch { _ => false }
+            return autoskill_replay_ir.validate_action(.Click, true, "", 0) ?? false
         }
         if (act == "fill") {
-            return autoskill_replay_ir.validate_action(.Fill, true, step.value, 0) catch { _ => false }
+            return autoskill_replay_ir.validate_action(.Fill, true, step.value, 0) ?? false
         }
         if (act == "select") {
-            return autoskill_replay_ir.validate_action(.Select, true, step.value, 0) catch { _ => false }
+            return autoskill_replay_ir.validate_action(.Select, true, step.value, 0) ?? false
         }
         if (act == "assert_visible") {
-            return autoskill_replay_ir.validate_assertion(.Visible, true, "") catch { _ => false }
+            return autoskill_replay_ir.validate_assertion(.Visible, true, "") ?? false
         }
         if (act == "assert_text") {
-            return autoskill_replay_ir.validate_assertion(.Contains, true, step.value) catch { _ => false }
+            return autoskill_replay_ir.validate_assertion(.Contains, true, step.value) ?? false
         }
     }
     false
@@ -1105,8 +1036,8 @@ pub fn open_secret_value(master_key: str, secret_name: str, nonce_hex: str, ciph
     let nonce_v = match hex_decode(nonce_hex) { .Some(v) => v, .None => { return "" } }
     let ct_v = match hex_decode(ciphertext_hex) { .Some(v) => v, .None => { return "" } }
     let plain = std.bytes.Bytes.with_capacity(ct_v.len())
-    std.crypto.aes_gcm_open(key_arr, nonce_v.view_of(), std.bytes.of_str(secret_name).view_of(), ct_v.view_of(), mut plain) catch { _ => { return "" } }
-    plain.to_str() catch { _ => "" }
+    std.crypto.aes_gcm_open(key_arr, nonce_v.view_of(), std.bytes.of_str(secret_name).view_of(), ct_v.view_of(), mut plain) ?? return ""
+    plain.to_str() ?? ""
 }
 
 fn secret_public_json(item: SecretMetaItem) -> str {
@@ -1122,7 +1053,7 @@ fn secret_public_json(item: SecretMetaItem) -> str {
 
 fn settings_to_toml(s: SettingsItem) -> str {
     let raw = "theme = \"${s.theme}\"\nbrowser = \"${s.browser}\"\nloopback_only = true\ndefault_timeout_ms = ${s.default_timeout_ms}\nrunner = \"blood\"\n"
-    toml.format(raw) catch { _ => raw }
+    toml.format(raw) ?? raw
 }
 
 fn is_valid_theme(theme: str) -> bool {
@@ -1134,7 +1065,7 @@ pub fn route_request_with_state(req: HttpRequest, state: PersistedState, require
 }
 
 pub fn route_request_with_context(req: HttpRequest, state: PersistedState, required_token: str, master_key: str, nonce: [u8]) -> RouteResult {
-    let ok_boundary = autoskill_http_core.validate_request_boundary(req.host, req.origin) catch { _ => false }
+    let ok_boundary = autoskill_http_core.validate_request_boundary(req.host, req.origin) ?? false
     if (!ok_boundary) {
         return RouteResult {
             response: http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}"),
@@ -1150,7 +1081,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         }
     }
     if ((req.method == "POST" || req.method == "PUT" || req.method == "PATCH" || req.method == "DELETE") && required_token != "") {
-        let auth_ok = autoskill_auth.verify_host_bearer(required_token, req.auth) catch { _ => false }
+        let auth_ok = autoskill_auth.verify_host_bearer(required_token, req.auth) ?? false
         if (!auth_ok) {
             return RouteResult {
                 response: http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}"),
@@ -1196,7 +1127,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     }
     if (req.method == "POST" && req.path == "/api/projects") {
         let parsed = std.json.decode<ProjectItem>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult {
                     response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_json\"}"),
                     state: clone_state(state),
@@ -1211,7 +1142,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
                 dirty: false,
             }
         }
-        if (has_project_id(clone_state(state).projects, parsed.id)) {
+        if (has_project_id(state.projects, parsed.id)) {
             return RouteResult {
                 response: http_json_response(409, "Conflict", "{\"error\":\"duplicate_id\"}"),
                 state: clone_state(state),
@@ -1219,6 +1150,13 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
             }
         }
         let next = clone_state(state)
+        if !parsed.environments.is_empty() || parsed.active_environment_id != "" || parsed.active_account_id != "" {
+            let env_id = std.mem.take(mut parsed.active_environment_id)
+            let account_id = std.mem.take(mut parsed.active_account_id)
+            if !activate(mut parsed, env_id, account_id) {
+                return project_error(state, 400, "invalid_active_context")
+            }
+        }
         next.projects.push(parsed)
         let n = next.projects.len()
         return RouteResult {
@@ -1247,7 +1185,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     }
     if (req.method == "POST" && req.path == "/api/cases") {
         let parsed = std.json.decode<CaseItem>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult {
                     response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_case_json\"}"),
                     state: clone_state(state),
@@ -1260,7 +1198,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
                 status: parsed.oracle_status,
                 json_path_checks: parsed.json_checks,
                 side_effect_checks: parsed.side_effects,
-            }) catch { _ => false }
+            }) ?? false
             if (!gate_ok) {
                 return RouteResult {
                     response: http_json_response(422, "Unprocessable Entity", "{\"error\":\"api_oracle_status_only\"}"),
@@ -1312,7 +1250,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     }
     if (req.method == "POST" && req.path == "/api/runs") {
         let parsed = std.json.decode<RunItem>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult {
                     response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_run_json\"}"),
                     state: clone_state(state),
@@ -1373,7 +1311,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     }
     if (req.method == "POST" && req.path == "/api/host/deliveries") {
         let parsed = std.json.decode<DeliveryItem>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult {
                     response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_delivery_json\"}"),
                     state: clone_state(state),
@@ -1442,7 +1380,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     }
     if (req.method == "POST" && req.path == "/api/runs/start") {
         let parsed = std.json.decode<RunItem>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult {
                     response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_run_json\"}"),
                     state: clone_state(state),
@@ -1481,7 +1419,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     }
     if (req.method == "DELETE" && req.path == "/api/projects") {
         let parsed = std.json.decode<ProjectItem>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult {
                     response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_json\"}"),
                     state: clone_state(state),
@@ -1490,18 +1428,13 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
             }
         }
         let cur = clone_state(state)
-        let kept: Vec<ProjectItem> = []
         let removed = false
         let i: u64 = 0
         while (i < cur.projects.len()) {
             if (cur.projects[i].id == parsed.id) {
                 removed = true
-            } else {
-                kept.push(ProjectItem {
-                    id: cur.projects[i].id.clone(),
-                    name: cur.projects[i].name.clone(),
-                    base_url: cur.projects[i].base_url.clone(),
-                })
+                let _ = cur.projects.remove(i) catch { NotFound => return project_error(state, 404, "project_not_found") }
+                break
             }
             i += 1
         }
@@ -1513,7 +1446,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
             }
         }
         let next = PersistedState {
-            projects: kept,
+            projects: cur.projects,
             cases: cur.cases,
             runs: cur.runs,
             deliveries: cur.deliveries,
@@ -1532,7 +1465,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     }
     if (req.method == "POST" && req.path == "/api/runs/finish") {
         let parsed = std.json.decode<FinishRunReq>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult {
                     response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_finish_run_json\"}"),
                     state: clone_state(state),
@@ -1587,7 +1520,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
                     dirty: false,
                 }
             }
-            _ => {
+            autoskill_store.StoreError.InvalidTerminalStatus | autoskill_store.StoreError.AlreadyClaimed => {
                 return RouteResult {
                     response: http_json_response(422, "Unprocessable Entity", "{\"error\":\"invalid_terminal_status\"}"),
                     state: clone_state(state),
@@ -1622,7 +1555,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     }
     if (req.method == "POST" && req.path == "/api/host/deliveries/ack") {
         let parsed = std.json.decode<AckDeliveryReq>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult {
                     response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_ack_json\"}"),
                     state: clone_state(state),
@@ -1673,7 +1606,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
                     dirty: false,
                 }
             }
-            _ => {
+            autoskill_outbox.OutboxError.InvalidState | autoskill_outbox.OutboxError.TokenMismatch | autoskill_outbox.OutboxError.AmbiguousResolution => {
                 return RouteResult {
                     response: http_json_response(409, "Conflict", "{\"error\":\"invalid_delivery_state\"}"),
                     state: clone_state(state),
@@ -1705,7 +1638,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
             }
         }
         let parsed = std.json.decode<SecretValidateReq>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult {
                     response: http_json_response(400, "Bad Request", "{\"valid\":false,\"error\":\"invalid_json\"}"),
                     state: clone_state(state),
@@ -1722,7 +1655,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         }
         let kind = parsed.kind.trim()
         if (kind == "totp") {
-            let ok = autoskill_secrets.validate_totp_secret(parsed.value) catch { _ => false }
+            let ok = autoskill_secrets.validate_totp_secret(parsed.value) ?? false
             if (!ok) {
                 return RouteResult {
                     response: http_json_response(422, "Unprocessable Entity", "{\"valid\":false,\"error\":\"invalid_totp\"}"),
@@ -1745,7 +1678,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     }
     if (req.method == "DELETE" && req.path == "/api/cases") {
         let parsed = std.json.decode<IdReq>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"), state: clone_state(state), dirty: false }
             }
         }
@@ -1770,7 +1703,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     }
     if (req.method == "DELETE" && req.path == "/api/runs") {
         let parsed = std.json.decode<IdReq>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"), state: clone_state(state), dirty: false }
             }
         }
@@ -1791,7 +1724,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     }
     if (req.method == "POST" && req.path == "/api/runs/cancel") {
         let parsed = std.json.decode<IdReq>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"), state: clone_state(state), dirty: false }
             }
         }
@@ -1812,7 +1745,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     }
     if (req.method == "POST" && req.path == "/api/host/deliveries/resolve") {
         let parsed = std.json.decode<ResolveDeliveryReq>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"), state: clone_state(state), dirty: false }
             }
         }
@@ -1832,7 +1765,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
             autoskill_outbox.OutboxError.EmptyReason => {
                 return RouteResult { response: http_json_response(422, "Unprocessable Entity", "{\"error\":\"empty_reason\"}"), state: clone_state(state), dirty: false }
             }
-            _ => {
+            autoskill_outbox.OutboxError.InvalidState | autoskill_outbox.OutboxError.TokenMismatch | autoskill_outbox.OutboxError.ReceiptConflict => {
                 return RouteResult { response: http_json_response(409, "Conflict", "{\"error\":\"not_unknown\"}"), state: clone_state(state), dirty: false }
             }
         }
@@ -1842,7 +1775,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     }
     if (req.method == "DELETE" && req.path == "/api/knowledge") {
         let parsed = std.json.decode<IdReq>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"), state: clone_state(state), dirty: false }
             }
         }
@@ -1867,7 +1800,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     }
     if (req.method == "POST" && req.path == "/api/data/import") {
         let parsed = std.json.decode<PersistedState>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_state_json\"}"), state: clone_state(state), dirty: false }
             }
         }
@@ -1899,7 +1832,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     }
     if (req.method == "POST" && req.path == "/api/recordings/start") {
         let parsed = std.json.decode<StartRecordingReq>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_recording_json\"}"), state: clone_state(state), dirty: false }
             }
         }
@@ -1936,7 +1869,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     }
     if (req.method == "POST" && req.path == "/api/recordings/step") {
         let parsed = std.json.decode<RecordStepReq>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_step_json\"}"), state: clone_state(state), dirty: false }
             }
         }
@@ -1981,7 +1914,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     }
     if (req.method == "POST" && req.path == "/api/recordings/finish") {
         let parsed = std.json.decode<FinishRecordingReq>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_finish_json\"}"), state: clone_state(state), dirty: false }
             }
         }
@@ -2069,7 +2002,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     }
     if (req.method == "PUT" && req.path == "/api/settings") {
         let parsed = std.json.decode<SettingsItem>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_settings_json\"}"), state: clone_state(state), dirty: false }
             }
         }
@@ -2098,7 +2031,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         }
     }
     if (req.method == "GET" && req.path == "/api/settings/toml") {
-        let body = settings_to_toml(state.settings.clone())
+        let body = settings_to_toml(state.settings)
         return RouteResult {
             response: http_typed_response(200, "OK", "application/toml; charset=utf-8", body),
             state: clone_state(state),
@@ -2107,7 +2040,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     }
     if (req.method == "POST" && req.path == "/api/settings/import-config") {
         let parsed = std.json.decode<ImportConfigReq>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_import_config_json\"}"), state: clone_state(state), dirty: false }
             }
         }
@@ -2118,7 +2051,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         let fmt = ascii_lower_key(parsed.format.trim())
         if (fmt == "dotenv" || fmt == "env") {
             let entries = config.dotenv.parse(parsed.content, "settings.env") catch {
-                _ => {
+                config.Error { .. } => {
                     return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_dotenv_syntax\"}"), state: clone_state(state), dirty: false }
                 }
             }
@@ -2131,19 +2064,19 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
                 } else if (k == "browser" || k == "autoskill_browser") {
                     browser = v
                 } else if (k == "default_timeout_ms" || k == "autoskill_timeout_ms") {
-                    timeout_ms = std.num.parse_u64(v) catch { _ => 0 }
+                    timeout_ms = std.num.parse_u64(v) ?? 0
                 }
                 ei += 1
             }
         } else if (fmt == "toml") {
             let tv = toml.parse(parsed.content) catch {
-                _ => {
+                toml.Error { .. } => {
                     return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_toml_syntax\"}"), state: clone_state(state), dirty: false }
                 }
             }
             let tj = toml.encode_json(tv, false)
             let decoded = std.json.decode<SettingsItem>(tj) catch {
-                _ => {
+                std.json.Bad { .. } => {
                     return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_toml_settings_schema\"}"), state: clone_state(state), dirty: false }
                 }
             }
@@ -2359,7 +2292,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
             return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}"), state: clone_state(state), dirty: false }
         }
         let parsed = std.json.decode<LifecycleTransitionReq>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_lifecycle_json\"}"), state: clone_state(state), dirty: false }
             }
         }
@@ -2403,11 +2336,6 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
                     err => { return lifecycle_error_resp(err, clone_state(state)) }
                 }
                 let updated_p = ProjectItem {
-                    id: p.id,
-                    name: p.name,
-                    base_url: p.base_url,
-                    environments: p.environments,
-                    active_environment_id: p.active_environment_id,
                     lifecycle_phase: phase_name(next_lc.phase),
                     design_version: next_lc.design_version,
                     design_hash: next_lc.design_hash,
@@ -2415,6 +2343,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
                     incremental_discovery: next_lc.incremental_discovery,
                     frozen_cases_total: next_lc.frozen_cases_total,
                     frozen_cases_verified: next_lc.frozen_cases_verified,
+                    ..p
                 }
                 next.projects[pi] = updated_p.clone()
                 return RouteResult {
@@ -2432,7 +2361,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         if (!autoskill_core.is_valid_session_id(rpt_pid)) {
             return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}"), state: clone_state(state), dirty: false }
         }
-        if (!has_project_id(clone_state(state).projects, rpt_pid)) {
+        if (!has_project_id(state.projects, rpt_pid)) {
             return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"project_not_found\"}"), state: clone_state(state), dirty: false }
         }
         let cc: u64 = 0
@@ -2490,10 +2419,14 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
             dirty: false,
         }
     }
+    let context_pid = extract_project_subpath(req.path, "/active-context")
+    if req.method == "PUT" && context_pid != "" {
+        return switch_context(state, context_pid, req.body)
+    }
     let env_pid = extract_project_subpath(req.path, "/environments")
     if (req.method == "PUT" && env_pid != "") {
         let parsed = std.json.decode<ProjectEnvsReq>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_environments_json\"}"), state: clone_state(state), dirty: false }
             }
         }
@@ -2503,7 +2436,9 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         while (idx < next.projects.len()) {
             if (next.projects[idx].id == env_pid) {
                 next.projects[idx].environments = parsed.environments
-                next.projects[idx].active_environment_id = parsed.active_environment_id
+                if !activate(mut next.projects[idx], parsed.active_environment_id, "") {
+                    return project_error(state, 400, "invalid_environment")
+                }
                 found = true
                 break
             }
@@ -2540,7 +2475,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
             return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}"), state: clone_state(state), dirty: false }
         }
         let parsed = std.json.decode<MoveCasesReq>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_move_cases_json\"}"), state: clone_state(state), dirty: false }
             }
         }
@@ -2581,7 +2516,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         if (!autoskill_core.is_valid_session_id(dg_pid)) {
             return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}"), state: clone_state(state), dirty: false }
         }
-        if (!has_project_id(state.projects.clone(), dg_pid)) {
+        if (!has_project_id(state.projects, dg_pid)) {
             return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"project_not_found\"}"), state: clone_state(state), dirty: false }
         }
         let next = clone_state(state)
@@ -2640,7 +2575,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         if (!autoskill_core.is_valid_session_id(rg_pid)) {
             return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}"), state: clone_state(state), dirty: false }
         }
-        if (!has_project_id(state.projects.clone(), rg_pid)) {
+        if (!has_project_id(state.projects, rg_pid)) {
             return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"project_not_found\"}"), state: clone_state(state), dirty: false }
         }
         let q_json = "["
@@ -2721,7 +2656,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         }
         if (req.method == "POST") {
             let parsed = std.json.decode<FolderUpsertReq>(req.body) catch {
-                _ => {
+                std.json.Bad { .. } => {
                     return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_folder_json\"}"), state: clone_state(state), dirty: false }
                 }
             }
@@ -2757,7 +2692,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
             }
             if (req.method == "PATCH") {
                 let parsed = std.json.decode<FolderUpsertReq>(req.body) catch {
-                    _ => {
+                    std.json.Bad { .. } => {
                         return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_folder_json\"}"), state: clone_state(state), dirty: false }
                     }
                 }
@@ -2831,7 +2766,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     }
     if (req.method == "POST" && req.path == "/api/tasks") {
         let parsed = std.json.decode<TaskItem>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_task_json\"}"), state: clone_state(state), dirty: false }
             }
         }
@@ -2852,7 +2787,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     }
     if (req.method == "DELETE" && req.path == "/api/tasks") {
         let parsed = std.json.decode<IdReq>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_id_json\"}"), state: clone_state(state), dirty: false }
             }
         }
@@ -2892,7 +2827,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     }
     if (req.method == "POST" && req.path == "/api/secrets") {
         let parsed = std.json.decode<SecretUpsertReq>(req.body) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_secret_json\"}"), state: clone_state(state), dirty: false }
             }
         }
@@ -2919,7 +2854,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
                 return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"plaintext_secret_value_rejected\"}"), state: clone_state(state), dirty: false }
             }
             let (nh, ch) = seal_secret_value(master_key, nm, parsed.value, nonce) catch {
-                _ => {
+                std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => {
                     return RouteResult { response: http_json_response(500, "Internal Server Error", "{\"error\":\"secret_seal_failed\"}"), state: clone_state(state), dirty: false }
                 }
             }
@@ -2966,7 +2901,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         }
         if (req.method == "PUT") {
             let parsed = std.json.decode<SecretUpsertReq>(req.body) catch {
-                _ => {
+                std.json.Bad { .. } => {
                     return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_secret_json\"}"), state: clone_state(state), dirty: false }
                 }
             }
@@ -2987,7 +2922,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
                             return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"plaintext_secret_value_rejected\"}"), state: clone_state(state), dirty: false }
                         }
                         let (nh, ch) = seal_secret_value(master_key, sname, parsed.value, nonce) catch {
-                            _ => {
+                            std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => {
                                 return RouteResult { response: http_json_response(500, "Internal Server Error", "{\"error\":\"secret_seal_failed\"}"), state: clone_state(state), dirty: false }
                             }
                         }
@@ -3074,7 +3009,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         let rc = state.runs.len()
         let dc = state.deliveries.len()
         let kc = state.knowledge.len()
-        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":69,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":70,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
     }
     let esc_path = json_escape(req.path)
     RouteResult {
@@ -3097,7 +3032,7 @@ enum ReadOutcome {
 }
 
 fn wants_keep_alive(raw: str) -> bool {
-    let sep = raw.find("\r\n\r\n") catch { _ => raw.len() }
+    let sep = raw.find("\r\n\r\n") ?? raw.len()
     let head = if (sep < raw.len()) { raw[0..sep].clone() } else { raw.clone() }
     let lines = head.split("\n")
     if (lines.len() == 0) {
@@ -3108,7 +3043,7 @@ fn wants_keep_alive(raw: str) -> bool {
     let i: u64 = 1
     while (i < lines.len()) {
         let line = trim_cr(lines[i])
-        let colon = line.find(":") catch { _ => line.len() }
+        let colon = line.find(":") ?? line.len()
         if (colon < line.len()) {
             let k = ascii_lower_key(line[0..colon].trim())
             if (k == "connection") {
@@ -3140,7 +3075,7 @@ fn inspect_head(raw_head: str) -> (bool, bool, u64) {
     let i: u64 = 1
     while (i < lines.len()) {
         let line = trim_cr(lines[i])
-        let colon = line.find(":") catch { _ => line.len() }
+        let colon = line.find(":") ?? line.len()
         if (colon < line.len()) {
             let k = ascii_lower_key(line[0..colon].trim())
             if (k == "transfer-encoding") {
@@ -3151,7 +3086,7 @@ fn inspect_head(raw_head: str) -> (bool, bool, u64) {
                     return (false, false, 0)
                 }
                 let v = line[colon + 1..line.len()].trim()
-                let parsed = std.num.parse_u64(v) catch { _ => { return (false, false, 0) } }
+                let parsed = std.num.parse_u64(v) ?? return (false, false, 0)
                 if (parsed > 65536) {
                     return (false, true, parsed)
                 }
@@ -3168,13 +3103,13 @@ fn read_http_request_strict(client: std.os.Fd) -> ReadOutcome needs { std.sys.Ne
     let buf = std.bytes.Bytes.with_capacity(8192)
     let total: u64 = 0
     while (total < 65536) {
-        let n = std.sys.Net.recv_upto(client, mut buf, 65536 - total) catch { _ => 0 }
+        let n = std.sys.Net.recv_upto(client, mut buf, 65536 - total) ?? 0
         if (n == 0) {
             break
         }
         total += n
-        let cur = buf.to_str() catch { _ => { return .BadRequest } }
-        let sep = cur.find("\r\n\r\n") catch { _ => cur.len() }
+        let cur = buf.to_str() ?? return .BadRequest
+        let sep = cur.find("\r\n\r\n") ?? cur.len()
         if (sep < cur.len()) {
             let head = cur[0..sep].clone()
             let (ok, too_large, need) = inspect_head(head)
@@ -3194,7 +3129,7 @@ fn read_http_request_strict(client: std.os.Fd) -> ReadOutcome needs { std.sys.Ne
             }
         }
     }
-    let final_s = buf.to_str() catch { _ => { return .BadRequest } }
+    let final_s = buf.to_str() ?? return .BadRequest
     if (final_s == "") {
         return .Closed
     }
@@ -3227,28 +3162,32 @@ pub fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs {
         port: port,
     }
     let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 }) catch {
-        _ => {
-            let _ = std.sys.Stdio.write_out("error: failed to bind 127.0.0.1:$port\n") catch { _ => () }
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.write_out("error: failed to bind 127.0.0.1:$port\n") ?? return 3
             return 3
         }
     }
+    defer std.sys.Net.close_quiet(move listener)
     let token = std.sys.Env.var("AUTOSKILL_HOST_TOKEN") ?? ""
     let secret_key = std.sys.Env.var("AUTOSKILL_SECRET_KEY") ?? ""
     let ui_dir = std.sys.Env.var("AUTOSKILL_UI_DIR") ?? "../skills/autoskill/app/ui"
-    let sqlite_bridge = ""
     let state = load_state_bsqlite(data_dir)
     let store_mode = "bsqlite_native"
-    let bound_port = std.sys.Net.local_port(listener) catch { _ => port }
+    let bound_port = std.sys.Net.local_port(listener) ?? port
     let auth_mode = if (token == "") { "loopback-open" } else { "bearer-required" }
     let crypto_mode = if (secret_key == "") { "metadata-only" } else { "aes-256-gcm" }
     let log_filter = log.Filter.Spec.from_env("AUTOSKILL_LOG")
-    let reg = metrics.Registry.with_prefix("autoskill") catch { _ => metrics.Registry.new() }
+    let reg = metrics.Registry.with_prefix("autoskill") ?? metrics.Registry.new()
+    defer metrics.Registry.close(move reg)
     let m_requests = metrics.Counter.new()
+    defer metrics.Counter.close(move m_requests)
     let m_errors = metrics.Counter.new()
+    defer metrics.Counter.close(move m_errors)
     let m_keepalive = metrics.Counter.new()
-    let _ = reg.register_counter("requests_total", "Total HTTP requests handled by autoskill-blood", m_requests) catch { _ => () }
-    let _ = reg.register_counter("errors_total", "Total 4xx/5xx HTTP responses emitted by autoskill-blood", m_errors) catch { _ => () }
-    let _ = reg.register_counter("keepalive_reused_total", "Total requests served over reused keep-alive connections", m_keepalive) catch { _ => () }
+    defer metrics.Counter.close(move m_keepalive)
+    reg.register_counter("requests_total", "Total HTTP requests handled by autoskill-blood", m_requests) ?? return 4
+    reg.register_counter("errors_total", "Total 4xx/5xx HTTP responses emitted by autoskill-blood", m_errors) ?? return 4
+    reg.register_counter("keepalive_reused_total", "Total requests served over reused keep-alive connections", m_keepalive) ?? return 4
     if (log.Filter.Spec.matches(log_filter, .Info, "autoskill.server")) {
         let fields: Vec<log.OwnedField> = [
             log.OwnedField.uint("port", bound_port.to_u64()),
@@ -3257,11 +3196,11 @@ pub fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs {
             log.OwnedField.str("crypto", crypto_mode),
         ]
         let line = format_server_log_jsonl(.Info, "autoskill.server", "listening", move fields)
-        let _ = std.sys.Stdio.write_out("$line\n") catch { _ => () }
+        std.sys.Stdio.write_out("$line\n") ?? return 1
     }
     let served: u64 = 0
     while (max_requests == 0 || served < max_requests) {
-        let client = std.sys.Net.accept(listener) catch { _ => break }
+        let client = std.sys.Net.accept(listener) ?? break
         let conn_reqs: u64 = 0
         while (conn_reqs < 64 && (max_requests == 0 || served < max_requests)) {
             let read_res = read_http_request_strict(client)
@@ -3284,7 +3223,7 @@ pub fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs {
                     keep_alive = wants_keep_alive(raw)
                     let req = parse_http_request(raw)
                     if (req.method == "GET" && req.path == "/metrics") {
-                        let ok_boundary = autoskill_http_core.validate_request_boundary(req.host, req.origin) catch { _ => false }
+                        let ok_boundary = autoskill_http_core.validate_request_boundary(req.host, req.origin) ?? false
                         if (!ok_boundary) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else {
@@ -3292,7 +3231,7 @@ pub fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs {
                             resp_out = http_typed_response(200, "OK", "text/plain; version=0.0.4; charset=utf-8", body)
                         }
                     } else if (req.method == "GET" && is_static_ui_path(req.path)) {
-                        let ok_boundary = autoskill_http_core.validate_request_boundary(req.host, req.origin) catch { _ => false }
+                        let ok_boundary = autoskill_http_core.validate_request_boundary(req.host, req.origin) ?? false
                         if (!ok_boundary) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else {
@@ -3300,24 +3239,24 @@ pub fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs {
                             if (asset_path == "") {
                                 resp_out = http_json_response(403, "Forbidden", "{\"error\":\"invalid_static_path\"}")
                             } else {
-                                let exists = std.sys.Fs.exists(asset_path) catch { _ => false }
+                                let exists = std.sys.Fs.exists(asset_path) ?? false
                                 if (!exists) {
                                     resp_out = http_json_response(404, "Not Found", "{\"error\":\"ui_asset_not_found\"}")
                                 } else {
-                                    let content = std.sys.Fs.read_text(asset_path) catch { _ => "" }
+                                    let content = std.sys.Fs.read_text(asset_path) ?? ""
                                     resp_out = http_typed_response(200, "OK", static_content_type(asset_path), content)
                                 }
                             }
                         }
                     } else if (req.method == "POST" && req.path == "/api/browser/run-pw") {
-                        let ok_boundary = autoskill_http_core.validate_request_boundary(req.host, req.origin) catch { _ => false }
+                        let ok_boundary = autoskill_http_core.validate_request_boundary(req.host, req.origin) ?? false
                         if (!ok_boundary) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
-                        } else if (token != "" && !(autoskill_auth.verify_host_bearer(token, req.auth) catch { _ => false })) {
+                        } else if (token != "" && !(autoskill_auth.verify_host_bearer(token, req.auth) ?? false)) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
                         } else {
                             let pw_req = std.json.decode<RunPwReq>(req.body) catch {
-                                _ => RunPwReq { cmd: "", args: [], insecure_tls: false, session: "" }
+                                std.json.Bad { .. } => RunPwReq { cmd: "", args: [], insecure_tls: false, session: "" }
                             }
                             if (pw_req.cmd == "") {
                                 resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_run_pw_json\"}")
@@ -3328,11 +3267,11 @@ pub fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs {
                     } else {
                         let nonce_vec: Vec<u8> = []
                         if (secret_key != "" && (req.method == "POST" || req.method == "PUT") && req.path.starts_with("/api/secrets")) {
-                            nonce_vec = std.sys.Random.bytes(12) catch { _ => [] }
+                            nonce_vec = std.sys.Random.bytes(12) ?? []
                         }
                         let res = route_request_with_context(req, state, token, secret_key, nonce_vec.view_of())
                         if (res.dirty) {
-                            if (save_state_with_bridge(data_dir, sqlite_bridge, clone_state(res.state))) {
+                            if (save_state_bsqlite(data_dir, res.state)) {
                                 state = res.state
                                 resp_out = res.response
                             } else {
@@ -3348,21 +3287,21 @@ pub fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs {
             m_requests.inc()
             if (conn_reqs > 0) { m_keepalive.inc() }
             if (is_http_error_response(resp_out)) { m_errors.inc() }
-            let _ = std.sys.Net.send(client, std.bytes.of_str(resp_out).view_of()) catch { _ => { should_close = true } }
+            let _ = std.sys.Net.send(client, std.bytes.of_str(resp_out).view_of()) catch { std.sys.IoError { .. } => { should_close = true } }
             served += 1
             conn_reqs += 1
             if (should_close || !keep_alive) {
                 break
             }
         }
-        let _ = std.sys.Net.shutdown_write(client) catch { _ => () }
+        std.sys.Net.shutdown_write(client) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move client)
+                continue
+            }
+        }
         std.sys.Net.close_quiet(move client)
     }
-    metrics.Counter.close(move m_requests)
-    metrics.Counter.close(move m_errors)
-    metrics.Counter.close(move m_keepalive)
-    metrics.Registry.close(move reg)
-    std.sys.Net.close_quiet(move listener)
     0
 }
 
@@ -3640,7 +3579,7 @@ test "R46 persists settings, secrets metadata CRUD without plaintext values, and
 
 test "R48 integrates std.crypto AES-256-GCM sealing, config dotenv import, and toml export/import" {
     let nonce: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-    let (nh, ch) = seal_secret_value("master-key-demo", "API_KEY", "s3cr3t-value", nonce) catch { _ => ("", "") }
+    let (nh, ch) = seal_secret_value("master-key-demo", "API_KEY", "s3cr3t-value", nonce)?
     assert nh != "" && ch != ""
     assert open_secret_value("master-key-demo", "API_KEY", nh, ch) == "s3cr3t-value"
     // Wrong key or wrong AAD must fail closed.
@@ -3676,16 +3615,16 @@ test "R49 integrates official log JSONL filter and metrics Prometheus export" {
     assert(line.contains("\"msg\":\"listening\""))
     assert(line.contains("bsqlite_native"))
 
-    let reg = metrics.Registry.with_prefix("autoskill") catch { _ => metrics.Registry.new() }
+    let reg = metrics.Registry.with_prefix("autoskill")?
+    defer metrics.Registry.close(move reg)
     let c = metrics.Counter.new()
-    let _ = reg.register_counter("requests_total", "Total HTTP requests", c) catch { _ => () }
+    defer metrics.Counter.close(move c)
+    reg.register_counter("requests_total", "Total HTTP requests", c)?
     c.inc()
     c.inc()
     assert(c.get() == 2)
     let prom = reg.export_prometheus()
     assert(prom.contains("autoskill_requests_total 2"))
-    metrics.Counter.close(move c)
-    metrics.Registry.close(move reg)
 }
 
 test "R53 implements project folders CRUD, move-cases, and CSV export" {

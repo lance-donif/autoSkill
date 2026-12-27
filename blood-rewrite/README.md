@@ -11,10 +11,10 @@
 ## 常用命令
 
 ```bash
-# 快速内环（无需 Clang，使用 VM 引擎）
+# 工作区测试（自动选用原生或 VM 引擎）
 ./scripts/check.sh test
 
-# 完成门禁（类型与所有权检查 + lint）
+# 完成门禁（类型与所有权检查、lint、工作区测试和 50 种子属性测试）
 ./scripts/check.sh gate
 
 # 直接运行单包测试

@@ -140,7 +140,7 @@ test "finish_run enforces fencing epoch, terminal status, and cancel override" {
     let fence_err = false
     let _ = finish_run(unactivated, 100, 1, .Passed, "") catch {
         StoreError.FencingMismatch => { fence_err = true; unactivated }
-        _ => unactivated
+        _ => ?
     }
     assert fence_err
 
@@ -152,7 +152,7 @@ test "finish_run enforces fencing epoch, terminal status, and cancel override" {
     let regress_err = false
     let _ = finish_run(running, 100, 1, .Queued, "") catch {
         StoreError.InvalidTerminalStatus => { regress_err = true; running }
-        _ => running
+        _ => ?
     }
     assert regress_err
 
@@ -161,6 +161,6 @@ test "finish_run enforces fencing epoch, terminal status, and cancel override" {
         account_id: "a1", account_lock_key: "k1", status: .Running, cancel: true,
         delete_requested: false, pid: 100, claim_token: "", fencing_epoch: 2, reason: "",
     }
-    let res = finish_run(cancelled, 100, 2, .Passed, "ignored") catch { _ => cancelled }
+    let res = finish_run(cancelled, 100, 2, .Passed, "ignored")?
     assert res.status == .Cancelled && res.reason == ""
 }

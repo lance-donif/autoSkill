@@ -34,20 +34,20 @@ test "pbt: lifecycle invariants hold across arbitrary action sequences" (seed: u
         let prev_phase = s.phase
         if (act == 0) {
             let target = pick_phase(t.pick(9))
-            let next = autoskill_lifecycle.transition(s, target) catch { _ => s }
+            let next = autoskill_lifecycle.transition(s, target) ?? s
             s = next
         } else if (act == 1) {
             let ver = t.pick(4)
             let cnt = t.pick(5)
             let hash = if (t.pick(3) == 0) { "" } else { "sha256:h$ver" }
-            let next = autoskill_lifecycle.bind_design_freeze(s, ver, hash, cnt) catch { _ => s }
+            let next = autoskill_lifecycle.bind_design_freeze(s, ver, hash, cnt) ?? s
             s = next
         } else if (act == 2) {
             let ver = t.pick(4)
-            let next = autoskill_lifecycle.record_case_verification(s, ver) catch { _ => s }
+            let next = autoskill_lifecycle.record_case_verification(s, ver) ?? s
             s = next
         } else {
-            let next = autoskill_lifecycle.transition(s, .Discovering) catch { _ => s }
+            let next = autoskill_lifecycle.transition(s, .Discovering) ?? s
             s = next
         }
         // Invariant 1: Terminal Completed is strictly absorbing.
@@ -77,19 +77,7 @@ test "pbt: stability graph never skips Verified and side_effect requires reset h
     let reps = t.pick(6)
     let iso = t.pick(2) == 1
     let hook = t.pick(2) == 1
-    let ok = true
-    let _ = autoskill_stability.resolve_policy(.SideEffect, reps, iso, hook) catch {
-        _ => {
-            ok = false
-            autoskill_stability.AdmissionPolicy {
-                kind: .SideEffect,
-                required_repetitions: 1,
-                target_grade: .Verified,
-                isolated_resettable: false,
-                dirty_repetition_blocked: true,
-            }
-        }
-    }
+    let ok = (try autoskill_stability.resolve_policy(.SideEffect, reps, iso, hook)).is_ok()
     if (reps > 1) {
         assert ok == (iso && hook)
     } else {
@@ -101,8 +89,8 @@ test "pbt: stability graph never skips Verified and side_effect requires reset h
 test "pbt: lock key is injective on delimiters and backoff terminates" (seed: u64, mut t: std.Tape) {
     let a = if (t.pick(2) == 0) { "a::b" } else { "x" }
     let b = if (t.pick(2) == 0) { "c" } else { "d::e" }
-    let k1 = autoskill_locks.canonical_lock_key(a, b) catch { _ => "" }
-    let k2 = autoskill_locks.canonical_lock_key(b, a) catch { _ => "" }
+    let k1 = autoskill_locks.canonical_lock_key(a, b)?
+    let k2 = autoskill_locks.canonical_lock_key(b, a)?
     if (a != b) {
         assert k1 != k2
     }
@@ -145,13 +133,13 @@ test "pbt: outbox interleaving preserves Delivered immutability and XOR resoluti
         } else if (act == 1) {
             let tok = if (t.pick(2) == 0) { "tok-1" } else { "tok-stale" }
             let rcpt = if (t.pick(3) == 0) { "   " } else if (t.pick(2) == 0) { "rcpt-A" } else { "rcpt-B" }
-            let next = autoskill_outbox.ack_delivery(row, tok, rcpt) catch { _ => row }
+            let next = autoskill_outbox.ack_delivery(row, tok, rcpt) ?? row
             row = next
         } else if (act == 2) {
             let rcpt = if (t.pick(3) == 0) { "   " } else if (t.pick(2) == 0) { "rcpt-A" } else { "" }
             let retry = t.pick(2) == 1
             let reason = if (t.pick(3) == 0) { "  " } else { "op_check" }
-            let next = autoskill_outbox.resolve_unknown(row, rcpt, retry, reason) catch { _ => row }
+            let next = autoskill_outbox.resolve_unknown(row, rcpt, retry, reason) ?? row
             row = next
         } else if (act == 3) {
             if (row.state == .Pending) {
@@ -165,14 +153,8 @@ test "pbt: outbox interleaving preserves Delivered immutability and XOR resoluti
             row = autoskill_outbox.expire_if_needed(row, now)
         }
         // Invariant: Delivered is strictly immutable (never regresses, receipt never changes).
-        if (was_delivered) {
-            assert row.state == .Delivered
-            assert row.receipt == saved_receipt
-        }
-        // Invariant: Any Delivered state has a non-blank receipt.
-        if (row.state == .Delivered) {
-            assert row.receipt.trim() != ""
-        }
+        assert !was_delivered || (row.state == .Delivered && row.receipt == saved_receipt)
+        assert row.state != .Delivered || row.receipt.trim() != ""
         step += 1
     }
 }
@@ -195,16 +177,11 @@ test "pbt: store finish_run never regresses Running to non-terminal" (seed: u64,
     }
     let pid = if (t.pick(2) == 0) { 100 } else { 999 }
     let epoch = if (t.pick(2) == 0) { 2 } else { 1 }
-    let committed = true
-    let out = autoskill_store.finish_run(row, pid, epoch, next_st, "done") catch {
-        _ => { committed = false; row }
-    }
-    if (committed) {
-        assert pending_tok == "" && pid == 100 && epoch == 2
+    let result = try autoskill_store.finish_run(row, pid, epoch, next_st, "done")
+    assert result.is_ok() == (pending_tok == "" && pid == 100 && epoch == 2 && (cancel || autoskill_store.is_terminal_status(next_st)))
+    if result is .Ok(out) {
         assert autoskill_store.is_terminal_status(out.status)
-        if (cancel) {
-            assert out.status == .Cancelled && out.reason == ""
-        }
+        assert !cancel || (out.status == .Cancelled && out.reason == "")
     }
 }
 
@@ -254,7 +231,7 @@ test "pbt: server http parse, host boundary, and PersistedState json round-trip"
     }
     let state = autoskill_server.PersistedState { projects: projects, cases: [], runs: [], deliveries: [], knowledge: [autoskill_server.KnowledgeItem { id: "k1", content: "l1\nl2" }] }
     let enc = std.json.encode(state)
-    let dec = std.json.decode<autoskill_server.PersistedState>(enc) catch { _ => autoskill_server.empty_state() }
+    let dec = std.json.decode<autoskill_server.PersistedState>(enc)?
     assert dec.projects.len() == p_cnt
     assert dec.knowledge.len() == 1
     assert std.json.encode(dec) == enc
