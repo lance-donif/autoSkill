@@ -1855,92 +1855,6 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     if (req.method == "POST" && req.path == "/api/data/clear") {
         return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"cleared\":true,\"backend\":\"blood\"}"), state: empty_state(), dirty: true }
     }
-    if (req.method == "POST" && req.path == "/api/dom/classify") {
-        let parsed = std.json.decode<DomClassifyReq>(req.body) catch {
-            _ => {
-                return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"), state: clone_state(state), dirty: false }
-            }
-        }
-        let src = autoskill_dom_contract.classify_node(autoskill_dom_contract.CandidateNode {
-            tag: parsed.tag, role: parsed.role, class_name: parsed.class_name, has_aria: parsed.has_aria, visible: parsed.visible,
-        })
-        let label = match src { .Some(.AxTree) => "axtree", .Some(.LegacyDomFallback) => "legacy_dom_fallback", .None => "none" }
-        return RouteResult { response: http_json_response(200, "OK", "{\"source\":\"$label\",\"backend\":\"blood\"}"), state: clone_state(state), dirty: false }
-    }
-    if (req.method == "POST" && req.path == "/api/gateway/check") {
-        let parsed = std.json.decode<GatewayCheckReq>(req.body) catch {
-            _ => {
-                return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"), state: clone_state(state), dirty: false }
-            }
-        }
-        let ok = autoskill_tool_gateway.validate_raw_command(parsed.cmd, parsed.flag, parsed.insecure_tls) catch { _ => false }
-        let ok_s = if (ok) { "true" } else { "false" }
-        let code: u64 = if (ok) { 200 } else { 403 }
-        let reason = if (ok) { "OK" } else { "Forbidden" }
-        return RouteResult { response: http_json_response(code, reason, "{\"allowed\":$ok_s,\"backend\":\"blood\"}"), state: clone_state(state), dirty: false }
-    }
-    if (req.method == "POST" && req.path == "/api/stability/grade") {
-        let parsed = std.json.decode<StabilityGradeReq>(req.body) catch {
-            _ => {
-                return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"), state: clone_state(state), dirty: false }
-            }
-        }
-        let g = autoskill_stability.evaluate_grade(parsed.valid_design, parsed.passed, parsed.failed, parsed.blocked, parsed.required_runs)
-        let label = match g {
-            .Draft => "draft"
-            .Recorded => "recorded"
-            .Verified => "verified"
-            .Stable => "stable"
-            .Flaky => "flaky"
-            .Broken => "broken"
-            .Blocked => "blocked"
-        }
-        return RouteResult { response: http_json_response(200, "OK", "{\"grade\":\"$label\",\"backend\":\"blood\"}"), state: clone_state(state), dirty: false }
-    }
-    if (req.method == "POST" && req.path == "/api/failure/preserve") {
-        let parsed = std.json.decode<FailurePreserveReq>(req.body) catch {
-            _ => {
-                return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"), state: clone_state(state), dirty: false }
-            }
-        }
-        let kept = json_escape(autoskill_failure.preserve_reason(parsed.reason, parsed.max_bytes))
-        return RouteResult { response: http_json_response(200, "OK", "{\"reason\":\"$kept\",\"backend\":\"blood\"}"), state: clone_state(state), dirty: false }
-    }
-    if (req.method == "POST" && req.path == "/api/xlsx/cell") {
-        let parsed = std.json.decode<XlsxCellReq>(req.body) catch {
-            _ => {
-                return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"), state: clone_state(state), dirty: false }
-            }
-        }
-        let xml = json_escape(autoskill_xlsx.emit_inline_string_cell(parsed.row, parsed.col, parsed.value))
-        return RouteResult { response: http_json_response(200, "OK", "{\"xml\":\"$xml\",\"backend\":\"blood\"}"), state: clone_state(state), dirty: false }
-    }
-    if (req.method == "GET" && req.path == "/api/browser/sessions") {
-        let items_json = "["
-        let si: u64 = 0
-        let active_n: u64 = 0
-        while (si < state.recordings.len()) {
-            let r = state.recordings[si].clone()
-            let bs = if (r.browser_session == "") { "rec-${r.id}" } else { r.browser_session.clone() }
-            if (r.status == "recording") { active_n += 1 }
-            if (si > 0) { items_json.push(",") }
-            let sc = r.steps.len()
-            let esc_bs = json_escape(bs)
-            let esc_id = json_escape(r.id)
-            let esc_pid = json_escape(r.project_id)
-            let esc_cid = json_escape(r.case_id)
-            let esc_st = json_escape(r.status)
-            items_json.push("{\"recording_id\":\"$esc_id\",\"browser_session\":\"$esc_bs\",\"project_id\":\"$esc_pid\",\"case_id\":\"$esc_cid\",\"status\":\"$esc_st\",\"steps\":$sc,\"persistent\":true}")
-            si += 1
-        }
-        items_json.push("]")
-        let total = state.recordings.len()
-        return RouteResult {
-            response: http_json_response(200, "OK", "{\"items\":$items_json,\"active\":$active_n,\"total\":$total,\"keep_alive\":true,\"backend\":\"blood\"}"),
-            state: clone_state(state),
-            dirty: false,
-        }
-    }
     if (req.method == "GET" && req.path == "/api/recordings") {
         let pid = get_query_param(req.query, "project_id")
         let filtered: Vec<RecordingSession> = []
@@ -2260,59 +2174,6 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
             ridx += 1
         }
         return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"run_not_found\"}"), state: clone_state(state), dirty: false }
-    }
-    if (req.method == "GET" && req.path.starts_with("/api/context/")) {
-        let ctx_pid = req.path[13..req.path.len()].clone()
-        if (!autoskill_core.is_valid_session_id(ctx_pid)) {
-            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}"), state: clone_state(state), dirty: false }
-        }
-        if (!has_project_id(clone_state(state).projects, ctx_pid)) {
-            return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"project_not_found\"}"), state: clone_state(state), dirty: false }
-        }
-        let cc: u64 = 0
-        let ci: u64 = 0
-        while (ci < state.cases.len()) {
-            if (state.cases[ci].project_id == ctx_pid) { cc += 1 }
-            ci += 1
-        }
-        let passed: u64 = 0
-        let failed: u64 = 0
-        let ri: u64 = 0
-        while (ri < state.runs.len()) {
-            if (state.runs[ri].project_id == ctx_pid) {
-                let st = autoskill_evidence.normalize_status(state.runs[ri].status)
-                if (st == .Pass) { passed += 1 } else if (st == .Fail) { failed += 1 }
-            }
-            ri += 1
-        }
-        let kc = state.knowledge.len()
-        return RouteResult {
-            response: http_json_response(200, "OK", "{\"project_id\":\"$ctx_pid\",\"cases\":$cc,\"passed\":$passed,\"failed\":$failed,\"knowledge\":$kc,\"backend\":\"blood\"}"),
-            state: clone_state(state),
-            dirty: false,
-        }
-    }
-    if (req.method == "GET" && req.path.starts_with("/api/failure-context/")) {
-        let fc_pid = req.path[21..req.path.len()].clone()
-        if (!autoskill_core.is_valid_session_id(fc_pid)) {
-            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}"), state: clone_state(state), dirty: false }
-        }
-        let failed_runs: Vec<RunItem> = []
-        let ri: u64 = 0
-        while (ri < state.runs.len()) {
-            if (state.runs[ri].project_id == fc_pid && autoskill_evidence.normalize_status(state.runs[ri].status) == .Fail) {
-                failed_runs.push(state.runs[ri].clone())
-            }
-            ri += 1
-        }
-        let fc_n = failed_runs.len()
-        let fr_json = std.json.encode(failed_runs)
-        let kb_json = std.json.encode(state.knowledge)
-        return RouteResult {
-            response: http_json_response(200, "OK", "{\"project_id\":\"$fc_pid\",\"failed_count\":$fc_n,\"failed_runs\":$fr_json,\"knowledge\":$kb_json,\"read_only\":true,\"backend\":\"blood\"}"),
-            state: clone_state(state),
-            dirty: false,
-        }
     }
     let pk_pid = extract_project_subpath(req.path, "/knowledge")
     if (req.method == "GET" && pk_pid != "") {
@@ -2868,16 +2729,9 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
             return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"deleted\":\"$sname\",\"total\":$rem}"), state: next, dirty: true }
         }
     }
-    if (req.method == "GET" && (req.path == "/api/load-tests" || req.path == "/api/platform-accounts" || req.path == "/api/project-materials" || req.path == "/api/sync/conflicts")) {
+    if (req.method == "GET" && (req.path == "/api/platform-accounts" || req.path == "/api/project-materials" || req.path == "/api/sync/conflicts")) {
         return RouteResult {
             response: http_json_response(200, "OK", "{\"items\":[],\"total\":0,\"backend\":\"blood\"}"),
-            state: clone_state(state),
-            dirty: false,
-        }
-    }
-    if (req.method == "GET" && req.path == "/api/load-tests/options") {
-        return RouteResult {
-            response: http_json_response(200, "OK", "{\"options\":[],\"supported\":false,\"backend\":\"blood\"}"),
             state: clone_state(state),
             dirty: false,
         }
@@ -2902,7 +2756,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         let rc = state.runs.len()
         let dc = state.deliveries.len()
         let kc = state.knowledge.len()
-        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":70,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":61,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
     }
     let esc_path = json_escape(req.path)
     RouteResult {
@@ -3383,14 +3237,8 @@ test "keep-alive negotiation and browser session reuse across recording lifecycl
     assert r_start.response.contains("\"browser_session\":\"rec-rec_ka1\"")
     assert r_start.response.contains("\"persistent\":true")
 
-    let r_sess = route_request_with_state(
-        parse_http_request("GET /api/browser/sessions HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"),
-        r_start.state, ""
-    )
-    assert r_sess.response.starts_with("HTTP/1.1 200 OK")
-    assert r_sess.response.contains("\"browser_session\":\"rec-rec_ka1\"")
-    assert r_sess.response.contains("\"active\":1")
-    assert r_sess.response.contains("\"keep_alive\":true")
+    let r_sess_gone = route_request_with_state(parse_http_request("GET /api/browser/sessions HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r_start.state, "")
+    assert r_sess_gone.response.starts_with("HTTP/1.1 404 Not Found")
 }
 
 test "parity wave R45 covers run lookup, context, failure-context, knowledge search, coverage matrix/gaps, and case script" {
@@ -3422,9 +3270,9 @@ test "parity wave R45 covers run lookup, context, failure-context, knowledge sea
     let r_run = route_request_with_state(parse_http_request("GET /api/runs/run_ok HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r6.state, "")
     assert r_run.response.starts_with("HTTP/1.1 200 OK") && r_run.response.contains("\"id\":\"run_ok\"")
     let r_ctx = route_request_with_state(parse_http_request("GET /api/context/p_cov HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r6.state, "")
-    assert r_ctx.response.starts_with("HTTP/1.1 200 OK") && r_ctx.response.contains("\"cases\":2") && r_ctx.response.contains("\"passed\":1")
+    assert r_ctx.response.starts_with("HTTP/1.1 404 Not Found")
     let r_fc = route_request_with_state(parse_http_request("GET /api/failure-context/p_cov HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r6.state, "")
-    assert r_fc.response.starts_with("HTTP/1.1 200 OK") && r_fc.response.contains("\"read_only\":true")
+    assert r_fc.response.starts_with("HTTP/1.1 404 Not Found")
     let r_mat = route_request_with_state(parse_http_request("GET /api/projects/p_cov/coverage/matrix HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r6.state, "")
     assert r_mat.response.starts_with("HTTP/1.1 200 OK") && r_mat.response.contains("\"status\":\"passing\"") && r_mat.response.contains("\"status\":\"unrun\"")
     let r_gap = route_request_with_state(parse_http_request("GET /api/projects/p_cov/coverage/gaps HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r6.state, "")
