@@ -878,6 +878,16 @@ pub fn route_coverage_evidence_eval(state: PersistedState, body: str) -> RouteRe
     }
 }
 
+pub fn cli_completion_gate_json(raw_json: str) -> (i64, str) {
+    let req = std.json.decode<TaskCompletionGateReq>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"ok\":false,\"error\":\"invalid_json\"}")
+        }
+    }
+    let res = evaluate_task_completion_gate(req)
+    (0, std.json.encode(res))
+}
+
 test "r78 coverage_evidence_gate completion gate and evidence downgrade" {
     let g1 = evaluate_task_completion_gate(TaskCompletionGateReq {
         discovered_features: [TaskCompletionFeatureInput { id: "F1", status: "Pass", self_reported: true }],

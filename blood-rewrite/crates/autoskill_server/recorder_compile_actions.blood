@@ -1,0 +1,674 @@
+namespace autoskill_server
+
+// R79 Track 1: Pure deterministic helpers from
+// - skills/autoskill/app/autoskill/recorder/compile.mts
+// - skills/autoskill/app/autoskill/recorder/page-actions.mts
+// - skills/autoskill/app/autoskill/recorder/screenshots.mts (delta beyond recorder_nav_media.blood)
+// Windows-native compatible, zero fs/network/Playwright I/O.
+
+pub const CA_MAX_RAW_OUTPUT_CHARS: u64 = 16000
+pub const CA_DEFAULT_SLICE_LIMIT: u64 = 50
+pub const CA_MAX_ENV_ACCOUNT_ID_LEN: u64 = 48
+
+@derive(std.Json)
+pub struct CaActionStepInput {
+    pub action: str = ""
+    pub url: str = ""
+    pub has_assertion: bool = false
+    pub opened_urls: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct CaAuthSchemeOut {
+    pub matched: bool = false
+    pub scheme: str = ""
+    pub token: str = ""
+}
+
+@derive(std.Json)
+pub struct CaCleanLeadingOut {
+    pub start_url: str = ""
+    pub dropped_count: u64 = 0
+    pub remaining_start_index: u64 = 0
+}
+
+@derive(std.Json)
+pub struct CaCapOut {
+    pub value: str = ""
+    pub truncated: bool = false
+    pub total_chars: u64 = 0
+}
+
+@derive(std.Json)
+pub struct CaOptionOut {
+    pub found: bool = false
+    pub value: str = ""
+}
+
+@derive(std.Json)
+pub struct CaLocatorClassOut {
+    pub kind: str = ""
+    pub target: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct CaDocAnomalyOut {
+    pub is_anomaly: bool = false
+    pub kind: str = ""
+}
+
+@derive(std.Json)
+pub struct RecorderCompileActionsReq {
+    pub op: str = ""
+    pub text: str = ""
+    pub key: str = ""
+    pub path: str = ""
+    pub method: str = ""
+    pub value: str = ""
+    pub status: u64 = 0
+    pub max_chars: u64 = 16000
+    pub has_setup: bool = false
+    pub start_url: str = ""
+    pub actions: Vec<CaActionStepInput> = []
+    pub action_names: Vec<str> = []
+    pub flags: Vec<bool> = []
+    pub args: Vec<str> = []
+    pub names: Vec<str> = []
+    pub prefix_sigs: Vec<str> = []
+    pub action_sigs: Vec<str> = []
+    pub resource_type: str = ""
+    pub content_type: str = ""
+    pub content_length: str = ""
+    pub has_content_length: bool = false
+    pub first_byte: u64 = 0
+    pub second_byte: u64 = 0
+    pub second_last_byte: u64 = 0
+    pub last_byte: u64 = 0
+    pub byte_len: u64 = 0
+}
+
+@derive(std.Json)
+pub struct RecorderCompileActionsRes {
+    pub ok: bool = true
+    pub op: str = ""
+    pub flag: bool = false
+    pub count: u64 = 0
+    pub text: str = ""
+    pub auth_scheme: CaAuthSchemeOut = CaAuthSchemeOut {}
+    pub clean_leading: CaCleanLeadingOut = CaCleanLeadingOut {}
+    pub cap: CaCapOut = CaCapOut {}
+    pub option: CaOptionOut = CaOptionOut {}
+    pub locator: CaLocatorClassOut = CaLocatorClassOut {}
+    pub anomaly: CaDocAnomalyOut = CaDocAnomalyOut {}
+    pub backend: str = "blood"
+}
+
+fn ca_is_ascii_alnum(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn ca_is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn ca_is_ascii_upper(b: u8) -> bool {
+    b >= 65 && b <= 90
+}
+
+fn ca_is_ascii_lower_or_digit(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 97 && b <= 122)
+}
+
+pub fn ca_is_drop_header(name: str) -> bool {
+    let lo = utf8_ascii_lower(name.trim())
+    if (lo.starts_with("accept") || lo.starts_with("sec-") || lo.starts_with("if-")) {
+        return true
+    }
+    lo == "user-agent" || lo == "referer" || lo == "origin" || lo == "host" ||
+        lo == "connection" || lo == "content-length" || lo == "cookie" ||
+        lo == "pragma" || lo == "cache-control" || lo == "upgrade-insecure-requests" ||
+        lo == "priority" || lo == "dnt" || lo == "te"
+}
+
+pub fn ca_is_non_auth_cookie(name: str) -> bool {
+    let lo = utf8_ascii_lower(name.trim())
+    if (lo == "acw_tc" || lo == "cdn_sec_tc" || lo == "__cf_bm" || lo == "cf_clearance" ||
+        lo == "_cfuvid" || lo == "__cfruid" || lo == "_ga" || lo == "_gid" || lo == "_fbp" ||
+        lo == "aliyungf_tc" || lo == "serverid" || lo == "awsalb" || lo == "awsalbcors") {
+        return true
+    }
+    if (lo.starts_with("acw_sc__v") && lo.len() > 9) {
+        let rest = lo[9..lo.len()].clone()
+        let bs = std.bytes.of_str(rest)
+        let i: u64 = 0
+        while (i < bs.len()) {
+            if (!ca_is_ascii_digit(bs[i])) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    lo.starts_with("_ga_") || lo.starts_with("_gat") || lo.starts_with("_ym_") ||
+        lo.starts_with("hm_lvt_") || lo.starts_with("hm_lpvt_") || lo.starts_with("bigipserver")
+}
+
+pub fn ca_is_login_path(path: str) -> bool {
+    let lo = utf8_ascii_lower(path)
+    lo.contains("login") || lo.contains("signin") || lo.contains("sign-in") ||
+        lo.contains("auth") || lo.contains("token") || lo.contains("session")
+}
+
+pub fn ca_is_login_entry(method: str, path: str, status: u64) -> bool {
+    ascii_upper_method(method) == "POST" && ca_is_login_path(path) && status < 400
+}
+
+pub fn ca_split_auth_scheme(value: str) -> CaAuthSchemeOut {
+    let t = value.trim()
+    let lo = utf8_ascii_lower(t.clone())
+    let scheme_len: u64 = 0
+    if (lo.starts_with("bearer ")) {
+        scheme_len = 6
+    } else if (lo.starts_with("basic ") || lo.starts_with("token ")) {
+        scheme_len = 5
+    } else {
+        return CaAuthSchemeOut {}
+    }
+    let scheme = t[0..scheme_len].clone()
+    let tok = t[scheme_len..t.len()].trim()
+    if (tok == "") {
+        return CaAuthSchemeOut {}
+    }
+    CaAuthSchemeOut { matched: true, scheme: scheme, token: tok }
+}
+
+pub fn ca_title_case_header(name: str) -> str {
+    let s = name.clone()
+    let bs = std.bytes.of_str(s.clone())
+    let out = ""
+    let start_seg = true
+    let i: u64 = 0
+    while (i < bs.len()) {
+        let b = bs[i]
+        if (b == 45) {
+            out.push("-")
+            start_seg = true
+        } else {
+            let ch = s[i..(i + 1)].clone()
+            if (start_seg) {
+                out.push(ascii_upper_method(ch))
+                start_seg = false
+            } else {
+                out.push(utf8_ascii_lower(ch))
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn ca_split_steps(flags: Vec<bool>) -> u64 {
+    let cut = flags.len()
+    while (cut > 0 && flags[cut - 1]) {
+        cut -= 1
+    }
+    cut
+}
+
+pub fn ca_ui_risk(actions: Vec<str>) -> str {
+    let i: u64 = 0
+    while (i < actions.len()) {
+        let a = utf8_ascii_lower(actions[i].clone())
+        if (a == "fill" || a == "type" || a == "click" || a == "dblclick" ||
+            a == "press" || a == "check" || a == "uncheck" || a == "select") {
+            return "write"
+        }
+        i += 1
+    }
+    "read"
+}
+
+pub fn ca_field_name(value: str) -> str {
+    let s = value.clone()
+    let bs = std.bytes.of_str(s.clone())
+    let out = ""
+    let prev_underscore = true
+    let i: u64 = 0
+    while (i < bs.len()) {
+        let b = bs[i]
+        if (ca_is_ascii_alnum(b)) {
+            if (i > 0 && ca_is_ascii_lower_or_digit(bs[i - 1]) && ca_is_ascii_upper(b)) {
+                if (!prev_underscore) {
+                    out.push("_")
+                }
+            }
+            out.push(utf8_ascii_lower(s[i..(i + 1)].clone()))
+            prev_underscore = false
+        } else {
+            if (!prev_underscore) {
+                out.push("_")
+                prev_underscore = true
+            }
+        }
+        i += 1
+    }
+    while (out.ends_with("_")) {
+        out = out[0..(out.len() - 1)].clone()
+    }
+    while (out.starts_with("_")) {
+        out = out[1..out.len()].clone()
+    }
+    out
+}
+
+pub fn ca_resource(value: str) -> str {
+    let n = ca_field_name(value)
+    if (n.len() > 3 && n.ends_with("ies")) {
+        let out = n[0..(n.len() - 3)].clone()
+        out.push("y")
+        return out
+    }
+    if (n.len() > 1 && n.ends_with("s") && !n.ends_with("ss") && !n.ends_with("us")) {
+        return n[0..(n.len() - 1)].clone()
+    }
+    n
+}
+
+pub fn ca_id_resource(key: str) -> str {
+    let n = ca_field_name(key)
+    if (n.ends_with("_id")) {
+        return ca_resource(n[0..(n.len() - 3)].clone())
+    }
+    if (n.ends_with("_ids")) {
+        return ca_resource(n[0..(n.len() - 4)].clone())
+    }
+    ""
+}
+
+fn ca_is_all_digits(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    if (bs.len() == 0) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < bs.len()) {
+        if (!ca_is_ascii_digit(bs[i])) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn ca_is_path_action(n: str) -> bool {
+    n == "create" || n == "update" || n == "delete" || n == "list" ||
+        n == "detail" || n == "search" || n == "new" || n == "get"
+}
+
+pub fn ca_path_resource(path: str, value: str) -> str {
+    let s = path.clone()
+    let bs = std.bytes.of_str(s.clone())
+    let last = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while (i <= bs.len()) {
+        if (i == bs.len() || bs[i] == 47) {
+            if (i > start) {
+                let seg = s[start..i].clone()
+                if (seg != value && !ca_is_all_digits(seg.clone()) && !seg.starts_with("{{")) {
+                    let nf = ca_field_name(seg.clone())
+                    if (nf != "" && !ca_is_path_action(nf)) {
+                        last = seg
+                    }
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if (last == "") {
+        return ""
+    }
+    ca_resource(last)
+}
+
+pub fn ca_sanitize_env_account_id(raw: str) -> str {
+    let lo = utf8_ascii_lower(raw)
+    let bs = std.bytes.of_str(lo.clone())
+    let out = ""
+    let prev_dash = false
+    let i: u64 = 0
+    while (i < bs.len()) {
+        let b = bs[i]
+        if (ca_is_ascii_lower_or_digit(b) || b == 95 || b == 45) {
+            out.push(lo[i..(i + 1)].clone())
+            prev_dash = b == 45
+        } else if (!prev_dash) {
+            out.push("-")
+            prev_dash = true
+        }
+        i += 1
+    }
+    while (out.len() > 0) {
+        let b0 = std.bytes.of_str(out.clone())[0]
+        if (ca_is_ascii_lower_or_digit(b0)) {
+            break
+        }
+        out = out[1..out.len()].clone()
+    }
+    while (out.ends_with("-")) {
+        out = out[0..(out.len() - 1)].clone()
+    }
+    if (out.len() > CA_MAX_ENV_ACCOUNT_ID_LEN) {
+        out = out[0..CA_MAX_ENV_ACCOUNT_ID_LEN].clone()
+    }
+    if (out == "") { "acc-default" } else { out }
+}
+
+pub fn ca_is_template_value(val: str) -> bool {
+    let t = val.trim()
+    if (t.starts_with("{{") && t.ends_with("}}") && t.len() > 4) {
+        return true
+    }
+    if (t.starts_with("$${ENV:") && t.ends_with("}") && t.len() > 7) {
+        return true
+    }
+    false
+}
+
+pub fn ca_technical_capture_label(method: str, path: str, status: u64) -> str {
+    let m = ascii_upper_method(method)
+    let verb = m.clone()
+    if (m == "GET") { verb = "查询" }
+    else if (m == "POST") { verb = "提交" }
+    else if (m == "PUT" || m == "PATCH") { verb = "修改" }
+    else if (m == "DELETE") { verb = "删除" }
+    let out = verb
+    out.push(" ")
+    out.push(path.clone())
+    if (status >= 400) {
+        out.push("（返回 ")
+        out.push(std.text.show(status))
+        out.push("）")
+    }
+    out
+}
+
+pub fn ca_clean_leading_actions(
+    start_url: str,
+    actions: Vec<CaActionStepInput>,
+    has_setup: bool,
+) -> CaCleanLeadingOut {
+    let idx: u64 = 0
+    let cur_url = start_url.clone()
+    if (idx < actions.len() && actions[idx].action == "tab_sync" && actions[idx].opened_urls.len() > 0) {
+        let all_blank = true
+        let j: u64 = 0
+        while (j < actions[idx].opened_urls.len()) {
+            let u = actions[idx].opened_urls[j].trim()
+            if (u != "" && u != "about:blank") {
+                all_blank = false
+                break
+            }
+            j += 1
+        }
+        if (all_blank) {
+            idx += 1
+        }
+    }
+    if (!has_setup && idx < actions.len() && actions[idx].action == "goto" && actions[idx].url.trim() != "") {
+        cur_url = actions[idx].url.trim()
+        idx += 1
+    }
+    CaCleanLeadingOut {
+        start_url: cur_url,
+        dropped_count: idx,
+        remaining_start_index: idx,
+    }
+}
+
+pub fn ca_is_prefix_already_prepended(prefix_sigs: Vec<str>, action_sigs: Vec<str>) -> bool {
+    if (action_sigs.len() < prefix_sigs.len()) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < prefix_sigs.len()) {
+        if (action_sigs[i] != prefix_sigs[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn ca_cap_string_result(value: str, max_chars: u64) -> CaCapOut {
+    let limit = if (max_chars == 0) { CA_MAX_RAW_OUTPUT_CHARS } else { max_chars }
+    if (value.len() <= limit) {
+        return CaCapOut { value: value.clone(), truncated: false, total_chars: value.len() }
+    }
+    CaCapOut {
+        value: value[0..limit].clone(),
+        truncated: true,
+        total_chars: value.len(),
+    }
+}
+
+fn ca_is_value_taking_flag(flag: str) -> bool {
+    flag == "-s" || flag == "--selector" || flag == "-d" || flag == "--depth" ||
+        flag == "--grep" || flag == "--context" || flag == "-C" ||
+        flag == "--offset" || flag == "--limit" || flag == "--screenshot-dir" ||
+        flag == "--screenshot-format" || flag == "--screenshot-quality"
+}
+
+pub fn ca_option(args: Vec<str>, names: Vec<str>) -> CaOptionOut {
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i].clone()
+        let j: u64 = 0
+        while (j < names.len()) {
+            let n = names[j].clone()
+            if (a == n) {
+                if (i + 1 < args.len()) {
+                    return CaOptionOut { found: true, value: args[i + 1].clone() }
+                }
+                return CaOptionOut { found: false, value: "" }
+            }
+            let prefix = n.clone()
+            prefix.push("=")
+            if (a.starts_with(prefix.clone())) {
+                return CaOptionOut { found: true, value: a[prefix.len()..a.len()].clone() }
+            }
+            j += 1
+        }
+        if (ca_is_value_taking_flag(a)) {
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    CaOptionOut { found: false, value: "" }
+}
+
+pub fn ca_classify_locator_token(token: str) -> CaLocatorClassOut {
+    let t = token.trim()
+    if (t == "") {
+        return CaLocatorClassOut { kind: "empty", target: "", error: "定位符不能为空" }
+    }
+    if (is_bare_ref_token(t.clone())) {
+        let err = "ref 需要带 @ 前缀，请改用 @"
+        err.push(t.clone())
+        return CaLocatorClassOut { kind: "bare_ref", target: t, error: err }
+    }
+    if (t.starts_with("@") && t.len() > 1) {
+        let rest = "aria-ref="
+        rest.push(t[1..t.len()].clone())
+        return CaLocatorClassOut { kind: "aria_ref", target: rest, error: "" }
+    }
+    if (t.contains(" >> ")) {
+        return CaLocatorClassOut { kind: "chain", target: t, error: "" }
+    }
+    if (t.starts_with("testid=")) {
+        return CaLocatorClassOut { kind: "testid", target: t, error: "" }
+    }
+    if (t.starts_with("label=")) {
+        return CaLocatorClassOut { kind: "label", target: t, error: "" }
+    }
+    if (t.starts_with("placeholder=")) {
+        return CaLocatorClassOut { kind: "placeholder", target: t, error: "" }
+    }
+    CaLocatorClassOut { kind: "css", target: t, error: "" }
+}
+
+pub fn ca_detect_doc_anomaly(
+    resource_type: str,
+    content_type: str,
+    content_length: str,
+    has_content_length: bool,
+) -> CaDocAnomalyOut {
+    let rt = utf8_ascii_lower(resource_type.trim())
+    if (rt != "document" && rt != "iframe") {
+        return CaDocAnomalyOut {}
+    }
+    let semi = content_type.find(";") ?? content_type.len()
+    let mime = utf8_ascii_lower(content_type[0..semi].trim())
+    if (mime != "" && mime != "text/html" && mime != "application/xhtml+xml" && mime != "text/plain") {
+        return CaDocAnomalyOut { is_anomaly: true, kind: "non_html_document" }
+    }
+    if (has_content_length && content_length.trim() == "0") {
+        return CaDocAnomalyOut { is_anomaly: true, kind: "zero_byte_document" }
+    }
+    CaDocAnomalyOut {}
+}
+
+pub fn ca_is_valid_jpeg_envelope(first: u64, second: u64, second_last: u64, last: u64, byte_len: u64) -> bool {
+    byte_len >= 4 && first == 255 && second == 216 && second_last == 255 && last == 217
+}
+
+pub fn ca_is_native_only_option(opt: str) -> bool {
+    opt == "--annotate" || opt == "--if-changed" || opt == "--threshold"
+}
+
+pub fn ca_format_receipt_suffix(format: str) -> str {
+    if (utf8_ascii_lower(format.trim()) == "png") { ".png" } else { ".jpg" }
+}
+
+pub fn route_recorder_compile_actions_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<RecorderCompileActionsReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let res = RecorderCompileActionsRes { ok: true, op: req.op.clone(), backend: "blood" }
+    if (req.op == "is_drop_header") {
+        res.flag = ca_is_drop_header(req.key.clone())
+    } else if (req.op == "is_non_auth_cookie") {
+        res.flag = ca_is_non_auth_cookie(req.key.clone())
+    } else if (req.op == "is_login_path") {
+        res.flag = ca_is_login_path(req.path.clone())
+    } else if (req.op == "is_login_entry") {
+        res.flag = ca_is_login_entry(req.method.clone(), req.path.clone(), req.status)
+    } else if (req.op == "split_auth_scheme") {
+        res.auth_scheme = ca_split_auth_scheme(req.value.clone())
+        res.flag = res.auth_scheme.matched
+    } else if (req.op == "title_case_header") {
+        res.text = ca_title_case_header(req.key.clone())
+    } else if (req.op == "split_steps") {
+        res.count = ca_split_steps(req.flags)
+    } else if (req.op == "ui_risk") {
+        res.text = ca_ui_risk(req.action_names)
+    } else if (req.op == "field_name") {
+        res.text = ca_field_name(req.text.clone())
+    } else if (req.op == "resource") {
+        res.text = ca_resource(req.text.clone())
+    } else if (req.op == "id_resource") {
+        res.text = ca_id_resource(req.key.clone())
+    } else if (req.op == "path_resource") {
+        res.text = ca_path_resource(req.path.clone(), req.value.clone())
+    } else if (req.op == "sanitize_env_account_id") {
+        res.text = ca_sanitize_env_account_id(req.text.clone())
+    } else if (req.op == "is_template_value") {
+        res.flag = ca_is_template_value(req.value.clone())
+    } else if (req.op == "technical_capture_label") {
+        res.text = ca_technical_capture_label(req.method.clone(), req.path.clone(), req.status)
+    } else if (req.op == "clean_leading_actions") {
+        res.clean_leading = ca_clean_leading_actions(req.start_url.clone(), req.actions, req.has_setup)
+    } else if (req.op == "prefix_already_prepended") {
+        res.flag = ca_is_prefix_already_prepended(req.prefix_sigs, req.action_sigs)
+    } else if (req.op == "cap_string_result") {
+        res.cap = ca_cap_string_result(req.value.clone(), req.max_chars)
+    } else if (req.op == "option") {
+        res.option = ca_option(req.args, req.names)
+        res.flag = res.option.found
+    } else if (req.op == "classify_locator") {
+        res.locator = ca_classify_locator_token(req.text.clone())
+    } else if (req.op == "detect_doc_anomaly") {
+        res.anomaly = ca_detect_doc_anomaly(
+            req.resource_type.clone(), req.content_type.clone(),
+            req.content_length.clone(), req.has_content_length,
+        )
+        res.flag = res.anomaly.is_anomaly
+    } else if (req.op == "valid_jpeg_envelope") {
+        res.flag = ca_is_valid_jpeg_envelope(req.first_byte, req.second_byte, req.second_last_byte, req.last_byte, req.byte_len)
+    } else if (req.op == "is_native_only_option") {
+        res.flag = ca_is_native_only_option(req.key.clone())
+    } else if (req.op == "receipt_suffix") {
+        res.text = ca_format_receipt_suffix(req.text.clone())
+    } else {
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"unknown_op\"}"),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "r79 recorder_compile_actions naming, leading actions, anomaly, and jpeg envelope" {
+    assert(ca_field_name("orderItemIds") == "order_item_ids")
+    assert(ca_id_resource("orderItemIds") == "order_item")
+    assert(ca_resource("categories") == "category")
+    assert(ca_resource("status") == "status")
+    assert(ca_resource("address") == "address")
+    assert(ca_path_resource("/api/orders/42/detail", "42") == "order")
+    assert(ca_technical_capture_label("POST", "/api/orders", 500) == "提交 /api/orders（返回 500）")
+    assert(ca_sanitize_env_account_id("___") == "acc-default")
+    assert(ca_is_template_value("{{order_id}}"))
+    assert(ca_is_template_value("$${ENV:API_TOKEN}"))
+    assert(!ca_is_template_value("plain"))
+    assert(ca_is_login_entry("POST", "/api/v1/auth/signin", 200))
+    assert(!ca_is_login_entry("GET", "/login", 200))
+    assert(ca_is_drop_header("Sec-Fetch-Site"))
+    assert(!ca_is_drop_header("X-Trace-Id"))
+    assert(ca_is_non_auth_cookie("acw_sc__v2"))
+    assert(!ca_is_non_auth_cookie("sessionid"))
+
+    let cl = ca_clean_leading_actions("", [
+        CaActionStepInput { action: "tab_sync", opened_urls: ["about:blank"] },
+        CaActionStepInput { action: "goto", url: "https://ex.com/home" },
+        CaActionStepInput { action: "click" },
+    ], false)
+    assert(cl.start_url == "https://ex.com/home" && cl.dropped_count == 2 && cl.remaining_start_index == 2)
+
+    let fs: Vec<bool> = [false, true, false, true, true]
+    assert(ca_split_steps(fs) == 3)
+    let r_read: Vec<str> = ["goto", "hover"]
+    let r_write: Vec<str> = ["goto", "fill"]
+    assert(ca_ui_risk(r_read) == "read" && ca_ui_risk(r_write) == "write")
+
+    let a1 = ca_detect_doc_anomaly("document", "application/json; charset=utf-8", "0", true)
+    assert(a1.is_anomaly && a1.kind == "non_html_document")
+    let a2 = ca_detect_doc_anomaly("iframe", "text/html", "0", true)
+    assert(a2.is_anomaly && a2.kind == "zero_byte_document")
+
+    assert(ca_is_valid_jpeg_envelope(255, 216, 255, 217, 4))
+    assert(!ca_is_valid_jpeg_envelope(255, 216, 255, 217, 3))
+}

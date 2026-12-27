@@ -661,6 +661,26 @@ pub fn route_runs_settlement_eval(state: PersistedState, body: str) -> RouteResu
     }
 }
 
+pub fn cli_sync_conflicts_json(raw_json: str) -> (i64, str) {
+    let req = std.json.decode<SyncConflictsEvalReq>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"ok\":false,\"error\":\"invalid_json\"}")
+        }
+    }
+    let res = eval_sync_conflicts(req)
+    (0, std.json.encode(res))
+}
+
+pub fn cli_run_settlement_json(raw_json: str) -> (i64, str) {
+    let req = std.json.decode<SettlementEvalReq>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"ok\":false,\"error\":\"invalid_json\"}")
+        }
+    }
+    let res = eval_run_settlement(req)
+    (0, std.json.encode(res))
+}
+
 test "r78 sync_settlement conflicts and run settlement" {
     assert(is_valid_conflict_id("sync-0123456789ab"))
     assert(!is_valid_conflict_id("-bad"))

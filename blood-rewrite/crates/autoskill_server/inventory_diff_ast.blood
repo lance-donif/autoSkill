@@ -1,0 +1,842 @@
+namespace autoskill_server
+
+// R79 Track 3: Pure deterministic helpers from
+// - skills/autoskill/app/autoskill/inventory/diff.mts
+// - skills/autoskill/app/autoskill/inventory/html-ast-analyzer.mts
+// Windows-native compatible, zero fs/DB I/O.
+
+pub const IDA_ENTITY_DIGEST_LEN: u64 = 16
+pub const IDA_DEFAULT_STATE_KIND: str = "page"
+
+@derive(std.Json)
+pub struct InvDiffPageMetadata {
+    pub state_kind: str = ""
+    pub active_tab: str = ""
+    pub business_state: str = ""
+    pub dialog_label: str = ""
+}
+
+@derive(std.Json)
+pub struct InvDiffPageInput {
+    pub page_id: str = ""
+    pub route_pattern: str = ""
+    pub title: str = ""
+    pub module: str = ""
+    pub state_hash: str = ""
+    pub status: str = ""
+    pub metadata: InvDiffPageMetadata = InvDiffPageMetadata {}
+}
+
+@derive(std.Json)
+pub struct InvDiffFeatureInput {
+    pub feature_id: str = ""
+    pub page_id: str = ""
+    pub module: str = ""
+    pub name: str = ""
+    pub category: str = ""
+    pub status: str = ""
+    pub constraints_json: str = ""
+    pub constraints_meta_json: str = ""
+    pub constraint_sources_json: str = ""
+}
+
+@derive(std.Json)
+pub struct InvDiffControlInput {
+    pub control_id: str = ""
+    pub page_id: str = ""
+    pub feature_id: str = ""
+    pub name: str = ""
+    pub label: str = ""
+    pub field: str = ""
+    pub role: str = ""
+    pub tag: str = ""
+    pub input_type: str = ""
+    pub control_kind: str = ""
+    pub selector: str = ""
+    pub constraints_json: str = ""
+    pub constraints_meta_json: str = ""
+    pub constraint_sources_json: str = ""
+    pub in_dialog: bool = false
+    pub in_global_nav: bool = false
+}
+
+@derive(std.Json)
+pub struct InvDiffKvEntry {
+    pub id: str = ""
+    pub digest: str = ""
+}
+
+@derive(std.Json)
+pub struct InvDiffDigestMaps {
+    pub pages: Vec<InvDiffKvEntry> = []
+    pub features: Vec<InvDiffKvEntry> = []
+    pub controls: Vec<InvDiffKvEntry> = []
+}
+
+@derive(std.Json)
+pub struct InvDiffSnapshotInput {
+    pub pages: Vec<InvDiffPageInput> = []
+    pub features: Vec<InvDiffFeatureInput> = []
+    pub controls: Vec<InvDiffControlInput> = []
+    pub has_digests: bool = false
+    pub digests: InvDiffDigestMaps = InvDiffDigestMaps {}
+}
+
+@derive(std.Json)
+pub struct InvDiffEvalReq {
+    pub before: InvDiffSnapshotInput = InvDiffSnapshotInput {}
+    pub after: InvDiffSnapshotInput = InvDiffSnapshotInput {}
+}
+
+@derive(std.Json)
+pub struct InvEntityDiffOut {
+    pub added: Vec<str> = []
+    pub modified: Vec<str> = []
+    pub removed: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct InvConstraintDeltaOut {
+    pub key: str = ""
+    pub before_json: str = "undefined"
+    pub after_json: str = "undefined"
+    pub before_source: str = ""
+    pub after_source: str = ""
+    pub has_before_source: bool = false
+    pub has_after_source: bool = false
+}
+
+@derive(std.Json)
+pub struct InvControlConstraintChangeOut {
+    pub control_id: str = ""
+    pub field: str = ""
+    pub changes: Vec<InvConstraintDeltaOut> = []
+}
+
+@derive(std.Json)
+pub struct InvDiffSummaryOut {
+    pub pages_added: u64 = 0
+    pub pages_modified: u64 = 0
+    pub pages_removed: u64 = 0
+    pub features_added: u64 = 0
+    pub features_modified: u64 = 0
+    pub features_removed: u64 = 0
+    pub controls_added: u64 = 0
+    pub controls_modified: u64 = 0
+    pub controls_removed: u64 = 0
+    pub constraint_changes: u64 = 0
+    pub has_changes: bool = false
+}
+
+@derive(std.Json)
+pub struct InvDiffEvalRes {
+    pub ok: bool = true
+    pub pages: InvEntityDiffOut = InvEntityDiffOut {}
+    pub features: InvEntityDiffOut = InvEntityDiffOut {}
+    pub controls: InvEntityDiffOut = InvEntityDiffOut {}
+    pub constraint_changes: Vec<InvControlConstraintChangeOut> = []
+    pub removed_features: Vec<str> = []
+    pub modified_features: Vec<str> = []
+    pub removed_controls: Vec<str> = []
+    pub modified_controls: Vec<str> = []
+    pub removed_routes: Vec<str> = []
+    pub modified_routes: Vec<str> = []
+    pub summary: InvDiffSummaryOut = InvDiffSummaryOut {}
+    pub digests: InvDiffDigestMaps = InvDiffDigestMaps {}
+    pub backend: str = "blood"
+}
+
+@derive(std.Json)
+pub struct HtmlAstAnalyzeReq {
+    pub html: str = ""
+    pub url: str = ""
+}
+
+@derive(std.Json)
+pub struct HtmlFormSummaryOut {
+    pub id: str = ""
+    pub action: str = ""
+    pub method: str = "GET"
+    pub has_submit_button: bool = false
+    pub has_onsubmit: bool = false
+    pub is_js_action: bool = false
+    pub field_count: u64 = 0
+    pub is_bogus_static_form: bool = false
+}
+
+@derive(std.Json)
+pub struct HtmlAstAnalyzeRes {
+    pub ok: bool = true
+    pub engine: str = "blood_scanner"
+    pub url: str = ""
+    pub script_count: u64 = 0
+    pub external_script_count: u64 = 0
+    pub inline_handler_count: u64 = 0
+    pub has_js_behavior: bool = false
+    pub has_window_dialog_api: bool = false
+    pub has_ajax_or_async: bool = false
+    pub has_shadow_dom: bool = false
+    pub forms: Vec<HtmlFormSummaryOut> = []
+    pub real_submittable_forms_count: u64 = 0
+    pub bogus_static_forms_count: u64 = 0
+    pub is_static_form_fixture: bool = false
+    pub single_link_nav: bool = false
+    pub links_count: u64 = 0
+    pub buttons_count: u64 = 0
+    pub inputs_count: u64 = 0
+    pub has_native_details: bool = false
+    pub details_count: u64 = 0
+    pub has_native_dialog_el: bool = false
+    pub hidden_elements_count: u64 = 0
+    pub iframe_count: u64 = 0
+    pub empty_iframe_count: u64 = 0
+    pub table_count: u64 = 0
+    pub has_colspan_or_rowspan: bool = false
+    pub archetype: str = "pure_static"
+    pub backend: str = "blood"
+}
+
+fn ida_entity_digest(canonical_json: str) -> str {
+    let h = sha256_hex_str(canonical_json)
+    h[0..IDA_ENTITY_DIGEST_LEN].clone()
+}
+
+fn ida_unwrap_val(v: JsonVal) -> (JsonVal, str) {
+    match v {
+        JsonVal.Obj { entries } => {
+            let has_val = false
+            let inner = JsonVal.Null
+            let src = ""
+            let i: u64 = 0
+            while (i < entries.len()) {
+                if (entries[i].key == "value") {
+                    has_val = true
+                    inner = clone_json_val(entries[i].val)
+                } else if (entries[i].key == "source") {
+                    match entries[i].val {
+                        JsonVal.Str { v: s } => { src = s.clone() },
+                        _ => {},
+                    }
+                }
+                i += 1
+            }
+            if (has_val && entries.len() <= 3) {
+                return (inner, src)
+            }
+            (clone_json_val(v), "")
+        },
+        _ => (clone_json_val(v), ""),
+    }
+}
+
+fn ida_canonical_constraints(raw_json: str) -> str {
+    if (raw_json.trim() == "") {
+        return "{}"
+    }
+    let (ok_j, jv) = parse_json_val(raw_json)
+    if (!ok_j) {
+        return "{}"
+    }
+    match jv {
+        JsonVal.Obj { entries } => {
+            let cleaned: Vec<JsonKv> = []
+            let i: u64 = 0
+            while (i < entries.len()) {
+                let k = entries[i].key.clone()
+                let (inner, _) = ida_unwrap_val(clone_json_val(entries[i].val))
+                match inner {
+                    JsonVal.Null => {},
+                    _ => cleaned.push(JsonKv { key: k, val: inner }),
+                }
+                i += 1
+            }
+            canonicalize_json_val(JsonVal.Obj { entries: cleaned })
+        },
+        _ => "{}",
+    }
+}
+
+fn ida_page_signature(p: InvDiffPageInput) -> str {
+    let sk = if (p.metadata.state_kind != "") { p.metadata.state_kind.clone() } else { IDA_DEFAULT_STATE_KIND }
+    let out = "{\"active_tab\":\""
+    out.push(json_escape(p.metadata.active_tab.clone()))
+    out.push("\",\"business_state\":\"")
+    out.push(json_escape(p.metadata.business_state.clone()))
+    out.push("\",\"dialog_label\":\"")
+    out.push(json_escape(p.metadata.dialog_label.clone()))
+    out.push("\",\"module\":\"")
+    out.push(json_escape(p.module.clone()))
+    out.push("\",\"page_id\":\"")
+    out.push(json_escape(p.page_id.clone()))
+    out.push("\",\"route_pattern\":\"")
+    out.push(json_escape(p.route_pattern.clone()))
+    out.push("\",\"state_hash\":\"")
+    out.push(json_escape(p.state_hash.clone()))
+    out.push("\",\"state_kind\":\"")
+    out.push(json_escape(sk))
+    out.push("\",\"status\":\"")
+    out.push(json_escape(p.status.clone()))
+    out.push("\",\"title\":\"")
+    out.push(json_escape(p.title.clone()))
+    out.push("\"}")
+    out
+}
+
+fn ida_feature_signature(f: InvDiffFeatureInput) -> str {
+    let cj = if (f.constraints_meta_json != "") { f.constraints_meta_json.clone() } else { f.constraints_json.clone() }
+    let sj = if (f.constraint_sources_json != "") { ida_canonical_constraints(f.constraint_sources_json.clone()) } else { "{}" }
+    let out = "{\"category\":\""
+    out.push(json_escape(f.category.clone()))
+    out.push("\",\"constraint_sources\":")
+    out.push(sj)
+    out.push(",\"constraints\":")
+    out.push(ida_canonical_constraints(cj))
+    out.push(",\"feature_id\":\"")
+    out.push(json_escape(f.feature_id.clone()))
+    out.push("\",\"module\":\"")
+    out.push(json_escape(f.module.clone()))
+    out.push("\",\"name\":\"")
+    out.push(json_escape(f.name.clone()))
+    out.push("\",\"page_id\":\"")
+    out.push(json_escape(f.page_id.clone()))
+    out.push("\",\"status\":\"")
+    out.push(json_escape(f.status.clone()))
+    out.push("\"}")
+    out
+}
+
+fn ida_control_signature(c: InvDiffControlInput) -> str {
+    let cj = if (c.constraints_meta_json != "") { c.constraints_meta_json.clone() } else { c.constraints_json.clone() }
+    let sj = if (c.constraint_sources_json != "") { ida_canonical_constraints(c.constraint_sources_json.clone()) } else { "{}" }
+    let out = "{\"constraint_sources\":"
+    out.push(sj)
+    out.push(",\"constraints\":")
+    out.push(ida_canonical_constraints(cj))
+    out.push(",\"control_id\":\"")
+    out.push(json_escape(c.control_id.clone()))
+    out.push("\",\"control_kind\":\"")
+    out.push(json_escape(c.control_kind.clone()))
+    out.push("\",\"feature_id\":\"")
+    out.push(json_escape(c.feature_id.clone()))
+    out.push("\",\"field\":\"")
+    out.push(json_escape(c.field.clone()))
+    out.push("\",\"in_dialog\":")
+    out.push(if (c.in_dialog) { "true" } else { "false" })
+    out.push(",\"in_global_nav\":")
+    out.push(if (c.in_global_nav) { "true" } else { "false" })
+    out.push(",\"input_type\":\"")
+    out.push(json_escape(c.input_type.clone()))
+    out.push("\",\"label\":\"")
+    out.push(json_escape(c.label.clone()))
+    out.push("\",\"name\":\"")
+    out.push(json_escape(c.name.clone()))
+    out.push("\",\"page_id\":\"")
+    out.push(json_escape(c.page_id.clone()))
+    out.push("\",\"role\":\"")
+    out.push(json_escape(c.role.clone()))
+    out.push("\",\"selector\":\"")
+    out.push(json_escape(c.selector.clone()))
+    out.push("\",\"tag\":\"")
+    out.push(json_escape(c.tag.clone()))
+    out.push("\"}")
+    out
+}
+
+fn ida_clone_kv_vec(xs: Vec<InvDiffKvEntry>) -> Vec<InvDiffKvEntry> {
+    let out: Vec<InvDiffKvEntry> = []
+    let i: u64 = 0
+    while (i < xs.len()) {
+        out.push(InvDiffKvEntry { id: xs[i].id.clone(), digest: xs[i].digest.clone() })
+        i += 1
+    }
+    out
+}
+
+fn ida_index_digests(snap: InvDiffSnapshotInput) -> InvDiffDigestMaps {
+    if (snap.has_digests) {
+        return InvDiffDigestMaps {
+            pages: ida_clone_kv_vec(snap.digests.pages),
+            features: ida_clone_kv_vec(snap.digests.features),
+            controls: ida_clone_kv_vec(snap.digests.controls),
+        }
+    }
+    let pages: Vec<InvDiffKvEntry> = []
+    let pi: u64 = 0
+    while (pi < snap.pages.len()) {
+        let pid = snap.pages[pi].page_id.clone()
+        if (pid != "") {
+            pages.push(InvDiffKvEntry { id: pid, digest: ida_entity_digest(ida_page_signature(snap.pages[pi])) })
+        }
+        pi += 1
+    }
+    let features: Vec<InvDiffKvEntry> = []
+    let fi: u64 = 0
+    while (fi < snap.features.len()) {
+        let fid = snap.features[fi].feature_id.clone()
+        if (fid != "") {
+            features.push(InvDiffKvEntry { id: fid, digest: ida_entity_digest(ida_feature_signature(snap.features[fi])) })
+        }
+        fi += 1
+    }
+    let controls: Vec<InvDiffKvEntry> = []
+    let ci: u64 = 0
+    while (ci < snap.controls.len()) {
+        let cid = snap.controls[ci].control_id.clone()
+        if (cid != "") {
+            controls.push(InvDiffKvEntry { id: cid, digest: ida_entity_digest(ida_control_signature(snap.controls[ci])) })
+        }
+        ci += 1
+    }
+    InvDiffDigestMaps { pages: pages, features: features, controls: controls }
+}
+
+fn ida_find_digest(xs: Vec<InvDiffKvEntry>, id: str) -> (bool, str) {
+    let i: u64 = 0
+    while (i < xs.len()) {
+        if (xs[i].id == id) {
+            return (true, xs[i].digest.clone())
+        }
+        i += 1
+    }
+    (false, "")
+}
+
+fn ida_diff_maps(before: Vec<InvDiffKvEntry>, after: Vec<InvDiffKvEntry>) -> InvEntityDiffOut {
+    let added: Vec<str> = []
+    let modified: Vec<str> = []
+    let removed: Vec<str> = []
+    let i: u64 = 0
+    while (i < after.len()) {
+        let id = after[i].id.clone()
+        let (found, bdig) = ida_find_digest(before.clone(), id.clone())
+        if (!found) {
+            added.push(id)
+        } else if (bdig != after[i].digest) {
+            modified.push(id)
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while (j < before.len()) {
+        let id = before[j].id.clone()
+        let (found, _) = ida_find_digest(after.clone(), id.clone())
+        if (!found) {
+            removed.push(id)
+        }
+        j += 1
+    }
+    InvEntityDiffOut {
+        added: sort_str_vec(added),
+        modified: sort_str_vec(modified),
+        removed: sort_str_vec(removed),
+    }
+}
+
+fn ida_json_obj_lookup(raw_json: str, key: str) -> (bool, str, str) {
+    if (raw_json.trim() == "") {
+        return (false, "undefined", "")
+    }
+    let (ok_j, jv) = parse_json_val(raw_json)
+    if (!ok_j) {
+        return (false, "undefined", "")
+    }
+    match jv {
+        JsonVal.Obj { entries } => {
+            let i: u64 = 0
+            while (i < entries.len()) {
+                if (entries[i].key == key) {
+                    let (inner, src) = ida_unwrap_val(clone_json_val(entries[i].val))
+                    return (true, canonicalize_json_val(inner), src)
+                }
+                i += 1
+            }
+            (false, "undefined", "")
+        },
+        _ => (false, "undefined", ""),
+    }
+}
+
+fn ida_json_obj_keys(raw_json: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    if (raw_json.trim() == "") {
+        return keys
+    }
+    let (ok_j, jv) = parse_json_val(raw_json)
+    if (!ok_j) {
+        return keys
+    }
+    match jv {
+        JsonVal.Obj { entries } => {
+            let i: u64 = 0
+            while (i < entries.len()) {
+                keys.push(entries[i].key.clone())
+                i += 1
+            }
+        },
+        _ => {},
+    }
+    keys
+}
+
+fn ida_diff_control_constraints(before_c: InvDiffControlInput, after_c: InvDiffControlInput) -> Vec<InvConstraintDeltaOut> {
+    let bj = if (before_c.constraints_meta_json != "") { before_c.constraints_meta_json.clone() } else { before_c.constraints_json.clone() }
+    let aj = if (after_c.constraints_meta_json != "") { after_c.constraints_meta_json.clone() } else { after_c.constraints_json.clone() }
+    let bkeys = ida_json_obj_keys(bj.clone())
+    let akeys = ida_json_obj_keys(aj.clone())
+    let all_keys: Vec<str> = []
+    let i: u64 = 0
+    while (i < bkeys.len()) {
+        if (!ri_vec_has(all_keys.clone(), bkeys[i].clone())) {
+            all_keys.push(bkeys[i].clone())
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while (j < akeys.len()) {
+        if (!ri_vec_has(all_keys.clone(), akeys[j].clone())) {
+            all_keys.push(akeys[j].clone())
+        }
+        j += 1
+    }
+    let sorted = sort_str_vec(all_keys)
+    let out: Vec<InvConstraintDeltaOut> = []
+    let k: u64 = 0
+    while (k < sorted.len()) {
+        let key = sorted[k].clone()
+        let (_, bval, bsrc_in) = ida_json_obj_lookup(bj.clone(), key.clone())
+        let (_, aval, asrc_in) = ida_json_obj_lookup(aj.clone(), key.clone())
+        let (_, bsrc_map, _) = ida_json_obj_lookup(before_c.constraint_sources_json.clone(), key.clone())
+        let (_, asrc_map, _) = ida_json_obj_lookup(after_c.constraint_sources_json.clone(), key.clone())
+        let bsrc = if (bsrc_in != "") { bsrc_in } else if (bsrc_map != "undefined") { strip_outer_quotes(bsrc_map) } else { "" }
+        let asrc = if (asrc_in != "") { asrc_in } else if (asrc_map != "undefined") { strip_outer_quotes(asrc_map) } else { "" }
+        if (bval != aval || bsrc != asrc) {
+            out.push(InvConstraintDeltaOut {
+                key: key,
+                before_json: bval,
+                after_json: aval,
+                before_source: bsrc.clone(),
+                after_source: asrc.clone(),
+                has_before_source: bsrc != "",
+                has_after_source: asrc != "",
+            })
+        }
+        k += 1
+    }
+    out
+}
+
+fn ida_collect_routes(pages: Vec<InvDiffPageInput>, page_ids: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < pages.len()) {
+        if (ri_vec_has(page_ids.clone(), pages[i].page_id.clone()) && pages[i].route_pattern != "") {
+            if (!ri_vec_has(out.clone(), pages[i].route_pattern.clone())) {
+                out.push(pages[i].route_pattern.clone())
+            }
+        }
+        i += 1
+    }
+    sort_str_vec(out)
+}
+
+pub fn ida_eval_diff(req: InvDiffEvalReq) -> InvDiffEvalRes {
+    let bdig = ida_index_digests(req.before)
+    let adig = ida_index_digests(req.after)
+    let pages_diff = ida_diff_maps(bdig.pages, adig.pages)
+    let feats_diff = ida_diff_maps(bdig.features, adig.features)
+    let ctls_diff = ida_diff_maps(bdig.controls, adig.controls)
+
+    let cchanges: Vec<InvControlConstraintChangeOut> = []
+    let total_cc: u64 = 0
+    if (req.before.controls.len() > 0 && req.after.controls.len() > 0) {
+        let mi: u64 = 0
+        while (mi < ctls_diff.modified.len()) {
+            let cid = ctls_diff.modified[mi].clone()
+            let bi: i64 = -1
+            let ai: i64 = -1
+            let k: u64 = 0
+            while (k < req.before.controls.len()) {
+                if (req.before.controls[k].control_id == cid) { bi = k.to_i64(); break }
+                k += 1
+            }
+            let m: u64 = 0
+            while (m < req.after.controls.len()) {
+                if (req.after.controls[m].control_id == cid) { ai = m.to_i64(); break }
+                m += 1
+            }
+            if (bi >= 0 && ai >= 0) {
+                let deltas = ida_diff_control_constraints(req.before.controls[bi.to_u64()], req.after.controls[ai.to_u64()])
+                if (deltas.len() > 0) {
+                    let nxt = req.after.controls[ai.to_u64()]
+                    let field = if (nxt.field != "") { nxt.field.clone() } else if (nxt.label != "") { nxt.label.clone() } else { cid.clone() }
+                    total_cc += deltas.len()
+                    cchanges.push(InvControlConstraintChangeOut { control_id: cid, field: field, changes: deltas })
+                }
+            }
+            mi += 1
+        }
+    }
+
+    let rem_routes = ida_collect_routes(req.before.pages, pages_diff.removed.clone())
+    let mod_routes = ida_collect_routes(req.after.pages, pages_diff.modified.clone())
+    let has_chg = (pages_diff.added.len() + pages_diff.modified.len() + pages_diff.removed.len() +
+        feats_diff.added.len() + feats_diff.modified.len() + feats_diff.removed.len() +
+        ctls_diff.added.len() + ctls_diff.modified.len() + ctls_diff.removed.len()) > 0
+
+    let rf = sort_str_vec(feats_diff.removed.clone())
+    let mf = sort_str_vec(feats_diff.modified.clone())
+    let rc = sort_str_vec(ctls_diff.removed.clone())
+    let mc = sort_str_vec(ctls_diff.modified.clone())
+
+    InvDiffEvalRes {
+        ok: true,
+        pages: InvEntityDiffOut { added: sort_str_vec(pages_diff.added.clone()), modified: sort_str_vec(pages_diff.modified.clone()), removed: sort_str_vec(pages_diff.removed.clone()) },
+        features: InvEntityDiffOut { added: sort_str_vec(feats_diff.added.clone()), modified: sort_str_vec(feats_diff.modified.clone()), removed: sort_str_vec(feats_diff.removed.clone()) },
+        controls: InvEntityDiffOut { added: sort_str_vec(ctls_diff.added.clone()), modified: sort_str_vec(ctls_diff.modified.clone()), removed: sort_str_vec(ctls_diff.removed.clone()) },
+        constraint_changes: cchanges,
+        removed_features: rf,
+        modified_features: mf,
+        removed_controls: rc,
+        modified_controls: mc,
+        removed_routes: rem_routes,
+        modified_routes: mod_routes,
+        summary: InvDiffSummaryOut {
+            pages_added: pages_diff.added.len(),
+            pages_modified: pages_diff.modified.len(),
+            pages_removed: pages_diff.removed.len(),
+            features_added: feats_diff.added.len(),
+            features_modified: feats_diff.modified.len(),
+            features_removed: feats_diff.removed.len(),
+            controls_added: ctls_diff.added.len(),
+            controls_modified: ctls_diff.modified.len(),
+            controls_removed: ctls_diff.removed.len(),
+            constraint_changes: total_cc,
+            has_changes: has_chg,
+        },
+        digests: adig,
+        backend: "blood",
+    }
+}
+
+// --- Part 2: html-ast-analyzer.mts ---
+
+fn ida_count_substr(hay: str, needle: str) -> u64 {
+    if (needle == "") { return 0 }
+    let count: u64 = 0
+    let pos: u64 = 0
+    while (pos + needle.len() <= hay.len()) {
+        let rest = hay[pos..hay.len()].clone()
+        let found = rest.find(needle.clone()) ?? 999999999
+        if (found >= rest.len()) {
+            break
+        }
+        count += 1
+        pos = pos + found + needle.len()
+    }
+    count
+}
+
+fn ida_classify_static_archetype(m: HtmlAstAnalyzeRes) -> str {
+    if (m.has_window_dialog_api) { return "real_native_dialog" }
+    if (m.has_ajax_or_async && (m.real_submittable_forms_count > 0 || !m.has_shadow_dom)) { return "real_async_form" }
+    if (m.real_submittable_forms_count > 0) { return "real_interactive" }
+    if (m.has_shadow_dom && !m.has_ajax_or_async && m.inline_handler_count == 0) { return "shadow_dom_page" }
+    if (m.has_js_behavior && (m.buttons_count > 0 || m.inputs_count > 0 || m.inline_handler_count > 0)) { return "real_interactive" }
+    if (m.iframe_count > 0 && m.empty_iframe_count == m.iframe_count && !m.has_js_behavior) { return "static_iframe_shell" }
+    if (m.has_native_details && !m.has_js_behavior) {
+        return if (m.hidden_elements_count > 0) { "static_hidden_content" } else { "native_disclosure_widget" }
+    }
+    if (m.single_link_nav) { return "single_link_nav" }
+    if (m.is_static_form_fixture) { return "static_form_fixture" }
+    if (m.hidden_elements_count > 0) { return "static_hidden_content" }
+    "pure_static"
+}
+
+fn ida_has_inline_event(lo: str) -> bool {
+    lo.contains("onclick=") || lo.contains("onchange=") || lo.contains("onsubmit=") ||
+        lo.contains("oninput=") || lo.contains("onkeydown=") || lo.contains("onkeyup=") ||
+        lo.contains("onkeypress=") || lo.contains("onload=") || lo.contains("onblur=") ||
+        lo.contains("onfocus=") || lo.contains("ondblclick=") || lo.contains("ondragstart=") ||
+        lo.contains("ondrop=") || lo.contains("onmousedown=") || lo.contains("onmouseup=")
+}
+
+pub fn ida_analyze_html_ast(html: str, url: str) -> HtmlAstAnalyzeRes {
+    let lo = utf8_ascii_lower(html.clone())
+    let script_count = ida_count_substr(lo.clone(), "<script")
+    let links_count = ida_count_substr(lo.clone(), "<a ")
+    let buttons_count = ida_count_substr(lo.clone(), "<button") + ida_count_substr(lo.clone(), "role=\"button\"") + ida_count_substr(lo.clone(), "role=\"tab\"")
+    let raw_inputs = ida_count_substr(lo.clone(), "<input")
+    let hidden_inputs = ida_count_substr(lo.clone(), "type=\"hidden\"") + ida_count_substr(lo.clone(), "type=\"submit\"") +
+        ida_count_substr(lo.clone(), "type=\"button\"") + ida_count_substr(lo.clone(), "type=\"reset\"")
+    let inputs_count = if (raw_inputs > hidden_inputs) { raw_inputs - hidden_inputs } else { 0 }
+    inputs_count += ida_count_substr(lo.clone(), "<select") + ida_count_substr(lo.clone(), "<textarea")
+    let details_count = ida_count_substr(lo.clone(), "<details")
+    let iframe_count = ida_count_substr(lo.clone(), "<iframe") + ida_count_substr(lo.clone(), "<frame ")
+    let table_count = ida_count_substr(lo.clone(), "<table")
+    let inline_handler_count: u64 = if (ida_has_inline_event(lo.clone())) { 1 } else { 0 }
+    let has_js_href = lo.contains("href=\"javascript:") || lo.contains("action=\"javascript:")
+    let has_js_behavior = script_count > 0 || inline_handler_count > 0 || has_js_href
+    let has_window_dialog_api = lo.contains("alert(") || lo.contains("confirm(") || lo.contains("prompt(")
+    let has_shadow_dom = lo.contains("attachshadow(") || lo.contains("shadowrootmode")
+    let has_fetch_async = lo.contains("fetch(") || lo.contains("xmlhttprequest(") || lo.contains("settimeout(") || lo.contains("setinterval(")
+    let has_dyn_dom = lo.contains("createelement") || lo.contains("appendchild") || lo.contains("insertbefore") || lo.contains("innerhtml") || lo.contains("style.display")
+    let has_ajax_or_async = has_fetch_async || (has_dyn_dom && !has_shadow_dom)
+
+    let form_count = ida_count_substr(lo.clone(), "<form")
+    let real_forms: u64 = 0
+    let bogus_forms: u64 = 0
+    let forms: Vec<HtmlFormSummaryOut> = []
+    if (form_count > 0) {
+        let has_action = lo.contains("action=\"") && !lo.contains("action=\"\"")
+        let has_onsub = lo.contains("onsubmit=")
+        let is_js_act = lo.contains("action=\"javascript:")
+        let has_sub_btn = lo.contains("type=\"submit\"") || lo.contains("type=\"image\"")
+        let is_bogus = !has_js_behavior && !has_onsub && !is_js_act && !has_action && !has_sub_btn
+        if (is_bogus) {
+            bogus_forms = form_count
+        } else {
+            real_forms = form_count
+        }
+        forms.push(HtmlFormSummaryOut {
+            action: if (is_js_act) { "javascript:" } else { "" },
+            method: if (lo.contains("method=\"post\"")) { "POST" } else { "GET" },
+            has_submit_button: has_sub_btn,
+            has_onsubmit: has_onsub,
+            is_js_action: is_js_act,
+            field_count: inputs_count,
+            is_bogus_static_form: is_bogus,
+        })
+    }
+
+    let hidden_els = ida_count_substr(lo.clone(), "aria-hidden=\"true\"") + ida_count_substr(lo.clone(), "display:none") +
+        ida_count_substr(lo.clone(), "display: none") + ida_count_substr(lo.clone(), "visibility:hidden")
+    let single_link_nav = !has_js_behavior && real_forms == 0 && links_count == 1 && buttons_count == 0 &&
+        inputs_count == 0 && details_count == 0 && iframe_count == 0
+    let is_static_form_fixture = !has_js_behavior && real_forms == 0 && details_count == 0 &&
+        (bogus_forms > 0 || inputs_count > 0 || buttons_count > 0)
+
+    let empty_iframes: u64 = if (iframe_count > 0 && (lo.contains("src=\"\"") || lo.contains("src=\"about:blank\""))) { iframe_count } else { 0 }
+
+    let res = HtmlAstAnalyzeRes {
+        ok: true,
+        engine: "blood_scanner",
+        url: url.clone(),
+        script_count: script_count,
+        external_script_count: ida_count_substr(lo.clone(), "src="),
+        inline_handler_count: inline_handler_count,
+        has_js_behavior: has_js_behavior,
+        has_window_dialog_api: has_window_dialog_api,
+        has_ajax_or_async: has_ajax_or_async,
+        has_shadow_dom: has_shadow_dom,
+        forms: forms,
+        real_submittable_forms_count: real_forms,
+        bogus_static_forms_count: bogus_forms,
+        is_static_form_fixture: is_static_form_fixture,
+        single_link_nav: single_link_nav,
+        links_count: links_count,
+        buttons_count: buttons_count,
+        inputs_count: inputs_count,
+        has_native_details: details_count > 0,
+        details_count: details_count,
+        has_native_dialog_el: lo.contains("<dialog"),
+        hidden_elements_count: hidden_els,
+        iframe_count: iframe_count,
+        empty_iframe_count: empty_iframes,
+        table_count: table_count,
+        has_colspan_or_rowspan: table_count > 0 && (lo.contains("colspan=") || lo.contains("rowspan=")),
+        archetype: "pure_static",
+        backend: "blood",
+    }
+    res.archetype = ida_classify_static_archetype(HtmlAstAnalyzeRes {
+        has_window_dialog_api: res.has_window_dialog_api,
+        has_ajax_or_async: res.has_ajax_or_async,
+        real_submittable_forms_count: res.real_submittable_forms_count,
+        has_shadow_dom: res.has_shadow_dom,
+        inline_handler_count: res.inline_handler_count,
+        has_js_behavior: res.has_js_behavior,
+        buttons_count: res.buttons_count,
+        inputs_count: res.inputs_count,
+        iframe_count: res.iframe_count,
+        empty_iframe_count: res.empty_iframe_count,
+        has_native_details: res.has_native_details,
+        hidden_elements_count: res.hidden_elements_count,
+        single_link_nav: res.single_link_nav,
+        is_static_form_fixture: res.is_static_form_fixture,
+    })
+    res
+}
+
+pub fn route_inventory_diff_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<InvDiffEvalReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let res = ida_eval_diff(req)
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+pub fn route_inventory_html_ast_analyze(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<HtmlAstAnalyzeReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let res = ida_analyze_html_ast(req.html.clone(), req.url.clone())
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "r79 inventory_diff_ast diff evaluation and html archetype scanner" {
+    let d1 = ida_eval_diff(InvDiffEvalReq {
+        before: InvDiffSnapshotInput {
+            pages: [InvDiffPageInput { page_id: "p1", route_pattern: "/login", title: "Login" }],
+        },
+        after: InvDiffSnapshotInput {
+            pages: [
+                InvDiffPageInput { page_id: "p1", route_pattern: "/login", title: "Sign In" },
+                InvDiffPageInput { page_id: "p2", route_pattern: "/home" },
+            ],
+        },
+    })
+    assert(d1.pages.added.len() == 1 && d1.pages.added[0] == "p2")
+    assert(d1.pages.modified.len() == 1 && d1.pages.modified[0] == "p1")
+    assert(d1.modified_routes.len() == 1 && d1.modified_routes[0] == "/login")
+    assert(d1.summary.has_changes)
+
+    let d2 = ida_eval_diff(InvDiffEvalReq {
+        before: InvDiffSnapshotInput {
+            controls: [InvDiffControlInput { control_id: "c1", field: "age", input_type: "number", constraints_json: "{\"min\":0,\"max\":100}", constraint_sources_json: "{\"min\":\"dom\"}" }],
+        },
+        after: InvDiffSnapshotInput {
+            controls: [InvDiffControlInput { control_id: "c1", field: "age", input_type: "number", constraints_json: "{\"min\":18,\"max\":100}", constraint_sources_json: "{\"min\":\"requirement\"}" }],
+        },
+    })
+    assert(d2.controls.modified.len() == 1 && d2.constraint_changes.len() == 1)
+    assert(d2.constraint_changes[0].changes[0].key == "min")
+    assert(d2.constraint_changes[0].changes[0].before_source == "dom" && d2.constraint_changes[0].changes[0].after_source == "requirement")
+
+    let h1 = ida_analyze_html_ast("<form><input name=\"q\"></form>", "https://ex.test/form")
+    assert(!h1.has_js_behavior && h1.bogus_static_forms_count == 1 && h1.is_static_form_fixture && h1.archetype == "static_form_fixture")
+
+    let h2 = ida_analyze_html_ast("<a href=\"/next\">Next</a>", "https://ex.test/")
+    assert(h2.single_link_nav && h2.archetype == "single_link_nav")
+
+    let h3 = ida_analyze_html_ast("<script>const r = el.attachShadow({mode:'open'}); r.appendChild(document.createElement('div'));</script>", "https://ex.test/sd")
+    assert(h3.has_shadow_dom && !h3.has_ajax_or_async && h3.archetype == "shadow_dom_page")
+}

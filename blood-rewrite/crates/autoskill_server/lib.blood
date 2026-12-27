@@ -2684,6 +2684,33 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     if (req.method == "POST" && req.path == "/api/runs/settlement/eval") {
         return route_runs_settlement_eval(state, req.body)
     }
+    if (req.method == "POST" && req.path == "/api/recorder/compile/eval") {
+        return route_recorder_compile_actions_eval(state, req.body)
+    }
+    if (req.method == "POST" && req.path == "/api/replay/ai-turn/eval") {
+        return route_replay_ai_turn_eval(state, req.body)
+    }
+    if (req.method == "POST" && req.path == "/api/core/target-semantics/eval") {
+        return route_core_target_semantics_eval(state, req.body)
+    }
+    if (req.method == "POST" && req.path == "/api/inventory/diff/eval") {
+        return route_inventory_diff_eval(state, req.body)
+    }
+    if (req.method == "POST" && req.path == "/api/inventory/html-ast/analyze") {
+        return route_inventory_html_ast_analyze(state, req.body)
+    }
+    if (req.method == "POST" && req.path == "/api/testing/lifecycle/eval") {
+        return route_testing_lifecycle_eval(state, req.body)
+    }
+    if (req.method == "POST" && req.path == "/api/regression/case-matcher/eval") {
+        return route_regression_case_matcher_eval(state, req.body)
+    }
+    if (req.method == "POST" && req.path == "/api/cases/submission-normalize") {
+        return route_cases_submission_normalize(state, req.body)
+    }
+    if (req.method == "POST" && req.path == "/api/cases/key/eval") {
+        return route_cases_key_eval(state, req.body)
+    }
     if (req.method == "POST" && req.path == "/api/traffic/classify") {
         return route_traffic_classify(state, req.body)
     }
@@ -3088,7 +3115,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         let rc = state.runs.len()
         let dc = state.deliveries.len()
         let kc = state.knowledge.len()
-        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":152,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":161,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
     }
     let esc_path = json_escape(req.path)
     RouteResult {

@@ -1,0 +1,589 @@
+namespace autoskill_server
+
+// R79 Track 5: Pure deterministic helpers from
+// - skills/autoskill/app/autoskill/case-submission-normalize.mts
+// - skills/autoskill/app/autoskill/case-submission-design-gate.mts
+// - skills/autoskill/app/autoskill/case-key.mts
+// Windows-native compatible, zero fs/SQLite I/O.
+
+pub const CSR_POSITIVE_UI_LOGIN_KEY: str = "auth:ui_login:positive"
+pub const CSR_POSITIVE_API_LOGIN_KEY: str = "auth:api_login:positive"
+
+@derive(std.Json)
+pub struct CsrLocatorTarget {
+    pub by: str = ""
+    pub value: str = ""
+    pub role: str = ""
+    pub name: str = ""
+}
+
+@derive(std.Json)
+pub struct CsrStepInput {
+    pub action: str = ""
+    pub type_alias: str = ""
+    pub kind_alias: str = ""
+    pub op_alias: str = ""
+    pub assert_alias: str = ""
+    pub assertion: str = ""
+    pub target: str = ""
+    pub selector: str = ""
+    pub url: str = ""
+    pub value: str = ""
+    pub text: str = ""
+    pub expected: str = ""
+    pub name: str = ""
+    pub display_name: str = ""
+    pub locators: Vec<CsrLocatorTarget> = []
+}
+
+@derive(std.Json)
+pub struct CsrSubmissionNormalizeReq {
+    pub title: str = ""
+    pub kind: str = "ui"
+    pub index: i64 = -1
+    pub target_token: str = ""
+    pub priority: str = ""
+    pub risk: str = ""
+    pub method: str = "GET"
+    pub api_path: str = ""
+    pub api_status: i64 = 0
+    pub has_api_status: bool = false
+    pub step: CsrStepInput = CsrStepInput {}
+    pub is_assertion: bool = false
+    pub deviation_type: str = ""
+    pub deviation_req_id: str = ""
+    pub deviation_source: str = ""
+    pub extract_keys: Vec<str> = []
+    pub used_ids: Vec<str> = []
+    pub has_case_id_prefix: str = "ui"
+}
+
+@derive(std.Json)
+pub struct CsrNormalizedStep {
+    pub action: str = ""
+    pub assertion: str = ""
+    pub value: str = ""
+    pub expected: str = ""
+    pub oracle_source: str = ""
+    pub locators: Vec<CsrLocatorTarget> = []
+}
+
+@derive(std.Json)
+pub struct CsrSubmissionNormalizeResp {
+    pub ok: bool = true
+    pub code: str = "OK"
+    pub error: str = ""
+    pub title: str = ""
+    pub kind: str = "ui"
+    pub priority: str = "P1"
+    pub priority_valid: bool = true
+    pub risk: str = ""
+    pub risk_valid: bool = true
+    pub method: str = "GET"
+    pub api_path: str = ""
+    pub api_query: str = ""
+    pub target: CsrLocatorTarget = CsrLocatorTarget {}
+    pub step: CsrNormalizedStep = CsrNormalizedStep {}
+    pub deviation_type: str = "requirement_mismatch"
+    pub deviation_req_id: str = "UNSPECIFIED"
+    pub deviation_source: str = "runtime_observation"
+    pub invalid_extract_keys: Vec<str> = []
+    pub next_case_id: str = ""
+    pub backend: str = "blood"
+}
+
+@derive(std.Json)
+pub struct CsrCaseKeyEvalReq {
+    pub explicit_case_key: str = ""
+    pub kind: str = "ui"
+    pub title: str = ""
+    pub expected_text: str = ""
+    pub as_login: bool = false
+    pub polarity: str = ""
+    pub api_status: i64 = 0
+    pub has_api_status: bool = false
+    pub method: str = "GET"
+    pub path: str = ""
+    pub start_url: str = ""
+    pub route_pattern: str = ""
+    pub anchor_node_id: str = ""
+    pub feature_id: str = ""
+    pub partition_key: str = ""
+    pub slot_kind: str = ""
+    pub scenario_id: str = ""
+    pub op_kind: str = ""
+    pub crud_op: str = ""
+    pub actions: Vec<CsrStepInput> = []
+    pub assertions: Vec<CsrStepInput> = []
+    pub boundary_ids: Vec<str> = []
+    pub equivalence_ids: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct CsrCaseKeyEvalResp {
+    pub case_key: str = ""
+    pub clean_title: str = ""
+    pub polarity: str = "positive"
+    pub is_positive_login: bool = false
+    pub op_kind: str = "action"
+    pub route_pattern: str = ""
+    pub backend: str = "blood"
+}
+
+fn csr_is_prefix_locator(k: str) -> bool {
+    k == "testid" || k == "text" || k == "label" || k == "placeholder" || k == "xpath" || k == "css"
+}
+
+fn csr_is_role_shorthand(k: str) -> bool {
+    k == "heading" || k == "button" || k == "link" || k == "textbox" || k == "tab" ||
+        k == "dialog" || k == "checkbox" || k == "combobox" || k == "radio" ||
+        k == "menuitem" || k == "option" || k == "switch" || k == "img"
+}
+
+fn csr_is_allowed_risk(r: str) -> bool {
+    r == "read" || r == "write" || r == "delete" || r == "payment" || r == "refund" || r == "message"
+}
+
+fn csr_is_forbidden_extract(k: str) -> bool {
+    k == "__proto__" || k == "constructor" || k == "prototype" || k == "RAND" || k == "password" || k == "username"
+}
+
+pub fn csr_parse_target(token: str) -> (bool, CsrLocatorTarget, str) {
+    let t = token.trim()
+    if (t == "") {
+        return (false, CsrLocatorTarget {}, "target 定位必须是非空字符串")
+    }
+    let eq = t.find("=") ?? t.len()
+    if (eq < t.len()) {
+        let kind = t[0..eq].clone()
+        let val = t[(eq + 1)..t.len()].clone()
+        if (csr_is_prefix_locator(kind.clone()) && val != "") {
+            return (true, CsrLocatorTarget { by: kind, value: val }, "")
+        }
+        if (csr_is_role_shorthand(kind.clone()) && val != "") {
+            return (true, CsrLocatorTarget { by: "role", role: kind, name: val }, "")
+        }
+        if (kind == "role" && val != "") {
+            let br = val.find("[name=") ?? val.len()
+            if (br < val.len()) {
+                let role_name = val[0..br].trim()
+                if (role_name == "") {
+                    return (false, CsrLocatorTarget {}, "role 定位缺少角色名")
+                }
+                let rest = val[(br + 6)..val.len()].clone()
+                let end_br = rest.find("]") ?? rest.len()
+                let inner = rest[0..end_br].trim()
+                if (inner.ends_with(" i") || inner.ends_with(" s")) {
+                    inner = inner[0..(inner.len() - 2)].trim()
+                }
+                inner = strip_outer_quotes(inner)
+                return (true, CsrLocatorTarget { by: "role", role: role_name, name: inner }, "")
+            }
+            let colon = val.find(":") ?? val.len()
+            if (colon < val.len()) {
+                let role_name = val[0..colon].trim()
+                let rname = val[(colon + 1)..val.len()].clone()
+                return (true, CsrLocatorTarget { by: "role", role: role_name, name: rname }, "")
+            }
+        }
+    }
+    if (t.starts_with("//") || t.starts_with(".//")) {
+        return (true, CsrLocatorTarget { by: "xpath", value: t }, "")
+    }
+    (true, CsrLocatorTarget { by: "css", value: t }, "")
+}
+
+pub fn csr_normalize_assertion_kind(raw: str) -> str {
+    let lo = utf8_ascii_lower(raw.trim())
+    if (lo == "text_contains" || lo == "contains_text") { return "contains" }
+    if (lo == "text_not_contains" || lo == "not_contains_text") { return "not_contains" }
+    if (lo == "url_includes" || lo == "url_match") { return "url_contains" }
+    if (lo == "is_visible") { return "visible" }
+    if (lo == "is_hidden" || lo == "not_visible") { return "hidden" }
+    lo
+}
+
+fn csr_is_ident_str(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    if (bs.len() == 0) { return false }
+    let b0 = bs[0]
+    let first_ok = (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122) || b0 == 95
+    if (!first_ok) { return false }
+    let i: u64 = 1
+    while (i < bs.len()) {
+        let b = bs[i]
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        if (!ok) { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn csr_normalize_secret_env(raw: str) -> str {
+    let t = raw.trim()
+    if (t.starts_with("secret:")) {
+        let name = t[7..t.len()].clone()
+        if (csr_is_ident_str(name.clone())) {
+            let out = "$${ENV:"
+            out.push(name)
+            out.push("}")
+            return out
+        }
+    }
+    raw.clone()
+}
+
+pub fn csr_normalize_api_path(raw_path: str) -> (str, str) {
+    let s = raw_path.trim()
+    let lo = utf8_ascii_lower(s.clone())
+    if (lo.starts_with("http://") || lo.starts_with("https://")) {
+        let sep = s.find("://") ?? 0
+        let rest = s[(sep + 3)..s.len()].clone()
+        let slash = rest.find("/") ?? rest.len()
+        let qpos = rest.find("?") ?? rest.len()
+        let hpos = rest.find("#") ?? rest.len()
+        let cut = slash
+        if (qpos < cut) { cut = qpos }
+        if (hpos < cut) { cut = hpos }
+        s = if (cut < rest.len()) { rest[cut..rest.len()].clone() } else { "/" }
+    }
+    let hpos = s.find("#") ?? s.len()
+    let no_hash = s[0..hpos].clone()
+    let qpos = no_hash.find("?") ?? no_hash.len()
+    let p = no_hash[0..qpos].clone()
+    let q = if (qpos < no_hash.len()) { no_hash[(qpos + 1)..no_hash.len()].clone() } else { "" }
+    if (p == "") { p = "/" }
+    else if (!p.starts_with("/")) {
+        let np = "/"
+        np.push(p)
+        p = np
+    }
+    (p, q)
+}
+
+pub fn csr_normalize_submission(req: CsrSubmissionNormalizeReq) -> CsrSubmissionNormalizeResp {
+    let kind = utf8_ascii_lower(req.kind.trim())
+    if (kind == "") { kind = "ui" }
+    let title = req.title.trim()
+    if (title == "") {
+        return CsrSubmissionNormalizeResp { ok: false, code: "INVALID_TITLE", error: "title 不能为空", kind: kind, backend: "blood" }
+    }
+    if (kind != "ui" && kind != "api") {
+        return CsrSubmissionNormalizeResp { ok: false, code: "INVALID_KIND", error: "kind 必须是 ui 或 api", title: title, kind: kind, backend: "blood" }
+    }
+    let prio = normalize_priority(req.priority.clone())
+    let prio_ok = prio == "P0" || prio == "P1" || prio == "P2"
+    let risk = utf8_ascii_lower(req.risk.trim())
+    let risk_ok = risk == "" || csr_is_allowed_risk(risk.clone())
+    let (ap, aq) = csr_normalize_api_path(req.api_path.clone())
+    let tgt = CsrLocatorTarget {}
+    if (req.target_token.trim() != "") {
+        let (ok_t, parsed_t, err_t) = csr_parse_target(req.target_token.clone())
+        if (!ok_t) {
+            return CsrSubmissionNormalizeResp { ok: false, code: "INVALID_TARGET", error: err_t, title: title, kind: kind, backend: "blood" }
+        }
+        tgt = parsed_t
+    }
+    let treat_assert = req.is_assertion || req.step.assertion.trim() != ""
+    let act = utf8_ascii_lower(req.step.action.trim())
+    if (act == "open" || act == "navigate") { act = "goto" }
+    let assertion = csr_normalize_assertion_kind(req.step.assertion.clone())
+    let val = req.step.value.clone()
+    if ((act == "fill" || act == "type") && val == "" && req.step.text != "") {
+        val = req.step.text.clone()
+    }
+    let exp = req.step.expected.clone()
+    if (treat_assert && exp == "" && val != "") {
+        exp = val.clone()
+    }
+    let oracle = ""
+    if (treat_assert) {
+        exp = csr_normalize_secret_env(exp)
+        oracle = "explicit"
+    }
+    let dt = req.deviation_type.trim()
+    if (dt != "requirement_mismatch" && dt != "constraint_conflict" && dt != "unimplemented_requirement" && dt != "undocumented_behavior") {
+        dt = "requirement_mismatch"
+    }
+    let dreq = if (req.deviation_req_id.trim() != "") { req.deviation_req_id.trim() } else { "UNSPECIFIED" }
+    let dsrc = if (req.deviation_source.trim() == "source_reconcile") { "source_reconcile" } else { "runtime_observation" }
+
+    let bad_extract: Vec<str> = []
+    let ei: u64 = 0
+    while (ei < req.extract_keys.len()) {
+        if (csr_is_forbidden_extract(req.extract_keys[ei].clone())) {
+            bad_extract.push(req.extract_keys[ei].clone())
+        }
+        ei += 1
+    }
+
+    CsrSubmissionNormalizeResp {
+        ok: true,
+        code: "OK",
+        title: title,
+        kind: kind.clone(),
+        priority: prio,
+        priority_valid: prio_ok,
+        risk: risk,
+        risk_valid: risk_ok,
+        method: ascii_upper_method(req.method.clone()),
+        api_path: ap,
+        api_query: aq,
+        target: tgt,
+        step: CsrNormalizedStep {
+            action: act,
+            assertion: assertion,
+            value: val,
+            expected: exp,
+            oracle_source: oracle,
+            locators: [],
+        },
+        deviation_type: dt,
+        deviation_req_id: dreq,
+        deviation_source: dsrc,
+        invalid_extract_keys: bad_extract,
+        next_case_id: allocate_next_sync_id(req.used_ids, req.has_case_id_prefix.clone()),
+        backend: "blood",
+    }
+}
+
+fn csr_has_neg_token(raw: str) -> bool {
+    let lo = utf8_ascii_lower(raw)
+    lo.contains("negative") || lo.contains("invalid") || lo.contains("empty") ||
+        lo.contains("blank") || lo.contains("missing") || lo.contains("error") ||
+        lo.contains("fail") || lo.contains("reject") || lo.contains("forbid") ||
+        lo.contains("denied") || lo.contains("unauth") || lo.contains("403") ||
+        lo.contains("401") || lo.contains("400") || lo.contains("below_min") ||
+        lo.contains("above_max") || lo.contains("overflow") || lo.contains("oversize") ||
+        lo.contains("reversed") || lo.contains("illegal") || lo.contains("wrong") ||
+        lo.contains("mismatch")
+}
+
+fn csr_is_auto_scenario_id(raw: str) -> bool {
+    let lo = utf8_ascii_lower(raw.trim())
+    let rest = ""
+    if (lo.starts_with("s-tc-ui-")) {
+        rest = lo[8..lo.len()].clone()
+    } else if (lo.starts_with("s-tc-api-")) {
+        rest = lo[9..lo.len()].clone()
+    } else {
+        return false
+    }
+    let bs = std.bytes.of_str(rest)
+    if (bs.len() == 0) { return false }
+    let i: u64 = 0
+    while (i < bs.len()) {
+        if (bs[i] < 48 || bs[i] > 57) { return false }
+        i += 1
+    }
+    true
+}
+
+fn csr_infer_op_verb(title: str) -> str {
+    let lo = utf8_ascii_lower(title)
+    if (lo.contains("unshelve")) { return "unshelve" }
+    if (lo.contains("shelve")) { return "shelve" }
+    if (lo.contains("delete") || lo.contains("删除")) { return "delete" }
+    if (lo.contains("create") || lo.contains("新增") || lo.contains("创建")) { return "create" }
+    if (lo.contains("update") || lo.contains("edit") || lo.contains("修改") || lo.contains("编辑")) { return "update" }
+    if (lo.contains("export") || lo.contains("导出")) { return "export" }
+    if (lo.contains("upload") || lo.contains("上传")) { return "upload" }
+    if (lo.contains("search") || lo.contains("查询") || lo.contains("搜索")) { return "search" }
+    if (lo.contains("enable") || lo.contains("启用")) { return "enable" }
+    if (lo.contains("disable") || lo.contains("禁用")) { return "disable" }
+    if (lo.contains("publish") || lo.contains("发布")) { return "publish" }
+    ""
+}
+
+pub fn csr_compute_case_key(req: CsrCaseKeyEvalReq) -> CsrCaseKeyEvalResp {
+    let clean_title = strip_runtime_batch_title_suffix(req.title.clone()).trim()
+    let kind = utf8_ascii_lower(req.kind.trim())
+    if (kind == "") { kind = "ui" }
+
+    let pol = utf8_ascii_lower(req.polarity.trim())
+    if (pol != "negative" && pol != "positive") {
+        if (req.as_login) {
+            pol = "positive"
+        } else if (kind == "api" && req.has_api_status && req.api_status >= 400) {
+            pol = "negative"
+        } else if (csr_has_neg_token(req.partition_key.clone()) || csr_has_neg_token(req.slot_kind.clone())) {
+            pol = "negative"
+        } else {
+            pol = "positive"
+        }
+    }
+
+    let is_pos_login = req.as_login
+    let eff_route = if (req.route_pattern.trim() != "") {
+        req.route_pattern.trim()
+    } else if (kind == "api") {
+        normalize_route_pattern(req.path.clone())
+    } else {
+        normalize_route_pattern(req.start_url.clone())
+    }
+    if (eff_route == "") { eff_route = "/" }
+
+    let op_kind = if (is_pos_login) {
+        if (kind == "api") { "api_login" } else { "ui_login" }
+    } else if (kind == "api") {
+        utf8_ascii_lower(if (req.method.trim() != "") { req.method.trim() } else { "get" })
+    } else if (req.op_kind.trim() != "") {
+        utf8_ascii_lower(req.op_kind.trim())
+    } else {
+        let v = csr_infer_op_verb(clean_title.clone())
+        if (v != "") { v }
+        else if (req.crud_op.trim() != "") { utf8_ascii_lower(req.crud_op.trim()) }
+        else { "action" }
+    }
+
+    if (req.explicit_case_key.trim() != "") {
+        return CsrCaseKeyEvalResp {
+            case_key: req.explicit_case_key.trim(),
+            clean_title: clean_title,
+            polarity: pol,
+            is_positive_login: is_pos_login,
+            op_kind: op_kind,
+            route_pattern: eff_route,
+            backend: "blood",
+        }
+    }
+    if (is_pos_login) {
+        return CsrCaseKeyEvalResp {
+            case_key: if (kind == "api") { CSR_POSITIVE_API_LOGIN_KEY } else { CSR_POSITIVE_UI_LOGIN_KEY },
+            clean_title: clean_title,
+            polarity: "positive",
+            is_positive_login: true,
+            op_kind: op_kind,
+            route_pattern: eff_route,
+            backend: "blood",
+        }
+    }
+    if (kind == "ui" && pol == "negative" && it_is_auth_route_pattern(eff_route.clone())) {
+        let part = if (req.partition_key.trim() != "") {
+            req.partition_key.trim()
+        } else if (req.slot_kind.trim() != "") {
+            req.slot_kind.trim()
+        } else {
+            utf8_ascii_lower(it_canonicalize_token(clean_title.clone(), "negative"))
+        }
+        let ck = "auth:ui_login:negative:"
+        ck.push(part)
+        return CsrCaseKeyEvalResp {
+            case_key: ck,
+            clean_title: clean_title,
+            polarity: pol,
+            is_positive_login: false,
+            op_kind: op_kind,
+            route_pattern: eff_route,
+            backend: "blood",
+        }
+    }
+
+    let anchor = if (req.anchor_node_id.trim() != "") { req.anchor_node_id.trim() } else { eff_route.clone() }
+    let part_key = if (req.partition_key.trim() != "") {
+        req.partition_key.trim()
+    } else if (req.slot_kind.trim() != "") {
+        req.slot_kind.trim()
+    } else {
+        req.scenario_id.trim()
+    }
+    let ck = kind
+    ck.push(":")
+    ck.push(anchor)
+    if (req.feature_id.trim() != "" && part_key != "" && !csr_is_auto_scenario_id(part_key.clone())) {
+        ck.push("|")
+        ck.push(req.feature_id.trim())
+        ck.push("|")
+        ck.push(op_kind.clone())
+        ck.push("|")
+        ck.push(pol.clone())
+        ck.push("|")
+        ck.push(part_key)
+    } else {
+        let slug = utf8_ascii_lower(it_canonicalize_token(clean_title.clone(), "untitled"))
+        ck.push("|")
+        ck.push(op_kind.clone())
+        ck.push("|")
+        ck.push(pol.clone())
+        ck.push("|")
+        ck.push(slug)
+    }
+
+    CsrCaseKeyEvalResp {
+        case_key: ck,
+        clean_title: clean_title,
+        polarity: pol,
+        is_positive_login: false,
+        op_kind: op_kind,
+        route_pattern: eff_route,
+        backend: "blood",
+    }
+}
+
+pub fn route_cases_submission_normalize(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<CsrSubmissionNormalizeReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let res = csr_normalize_submission(req)
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+pub fn route_cases_key_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<CsrCaseKeyEvalReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let res = csr_compute_case_key(req)
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "r79 case_submission_rules target, api path, and case key" {
+    let (ok1, t1, _) = csr_parse_target("button=提交")
+    assert(ok1 && t1.by == "role" && t1.role == "button" && t1.name == "提交")
+    let (ok2, t2, _) = csr_parse_target("role=textbox[name=\"Username\" i]")
+    assert(ok2 && t2.by == "role" && t2.role == "textbox" && t2.name == "Username")
+    let (ok3, t3, _) = csr_parse_target("//div[@id='app']")
+    assert(ok3 && t3.by == "xpath" && t3.value == "//div[@id='app']")
+    let (ok4, t4, _) = csr_parse_target("testid=login-btn")
+    assert(ok4 && t4.by == "testid" && t4.value == "login-btn")
+
+    let (ap, aq) = csr_normalize_api_path("https://api.test/orders/{order_id}?page=2#top")
+    assert(ap == "/orders/{order_id}" && aq == "page=2")
+
+    let k1 = csr_compute_case_key(CsrCaseKeyEvalReq { kind: "ui", as_login: true, title: "用户登录 (batch-2026-12-26)" })
+    assert(k1.case_key == "auth:ui_login:positive" && k1.is_positive_login && k1.op_kind == "ui_login")
+
+    let k2 = csr_compute_case_key(CsrCaseKeyEvalReq {
+        kind: "api", method: "POST", path: "/api/orders", has_api_status: true, api_status: 403, title: "Create order",
+    })
+    assert(k2.polarity == "negative" && k2.op_kind == "post" && k2.case_key == "api:/api/orders|post|negative|create_order")
+
+    let k3 = csr_compute_case_key(CsrCaseKeyEvalReq {
+        kind: "ui", anchor_node_id: "page_orders", feature_id: "F-002", partition_key: "empty_name", title: "Create order",
+    })
+    assert(k3.case_key == "ui:page_orders|F-002|create|negative|empty_name")
+
+    let k4 = csr_compute_case_key(CsrCaseKeyEvalReq {
+        kind: "ui", anchor_node_id: "page_orders", feature_id: "F-002", scenario_id: "S-TC-UI-001", title: "Create order",
+    })
+    assert(k4.case_key == "ui:page_orders|create|positive|create_order")
+}
