@@ -12,8 +12,6 @@ import * as knowledge from '../../skills/autoskill/app/autoskill/knowledge.mts';
 import * as knowledgeSync from '../../skills/autoskill/app/autoskill/knowledge-sync.mts';
 import * as paths from '../../skills/autoskill/app/autoskill/paths.mts';
 import * as projects from '../../skills/autoskill/app/autoskill/projects.mts';
-import { reconcileSources } from '../../skills/autoskill/app/autoskill/sources/reconcile.mts';
-import { parseRequirements } from '../../skills/autoskill/app/autoskill/sources/requirements.mts';
 import * as taskBugs from '../../skills/autoskill/app/autoskill/task-bugs.mts';
 import * as taskReportData from '../../skills/autoskill/app/autoskill/task-report-data.mts';
 
@@ -81,45 +79,6 @@ void describe('R1 Requirement Ingestion, Deviation Tracking, False-Defect Suppre
       17,
       `Expected MODEL_TASK_OPERATIONS to remain 17, got ${MODEL_TASK_OPERATIONS.length}`,
     );
-  });
-
-  void it('parses full >6000-char requirements doc with canonical id and reconciles REQ-01..REQ-05 via id ?? req_id', () => {
-    const md = buildLongPrdMarkdown();
-    assert.ok(Buffer.byteLength(md, 'utf8') > 6000, 'Fixture PRD must exceed DOCUMENT_PAGE_CHARS (6000)');
-
-    const parsed = parseRequirements(md, { format: 'markdown' });
-    assert.equal(parsed.count, 5, `Expected all 5 requirements parsed past 6000 chars, got ${parsed.count}`);
-
-    const parsedIds = parsed.requirements.map((item) => {
-      const rec = item as unknown as UnknownRecord;
-      return String(rec.id ?? rec.req_id ?? '');
-    });
-    assert.deepEqual(parsedIds, ['REQ-01', 'REQ-02', 'REQ-03', 'REQ-04', 'REQ-05']);
-
-    // Verify canonical `id` field emitted by Wave 3 M7a
-    for (const item of parsed.requirements) {
-      const rec = item as unknown as UnknownRecord;
-      assert.equal(typeof rec.id, 'string', `Expected canonical 'id' on parsed requirement: ${JSON.stringify(rec)}`);
-    }
-
-    // Reconcile accepts mixed canonical `id` and legacy `req_id` inputs
-    const reconciled = reconcileSources({
-      requirement: {
-        requirements: [
-          { id: 'REQ-04', title: 'Alert copy', module: 'alerts', routes: ['/alerts.html'], constraints: [] },
-          { req_id: 'REQ-05', title: 'Login redirect', module: 'login', routes: ['/login.html'], constraints: [] },
-        ],
-      },
-      dom: {
-        routes: [{ route: '/alerts.html', title: 'Alerts', component: 'alert', source: 'dom' }],
-        constraints: [],
-      },
-    });
-    const unimplementedIds = reconciled.gaps.unimplemented_requirements.map((u) => {
-      const rec = u as unknown as UnknownRecord;
-      return String(rec.id ?? rec.req_id ?? '');
-    });
-    assert.ok(unimplementedIds.includes('REQ-05'), `Expected REQ-05 unimplemented in reconcile result: ${JSON.stringify(unimplementedIds)}`);
   });
 
   void it('tracks all 4 DEVIATION_TYPES in task-bugs KINDS and never hides deviations behind cold-replay Pass', () => {

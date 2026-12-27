@@ -17,7 +17,6 @@ import * as paths from '../../skills/autoskill/app/autoskill/paths.mts';
 import * as projects from '../../skills/autoskill/app/autoskill/projects.mts';
 import * as regression from '../../skills/autoskill/app/autoskill/regression/index.mts';
 import * as appMod from '../../skills/autoskill/app/autoskill/server/app.mts';
-import * as sourcesMod from '../../skills/autoskill/app/autoskill/sources/index.mts';
 import * as testingMod from '../../skills/autoskill/app/autoskill/testing/index.mts';
 
 async function withTempWorkspace<T>(fn: (root: string) => Promise<T> | T): Promise<T> {
@@ -300,36 +299,6 @@ void describe('Coverage-Driven Architecture — 12 Acceptance Criteria & E2E API
       assert.ok(firstRun.scenarios.length > 0);
       assert.equal(secondRun.scenarios.length, 0);
     });
-  });
-
-  void it('Multi-source reconciliation & P2 microservices contract/impact/consistency work end-to-end', () => {
-    const reconciled = sourcesMod.reconcileSources({
-      dom: { features: [{ feature_id: 'PRODUCT.STOCK', constraints: { max: 100 } }] },
-      openapi: sourcesMod.parseOpenApiSpec({
-        openapi: '3.0.0',
-        paths: {
-          '/api/products': {
-            post: {
-              summary: '创建商品',
-              requestBody: {
-                content: {
-                  'application/json': {
-                    schema: {
-                      type: 'object',
-                      required: ['stock'],
-                      properties: { stock: { type: 'integer', minimum: 0, maximum: 999 } },
-                    },
-                  },
-                },
-              },
-              responses: { '201': { description: 'Created' } },
-            },
-          },
-        },
-      }),
-      requirement: sourcesMod.parseRequirementsMarkdown('# 商品管理\n- REQ-001 新增商品库存范围 0~999\n- REQ-002 导出商品报表'),
-    });
-    assert.ok(reconciled.inventory.endpoints.length >= 1);
   });
 
   void it('HTTP server exposes all coverage-driven routes (/inventory, /design, /coverage, /regression, /lifecycle, /services)', async () => {

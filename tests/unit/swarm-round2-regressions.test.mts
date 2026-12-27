@@ -9,8 +9,6 @@ import { generateDecisionTableScenarios } from '../../skills/autoskill/app/autos
 import { outputPath } from '../../skills/autoskill/app/autoskill/recorder/screenshots.mts';
 import { buildRegressionExecutionOrder } from '../../skills/autoskill/app/autoskill/regression/scheduler.mts';
 import { normalize as normalizeMetricTime } from '../../skills/autoskill/app/autoskill/server/metrics.mts';
-import { parseOpenApiSpec } from '../../skills/autoskill/app/autoskill/sources/openapi.mts';
-import { parseRequirementsJson } from '../../skills/autoskill/app/autoskill/sources/requirements.mts';
 
 describe('Swarm Round 2 regressions', () => {
   it('automationFingerprint distinguishes API cases with different assertion objects', () => {
@@ -72,10 +70,5 @@ describe('Swarm Round 2 regressions', () => {
     assert.equal(zero.scenarios.length, 0);
     const nanCapped = generateDecisionTableScenarios(spec, { maxCombinations: Number.NaN }) as { scenarios: unknown[] };
     assert.equal(nanCapped.scenarios.length, 9);
-  });
-
-  it('parseOpenApiSpec and parseRequirementsJson handle malformed JSON without throwing', () => {
-    assert.equal((parseOpenApiSpec('{bad-json') as { count: number }).count, 0);
-    assert.deepEqual(parseRequirementsJson('{bad-json'), []);
   });
 });

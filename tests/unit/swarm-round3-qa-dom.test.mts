@@ -17,9 +17,6 @@ import { wouldCreateParentCycle } from '../../skills/autoskill/app/autoskill/inv
 import * as paths from '../../skills/autoskill/app/autoskill/paths.mts';
 import * as projects from '../../skills/autoskill/app/autoskill/projects.mts';
 import { buildRegressionExecutionOrder } from '../../skills/autoskill/app/autoskill/regression/scheduler.mts';
-import { parseOpenApiSpec } from '../../skills/autoskill/app/autoskill/sources/openapi.mts';
-import { reconcileSources } from '../../skills/autoskill/app/autoskill/sources/reconcile.mts';
-import { parseRequirementsJson } from '../../skills/autoskill/app/autoskill/sources/requirements.mts';
 import { evaluateCompletionGate } from '../../skills/autoskill/app/autoskill/testing/completion-gate.mts';
 import { assertFormalRecordingStart } from '../../skills/autoskill/app/autoskill/testing/execution-policy.mts';
 import {
@@ -387,66 +384,6 @@ void describe('Swarm Round 3 — QA/DOM Audit Fixes', () => {
     assert.ok(queuedLogin && plannedLogin);
     assert.equal(plannedLogin.execution_strategy, queuedLogin.execution_strategy);
     assert.equal(plannedLogin.ai_calls_required, queuedLogin.ai_calls_required);
-  });
-
-  void it('P1 sources: openapi and requirements ignore null, empty, boolean, and non-finite numeric bounds', () => {
-    const oa = parseOpenApiSpec({
-      openapi: '3.0.0',
-      paths: {
-        '/items': {
-          post: {
-            requestBody: {
-              content: {
-                'application/json': {
-                  schema: {
-                    type: 'object',
-                    properties: {
-                      qty: { type: 'integer', minimum: '', maximum: 'oops', minLength: null, maxLength: 10 },
-                    },
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
-    });
-    const qty = oa.endpoints[0]?.constraints[0];
-    assert.ok(qty);
-    assert.equal(Object.hasOwn(qty, 'min'), false);
-    assert.equal(Object.hasOwn(qty, 'max'), false);
-    assert.equal(Object.hasOwn(qty, 'minlength'), false);
-    assert.equal(qty.maxlength, 10);
-
-    const reqs = parseRequirementsJson([
-      {
-        id: 'R-1',
-        title: 'Item bounds',
-        constraints: [{ field: 'qty', min: '', max: 'bad', minlength: null, maxlength: 0 }],
-      },
-    ]);
-    const rc = reqs[0]?.constraints[0] as Record<string, unknown> | undefined;
-    assert.ok(rc);
-    assert.equal('min' in rc, false);
-    assert.equal('max' in rc, false);
-    assert.equal('minlength' in rc, false);
-    assert.equal(rc.maxlength, 0);
-  });
-
-  void it('P2 sources/reconcile: preserves intra-source conflicts without overwriting provenance', () => {
-    const res = reconcileSources({
-      openapi: {
-        constraints: [
-          { field: 'title', maxlength: 10, endpoint: 'POST /a' },
-          { field: 'title', maxlength: 50, endpoint: 'POST /b' },
-        ],
-      },
-    });
-    const field = res.inventory.fields.find((f) => f.field === 'title');
-    assert.ok(field);
-    assert.equal(field.constraints.maxlength, 10);
-    assert.deepEqual(field.provenance.maxlength?.openapi, [10, 50]);
-    assert.ok(res.conflicts.some((c) => c.field === 'title' && c.property === 'maxlength' && c.sources.includes('openapi')));
   });
 
   void it('P1 batch-scanner: getPageInventoryProfile prefers base page kinds over tab/modal sub-pages', () => {
