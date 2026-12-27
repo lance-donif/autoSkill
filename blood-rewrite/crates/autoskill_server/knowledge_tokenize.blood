@@ -215,7 +215,6 @@ pub fn tokenize_text(raw: str, include_unigrams: bool) -> (Vec<str>, u64, u64) {
     let ci: u64 = 0
     while (ci < cps.len()) {
         if (!is_cjk_code(cps[ci])) { ci += 1; continue }
-        let start = ci
         let chars: Vec<str> = []
         while (ci < cps.len() && is_cjk_code(cps[ci])) {
             chars.push(kt_encode_codepoint(cps[ci]))

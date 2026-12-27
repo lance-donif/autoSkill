@@ -188,7 +188,7 @@ pub fn should_bypass_proxy(target_url: str, no_proxy_raw: str) -> bool {
     while (i <= no_proxy_raw.len()) {
         if (i == no_proxy_raw.len() || no_proxy_raw.byte(i) == 44) {
             let part = no_proxy_raw[start..i].clone()
-            if (match_no_proxy_entry(part, scheme.clone(), host.clone(), port.clone())) {
+            if (match_no_proxy_entry(part, scheme, host, port)) {
                 return true
             }
             start = i + 1

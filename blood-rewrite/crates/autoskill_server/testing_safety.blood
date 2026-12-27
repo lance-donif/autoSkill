@@ -381,7 +381,7 @@ fn sf_match_destructive(name: str) -> str {
     ]
     let i: u64 = 0
     while (i < words.len()) {
-        if (sf_has_word(low.clone(), words[i].clone())) { return words[i].clone() }
+        if (sf_has_word(low, words[i].clone())) { return words[i].clone() }
         i += 1
     }
     if (low.contains("clear all") || low.contains("buy now") || low.contains("place order") || low.contains("cancel order")) {
@@ -401,7 +401,7 @@ fn sf_match_auth_boundary(name: str) -> str {
     let words: Vec<str> = ["logout", "signout"]
     let i: u64 = 0
     while (i < words.len()) {
-        if (sf_has_word(low.clone(), words[i].clone())) { return words[i].clone() }
+        if (sf_has_word(low, words[i].clone())) { return words[i].clone() }
         i += 1
     }
     if (low.contains("log out") || low.contains("sign out") || low.contains("log off")
@@ -426,7 +426,7 @@ fn sf_match_mutating(name: str) -> str {
     ]
     let i: u64 = 0
     while (i < words.len()) {
-        if (sf_has_word(low.clone(), words[i].clone())) { return words[i].clone() }
+        if (sf_has_word(low, words[i].clone())) { return words[i].clone() }
         i += 1
     }
     let cjk: Vec<str> = ["提交", "发布", "上线", "发送", "保存", "确认", "审批", "通过", "驳回", "归档", "重置", "导入", "同步", "创建", "新建", "更新", "上传", "覆盖", "停用", "启用"]

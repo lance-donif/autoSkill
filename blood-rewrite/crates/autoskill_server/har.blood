@@ -36,7 +36,7 @@ priv fn ascii_lower(s: str) -> str {
         }
         i += 1
     }
-    std.text.from_utf8(out) catch { _ => s.clone() }
+    std.text.from_utf8(out) ?? s.clone()
 }
 
 pub fn is_sensitive_key(key: str) -> bool {
@@ -159,7 +159,7 @@ pub fn parse_cookies(raw: str) -> Vec<HarCookie> {
 
 pub fn route_har_analyze(state: PersistedState, body: str) -> RouteResult {
     let parsed = std.json.decode<HarAnalyzeReq>(body) catch {
-        _ => {
+        std.json.Bad { .. } => {
             return RouteResult {
                 response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
                 state: clone_state(state)
@@ -295,7 +295,7 @@ pub fn drop_typeahead(entries: Vec<HarRequestEntry>) -> Vec<HarRequestEntry> {
 
 pub fn route_har_drop_typeahead(state: PersistedState, body: str) -> RouteResult {
     let parsed = std.json.decode<HarDropTypeaheadReq>(body) catch {
-        _ => {
+        std.json.Bad { .. } => {
             return RouteResult {
                 response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
                 state: clone_state(state)

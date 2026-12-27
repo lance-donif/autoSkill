@@ -182,7 +182,7 @@ priv struct CheckOriginResp {
 
 pub fn route_url_check_origin(state: PersistedState, body: str) -> RouteResult {
     let parsed = std.json.decode<CheckOriginReq>(body) catch {
-        _ => {
+        std.json.Bad { .. } => {
             return RouteResult {
                 response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
                 state: clone_state(state)

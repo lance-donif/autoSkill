@@ -141,7 +141,7 @@ fn dt_normalize_conditions(raw: Vec<DecisionCondition>) -> Vec<DecisionCondition
     while (a < out.len()) {
         let key_c = dt_clone_cond(out[a])
         let b: u64 = a
-        while (b > 0 && str_lt(key_c.name.clone(), out[b - 1].name.clone())) {
+        while (b > 0 && str_lt(key_c.name, out[b - 1].name.clone())) {
             out[b] = dt_clone_cond(out[b - 1])
             b -= 1
         }

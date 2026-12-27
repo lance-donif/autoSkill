@@ -115,20 +115,20 @@ fn parse_json_at(s: str, pos: u64, depth: u64) -> (bool, JsonVal, u64) {
             return (true, .Obj { entries: entries }, cur + 1)
         }
         while (cur < s.len()) {
-            let (kok, key, after_k) = parse_json_string(s.clone(), cur)
+            let (kok, key, after_k) = parse_json_string(s, cur)
             if (!kok) { return (false, .Null, cur) }
-            let colon = skip_ws(s.clone(), after_k)
+            let colon = skip_ws(s, after_k)
             if (colon >= s.len() || s.byte(colon) != 58) { return (false, .Null, colon) }
-            let (vok, val, after_v) = parse_json_at(s.clone(), colon + 1, depth + 1)
+            let (vok, val, after_v) = parse_json_at(s, colon + 1, depth + 1)
             if (!vok) { return (false, .Null, colon + 1) }
             entries.push(JsonKv { key: key, val: val })
-            let sep = skip_ws(s.clone(), after_v)
+            let sep = skip_ws(s, after_v)
             if (sep >= s.len()) { return (false, .Null, sep) }
             if (s.byte(sep) == 125) {
                 return (true, .Obj { entries: entries }, sep + 1)
             }
             if (s.byte(sep) != 44) { return (false, .Null, sep) }
-            cur = skip_ws(s.clone(), sep + 1)
+            cur = skip_ws(s, sep + 1)
         }
         return (false, .Null, i)
     }
@@ -139,16 +139,16 @@ fn parse_json_at(s: str, pos: u64, depth: u64) -> (bool, JsonVal, u64) {
             return (true, .Arr { items: items }, cur + 1)
         }
         while (cur < s.len()) {
-            let (vok, val, after_v) = parse_json_at(s.clone(), cur, depth + 1)
+            let (vok, val, after_v) = parse_json_at(s, cur, depth + 1)
             if (!vok) { return (false, .Null, cur) }
             items.push(val)
-            let sep = skip_ws(s.clone(), after_v)
+            let sep = skip_ws(s, after_v)
             if (sep >= s.len()) { return (false, .Null, sep) }
             if (s.byte(sep) == 93) {
                 return (true, .Arr { items: items }, sep + 1)
             }
             if (s.byte(sep) != 44) { return (false, .Null, sep) }
-            cur = skip_ws(s.clone(), sep + 1)
+            cur = skip_ws(s, sep + 1)
         }
         return (false, .Null, i)
     }
@@ -343,7 +343,7 @@ pub fn redact_json_val(v: JsonVal, key: str) -> JsonVal {
             let out: Vec<JsonVal> = []
             let i: u64 = 0
             while (i < arr.len()) {
-                out.push(redact_json_val(arr[i], key.clone()))
+                out.push(redact_json_val(arr[i], key))
                 i += 1
             }
             .Arr { items: out }
@@ -509,7 +509,7 @@ pub fn merge_schemas(schemas: Vec<SchemaNode>) -> SchemaNode {
         let in_all = true
         let si: u64 = 1
         while (si < schemas.len()) {
-            if (!vec_contains_str(schemas[si].required.clone(), k.clone())) {
+            if (!vec_contains_str(schemas[si].required.clone(), k)) {
                 in_all = false
                 break
             }
@@ -529,7 +529,7 @@ pub fn merge_schemas(schemas: Vec<SchemaNode>) -> SchemaNode {
         let all_have = true
         let si: u64 = 0
         while (si < schemas.len()) {
-            let (found, ps) = find_schema_prop(schemas[si].properties, k.clone())
+            let (found, ps) = find_schema_prop(schemas[si].properties, k)
             if (!found) {
                 all_have = false
                 break

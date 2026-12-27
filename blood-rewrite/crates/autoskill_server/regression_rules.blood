@@ -104,11 +104,11 @@ pub fn classify_case_invalidation(
     let fi: u64 = 0
     while (fi < c_feat.len()) {
         let tok = c_feat[fi].clone()
-        if (vec_contains_str(rem_feat.clone(), tok.clone())) {
+        if (vec_contains_str(rem_feat, tok.clone())) {
             obsolete_reasons.push("removed_feature:$tok")
-        } else if (cur_feat.len() > 0 && !vec_contains_str(cur_feat.clone(), tok.clone())) {
+        } else if (cur_feat.len() > 0 && !vec_contains_str(cur_feat, tok.clone())) {
             obsolete_reasons.push("missing_feature:$tok")
-        } else if (vec_contains_str(chg_feat.clone(), tok.clone())) {
+        } else if (vec_contains_str(chg_feat, tok.clone())) {
             repair_reasons.push("changed_feature:$tok")
         }
         fi += 1
@@ -118,11 +118,11 @@ pub fn classify_case_invalidation(
     let ri: u64 = 0
     while (ri < c_route.len()) {
         let tok = c_route[ri].clone()
-        if (vec_contains_str(rem_route.clone(), tok.clone())) {
+        if (vec_contains_str(rem_route, tok.clone())) {
             obsolete_reasons.push("removed_route:$tok")
-        } else if (cur_route.len() > 0 && !vec_contains_str(cur_route.clone(), tok.clone())) {
+        } else if (cur_route.len() > 0 && !vec_contains_str(cur_route, tok.clone())) {
             obsolete_reasons.push("missing_route:$tok")
-        } else if (vec_contains_str(chg_route.clone(), tok.clone())) {
+        } else if (vec_contains_str(chg_route, tok.clone())) {
             repair_reasons.push("changed_route:$tok")
         }
         ri += 1
@@ -133,11 +133,11 @@ pub fn classify_case_invalidation(
     let ki: u64 = 0
     while (ki < c_cont.len()) {
         let tok = c_cont[ki].clone()
-        let is_rem = vec_contains_str(rem_cont.clone(), tok.clone())
-        let is_miss = cur_cont.len() > 0 && !vec_contains_str(cur_cont.clone(), tok.clone())
+        let is_rem = vec_contains_str(rem_cont, tok.clone())
+        let is_miss = cur_cont.len() > 0 && !vec_contains_str(cur_cont, tok.clone())
         if (is_rem || is_miss) {
             removed_cont_hits.push(tok)
-        } else if (vec_contains_str(chg_cont.clone(), tok.clone())) {
+        } else if (vec_contains_str(chg_cont, tok.clone())) {
             repair_reasons.push("changed_contract:$tok")
         }
         ki += 1
@@ -162,11 +162,11 @@ pub fn classify_case_invalidation(
     let ci: u64 = 0
     while (ci < c_ctrl.len()) {
         let tok = c_ctrl[ci].clone()
-        if (vec_contains_str(rem_ctrl.clone(), tok.clone())) {
+        if (vec_contains_str(rem_ctrl, tok.clone())) {
             repair_reasons.push("removed_control:$tok")
-        } else if (vec_contains_str(chg_ctrl.clone(), tok.clone())) {
+        } else if (vec_contains_str(chg_ctrl, tok.clone())) {
             repair_reasons.push("changed_control:$tok")
-        } else if (cur_ctrl.len() > 0 && !vec_contains_str(cur_ctrl.clone(), tok.clone())) {
+        } else if (cur_ctrl.len() > 0 && !vec_contains_str(cur_ctrl, tok.clone())) {
             repair_reasons.push("missing_control:$tok")
         }
         ci += 1

@@ -27,14 +27,14 @@ pub struct ParsedSnapshotArgs {
 priv fn parse_pos_u64(raw: str) -> Option<u64> {
     let t = raw.trim()
     if (t == "") { return .None }
-    let v = std.num.parse_u64(t) catch { _ => { return .None } }
+    let v = std.num.parse_u64(t) ?? return .None
     if (v == 0) { .None } else { .Some(v) }
 }
 
 priv fn parse_nonneg_u64(raw: str) -> Option<u64> {
     let t = raw.trim()
     if (t == "") { return .None }
-    let v = std.num.parse_u64(t) catch { _ => { return .None } }
+    let v = std.num.parse_u64(t) ?? return .None
     .Some(v)
 }
 
@@ -235,7 +235,7 @@ pub fn parse_snapshot_args(tokens: Vec<str>) -> ParsedSnapshotArgs fails { Snaps
 
 pub fn route_parse_snapshot_args(state: PersistedState, body: str) -> RouteResult {
     let parsed_req = std.json.decode<ParseSnapshotArgsReq>(body) catch {
-        _ => {
+        std.json.Bad { .. } => {
             return RouteResult {
                 response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
                 state: clone_state(state)
@@ -368,7 +368,7 @@ pub fn merge_delta_refs(
 
 pub fn route_merge_delta_refs(state: PersistedState, body: str) -> RouteResult {
     let parsed = std.json.decode<MergeDeltaRefsReq>(body) catch {
-        _ => {
+        std.json.Bad { .. } => {
             return RouteResult {
                 response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
                 state: clone_state(state)

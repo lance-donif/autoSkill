@@ -183,7 +183,7 @@ pub fn resolve_data_ref(req: DataRefResolveReq) -> DataRefResolveResult {
         if (sok && sflav == flavor) {
             let sparts = split_clean_parts(snorm)
             if (!has_dotdot(sparts) && sparts.len() >= best_len) {
-                if below_parts(flavor.clone(), tparts, sparts) is .Some(rem) {
+                if below_parts(flavor, tparts, sparts) is .Some(rem) {
                     let dparts = split_clean_parts(replace_backslashes(rule.destination.clone()))
                     if (!has_dotdot(dparts)) {
                         let combined: Vec<str> = []
@@ -224,7 +224,7 @@ pub fn resolve_data_ref(req: DataRefResolveReq) -> DataRefResolveResult {
         if (sok && sflav == flavor) {
             let sparts = split_clean_parts(snorm)
             if (!has_dotdot(sparts)) {
-                if below_parts(flavor.clone(), tparts, sparts) is .Some(rem) {
+                if below_parts(flavor, tparts, sparts) is .Some(rem) {
                     if (!h_found || sparts.len() > h_len) {
                         h_found = true
                         h_len = sparts.len()

@@ -435,7 +435,7 @@ pub fn evaluate_task_completion_gate(req: TaskCompletionGateReq) -> TaskCompleti
         }
         let is_failing = ceg_is_fail(c.status.clone()) || ceg_is_fail(c.outcome.clone()) || ceg_is_fail(c.recording_status.clone())
         if (is_failing) {
-            if (ri_vec_has(req.published_case_ids.clone(), cid.clone())) {
+            if (ri_vec_has(req.published_case_ids, cid.clone())) {
                 published_failed.push(cid.clone())
             }
             if (!(ceg_is_fail(c.status.clone()) || c.unresolved || c.marked_failed)) {
@@ -812,12 +812,12 @@ pub fn evaluate_coverage_evidence(req: CovEvReq) -> CovEvResult {
 
             if (req.check_obligations) {
                 let mapped = false
-                if (c.feature_id != "" && ri_vec_has(req.known_feature_ids.clone(), c.feature_id.clone())) {
+                if (c.feature_id != "" && ri_vec_has(req.known_feature_ids, c.feature_id.clone())) {
                     mapped = true
                 }
                 let si: u64 = 0
                 while (!mapped && si < c.scenario_ids.len()) {
-                    if (ri_vec_has(req.known_scenario_ids.clone(), c.scenario_ids[si].clone())) {
+                    if (ri_vec_has(req.known_scenario_ids, c.scenario_ids[si].clone())) {
                         mapped = true
                     }
                     si += 1

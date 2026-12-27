@@ -116,7 +116,7 @@ pub fn match_impacted_case(input: CaseMatchInput, impact: ImpactSetsInput) -> Ca
     let i: u64 = 0
     while (i < c_feats.len()) {
         let tok = c_feats[i].clone()
-        if (vec_contains_str(direct_toks.clone(), tok.clone())) {
+        if (vec_contains_str(direct_toks, tok.clone())) {
             let r = "direct:$tok"
             if (!vec_contains_str(direct_reasons.clone(), r.clone())) { direct_reasons.push(r) }
         }
@@ -127,7 +127,7 @@ pub fn match_impacted_case(input: CaseMatchInput, impact: ImpactSetsInput) -> Ca
         let target = chg_routes[ri].clone()
         let ci: u64 = 0
         while (ci < c_routes.len()) {
-            if (path_matches(c_routes[ci].clone(), target.clone())) {
+            if (path_matches(c_routes[ci].clone(), target)) {
                 let r = "route:$target"
                 if (!vec_contains_str(direct_reasons.clone(), r.clone())) { direct_reasons.push(r) }
                 break
@@ -141,7 +141,7 @@ pub fn match_impacted_case(input: CaseMatchInput, impact: ImpactSetsInput) -> Ca
         let target = chg_apis[ai].clone()
         let ci: u64 = 0
         while (ci < c_apis.len()) {
-            if (path_matches(c_apis[ci].clone(), target.clone())) {
+            if (path_matches(c_apis[ci].clone(), target)) {
                 let r = "api:$target"
                 if (!vec_contains_str(direct_reasons.clone(), r.clone())) { direct_reasons.push(r) }
                 break
@@ -155,7 +155,7 @@ pub fn match_impacted_case(input: CaseMatchInput, impact: ImpactSetsInput) -> Ca
         let target = chg_files[fli].clone()
         let ci: u64 = 0
         while (ci < c_files.len()) {
-            if (path_matches(c_files[ci].clone(), target.clone())) {
+            if (path_matches(c_files[ci].clone(), target)) {
                 let r = "file:$target"
                 if (!vec_contains_str(direct_reasons.clone(), r.clone())) { direct_reasons.push(r) }
                 break
@@ -177,7 +177,7 @@ pub fn match_impacted_case(input: CaseMatchInput, impact: ImpactSetsInput) -> Ca
     let ti: u64 = 0
     while (ti < c_feats.len()) {
         let tok = c_feats[ti].clone()
-        if (vec_contains_str(trans_toks.clone(), tok.clone())) {
+        if (vec_contains_str(trans_toks, tok.clone())) {
             let r = "transitive:$tok"
             if (!vec_contains_str(trans_reasons.clone(), r.clone())) { trans_reasons.push(r) }
         }

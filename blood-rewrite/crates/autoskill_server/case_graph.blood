@@ -75,7 +75,7 @@ fn dfs_visit_closure(
     let i: u64 = 0
     while (i < node.depends_on.len()) {
         let dep = node.depends_on[i].clone()
-        let (ok, ec, msg, nv, no) = dfs_visit_closure(dep, cases.clone(), cur_visited, next_visiting.clone(), next_trail.clone(), cur_order)
+        let (ok, ec, msg, nv, no) = dfs_visit_closure(dep, cases, cur_visited, next_visiting, next_trail, cur_order)
         if (!ok) {
             return (false, ec, msg, nv.clone(), no.clone())
         }
@@ -109,7 +109,7 @@ pub fn validate_postcondition_closure(chosen: Vec<str>, cases: Vec<CaseGraphNode
     let ci: u64 = 0
     while (ci < chosen.len()) {
         let cid = chosen[ci].clone()
-        let (ok, ec, msg, nv, no) = dfs_visit_closure(cid, cases.clone(), visited, [], [], order)
+        let (ok, ec, msg, nv, no) = dfs_visit_closure(cid, cases, visited, [], [], order)
         if (!ok) {
             return CaseGraphOutcome { ok: false, order: [], error_code: ec, message: msg }
         }
@@ -120,7 +120,7 @@ pub fn validate_postcondition_closure(chosen: Vec<str>, cases: Vec<CaseGraphNode
     let oi: u64 = 0
     while (oi < order.len()) {
         let id = order[oi].clone()
-        let (found, c) = find_graph_node(cases.clone(), id.clone())
+        let (found, c) = find_graph_node(cases, id.clone())
         if (found && c.has_postconditions) {
             if (!is_valid_postcondition_list(c.clone())) {
                 return CaseGraphOutcome {
@@ -133,7 +133,7 @@ pub fn validate_postcondition_closure(chosen: Vec<str>, cases: Vec<CaseGraphNode
             let ti: u64 = 0
             while (ti < c.postconditions.len()) {
                 let target_id = c.postconditions[ti].clone()
-                let (tfound, target) = find_graph_node(cases.clone(), target_id.clone())
+                let (tfound, target) = find_graph_node(cases, target_id.clone())
                 if (target_id == id || !tfound || target.lifecycle != "active" || target.kind != "api") {
                     return CaseGraphOutcome {
                         ok: false

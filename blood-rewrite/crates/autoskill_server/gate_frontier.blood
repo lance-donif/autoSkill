@@ -396,7 +396,7 @@ pub fn plan_exploration_frontier(req: FrontierPlanReq) -> FrontierPlanResult {
     while (a < queue.len()) {
         let b = a + 1
         while (b < queue.len()) {
-            if (frontier_entry_lt(strategy.clone(), queue[b], queue[a])) {
+            if (frontier_entry_lt(strategy, queue[b], queue[a])) {
                 let tmp = clone_frontier_entry(queue[a])
                 queue[a] = clone_frontier_entry(queue[b])
                 queue[b] = tmp

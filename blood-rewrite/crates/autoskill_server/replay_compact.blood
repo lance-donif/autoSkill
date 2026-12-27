@@ -147,7 +147,7 @@ pub fn compact_replay_steps(steps_in: Vec<ReplayStep>, start_url: str, approved_
 
 pub fn route_replay_compact(state: PersistedState, body: str) -> RouteResult {
     let parsed = std.json.decode<CompactReplayReq>(body) catch {
-        _ => {
+        std.json.Bad { .. } => {
             return RouteResult {
                 response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
                 state: clone_state(state)

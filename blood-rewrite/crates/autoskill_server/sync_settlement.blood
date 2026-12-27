@@ -247,7 +247,7 @@ pub fn allocate_next_sync_id(existing_ids: Vec<str>, kind: str) -> str {
     let i: u64 = 0
     while (i < existing_ids.len()) {
         let eid = existing_ids[i].clone()
-        if (eid.starts_with(prefix.clone())) {
+        if (eid.starts_with(prefix)) {
             let suf = eid[prefix.len()..eid.len()].clone()
             let (ok_n, n) = ss_parse_digits(suf)
             if (ok_n && n > max_num) {
@@ -259,7 +259,7 @@ pub fn allocate_next_sync_id(existing_ids: Vec<str>, kind: str) -> str {
     let idx = max_num + 1
     let cand = prefix.clone()
     cand.push(ss_pad3(idx))
-    while (vec_contains_str(existing_ids.clone(), cand.clone())) {
+    while (vec_contains_str(existing_ids, cand.clone())) {
         idx += 1
         cand = prefix.clone()
         cand.push(ss_pad3(idx))
@@ -278,7 +278,7 @@ fn sc_sort_strs(xs: Vec<str>) -> Vec<str> {
     while (si < out.len()) {
         let cur = out[si].clone()
         let pos = si
-        while (pos > 0 && str_lt(cur.clone(), out[pos - 1].clone())) {
+        while (pos > 0 && str_lt(cur, out[pos - 1].clone())) {
             out[pos] = out[pos - 1].clone()
             pos -= 1
         }
@@ -339,8 +339,8 @@ pub fn sc_diff_fields(left: Vec<SyncFieldKV>, right: Vec<SyncFieldKV>) -> Vec<Sy
     let k: u64 = 0
     while (k < sorted.len()) {
         let key = sorted[k].clone()
-        let lv = sc_lookup_field(left.clone(), key.clone())
-        let rv = sc_lookup_field(right.clone(), key.clone())
+        let lv = sc_lookup_field(left, key.clone())
+        let rv = sc_lookup_field(right, key.clone())
         if (lv != rv) {
             diffs.push(SyncFieldDiff { field: key, local: lv, incoming: rv })
         }
@@ -367,7 +367,7 @@ fn sc_case_content_hash(c: SyncCaseInput) -> str {
         buf.push("\"")
         buf.push(json_escape(sorted[k].clone()))
         buf.push("\":\"")
-        buf.push(json_escape(sc_lookup_field(cf.clone(), sorted[k].clone())))
+        buf.push(json_escape(sc_lookup_field(cf, sorted[k].clone())))
         buf.push("\"")
         k += 1
     }

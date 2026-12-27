@@ -434,7 +434,7 @@ pub fn rta_eval_tab_sync_tick(req: RtaTabsEvalReq) -> RtaTabsEvalResp {
     let gi: u64 = 0
     while (gi < req.closed.len()) {
         let (exists, h) = rta_find_known_handle(known.clone(), req.closed[gi].clone())
-        if (exists && rta_live_has_handle(req.live.clone(), h)) {
+        if (exists && rta_live_has_handle(req.live, h)) {
             gone = false
         }
         gi += 1

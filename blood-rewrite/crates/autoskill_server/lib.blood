@@ -3899,3 +3899,20 @@ test "R59 implements design/generate and regression/prepare routes" {
     let nf = route_request_with_state(parse_http_request("POST /api/projects/missing_p/regression/prepare HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{}"), g2.state, "")
     assert nf.response.starts_with("HTTP/1.1 404 Not Found")
 }
+
+test "malformed recording, replay, URL and HAR inputs leave persisted state untouched" {
+    let paths: Vec<str> = [
+        "/api/recorder/parse-snapshot-args", "/api/recorder/merge-delta-refs",
+        "/api/replay/compact", "/api/url/check-origin",
+        "/api/har/analyze", "/api/har/drop-typeahead"
+    ]
+    let st = empty_state()
+    for path in paths {
+        let request = parse_http_request("POST $path HTTP/1.1\r\nHost: localhost\r\n\r\n{")
+        let rejected = route_request_with_state(request, st, "")
+        assert rejected.response.starts_with("HTTP/1.1 400 Bad Request")
+        assert rejected.response.contains("\"error\":\"invalid_json\"")
+        assert !rejected.dirty
+        assert std.json.encode(rejected.state) == std.json.encode(st)
+    }
+}

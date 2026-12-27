@@ -510,7 +510,7 @@ fn idg_build_page_subtree(
     let i: u64 = 0
     while (i < pages.len()) {
         if (parent_of[i] == idx.to_i64()) {
-            ch.push(idg_build_page_subtree(pages.clone(), page_cases.clone(), i, parent_of.clone()))
+            ch.push(idg_build_page_subtree(pages, page_cases, i, parent_of))
         }
         i += 1
     }
@@ -998,7 +998,7 @@ pub fn idg_extract_controls(controls: Vec<GenControlInput>) -> Vec<GenControlInp
         let cur = idg_clone_control(deduped[si])
         let cur_k = idg_control_sort_key(idg_clone_control(cur))
         let pos = si
-        while (pos > 0 && str_lt(cur_k.clone(), idg_control_sort_key(idg_clone_control(deduped[pos - 1])))) {
+        while (pos > 0 && str_lt(cur_k, idg_control_sort_key(idg_clone_control(deduped[pos - 1])))) {
             deduped[pos] = idg_clone_control(deduped[pos - 1])
             pos -= 1
         }
@@ -1126,7 +1126,7 @@ pub fn idg_dedup_sort_notes(notes: Vec<GenNoteInput>) -> Vec<GenNoteInput> {
         let cur = idg_clone_note(out[si])
         let ck = idg_note_key(idg_clone_note(cur))
         let pos = si
-        while (pos > 0 && str_lt(ck.clone(), idg_note_key(idg_clone_note(out[pos - 1])))) {
+        while (pos > 0 && str_lt(ck, idg_note_key(idg_clone_note(out[pos - 1])))) {
             out[pos] = idg_clone_note(out[pos - 1])
             pos -= 1
         }

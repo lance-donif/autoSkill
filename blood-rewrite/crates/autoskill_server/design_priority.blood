@@ -185,7 +185,7 @@ fn normalize_route_segment(seg: str) -> str {
     if (!tl.starts_with("step_") && !tl.starts_with("wizard_") && !tl.starts_with("tab_") && !(tl.len() >= 2 && tl.byte(0) == 118 && tl.byte(1) >= 48 && tl.byte(1) <= 57)) {
         let ui: u64 = 0
         while (ui < tl.len()) {
-            if (tl.byte(ui) == 95 && ui > 0 && ui + 1 < tl.len() && has_digit_in_slice(tl.clone(), ui + 1)) {
+            if (tl.byte(ui) == 95 && ui > 0 && ui + 1 < tl.len() && has_digit_in_slice(tl, ui + 1)) {
                 return ":id"
             }
             ui += 1
@@ -195,7 +195,7 @@ fn normalize_route_segment(seg: str) -> str {
     if (!tl.starts_with("step-") && !tl.starts_with("wizard-") && !tl.starts_with("tab-") && !tl.starts_with("col-") && !tl.starts_with("row-") && !(tl.len() >= 2 && tl.byte(0) == 118 && tl.byte(1) >= 48 && tl.byte(1) <= 57)) {
         let di: u64 = 0
         while (di < tl.len()) {
-            if (tl.byte(di) == 45 && di > 0 && di + 1 < tl.len() && has_digit_in_slice(tl.clone(), di + 1)) {
+            if (tl.byte(di) == 45 && di > 0 && di + 1 < tl.len() && has_digit_in_slice(tl, di + 1)) {
                 return ":id"
             }
             di += 1

@@ -166,7 +166,7 @@ pub fn generate_equivalence_scenarios(req: EquivalenceControlReq) -> Equivalence
                 let opt = req.options[i].trim()
                 let suf = if (i == 0 && req.options.len() == 1) { "VALID_OPTION" } else { "VALID_OPTION_${normalize_feature_id(opt.clone())}" }
                 let eo = json_escape(opt)
-                out.push(make_eq_sc(fid.clone(), "equivalence", suf, "\"$eo\"", "accept", src.clone()))
+                out.push(make_eq_sc(fid, "equivalence", suf, "\"$eo\"", "accept", src))
                 i += 1
             }
         }
@@ -243,13 +243,13 @@ pub fn generate_equivalence_scenarios(req: EquivalenceControlReq) -> Equivalence
                 let slug = normalize_feature_id(role.clone())
                 let er = json_escape(role.clone())
                 if (vec_contains_str(req.allowed_roles, role.clone())) {
-                    out.push(make_eq_sc(fid.clone(), "decision_table", "ROLE_${slug}_ALLOW_WRITE", "{\"operation\":\"write\",\"role\":\"$er\"}", "accept", src.clone()))
+                    out.push(make_eq_sc(fid, "decision_table", "ROLE_${slug}_ALLOW_WRITE", "{\"operation\":\"write\",\"role\":\"$er\"}", "accept", src))
                 } else if (vec_contains_str(req.readonly_roles, role.clone())) {
-                    out.push(make_eq_sc(fid.clone(), "decision_table", "ROLE_${slug}_VISIBLE_READONLY", "{\"operation\":\"view\",\"role\":\"$er\"}", "accept", src.clone()))
-                    out.push(make_eq_sc(fid.clone(), "decision_table", "ROLE_${slug}_DENY_WRITE_403", "{\"operation\":\"write\",\"role\":\"$er\"}", "reject", src.clone()))
+                    out.push(make_eq_sc(fid, "decision_table", "ROLE_${slug}_VISIBLE_READONLY", "{\"operation\":\"view\",\"role\":\"$er\"}", "accept", src))
+                    out.push(make_eq_sc(fid, "decision_table", "ROLE_${slug}_DENY_WRITE_403", "{\"operation\":\"write\",\"role\":\"$er\"}", "reject", src))
                     has_reject = true
                 } else {
-                    out.push(make_eq_sc(fid.clone(), "decision_table", "ROLE_${slug}_FORBIDDEN_403", "{\"operation\":\"write\",\"role\":\"$er\"}", "reject", src.clone()))
+                    out.push(make_eq_sc(fid, "decision_table", "ROLE_${slug}_FORBIDDEN_403", "{\"operation\":\"write\",\"role\":\"$er\"}", "reject", src))
                     has_reject = true
                 }
                 ri += 1

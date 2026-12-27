@@ -132,7 +132,7 @@ pub fn evaluate_effective_test_gate(req: EffectiveGateReq) -> EffectiveGateResul
         let all_echo = true
         let i: u64 = 0
         while (i < req.all_assertions.len()) {
-            if (!is_start_url_echo(req.all_assertions[i], req.start_url.clone())) {
+            if (!is_start_url_echo(req.all_assertions[i], req.start_url)) {
                 all_echo = false
                 break
             }
@@ -161,7 +161,7 @@ pub fn evaluate_effective_test_gate(req: EffectiveGateReq) -> EffectiveGateResul
             while (ai < req.all_assertions.len()) {
                 let se = is_self_echo(req.all_assertions[ai], req.interactive_actions)
                 if (se) { any_self = true }
-                if (!se && !is_start_url_echo(req.all_assertions[ai], req.start_url.clone())) {
+                if (!se && !is_start_url_echo(req.all_assertions[ai], req.start_url)) {
                     all_self_or_url = false
                     break
                 }

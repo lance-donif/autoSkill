@@ -916,7 +916,7 @@ pub fn analyze_state_graph(req: StateGraphAnalyzeReq) -> StateGraphAnalyzeResult
     let i: u64 = 0
     while (i < req.nodes.len()) {
         let nd = req.nodes[i]
-        let pid = sg_resolve_page_id(nd.page_id.clone(), if (nd.sample_url != "") { nd.sample_url.clone() } else { nd.route_pattern.clone() }, if (nd.module != "") { nd.module.clone() } else { req.module.clone() })
+        let pid = sg_resolve_page_id(nd.page_id.clone(), if (nd.sample_url != "") { nd.sample_url.clone() } else { nd.route_pattern.clone() }, if (nd.module != "") { nd.module.clone() } else { req.module })
         if (pid != "") {
             let exists = match (sg_find_node_idx(nodes, pid.clone())) { .Some(_) => true, .None => false }
             if (!exists) {
@@ -945,8 +945,8 @@ pub fn analyze_state_graph(req: StateGraphAnalyzeReq) -> StateGraphAnalyzeResult
     let ti: u64 = 0
     while (ti < req.transitions.len()) {
         let tr = req.transitions[ti]
-        let from_id = sg_resolve_page_id(tr.from_page_id.clone(), tr.from_url.clone(), req.module.clone())
-        let to_id = sg_resolve_page_id(tr.to_page_id.clone(), tr.to_url.clone(), req.module.clone())
+        let from_id = sg_resolve_page_id(tr.from_page_id.clone(), tr.from_url.clone(), req.module)
+        let to_id = sg_resolve_page_id(tr.to_page_id.clone(), tr.to_url.clone(), req.module)
         if (from_id != "" && to_id != "") {
             let act_raw = utf8_ascii_lower(tr.action.trim())
             let act = if (act_raw != "") { act_raw } else { "click" }
