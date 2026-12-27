@@ -21,6 +21,13 @@ pub struct ProjectItem {
     pub base_url: str
     pub environments: Vec<EnvItem> = []
     pub active_environment_id: str = ""
+    pub lifecycle_phase: str = "Initialized"
+    pub design_version: u64 = 0
+    pub design_hash: str = ""
+    pub discovery_round: u64 = 0
+    pub incremental_discovery: bool = false
+    pub frozen_cases_total: u64 = 0
+    pub frozen_cases_verified: u64 = 0
 }
 
 @derive(std.Json)
@@ -195,6 +202,53 @@ pub struct TaskItem {
 }
 
 @derive(std.Json)
+pub struct SettingsItem {
+    pub theme: str = "system"
+    pub browser: str = "chromium"
+    pub loopback_only: bool = true
+    pub default_timeout_ms: u64 = 30000
+    pub runner: str = "blood"
+}
+
+@derive(std.Json)
+pub struct SecretMetaItem {
+    pub name: str
+    pub kind: str = "env"
+    pub description: str = ""
+    pub project_id: str = ""
+    pub updated_at: str = ""
+}
+
+@derive(std.Json)
+pub struct SecretUpsertReq {
+    pub name: str = ""
+    pub kind: str = "env"
+    pub description: str = ""
+    pub project_id: str = ""
+    pub updated_at: str = ""
+    pub value: str = ""
+}
+
+@derive(std.Json)
+pub struct LifecycleTransitionReq {
+    pub to: str
+    pub design_version: u64 = 0
+    pub design_hash: str = ""
+    pub frozen_cases_total: u64 = 0
+    pub verified_delta: u64 = 0
+}
+
+pub fn default_settings() -> SettingsItem {
+    SettingsItem {
+        theme: "system",
+        browser: "chromium",
+        loopback_only: true,
+        default_timeout_ms: 30000,
+        runner: "blood",
+    }
+}
+
+@derive(std.Json)
 pub struct PersistedState {
     pub projects: Vec<ProjectItem>
     pub cases: Vec<CaseItem>
@@ -203,6 +257,8 @@ pub struct PersistedState {
     pub knowledge: Vec<KnowledgeItem>
     pub recordings: Vec<RecordingSession> = []
     pub tasks: Vec<TaskItem> = []
+    pub settings: SettingsItem = SettingsItem { theme: "system", browser: "chromium", loopback_only: true, default_timeout_ms: 30000, runner: "blood" }
+    pub secrets: Vec<SecretMetaItem> = []
 }
 
 pub fn empty_state() -> PersistedState {
@@ -214,6 +270,8 @@ pub fn empty_state() -> PersistedState {
         knowledge: [],
         recordings: [],
         tasks: [],
+        settings: default_settings(),
+        secrets: [],
     }
 }
 
@@ -834,6 +892,90 @@ fn outbox_state_str(st: autoskill_outbox.DeliveryState) -> str {
     }
 }
 
+fn parse_phase(raw: str) -> Option<autoskill_lifecycle.Phase> {
+    let s = raw.trim()
+    if (s == "Initialized") { return .Some(.Initialized) }
+    if (s == "Discovering") { return .Some(.Discovering) }
+    if (s == "Designing") { return .Some(.Designing) }
+    if (s == "Reviewing") { return .Some(.Reviewing) }
+    if (s == "Ready") { return .Some(.Ready) }
+    if (s == "Executing") { return .Some(.Executing) }
+    if (s == "Verifying") { return .Some(.Verifying) }
+    if (s == "Auditing") { return .Some(.Auditing) }
+    if (s == "Completed") { return .Some(.Completed) }
+    .None
+}
+
+fn phase_name(p: autoskill_lifecycle.Phase) -> str {
+    match p {
+        .Initialized => "Initialized"
+        .Discovering => "Discovering"
+        .Designing => "Designing"
+        .Reviewing => "Reviewing"
+        .Ready => "Ready"
+        .Executing => "Executing"
+        .Verifying => "Verifying"
+        .Auditing => "Auditing"
+        .Completed => "Completed"
+    }
+}
+
+fn allowed_next_json(from: autoskill_lifecycle.Phase) -> str {
+    let out = "["
+    let n: u64 = 0
+    let names = ["Initialized", "Discovering", "Designing", "Reviewing", "Ready", "Executing", "Verifying", "Auditing", "Completed"]
+    let i: u64 = 0
+    while (i < names.len()) {
+        let cand = parse_phase(names[i])
+        match cand {
+            .Some(tp) => {
+                if (autoskill_lifecycle.can_transition(from, tp)) {
+                    if (n > 0) { out.push(",") }
+                    let nm = names[i].clone()
+                    out.push("\"$nm\"")
+                    n += 1
+                }
+            }
+            .None => ()
+        }
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+fn project_lifecycle_json(p: ProjectItem) -> str {
+    let cur_phase = parse_phase(p.lifecycle_phase) ?? .Initialized
+    let p_str = phase_name(cur_phase)
+    let next_arr = allowed_next_json(cur_phase)
+    let esc_pid = json_escape(p.id)
+    let esc_hash = json_escape(p.design_hash)
+    let dv = p.design_version
+    let dr = p.discovery_round
+    let inc = if (p.incremental_discovery) { "true" } else { "false" }
+    let ft = p.frozen_cases_total
+    let fv = p.frozen_cases_verified
+    "{\"project_id\":\"$esc_pid\",\"phase\":\"$p_str\",\"design_version\":$dv,\"design_hash\":\"$esc_hash\",\"discovery_round\":$dr,\"incremental_discovery\":$inc,\"frozen_cases_total\":$ft,\"frozen_cases_verified\":$fv,\"allowed_next\":$next_arr,\"backend\":\"blood\"}"
+}
+
+fn is_valid_secret_kind(kind: str) -> bool {
+    kind == "env" || kind == "totp"
+}
+
+fn lifecycle_error_resp(err: autoskill_lifecycle.LifecycleError, state: PersistedState) -> RouteResult {
+    match err {
+        .TerminalImmutable => RouteResult { response: http_json_response(409, "Conflict", "{\"error\":\"terminal_immutable\"}"), state: clone_state(state), dirty: false }
+        .InvalidTransition => RouteResult { response: http_json_response(409, "Conflict", "{\"error\":\"invalid_transition\"}"), state: clone_state(state), dirty: false }
+        .DesignNotFrozen => RouteResult { response: http_json_response(422, "Unprocessable Entity", "{\"error\":\"design_not_frozen\"}"), state: clone_state(state), dirty: false }
+        .UnverifiedFrozenCases => RouteResult { response: http_json_response(422, "Unprocessable Entity", "{\"error\":\"unverified_frozen_cases\"}"), state: clone_state(state), dirty: false }
+        .EmptyDesignPlan => RouteResult { response: http_json_response(422, "Unprocessable Entity", "{\"error\":\"empty_design_plan\"}"), state: clone_state(state), dirty: false }
+    }
+}
+
+fn is_valid_theme(theme: str) -> bool {
+    theme == "system" || theme == "light" || theme == "dark"
+}
+
 pub fn route_request_with_state(req: HttpRequest, state: PersistedState, required_token: str) -> RouteResult {
     let ok_boundary = autoskill_http_core.validate_request_boundary(req.host, req.origin) catch { _ => false }
     if (!ok_boundary) {
@@ -1221,6 +1363,8 @@ pub fn route_request_with_state(req: HttpRequest, state: PersistedState, require
             knowledge: cur.knowledge,
             recordings: cur.recordings,
             tasks: cur.tasks,
+            settings: cur.settings,
+            secrets: cur.secrets,
         }
         let n = next.projects.len()
         return RouteResult {
@@ -1463,7 +1607,7 @@ pub fn route_request_with_state(req: HttpRequest, state: PersistedState, require
             i += 1
         }
         if (!removed) { return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"case_not_found\"}"), state: clone_state(state), dirty: false } }
-        let next = PersistedState { projects: cur.projects, cases: kept, runs: cur.runs, deliveries: cur.deliveries, knowledge: cur.knowledge, recordings: cur.recordings, tasks: cur.tasks }
+        let next = PersistedState { projects: cur.projects, cases: kept, runs: cur.runs, deliveries: cur.deliveries, knowledge: cur.knowledge, recordings: cur.recordings, tasks: cur.tasks, settings: cur.settings, secrets: cur.secrets }
         let n = next.cases.len()
         return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"deleted\":\"${parsed.id}\",\"total\":$n,\"backend\":\"blood\"}"), state: next, dirty: true }
     }
@@ -1484,7 +1628,7 @@ pub fn route_request_with_state(req: HttpRequest, state: PersistedState, require
             i += 1
         }
         if (!removed) { return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"run_not_found\"}"), state: clone_state(state), dirty: false } }
-        let next = PersistedState { projects: cur.projects, cases: cur.cases, runs: kept, deliveries: cur.deliveries, knowledge: cur.knowledge, recordings: cur.recordings, tasks: cur.tasks }
+        let next = PersistedState { projects: cur.projects, cases: cur.cases, runs: kept, deliveries: cur.deliveries, knowledge: cur.knowledge, recordings: cur.recordings, tasks: cur.tasks, settings: cur.settings, secrets: cur.secrets }
         let n = next.runs.len()
         return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"deleted\":\"${parsed.id}\",\"total\":$n,\"backend\":\"blood\"}"), state: next, dirty: true }
     }
@@ -1556,7 +1700,7 @@ pub fn route_request_with_state(req: HttpRequest, state: PersistedState, require
             i += 1
         }
         if (!removed) { return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"knowledge_not_found\"}"), state: clone_state(state), dirty: false } }
-        let next = PersistedState { projects: cur.projects, cases: cur.cases, runs: cur.runs, deliveries: cur.deliveries, knowledge: kept, recordings: cur.recordings, tasks: cur.tasks }
+        let next = PersistedState { projects: cur.projects, cases: cur.cases, runs: cur.runs, deliveries: cur.deliveries, knowledge: kept, recordings: cur.recordings, tasks: cur.tasks, settings: cur.settings, secrets: cur.secrets }
         let n = next.knowledge.len()
         return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"deleted\":\"${parsed.id}\",\"total\":$n,\"backend\":\"blood\"}"), state: next, dirty: true }
     }
@@ -1845,10 +1989,41 @@ pub fn route_request_with_state(req: HttpRequest, state: PersistedState, require
         }
     }
     if (req.method == "GET" && req.path == "/api/settings") {
+        let s_json = std.json.encode(state.settings.clone())
         return RouteResult {
-            response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"runner\":\"playwright_cli\",\"loopback_only\":true,\"theme\":\"system\"}"),
+            response: http_json_response(200, "OK", s_json),
             state: clone_state(state),
             dirty: false,
+        }
+    }
+    if (req.method == "PUT" && req.path == "/api/settings") {
+        let parsed = std.json.decode<SettingsItem>(req.body) catch {
+            _ => {
+                return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_settings_json\"}"), state: clone_state(state), dirty: false }
+            }
+        }
+        if (!is_valid_theme(parsed.theme)) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_theme\"}"), state: clone_state(state), dirty: false }
+        }
+        if (parsed.browser.trim() == "") {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_browser\"}"), state: clone_state(state), dirty: false }
+        }
+        if (parsed.default_timeout_ms < 1000 || parsed.default_timeout_ms > 300000) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_default_timeout_ms\"}"), state: clone_state(state), dirty: false }
+        }
+        let next = clone_state(state)
+        next.settings = SettingsItem {
+            theme: parsed.theme.clone(),
+            browser: parsed.browser.trim().clone(),
+            loopback_only: true,
+            default_timeout_ms: parsed.default_timeout_ms,
+            runner: "blood",
+        }
+        let out_json = std.json.encode(next.settings.clone())
+        return RouteResult {
+            response: http_json_response(200, "OK", out_json),
+            state: next,
+            dirty: true,
         }
     }
     if (req.method == "GET" && req.path == "/api/data/status") {
@@ -2073,6 +2248,98 @@ pub fn route_request_with_state(req: HttpRequest, state: PersistedState, require
             return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"script_not_found\"}"), state: clone_state(state), dirty: false }
         }
     }
+    let lc_pid = extract_project_subpath(req.path, "/lifecycle")
+    if (req.method == "GET" && lc_pid != "") {
+        if (!autoskill_core.is_valid_session_id(lc_pid)) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}"), state: clone_state(state), dirty: false }
+        }
+        let pi: u64 = 0
+        while (pi < state.projects.len()) {
+            if (state.projects[pi].id == lc_pid) {
+                return RouteResult {
+                    response: http_json_response(200, "OK", project_lifecycle_json(state.projects[pi].clone())),
+                    state: clone_state(state),
+                    dirty: false,
+                }
+            }
+            pi += 1
+        }
+        return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"project_not_found\"}"), state: clone_state(state), dirty: false }
+    }
+    let lct_pid = extract_project_subpath(req.path, "/lifecycle/transition")
+    if (req.method == "POST" && lct_pid != "") {
+        if (!autoskill_core.is_valid_session_id(lct_pid)) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}"), state: clone_state(state), dirty: false }
+        }
+        let parsed = std.json.decode<LifecycleTransitionReq>(req.body) catch {
+            _ => {
+                return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_lifecycle_json\"}"), state: clone_state(state), dirty: false }
+            }
+        }
+        let target_opt = parse_phase(parsed.to)
+        let target = match target_opt {
+            .Some(tp) => tp
+            .None => {
+                return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_target_phase\"}"), state: clone_state(state), dirty: false }
+            }
+        }
+        let next = clone_state(state)
+        let pi: u64 = 0
+        while (pi < next.projects.len()) {
+            if (next.projects[pi].id == lct_pid) {
+                let p = next.projects[pi].clone()
+                let cur_phase = parse_phase(p.lifecycle_phase) ?? .Initialized
+                let lc = autoskill_lifecycle.LifecycleState {
+                    phase: cur_phase,
+                    design_version: p.design_version,
+                    design_hash: p.design_hash.clone(),
+                    discovery_round: p.discovery_round,
+                    incremental_discovery: p.incremental_discovery,
+                    frozen_cases_total: p.frozen_cases_total,
+                    frozen_cases_verified: p.frozen_cases_verified,
+                }
+                if (parsed.design_version > 0 || parsed.design_hash.trim() != "" || parsed.frozen_cases_total > 0) {
+                    let frozen_res = autoskill_lifecycle.bind_design_freeze(lc, parsed.design_version, parsed.design_hash, parsed.frozen_cases_total) catch {
+                        err => { return lifecycle_error_resp(err, clone_state(state)) }
+                    }
+                    lc = frozen_res
+                }
+                let vi: u64 = 0
+                while (vi < parsed.verified_delta) {
+                    let vres = autoskill_lifecycle.record_case_verification(lc, lc.design_version) catch {
+                        err => { return lifecycle_error_resp(err, clone_state(state)) }
+                    }
+                    lc = vres
+                    vi += 1
+                }
+                let next_lc = autoskill_lifecycle.transition(lc, target) catch {
+                    err => { return lifecycle_error_resp(err, clone_state(state)) }
+                }
+                let updated_p = ProjectItem {
+                    id: p.id,
+                    name: p.name,
+                    base_url: p.base_url,
+                    environments: p.environments,
+                    active_environment_id: p.active_environment_id,
+                    lifecycle_phase: phase_name(next_lc.phase),
+                    design_version: next_lc.design_version,
+                    design_hash: next_lc.design_hash,
+                    discovery_round: next_lc.discovery_round,
+                    incremental_discovery: next_lc.incremental_discovery,
+                    frozen_cases_total: next_lc.frozen_cases_total,
+                    frozen_cases_verified: next_lc.frozen_cases_verified,
+                }
+                next.projects[pi] = updated_p.clone()
+                return RouteResult {
+                    response: http_json_response(200, "OK", project_lifecycle_json(updated_p)),
+                    state: next,
+                    dirty: true,
+                }
+            }
+            pi += 1
+        }
+        return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"project_not_found\"}"), state: clone_state(state), dirty: false }
+    }
     let rpt_pid = extract_project_subpath(req.path, "/report")
     if (req.method == "GET" && rpt_pid != "") {
         if (!autoskill_core.is_valid_session_id(rpt_pid)) {
@@ -2224,10 +2491,136 @@ pub fn route_request_with_state(req: HttpRequest, state: PersistedState, require
         if (!removed) {
             return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"task_not_found\"}"), state: clone_state(state), dirty: false }
         }
-        let next = PersistedState { projects: cur.projects, cases: cur.cases, runs: cur.runs, deliveries: cur.deliveries, knowledge: cur.knowledge, recordings: cur.recordings, tasks: kept }
+        let next = PersistedState { projects: cur.projects, cases: cur.cases, runs: cur.runs, deliveries: cur.deliveries, knowledge: cur.knowledge, recordings: cur.recordings, tasks: kept, settings: cur.settings, secrets: cur.secrets }
         return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"deleted\":true,\"backend\":\"blood\"}"), state: next, dirty: true }
     }
-    if (req.method == "GET" && (req.path == "/api/secrets" || req.path == "/api/load-tests" || req.path == "/api/platform-accounts" || req.path == "/api/project-materials" || req.path == "/api/sync/conflicts")) {
+    if (req.method == "GET" && req.path == "/api/secrets") {
+        let items_json = std.json.encode(state.secrets.clone())
+        let total = state.secrets.len()
+        return RouteResult {
+            response: http_json_response(200, "OK", "{\"items\":$items_json,\"total\":$total,\"metadata_only\":true,\"backend\":\"blood\"}"),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (req.method == "POST" && req.path == "/api/secrets") {
+        let parsed = std.json.decode<SecretUpsertReq>(req.body) catch {
+            _ => {
+                return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_secret_json\"}"), state: clone_state(state), dirty: false }
+            }
+        }
+        if (parsed.value != "") {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"plaintext_secret_value_rejected\"}"), state: clone_state(state), dirty: false }
+        }
+        let nm = parsed.name.trim().clone()
+        if (!autoskill_secrets.is_valid_name(nm)) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_secret_name\"}"), state: clone_state(state), dirty: false }
+        }
+        if (!is_valid_secret_kind(parsed.kind)) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_secret_kind\"}"), state: clone_state(state), dirty: false }
+        }
+        let dup_i: u64 = 0
+        while (dup_i < state.secrets.len()) {
+            if (state.secrets[dup_i].name == nm) {
+                return RouteResult { response: http_json_response(409, "Conflict", "{\"error\":\"duplicate_secret_name\"}"), state: clone_state(state), dirty: false }
+            }
+            dup_i += 1
+        }
+        let item = SecretMetaItem {
+            name: nm.clone(),
+            kind: parsed.kind.clone(),
+            description: autoskill_knowledge.scrub_text(parsed.description, 200),
+            project_id: parsed.project_id.trim().clone(),
+            updated_at: parsed.updated_at.trim().clone(),
+        }
+        let next = clone_state(state)
+        next.secrets.push(item.clone())
+        let out_json = std.json.encode(item)
+        return RouteResult {
+            response: http_json_response(201, "Created", out_json),
+            state: next,
+            dirty: true,
+        }
+    }
+    if (req.path.starts_with("/api/secrets/") && req.path != "/api/secrets/validate") {
+        let sname = req.path[13..req.path.len()].clone()
+        if (!autoskill_secrets.is_valid_name(sname)) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_secret_name\"}"), state: clone_state(state), dirty: false }
+        }
+        if (req.method == "GET") {
+            let si: u64 = 0
+            while (si < state.secrets.len()) {
+                if (state.secrets[si].name == sname) {
+                    let out_json = std.json.encode(state.secrets[si].clone())
+                    return RouteResult { response: http_json_response(200, "OK", out_json), state: clone_state(state), dirty: false }
+                }
+                si += 1
+            }
+            return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"secret_not_found\"}"), state: clone_state(state), dirty: false }
+        }
+        if (req.method == "PUT") {
+            let parsed = std.json.decode<SecretUpsertReq>(req.body) catch {
+                _ => {
+                    return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_secret_json\"}"), state: clone_state(state), dirty: false }
+                }
+            }
+            if (parsed.value != "") {
+                return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"plaintext_secret_value_rejected\"}"), state: clone_state(state), dirty: false }
+            }
+            if (!is_valid_secret_kind(parsed.kind)) {
+                return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_secret_kind\"}"), state: clone_state(state), dirty: false }
+            }
+            let next = clone_state(state)
+            let ui: u64 = 0
+            while (ui < next.secrets.len()) {
+                if (next.secrets[ui].name == sname) {
+                    let updated = SecretMetaItem {
+                        name: sname.clone(),
+                        kind: parsed.kind.clone(),
+                        description: autoskill_knowledge.scrub_text(parsed.description, 200),
+                        project_id: parsed.project_id.trim().clone(),
+                        updated_at: parsed.updated_at.trim().clone(),
+                    }
+                    next.secrets[ui] = updated.clone()
+                    let out_json = std.json.encode(updated)
+                    return RouteResult { response: http_json_response(200, "OK", out_json), state: next, dirty: true }
+                }
+                ui += 1
+            }
+            return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"secret_not_found\"}"), state: clone_state(state), dirty: false }
+        }
+        if (req.method == "DELETE") {
+            let cur = clone_state(state)
+            let kept: Vec<SecretMetaItem> = []
+            let found = false
+            let di: u64 = 0
+            while (di < cur.secrets.len()) {
+                if (cur.secrets[di].name == sname) {
+                    found = true
+                } else {
+                    kept.push(cur.secrets[di].clone())
+                }
+                di += 1
+            }
+            if (!found) {
+                return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"secret_not_found\"}"), state: clone_state(state), dirty: false }
+            }
+            let next = PersistedState {
+                projects: cur.projects,
+                cases: cur.cases,
+                runs: cur.runs,
+                deliveries: cur.deliveries,
+                knowledge: cur.knowledge,
+                recordings: cur.recordings,
+                tasks: cur.tasks,
+                settings: cur.settings,
+                secrets: kept,
+            }
+            let rem = next.secrets.len()
+            return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"deleted\":\"$sname\",\"total\":$rem}"), state: next, dirty: true }
+        }
+    }
+    if (req.method == "GET" && (req.path == "/api/load-tests" || req.path == "/api/platform-accounts" || req.path == "/api/project-materials" || req.path == "/api/sync/conflicts")) {
         return RouteResult {
             response: http_json_response(200, "OK", "{\"items\":[],\"total\":0,\"backend\":\"blood\"}"),
             state: clone_state(state),
@@ -2261,7 +2654,7 @@ pub fn route_request_with_state(req: HttpRequest, state: PersistedState, require
         let rc = state.runs.len()
         let dc = state.deliveries.len()
         let kc = state.knowledge.len()
-        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"atomic_fs_json\",\"runner\":\"playwright_cli\",\"routes\":61,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"atomic_fs_json\",\"runner\":\"playwright_cli\",\"routes\":68,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
     }
     let esc_path = json_escape(req.path)
     RouteResult {
@@ -2732,4 +3125,43 @@ test "parity wave R45 covers run lookup, context, failure-context, knowledge sea
     assert r_gap.response.starts_with("HTTP/1.1 200 OK") && r_gap.response.contains("\"case_id\":\"c_gap\"")
     let r_scr = route_request_with_state(parse_http_request("GET /api/projects/p_cov/cases/c_pass/script HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r6.state, "")
     assert r_scr.response.starts_with("HTTP/1.1 200 OK") && r_scr.response.contains("goto")
+}
+
+test "R46 persists settings, secrets metadata CRUD without plaintext values, and project lifecycle transitions" {
+    let st = empty_state()
+    // 1. settings GET default -> PUT dark -> GET dark -> PUT invalid 400
+    let s0 = route_request_with_state(parse_http_request("GET /api/settings HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), st, "")
+    assert s0.response.starts_with("HTTP/1.1 200 OK") && s0.response.contains("\"theme\":\"system\"")
+    let s1 = route_request_with_state(parse_http_request("PUT /api/settings HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"theme\":\"dark\",\"browser\":\"firefox\",\"loopback_only\":false,\"default_timeout_ms\":15000,\"runner\":\"old\"}"), s0.state, "")
+    assert s1.response.starts_with("HTTP/1.1 200 OK") && s1.dirty && s1.response.contains("\"theme\":\"dark\"") && s1.response.contains("\"loopback_only\":true")
+    let s_bad = route_request_with_state(parse_http_request("PUT /api/settings HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"theme\":\"neon\",\"browser\":\"chromium\",\"default_timeout_ms\":500}"), s1.state, "")
+    assert s_bad.response.starts_with("HTTP/1.1 400 Bad Request") && !s_bad.dirty
+
+    // 2. secrets CRUD (metadata only; plaintext value rejected)
+    let sec_plain = route_request_with_state(parse_http_request("POST /api/secrets HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"name\":\"API_KEY\",\"kind\":\"env\",\"value\":\"leak\"}"), s1.state, "")
+    assert sec_plain.response.starts_with("HTTP/1.1 400 Bad Request")
+    let sec_c = route_request_with_state(parse_http_request("POST /api/secrets HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"name\":\"API_KEY\",\"kind\":\"env\",\"description\":\"Shop key\",\"project_id\":\"p_lc\",\"updated_at\":\"2026-12-27\"}"), s1.state, "")
+    assert sec_c.response.starts_with("HTTP/1.1 201 Created") && sec_c.dirty
+    let sec_dup = route_request_with_state(parse_http_request("POST /api/secrets HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"name\":\"API_KEY\",\"kind\":\"env\"}"), sec_c.state, "")
+    assert sec_dup.response.starts_with("HTTP/1.1 409 Conflict")
+    let sec_g = route_request_with_state(parse_http_request("GET /api/secrets/API_KEY HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), sec_c.state, "")
+    assert sec_g.response.starts_with("HTTP/1.1 200 OK") && sec_g.response.contains("\"Shop key\"")
+    let sec_u = route_request_with_state(parse_http_request("PUT /api/secrets/API_KEY HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"kind\":\"totp\",\"description\":\"Updated TOTP\",\"project_id\":\"p_lc\",\"updated_at\":\"2026-12-28\"}"), sec_c.state, "")
+    assert sec_u.response.starts_with("HTTP/1.1 200 OK") && sec_u.dirty && sec_u.response.contains("\"kind\":\"totp\"")
+    let sec_d = route_request_with_state(parse_http_request("DELETE /api/secrets/API_KEY HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), sec_u.state, "")
+    assert sec_d.response.starts_with("HTTP/1.1 200 OK") && sec_d.dirty && sec_d.response.contains("\"total\":0")
+
+    // 3. projects/<id>/lifecycle transitions + freeze/verification gates
+    let p1 = route_request_with_state(parse_http_request("POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"p_lc\",\"name\":\"LC\",\"base_url\":\"http://127.0.0.1:8792\"}"), sec_d.state, "")
+    let lc0 = route_request_with_state(parse_http_request("GET /api/projects/p_lc/lifecycle HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), p1.state, "")
+    assert lc0.response.starts_with("HTTP/1.1 200 OK") && lc0.response.contains("\"phase\":\"Initialized\"")
+    let lc_bad = route_request_with_state(parse_http_request("POST /api/projects/p_lc/lifecycle/transition HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"to\":\"Ready\"}"), p1.state, "")
+    assert lc_bad.response.starts_with("HTTP/1.1 409 Conflict")
+    let lc1 = route_request_with_state(parse_http_request("POST /api/projects/p_lc/lifecycle/transition HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"to\":\"Discovering\"}"), p1.state, "")
+    let lc2 = route_request_with_state(parse_http_request("POST /api/projects/p_lc/lifecycle/transition HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"to\":\"Designing\"}"), lc1.state, "")
+    let lc3 = route_request_with_state(parse_http_request("POST /api/projects/p_lc/lifecycle/transition HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"to\":\"Reviewing\"}"), lc2.state, "")
+    let lc_nf = route_request_with_state(parse_http_request("POST /api/projects/p_lc/lifecycle/transition HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"to\":\"Ready\"}"), lc3.state, "")
+    assert lc_nf.response.starts_with("HTTP/1.1 422 Unprocessable Entity")
+    let lc4 = route_request_with_state(parse_http_request("POST /api/projects/p_lc/lifecycle/transition HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"to\":\"Ready\",\"design_version\":1,\"design_hash\":\"sha256:abc\",\"frozen_cases_total\":2}"), lc3.state, "")
+    assert lc4.response.starts_with("HTTP/1.1 200 OK") && lc4.response.contains("\"phase\":\"Ready\"") && lc4.response.contains("\"design_version\":1")
 }
