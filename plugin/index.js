@@ -1,7 +1,7 @@
-// Thin pure-JavaScript DeepSeek Harness (DSH 0.2/0.3) plugin host adapter for autoSkill Blood.
+// Thin pure-JavaScript DeepSeek Harness (DSH 0.2–0.4) plugin host adapter for autoSkill Blood.
 // Blood (autoskill-blood) remains the single business backend; zero TypeScript is required.
 import { spawn } from 'node:child_process';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,14 +14,19 @@ const DEFAULT_PORT = 8787;
 export const name = 'dsh-plugin-autoskill';
 
 function validateConfig(input) {
-  const raw = input && typeof input === 'object' ? input : {};
+  const raw = {};
+  for (const key of ['host', 'port', 'workspace', 'autoStart']) {
+    const value = input?.[key];
+    raw[key] = typeof value?.get === 'function' ? value.get() : value;
+  }
   const host = typeof raw.host === 'string' && raw.host.trim() ? raw.host.trim() : DEFAULT_HOST;
   const rawPort = raw.port === undefined || raw.port === null ? DEFAULT_PORT : Number(raw.port);
   if (!Number.isInteger(rawPort) || rawPort < 1024 || rawPort > 65535) {
     throw new Error(`autoSkill 配置无效：port 须为 1024–65535 的整数（收到 ${String(raw.port)}）`);
   }
-  const out = { host, port: rawPort };
-  if (typeof raw.workspace === 'string' && raw.workspace.trim()) out.workspace = raw.workspace.trim();
+  if (![DEFAULT_HOST, 'localhost'].includes(host)) throw new Error('autoSkill 仅支持本机回环地址');
+  const out = { host: DEFAULT_HOST, port: rawPort };
+  if (typeof raw.workspace === 'string' && raw.workspace.trim()) out.workspace = resolve(raw.workspace.trim());
   if (raw.autoStart === false) out.autoStart = false;
   return out;
 }
@@ -93,21 +98,49 @@ function buildRuntimeEnv(workspace) {
   return env;
 }
 
-function probeServer(host, port, timeoutMs = 600) {
+function probeServer(cfg, timeoutMs = 5000) {
   return new Promise((done) => {
     const req = httpRequest(
-      { host, port, path: '/api/status', method: 'GET', timeout: timeoutMs },
+      { host: cfg.host, port: cfg.port, path: '/api/data/status', method: 'GET', agent: false },
       (res) => {
-        res.resume();
-        done(Boolean(res.statusCode && res.statusCode < 500));
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', chunk => {
+          body += chunk;
+          if (body.length > 32768) req.destroy(new Error('response too large'));
+        });
+        res.on('error', () => done('occupied'));
+        res.on('end', () => {
+          try {
+            const data = JSON.parse(body);
+            const valid = res.statusCode === 200 && data.ok === true && data.store === 'bsqlite'
+              && typeof data.root === 'string' && data.root && data.data_id
+              && (!cfg.workspace || resolve(data.root) === cfg.workspace);
+            done(valid ? 'ready' : 'occupied');
+          } catch { done('occupied'); }
+        });
       },
     );
-    req.on('error', () => done(false));
-    req.on('timeout', () => {
-      req.destroy();
-      done(false);
-    });
+    req.setTimeout(timeoutMs, () => req.destroy(new Error('status timeout')));
+    req.on('error', e => done(e.code === 'ECONNREFUSED' ? 'offline' : 'occupied'));
     req.end();
+  });
+}
+
+function registerSkill(ctx, cfg) {
+  const directory = join(PACKAGE_ROOT, 'skills', 'autoskill');
+  const path = join(directory, 'SKILL.md');
+  const text = readFileSync(path, 'utf8');
+  const parts = text.split(/^---\r?$/m);
+  const description = parts[1]?.match(/^description:\s*(.+)$/m)?.[1]?.trim();
+  if (!description || !parts[2]) throw new Error('Invalid autoSkill metadata');
+  const entry = join(directory, process.platform === 'win32' ? 'autoskill.cmd' : 'autoskill');
+  const workspace = cfg.workspace || process.env.AUTOSKILL_DATA_DIR;
+  const binding = workspace ? '调用前将 AUTOSKILL_DATA_DIR 设置为 ' + JSON.stringify(workspace) + '。' : '';
+  return ctx.skills.register({
+    name: 'autoskill', path, source: 'bundled', description: JSON.parse(description),
+    content: '本机 CLI 入口为 ' + JSON.stringify(entry) + '。' + binding + '\n' + parts.slice(2).join('---'),
+    resourceBase: { kind: 'directory', path: directory },
   });
 }
 
@@ -149,53 +182,41 @@ export function apply(ctx, rawConfig) {
   let managedChild = null;
   let serverState = 'starting';
 
-  const registerHostRoute = (hostCtx) => {
-    if (disposed || routeRegistered) return undefined;
-    const registrar = hostCtx?.server?.get ? hostCtx.server : hostCtx?.web?.get ? hostCtx.web : null;
-    if (!registrar?.get) return undefined;
+  const trackEffect = (fn, label) => ctx.effect(fn, label);
+  const status = () => ({ dashboard_origin: dashboardOrigin, status: serverState });
+  const registerHostRoute = (host) => {
+    if (disposed || routeRegistered) return;
+    const connection = host.connection?.fetch;
+    const registrar = connection ? null : (host.server?.get ? host.server : host.web);
+    if (!connection?.register && !registrar?.get) return;
+    const cleanup = connection?.register
+      ? connection.register({
+          path: '/api/autoskill.host', methods: ['GET'], requestBody: 'buffered',
+          fetch: async () => Response.json(status(), {headers: {'Cache-Control':'no-store'}}),
+        })
+      : registrar.get('/api/autoskill.host', (_req, res) => sendJson(res, 200, status()));
     routeRegistered = true;
-    const handler = (_req, res) => {
-      sendJson(res, 200, { dashboard_origin: dashboardOrigin, status: serverState });
-    };
-    const cleanup = registrar.get('/api/autoskill.host', handler);
     return () => {
       routeRegistered = false;
       if (typeof cleanup === 'function') cleanup();
     };
   };
-
-  const trackEffect = (fn, label) => {
-    if (typeof ctx?.effect === 'function') return ctx.effect(fn, label);
-    return fn();
-  };
-
-  const immediateCleanup = registerHostRoute(ctx);
-  if (immediateCleanup) {
-    trackEffect(() => immediateCleanup, 'autoskill: host origin route');
-  } else if (typeof ctx?.inject === 'function') {
-    for (const dep of ['server', 'web']) {
-      try {
-        ctx.inject([dep], (injected) => {
-          const cleanup = registerHostRoute(injected);
-          if (cleanup) trackEffect(() => cleanup, `autoskill: host origin route (${dep})`);
-        });
-      } catch {
-        // optional host registrar absent on this DSH version
-      }
-    }
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['connection'], scope => scope.effect(() => registerHostRoute(scope), 'autoskill: host route'));
+    ctx.inject(['skills'], scope => scope.effect(() => registerSkill(scope, cfg), 'autoskill: CLI skill'));
   } else {
-    ctx?.logger?.warn?.(`dsh-plugin-autoskill: no HTTP route registrar available; defaulting UI to ${dashboardOrigin}`);
+    trackEffect(() => registerHostRoute(ctx), 'autoskill: host route');
+    if (ctx.skills) trackEffect(() => registerSkill(ctx, cfg), 'autoskill: CLI skill');
   }
 
   trackEffect(() => {
     let active = true;
     (async () => {
-      if (cfg.autoStart === false) {
-        serverState = 'external';
-        return;
-      }
-      if (await probeServer(cfg.host, cfg.port)) {
-        if (active && !disposed) serverState = 'ready';
+      const existing = await probeServer(cfg);
+      if (!active || disposed) return;
+      if (existing !== 'offline' || cfg.autoStart === false) {
+        serverState = existing;
+        if (existing === 'occupied') ctx.logger?.warn?.('autoSkill 端口已被其他服务或数据目录占用');
         return;
       }
       const bin = resolveBloodBinary();
@@ -230,14 +251,20 @@ export function apply(ctx, rawConfig) {
         ctx?.logger?.warn?.(`dsh-plugin-autoskill: failed to start autoskill-blood: ${err.message}`);
       });
       for (let i = 0; i < 20 && active && !disposed && managedChild === child; i += 1) {
-        if (await probeServer(cfg.host, cfg.port, 300)) {
+        const result = await probeServer(cfg, 300);
+        if (!active || disposed || managedChild !== child) return;
+        if (result === 'ready') {
           serverState = 'ready';
           ctx?.logger?.info?.(`dsh-plugin-autoskill: Blood dashboard ready at ${dashboardOrigin}`);
           return;
         }
         await new Promise((r) => setTimeout(r, 250));
       }
-    })();
+      if (active && !disposed && managedChild === child) serverState = 'failed';
+    })().catch(err => {
+      if (!disposed) serverState = 'failed';
+      ctx.logger?.warn?.(err.message);
+    });
 
     return () => {
       active = false;

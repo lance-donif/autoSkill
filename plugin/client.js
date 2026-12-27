@@ -6,7 +6,7 @@ window.__ModuleLoader__.load({
     const exports = module.exports;
     const React = require('react');
     const h = React.createElement;
-    const DEFAULT_ORIGIN = 'http://127.0.0.1:8787';
+
 
     const STYLE = {
       card: { border: '1px solid var(--dsw-alias-border-l2, currentColor)', borderRadius: 8, padding: 16, margin: 16, maxWidth: 720, overflowWrap: 'anywhere' },
@@ -18,7 +18,7 @@ window.__ModuleLoader__.load({
     function parseOrigin(value) {
       try {
         const parsed = new URL(value);
-        if (!['http:', 'https:'].includes(parsed.protocol)) return null;
+        if (parsed.protocol !== 'http:' || !['127.0.0.1', 'localhost'].includes(parsed.hostname)) return null;
         return parsed.origin;
       } catch {
         return null;
@@ -30,13 +30,14 @@ window.__ModuleLoader__.load({
         const res = await fetch('api/autoskill.host', { credentials: 'same-origin', cache: 'no-store', signal });
         if (res.ok) {
           const data = await res.json();
+          if (data?.status !== 'ready') return null;
           const origin = parseOrigin(data?.dashboard_origin);
           if (origin) return origin;
         }
       } catch {
-        // Fallback to local Blood service default port when the host shell route is absent.
+        // Never send the user to another process on a guessed port.
       }
-      return DEFAULT_ORIGIN;
+      return null;
     }
 
     function openBrowserTab(ctx, url) {
@@ -50,7 +51,7 @@ window.__ModuleLoader__.load({
 
     exports.inject = ['slots', 'layout', 'sidebarRight'];
     exports.apply = (ctx) => {
-      let origin = DEFAULT_ORIGIN;
+      let origin = null;
       let disposed = false;
       const listeners = new Set();
       const emit = () => { for (const fn of listeners) fn(); };
@@ -77,12 +78,15 @@ window.__ModuleLoader__.load({
 
       const Panel = () => {
         const currentOrigin = React.useSyncExternalStore(subscribe, getOrigin, getOrigin);
+        if (!currentOrigin) return h('section', { style: STYLE.card },
+          h('p', null, '仪表盘尚未就绪，请检查服务、端口和数据目录。'),
+          h('button', { type: 'button', onClick: refresh }, '重新连接'));
         const target = currentOrigin + '/#/dashboard';
         return h('section', { style: STYLE.card },
           h('h2', { style: { margin: '0 0 8px', fontSize: 18 } }, 'autoSkill 仪表盘'),
-          h('p', { style: STYLE.muted }, '当前插件仅提供页面壳，页面与数据由本地 autoSkill Blood 服务提供。'),
+          h('p', { style: STYLE.muted }, '在当前会话的右侧栏打开，或在新标签页中查看。'),
           h('div', { style: STYLE.row },
-            h('button', { type: 'button', style: STYLE.button, onClick: () => openBrowserTab(ctx, target) }, '在右侧栏打开'),
+            h('button', { type: 'button', style: STYLE.button, onClick: () => { if (!openBrowserTab(ctx, target)) window.open(target, '_blank', 'noopener,noreferrer'); } }, '在右侧栏打开'),
             h('a', { href: target, target: '_blank', rel: 'noopener noreferrer', style: STYLE.button }, '新标签页打开'),
             h('button', { type: 'button', style: STYLE.button, onClick: () => { void refresh(); } }, '重新连接')),
           h('p', { style: STYLE.muted }, '服务地址：' + target));
@@ -94,7 +98,7 @@ window.__ModuleLoader__.load({
           const btn = iconRef.current?.closest('button');
           if (!btn) return undefined;
           const onClick = (event) => {
-            if (openBrowserTab(ctx, origin + '/#/dashboard')) {
+            if (origin && openBrowserTab(ctx, origin + '/#/dashboard')) {
               event.preventDefault();
               event.stopPropagation();
             }
