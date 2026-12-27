@@ -39,6 +39,7 @@ pub struct CaseItem {
     pub oracle_status: u64
     pub json_checks: u64
     pub side_effects: u64
+    pub folder_id: str = ""
 }
 
 @derive(std.Json)
@@ -269,6 +270,28 @@ pub struct PersistedState {
     pub tasks: Vec<TaskItem> = []
     pub settings: SettingsItem = SettingsItem { theme: "system", browser: "chromium", loopback_only: true, default_timeout_ms: 30000, runner: "blood" }
     pub secrets: Vec<SecretMetaItem> = []
+    pub folders: Vec<FolderItem> = []
+}
+
+@derive(std.Json)
+pub struct FolderItem {
+    pub id: str
+    pub project_id: str
+    pub name: str
+    pub parent_id: str = ""
+}
+
+@derive(std.Json)
+pub struct FolderUpsertReq {
+    pub id: str = ""
+    pub name: str
+    pub parent_id: str = ""
+}
+
+@derive(std.Json)
+pub struct MoveCasesReq {
+    pub case_ids: Vec<str> = []
+    pub folder_id: str = ""
 }
 
 pub fn empty_state() -> PersistedState {
@@ -282,6 +305,7 @@ pub fn empty_state() -> PersistedState {
         tasks: [],
         settings: default_settings(),
         secrets: [],
+        folders: [],
     }
 }
 
@@ -1740,7 +1764,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
             i += 1
         }
         if (!removed) { return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"case_not_found\"}"), state: clone_state(state), dirty: false } }
-        let next = PersistedState { projects: cur.projects, cases: kept, runs: cur.runs, deliveries: cur.deliveries, knowledge: cur.knowledge, recordings: cur.recordings, tasks: cur.tasks, settings: cur.settings, secrets: cur.secrets }
+        let next = PersistedState { projects: cur.projects, cases: kept, runs: cur.runs, deliveries: cur.deliveries, knowledge: cur.knowledge, recordings: cur.recordings, tasks: cur.tasks, settings: cur.settings, secrets: cur.secrets, folders: cur.folders }
         let n = next.cases.len()
         return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"deleted\":\"${parsed.id}\",\"total\":$n,\"backend\":\"blood\"}"), state: next, dirty: true }
     }
@@ -1761,7 +1785,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
             i += 1
         }
         if (!removed) { return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"run_not_found\"}"), state: clone_state(state), dirty: false } }
-        let next = PersistedState { projects: cur.projects, cases: cur.cases, runs: kept, deliveries: cur.deliveries, knowledge: cur.knowledge, recordings: cur.recordings, tasks: cur.tasks, settings: cur.settings, secrets: cur.secrets }
+        let next = PersistedState { projects: cur.projects, cases: cur.cases, runs: kept, deliveries: cur.deliveries, knowledge: cur.knowledge, recordings: cur.recordings, tasks: cur.tasks, settings: cur.settings, secrets: cur.secrets, folders: cur.folders }
         let n = next.runs.len()
         return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"deleted\":\"${parsed.id}\",\"total\":$n,\"backend\":\"blood\"}"), state: next, dirty: true }
     }
@@ -1833,7 +1857,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
             i += 1
         }
         if (!removed) { return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"knowledge_not_found\"}"), state: clone_state(state), dirty: false } }
-        let next = PersistedState { projects: cur.projects, cases: cur.cases, runs: cur.runs, deliveries: cur.deliveries, knowledge: kept, recordings: cur.recordings, tasks: cur.tasks, settings: cur.settings, secrets: cur.secrets }
+        let next = PersistedState { projects: cur.projects, cases: cur.cases, runs: cur.runs, deliveries: cur.deliveries, knowledge: kept, recordings: cur.recordings, tasks: cur.tasks, settings: cur.settings, secrets: cur.secrets, folders: cur.folders }
         let n = next.knowledge.len()
         return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"deleted\":\"${parsed.id}\",\"total\":$n,\"backend\":\"blood\"}"), state: next, dirty: true }
     }
@@ -2494,6 +2518,188 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
             dirty: true,
         }
     }
+    let fl_exp_pid = extract_project_subpath(req.path, "/folders/export")
+    if (req.method == "GET" && fl_exp_pid != "") {
+        if (!autoskill_core.is_valid_session_id(fl_exp_pid)) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}"), state: clone_state(state), dirty: false }
+        }
+        let csv = "case_id,title,kind,folder_id\n"
+        let ci: u64 = 0
+        while (ci < state.cases.len()) {
+            let c = state.cases[ci].clone()
+            if (c.project_id == fl_exp_pid) {
+                csv.push("${c.id},${c.title},${c.kind},${c.folder_id}\n")
+            }
+            ci += 1
+        }
+        return RouteResult { response: http_typed_response(200, "OK", "text/csv; charset=utf-8", csv), state: clone_state(state), dirty: false }
+    }
+    let fl_mv_pid = extract_project_subpath(req.path, "/folders/move-cases")
+    if (req.method == "POST" && fl_mv_pid != "") {
+        if (!autoskill_core.is_valid_session_id(fl_mv_pid)) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}"), state: clone_state(state), dirty: false }
+        }
+        let parsed = std.json.decode<MoveCasesReq>(req.body) catch {
+            _ => {
+                return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_move_cases_json\"}"), state: clone_state(state), dirty: false }
+            }
+        }
+        let next = clone_state(state)
+        let moved: u64 = 0
+        let ci: u64 = 0
+        while (ci < next.cases.len()) {
+            if (next.cases[ci].project_id == fl_mv_pid) {
+                let mi: u64 = 0
+                let hit = false
+                while (mi < parsed.case_ids.len()) {
+                    if (parsed.case_ids[mi] == next.cases[ci].id) { hit = true }
+                    mi += 1
+                }
+                if (hit) {
+                    let c = next.cases[ci].clone()
+                    next.cases[ci] = CaseItem {
+                        id: c.id,
+                        project_id: c.project_id,
+                        title: c.title,
+                        kind: c.kind,
+                        oracle_status: c.oracle_status,
+                        json_checks: c.json_checks,
+                        side_effects: c.side_effects,
+                        folder_id: parsed.folder_id.trim().clone(),
+                    }
+                    moved += 1
+                }
+            }
+            ci += 1
+        }
+        let total_f = next.folders.len()
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"moved\":$moved,\"revision\":$total_f,\"backend\":\"blood\"}"), state: next, dirty: true }
+    }
+    let fl_pid = extract_project_subpath(req.path, "/folders")
+    if (fl_pid != "") {
+        if (!autoskill_core.is_valid_session_id(fl_pid)) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}"), state: clone_state(state), dirty: false }
+        }
+        if (req.method == "GET") {
+            let flist: Vec<FolderItem> = []
+            let fi: u64 = 0
+            while (fi < state.folders.len()) {
+                if (state.folders[fi].project_id == fl_pid) {
+                    flist.push(state.folders[fi].clone())
+                }
+                fi += 1
+            }
+            let f_json = std.json.encode(flist)
+            let assign = "{"
+            let first = true
+            let ci: u64 = 0
+            while (ci < state.cases.len()) {
+                let c = state.cases[ci].clone()
+                if (c.project_id == fl_pid && c.folder_id != "") {
+                    if (!first) { assign.push(",") }
+                    let ec = json_escape(c.id)
+                    let ef = json_escape(c.folder_id)
+                    assign.push("\"$ec\":\"$ef\"")
+                    first = false
+                }
+                ci += 1
+            }
+            assign.push("}")
+            let rev = state.folders.len()
+            return RouteResult { response: http_json_response(200, "OK", "{\"folders\":$f_json,\"assignments\":$assign,\"revision\":$rev,\"backend\":\"blood\"}"), state: clone_state(state), dirty: false }
+        }
+        if (req.method == "POST") {
+            let parsed = std.json.decode<FolderUpsertReq>(req.body) catch {
+                _ => {
+                    return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_folder_json\"}"), state: clone_state(state), dirty: false }
+                }
+            }
+            let nm = parsed.name.trim().clone()
+            if (nm == "") {
+                return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"empty_folder_name\"}"), state: clone_state(state), dirty: false }
+            }
+            let fid = parsed.id.trim().clone()
+            if (fid == "") {
+                let next_n = state.folders.len() + 1
+                fid = "fld_$next_n"
+            }
+            let item = FolderItem {
+                id: fid.clone(),
+                project_id: fl_pid.clone(),
+                name: nm,
+                parent_id: parsed.parent_id.trim().clone(),
+            }
+            let next = clone_state(state)
+            next.folders.push(item.clone())
+            let out = std.json.encode(item)
+            return RouteResult { response: http_json_response(201, "Created", out), state: next, dirty: true }
+        }
+    }
+    if (req.path.starts_with("/api/projects/") && req.path.contains("/folders/")) {
+        let rest = req.path[14..req.path.len()].clone()
+        let parts = rest.split("/")
+        if (parts.len() == 3 && parts[1] == "folders") {
+            let pid = parts[0].clone()
+            let fid = parts[2].clone()
+            if (!autoskill_core.is_valid_session_id(pid) || fid == "" || fid == "move-cases" || fid == "export") {
+                return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_folder_path\"}"), state: clone_state(state), dirty: false }
+            }
+            if (req.method == "PATCH") {
+                let parsed = std.json.decode<FolderUpsertReq>(req.body) catch {
+                    _ => {
+                        return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_folder_json\"}"), state: clone_state(state), dirty: false }
+                    }
+                }
+                let next = clone_state(state)
+                let fi: u64 = 0
+                while (fi < next.folders.len()) {
+                    if (next.folders[fi].project_id == pid && next.folders[fi].id == fid) {
+                        let upd = FolderItem {
+                            id: fid.clone(),
+                            project_id: pid.clone(),
+                            name: parsed.name.trim().clone(),
+                            parent_id: parsed.parent_id.trim().clone(),
+                        }
+                        next.folders[fi] = upd.clone()
+                        let out = std.json.encode(upd)
+                        return RouteResult { response: http_json_response(200, "OK", out), state: next, dirty: true }
+                    }
+                    fi += 1
+                }
+                return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"folder_not_found\"}"), state: clone_state(state), dirty: false }
+            }
+            if (req.method == "DELETE") {
+                let cur = clone_state(state)
+                let kept: Vec<FolderItem> = []
+                let found = false
+                let fi: u64 = 0
+                while (fi < cur.folders.len()) {
+                    if (cur.folders[fi].project_id == pid && cur.folders[fi].id == fid) {
+                        found = true
+                    } else {
+                        kept.push(cur.folders[fi].clone())
+                    }
+                    fi += 1
+                }
+                if (!found) {
+                    return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"folder_not_found\"}"), state: clone_state(state), dirty: false }
+                }
+                let next = PersistedState {
+                    projects: cur.projects,
+                    cases: cur.cases,
+                    runs: cur.runs,
+                    deliveries: cur.deliveries,
+                    knowledge: cur.knowledge,
+                    recordings: cur.recordings,
+                    tasks: cur.tasks,
+                    settings: cur.settings,
+                    secrets: cur.secrets,
+                    folders: kept,
+                }
+                return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"deleted\":\"$fid\"}"), state: next, dirty: true }
+            }
+        }
+    }
     if (req.method == "GET" && req.path == "/api/tasks") {
         let pid = get_query_param(req.query, "project_id")
         let filtered: Vec<TaskItem> = []
@@ -2554,7 +2760,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         if (!removed) {
             return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"task_not_found\"}"), state: clone_state(state), dirty: false }
         }
-        let next = PersistedState { projects: cur.projects, cases: cur.cases, runs: cur.runs, deliveries: cur.deliveries, knowledge: cur.knowledge, recordings: cur.recordings, tasks: kept, settings: cur.settings, secrets: cur.secrets }
+        let next = PersistedState { projects: cur.projects, cases: cur.cases, runs: cur.runs, deliveries: cur.deliveries, knowledge: cur.knowledge, recordings: cur.recordings, tasks: kept, settings: cur.settings, secrets: cur.secrets, folders: cur.folders }
         return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"deleted\":true,\"backend\":\"blood\"}"), state: next, dirty: true }
     }
     if (req.method == "GET" && req.path == "/api/secrets") {
@@ -2724,6 +2930,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
                 tasks: cur.tasks,
                 settings: cur.settings,
                 secrets: kept,
+                folders: cur.folders,
             }
             let rem = next.secrets.len()
             return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"deleted\":\"$sname\",\"total\":$rem}"), state: next, dirty: true }
@@ -2756,7 +2963,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         let rc = state.runs.len()
         let dc = state.deliveries.len()
         let kc = state.knowledge.len()
-        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":61,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":67,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
     }
     let esc_path = json_escape(req.path)
     RouteResult {
@@ -3368,4 +3575,22 @@ test "R49 integrates official log JSONL filter and metrics Prometheus export" {
     assert(prom.contains("autoskill_requests_total 2"))
     metrics.Counter.close(move c)
     metrics.Registry.close(move reg)
+}
+
+test "R53 implements project folders CRUD, move-cases, and CSV export" {
+    let st = empty_state()
+    let p1 = route_request_with_state(parse_http_request("POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"p_fl\",\"name\":\"Shop\",\"base_url\":\"http://127.0.0.1:8792\"}"), st, "")
+    let c1 = route_request_with_state(parse_http_request("POST /api/cases HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"c_fl1\",\"project_id\":\"p_fl\",\"title\":\"Checkout\",\"kind\":\"ui\",\"oracle_status\":0,\"json_checks\":0,\"side_effects\":0}"), p1.state, "")
+    let f1 = route_request_with_state(parse_http_request("POST /api/projects/p_fl/folders HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"fld_orders\",\"name\":\"Orders\"}"), c1.state, "")
+    assert f1.response.starts_with("HTTP/1.1 201 Created") && f1.response.contains("\"fld_orders\"")
+    let f2 = route_request_with_state(parse_http_request("PATCH /api/projects/p_fl/folders/fld_orders HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"name\":\"Orders V2\"}"), f1.state, "")
+    assert f2.response.starts_with("HTTP/1.1 200 OK") && f2.response.contains("\"Orders V2\"")
+    let mv = route_request_with_state(parse_http_request("POST /api/projects/p_fl/folders/move-cases HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"case_ids\":[\"c_fl1\"],\"folder_id\":\"fld_orders\"}"), f2.state, "")
+    assert mv.response.starts_with("HTTP/1.1 200 OK") && mv.response.contains("\"moved\":1")
+    let g1 = route_request_with_state(parse_http_request("GET /api/projects/p_fl/folders HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), mv.state, "")
+    assert g1.response.starts_with("HTTP/1.1 200 OK") && g1.response.contains("\"c_fl1\":\"fld_orders\"")
+    let ex = route_request_with_state(parse_http_request("GET /api/projects/p_fl/folders/export HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), mv.state, "")
+    assert ex.response.starts_with("HTTP/1.1 200 OK") && ex.response.contains("c_fl1,Checkout,ui,fld_orders")
+    let d1 = route_request_with_state(parse_http_request("DELETE /api/projects/p_fl/folders/fld_orders HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), mv.state, "")
+    assert d1.response.starts_with("HTTP/1.1 200 OK") && d1.response.contains("\"deleted\":\"fld_orders\"")
 }
