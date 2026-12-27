@@ -1,0 +1,1858 @@
+namespace autoskill_server
+
+// R83: Pure deterministic protocol/validation/normalization logic migrated from:
+// - skills/autoskill/app/autoskill/browser-config.mts
+// - skills/autoskill/app/autoskill/sessions.mts
+// - skills/autoskill/app/autoskill/platforms-core.mts
+// Zero fs/http/subprocess/DB IO.
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+fn bcs_loopback_ipv4_alias() -> str {
+    "loopback.autoskill.local"
+}
+
+fn bcs_loopback_localhost_alias() -> str {
+    "localhost.autoskill.local"
+}
+
+fn bcs_required_packages() -> Vec<str> {
+    [
+        "ajv",
+        "argparse",
+        "jpeg-js",
+        "koffi",
+        "onnxruntime-web",
+        "playwright-core",
+        "pngjs",
+        "tough-cookie",
+        "undici",
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Data types (all prefixed with bcs_)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct bcs_KvPair {
+    pub key: str = ""
+    pub value: str = ""
+}
+
+@derive(std.Json)
+pub struct bcs_StorageItem {
+    pub name: str = ""
+    pub value: str = ""
+}
+
+@derive(std.Json)
+pub struct bcs_Cookie {
+    pub name: str = ""
+    pub value: str = ""
+    pub domain: str = ""
+    pub path: str = "/"
+    pub url: str = ""
+    pub secure: bool = false
+    pub http_only: bool = false
+    pub same_site: str = ""
+}
+
+@derive(std.Json)
+pub struct bcs_OriginEntry {
+    pub origin: str = ""
+    pub local_storage: Vec<bcs_StorageItem> = []
+}
+
+@derive(std.Json)
+pub struct bcs_SessionStorageOrigin {
+    pub origin: str = ""
+    pub entries: Vec<bcs_KvPair> = []
+}
+
+@derive(std.Json)
+pub struct bcs_SystemInfo {
+    pub system: str = ""
+    pub machine: str = ""
+    pub target: str = ""
+    pub distribution: str = ""
+    pub distribution_id: str = ""
+    pub libc: str = ""
+    pub libc_version: str = ""
+    pub uos: bool = false
+    pub uos_hardware_verified: bool = false
+}
+
+@derive(std.Json)
+pub struct bcs_BinaryStatus {
+    pub ok: bool = false
+    pub path: str = ""
+    pub version: str = ""
+    pub major: i64 = 0
+    pub has_major: bool = false
+    pub error: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Low-level string / byte / vec helpers
+// ---------------------------------------------------------------------------
+
+fn bcs_trim(s: str) -> str {
+    s.trim()
+}
+
+fn bcs_ascii_lower(s: str) -> str {
+    let bs = std.bytes.of_str(s.clone())
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bs.len()) {
+        let c = bs[i]
+        if (c >= 65 && c <= 90) {
+            out.push(c + 32)
+        } else {
+            out.push(c)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn bcs_contains(s: str, sub: str) -> bool {
+    if (sub.len() == 0) { return true }
+    let idx = s.find(sub) ?? s.len()
+    idx < s.len()
+}
+
+fn bcs_ends_with(s: str, suffix: str) -> bool {
+    if (suffix.len() > s.len()) { return false }
+    s[(s.len() - suffix.len())..s.len()] == suffix
+}
+
+fn bcs_replace_all(text: str, needle: str, replacement: str) -> str {
+    if (needle == "") { return text.clone() }
+    let out = ""
+    let rest = text.clone()
+    let searching = true
+    while (searching) {
+        let pos = rest.find(needle.clone()) ?? rest.len()
+        if (pos < rest.len()) {
+            let head = rest[0..pos].clone()
+            out = "${out}${head}${replacement}"
+            let next_start = pos + needle.len()
+            if (next_start <= rest.len()) {
+                rest = rest[next_start..rest.len()].clone()
+            } else {
+                rest = ""
+                searching = false
+            }
+        } else {
+            out = "${out}${rest}"
+            searching = false
+        }
+    }
+    out
+}
+
+fn bcs_is_digit(c: u8) -> bool {
+    c >= 48 && c <= 57
+}
+
+fn bcs_is_space(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13
+}
+
+fn bcs_truncate_500(s: str) -> str {
+    if (s.len() <= 500) { return s.clone() }
+    let bs = std.bytes.of_str(s.clone())
+    let end: u64 = 500
+    // Back up off UTF-8 continuation bytes so from_utf8 succeeds cleanly.
+    while (end > 0 && end < bs.len() && (bs[end] & 192) == 128) {
+        end -= 1
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < end && i < bs.len()) {
+        out.push(bs[i])
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s[0..end].clone()
+}
+
+fn bcs_parse_u64_prefix(s: str) -> (bool, u64) {
+    let bs = std.bytes.of_str(s)
+    let n = bs.len()
+    if (n == 0) { return (false, 0) }
+    let i: u64 = 0
+    let acc: u64 = 0
+    let saw = false
+    while (i < n && bcs_is_digit(bs[i])) {
+        let d: u64 = (bs[i] - 48).to_u64()
+        if (acc > 99999999) {
+            return (true, acc)
+        }
+        acc = acc * 10 + d
+        saw = true
+        i += 1
+    }
+    (saw, acc)
+}
+
+fn bcs_vec_contains(xs: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while (i < xs.len()) {
+        if (xs[i] == target) { return true }
+        i += 1
+    }
+    false
+}
+
+fn bcs_clone_str_vec(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < xs.len()) {
+        out.push(xs[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn bcs_sort_str_vec(xs: Vec<str>) -> Vec<str> {
+    let out = bcs_clone_str_vec(xs)
+    let n = out.len()
+    let i: u64 = 0
+    while (i < n) {
+        let j = i + 1
+        while (j < n) {
+            if (out[j] < out[i]) {
+                let tmp = out[i].clone()
+                out[i] = out[j].clone()
+                out[j] = tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+    out
+}
+
+fn bcs_dedup_sort_str_vec(xs: Vec<str>) -> Vec<str> {
+    let uniq: Vec<str> = []
+    let i: u64 = 0
+    while (i < xs.len()) {
+        let item = xs[i].clone()
+        if (!bcs_vec_contains(bcs_clone_str_vec(uniq), item.clone())) {
+            uniq.push(item)
+        }
+        i += 1
+    }
+    bcs_sort_str_vec(uniq)
+}
+
+fn bcs_kv_find(xs: Vec<bcs_KvPair>, key: str) -> (bool, str) {
+    let i: u64 = 0
+    while (i < xs.len()) {
+        if (xs[i].key == key) {
+            return (true, xs[i].value.clone())
+        }
+        i += 1
+    }
+    (false, "")
+}
+
+fn bcs_kv_set(xs: Vec<bcs_KvPair>, key: str, value: str) -> Vec<bcs_KvPair> {
+    let out: Vec<bcs_KvPair> = []
+    let updated = false
+    let i: u64 = 0
+    while (i < xs.len()) {
+        if (xs[i].key == key) {
+            out.push(bcs_KvPair { key: key.clone(), value: value.clone() })
+            updated = true
+        } else {
+            out.push(bcs_KvPair { key: xs[i].key.clone(), value: xs[i].value.clone() })
+        }
+        i += 1
+    }
+    if (!updated) {
+        out.push(bcs_KvPair { key: key.clone(), value: value.clone() })
+    }
+    out
+}
+
+fn bcs_clone_kv_vec(xs: Vec<bcs_KvPair>) -> Vec<bcs_KvPair> {
+    let out: Vec<bcs_KvPair> = []
+    let i: u64 = 0
+    while (i < xs.len()) {
+        out.push(bcs_KvPair { key: xs[i].key.clone(), value: xs[i].value.clone() })
+        i += 1
+    }
+    out
+}
+
+fn bcs_clone_storage_items(xs: Vec<bcs_StorageItem>) -> Vec<bcs_StorageItem> {
+    let out: Vec<bcs_StorageItem> = []
+    let i: u64 = 0
+    while (i < xs.len()) {
+        out.push(bcs_StorageItem { name: xs[i].name.clone(), value: xs[i].value.clone() })
+        i += 1
+    }
+    out
+}
+
+fn bcs_storage_has_name(xs: Vec<bcs_StorageItem>, name: str) -> bool {
+    let i: u64 = 0
+    while (i < xs.len()) {
+        if (xs[i].name == name) { return true }
+        i += 1
+    }
+    false
+}
+
+fn bcs_clone_cookie(c: bcs_Cookie) -> bcs_Cookie {
+    bcs_Cookie {
+        name: c.name.clone(),
+        value: c.value.clone(),
+        domain: c.domain.clone(),
+        path: c.path.clone(),
+        url: c.url.clone(),
+        secure: c.secure,
+        http_only: c.http_only,
+        same_site: c.same_site.clone(),
+    }
+}
+
+fn bcs_clone_origin(o: bcs_OriginEntry) -> bcs_OriginEntry {
+    bcs_OriginEntry {
+        origin: o.origin.clone(),
+        local_storage: bcs_clone_storage_items(o.local_storage),
+    }
+}
+
+fn bcs_clone_ss_origin(s: bcs_SessionStorageOrigin) -> bcs_SessionStorageOrigin {
+    bcs_SessionStorageOrigin {
+        origin: s.origin.clone(),
+        entries: bcs_clone_kv_vec(s.entries),
+    }
+}
+
+// Overflow-free deterministic 24-hex-char digest (split 32-bit mixers, no u64 multiply overflow).
+fn bcs_hex_digit(v: u64) -> str {
+    let d = v % 16
+    if (d == 0) { return "0" }
+    if (d == 1) { return "1" }
+    if (d == 2) { return "2" }
+    if (d == 3) { return "3" }
+    if (d == 4) { return "4" }
+    if (d == 5) { return "5" }
+    if (d == 6) { return "6" }
+    if (d == 7) { return "7" }
+    if (d == 8) { return "8" }
+    if (d == 9) { return "9" }
+    if (d == 10) { return "a" }
+    if (d == 11) { return "b" }
+    if (d == 12) { return "c" }
+    if (d == 13) { return "d" }
+    if (d == 14) { return "e" }
+    "f"
+}
+
+fn bcs_hex8(val: u64) -> str {
+    let v = val & 4294967295
+    let d7 = bcs_hex_digit((v >> 28) & 15)
+    let d6 = bcs_hex_digit((v >> 24) & 15)
+    let d5 = bcs_hex_digit((v >> 20) & 15)
+    let d4 = bcs_hex_digit((v >> 16) & 15)
+    let d3 = bcs_hex_digit((v >> 12) & 15)
+    let d2 = bcs_hex_digit((v >> 8) & 15)
+    let d1 = bcs_hex_digit((v >> 4) & 15)
+    let d0 = bcs_hex_digit(v & 15)
+    "${d7}${d6}${d5}${d4}${d3}${d2}${d1}${d0}"
+}
+
+fn bcs_short_digest_24(input: str) -> str {
+    let bs = std.bytes.of_str(input)
+    let h1: u64 = 2166136261
+    let h2: u64 = 2654435761
+    let h3: u64 = 1597334677
+    let mask: u64 = 4294967295
+    let i: u64 = 0
+    while (i < bs.len()) {
+        let b: u64 = bs[i].to_u64()
+        h1 = (((h1 ^ b) & mask) * 16777619) & mask
+        h2 = (((h2 ^ (b + (i & 255))) & mask) * 2246822519) & mask
+        h3 = (((h3 ^ ((b << 3) + 17)) & mask) * 3266489917) & mask
+        i += 1
+    }
+    let p1 = bcs_hex8(h1)
+    let p2 = bcs_hex8(h2)
+    let p3 = bcs_hex8(h3)
+    "${p1}${p2}${p3}"
+}
+
+// ---------------------------------------------------------------------------
+// URL parsing helpers (pure string/byte, http/https and generic scheme://host)
+// ---------------------------------------------------------------------------
+
+// Returns (ok, scheme_lower, userinfo, hostname_lower, port, path, query, hash)
+fn bcs_parse_url(raw: str) -> (bool, str, str, str, str, str, str, str) {
+    let s = bcs_trim(raw)
+    let sep = s.find("://") ?? s.len()
+    if (sep == 0 || sep >= s.len()) {
+        return (false, "", "", "", "", "", "", "")
+    }
+    let scheme = bcs_ascii_lower(s[0..sep].clone())
+    let rest_start = sep + 3
+    if (rest_start >= s.len()) {
+        return (false, scheme, "", "", "", "", "", "")
+    }
+    let after = s[rest_start..s.len()].clone()
+
+    // Separate hash
+    let hash_pos = after.find("#") ?? after.len()
+    let hash = ""
+    let before_hash = after.clone()
+    if (hash_pos < after.len()) {
+        hash = after[hash_pos..after.len()].clone()
+        before_hash = after[0..hash_pos].clone()
+    }
+
+    // Separate query
+    let q_pos = before_hash.find("?") ?? before_hash.len()
+    let query = ""
+    let before_q = before_hash.clone()
+    if (q_pos < before_hash.len()) {
+        query = before_hash[q_pos..before_hash.len()].clone()
+        before_q = before_hash[0..q_pos].clone()
+    }
+
+    // Separate authority and path
+    let slash_pos = before_q.find("/") ?? before_q.len()
+    let authority = before_q.clone()
+    let path = ""
+    if (slash_pos < before_q.len()) {
+        authority = before_q[0..slash_pos].clone()
+        path = before_q[slash_pos..before_q.len()].clone()
+    }
+    if (authority == "") {
+        return (false, scheme, "", "", "", "", "", "")
+    }
+
+    // Separate userinfo
+    let at_pos = authority.find("@") ?? authority.len()
+    let userinfo = ""
+    let hostport = authority.clone()
+    if (at_pos < authority.len()) {
+        userinfo = authority[0..(at_pos + 1)].clone()
+        hostport = authority[(at_pos + 1)..authority.len()].clone()
+    }
+    if (hostport == "") {
+        return (false, scheme, userinfo, "", "", "", "", "")
+    }
+
+    // Separate IPv6 bracketed or regular hostname and port
+    let hostname = hostport.clone()
+    let port = ""
+    if (hostport.starts_with("[")) {
+        let close_pos = hostport.find("]") ?? hostport.len()
+        if (close_pos >= hostport.len()) {
+            return (false, scheme, userinfo, "", "", "", "", "")
+        }
+        hostname = hostport[0..(close_pos + 1)].clone()
+        let after_bracket = close_pos + 1
+        if (after_bracket < hostport.len()) {
+            let tail = hostport[after_bracket..hostport.len()].clone()
+            if (!tail.starts_with(":")) {
+                return (false, scheme, userinfo, "", "", "", "", "")
+            }
+            port = tail[1..tail.len()].clone()
+        }
+    } else {
+        let colon_pos = hostport.find(":") ?? hostport.len()
+        if (colon_pos < hostport.len()) {
+            hostname = hostport[0..colon_pos].clone()
+            port = hostport[(colon_pos + 1)..hostport.len()].clone()
+        }
+    }
+    if (hostname == "") {
+        return (false, scheme, userinfo, "", "", "", "", "")
+    }
+    (true, scheme, userinfo, bcs_ascii_lower(hostname), port, path, query, hash)
+}
+
+fn bcs_normalize_port(scheme: str, port: str) -> str {
+    if (scheme == "http" && port == "80") { return "" }
+    if (scheme == "https" && port == "443") { return "" }
+    port.clone()
+}
+
+fn bcs_build_host(hostname: str, scheme: str, port: str) -> str {
+    let p = bcs_normalize_port(scheme, port)
+    if (p == "") {
+        hostname.clone()
+    } else {
+        "${hostname}:${p}"
+    }
+}
+
+fn bcs_serialize_mapped_url(
+    raw_url: str,
+    scheme: str,
+    userinfo: str,
+    hostname: str,
+    port: str,
+    path: str,
+    query: str,
+    hash: str,
+) -> str {
+    let host = bcs_build_host(hostname, scheme, port)
+    let p = path.clone()
+    if (p == "" && query == "" && hash == "" && !bcs_ends_with(raw_url, "/")) {
+        return "${scheme}://${userinfo}${host}"
+    }
+    if (p == "") {
+        p = "/"
+    }
+    if (p == "/" && query == "" && hash == "" && !bcs_ends_with(raw_url, "/")) {
+        return "${scheme}://${userinfo}${host}"
+    }
+    "${scheme}://${userinfo}${host}${p}${query}${hash}"
+}
+
+// ---------------------------------------------------------------------------
+// Section 1: browser-config.mts pure deterministic functions
+// ---------------------------------------------------------------------------
+
+fn bcs_quiet_chrome_args(managed_loopback_blocked: bool) -> Vec<str> {
+    let args: Vec<str> = [
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-domain-reliability",
+        "--disable-sync",
+        "--disable-breakpad",
+        "--disable-crash-reporter",
+        "--no-pings",
+        "--metrics-recording-only",
+        "--no-default-browser-check",
+        "--no-first-run",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--disable-features=OptimizationHints,MediaRouter,Translate",
+    ]
+    if (managed_loopback_blocked) {
+        let ipv4 = bcs_loopback_ipv4_alias()
+        let lh = bcs_loopback_localhost_alias()
+        args.push("--host-resolver-rules=MAP ${ipv4} 127.0.0.1,MAP ${lh} 127.0.0.1")
+    }
+    args
+}
+
+fn bcs_restore_loopback_alias_text(text: str) -> str {
+    if (text == "") { return text.clone() }
+    let ipv4 = bcs_loopback_ipv4_alias()
+    let lh = bcs_loopback_localhost_alias()
+    if (!bcs_contains(text.clone(), ipv4.clone()) && !bcs_contains(text.clone(), lh.clone())) {
+        return text.clone()
+    }
+    let step1 = bcs_replace_all(text, ipv4, "127.0.0.1")
+    bcs_replace_all(step1, lh, "localhost")
+}
+
+fn bcs_to_browser_loopback_url(raw_url: str, disable_alias: bool, managed_blocked: bool) -> str {
+    if (disable_alias || !managed_blocked || raw_url == "") {
+        return raw_url.clone()
+    }
+    let (ok, scheme, userinfo, hostname, port, path, query, hash) = bcs_parse_url(raw_url.clone())
+    if (!ok) {
+        return raw_url.clone()
+    }
+    if (hostname == "127.0.0.1") {
+        return bcs_serialize_mapped_url(raw_url, scheme, userinfo, bcs_loopback_ipv4_alias(), port, path, query, hash)
+    }
+    if (hostname == "localhost") {
+        return bcs_serialize_mapped_url(raw_url, scheme, userinfo, bcs_loopback_localhost_alias(), port, path, query, hash)
+    }
+    raw_url.clone()
+}
+
+fn bcs_from_browser_loopback_url(raw_url: str) -> str {
+    if (raw_url == "") { return raw_url.clone() }
+    let ipv4 = bcs_loopback_ipv4_alias()
+    let lh = bcs_loopback_localhost_alias()
+    if (!bcs_contains(raw_url.clone(), ipv4.clone()) && !bcs_contains(raw_url.clone(), lh.clone())) {
+        return raw_url.clone()
+    }
+    let (ok, scheme, userinfo, hostname, port, path, query, hash) = bcs_parse_url(raw_url.clone())
+    if (!ok) {
+        return bcs_restore_loopback_alias_text(raw_url)
+    }
+    if (hostname == ipv4) {
+        return bcs_serialize_mapped_url(raw_url, scheme, userinfo, "127.0.0.1", port, path, query, hash)
+    }
+    if (hostname == lh) {
+        return bcs_serialize_mapped_url(raw_url, scheme, userinfo, "localhost", port, path, query, hash)
+    }
+    bcs_restore_loopback_alias_text(raw_url)
+}
+
+fn bcs_map_cookie_domain(domain: str, to_browser: bool) -> str {
+    if (domain == "") { return domain.clone() }
+    let dot = ""
+    let bare = domain.clone()
+    if (domain.starts_with(".")) {
+        dot = "."
+        bare = domain[1..domain.len()].clone()
+    }
+    let ipv4 = bcs_loopback_ipv4_alias()
+    let lh = bcs_loopback_localhost_alias()
+    if (to_browser) {
+        if (bare == "127.0.0.1") { return "${dot}${ipv4}" }
+        if (bare == "localhost") { return "${dot}${lh}" }
+        return domain.clone()
+    }
+    if (bare == ipv4) { return "${dot}127.0.0.1" }
+    if (bare == lh) { return "${dot}localhost" }
+    domain.clone()
+}
+
+fn bcs_map_origin_string(origin: str, to_browser: bool, disable_alias: bool, managed_blocked: bool) -> str {
+    if (origin == "") { return origin.clone() }
+    let mapped = if (to_browser) {
+        bcs_to_browser_loopback_url(origin, disable_alias, managed_blocked)
+    } else {
+        bcs_from_browser_loopback_url(origin)
+    }
+    let (ok, scheme, _, hostname, port, _, _, _) = bcs_parse_url(mapped.clone())
+    if (!ok) { return mapped }
+    let host = bcs_build_host(hostname, scheme, port)
+    "${scheme}://${host}"
+}
+
+fn bcs_remap_cookies(cookies: Vec<bcs_Cookie>, to_browser: bool, managed_blocked: bool) -> Vec<bcs_Cookie> {
+    let out: Vec<bcs_Cookie> = []
+    let i: u64 = 0
+    while (i < cookies.len()) {
+        let c = bcs_clone_cookie(cookies[i])
+        if (!to_browser || managed_blocked) {
+            c.domain = bcs_map_cookie_domain(c.domain, to_browser)
+        }
+        out.push(c)
+        i += 1
+    }
+    out
+}
+
+fn bcs_remap_origins(origins: Vec<bcs_OriginEntry>, to_browser: bool, disable_alias: bool, managed_blocked: bool) -> Vec<bcs_OriginEntry> {
+    let out: Vec<bcs_OriginEntry> = []
+    let i: u64 = 0
+    while (i < origins.len()) {
+        let o = bcs_clone_origin(origins[i])
+        if (!to_browser || managed_blocked) {
+            o.origin = bcs_map_origin_string(o.origin, to_browser, disable_alias, managed_blocked)
+        }
+        out.push(o)
+        i += 1
+    }
+    out
+}
+
+fn bcs_remap_session_storage(
+    ss: Vec<bcs_SessionStorageOrigin>,
+    to_browser: bool,
+    disable_alias: bool,
+    managed_blocked: bool,
+) -> Vec<bcs_SessionStorageOrigin> {
+    let out: Vec<bcs_SessionStorageOrigin> = []
+    let i: u64 = 0
+    while (i < ss.len()) {
+        let s = bcs_clone_ss_origin(ss[i])
+        if (!to_browser || managed_blocked) {
+            s.origin = bcs_map_origin_string(s.origin, to_browser, disable_alias, managed_blocked)
+        }
+        out.push(s)
+        i += 1
+    }
+    out
+}
+
+fn bcs_browser_mode(env_browser: str, settings_browser: str) -> str {
+    let configured = if (env_browser != "") { env_browser.clone() } else { settings_browser.clone() }
+    if (configured == "system") { "system" } else { "bundled" }
+}
+
+fn bcs_is_browser_disabled_for_fast_tests(fast_tests_env: str, chromium_env: str) -> bool {
+    let raw = bcs_ascii_lower(bcs_trim(chromium_env))
+    fast_tests_env == "1" || raw == "off" || raw == "none"
+}
+
+fn bcs_bundled_chrome_path(vendor: str, platform: str, runtime_target: str) -> str {
+    if (platform != "linux") {
+        return "${vendor}/chrome/chrome-win64/chrome.exe"
+    }
+    let folder = if (runtime_target == "linux-arm64") { "chrome-linux-arm64" } else { "chrome-linux64" }
+    "${vendor}/chrome/${folder}/chrome"
+}
+
+fn bcs_missing_chrome_message(bundled_path: str) -> str {
+    "找不到随包浏览器：${bundled_path}。请从完整离线包解压浏览器，运行 autoskill doctor --launch 检查。"
+}
+
+fn bcs_headed(
+    override_env: str,
+    platform: str,
+    display: str,
+    wayland_display: str,
+    has_saved: bool,
+    saved_headed: bool,
+) -> bool {
+    if (override_env == "0") { return false }
+    if (override_env == "1") { return true }
+    if (platform == "linux" && display == "" && wayland_display == "") {
+        return false
+    }
+    if (has_saved) { saved_headed } else { true }
+}
+
+fn bcs_display_problem(visible: bool, platform: str, display: str, wayland_display: str) -> str {
+    if (visible && platform == "linux" && display == "" && wayland_display == "") {
+        return "显示浏览器窗口需要图形桌面。请在有桌面会话的环境中启动 autoSkill 或 DSH。"
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// Section 2: sessions.mts pure deterministic functions
+// ---------------------------------------------------------------------------
+
+fn bcs_normalize_scope_options(
+    platform_id: str,
+    platform_id_snake: str,
+    environment_id: str,
+    environment_id_snake: str,
+    account_id: str,
+    account_id_snake: str,
+) -> (str, str, str) {
+    let pid = if (platform_id != "") { platform_id.clone() } else { platform_id_snake.clone() }
+    let env_id = if (environment_id != "") { environment_id.clone() } else { environment_id_snake.clone() }
+    let aid = if (account_id != "") { account_id.clone() } else { account_id_snake.clone() }
+    (pid, env_id, aid)
+}
+
+fn bcs_account_lock_key(platform_id: str, environment_id: str, account_id: str) -> str {
+    let pid = bcs_trim(platform_id)
+    let aid = bcs_trim(account_id)
+    if (pid != "" && aid != "") {
+        let env_trimmed = bcs_trim(environment_id)
+        let env_key = if (env_trimmed != "") { env_trimmed } else { "default" }
+        return "platform:${pid}:${env_key}:${aid}"
+    }
+    ""
+}
+
+// Returns (kind, raw_key, subdir, filename, lock_key, digest)
+fn bcs_scope_key(project_id: str, platform_id: str, environment_id: str, account_id: str) -> (str, str, str, str, str, str) {
+    let pid = bcs_trim(platform_id)
+    let env_key = bcs_trim(environment_id)
+    let aid = bcs_trim(account_id)
+    let env_or_default = if (env_key != "") { env_key.clone() } else { "default" }
+    if (pid != "" && aid != "") {
+        let raw_key = "platform:${pid}:${env_or_default}:${aid}"
+        let digest = bcs_short_digest_24(raw_key.clone())
+        return ("platform", raw_key, "platform", "${digest}.json", "platform:${digest}", digest)
+    }
+    if (aid != "") {
+        let raw_key = "scoped:${project_id}:${env_or_default}:${aid}"
+        let digest = bcs_short_digest_24(raw_key.clone())
+        return ("scoped", raw_key, "scoped", "${digest}.json", "scoped:${digest}", digest)
+    }
+    if (env_key != "") {
+        let raw_key = "env:${project_id}:${env_key}"
+        let digest = bcs_short_digest_24(raw_key.clone())
+        return ("env", raw_key, "scoped", "${digest}.json", "env:${digest}", digest)
+    }
+    ("project", project_id.clone(), "", "${project_id}.json", project_id.clone(), "")
+}
+
+fn bcs_is_secure_prefixed_cookie_name(name: str) -> bool {
+    let lower = bcs_ascii_lower(name)
+    lower.starts_with("__secure-") || lower.starts_with("__host-")
+}
+
+fn bcs_strip_leading_dots(domain: str) -> str {
+    let i: u64 = 0
+    while (i < domain.len() && domain.byte(i) == 46) {
+        i += 1
+    }
+    if (i >= domain.len()) { return "" }
+    domain[i..domain.len()].clone()
+}
+
+fn bcs_validate_target_url(target_url: str) -> (bool, str, str, bool) {
+    let (ok, scheme, _, hostname, port, _, _, _) = bcs_parse_url(target_url)
+    if (!ok) { return (false, "", "", false) }
+    if (scheme != "http" && scheme != "https") {
+        return (false, "", "", false)
+    }
+    let host = bcs_build_host(hostname.clone(), scheme.clone(), port)
+    if (host == "" || hostname == "") {
+        return (false, "", "", false)
+    }
+    let origin = "${scheme}://${host}"
+    (true, origin, hostname, scheme == "http")
+}
+
+fn bcs_mirror_cookies(cookies: Vec<bcs_Cookie>, target_host: str, is_http: bool) -> Vec<bcs_Cookie> {
+    let target_lower = bcs_ascii_lower(target_host.clone())
+    let out: Vec<bcs_Cookie> = []
+    let existing_names: Vec<str> = []
+
+    let i: u64 = 0
+    while (i < cookies.len()) {
+        let c = bcs_clone_cookie(cookies[i])
+        let host = bcs_ascii_lower(bcs_strip_leading_dots(c.domain.clone()))
+        if (is_http && host == target_lower && c.secure && !bcs_is_secure_prefixed_cookie_name(c.name.clone())) {
+            c.secure = false
+            if (bcs_ascii_lower(c.same_site.clone()) == "none") {
+                c.same_site = "Lax"
+            }
+        }
+        if (host == target_lower && c.name != "" && !bcs_vec_contains(bcs_clone_str_vec(existing_names), c.name.clone())) {
+            existing_names.push(c.name.clone())
+        }
+        out.push(c)
+        i += 1
+    }
+
+    let j: u64 = 0
+    while (j < cookies.len()) {
+        let src = bcs_clone_cookie(cookies[j])
+        if (src.name != "" && !bcs_vec_contains(bcs_clone_str_vec(existing_names), src.name.clone())) {
+            src.url = ""
+            src.domain = target_host.clone()
+            src.path = "/"
+            if (is_http && !bcs_is_secure_prefixed_cookie_name(src.name.clone())) {
+                src.secure = false
+                if (bcs_ascii_lower(src.same_site.clone()) == "none") {
+                    src.same_site = "Lax"
+                }
+            }
+            existing_names.push(src.name.clone())
+            out.push(src)
+        }
+        j += 1
+    }
+    out
+}
+
+fn bcs_mirror_local_storage(origins: Vec<bcs_OriginEntry>, target_origin: str) -> Vec<bcs_OriginEntry> {
+    let merged: Vec<bcs_KvPair> = []
+    let out: Vec<bcs_OriginEntry> = []
+    let target_idx: u64 = origins.len()
+
+    let i: u64 = 0
+    while (i < origins.len()) {
+        let entry = bcs_clone_origin(origins[i])
+        if (entry.origin == target_origin) {
+            target_idx = i
+        } else {
+            let k: u64 = 0
+            while (k < entry.local_storage.len()) {
+                let item = entry.local_storage[k].clone()
+                if (item.name != "") {
+                    let (found, _) = bcs_kv_find(bcs_clone_kv_vec(merged), item.name.clone())
+                    if (!found) {
+                        merged.push(bcs_KvPair { key: item.name.clone(), value: item.value.clone() })
+                    }
+                }
+                k += 1
+            }
+        }
+        out.push(entry)
+        i += 1
+    }
+
+    if (target_idx >= out.len()) {
+        if (merged.len() > 0) {
+            let items: Vec<bcs_StorageItem> = []
+            let m: u64 = 0
+            while (m < merged.len()) {
+                items.push(bcs_StorageItem { name: merged[m].key.clone(), value: merged[m].value.clone() })
+                m += 1
+            }
+            out.push(bcs_OriginEntry { origin: target_origin.clone(), local_storage: items })
+        }
+        return out
+    }
+
+    let existing = bcs_clone_storage_items(out[target_idx].local_storage)
+    let m: u64 = 0
+    while (m < merged.len()) {
+        let key = merged[m].key.clone()
+        if (!bcs_storage_has_name(bcs_clone_storage_items(existing), key.clone())) {
+            existing.push(bcs_StorageItem { name: key, value: merged[m].value.clone() })
+        }
+        m += 1
+    }
+    out[target_idx].local_storage = existing
+    out
+}
+
+fn bcs_mirror_session_storage(
+    existing: Vec<bcs_SessionStorageOrigin>,
+    target_origin: str,
+    extra: Vec<bcs_KvPair>,
+) -> Vec<bcs_SessionStorageOrigin> {
+    let target_entries: Vec<bcs_KvPair> = []
+    let out: Vec<bcs_SessionStorageOrigin> = []
+    let target_idx: u64 = existing.len()
+
+    let i: u64 = 0
+    while (i < existing.len()) {
+        let s = bcs_clone_ss_origin(existing[i])
+        if (s.origin == target_origin) {
+            target_idx = i
+            let k: u64 = 0
+            while (k < s.entries.len()) {
+                target_entries = bcs_kv_set(target_entries, s.entries[k].key.clone(), s.entries[k].value.clone())
+                k += 1
+            }
+        }
+        out.push(s)
+        i += 1
+    }
+
+    let j: u64 = 0
+    while (j < existing.len()) {
+        if (existing[j].origin != target_origin) {
+            let k: u64 = 0
+            while (k < existing[j].entries.len()) {
+                let ek = existing[j].entries[k].key.clone()
+                let ev = existing[j].entries[k].value.clone()
+                let (found, _) = bcs_kv_find(bcs_clone_kv_vec(target_entries), ek.clone())
+                if (!found) {
+                    target_entries.push(bcs_KvPair { key: ek, value: ev })
+                }
+                k += 1
+            }
+        }
+        j += 1
+    }
+
+    let e: u64 = 0
+    while (e < extra.len()) {
+        target_entries = bcs_kv_set(target_entries, extra[e].key.clone(), extra[e].value.clone())
+        e += 1
+    }
+
+    if (target_entries.len() > 0) {
+        if (target_idx < out.len()) {
+            out[target_idx].entries = target_entries
+        } else {
+            out.push(bcs_SessionStorageOrigin { origin: target_origin.clone(), entries: target_entries })
+        }
+    }
+    out
+}
+
+fn bcs_session_summary(has_data: bool, saved_at: str, has_ui: bool, var_keys: Vec<str>) -> (bool, str, bool, Vec<str>) {
+    (has_data, saved_at.clone(), has_ui, bcs_dedup_sort_str_vec(var_keys))
+}
+
+// ---------------------------------------------------------------------------
+// Section 3: platforms-core.mts pure deterministic functions
+// ---------------------------------------------------------------------------
+
+fn bcs_parse_os_release(content: str) -> Vec<bcs_KvPair> {
+    let out: Vec<bcs_KvPair> = []
+    let lines = content.split("\n")
+    let i: u64 = 0
+    while (i < lines.len()) {
+        let trimmed = bcs_trim(lines[i].clone())
+        if (trimmed != "" && !trimmed.starts_with("#")) {
+            let eq = trimmed.find("=") ?? trimmed.len()
+            if (eq > 0 && eq < trimmed.len()) {
+                let key = bcs_trim(trimmed[0..eq].clone())
+                let val = bcs_trim(trimmed[(eq + 1)..trimmed.len()].clone())
+                if (val.len() >= 2) {
+                    let q1 = val.starts_with("\"") && bcs_ends_with(val.clone(), "\"")
+                    let q2 = val.starts_with("'") && bcs_ends_with(val.clone(), "'")
+                    if (q1 || q2) {
+                        val = val[1..(val.len() - 1)].clone()
+                    }
+                }
+                if (key != "") {
+                    out = bcs_kv_set(out, key, val)
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+fn bcs_extract_version_tuple(s: str) -> (bool, str) {
+    let bs = std.bytes.of_str(s.clone())
+    let n = bs.len()
+    let i: u64 = 0
+    while (i < n) {
+        if (bcs_is_digit(bs[i])) {
+            let start = i
+            while (i < n && bcs_is_digit(bs[i])) {
+                i += 1
+            }
+            if (i < n && bs[i] == 46 && i + 1 < n && bcs_is_digit(bs[i + 1])) {
+                i += 1
+                while (i < n && bcs_is_digit(bs[i])) {
+                    i += 1
+                }
+                if (i < n && bs[i] == 46 && i + 1 < n && bcs_is_digit(bs[i + 1])) {
+                    i += 1
+                    while (i < n && bcs_is_digit(bs[i])) {
+                        i += 1
+                    }
+                }
+                return (true, s[start..i].clone())
+            }
+        } else {
+            i += 1
+        }
+    }
+    (false, "")
+}
+
+fn bcs_detect_libc_from_output(output: str) -> (str, str) {
+    let lower = bcs_ascii_lower(output.clone())
+    if (bcs_contains(lower, "musl")) {
+        return ("musl", "")
+    }
+    let (ok, ver) = bcs_extract_version_tuple(output)
+    if (ok) {
+        return ("glibc", ver)
+    }
+    ("", "")
+}
+
+fn bcs_is_uos_distribution(dist_id: str, dist_name: str) -> bool {
+    let id_low = bcs_ascii_lower(dist_id)
+    let name_low = bcs_ascii_lower(dist_name)
+    id_low == "uos" || id_low == "deepin" || bcs_contains(name_low, "uos")
+}
+
+fn bcs_build_system_info(
+    system: str,
+    machine: str,
+    target: str,
+    os_release_text: str,
+    libc_output: str,
+) -> bcs_SystemInfo {
+    let pairs = bcs_parse_os_release(os_release_text)
+    let (_, dist_id) = bcs_kv_find(bcs_clone_kv_vec(pairs), "ID")
+    let (_, dist_name) = bcs_kv_find(bcs_clone_kv_vec(pairs), "NAME")
+    let (has_pretty, pretty) = bcs_kv_find(pairs, "PRETTY_NAME")
+    let fallback = if (system == "win32") {
+        "Windows"
+    } else if (system == "linux") {
+        "Linux"
+    } else {
+        system.clone()
+    }
+    let distribution = if (has_pretty && pretty != "") { pretty } else { fallback }
+    let (libc, libc_version) = bcs_detect_libc_from_output(libc_output)
+    bcs_SystemInfo {
+        system: system.clone(),
+        machine: machine.clone(),
+        target: target.clone(),
+        distribution: distribution,
+        distribution_id: dist_id.clone(),
+        libc: libc,
+        libc_version: libc_version,
+        uos: bcs_is_uos_distribution(dist_id, dist_name),
+        uos_hardware_verified: false,
+    }
+}
+
+fn bcs_parse_glibc_major_minor(version: str) -> (bool, u64, u64) {
+    let bs = std.bytes.of_str(version.clone())
+    let n = bs.len()
+    let i: u64 = 0
+    while (i < n && !bcs_is_digit(bs[i])) {
+        i += 1
+    }
+    if (i >= n) { return (false, 0, 0) }
+    let (ok1, major) = bcs_parse_u64_prefix(version[i..n].clone())
+    if (!ok1) { return (false, 0, 0) }
+    while (i < n && bcs_is_digit(bs[i])) {
+        i += 1
+    }
+    while (i < n && !bcs_is_digit(bs[i])) {
+        i += 1
+    }
+    let minor: u64 = 0
+    if (i < n) {
+        let (ok2, m2) = bcs_parse_u64_prefix(version[i..n].clone())
+        if (ok2) { minor = m2 }
+    }
+    (true, major, minor)
+}
+
+fn bcs_runtime_problems(target: str, node_version: str, system: str, libc: str, libc_version: str) -> Vec<str> {
+    let problems: Vec<str> = []
+    if (target != "windows-x64" && target != "linux-x64" && target != "linux-arm64") {
+        problems.push("没有这个系统 / CPU 的运行时：${target}")
+    }
+    let (node_ok, node_major) = bcs_parse_u64_prefix(node_version.clone())
+    if (!node_ok || node_major < 24) {
+        problems.push("需要 Node.js >= 24（当前 ${node_version}）")
+    }
+    if (system == "linux") {
+        let (_, major, minor) = bcs_parse_glibc_major_minor(libc_version)
+        if (libc != "glibc" || major < 2 || (major == 2 && minor < 28)) {
+            problems.push("Linux / UOS 需要 glibc >= 2.28；不支持 musl，不能替换或升级系统 glibc 来硬装")
+        }
+    }
+    problems
+}
+
+// Matches /(?:Chrome(?: for Testing|Driver)?|Chromium)\s+(\d+)\./i
+fn bcs_parse_binary_major(output: str) -> (bool, u64) {
+    let lower = bcs_ascii_lower(output.clone())
+    let bs = std.bytes.of_str(lower.clone())
+    let n = bs.len()
+    let prefixes: Vec<str> = [
+        "chrome for testing",
+        "chromedriver",
+        "chromium",
+        "chrome",
+    ]
+    let i: u64 = 0
+    while (i < n) {
+        let p_idx: u64 = 0
+        while (p_idx < prefixes.len()) {
+            let p = prefixes[p_idx].clone()
+            let plen = p.len()
+            if (i + plen < n && lower[i..(i + plen)] == p) {
+                let j = i + plen
+                let saw_space = false
+                while (j < n && bcs_is_space(bs[j])) {
+                    saw_space = true
+                    j += 1
+                }
+                if (saw_space && j < n && bcs_is_digit(bs[j])) {
+                    let (ok, num) = bcs_parse_u64_prefix(lower[j..n].clone())
+                    let k = j
+                    while (k < n && bcs_is_digit(bs[k])) {
+                        k += 1
+                    }
+                    if (ok && k < n && bs[k] == 46) {
+                        return (true, num)
+                    }
+                }
+            }
+            p_idx += 1
+        }
+        i += 1
+    }
+    (false, 0)
+}
+
+fn bcs_binary_status_from_output(
+    binary: str,
+    exit_status: i64,
+    stdout: str,
+    stderr: str,
+    error_msg: str,
+) -> bcs_BinaryStatus {
+    if (binary == "") {
+        return bcs_BinaryStatus { ok: false, error: "没有找到可执行文件" }
+    }
+    if (error_msg != "") {
+        return bcs_BinaryStatus { ok: false, path: binary.clone(), error: bcs_truncate_500(error_msg) }
+    }
+    let combined = bcs_trim("${stdout}${stderr}")
+    let version = bcs_truncate_500(combined.clone())
+    let ok = exit_status == 0
+    let (has_major, major_u) = bcs_parse_binary_major(combined.clone())
+    let err = ""
+    if (!ok) {
+        if (version != "") {
+            err = version.clone()
+        } else {
+            let code_str = std.text.show(exit_status)
+            err = "退出码 ${code_str}"
+        }
+    }
+    bcs_BinaryStatus {
+        ok: ok,
+        path: binary.clone(),
+        version: version,
+        major: major_u.to_i64(),
+        has_major: has_major,
+        error: err,
+    }
+}
+
+fn bcs_browser_selection(index: i64, has_explicit: bool, existing_chrome: str, existing_selection: str) -> str {
+    let had_explicit = existing_chrome != "" && existing_selection != "detected"
+    if (index == 0 && (has_explicit || had_explicit)) {
+        "explicit"
+    } else {
+        "detected"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Route 1: route_runtime_browser_config_eval
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct bcs_BrowserConfigReq {
+    pub op: str = ""
+    pub managed_loopback_blocked: bool = false
+    pub disable_alias: bool = false
+    pub url: str = ""
+    pub text: str = ""
+    pub domain: str = ""
+    pub origin: str = ""
+    pub to_browser: bool = true
+    pub cookies: Vec<bcs_Cookie> = []
+    pub origins: Vec<bcs_OriginEntry> = []
+    pub session_storage: Vec<bcs_SessionStorageOrigin> = []
+    pub env_browser: str = ""
+    pub settings_browser: str = ""
+    pub fast_tests_env: str = ""
+    pub chromium_env: str = ""
+    pub vendor: str = ""
+    pub platform: str = "linux"
+    pub runtime_target: str = "linux-x64"
+    pub override_env: str = ""
+    pub display: str = ""
+    pub wayland_display: str = ""
+    pub has_saved: bool = false
+    pub saved_headed: bool = true
+    pub visible: bool = false
+    pub bundled_path: str = ""
+    // platforms-core fields
+    pub os_release_text: str = ""
+    pub libc_output: str = ""
+    pub system: str = "linux"
+    pub machine: str = "x64"
+    pub node_version: str = "24.0.0"
+    pub libc: str = "glibc"
+    pub libc_version: str = "2.35"
+    pub binary: str = ""
+    pub exit_status: i64 = 0
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub error_msg: str = ""
+    pub index: i64 = 0
+    pub has_explicit: bool = false
+    pub existing_chrome: str = ""
+    pub existing_selection: str = ""
+}
+
+@derive(std.Json)
+pub struct bcs_BrowserConfigResp {
+    pub ok: bool = true
+    pub loopback_ipv4_alias: str = ""
+    pub loopback_localhost_alias: str = ""
+    pub args: Vec<str> = []
+    pub value: str = ""
+    pub flag: bool = false
+    pub cookies: Vec<bcs_Cookie> = []
+    pub origins: Vec<bcs_OriginEntry> = []
+    pub session_storage: Vec<bcs_SessionStorageOrigin> = []
+    pub packages: Vec<str> = []
+    pub pairs: Vec<bcs_KvPair> = []
+    pub libc: str = ""
+    pub libc_version: str = ""
+    pub system_info: bcs_SystemInfo = bcs_SystemInfo {}
+    pub problems: Vec<str> = []
+    pub binary_status: bcs_BinaryStatus = bcs_BinaryStatus {}
+    pub backend: str = "blood"
+}
+
+pub fn route_runtime_browser_config_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<bcs_BrowserConfigReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let op = bcs_trim(req.op.clone())
+    if (op == "constants") {
+        let res = bcs_BrowserConfigResp {
+            ok: true,
+            loopback_ipv4_alias: bcs_loopback_ipv4_alias(),
+            loopback_localhost_alias: bcs_loopback_localhost_alias(),
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "quiet_chrome_args") {
+        let res = bcs_BrowserConfigResp {
+            ok: true,
+            args: bcs_quiet_chrome_args(req.managed_loopback_blocked),
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "to_browser_loopback_url") {
+        let res = bcs_BrowserConfigResp {
+            ok: true,
+            value: bcs_to_browser_loopback_url(req.url.clone(), req.disable_alias, req.managed_loopback_blocked),
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "from_browser_loopback_url") {
+        let res = bcs_BrowserConfigResp {
+            ok: true,
+            value: bcs_from_browser_loopback_url(req.url.clone()),
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "restore_loopback_alias_text") {
+        let res = bcs_BrowserConfigResp {
+            ok: true,
+            value: bcs_restore_loopback_alias_text(req.text.clone()),
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "map_cookie_domain") {
+        let res = bcs_BrowserConfigResp {
+            ok: true,
+            value: bcs_map_cookie_domain(req.domain.clone(), req.to_browser),
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "map_origin_string") {
+        let res = bcs_BrowserConfigResp {
+            ok: true,
+            value: bcs_map_origin_string(req.origin.clone(), req.to_browser, req.disable_alias, req.managed_loopback_blocked),
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "remap_storage_state") {
+        let res = bcs_BrowserConfigResp {
+            ok: true,
+            cookies: bcs_remap_cookies(req.cookies, req.to_browser, req.managed_loopback_blocked),
+            origins: bcs_remap_origins(req.origins, req.to_browser, req.disable_alias, req.managed_loopback_blocked),
+            session_storage: bcs_remap_session_storage(req.session_storage, req.to_browser, req.disable_alias, req.managed_loopback_blocked),
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "browser_mode") {
+        let res = bcs_BrowserConfigResp {
+            ok: true,
+            value: bcs_browser_mode(req.env_browser.clone(), req.settings_browser.clone()),
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "fast_tests_disabled") {
+        let res = bcs_BrowserConfigResp {
+            ok: true,
+            flag: bcs_is_browser_disabled_for_fast_tests(req.fast_tests_env.clone(), req.chromium_env.clone()),
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "bundled_chrome_path") {
+        let res = bcs_BrowserConfigResp {
+            ok: true,
+            value: bcs_bundled_chrome_path(req.vendor.clone(), req.platform.clone(), req.runtime_target.clone()),
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "headed") {
+        let res = bcs_BrowserConfigResp {
+            ok: true,
+            flag: bcs_headed(req.override_env.clone(), req.platform.clone(), req.display.clone(), req.wayland_display.clone(), req.has_saved, req.saved_headed),
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "display_problem") {
+        let res = bcs_BrowserConfigResp {
+            ok: true,
+            value: bcs_display_problem(req.visible, req.platform.clone(), req.display.clone(), req.wayland_display.clone()),
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "missing_chrome_message") {
+        let res = bcs_BrowserConfigResp {
+            ok: true,
+            value: bcs_missing_chrome_message(req.bundled_path.clone()),
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "required_packages") {
+        let res = bcs_BrowserConfigResp {
+            ok: true,
+            packages: bcs_required_packages(),
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "parse_os_release") {
+        let res = bcs_BrowserConfigResp {
+            ok: true,
+            pairs: bcs_parse_os_release(req.os_release_text.clone()),
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "detect_libc") {
+        let (libc, ver) = bcs_detect_libc_from_output(req.libc_output.clone())
+        let res = bcs_BrowserConfigResp {
+            ok: true,
+            libc: libc,
+            libc_version: ver,
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "system_info") {
+        let info = bcs_build_system_info(
+            req.system.clone(),
+            req.machine.clone(),
+            req.runtime_target.clone(),
+            req.os_release_text.clone(),
+            req.libc_output.clone(),
+        )
+        let res = bcs_BrowserConfigResp {
+            ok: true,
+            system_info: info,
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "runtime_problems") {
+        let problems = bcs_runtime_problems(
+            req.runtime_target.clone(),
+            req.node_version.clone(),
+            req.system.clone(),
+            req.libc.clone(),
+            req.libc_version.clone(),
+        )
+        let res = bcs_BrowserConfigResp {
+            ok: true,
+            problems: problems,
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "binary_status") {
+        let status = bcs_binary_status_from_output(
+            req.binary.clone(),
+            req.exit_status,
+            req.stdout.clone(),
+            req.stderr.clone(),
+            req.error_msg.clone(),
+        )
+        let res = bcs_BrowserConfigResp {
+            ok: true,
+            binary_status: status,
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "browser_selection") {
+        let res = bcs_BrowserConfigResp {
+            ok: true,
+            value: bcs_browser_selection(req.index, req.has_explicit, req.existing_chrome.clone(), req.existing_selection.clone()),
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult {
+        response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"unknown_op\",\"op\":\"${op}\"}"),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Route 2: route_runtime_sessions_eval
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct bcs_SessionsReq {
+    pub op: str = ""
+    pub project_id: str = ""
+    pub platform_id: str = ""
+    pub platform_id_snake: str = ""
+    pub environment_id: str = ""
+    pub environment_id_snake: str = ""
+    pub account_id: str = ""
+    pub account_id_snake: str = ""
+    pub has_data: bool = false
+    pub saved_at: str = ""
+    pub has_ui: bool = false
+    pub var_keys: Vec<str> = []
+    pub target_url: str = ""
+    pub target_host: str = ""
+    pub target_origin: str = ""
+    pub is_http: bool = false
+    pub cookies: Vec<bcs_Cookie> = []
+    pub origins: Vec<bcs_OriginEntry> = []
+    pub session_storage: Vec<bcs_SessionStorageOrigin> = []
+    pub extra_session_storage: Vec<bcs_KvPair> = []
+}
+
+@derive(std.Json)
+pub struct bcs_SessionsResp {
+    pub ok: bool = true
+    pub platform_id: str = ""
+    pub environment_id: str = ""
+    pub account_id: str = ""
+    pub kind: str = ""
+    pub raw_key: str = ""
+    pub subdir: str = ""
+    pub filename: str = ""
+    pub lock_key: str = ""
+    pub digest: str = ""
+    pub saved: bool = false
+    pub saved_at: str = ""
+    pub browser: bool = false
+    pub variables: Vec<str> = []
+    pub valid: bool = false
+    pub origin: str = ""
+    pub hostname: str = ""
+    pub is_http: bool = false
+    pub cookies: Vec<bcs_Cookie> = []
+    pub origins: Vec<bcs_OriginEntry> = []
+    pub session_storage: Vec<bcs_SessionStorageOrigin> = []
+    pub backend: str = "blood"
+}
+
+pub fn route_runtime_sessions_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<bcs_SessionsReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let op = bcs_trim(req.op.clone())
+    if (op == "normalize_scope") {
+        let (pid, env_id, aid) = bcs_normalize_scope_options(
+            req.platform_id.clone(),
+            req.platform_id_snake.clone(),
+            req.environment_id.clone(),
+            req.environment_id_snake.clone(),
+            req.account_id.clone(),
+            req.account_id_snake.clone(),
+        )
+        let res = bcs_SessionsResp {
+            ok: true,
+            platform_id: pid,
+            environment_id: env_id,
+            account_id: aid,
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "account_lock_key") {
+        let key = bcs_account_lock_key(req.platform_id.clone(), req.environment_id.clone(), req.account_id.clone())
+        let res = bcs_SessionsResp {
+            ok: true,
+            lock_key: key,
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "scope_key") {
+        let (pid, env_id, aid) = bcs_normalize_scope_options(
+            req.platform_id.clone(),
+            req.platform_id_snake.clone(),
+            req.environment_id.clone(),
+            req.environment_id_snake.clone(),
+            req.account_id.clone(),
+            req.account_id_snake.clone(),
+        )
+        let (kind, raw_key, subdir, filename, lock_key, digest) = bcs_scope_key(req.project_id.clone(), pid, env_id, aid)
+        let res = bcs_SessionsResp {
+            ok: true,
+            kind: kind,
+            raw_key: raw_key,
+            subdir: subdir,
+            filename: filename,
+            lock_key: lock_key,
+            digest: digest,
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "summary") {
+        let (saved, saved_at, browser, vars) = bcs_session_summary(req.has_data, req.saved_at.clone(), req.has_ui, req.var_keys)
+        let res = bcs_SessionsResp {
+            ok: true,
+            saved: saved,
+            saved_at: saved_at,
+            browser: browser,
+            variables: vars,
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "validate_target_url") {
+        let (valid, origin, hostname, is_http) = bcs_validate_target_url(req.target_url.clone())
+        let res = bcs_SessionsResp {
+            ok: true,
+            valid: valid,
+            origin: origin,
+            hostname: hostname,
+            is_http: is_http,
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "mirror_cookies") {
+        let res = bcs_SessionsResp {
+            ok: true,
+            cookies: bcs_mirror_cookies(req.cookies, req.target_host.clone(), req.is_http),
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "mirror_local_storage") {
+        let res = bcs_SessionsResp {
+            ok: true,
+            origins: bcs_mirror_local_storage(req.origins, req.target_origin.clone()),
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "mirror_session_storage") {
+        let res = bcs_SessionsResp {
+            ok: true,
+            session_storage: bcs_mirror_session_storage(req.session_storage, req.target_origin.clone(), req.extra_session_storage),
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (op == "clone_state_for_origin") {
+        let (valid, origin, hostname, is_http) = bcs_validate_target_url(req.target_url.clone())
+        if (!valid) {
+            let res = bcs_SessionsResp {
+                ok: true,
+                valid: false,
+                cookies: req.cookies,
+                origins: req.origins,
+                session_storage: req.session_storage,
+            }
+            return RouteResult {
+                response: http_json_response(200, "OK", std.json.encode(res)),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+        let mirrored_cookies = bcs_mirror_cookies(req.cookies, hostname.clone(), is_http)
+        let mirrored_origins = bcs_mirror_local_storage(req.origins, origin.clone())
+        let mirrored_ss = bcs_mirror_session_storage(req.session_storage, origin.clone(), req.extra_session_storage)
+        let res = bcs_SessionsResp {
+            ok: true,
+            valid: true,
+            origin: origin,
+            hostname: hostname,
+            is_http: is_http,
+            cookies: mirrored_cookies,
+            origins: mirrored_origins,
+            session_storage: mirrored_ss,
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult {
+        response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"unknown_op\",\"op\":\"${op}\"}"),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "r83 browser_config_sessions loopback, scope, mirroring, and platform checks" {
+    // 1. browser-config.mts
+    assert(bcs_quiet_chrome_args(false).len() == 13)
+    assert(bcs_quiet_chrome_args(true).len() == 14)
+    let mapped = bcs_to_browser_loopback_url("http://127.0.0.1:8080", false, true)
+    assert(mapped == "http://loopback.autoskill.local:8080")
+    assert(bcs_from_browser_loopback_url(mapped) == "http://127.0.0.1:8080")
+    assert(bcs_to_browser_loopback_url("http://localhost:3000/app?a=1", false, true) == "http://localhost.autoskill.local:3000/app?a=1")
+    assert(bcs_to_browser_loopback_url("http://127.0.0.1:8080", true, true) == "http://127.0.0.1:8080")
+    assert(bcs_map_cookie_domain(".127.0.0.1", true) == ".loopback.autoskill.local")
+    assert(bcs_map_cookie_domain(".localhost.autoskill.local", false) == ".localhost")
+    assert(bcs_restore_loopback_alias_text("err loopback.autoskill.local & localhost.autoskill.local") == "err 127.0.0.1 & localhost")
+    assert(bcs_browser_mode("system", "bundled") == "system")
+    assert(bcs_browser_mode("", "bundled") == "bundled")
+    assert(bcs_is_browser_disabled_for_fast_tests("1", ""))
+    assert(bcs_is_browser_disabled_for_fast_tests("", "OFF"))
+    assert(!bcs_is_browser_disabled_for_fast_tests("", ""))
+    assert(bcs_bundled_chrome_path("/vendor", "linux", "linux-arm64") == "/vendor/chrome/chrome-linux-arm64/chrome")
+    assert(bcs_bundled_chrome_path("C:/v", "win32", "windows-x64") == "C:/v/chrome/chrome-win64/chrome.exe")
+    assert(!bcs_headed("", "linux", "", "", true, true))
+    assert(bcs_headed("1", "linux", "", "", false, false))
+    assert(bcs_display_problem(true, "linux", "", "") != "")
+    assert(bcs_display_problem(false, "linux", "", "") == "")
+
+    // 2. sessions.mts
+    assert(bcs_account_lock_key("erp", "", "u1") == "platform:erp:default:u1")
+    assert(bcs_account_lock_key("erp", "prod", "") == "")
+    let (sk_kind, sk_raw, sk_dir, sk_file, sk_lock, sk_dig) = bcs_scope_key("proj1", "erp", "staging", "alice")
+    assert(sk_kind == "platform" && sk_raw == "platform:erp:staging:alice" && sk_dir == "platform")
+    assert(sk_dig.len() == 24 && sk_file == "${sk_dig}.json" && sk_lock == "platform:${sk_dig}")
+    let (pk_kind, pk_raw, pk_dir, pk_file, _, _) = bcs_scope_key("proj1", "", "", "")
+    assert(pk_kind == "project" && pk_raw == "proj1" && pk_dir == "" && pk_file == "proj1.json")
+    assert(bcs_is_secure_prefixed_cookie_name("__Secure-sid"))
+    assert(bcs_is_secure_prefixed_cookie_name("__host-csrf"))
+    assert(!bcs_is_secure_prefixed_cookie_name("sid"))
+    let (u_ok, u_origin, u_host, u_http) = bcs_validate_target_url("http://app.test:8080/login")
+    assert(u_ok && u_origin == "http://app.test:8080" && u_host == "app.test" && u_http)
+    let (u_bad, _, _, _) = bcs_validate_target_url("ftp://app.test/")
+    assert(!u_bad)
+    let mirrored = bcs_mirror_cookies(
+        [bcs_Cookie { name: "sid", value: "v1", domain: ".other.test", secure: true, same_site: "None" }],
+        "app.test",
+        true,
+    )
+    assert(mirrored.len() == 2 && mirrored[1].domain == "app.test" && !mirrored[1].secure && mirrored[1].same_site == "Lax")
+    let ls_out = bcs_mirror_local_storage(
+        [bcs_OriginEntry { origin: "https://a.test", local_storage: [bcs_StorageItem { name: "k1", value: "v1" }] }],
+        "https://b.test",
+    )
+    assert(ls_out.len() == 2 && ls_out[1].origin == "https://b.test" && ls_out[1].local_storage[0].name == "k1")
+    let ss_out = bcs_mirror_session_storage(
+        [bcs_SessionStorageOrigin { origin: "https://a.test", entries: [bcs_KvPair { key: "t", value: "1" }] }],
+        "https://b.test",
+        [bcs_KvPair { key: "u", value: "2" }],
+    )
+    assert(ss_out.len() == 2 && ss_out[1].origin == "https://b.test" && ss_out[1].entries.len() == 2)
+    let (s_saved, _, _, s_vars) = bcs_session_summary(true, "2026-01-01T00:00:00Z", true, ["b", "a", "b"])
+    assert(s_saved && s_vars.len() == 2 && s_vars[0] == "a" && s_vars[1] == "b")
+
+    // 3. platforms-core.mts
+    assert(bcs_required_packages().len() == 9)
+    let sys = bcs_build_system_info(
+        "linux",
+        "x64",
+        "linux-x64",
+        "ID=uos\nNAME=\"UnionTech OS\"\nPRETTY_NAME=\"UnionTech OS Desktop\"\n",
+        "ldd (GNU libc) 2.31",
+    )
+    assert(sys.uos && sys.libc == "glibc" && sys.libc_version == "2.31" && sys.distribution == "UnionTech OS Desktop")
+    assert(bcs_runtime_problems("linux-x64", "24.1.0", "linux", "glibc", "2.31").len() == 0)
+    assert(bcs_runtime_problems("linux-x64", "22.0.0", "linux", "musl", "").len() == 2)
+    let bs_ok = bcs_binary_status_from_output("/usr/bin/chrome", 0, "Google Chrome for Testing 131.0.6778.85\n", "", "")
+    assert(bs_ok.ok && bs_ok.has_major && bs_ok.major == 131)
+    let bs_bad = bcs_binary_status_from_output("/usr/bin/chrome", 127, "", "", "")
+    assert(!bs_bad.ok && bs_bad.error == "退出码 127")
+    assert(bcs_browser_selection(0, true, "", "") == "explicit")
+    assert(bcs_browser_selection(1, false, "/x", "explicit") == "detected")
+}

@@ -888,6 +888,16 @@ pub fn cli_completion_gate_json(raw_json: str) -> (i64, str) {
     (0, std.json.encode(res))
 }
 
+pub fn cli_coverage_evidence_json(raw_json: str) -> (i64, str) {
+    let req = std.json.decode<CovEvReq>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"ok\":false,\"error\":\"invalid_json\"}")
+        }
+    }
+    let res = evaluate_coverage_evidence(req)
+    (0, std.json.encode(res))
+}
+
 test "r78 coverage_evidence_gate completion gate and evidence downgrade" {
     let g1 = evaluate_task_completion_gate(TaskCompletionGateReq {
         discovered_features: [TaskCompletionFeatureInput { id: "F1", status: "Pass", self_reported: true }],

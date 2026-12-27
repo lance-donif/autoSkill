@@ -526,6 +526,26 @@ pub fn route_regression_case_matcher_eval(state: PersistedState, body: str) -> R
     }
 }
 
+pub fn cli_testing_lifecycle_json(raw_json: str) -> (i64, str) {
+    let req = std.json.decode<LifecycleEvalReq>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"ok\":false,\"error\":\"invalid_json\"}")
+        }
+    }
+    let res = eval_lifecycle_op(req)
+    (0, std.json.encode(res))
+}
+
+pub fn cli_case_matcher_json(raw_json: str) -> (i64, str) {
+    let req = std.json.decode<CaseMatcherBatchReq>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"ok\":false,\"error\":\"invalid_json\"}")
+        }
+    }
+    let res = eval_case_matcher_batch(req)
+    (0, std.json.encode(res))
+}
+
 test "r79 testing_lifecycle_matcher transitions, lineage, and batch matcher" {
     let r1 = eval_lifecycle_op(LifecycleEvalReq { op: "transition", from_phase: "INITIALIZED", to_phase: "DISCOVERING" })
     assert(r1.allowed && r1.code == "OK" && r1.next_phase == "DISCOVERING")
