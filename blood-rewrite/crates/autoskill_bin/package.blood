@@ -6,7 +6,7 @@ Package {
         Dep { name: "autoskill_cli", source: .Path { path: "../autoskill_cli" } }
         Dep { name: "autoskill_knowledge", source: .Path { path: "../autoskill_knowledge" } }
         Dep { name: "autoskill_codegen", source: .Path { path: "../autoskill_codegen" } }
-        Dep { name: "autoskill_server", source: .Path { path: "../autoskill_server" } }
+        Dep { name: "autoskill_server", source: .Path { path: "../autoskill_server" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "autoskill_core", source: .Path { path: "../autoskill_core" } }
         Dep { name: "autoskill_lifecycle", source: .Path { path: "../autoskill_lifecycle" } }
         Dep { name: "autoskill_stability", source: .Path { path: "../autoskill_stability" } }

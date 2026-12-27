@@ -349,47 +349,81 @@ pub fn save_state_atomic(data_dir: str, state: PersistedState) -> bool needs { s
     renamed
 }
 
-pub fn load_state_with_bridge(data_dir: str, sqlite_bridge: str) -> PersistedState needs { std.sys.Fs, std.sys.Process } {
-    if (sqlite_bridge.trim() == "") {
-        return load_state(data_dir)
-    }
+pub fn load_state_bsqlite(data_dir: str) -> PersistedState needs { std.sys.Fs } {
     let d = autoskill_core.strip_trailing_slash(data_dir)
     let db_path = "$d/autoskill.db"
-    let cmd = std.sys.command("python3")
-    cmd.args.push(sqlite_bridge.clone())
-    cmd.args.push("load")
-    cmd.args.push(db_path)
-    cmd.timeout_ns = 10000000000
-    let out = std.sys.Process.run_status(cmd) catch { _ => { return load_state(data_dir) } }
-    if (out.timed_out || out.stdout.trim() == "") {
+    let exists = std.sys.Fs.exists(db_path) catch { _ => false }
+    if (!exists) {
         return load_state(data_dir)
     }
-    std.json.decode<PersistedState>(out.stdout) catch { _ => empty_state() }
+    let db = bsqlite.Database.open_rw(db_path) catch { _ => { return load_state(data_dir) } }
+    db.exec("CREATE TABLE IF NOT EXISTS autoskill_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)") catch { _ => { db.close(); return load_state(data_dir) } }
+    let rs = db.query("SELECT value FROM autoskill_kv WHERE key = 'state' LIMIT 1") catch { _ => { db.close(); return load_state(data_dir) } }
+    let raw = ""
+    if (rs.len() > 0) {
+        match rs.cell(0, 0) {
+            .Some(cell) => {
+                match cell.as_str() {
+                    .Some(s) => { raw = s.clone() }
+                    .None => ()
+                }
+            }
+            .None => ()
+        }
+    }
+    db.close()
+    if (raw.trim() == "") {
+        return load_state(data_dir)
+    }
+    std.json.decode<PersistedState>(raw) catch { _ => empty_state() }
 }
 
-pub fn save_state_with_bridge(data_dir: str, sqlite_bridge: str, state: PersistedState) -> bool needs { std.sys.Fs, std.sys.Process } {
-    if (sqlite_bridge.trim() == "") {
-        return save_state_atomic(data_dir, state)
-    }
+pub fn save_state_bsqlite(data_dir: str, state: PersistedState) -> bool needs { std.sys.Fs } {
     let d = autoskill_core.strip_trailing_slash(data_dir)
     let _ = std.sys.Fs.make_dir_all(d) catch { _ => () }
-    let tmp_path = "$d/state.sqlite.tmp.json"
+    let lock_path = acquire_store_lock(d)
     let db_path = "$d/autoskill.db"
     let json = std.json.encode(state)
-    let wrote = true
-    std.sys.write_text(tmp_path, json) catch { _ => { wrote = false } }
-    if (!wrote) {
-        return false
+    let db = bsqlite.Database.open_rw(db_path) catch {
+        _ => {
+            release_store_lock(lock_path)
+            return false
+        }
     }
-    let cmd = std.sys.command("python3")
-    cmd.args.push(sqlite_bridge.clone())
-    cmd.args.push("save")
-    cmd.args.push(db_path)
-    cmd.args.push(tmp_path)
-    cmd.timeout_ns = 10000000000
-    let out = std.sys.Process.run_status(cmd) catch { _ => { return false } }
-    let ok = match out.status { .Code { code } => code == 0, _ => false }
-    ok && !out.timed_out
+    db.exec("CREATE TABLE IF NOT EXISTS autoskill_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)") catch {
+        _ => {
+            db.close()
+            release_store_lock(lock_path)
+            return false
+        }
+    }
+    let params: Vec<bsqlite.OwnedVal> = []
+    params.push(bsqlite.OwnedVal.text(json))
+    db.exec_params("DELETE FROM autoskill_kv WHERE key = 'state'", []) catch {
+        _ => {
+            db.close()
+            release_store_lock(lock_path)
+            return false
+        }
+    }
+    db.exec_params("INSERT INTO autoskill_kv (key, value) VALUES ('state', ?)", params.view_of()) catch {
+        _ => {
+            db.close()
+            release_store_lock(lock_path)
+            return false
+        }
+    }
+    db.close()
+    release_store_lock(lock_path)
+    true
+}
+
+pub fn load_state_with_bridge(data_dir: str, _unused: str) -> PersistedState needs { std.sys.Fs } {
+    load_state_bsqlite(data_dir)
+}
+
+pub fn save_state_with_bridge(data_dir: str, _unused: str, state: PersistedState) -> bool needs { std.sys.Fs } {
+    save_state_bsqlite(data_dir, state)
 }
 
 pub struct HttpRequest {
@@ -1009,7 +1043,7 @@ pub fn route_request_with_state(req: HttpRequest, state: PersistedState, require
         let dc = state.deliveries.len()
         let kc = state.knowledge.len()
         return RouteResult {
-            response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"atomic_fs_json\",\"version\":\"0.2.0\",\"single_cli\":true,\"loopback_only\":true,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"),
+            response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"version\":\"0.2.0\",\"single_cli\":true,\"loopback_only\":true,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"),
             state: clone_state(state),
             dirty: false,
         }
@@ -2032,7 +2066,7 @@ pub fn route_request_with_state(req: HttpRequest, state: PersistedState, require
         let rc = state.runs.len()
         let recc = state.recordings.len()
         return RouteResult {
-            response: http_json_response(200, "OK", "{\"ok\":true,\"persistence\":\"atomic_fs_json\",\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"recordings\":$recc}"),
+            response: http_json_response(200, "OK", "{\"ok\":true,\"persistence\":\"bsqlite_native\",\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"recordings\":$recc}"),
             state: clone_state(state),
             dirty: false,
         }
@@ -2654,7 +2688,7 @@ pub fn route_request_with_state(req: HttpRequest, state: PersistedState, require
         let rc = state.runs.len()
         let dc = state.deliveries.len()
         let kc = state.knowledge.len()
-        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"atomic_fs_json\",\"runner\":\"playwright_cli\",\"routes\":68,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":68,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
     }
     let esc_path = json_escape(req.path)
     RouteResult {
@@ -2794,9 +2828,9 @@ pub fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs {
     }
     let token = std.sys.Env.var("AUTOSKILL_HOST_TOKEN") ?? ""
     let ui_dir = std.sys.Env.var("AUTOSKILL_UI_DIR") ?? "../skills/autoskill/app/ui"
-    let sqlite_bridge = std.sys.Env.var("AUTOSKILL_SQLITE_BRIDGE") ?? ""
-    let state = load_state_with_bridge(data_dir, sqlite_bridge)
-    let store_mode = if (sqlite_bridge == "") { "atomic_fs_json" } else { "sqlite_wal" }
+    let sqlite_bridge = ""
+    let state = load_state_bsqlite(data_dir)
+    let store_mode = "bsqlite_native"
     let bound_port = std.sys.Net.local_port(listener) catch { _ => port }
     let auth_mode = if (token == "") { "loopback-open" } else { "bearer-required" }
     let _ = std.sys.Stdio.write_out("autoskill-blood listening on http://127.0.0.1:$bound_port data_dir=$data_dir store=$store_mode ui_dir=$ui_dir auth=$auth_mode\n") catch { _ => () }

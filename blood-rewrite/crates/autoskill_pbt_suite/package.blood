@@ -9,7 +9,7 @@ Package {
         Dep { name: "autoskill_outbox", source: .Path { path: "../autoskill_outbox" } }
         Dep { name: "autoskill_knowledge", source: .Path { path: "../autoskill_knowledge" } }
         Dep { name: "autoskill_xlsx", source: .Path { path: "../autoskill_xlsx" } }
-        Dep { name: "autoskill_server", source: .Path { path: "../autoskill_server" } }
+        Dep { name: "autoskill_server", source: .Path { path: "../autoskill_server" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "autoskill_evidence", source: .Path { path: "../autoskill_evidence" } }
     ]
 }
