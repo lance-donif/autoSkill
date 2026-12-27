@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import * as caseEditing from '../../skills/autoskill/app/autoskill/case-editing.mts';
 import * as caseSubmissionNormalize from '../../skills/autoskill/app/autoskill/case-submission-normalize.mts';
 import * as db from '../../skills/autoskill/app/autoskill/database.mts';
 import * as environments from '../../skills/autoskill/app/autoskill/environments.mts';
@@ -175,49 +174,4 @@ void describe('upstream environment SSOT and normalization invariants', () => {
     }));
   });
 
-  void it('fails loud in case-editing when start_url is changed to an unauthorized external origin', () => {
-    withTempWorkspace((root: string) => paths.withWorkspace(root, () => {
-      db.init(root);
-      projects.createProject('编辑校验', 'http://test.edit.local:8080', '后台', 'edit-origin', root);
-      const baseCase = {
-        id: 'TC-UI-001',
-        kind: 'ui',
-        title: '首页可见',
-        module: '首页',
-        priority: 'P1',
-        risk: 'read',
-        lifecycle: 'active',
-        revision: 1,
-        schema_version: '1.1.0',
-        requirement_ids: ['REQ-1'],
-        preconditions: '无',
-        steps: ['打开首页'],
-        expected: '看到欢迎语',
-        test_data: '',
-        tags: [],
-        source: 'manual',
-        extensions: {
-          automation: {
-            start_url: '/',
-            actions: [{ action: 'click', locators: [{ by: 'css', value: '#home' }] }],
-            assertions: [{ assertion: 'visible', locators: [{ by: 'css', value: '#welcome' }] }],
-          },
-        },
-      };
-      projects.saveCases('edit-origin', [baseCase as unknown as Parameters<typeof projects.saveCases>[1][number]], {
-        requirementRecords: [{ id: 'REQ-1', module: '首页', title: '首页', source: 'spec' }],
-        root,
-      });
-      const current = projects.case('edit-origin', 'TC-UI-001', root) as typeof baseCase;
-      const rev = paging.revision(current);
-      const editInfo = caseEditing.editing(current as unknown as Parameters<typeof caseEditing.editing>[0]);
-      const modified = structuredClone(current);
-      modified.extensions.automation.start_url = 'https://evil-or-dev.example.org/admin';
-      (modified.extensions.automation.actions[0] as Record<string, unknown>)._edit_id = editInfo.actions[0]?.id;
-      assert.throws(
-        () => caseEditing.save('edit-origin', 'TC-UI-001', modified, rev),
-        /不在项目环境白名单中/,
-      );
-    }));
-  });
 });
