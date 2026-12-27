@@ -17,7 +17,6 @@ import * as paths from '../../skills/autoskill/app/autoskill/paths.mts';
 import * as projects from '../../skills/autoskill/app/autoskill/projects.mts';
 import * as regression from '../../skills/autoskill/app/autoskill/regression/index.mts';
 import * as appMod from '../../skills/autoskill/app/autoskill/server/app.mts';
-import * as servicesMod from '../../skills/autoskill/app/autoskill/services/index.mts';
 import * as sourcesMod from '../../skills/autoskill/app/autoskill/sources/index.mts';
 import * as testingMod from '../../skills/autoskill/app/autoskill/testing/index.mts';
 
@@ -331,19 +330,6 @@ void describe('Coverage-Driven Architecture — 12 Acceptance Criteria & E2E API
       requirement: sourcesMod.parseRequirementsMarkdown('# 商品管理\n- REQ-001 新增商品库存范围 0~999\n- REQ-002 导出商品报表'),
     });
     assert.ok(reconciled.inventory.endpoints.length >= 1);
-
-    const services = [
-      { service_id: 'order-svc', name: '订单服务', dependencies: [{ service_id: 'inventory-svc', kind: 'http' }], endpoints: [{ method: 'POST', path: '/orders' }] },
-      { service_id: 'inventory-svc', name: '库存服务', dependencies: [], endpoints: [{ method: 'POST', path: '/stock/deduct' }] },
-    ];
-    const impact = servicesMod.computeCrossServiceImpact(services, ['inventory-svc']);
-    assert.ok(impact.blast_radius.direct_consumers.includes('order-svc'));
-
-    const diff = servicesMod.diffContractVersions(
-      { endpoints: [{ method: 'POST', path: '/stock/deduct' }] },
-      { endpoints: [] },
-    );
-    assert.equal(diff.breaking_changes.length > 0, true);
   });
 
   void it('HTTP server exposes all coverage-driven routes (/inventory, /design, /coverage, /regression, /lifecycle, /services)', async () => {

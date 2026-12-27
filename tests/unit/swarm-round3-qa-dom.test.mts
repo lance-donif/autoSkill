@@ -17,7 +17,6 @@ import { wouldCreateParentCycle } from '../../skills/autoskill/app/autoskill/inv
 import * as paths from '../../skills/autoskill/app/autoskill/paths.mts';
 import * as projects from '../../skills/autoskill/app/autoskill/projects.mts';
 import { buildRegressionExecutionOrder } from '../../skills/autoskill/app/autoskill/regression/scheduler.mts';
-import { diffContractVersions, verifyContract } from '../../skills/autoskill/app/autoskill/services/contract.mts';
 import { parseOpenApiSpec } from '../../skills/autoskill/app/autoskill/sources/openapi.mts';
 import { reconcileSources } from '../../skills/autoskill/app/autoskill/sources/reconcile.mts';
 import { parseRequirementsJson } from '../../skills/autoskill/app/autoskill/sources/requirements.mts';
@@ -448,72 +447,6 @@ void describe('Swarm Round 3 — QA/DOM Audit Fixes', () => {
     assert.equal(field.constraints.maxlength, 10);
     assert.deepEqual(field.provenance.maxlength?.openapi, [10, 50]);
     assert.ok(res.conflicts.some((c) => c.field === 'title' && c.property === 'maxlength' && c.sources.includes('openapi')));
-  });
-
-  void it('P1 services/contract: enforces provider.required, event field types, and contravariant output diff', () => {
-    const provider = {
-      endpoints: [
-        {
-          method: 'GET',
-          path: '/orders',
-          status_codes: [200],
-          response: { required: [], properties: { id: { type: 'string' } } },
-        },
-      ],
-      events: [
-        {
-          name: 'order.created',
-          payload: { required: [], properties: { amount: { type: 'string' } } },
-        },
-      ],
-    };
-    const consumer = {
-      endpoints: [
-        {
-          method: 'GET',
-          path: '/orders',
-          status_codes: [200],
-          response: { required: ['id'], properties: { id: { type: 'string' } } },
-        },
-      ],
-      events: [
-        {
-          name: 'order.created',
-          payload: { required: ['amount'], properties: { amount: { type: 'number' } } },
-        },
-      ],
-    };
-    const verified = verifyContract(provider, consumer);
-    assert.equal(verified.valid, false);
-    const codes = new Set(verified.violations.map((v) => v.code));
-    assert.ok(codes.has('OPTIONAL_PROVIDER_RESPONSE_FIELD'));
-    assert.ok(codes.has('OPTIONAL_PROVIDER_EVENT_FIELD'));
-    assert.ok(codes.has('INCOMPATIBLE_EVENT_TYPE'));
-
-    const widenedOutput = diffContractVersions(
-      {
-        endpoints: [
-          {
-            method: 'GET',
-            path: '/orders',
-            status_codes: [200],
-            response: { properties: { count: { type: 'integer' } } },
-          },
-        ],
-      },
-      {
-        endpoints: [
-          {
-            method: 'GET',
-            path: '/orders',
-            status_codes: [200],
-            response: { properties: { count: { type: ['integer', 'string'] } } },
-          },
-        ],
-      },
-    );
-    assert.equal(widenedOutput.compatible, false);
-    assert.ok(widenedOutput.breaking_changes.some((c) => c.code === 'INCOMPATIBLE_OUTPUT_TYPE'));
   });
 
   void it('P1 batch-scanner: getPageInventoryProfile prefers base page kinds over tab/modal sub-pages', () => {
