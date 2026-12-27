@@ -111,6 +111,50 @@ priv struct SecretUpsertBody {
     value: str = ""
 }
 
+@derive(std.Json)
+priv struct DashboardPatchBody {
+    theme: Option<str> = .None
+    headed: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct JevPatchBody {
+    enabled: Option<bool> = .None
+    url: Option<str> = .None
+    model: Option<str> = .None
+    auto: Option<bool> = .None
+    api_key: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct SettingsPatchBody {
+    theme: Option<str> = .None
+    browser: Option<str> = .None
+    loopback_only: Option<bool> = .None
+    default_timeout_ms: Option<u64> = .None
+    runner: Option<str> = .None
+    headed: Option<bool> = .None
+    sync_dir: Option<str> = .None
+    error_dir: Option<str> = .None
+    dashboard: Option<DashboardPatchBody> = .None
+    dsh_compaction: Option<DshCompactionSetting> = .None
+    jev: Option<JevPatchBody> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct ClearDataBody {
+    include_projects: bool = false
+    include_credentials: bool = false
+    include_maintenance_locks: bool = false
+}
+
+@derive(std.Json)
+priv struct ImportMetaProbe {
+    source: str = ""
+    target: str = ""
+    confirm_replace: bool = false
+}
+
 priv fn trim_cr(line: str) -> str {
     if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
 }
@@ -325,7 +369,14 @@ priv fn build_report(state: PersistedState, pid: str, part: str) -> (str, str) {
     ("application/json; charset=utf-8", "{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"passed\":$p,\"failed\":$f}")
 }
 
-priv fn route_request(req: HttpRequest, state: PersistedState, required_token: str) -> RouteResult {
+priv fn settings_response_json(s: SettingsItem, data_id: str) -> str {
+    let dash_theme = if s.theme == "light" || s.theme == "dark" { s.theme.clone() } else { "light" }
+    let dsh_json = std.json.encode(s.dsh_compaction)
+    let jev_json = std.json.encode(s.jev)
+    "{\"data_id\":${std.json.encode(data_id)},\"theme\":${std.json.encode(s.theme)},\"browser\":${std.json.encode(s.browser)},\"loopback_only\":${s.loopback_only},\"default_timeout_ms\":${s.default_timeout_ms},\"runner\":${std.json.encode(s.runner)},\"headed\":${s.headed},\"sync_dir\":${std.json.encode(s.sync_dir)},\"error_dir\":${std.json.encode(s.error_dir)},\"dashboard\":{\"theme\":${std.json.encode(dash_theme)},\"headed\":${s.headed},\"engine\":\"playwright\"},\"dashboard_defaults\":{\"theme\":\"light\",\"headed\":true,\"engine\":\"playwright\"},\"dsh_compaction\":$dsh_json,\"jev\":$jev_json}"
+}
+
+priv fn route_request(req: HttpRequest, state: PersistedState, required_token: str, data_dir: str) -> RouteResult {
     if !validate_request_boundary(req.host, req.origin) {
         return rr_err(403, "Forbidden", "untrusted_host_or_origin", state)
     }
@@ -472,12 +523,38 @@ priv fn route_request(req: HttpRequest, state: PersistedState, required_token: s
             else { rec_finish(mut next, b.recording_id) }
         return rr(st, if st == 200 { "OK" } else { "Error" }, body, next, dirty)
     }
-    if m == "GET" && p == "/api/settings" { return rr(200, "OK", std.json.encode(state.settings), state, false) }
+    if m == "GET" && p == "/api/settings" {
+        return rr(200, "OK", settings_response_json(state.settings, "bsqlite-local"), state, false)
+    }
     if m == "PUT" && p == "/api/settings" {
-        let s = std.json.decode<SettingsItem>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        let patch = std.json.decode<SettingsPatchBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
         let next = state.clone()
-        next.settings = s
-        return rr(200, "OK", std.json.encode(next.settings), next, true)
+        if patch.theme is .Some(v) { next.settings.theme = v.clone() }
+        if patch.browser is .Some(v) { next.settings.browser = v.clone() }
+        if patch.loopback_only is .Some(v) { next.settings.loopback_only = v }
+        if patch.default_timeout_ms is .Some(v) { next.settings.default_timeout_ms = v }
+        if patch.runner is .Some(v) { next.settings.runner = v.clone() }
+        if patch.headed is .Some(v) { next.settings.headed = v }
+        if patch.sync_dir is .Some(v) { next.settings.sync_dir = v.clone() }
+        if patch.error_dir is .Some(v) { next.settings.error_dir = v.clone() }
+        if patch.dashboard is .Some(d) {
+            if d.theme is .Some(t) { next.settings.theme = t.clone() }
+            if d.headed is .Some(hd) { next.settings.headed = hd }
+        }
+        if patch.dsh_compaction is .Some(dc) {
+            next.settings.dsh_compaction = DshCompactionSetting { enabled: dc.enabled, tier: dc.tier.clone() }
+        }
+        if patch.jev is .Some(jv) {
+            if jv.enabled is .Some(v) { next.settings.jev.enabled = v }
+            if jv.url is .Some(v) { next.settings.jev.url = v.clone() }
+            if jv.model is .Some(v) { next.settings.jev.model = v.clone() }
+            if jv.auto is .Some(v) { next.settings.jev.auto = v }
+            // Never persist raw API keys in autoskill.db; track configured flag only.
+            if jv.api_key is .Some(k) {
+                if k.trim() != "" { next.settings.jev.configured = true }
+            }
+        }
+        return rr(200, "OK", settings_response_json(next.settings, "bsqlite-local"), next, true)
     }
     if m == "GET" && p == "/api/secrets" { return rr(200, "OK", "{\"items\":${std.json.encode(state.secrets)},\"total\":${state.secrets.len()}}", state, false) }
     if m == "POST" && p == "/api/secrets" {
@@ -508,18 +585,67 @@ priv fn route_request(req: HttpRequest, state: PersistedState, required_token: s
         next.tasks.push(t.clone())
         return rr(200, "OK", std.json.encode(t), next, true)
     }
-    if m == "GET" && (p == "/api/data/status" || p == "/api/data/export") {
-        return rr(200, "OK", if p.ends_with("/export") { std.json.encode(state) } else { "{\"ok\":true,\"store\":\"bsqlite\",\"revision\":${state.revision},\"projects\":${state.projects.len()},\"cases\":${state.cases.len()},\"runs\":${state.runs.len()}}" }, state, false)
+    if m == "GET" && p == "/api/data/status" {
+        let suggested = "$data_dir-imported"
+        return rr(200, "OK", "{\"ok\":true,\"root\":${std.json.encode(data_dir)},\"suggested_import_target\":${std.json.encode(suggested)},\"data_id\":\"bsqlite-local\",\"store\":\"bsqlite\",\"revision\":${state.revision},\"projects\":${state.projects.len()},\"cases\":${state.cases.len()},\"runs\":${state.runs.len()}}", state, false)
+    }
+    if m == "GET" && p == "/api/data/export" {
+        return rr(200, "OK", std.json.encode(state), state, false)
+    }
+    if m == "POST" && p == "/api/data/export" {
+        return rr_err(501, "Not Implemented", "zip_export_unsupported_use_get_api_data_export", state)
     }
     if m == "POST" && p == "/api/data/import" {
+        let probe = std.json.decode<ImportMetaProbe>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        if probe.source != "" || probe.target != "" {
+            return rr_err(501, "Not Implemented", "legacy_dir_import_unsupported", state)
+        }
+        let has_state_key = req.body.contains("\"projects\"")
+            || req.body.contains("\"cases\"")
+            || req.body.contains("\"runs\"")
+            || req.body.contains("\"knowledge\"")
+            || req.body.contains("\"revision\"")
+        if !has_state_key {
+            return rr_err(400, "Bad Request", "invalid_import_payload", state)
+        }
         let imported = std.json.decode<PersistedState>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
-        return rr(200, "OK", "{\"ok\":true,\"projects\":${imported.projects.len()}}", imported, true)
+        let has_existing = state.projects.len() > 0 || state.cases.len() > 0 || state.runs.len() > 0 || state.knowledge.len() > 0
+        if has_existing && !probe.confirm_replace {
+            return rr_err(409, "Conflict", "import_requires_confirm_replace", state)
+        }
+        return rr(200, "OK", "{\"ok\":true,\"status\":\"imported\",\"projects\":${imported.projects.len()},\"cases\":${imported.cases.len()},\"knowledge\":${imported.knowledge.len()}}", imported, true)
     }
-    if m == "POST" && p == "/api/data/clear" { return rr(200, "OK", "{\"ok\":true}", empty_state(), true) }
+    if m == "POST" && p == "/api/data/clear" {
+        let opts = std.json.decode<ClearDataBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        let cleared_cases = state.cases.len()
+        let cleared_runs = state.runs.len()
+        let cleared_cache = state.recordings.len() + state.tasks.len()
+        let cleared_projects: u64 = if opts.include_projects { state.projects.len() } else { 0 }
+        let next = state.clone()
+        next.cases = []
+        next.runs = []
+        next.recordings = []
+        next.tasks = []
+        if opts.include_projects {
+            next.projects = []
+            next.knowledge = []
+            next.folders = []
+            next.inventory = []
+        }
+        if opts.include_credentials {
+            next.secrets = []
+        }
+        return rr(200, "OK", "{\"ok\":true,\"cleared\":{\"cases\":$cleared_cases,\"runs\":$cleared_runs,\"cache_entries\":$cleared_cache,\"deliveries\":0,\"projects\":$cleared_projects,\"maintenance_locks\":0}}", next, true)
+    }
     if m == "GET" && (p == "/api/platform-accounts" || p == "/api/project-materials" || p == "/api/sync/conflicts") {
         return rr(200, "OK", "{\"items\":[],\"total\":0}", state, false)
     }
-    if m == "GET" && p == "/api/sync" { return rr(200, "OK", "{\"ok\":true,\"conflicts\":[],\"exports\":[]}", state, false) }
+    if m == "GET" && p == "/api/sync" {
+        return rr(200, "OK", "{\"ok\":true,\"sync_dir\":${std.json.encode(state.settings.sync_dir)},\"error_dir\":${std.json.encode(state.settings.error_dir)},\"conflicts\":[],\"files\":[],\"exports\":[],\"last_scan\":null}", state, false)
+    }
+    if m == "POST" && (p == "/api/sync/export" || p == "/api/sync/import" || p == "/api/sync/scan" || p == "/api/system/apply-patch") {
+        return rr_err(501, "Not Implemented", "endpoint_unsupported_in_blood_cli", state)
+    }
     let inv_pid = extract_project_subpath(p, "/inventory")
     if inv_pid != "" {
         if m == "GET" { let (st, body) = get_project_inventory_json(state, inv_pid); return rr(st, if st == 200 { "OK" } else { "Error" }, body, state, false) }
@@ -705,7 +831,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                         }
                     } else {
                         let fresh = load_state(data_dir)
-                        let res = route_request(req, fresh, token)
+                        let res = route_request(req, fresh, token, data_dir)
                         if res.dirty {
                             let next_st = res.state.clone()
                             if !save_state(data_dir, mut next_st) {

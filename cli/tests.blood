@@ -128,20 +128,42 @@ test "API replay rejects status-only oracles, passes strong checks, and archives
 
 test "serve router enforces loopback, bearer auth, static traversal guard, and CRUD" {
     let st = empty_state()
-    let bad_host = route_request(parse_http_request("GET /api/status HTTP/1.1\r\nHost: evil.test\r\n\r\n"), st, "")
+    let bad_host = route_request(parse_http_request("GET /api/status HTTP/1.1\r\nHost: evil.test\r\n\r\n"), st, "", "/tmp/as-test")
     assert bad_host.response.starts_with("HTTP/1.1 403")
-    let unauth = route_request(parse_http_request("POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"p\",\"name\":\"P\",\"base_url\":\"http://localhost\"}"), st, "0123456789abcdef0123456789abcdef")
+    let unauth = route_request(parse_http_request("POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"p\",\"name\":\"P\",\"base_url\":\"http://localhost\"}"), st, "0123456789abcdef0123456789abcdef", "/tmp/as-test")
     assert unauth.response.starts_with("HTTP/1.1 401")
     assert resolve_ui_asset_path("frontend", "/../package.json") == ""
     assert resolve_ui_asset_path("frontend", "/") == "frontend/index.html"
-    let r1 = route_request(parse_http_request("POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"p1\",\"name\":\"Demo\",\"base_url\":\"http://127.0.0.1:8787\"}"), st, "")
+    let r1 = route_request(parse_http_request("POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"p1\",\"name\":\"Demo\",\"base_url\":\"http://127.0.0.1:8787\"}"), st, "", "/tmp/as-test")
     assert r1.dirty && r1.response.starts_with("HTTP/1.1 200")
-    let r_bad = route_request(parse_http_request("POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{"), r1.state, "")
+    let r_bad = route_request(parse_http_request("POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{"), r1.state, "", "/tmp/as-test")
     assert !r_bad.dirty && r_bad.response.starts_with("HTTP/1.1 400")
-    let r_kb = route_request(parse_http_request("POST /api/knowledge/upsert HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"project_id\":\"p1\",\"category\":\"tip\",\"title\":\"T\",\"content\":\"Bearer secret123\"}"), r1.state, "")
+    let r_kb = route_request(parse_http_request("POST /api/knowledge/upsert HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"project_id\":\"p1\",\"category\":\"tip\",\"title\":\"T\",\"content\":\"Bearer secret123\"}"), r1.state, "", "/tmp/as-test")
     assert r_kb.dirty && !r_kb.response.contains("secret123")
-    let r_api_weak = route_request(parse_http_request("POST /api/cases HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"c1\",\"project_id\":\"p1\",\"title\":\"Weak\",\"kind\":\"api\",\"oracle_status\":200}"), r_kb.state, "")
+    let r_api_weak = route_request(parse_http_request("POST /api/cases HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"c1\",\"project_id\":\"p1\",\"title\":\"Weak\",\"kind\":\"api\",\"oracle_status\":200}"), r_kb.state, "", "/tmp/as-test")
     assert !r_api_weak.dirty && r_api_weak.response.starts_with("HTTP/1.1 422")
+    let r_case = route_request(parse_http_request("POST /api/cases HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"c1\",\"project_id\":\"p1\",\"title\":\"UI\",\"kind\":\"ui\"}"), r_kb.state, "", "/tmp/as-test")
+    assert r_case.dirty && r_case.state.cases.len() == 1
+    // P0: data/import must reject empty {}, legacy dir migration, and unconfirmed overwrite
+    let r_imp_empty = route_request(parse_http_request("POST /api/data/import HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{}"), r_case.state, "", "/tmp/as-test")
+    assert !r_imp_empty.dirty && r_imp_empty.response.starts_with("HTTP/1.1 400") && r_imp_empty.state.projects.len() == 1
+    let r_imp_dir = route_request(parse_http_request("POST /api/data/import HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"source\":\"/old\",\"target\":\"/new\"}"), r_case.state, "", "/tmp/as-test")
+    assert !r_imp_dir.dirty && r_imp_dir.response.starts_with("HTTP/1.1 501") && r_imp_dir.state.projects.len() == 1
+    let r_imp_noconf = route_request(parse_http_request("POST /api/data/import HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"projects\":[]}"), r_case.state, "", "/tmp/as-test")
+    assert !r_imp_noconf.dirty && r_imp_noconf.response.starts_with("HTTP/1.1 409") && r_imp_noconf.state.projects.len() == 1
+    // P1: settings merge must persist DSH compaction, Jev (without plaintext api_key), sync_dir, and preserve unrelated fields
+    let r_set1 = route_request(parse_http_request("PUT /api/settings HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"dsh_compaction\":{\"enabled\":true,\"tier\":\"256k\"},\"jev\":{\"enabled\":true,\"url\":\"https://jev.test\",\"model\":\"m1\",\"api_key\":\"sk-never-store\"}}"), r_case.state, "", "/tmp/as-test")
+    assert r_set1.dirty && r_set1.response.contains("\"tier\":\"256k\"") && r_set1.response.contains("\"configured\":true") && !r_set1.response.contains("sk-never-store")
+    let r_set2 = route_request(parse_http_request("PUT /api/settings HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"sync_dir\":\"/sync\",\"dashboard\":{\"theme\":\"dark\"}}"), r_set1.state, "", "/tmp/as-test")
+    assert r_set2.dirty && r_set2.state.settings.dsh_compaction.enabled && r_set2.state.settings.jev.configured && r_set2.state.settings.sync_dir == "/sync" && r_set2.state.settings.theme == "dark"
+    // P0: data/clear defaults must preserve projects, knowledge, and settings
+    let r_clr_keep = route_request(parse_http_request("POST /api/data/clear HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"include_projects\":false,\"include_credentials\":false}"), r_set2.state, "", "/tmp/as-test")
+    assert r_clr_keep.dirty && r_clr_keep.state.cases.len() == 0 && r_clr_keep.state.projects.len() == 1 && r_clr_keep.state.knowledge.len() == 1 && r_clr_keep.state.settings.sync_dir == "/sync"
+    let r_clr_all = route_request(parse_http_request("POST /api/data/clear HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"include_projects\":true,\"include_credentials\":true}"), r_set2.state, "", "/tmp/as-test")
+    assert r_clr_all.dirty && r_clr_all.state.projects.len() == 0 && r_clr_all.state.knowledge.len() == 0 && r_clr_all.state.settings.dsh_compaction.enabled
+    // P1: data/status must return root and data_id
+    let r_dstat = route_request(parse_http_request("GET /api/data/status HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r_case.state, "", "/tmp/as-test")
+    assert r_dstat.response.contains("\"root\":\"/tmp/as-test\"") && r_dstat.response.contains("\"data_id\":\"bsqlite-local\"")
 }
 
 test "pbt: scrub_text is idempotent and strips secret tokens" (seed: u64, mut t: std.Tape) {

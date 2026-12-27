@@ -14,7 +14,8 @@ let projectsLoaded = false;
 let runtimeRead = null;
 
 function readProjects() {
-  const request = api('/projects').then((projects) => {
+  const request = api('/projects').then((payload) => {
+    const projects = Array.isArray(payload) ? payload : (Array.isArray(payload?.items) ? payload.items : []);
     if (projectRead === request) {
       state.allProjects = projects.filter((p) => !p.broken);
       state.projects = state.allProjects.filter((p) => p.cases?.total);

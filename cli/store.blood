@@ -167,12 +167,32 @@ priv struct SecretMetaItem {
 }
 
 @derive(std.Json)
+priv struct DshCompactionSetting {
+    enabled: bool = false
+    tier: str = "128k"
+}
+
+@derive(std.Json)
+priv struct JevSetting {
+    enabled: bool = false
+    url: str = ""
+    model: str = ""
+    auto: bool = true
+    configured: bool = false
+}
+
+@derive(std.Json)
 priv struct SettingsItem {
     theme: str = "system"
     browser: str = "chromium"
     loopback_only: bool = true
     default_timeout_ms: u64 = 30000
     runner: str = "playwright-cli"
+    headed: bool = true
+    sync_dir: str = ""
+    error_dir: str = ""
+    dsh_compaction: DshCompactionSetting = DshCompactionSetting {}
+    jev: JevSetting = JevSetting {}
 }
 
 @derive(std.Json)

@@ -132,6 +132,7 @@ jobs:
           Copy-Item frontend $bundle -Recurse -Force
           Copy-Item skills $bundle -Recurse -Force
           Copy-Item node_modules $bundle -Recurse -Force
+          Remove-Item -LiteralPath "$bundle\skills\autoskill\models\captcha\captcha-ctc.onnx" -Force -ErrorAction SilentlyContinue
 
           $nodeTop = Get-ChildItem -Path "$assets/node-extract" -Directory | Select-Object -First 1
           Copy-Item $nodeTop.FullName "$bundle\vendor\win-x64\node" -Recurse -Force
@@ -321,6 +322,7 @@ jobs:
           cp autoskill-blood marrow_run package.json README.md "$bundle/"
           cp scripts/setup-linux.sh "$bundle/setup-linux.sh"
           cp -r frontend skills node_modules "$bundle/"
+          rm -f "$bundle/skills/autoskill/models/captcha/captcha-ctc.onnx"
           cp -r "$assets/node-extract" "$bundle/vendor/linux-${{ matrix.arch }}/node"
           cp -r "$assets/chrome-extract/${{ matrix.chrome_dir }}" "$bundle/vendor/linux-${{ matrix.arch }}/chrome/${{ matrix.chrome_dir }}"
           chmod +x "$bundle/autoskill-blood" "$bundle/marrow_run" "$bundle/setup-linux.sh" "$bundle/skills/autoskill/autoskill"

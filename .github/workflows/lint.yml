@@ -1,57 +1,73 @@
-name: Static checks
+name: Blood checks and tests
+
 on:
   push:
-    branches: [main]
+    branches: [main, feat/blood-rewrite]
   pull_request:
   workflow_dispatch:
+
 permissions:
   contents: read
+
 concurrency:
-  group: static-checks-${{ github.event_name }}-${{ github.ref }}
+  group: blood-checks-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
+
 env:
-  npm_config_offline: 'false'
-  pnpm_config_offline: 'false'
-  AUTOSKILL_FAST_TESTS: '1'
-  AUTOSKILL_CHROMIUM: 'off'
-  AUTOSKILL_HEADED: '0'
-  AUTOSKILL_BRIDGE: 'off'
-  PBT_FAILURE_DIR: 'none'
-  TEAR_SUITE_MANIFEST: 'unit=70,pbt=15,mbt=6,sha256=b852ba7b6ad8'
+  BLOOD_VERSION: '0.0.23'
+
 jobs:
-  fast-tear:
-    name: Fast Node & Tear (${{ matrix.os }} / ${{ matrix.layer }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-latest]
-        layer: [unit, pbt, mbt]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+  blood-gate:
+    name: Blood check, lint, unit & VM PBT
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v6
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-          cache: pnpm
-          cache-dependency-path: pnpm-lock.yaml
-      - name: Install locked dependencies
-        run: pnpm install --frozen-lockfile --ignore-scripts
-      - name: Install locked repository checks
-        if: matrix.layer == 'unit'
-        run: pnpm --dir .github/landmines install --frozen-lockfile --ignore-scripts
-      - name: Verify GitHub CI config sync
-        if: matrix.layer == 'unit'
-        run: node scripts/sync-github-ci.mts --check
-      - name: Check TypeScript strictness
-        if: matrix.layer == 'unit'
-        run: pnpm run lint:ts
-      - name: Typecheck
-        if: matrix.layer == 'unit'
-        run: pnpm run typecheck
-      - name: Run repository rules check
-        if: matrix.layer == 'unit'
-        run: pnpm run check
-      - name: Run fast Node unit & Tear layer
-        run: node scripts/run-tests.mts --fast --layer ${{ matrix.layer }}
+      - uses: actions/checkout@v4
+
+      - name: Guard zero TypeScript files outside frontend/
+        run: |
+          set -euo pipefail
+          stray="$(find . -type f \( -name '*.ts' -o -name '*.mts' -o -name '*.cts' -o -name '*.tsx' \) ! -path './.git/*' ! -path './node_modules/*' ! -path './frontend/*')"
+          if [ -n "$stray" ]; then
+            echo "ERROR: unexpected TypeScript files outside frontend/:" >&2
+            echo "$stray" >&2
+            exit 1
+          fi
+
+      - name: Install clang and lld
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/blood-home"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP/blood-home"
+          blood_bin="$(find "$RUNNER_TEMP/blood-home" -maxdepth 3 -name blood -type f | head -n1)"
+          test -n "$blood_bin"
+          chmod +x "$blood_bin"
+          blood_dir="$(dirname "$blood_bin")"
+          if [ "$(basename "$blood_dir")" = "bin" ]; then
+            blood_root="$(dirname "$blood_dir")"
+          else
+            blood_root="$blood_dir"
+          fi
+          echo "BLOOD_HOME=$blood_root" >> "$GITHUB_ENV"
+          echo "BLOOD_CC=clang" >> "$GITHUB_ENV"
+          echo "$blood_dir" >> "$GITHUB_PATH"
+          BLOOD_HOME="$blood_root" "$blood_bin" --version
+
+      - name: Fetch Blood deps and run quality gate
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          ./scripts/check.sh gate
+
+      - name: Syntax-check shell and Node entry scripts
+        run: |
+          set -euo pipefail
+          sh -n scripts/setup-linux.sh skills/autoskill/autoskill
+          node --check skills/autoskill/scripts/captcha-marrow.mjs
+          node --check skills/autoskill/scripts/export-report.mjs
