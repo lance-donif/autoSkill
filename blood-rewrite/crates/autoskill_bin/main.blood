@@ -47,6 +47,26 @@ pub fn emit_mjs_case(url: str) -> str {
     s
 }
 
+
+fn parse_phase(raw: str) -> Option<autoskill_lifecycle.Phase> {
+    match raw {
+        "INITIALIZED" | "initialized" => .Some(.Initialized)
+        "DISCOVERING" | "discovering" => .Some(.Discovering)
+        "DESIGNING" | "designing" => .Some(.Designing)
+        "REVIEWING" | "reviewing" => .Some(.Reviewing)
+        "READY" | "ready" => .Some(.Ready)
+        "EXECUTING" | "executing" => .Some(.Executing)
+        "VERIFYING" | "verifying" => .Some(.Verifying)
+        "AUDITING" | "auditing" => .Some(.Auditing)
+        "COMPLETED" | "completed" => .Some(.Completed)
+        _ => .None
+    }
+}
+
+pub fn help_text() -> str {
+    "autoskill-blood commands: version | serve [port] [max_reqs] [data_dir] | run-pw <cmd> [args...] | doctor | scrub | validate | lock-key | xlsx-cell | evidence | grade | gate | emit-mjs | emit-e2e-py | preserve-reason | ipc-encode | dom-classify | gateway-check | secret-check | sec-audit | lifecycle-check <from> <to> | help\n"
+}
+
 fn grade_name(g: autoskill_stability.StabilityGrade) -> str {
     match g {
         .Draft => "draft"
@@ -310,8 +330,27 @@ pub fn main() -> u8 {
                 .Unknown => 1
             }
         }
+        if (verb == "lifecycle-check") {
+            if (args.len() < 3) {
+                let _ = std.sys.Stdio.write_out("usage: autoskill-blood lifecycle-check <from_phase> <to_phase>\n") catch { _ => () }
+                return 2
+            }
+            let from_opt = parse_phase(args[1])
+            let to_opt = parse_phase(args[2])
+            match (from_opt, to_opt) {
+                (.Some(fp), .Some(tp)) => {
+                    let ok = autoskill_lifecycle.can_transition(fp, tp)
+                    let _ = std.sys.Stdio.write_out("allowed=$ok\n") catch { _ => () }
+                    return if (ok) { 0 } else { 1 }
+                }
+                _ => {
+                    let _ = std.sys.Stdio.write_out("error: unknown phase\n") catch { _ => () }
+                    return 2
+                }
+            }
+        }
         if (verb == "help" || verb == "--help") {
-            let _ = std.sys.Stdio.write_out("autoskill-blood commands: version | serve [port] [max_reqs] [data_dir] | run-pw <cmd> [args...] | doctor | scrub | validate | lock-key | xlsx-cell | evidence | grade | gate | emit-mjs | emit-e2e-py\n") catch { _ => () }
+            let _ = std.sys.Stdio.write_out(help_text()) catch { _ => () }
             return 0
         }
         let _ = std.sys.Stdio.write_out("unknown command: $verb\n") catch { _ => () }
@@ -331,4 +370,26 @@ test "banner mentions blood-backend and atomic-fs-json" {
     let mjs = emit_mjs_case("http://127.0.0.1:8080/")
     assert mjs.contains("playwright-core")
     assert mjs.contains("page.getByTestId(\"save-btn\").click();")
+}
+
+test "R55 lifecycle-check parser and full help listing" {
+    let h = help_text()
+    assert h.contains("lifecycle-check")
+    assert h.contains("secret-check")
+    assert h.contains("sec-audit")
+    assert h.contains("gateway-check")
+    assert h.contains("dom-classify")
+    assert h.contains("preserve-reason")
+    assert h.contains("ipc-encode")
+    let f = parse_phase("INITIALIZED")
+    let t = parse_phase("DISCOVERING")
+    let bad = parse_phase("READY")
+    match (f, t) {
+        (.Some(fp), .Some(tp)) => assert autoskill_lifecycle.can_transition(fp, tp)
+        _ => assert false
+    }
+    match (f, bad) {
+        (.Some(fp), .Some(tp)) => assert !autoskill_lifecycle.can_transition(fp, tp)
+        _ => assert false
+    }
 }
