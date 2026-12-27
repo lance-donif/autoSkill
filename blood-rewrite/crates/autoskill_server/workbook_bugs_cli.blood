@@ -1101,6 +1101,32 @@ pub fn route_tasks_bugs_eval(state: PersistedState, body: str) -> RouteResult {
 
 // ---------- Tests ----------
 
+pub fn cli_workbook_overview_json(raw_json: str) -> (i64, str) {
+    let req = std.json.decode<WbcWorkbookReq>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"ok\":false,\"error\":\"invalid_json\"}")
+        }
+    }
+    let (ok, res) = wbc_handle_workbook_req(req)
+    if (!ok) {
+        return (1, "{\"ok\":false,\"error\":\"unknown_op\"}")
+    }
+    (0, std.json.encode(res))
+}
+
+pub fn cli_tasks_bugs_json(raw_json: str) -> (i64, str) {
+    let req = std.json.decode<WbcBugsReq>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"ok\":false,\"error\":\"invalid_json\"}")
+        }
+    }
+    let (ok, res) = wbc_handle_bugs_req(req)
+    if (!ok) {
+        return (1, "{\"ok\":false,\"error\":\"unknown_op\"}")
+    }
+    (0, std.json.encode(res))
+}
+
 test "r80 workbook_bugs_cli overview, bugs, and cli arguments" {
     // 1. workbook-overview: illegal char strip, grouped counts, pass rate, env URL, verify
     assert(wbc_excel_text("a\x00b\x07c") == "abc")

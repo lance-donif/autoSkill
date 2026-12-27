@@ -1,0 +1,1876 @@
+namespace autoskill_server
+
+// R81: Pure deterministic logic migrated from:
+// - skills/autoskill/app/autoskill/control-playbooks.mts
+// Zero fs/SQLite/http/async I/O (Windows-native compatible).
+
+@derive(std.Json)
+pub struct CpbControl {
+    pub id: str = ""
+    pub label: str = ""
+    pub name: str = ""
+    pub title: str = ""
+    pub selector: str = ""
+    pub role: str = ""
+    pub tag: str = ""
+    pub input_type: str = ""
+    pub kind: str = ""
+    pub accept: str = ""
+    pub multiple: bool = false
+    pub has_max_size: bool = false
+    pub has_in_global_nav: bool = false
+    pub in_global_nav: bool = false
+    pub disabled: bool = false
+    pub has_permission_rules: bool = false
+}
+
+@derive(std.Json)
+pub struct CpbScenarioSpec {
+    pub id: str = ""
+    pub scenario_type: str = ""
+    pub name: str = ""
+    pub description: str = ""
+}
+
+@derive(std.Json)
+pub struct CpbPlaybook {
+    pub id: str = ""
+    pub category: str = ""
+    pub trigger_controls: Vec<str> = []
+    pub required_scenarios: Vec<CpbScenarioSpec> = []
+    pub anti_shallow_rule: str = ""
+}
+
+@derive(std.Json)
+pub struct CpbOutOfScope {
+    pub target: str = ""
+    pub reason: str = ""
+}
+
+@derive(std.Json)
+pub struct CpbCaseInput {
+    pub id: str = ""
+    pub module: str = ""
+    pub title: str = ""
+    pub case_type: str = ""
+    pub scenario_type: str = ""
+    pub own_text: str = ""
+    pub full_text: str = ""
+    pub scenario_types: Vec<str> = []
+    pub crud_ops: Vec<str> = []
+    pub used_step_labels: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct CpbGap {
+    pub playbook_id: str = ""
+    pub category: str = ""
+    pub missing_scenarios: Vec<str> = []
+    pub missing_labels: Vec<str> = []
+    pub reason: str = ""
+}
+
+@derive(std.Json)
+pub struct CpbMatrixRow {
+    pub kind: str = ""
+    pub scenarios: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct CpbActionStep {
+    pub action: str = ""
+    pub label: str = ""
+    pub response: str = ""
+    pub has_assertion: bool = false
+    pub assertion: str = ""
+    pub expected: str = ""
+}
+
+@derive(std.Json)
+pub struct CpbRouteControls {
+    pub page: str = ""
+    pub controls: Vec<CpbControl> = []
+}
+
+@derive(std.Json)
+pub struct CpbUntestedRow {
+    pub page: str = ""
+    pub missing: Vec<str> = []
+    pub total: i64 = 0
+}
+
+@derive(std.Json)
+pub struct CpbCrudCoverageRow {
+    pub module: str = ""
+    pub tested: Vec<str> = []
+    pub missing: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct CpbEvalReq {
+    pub op: str = ""
+    pub control_kind: str = ""
+    pub control: CpbControl = CpbControl {}
+    pub controls: Vec<CpbControl> = []
+    pub file_inputs: Vec<CpbControl> = []
+    pub tabs_and_menus: Vec<CpbControl> = []
+    pub hover_revealed: Vec<CpbControl> = []
+    pub hover_candidates: Vec<CpbControl> = []
+    pub has_state_graph: bool = false
+    pub has_permission_rules: bool = false
+    pub permission_rule_names: Vec<str> = []
+    pub playbooks: Vec<CpbPlaybook> = []
+    pub cases: Vec<CpbCaseInput> = []
+    pub out_of_scope: Vec<CpbOutOfScope> = []
+    pub tokens: Vec<str> = []
+    pub title: str = ""
+    pub actions: Vec<CpbActionStep> = []
+    pub extra_assertions: Vec<CpbActionStep> = []
+    pub controls_by_route: Vec<CpbRouteControls> = []
+    pub per_page: i64 = 8
+    pub active_page: str = ""
+}
+
+@derive(std.Json)
+pub struct CpbEvalRes {
+    pub ok: bool = true
+    pub op: str = ""
+    pub code: str = "OK"
+    pub error: str = ""
+    pub flag: bool = false
+    pub description: str = ""
+    pub matrix: Vec<CpbMatrixRow> = []
+    pub playbooks: Vec<CpbPlaybook> = []
+    pub total_playbooks: i64 = 0
+    pub satisfied_playbooks: i64 = 0
+    pub gaps: Vec<CpbGap> = []
+    pub warnings: Vec<str> = []
+    pub is_global_nav: bool = false
+    pub is_pure_search: bool = false
+    pub is_form_field: bool = false
+    pub is_form_submit: bool = false
+    pub is_upload: bool = false
+    pub is_tab_or_menu: bool = false
+    pub is_lifecycle: bool = false
+    pub is_delete: bool = false
+    pub is_attachment_remove_only: bool = false
+    pub is_disabled: bool = false
+    pub crud_ops: Vec<str> = []
+    pub negative: bool = false
+    pub crud_coverage: Vec<CpbCrudCoverageRow> = []
+    pub untested: Vec<CpbUntestedRow> = []
+    pub backend: str = "blood"
+}
+
+fn cpb_clone_str_vec(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < items.len()) {
+        out.push(items[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn cpb_contains_str(items: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (items[i] == needle) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn cpb_push_unique_limited(out: Vec<str>, raw: str, limit: u64) -> Vec<str> {
+    let res = cpb_clone_str_vec(out)
+    let cleaned = cpb_clean_text(raw)
+    if (cleaned == "" || res.len() >= limit) {
+        return res
+    }
+    if (cpb_contains_str(cpb_clone_str_vec(res.clone()), cleaned.clone())) {
+        return res
+    }
+    res.push(cleaned)
+    res
+}
+
+fn cpb_collapse_ws(raw: str) -> str {
+    let b = std.bytes.of_str(raw)
+    let out: Vec<u8> = []
+    let in_ws = false
+    let i: u64 = 0
+    while (i < b.len()) {
+        let ch = b[i]
+        let is_ws = ch == 32 || ch == 9 || ch == 10 || ch == 13
+        if (is_ws) {
+            if (!in_ws && out.len() > 0) {
+                out.push(32)
+                in_ws = true
+            }
+        } else {
+            out.push(ch)
+            in_ws = false
+        }
+        i += 1
+    }
+    while (out.len() > 0 && out[out.len() - 1] == 32) {
+        let _ = out.pop() ?? 0u8
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+fn cpb_clean_text(raw: str) -> str {
+    cpb_collapse_ws(raw)
+}
+
+fn cpb_lower(raw: str) -> str {
+    utf8_ascii_lower(raw)
+}
+
+fn cpb_has_sub(hay: str, needle: str) -> bool {
+    if (needle == "") {
+        return false
+    }
+    let idx = hay.find(needle) ?? hay.len()
+    idx < hay.len()
+}
+
+fn cpb_has_any(hay_lower: str, needles: Vec<str>) -> bool {
+    let i: u64 = 0
+    while (i < needles.len()) {
+        if (cpb_has_sub(hay_lower.clone(), needles[i].clone())) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn cpb_join_str(items: Vec<str>, sep: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (i > 0) {
+            out.push(sep.clone())
+        }
+        out.push(items[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn cpb_utf8_char_count(s: str) -> u64 {
+    let b = std.bytes.of_str(s)
+    let count: u64 = 0
+    let i: u64 = 0
+    while (i < b.len()) {
+        // Count UTF-8 leading bytes (not continuation 10xxxxxx)
+        if ((b[i] & 0xC0) != 0x80) {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+fn cpb_detect_kind(ctrl: CpbControl) -> str {
+    let k = cpb_lower(cpb_clean_text(ctrl.kind.clone()))
+    if (k != "") {
+        return k
+    }
+    let tag = cpb_lower(cpb_clean_text(ctrl.tag.clone()))
+    let role = cpb_lower(cpb_clean_text(ctrl.role.clone()))
+    let itype = cpb_lower(cpb_clean_text(ctrl.input_type.clone()))
+    let blob = cpb_lower(cpb_control_blob(ctrl.clone()))
+
+    if (itype == "file" || (tag == "input" && itype == "file") || ctrl.accept.trim() != "") {
+        return "file"
+    }
+    if (role == "switch" || itype == "checkbox" || role == "checkbox") {
+        return "switch"
+    }
+    if (role == "searchbox" || itype == "search") {
+        return "search"
+    }
+    if (itype == "number" || role == "spinbutton") {
+        return "number"
+    }
+    if (itype == "date" || itype == "datetime-local" || itype == "time") {
+        return "date"
+    }
+    if (tag == "select" || role == "combobox" || role == "listbox") {
+        return "enum"
+    }
+    if (cpb_has_any(blob.clone(), ["sort", "排序", "升序", "降序"])) {
+        return "sort"
+    }
+    if (cpb_has_any(blob.clone(), ["pagination", "分页", "上一页", "下一页", "page_size", "pagesize", "每页"])) {
+        return "pagination"
+    }
+    if (tag == "textarea" || role == "textbox" || (tag == "input" && (itype == "" || itype == "text" || itype == "email" || itype == "password" || itype == "tel" || itype == "url"))) {
+        return "textbox"
+    }
+    ""
+}
+
+fn cpb_control_blob(ctrl: CpbControl) -> str {
+    let l = cpb_clean_text(ctrl.label.clone())
+    let n = cpb_clean_text(ctrl.name.clone())
+    let t = cpb_clean_text(ctrl.title.clone())
+    let s = cpb_clean_text(ctrl.selector.clone())
+    "${l} ${n} ${t} ${s}"
+}
+
+fn cpb_lifecycle_blob(ctrl: CpbControl) -> str {
+    let l = cpb_clean_text(ctrl.label.clone())
+    let n = cpb_clean_text(ctrl.name.clone())
+    let t = cpb_clean_text(ctrl.title.clone())
+    "${l} ${n} ${t}"
+}
+
+fn cpb_describe_control(ctrl: CpbControl) -> str {
+    let lbl = cpb_clean_text(ctrl.label.clone())
+    if (lbl == "") { lbl = cpb_clean_text(ctrl.name.clone()) }
+    if (lbl == "") { lbl = cpb_clean_text(ctrl.title.clone()) }
+    if (lbl != "") { return lbl }
+    let sel = cpb_clean_text(ctrl.selector.clone())
+    let role = cpb_clean_text(ctrl.role.clone())
+    if (role == "") { role = cpb_clean_text(ctrl.tag.clone()) }
+    if (sel != "") {
+        if (role != "") {
+            return "${role}(${sel})"
+        }
+        return sel
+    }
+    if (role != "") { return role }
+    "control"
+}
+
+fn cpb_is_global_nav_selector(selector: str) -> bool {
+    let s = cpb_lower(cpb_clean_text(selector))
+    if (s == "") { return false }
+    if (s == "nav" || s == "aside") { return true }
+    if (cpb_has_any(s.clone(), [
+        " nav", ">nav", "+nav", "~nav", "nav ", "nav>", "nav.", "nav:", "nav#", "nav[",
+        " aside", ">aside", "+aside", "~aside", "aside ", "aside>", "aside.", "aside:", "aside#", "aside[",
+        ".ant-layout-sider", ".el-aside", ".global-sider",
+        "[role=\"navigation\"]", "[role='navigation']", "[role=navigation]",
+    ])) {
+        return true
+    }
+    false
+}
+
+fn cpb_is_global_nav_control(ctrl: CpbControl) -> bool {
+    if (ctrl.has_in_global_nav) {
+        return ctrl.in_global_nav
+    }
+    cpb_is_global_nav_selector(ctrl.selector.clone())
+}
+
+fn cpb_filter_business_controls(list: Vec<CpbControl>) -> Vec<CpbControl> {
+    let out: Vec<CpbControl> = []
+    let i: u64 = 0
+    while (i < list.len()) {
+        let item = list[i].clone()
+        if (!cpb_is_global_nav_control(item.clone())) {
+            out.push(item)
+        }
+        i += 1
+    }
+    out
+}
+
+fn cpb_is_search_ctrl_blob(blob_lower: str) -> bool {
+    cpb_has_any(blob_lower, ["搜索", "查询", "检索", "筛选", "过滤", "关键词", "search", "filter", "keyword"])
+}
+
+fn cpb_is_pure_search_field(ctrl: CpbControl) -> bool {
+    let kind = cpb_detect_kind(ctrl.clone())
+    if (kind == "search" || kind == "filter") { return true }
+    let role = cpb_lower(cpb_clean_text(ctrl.role.clone()))
+    if (role == "searchbox") { return true }
+    let blob = cpb_lower(cpb_control_blob(ctrl))
+    cpb_has_any(blob, ["搜索关键词", "search input", "search box", "search keyword", "请输入搜索", "请输入查询", "请输入关键词"])
+        || blob == "搜索" || blob == "查询" || blob == "检索" || blob == "筛选" || blob == "过滤" || blob == "search" || blob == "filter"
+        || cpb_starts_with(blob.clone(), "搜索 ") || cpb_starts_with(blob.clone(), "查询 ")
+        || cpb_starts_with(blob.clone(), "search ") || cpb_starts_with(blob.clone(), "filter ")
+}
+
+fn cpb_starts_with(s: str, prefix: str) -> bool {
+    if (prefix.len() > s.len()) { return false }
+    s[0..prefix.len()] == prefix
+}
+
+fn cpb_is_form_field_control(ctrl: CpbControl) -> bool {
+    let kind = cpb_detect_kind(ctrl.clone())
+    if (kind == "textbox" || kind == "number" || kind == "date" || kind == "enum") { return true }
+    if (kind == "file" || kind == "switch" || kind == "search" || kind == "filter" || kind == "sort" || kind == "pagination") { return false }
+    let tag = cpb_lower(cpb_clean_text(ctrl.tag.clone()))
+    let role = cpb_lower(cpb_clean_text(ctrl.role.clone()))
+    if (role == "checkbox" || role == "radio" || role == "switch" || role == "button" || role == "tab" || role == "menuitem" || role == "link" || role == "slider") {
+        return false
+    }
+    if (cpb_is_pure_search_field(ctrl.clone())) { return false }
+    if (tag == "input" || tag == "textarea" || tag == "select") { return true }
+    if (role == "input" || role == "textbox" || role == "textarea" || role == "select" || role == "combobox" || role == "listbox" || role == "spinbutton") { return true }
+    let blob = cpb_lower(cpb_control_blob(ctrl))
+    cpb_has_any(blob, ["请输入", "请选择", "填写", "文本框", "输入框", "下拉框", "下拉选择", "文本域", "input", "textarea", "select", "combobox"])
+}
+
+fn cpb_is_form_submit_control(ctrl: CpbControl) -> bool {
+    let tag = cpb_lower(cpb_clean_text(ctrl.tag.clone()))
+    let role = cpb_lower(cpb_clean_text(ctrl.role.clone()))
+    if (tag == "textarea" || tag == "select" || role == "textbox" || role == "searchbox") { return false }
+    let label = cpb_lower(cpb_clean_text(if (ctrl.label != "") { ctrl.label.clone() } else { ctrl.name.clone() }))
+    let sel = cpb_lower(cpb_clean_text(ctrl.selector.clone()))
+    let kws: Vec<str> = ["提交", "保存", "确定", "确认", "完成", "立即创建", "创建", "新建", "添加", "新增", "修改", "更新", "下一步", "注册", "登录", "应用", "submit", "save", "confirm", "apply", "create", "update"]
+    cpb_has_any(label.clone(), kws.clone()) || cpb_has_any(sel.clone(), kws) || label == "ok" || sel == "ok"
+}
+
+fn cpb_is_upload_blob(blob_lower: str) -> bool {
+    cpb_has_any(blob_lower, [
+        "上传", "选择文件", "导入文件", "导入附件", "添加附件", "附件上传", "上传附件", "上传文件", "点击上传",
+        "upload", "choose file", "choosefile", "select file", "selectfile", "file-picker", "file_picker", "filepicker", "attachment", "attach",
+    ])
+}
+
+fn cpb_is_tab_or_menu_control(ctrl: CpbControl) -> bool {
+    let role = cpb_lower(cpb_clean_text(ctrl.role.clone()))
+    if (role == "tab" || role == "menuitem") { return true }
+    let blob = cpb_lower(cpb_control_blob(ctrl))
+    cpb_has_any(blob, ["版本", "更多", "操作菜单", "下拉菜单", "...", "…", "⋯", "⋮", "tab", "menu"])
+}
+
+fn cpb_is_lifecycle_blob(blob_lower: str) -> bool {
+    cpb_has_any(blob_lower, [
+        "创建", "新建", "新增", "配置", "编排", "参数设置", "发布", "上架", "启用", "激活", "停用", "禁用", "下架", "归档", "上线", "下线", "撤回",
+        "create", "configure", "publish", "unpublish", "enable", "disable", "activate", "deactivate",
+    ])
+}
+
+fn cpb_is_attachment_remove_only(blob_lower: str) -> bool {
+    cpb_has_any(blob_lower, ["移除附件", "删除附件", "移除文件", "移除已选", "取消上传", "remove attachment", "remove file", "remove-file", "remove_file", "remove-attachment", "remove_attachment"])
+}
+
+fn cpb_is_delete_blob(blob_lower: str) -> bool {
+    if (blob_lower == "" || cpb_is_attachment_remove_only(blob_lower.clone())) {
+        return false
+    }
+    cpb_has_any(blob_lower, [
+        "删除", "移除记录", "移除成员", "移除项", "移除数据", "彻底删除", "批量删除", "销毁", "作废",
+        "delete", "remove item", "remove record", "remove row", "remove agent", "remove entry", "remove member", "remove data",
+        "del-btn", "del_btn", "delbtn",
+    ])
+}
+
+fn cpb_matrix_all() -> Vec<CpbMatrixRow> {
+    [
+        CpbMatrixRow { kind: "textbox", scenarios: ["valid_text", "empty_check", "whitespace_only", "length_boundary_or_unknown", "format_validation"] },
+        CpbMatrixRow { kind: "number", scenarios: ["min_minus_1", "min", "min_plus_1", "valid_mid", "max_minus_1", "max", "max_plus_1", "invalid_decimal", "invalid_non_numeric"] },
+        CpbMatrixRow { kind: "date", scenarios: ["valid_date", "range_boundaries_or_unknown", "date_order_start_le_end", "date_order_reversed_reject"] },
+        CpbMatrixRow { kind: "enum", scenarios: ["all_valid_options", "clear_or_required_empty", "default_value_check", "invalid_option"] },
+        CpbMatrixRow { kind: "switch", scenarios: ["toggle_on", "toggle_off", "toggle_repeat_idempotent", "toggle_refresh_persisted"] },
+        CpbMatrixRow { kind: "search", scenarios: ["search_hit", "search_miss_empty", "search_clear_restore"] },
+        CpbMatrixRow { kind: "filter", scenarios: ["filter_single_condition", "filter_multi_pairwise", "filter_reset_restore"] },
+        CpbMatrixRow { kind: "sort", scenarios: ["sort_asc", "sort_desc", "sort_tie_stability"] },
+        CpbMatrixRow { kind: "pagination", scenarios: ["page_first", "page_last", "page_size_switch", "page_out_of_range"] },
+        CpbMatrixRow { kind: "file", scenarios: ["valid_file_type", "invalid_file_type", "file_size_zero_and_known_max", "file_remove_selected"] },
+        CpbMatrixRow { kind: "state_transition", scenarios: ["valid_transitions", "forbidden_transitions", "repeat_operation_idempotent_or_reject"] },
+        CpbMatrixRow { kind: "permission", scenarios: ["role_visibility", "role_write_allow_or_403_readonly"] },
+    ]
+}
+
+fn cpb_matrix_lookup(kind_raw: str) -> Vec<CpbMatrixRow> {
+    let target = cpb_lower(cpb_clean_text(kind_raw))
+    let all = cpb_matrix_all()
+    if (target == "") { return all }
+    let out: Vec<CpbMatrixRow> = []
+    let i: u64 = 0
+    while (i < all.len()) {
+        if (all[i].kind == target) {
+            out.push(all[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+fn cpb_build_file_upload_playbook(file_inputs: Vec<CpbControl>, all_controls: Vec<CpbControl>) -> Option<CpbPlaybook> {
+    let merged: Vec<CpbControl> = []
+    let i: u64 = 0
+    while (i < file_inputs.len()) {
+        merged.push(file_inputs[i].clone())
+        i += 1
+    }
+    let buttons: Vec<CpbControl> = []
+    let j: u64 = 0
+    while (j < all_controls.len()) {
+        let c = all_controls[j].clone()
+        if (cpb_detect_kind(c.clone()) == "file") {
+            merged.push(c)
+        } else if (cpb_is_upload_blob(cpb_lower(cpb_control_blob(c.clone())))) {
+            buttons.push(c)
+        }
+        j += 1
+    }
+    if (merged.len() == 0 && buttons.len() == 0) {
+        return .None
+    }
+
+    let allow_multiple = merged.len() > 1
+    let has_known_max_size = false
+    let raw_accepts: Vec<str> = []
+    let descriptors: Vec<str> = []
+
+    let k: u64 = 0
+    while (k < merged.len()) {
+        let inp = merged[k].clone()
+        let accept = cpb_clean_text(inp.accept.clone())
+        if (accept != "" && accept != "*" && accept != "*/*") {
+            raw_accepts = cpb_push_unique_limited(raw_accepts, accept.clone(), 12)
+        }
+        if (inp.multiple) { allow_multiple = true }
+        if (inp.has_max_size) { has_known_max_size = true }
+        let sel = cpb_clean_text(inp.selector.clone())
+        if (sel == "") { sel = "input[type=\"file\"]" }
+        let acc_lbl = if (accept != "") { accept } else { "unknown" }
+        let mult_lbl = if (inp.multiple) { "true" } else { "false" }
+        descriptors = cpb_push_unique_limited(descriptors, "${sel}(accept=${acc_lbl}, multiple=${mult_lbl})", 12)
+        k += 1
+    }
+    let b_idx: u64 = 0
+    while (b_idx < buttons.len()) {
+        let b = buttons[b_idx].clone()
+        let blob = cpb_lower(cpb_control_blob(b.clone()))
+        if (cpb_has_any(blob, ["批量上传", "多文件", "multiple"])) {
+            allow_multiple = true
+        }
+        descriptors = cpb_push_unique_limited(descriptors, cpb_describe_control(b), 12)
+        b_idx += 1
+    }
+
+    let accept_summary = cpb_join_str(raw_accepts, ", ")
+    let has_spec_accept = accept_summary != ""
+    let size_hint = if (has_known_max_size) { "已知体积上限超限拦截" } else { "未知大小上限标记 unknown_bound（不编造固定 MB 上限）" }
+    let mult_text = if (allow_multiple) { "单/多文件" } else { "" }
+
+    let s1_name = if (has_spec_accept) {
+        "支持格式（${accept_summary}）${mult_text}正常上传预览"
+    } else {
+        "安全合成样本${mult_text}正常上传预览（格式约束未知）"
+    }
+    let s1_desc = if (has_spec_accept) {
+        let m_desc = if (allow_multiple) { "（含多选上传）" } else { "" }
+        "上传符合 accept=\"${accept_summary}\" 的合法文件${m_desc}，验证上传成功与预览回显"
+    } else {
+        "accept 未知时使用安全合成样本文件验证上传预览回显，并记录未知格式约束"
+    }
+    let s2_name = if (has_spec_accept) {
+        "不支持后缀（非 ${accept_summary}）拦截提示"
+    } else {
+        "不支持或高危文件后缀拦截提示"
+    }
+    let s2_desc = if (has_spec_accept) {
+        "上传不在 ${accept_summary} 白名单内的后缀文件，验证拦截并给出格式错误提示"
+    } else {
+        "上传不受支持或可执行高危后缀文件（如 .exe/.bat），验证拦截与错误提示"
+    }
+    let s3_name = if (allow_multiple) {
+        "0字节空文件、${size_hint}及多文件数量边界"
+    } else {
+        "0字节空文件及${size_hint}"
+    }
+    let s4_name = if (allow_multiple) { "移除已选附件及多附件混合提交" } else { "移除已选附件及重新选择提交" }
+
+    .Some(CpbPlaybook {
+        id: "file_upload_matrix",
+        category: "file_upload",
+        trigger_controls: descriptors,
+        required_scenarios: [
+            CpbScenarioSpec { id: "valid_file_upload", scenario_type: "正常", name: s1_name, description: s1_desc },
+            CpbScenarioSpec { id: "invalid_format_rejected", scenario_type: "无效", name: s2_name, description: s2_desc },
+            CpbScenarioSpec { id: "boundary_empty_or_oversize", scenario_type: "边界", name: s3_name, description: "上传 0 字节空文件验证拒绝；${size_hint}" },
+            CpbScenarioSpec { id: "remove_attachment", scenario_type: "正常", name: s4_name, description: "选择文件后移除已选附件，验证附件列表清空归零且不会残留旧文件" },
+        ],
+        anti_shallow_rule: "严禁仅写 1 条正向上传用例或编造未知的固定 MB 大小上限；必须覆盖合法上传、非法后缀拦截、0字节/已知大小边界及移除已选文件。",
+    })
+}
+
+fn cpb_build_form_validation_playbook(all_controls: Vec<CpbControl>) -> Option<CpbPlaybook> {
+    let fields: Vec<CpbControl> = []
+    let submits: Vec<CpbControl> = []
+    let i: u64 = 0
+    while (i < all_controls.len()) {
+        let c = all_controls[i].clone()
+        if (cpb_is_form_field_control(c.clone())) {
+            fields.push(c.clone())
+        }
+        if (cpb_is_form_submit_control(c.clone())) {
+            submits.push(c)
+        }
+        i += 1
+    }
+    if (fields.len() == 0 || submits.len() == 0) {
+        return .None
+    }
+    let triggers: Vec<str> = []
+    let j: u64 = 0
+    while (j < fields.len()) {
+        triggers = cpb_push_unique_limited(triggers, cpb_describe_control(fields[j].clone()), 12)
+        j += 1
+    }
+    let k: u64 = 0
+    while (k < submits.len()) {
+        triggers = cpb_push_unique_limited(triggers, cpb_describe_control(submits[k].clone()), 12)
+        k += 1
+    }
+    .Some(CpbPlaybook {
+        id: "form_input_validation",
+        category: "form_validation",
+        trigger_controls: triggers,
+        required_scenarios: [
+            CpbScenarioSpec {
+                id: "normal_submit_with_dynamic_var",
+                scenario_type: "正常",
+                name: "唯一字段使用 {{timestamp}}/{{random}} 动态变量正常提交（含枚举默认值/有效选项核对）",
+                description: "填写合法表单数据（文本框/数字框/日期/枚举有效项），唯一性字段使用 {{timestamp}} 或 {{random}} 防重名冲突，验证提交成功",
+            },
+            CpbScenarioSpec {
+                id: "required_empty_check",
+                scenario_type: "无效",
+                name: "必填项留空/清空或纯空格提交拦截（选填允许留空）",
+                description: "必填输入框/数字框/日期/下拉枚举留空或仅输入纯空格提交验证拒绝；选填项验证清空重置",
+            },
+            CpbScenarioSpec {
+                id: "boundary_or_format_check",
+                scenario_type: "边界",
+                name: "已知数值/长度/日期区间顺序边界或非法格式拦截",
+                description: "基于已知 min/max/minlength/maxlength/日期起止顺序覆盖边界内外与非法类型/格式拦截（未知边界标记 unknown_bound 不臆造）",
+            },
+        ],
+        anti_shallow_rule: "表单校验禁止只测静态正向提交或编造未知最大长度；必须覆盖正常值、空值/纯空格、已知边界（数值/长度/日期顺序）与格式异常。",
+    })
+}
+
+fn cpb_build_tabs_search_playbook(tabs_and_menus: Vec<CpbControl>, all_controls: Vec<CpbControl>) -> Option<CpbPlaybook> {
+    let tabs: Vec<CpbControl> = []
+    let i: u64 = 0
+    while (i < tabs_and_menus.len()) {
+        tabs.push(tabs_and_menus[i].clone())
+        i += 1
+    }
+    let searches: Vec<CpbControl> = []
+    let j: u64 = 0
+    while (j < all_controls.len()) {
+        let c = all_controls[j].clone()
+        if (cpb_is_tab_or_menu_control(c.clone())) {
+            tabs.push(c.clone())
+        }
+        let kind = cpb_detect_kind(c.clone())
+        let role = cpb_lower(cpb_clean_text(c.role.clone()))
+        if (kind == "search" || kind == "filter" || role == "searchbox" || cpb_is_search_ctrl_blob(cpb_lower(cpb_control_blob(c.clone())))) {
+            searches.push(c)
+        }
+        j += 1
+    }
+    if (tabs.len() == 0 && searches.len() == 0) {
+        return .None
+    }
+    let scenarios: Vec<CpbScenarioSpec> = []
+    if (tabs.len() > 0) {
+        scenarios.push(CpbScenarioSpec {
+            id: "tab_switch_effect",
+            scenario_type: "选项",
+            name: "切换各 Tab / 版本页签 / 更多菜单验证内容联动",
+            description: "依次切换页面各 Tab 页签、版本视图或展开更多操作菜单，验证列表/面板内容随激活态同步刷新",
+        })
+    }
+    if (searches.len() > 0) {
+        scenarios.push(CpbScenarioSpec {
+            id: "search_match_and_clear_restore",
+            scenario_type: "正常",
+            name: "搜索命中/未命中空结果提示、单/多条件 Pairwise 筛选及清空重置恢复全量列表",
+            description: "覆盖命中关键词、未命中空状态提示、单条件与多条件组合筛选，并验证清空/重置后完整原列表恢复",
+        })
+    }
+    let triggers: Vec<str> = []
+    let k: u64 = 0
+    while (k < tabs.len()) {
+        triggers = cpb_push_unique_limited(triggers, cpb_describe_control(tabs[k].clone()), 12)
+        k += 1
+    }
+    let m: u64 = 0
+    while (m < searches.len()) {
+        triggers = cpb_push_unique_limited(triggers, cpb_describe_control(searches[m].clone()), 12)
+        m += 1
+    }
+    .Some(CpbPlaybook {
+        id: "tabs_and_search_filter",
+        category: "navigation_and_filter",
+        trigger_controls: triggers,
+        required_scenarios: scenarios,
+        anti_shallow_rule: "检索与筛选必须覆盖命中、未命中空结果提示、多条件 Pairwise 组合及清空/重置恢复原列表闭环。",
+    })
+}
+
+fn cpb_build_toggle_switch_playbook(all_controls: Vec<CpbControl>) -> Option<CpbPlaybook> {
+    let triggers: Vec<str> = []
+    let count: u64 = 0
+    let i: u64 = 0
+    while (i < all_controls.len()) {
+        let c = all_controls[i].clone()
+        if (cpb_detect_kind(c.clone()) == "switch") {
+            count += 1
+            triggers = cpb_push_unique_limited(triggers, cpb_describe_control(c), 12)
+        }
+        i += 1
+    }
+    if (count == 0) { return .None }
+    .Some(CpbPlaybook {
+        id: "toggle_switch_persistence",
+        category: "toggle_state",
+        trigger_controls: triggers,
+        required_scenarios: [
+            CpbScenarioSpec {
+                id: "toggle_on_off_and_repeat",
+                scenario_type: "开启",
+                name: "开关开启、关闭及重复操作幂等/防抖校验",
+                description: "覆盖开启、关闭双向状态切换，并验证连续重复点击时的防抖/幂等表现",
+            },
+            CpbScenarioSpec {
+                id: "toggle_refresh_persisted",
+                scenario_type: "正常",
+                name: "开关状态刷新持久化（persisted）核验",
+                description: "切换开关后执行页面刷新，验证开关状态持久化保持不变（persisted）",
+            },
+        ],
+        anti_shallow_rule: "开关与勾选控件禁止只点一次不验持久化；必须覆盖开启、关闭、重复操作幂等与刷新持久化。",
+    })
+}
+
+fn cpb_build_sort_pagination_playbook(all_controls: Vec<CpbControl>) -> Option<CpbPlaybook> {
+    let has_sort = false
+    let has_page = false
+    let triggers: Vec<str> = []
+    let i: u64 = 0
+    while (i < all_controls.len()) {
+        let c = all_controls[i].clone()
+        let kind = cpb_detect_kind(c.clone())
+        if (kind == "sort") {
+            has_sort = true
+            triggers = cpb_push_unique_limited(triggers, cpb_describe_control(c), 12)
+        } else if (kind == "pagination") {
+            has_page = true
+            triggers = cpb_push_unique_limited(triggers, cpb_describe_control(c), 12)
+        }
+        i += 1
+    }
+    if (!has_sort && !has_page) { return .None }
+    let scenarios: Vec<CpbScenarioSpec> = []
+    if (has_sort) {
+        scenarios.push(CpbScenarioSpec {
+            id: "sort_asc_desc_and_stable",
+            scenario_type: "正常",
+            name: "升序、降序切换与相同值稳定排序核验",
+            description: "覆盖字段升序、降序排列及存在相同字段值时的相对顺序稳定性",
+        })
+    }
+    if (has_page) {
+        scenarios.push(CpbScenarioSpec {
+            id: "pagination_bounds_and_size",
+            scenario_type: "边界",
+            name: "分页首页、尾页、切换 pageSize 容量与越界页码拦截",
+            description: "覆盖首页/尾页按钮禁用边界、切换每页条数重新计算总页数及 0/超尾页越界页码处理",
+        })
+    }
+    .Some(CpbPlaybook {
+        id: "table_sort_and_pagination",
+        category: "list_mechanics",
+        trigger_controls: triggers,
+        required_scenarios: scenarios,
+        anti_shallow_rule: "列表排序与分页必须覆盖升序/降序/相同值稳定排序，以及首页/尾页/pageSize切换/越界页码边界。",
+    })
+}
+
+fn cpb_build_hover_lifecycle_playbook(
+    hover_revealed: Vec<CpbControl>,
+    hover_candidates: Vec<CpbControl>,
+    all_controls: Vec<CpbControl>,
+    has_state_graph: bool,
+) -> Option<CpbPlaybook> {
+    if (hover_revealed.len() == 0 && hover_candidates.len() == 0 && !has_state_graph) {
+        return .None
+    }
+    let triggers: Vec<str> = []
+    let i: u64 = 0
+    while (i < hover_revealed.len()) {
+        triggers = cpb_push_unique_limited(triggers, cpb_describe_control(hover_revealed[i].clone()), 12)
+        i += 1
+    }
+    let j: u64 = 0
+    while (j < hover_candidates.len()) {
+        triggers = cpb_push_unique_limited(triggers, cpb_describe_control(hover_candidates[j].clone()), 12)
+        j += 1
+    }
+    let k: u64 = 0
+    while (k < all_controls.len()) {
+        let c = all_controls[k].clone()
+        if (!c.disabled) {
+            let kind = cpb_detect_kind(c.clone())
+            if (kind == "state_transition" || cpb_is_lifecycle_blob(cpb_lower(cpb_lifecycle_blob(c.clone())))) {
+                triggers = cpb_push_unique_limited(triggers, cpb_describe_control(c), 12)
+            }
+        }
+        k += 1
+    }
+    if (has_state_graph) {
+        triggers = cpb_push_unique_limited(triggers, "state_graph", 12)
+    }
+    .Some(CpbPlaybook {
+        id: "hover_and_full_lifecycle",
+        category: "entity_lifecycle",
+        trigger_controls: triggers,
+        required_scenarios: [
+            CpbScenarioSpec {
+                id: "hover_action_trigger",
+                scenario_type: "正常",
+                name: "悬停卡片/行触发隐藏操作按钮",
+                description: "鼠标悬停列表卡片或表格行，触发并操作浮现的编辑/配置/发布/停用/更多等隐藏控件",
+            },
+            CpbScenarioSpec {
+                id: "downstream_config_and_publish",
+                scenario_type: "正常",
+                name: "合法状态流转：创建后穿透配置保存并完成发布/上架",
+                description: "覆盖完整合法状态转换路径，严禁仅停留在初始草稿态结案",
+            },
+            CpbScenarioSpec {
+                id: "state_toggle_cycle",
+                scenario_type: "开启",
+                name: "状态往返、禁止逆向流转拦截与重复操作幂等/防重提交",
+                description: "覆盖启用↔停用切换、禁止流转（如终态逆转/已发货取消拒绝）及重复提交幂等或拒绝校验",
+            },
+        ],
+        anti_shallow_rule: "状态流转必须覆盖合法转换、禁止转换拦截及重复操作（幂等或拒绝重复提交）闭环。",
+    })
+}
+
+fn cpb_build_role_permission_playbook(all_controls: Vec<CpbControl>, has_explicit_rules: bool, rule_names: Vec<str>) -> Option<CpbPlaybook> {
+    let triggers: Vec<str> = []
+    let count: u64 = 0
+    let i: u64 = 0
+    while (i < all_controls.len()) {
+        let c = all_controls[i].clone()
+        if (c.has_permission_rules) {
+            count += 1
+            triggers = cpb_push_unique_limited(triggers, cpb_describe_control(c), 12)
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while (j < rule_names.len()) {
+        triggers = cpb_push_unique_limited(triggers, rule_names[j].clone(), 12)
+        j += 1
+    }
+    if (count == 0 && !has_explicit_rules && rule_names.len() == 0) {
+        return .None
+    }
+    .Some(CpbPlaybook {
+        id: "role_permission_guard",
+        category: "permission",
+        trigger_controls: triggers,
+        required_scenarios: [
+            CpbScenarioSpec {
+                id: "role_visibility_and_write_guard",
+                scenario_type: "无权限",
+                name: "已知角色可见性与业务写操作允许/403只读拒绝核验",
+                description: "仅依据已知 permissions/roles 规则验证授权角色可写、只读角色可见但写被拒（403/只读）、无权限角色隐藏并拦截",
+            },
+        ],
+        anti_shallow_rule: "权限测试仅根据已知角色规则生成可见性与写操作 403/只读校验，无已知规则时绝不凭空编造角色。",
+    })
+}
+
+fn cpb_build_safe_delete_playbook(all_controls: Vec<CpbControl>) -> Option<CpbPlaybook> {
+    let triggers: Vec<str> = []
+    let count: u64 = 0
+    let i: u64 = 0
+    while (i < all_controls.len()) {
+        let c = all_controls[i].clone()
+        let blob = cpb_lower(cpb_control_blob(c.clone()))
+        if (cpb_is_delete_blob(blob)) {
+            count += 1
+            triggers = cpb_push_unique_limited(triggers, cpb_describe_control(c), 12)
+        }
+        i += 1
+    }
+    if (count == 0) { return .None }
+    .Some(CpbPlaybook {
+        id: "safe_delete_confirmation",
+        category: "data_safety",
+        trigger_controls: triggers,
+        required_scenarios: [
+            CpbScenarioSpec {
+                id: "delete_cancel_keeps_data",
+                scenario_type: "关闭",
+                name: "删除二次确认弹窗点击取消保留原数据",
+                description: "点击删除/移除触发确认弹窗后选择取消或关闭，核验目标记录仍保留在列表中未被删除",
+            },
+            CpbScenarioSpec {
+                id: "delete_dedicated_item_only",
+                scenario_type: "正常",
+                name: "仅删除专门新建的单条待删测试数据",
+                description: "确认删除仅针对专门为测删除而独立准备的单条测试记录，严禁在收尾批量回删主流程业务测试数据",
+            },
+        ],
+        anti_shallow_rule: "删除操作严禁直接删主流程业务资产或收尾批量清库；必须先测取消弹窗数据不变，再仅对独立新建的专用待删单条数据执行确认删除。",
+    })
+}
+
+fn cpb_append_playbook(out: Vec<CpbPlaybook>, maybe_pb: Option<CpbPlaybook>) -> Vec<CpbPlaybook> {
+    let res = out.clone()
+    match maybe_pb {
+        .Some(pb) => { res.push(pb.clone()) }
+        .None => {}
+    }
+    res
+}
+
+fn cpb_synthesize_playbooks(req: CpbEvalReq) -> Vec<CpbPlaybook> {
+    let file_inputs = cpb_filter_business_controls(req.file_inputs)
+    let tabs_and_menus = cpb_filter_business_controls(req.tabs_and_menus)
+    let hover_revealed = cpb_filter_business_controls(req.hover_revealed)
+    let hover_candidates = cpb_filter_business_controls(req.hover_candidates)
+    let base_controls = cpb_filter_business_controls(req.controls)
+
+    let all_controls: Vec<CpbControl> = []
+    let i: u64 = 0
+    while (i < base_controls.len()) { all_controls.push(base_controls[i].clone()); i += 1 }
+    let j: u64 = 0
+    while (j < hover_revealed.len()) { all_controls.push(hover_revealed[j].clone()); j += 1 }
+    let k: u64 = 0
+    while (k < hover_candidates.len()) { all_controls.push(hover_candidates[k].clone()); k += 1 }
+    let m: u64 = 0
+    while (m < tabs_and_menus.len()) { all_controls.push(tabs_and_menus[m].clone()); m += 1 }
+
+    let out: Vec<CpbPlaybook> = []
+    out = cpb_append_playbook(out, cpb_build_file_upload_playbook(file_inputs, all_controls.clone()))
+    out = cpb_append_playbook(out, cpb_build_form_validation_playbook(all_controls.clone()))
+    out = cpb_append_playbook(out, cpb_build_tabs_search_playbook(tabs_and_menus, all_controls.clone()))
+    out = cpb_append_playbook(out, cpb_build_toggle_switch_playbook(all_controls.clone()))
+    out = cpb_append_playbook(out, cpb_build_sort_pagination_playbook(all_controls.clone()))
+    out = cpb_append_playbook(out, cpb_build_hover_lifecycle_playbook(hover_revealed, hover_candidates, all_controls.clone(), req.has_state_graph))
+    out = cpb_append_playbook(out, cpb_build_role_permission_playbook(all_controls.clone(), req.has_permission_rules, req.permission_rule_names))
+    out = cpb_append_playbook(out, cpb_build_safe_delete_playbook(all_controls))
+    out
+}
+
+fn cpb_is_blanket_or_login_oos(target_lower: str) -> bool {
+    target_lower == "*" || target_lower == "all" || target_lower == "全部" || target_lower == "所有"
+        || target_lower == "全部功能" || target_lower == "所有功能" || target_lower == "全部用例"
+        || target_lower == "none" || target_lower == "n/a"
+        || target_lower == "登录" || target_lower == "账号登录" || target_lower == "用户登录"
+        || target_lower == "login" || target_lower == "sign in" || target_lower == "signin"
+}
+
+fn cpb_extract_valid_oos(raw: Vec<CpbOutOfScope>) -> Vec<CpbOutOfScope> {
+    let out: Vec<CpbOutOfScope> = []
+    let i: u64 = 0
+    while (i < raw.len()) {
+        let target = cpb_lower(cpb_clean_text(raw[i].target.clone()))
+        if (target != "" && !cpb_is_blanket_or_login_oos(target.clone())) {
+            let reason = cpb_clean_text(raw[i].reason.clone())
+            if (reason == "") { reason = "explicit" }
+            out.push(CpbOutOfScope { target: target, reason: reason })
+        }
+        i += 1
+    }
+    out
+}
+
+fn cpb_matches_single_oos(target: str, tok: str) -> bool {
+    if (tok == target) { return true }
+    let t_chars = cpb_utf8_char_count(target.clone())
+    let k_chars = cpb_utf8_char_count(tok.clone())
+    t_chars >= 2 && k_chars >= 2 && (cpb_has_sub(tok.clone(), target.clone()) || cpb_has_sub(target, tok))
+}
+
+fn cpb_is_exempt_by_oos(oos: Vec<CpbOutOfScope>, tokens: Vec<str>) -> bool {
+    if (oos.len() == 0) { return false }
+    let i: u64 = 0
+    while (i < oos.len()) {
+        let tgt = oos[i].target.clone()
+        let j: u64 = 0
+        while (j < tokens.len()) {
+            let tok = cpb_lower(cpb_clean_text(tokens[j].clone()))
+            if (tok != "" && cpb_matches_single_oos(tgt.clone(), tok)) {
+                return true
+            }
+            j += 1
+        }
+        i += 1
+    }
+    false
+}
+
+fn cpb_playbook_oos_aliases(pb_id: str) -> Vec<str> {
+    if (pb_id == "file_upload_matrix") { return ["file_upload_matrix", "file_upload", "文件上传", "附件上传", "上传文件", "上传组件"] }
+    if (pb_id == "form_input_validation") { return ["form_input_validation", "form_validation", "表单校验", "表单输入校验", "输入校验"] }
+    if (pb_id == "tabs_and_search_filter") { return ["tabs_and_search_filter", "navigation_and_filter", "tab切换与搜索", "页签与搜索过滤"] }
+    if (pb_id == "toggle_switch_persistence") { return ["toggle_switch_persistence", "toggle_switch", "开关切换", "勾选持久化"] }
+    if (pb_id == "table_sort_and_pagination") { return ["table_sort_and_pagination", "sort_and_pagination", "排序与分页", "表格排序分页"] }
+    if (pb_id == "hover_and_full_lifecycle") { return ["hover_and_full_lifecycle", "entity_lifecycle", "悬停与全生命周期", "全生命周期闭环"] }
+    if (pb_id == "role_permission_guard") { return ["role_permission_guard", "permission", "角色权限", "权限控制"] }
+    if (pb_id == "safe_delete_confirmation") { return ["safe_delete_confirmation", "data_safety", "删除二次确认", "安全删除"] }
+    []
+}
+
+fn cpb_scenario_oos_aliases(sc_id: str) -> Vec<str> {
+    if (sc_id == "valid_file_upload") { return ["valid_file_upload", "正常上传", "支持格式上传"] }
+    if (sc_id == "invalid_format_rejected") { return ["invalid_format_rejected", "不支持后缀", "非法格式上传", "文件格式拦截"] }
+    if (sc_id == "boundary_empty_or_oversize") { return ["boundary_empty_or_oversize", "空文件上传", "0字节文件", "文件体积超限", "上传数量超限"] }
+    if (sc_id == "remove_attachment") { return ["remove_attachment", "移除附件", "删除附件"] }
+    if (sc_id == "normal_submit_with_dynamic_var") { return ["normal_submit_with_dynamic_var", "动态变量提交", "唯一字段动态变量"] }
+    if (sc_id == "required_empty_check") { return ["required_empty_check", "必填留空", "必填项校验", "纯空格校验"] }
+    if (sc_id == "boundary_or_format_check") { return ["boundary_or_format_check", "长度边界校验", "超长字符校验", "格式非法校验"] }
+    if (sc_id == "tab_switch_effect") { return ["tab_switch_effect", "tab切换", "页签切换", "版本tab"] }
+    if (sc_id == "search_match_and_clear_restore") { return ["search_match_and_clear_restore", "搜索过滤", "搜索与清空恢复", "搜索框", "未命中空结果"] }
+    if (sc_id == "toggle_on_off_and_repeat") { return ["toggle_on_off_and_repeat", "开关开启关闭", "重复切换幂等"] }
+    if (sc_id == "toggle_refresh_persisted") { return ["toggle_refresh_persisted", "刷新持久化", "开关持久化"] }
+    if (sc_id == "sort_asc_desc_and_stable") { return ["sort_asc_desc_and_stable", "升序降序排序", "相同值稳定排序"] }
+    if (sc_id == "pagination_bounds_and_size") { return ["pagination_bounds_and_size", "首页尾页分页", "切换每页条数", "越界页码"] }
+    if (sc_id == "hover_action_trigger") { return ["hover_action_trigger", "悬停操作", "卡片悬停", "悬浮隐藏按钮", "hover操作"] }
+    if (sc_id == "downstream_config_and_publish") { return ["downstream_config_and_publish", "下游配置与发布", "配置并发布", "发布上架"] }
+    if (sc_id == "state_toggle_cycle") { return ["state_toggle_cycle", "状态往返", "启用停用切换", "上下架切换", "停用", "下架"] }
+    if (sc_id == "role_visibility_and_write_guard") { return ["role_visibility_and_write_guard", "角色可见性", "越权403拦截", "只读权限拦截"] }
+    if (sc_id == "delete_cancel_keeps_data") { return ["delete_cancel_keeps_data", "取消删除", "删除取消保留数据"] }
+    if (sc_id == "delete_dedicated_item_only") { return ["delete_dedicated_item_only", "确认删除专用数据", "单条测试数据删除"] }
+    []
+}
+
+fn cpb_case_own_text(c: CpbCaseInput) -> str {
+    if (c.own_text != "") { return cpb_lower(cpb_clean_text(c.own_text)) }
+    cpb_lower(cpb_clean_text("${c.id} ${c.module} ${c.title} ${c.case_type}"))
+}
+
+fn cpb_case_full_text(c: CpbCaseInput) -> str {
+    if (c.full_text != "") { return cpb_lower(cpb_clean_text(c.full_text)) }
+    cpb_case_own_text(c)
+}
+
+fn cpb_is_upload_case_text(ft: str) -> bool {
+    cpb_has_any(ft, [
+        "上传", "附件", "选择文件", "导入文件", "文件格式", "文件后缀", "扩展名", "0字节", "0 字节", "零字节", "空文件",
+        "体积超限", "大小超限", "超大文件", "数量超限", "移除附件", "删除附件", "移除已选",
+        "upload", "file input", "attachment",
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".csv", ".txt", ".zip", ".exe", ".bat", ".sh",
+    ])
+}
+
+fn cpb_is_positive_upload_case(c: CpbCaseInput) -> bool {
+    let ft = cpb_case_full_text(c.clone())
+    if (cpb_has_sub(ft.clone(), "valid_file_upload")) { return true }
+    let has_pos = cpb_has_any(ft, ["valid_file_upload", "正常上传", "成功上传", "上传成功", "预览", "附件回显", "文件列表显示", "合法文件", "支持格式", "有效文件", "安全合成样本", "upload success", "preview"])
+    if (!has_pos) {
+        let i: u64 = 0
+        while (i < c.scenario_types.len()) {
+            let t = cpb_lower(c.scenario_types[i].clone())
+            if (t == "正常" || t == "成功" || t == "normal" || t == "success") {
+                has_pos = true
+            }
+            i += 1
+        }
+    }
+    let own = cpb_case_own_text(c)
+    let only_neg = cpb_has_any(own.clone(), ["不支持", "非法", "超限", "过大", "0字节", "0 字节", "空文件", "拦截", "拒绝", "失败", "报错"])
+        && !cpb_has_any(own, ["预览", "上传成功", "正常上传", "成功上传", "混合提交"])
+    has_pos && !only_neg
+}
+
+fn cpb_match_upload_scenario(sc_id: str, cases: Vec<CpbCaseInput>) -> bool {
+    let i: u64 = 0
+    while (i < cases.len()) {
+        let c = cases[i].clone()
+        let ft = cpb_case_full_text(c.clone())
+        if (cpb_is_upload_case_text(ft.clone())) {
+            if (sc_id == "valid_file_upload" && cpb_is_positive_upload_case(c)) { return true }
+            if (sc_id == "invalid_format_rejected" && cpb_has_any(ft.clone(), ["invalid_format_rejected", "不支持", "非法格式", "非法后缀", "错误格式", "错误后缀", "非允许", "非白名单", "后缀拦截", "格式拦截", "invalid format", "invalid file type", "invalid extension", "unsupported format", "unsupported extension", ".exe", ".bat", ".sh", ".cmd", ".dll"])) { return true }
+            if (sc_id == "boundary_empty_or_oversize" && cpb_has_any(ft.clone(), ["boundary_empty_or_oversize", "0字节", "0 字节", "零字节", "空文件", "体积超限", "大小超限", "文件过大", "超大文件", "数量超限", "超出数量", "最多上传", "批量上限", "empty file", "0-byte", "0_byte", "0 byte", "oversize", "too large", "size limit", "count limit", "max files"])) { return true }
+            if (sc_id == "remove_attachment" && cpb_has_any(ft, ["remove_attachment", "移除附件", "删除附件", "取消附件", "清空附件", "移除已选", "删除已选", "清空已选", "混合提交", "重新选择文件", "替换已选文件", "remove attachment", "remove selected file", "delete attachment"])) { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+fn cpb_match_form_scenario(sc_id: str, cases: Vec<CpbCaseInput>) -> bool {
+    let i: u64 = 0
+    while (i < cases.len()) {
+        let ft = cpb_case_full_text(cases[i].clone())
+        if (sc_id == "normal_submit_with_dynamic_var") {
+            let has_dyn = cpb_has_any(ft.clone(), ["{{timestamp}}", "{{random}}", "{{rand}}", "{{uuid}}", "{{now}}", "{{unique}}", "{{seq}}", "$${timestamp}", "$${random}", "normal_submit_with_dynamic_var", "动态变量", "时间戳后缀", "随机后缀"])
+            let has_act = cpb_has_any(ft, ["提交", "保存", "确定", "确认", "创建", "新建", "新增", "修改", "更新", "输入", "填写", "submit", "save", "create", "fill"])
+            if (has_dyn && has_act) { return true }
+        } else if (sc_id == "required_empty_check") {
+            if (cpb_has_any(ft, ["required_empty_check", "必填留空", "必填为空", "必填未填", "必填不填", "留空提交", "为空提交", "纯空格", "全空格", "空白字符", "required empty", "empty required", "whitespace only", "blank field"])) { return true }
+        } else if (sc_id == "boundary_or_format_check") {
+            if (cpb_has_any(ft, ["boundary_or_format_check", "超长", "最大长度", "字符上限", "长度限制", "字数超限", "边界长度", "边界", "日期顺序", "开始日期", "特殊字符", "非法字符", "格式非法", "格式错误", "格式不正确", "格式不合法", "格式校验", "邮箱格式", "手机格式", "手机号格式", "正则校验", "max length", "maxlength", "too long", "invalid format", "special character"])) { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+fn cpb_match_tabs_search_scenario(sc_id: str, cases: Vec<CpbCaseInput>) -> bool {
+    if (sc_id == "tab_switch_effect") {
+        let i: u64 = 0
+        while (i < cases.len()) {
+            let ft = cpb_case_full_text(cases[i].clone())
+            if (cpb_has_any(ft, ["tab_switch_effect", "切换tab", "切换标签", "切换页签", "切换版本", "切换视图", "tab切换", "页签切换", "标签页", "更多菜单", "操作菜单", "switch tab", "tab switch"])) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if (sc_id == "search_match_and_clear_restore") {
+        let has_search = false
+        let has_clear = false
+        let i: u64 = 0
+        while (i < cases.len()) {
+            let c = cases[i].clone()
+            let ft = cpb_case_full_text(c.clone())
+            let own = cpb_case_own_text(c)
+            let s_ft = cpb_has_any(ft.clone(), ["search_match_and_clear_restore", "搜索", "查询", "检索", "筛选", "过滤", "关键词", "search", "filter"])
+            let r_ft = cpb_has_any(ft, ["search_match_and_clear_restore", "清空", "清除", "重置", "恢复", "还原", "删除关键词", "clear", "reset", "restore"])
+            if (s_ft && r_ft) { return true }
+            if (cpb_has_any(own.clone(), ["search_match_and_clear_restore", "搜索", "查询", "检索", "筛选", "过滤", "关键词", "search", "filter"])) { has_search = true }
+            if (s_ft && cpb_has_any(own, ["search_match_and_clear_restore", "清空", "清除", "重置", "恢复", "还原", "删除关键词", "clear", "reset", "restore"])) { has_clear = true }
+            i += 1
+        }
+        return has_search && has_clear
+    }
+    false
+}
+
+fn cpb_match_hover_lifecycle_scenario(sc_id: str, cases: Vec<CpbCaseInput>, oos: Vec<CpbOutOfScope>) -> bool {
+    if (sc_id == "hover_action_trigger") {
+        let i: u64 = 0
+        while (i < cases.len()) {
+            if (cpb_has_any(cpb_case_full_text(cases[i].clone()), ["hover_action_trigger", "悬停", "悬浮", "鼠标移入", "鼠标移到", "鼠标移上", "移入卡片", "移入行", "隐藏操作", "浮现按钮", "悬浮菜单", "hover", "mouseover"])) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if (sc_id == "downstream_config_and_publish") {
+        let has_config = cpb_is_exempt_by_oos(oos, ["配置页", "下游配置"])
+        let has_publish = false
+        let i: u64 = 0
+        while (i < cases.len()) {
+            let ft = cpb_case_full_text(cases[i].clone())
+            if (cpb_has_sub(ft.clone(), "downstream_config_and_publish")) { return true }
+            if (cpb_has_any(ft.clone(), ["配置", "编排", "提示词", "参数设置", "保存设置", "保存配置", "详情设置", "工作流配置", "configure", "config page", "save config"])) { has_config = true }
+            if (cpb_has_any(ft, ["发布", "上架", "上线", "正式启用", "publish", "put on shelf", "go live"])) { has_publish = true }
+            i += 1
+        }
+        return has_config && has_publish
+    }
+    if (sc_id == "state_toggle_cycle") {
+        let has_on = false
+        let has_off = false
+        let i: u64 = 0
+        while (i < cases.len()) {
+            let ft = cpb_case_full_text(cases[i].clone())
+            if (cpb_has_sub(ft.clone(), "state_toggle_cycle")) { return true }
+            if (cpb_has_any(ft.clone(), ["发布", "上架", "启用", "激活", "上线", "重新上架", "重新启用", "publish", "enable", "activate"])) { has_on = true }
+            if (cpb_has_any(ft, ["停用", "下架", "禁用", "归档", "下线", "撤回", "unpublish", "disable", "deactivate"])) { has_off = true }
+            i += 1
+        }
+        return has_on && has_off
+    }
+    false
+}
+
+fn cpb_has_bad_delete_cleanup(cases: Vec<CpbCaseInput>) -> bool {
+    let i: u64 = 0
+    while (i < cases.len()) {
+        let ft = cpb_case_full_text(cases[i].clone())
+        if (cpb_has_any(ft, ["批量删除全部", "回删主流程", "删除主流程", "清理主流程", "删除刚发布的", "收尾回删", "收尾批量删除", "收尾删除全部", "收尾清空"])) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn cpb_match_safe_delete_scenario(sc_id: str, cases: Vec<CpbCaseInput>) -> bool {
+    if (sc_id == "delete_dedicated_item_only" && cpb_has_bad_delete_cleanup(cases.clone())) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < cases.len()) {
+        let c = cases[i].clone()
+        let ft = cpb_case_full_text(c.clone())
+        let own = cpb_case_own_text(c)
+        let is_del = cpb_has_any(ft.clone(), ["删除", "移除", "销毁", "作废", "delete", "remove"]) && !cpb_is_attachment_remove_only(own.clone())
+        if (is_del) {
+            if (sc_id == "delete_cancel_keeps_data" && cpb_has_any(ft.clone(), ["delete_cancel_keeps_data", "取消删除", "放弃删除", "关闭弹窗保留", "点取消保留", "取消保留", "cancel delete", "delete cancel"])) {
+                return true
+            }
+            if (sc_id == "delete_dedicated_item_only" && (
+                cpb_has_any(ft, ["delete_dedicated_item_only", "专用删除", "专门删除", "待删数据", "独立新建", "单独新建", "单条测试"])
+                || cpb_has_any(own, ["确认删除", "确定删除", "删除成功", "列表移除", "记录消失", "confirm delete"])
+            )) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn cpb_is_scenario_covered(pb_id: str, sc_id: str, cases: Vec<CpbCaseInput>, oos: Vec<CpbOutOfScope>) -> bool {
+    if (pb_id == "file_upload_matrix") { return cpb_match_upload_scenario(sc_id, cases) }
+    if (pb_id == "form_input_validation") { return cpb_match_form_scenario(sc_id, cases) }
+    if (pb_id == "tabs_and_search_filter") { return cpb_match_tabs_search_scenario(sc_id, cases) }
+    if (pb_id == "hover_and_full_lifecycle") { return cpb_match_hover_lifecycle_scenario(sc_id, cases, oos) }
+    if (pb_id == "safe_delete_confirmation") { return cpb_match_safe_delete_scenario(sc_id, cases) }
+
+    let i: u64 = 0
+    while (i < cases.len()) {
+        let ft = cpb_case_full_text(cases[i].clone())
+        if (pb_id == "toggle_switch_persistence") {
+            if (sc_id == "toggle_refresh_persisted") {
+                if (cpb_has_any(ft, ["toggle_refresh_persisted", "persisted", "持久化", "刷新保持", "刷新一致", "刷新不变", "reload persist"])) { return true }
+            } else {
+                if (cpb_has_any(ft, ["toggle_on_off_and_repeat", "开启", "关闭", "勾选", "取消勾选", "重复点击", "防抖", "幂等", "switch", "toggle", "idempotent"])) { return true }
+            }
+        } else if (pb_id == "table_sort_and_pagination") {
+            if (sc_id == "sort_asc_desc_and_stable") {
+                if (cpb_has_any(ft, ["sort_asc_desc_and_stable", "升序", "降序", "稳定排序", "asc", "desc", "stable sort"])) { return true }
+            } else {
+                if (cpb_has_any(ft, ["pagination_bounds_and_size", "首页", "尾页", "每页条数", "pagesize", "越界页码", "page_size", "out_of_range"])) { return true }
+            }
+        } else if (pb_id == "role_permission_guard") {
+            if (cpb_has_any(ft, ["role_visibility_and_write_guard", "403", "只读", "无权限", "越权", "角色可见", "forbidden", "readonly"])) { return true }
+        } else {
+            if (cpb_has_sub(ft, cpb_lower(sc_id.clone()))) { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+fn cpb_is_playbook_exempt(pb: CpbPlaybook, oos: Vec<CpbOutOfScope>) -> bool {
+    let tokens: Vec<str> = [pb.id.clone(), pb.category.clone()]
+    let aliases = cpb_playbook_oos_aliases(pb.id.clone())
+    let i: u64 = 0
+    while (i < aliases.len()) {
+        tokens.push(aliases[i].clone())
+        i += 1
+    }
+    if (cpb_is_exempt_by_oos(oos.clone(), tokens)) { return true }
+    if (pb.trigger_controls.len() == 0) { return false }
+    let j: u64 = 0
+    while (j < pb.trigger_controls.len()) {
+        if (!cpb_is_exempt_by_oos(oos.clone(), [pb.trigger_controls[j].clone()])) {
+            return false
+        }
+        j += 1
+    }
+    true
+}
+
+fn cpb_evaluate_coverage(playbooks: Vec<CpbPlaybook>, cases: Vec<CpbCaseInput>, raw_oos: Vec<CpbOutOfScope>) -> (bool, i64, i64, Vec<CpbGap>, Vec<str>) {
+    if (playbooks.len() == 0) {
+        return (true, 0, 0, [], [])
+    }
+    let oos = cpb_extract_valid_oos(raw_oos)
+    let gaps: Vec<CpbGap> = []
+    let warnings: Vec<str> = []
+    let satisfied: i64 = 0
+
+    let i: u64 = 0
+    while (i < playbooks.len()) {
+        let pb = playbooks[i].clone()
+        if (cpb_is_playbook_exempt(pb.clone(), oos.clone())) {
+            satisfied += 1
+            i += 1
+            continue
+        }
+        let missing_ids: Vec<str> = []
+        let missing_labels: Vec<str> = []
+        let missing_join: Vec<str> = []
+        let exempted_sc_count: u64 = 0
+
+        let j: u64 = 0
+        while (j < pb.required_scenarios.len()) {
+            let sc = pb.required_scenarios[j].clone()
+            let sc_tokens: Vec<str> = [sc.id.clone(), sc.name.clone()]
+            let sc_aliases = cpb_scenario_oos_aliases(sc.id.clone())
+            let a: u64 = 0
+            while (a < sc_aliases.len()) {
+                sc_tokens.push(sc_aliases[a].clone())
+                a += 1
+            }
+            if (cpb_is_exempt_by_oos(oos.clone(), sc_tokens)) {
+                exempted_sc_count += 1
+            } else if (!cpb_is_scenario_covered(pb.id.clone(), sc.id.clone(), cases.clone(), oos.clone())) {
+                missing_ids.push(sc.id.clone())
+                missing_labels.push("${sc.id}(${sc.name})")
+                missing_join.push("${sc.id}（${sc.name}）")
+            }
+            j += 1
+        }
+
+        let missing_text = cpb_join_str(missing_join, "、")
+        let warning = ""
+        if (pb.id == "file_upload_matrix") {
+            let upload_case_count: u64 = 0
+            let u: u64 = 0
+            while (u < cases.len()) {
+                if (cpb_is_upload_case_text(cpb_case_full_text(cases[u].clone()))) {
+                    upload_case_count += 1
+                }
+                u += 1
+            }
+            if (upload_case_count + exempted_sc_count < 3) {
+                let detail = if (missing_text != "") {
+                    "；缺失上传边界维度：${missing_text}"
+                } else {
+                    "；请将正常上传、非法后缀拦截、0字节/超限边界、移除附件拆分为至少 3 条独立用例"
+                }
+                warning = "必测套路 [file_upload_matrix] 浅层漏测告警：当前上传相关用例仅 ${std.text.show(upload_case_count)} 条（要求 >= 3 条独立多维用例且未声明 out_of_scope）${detail}"
+            } else if (missing_ids.len() > 0) {
+                warning = "必测套路 [file_upload_matrix] 维度未覆盖：缺失 ${missing_text}"
+            }
+        } else if (pb.id == "hover_and_full_lifecycle" && missing_ids.len() > 0) {
+            let touched_draft = false
+            let has_cfg = false
+            let has_pub = false
+            let has_off = false
+            let h: u64 = 0
+            while (h < cases.len()) {
+                let ft = cpb_case_full_text(cases[h].clone())
+                if (cpb_has_any(ft.clone(), ["创建", "新建", "新增", "草稿", "draft", "create"])) { touched_draft = true }
+                if (cpb_has_any(ft.clone(), ["配置", "编排", "提示词", "参数设置", "保存设置", "保存配置", "详情设置", "工作流配置", "configure", "config page", "save config"])) { has_cfg = true }
+                if (cpb_has_any(ft.clone(), ["发布", "上架", "上线", "正式启用", "publish", "put on shelf", "go live"])) { has_pub = true }
+                if (cpb_has_any(ft, ["停用", "下架", "禁用", "归档", "下线", "撤回", "unpublish", "disable", "deactivate"])) { has_off = true }
+                h += 1
+            }
+            if (touched_draft && !(has_cfg && has_pub && has_off)) {
+                warning = "必测套路 [hover_and_full_lifecycle] 浅层结案告警：检测到用例仅停留在“创建/草稿”阶段，未完整穿透“配置保存 → 发布/上架 → 悬停触发 → 停用/下架往返”闭环；缺失维度：${missing_text}"
+            } else {
+                warning = "必测套路 [hover_and_full_lifecycle] 生命周期或悬停维度未覆盖：缺失 ${missing_text}"
+            }
+        } else if (pb.id == "safe_delete_confirmation" && cpb_has_bad_delete_cleanup(cases.clone())) {
+            let tail = if (missing_text != "") { "（未满足维度：${missing_text}）" } else { "" }
+            warning = "必测套路 [safe_delete_confirmation] 数据安全违规告警：检测到收尾批量删除或回删主流程测试数据；仅允许删除独立准备的单条专用测试数据${tail}"
+        } else if (missing_ids.len() > 0) {
+            warning = "必测套路 [${pb.id}] 存在漏测维度：缺失 ${missing_text}"
+        }
+
+        if (warning != "") {
+            warnings.push(warning.clone())
+            gaps.push(CpbGap {
+                playbook_id: pb.id.clone(),
+                category: pb.category.clone(),
+                missing_scenarios: missing_ids,
+                missing_labels: missing_labels,
+                reason: warning,
+            })
+        } else {
+            satisfied += 1
+        }
+        i += 1
+    }
+
+    (warnings.len() == 0, playbooks.len().to_i64(), satisfied, gaps, warnings)
+}
+
+fn cpb_is_crud_write_action(action_lower: str) -> bool {
+    action_lower == "fill" || action_lower == "type" || action_lower == "select" || action_lower == "check" || action_lower == "uncheck" || action_lower == "upload"
+}
+
+fn cpb_is_crud_click_action(action_lower: str) -> bool {
+    action_lower == "click" || action_lower == "dblclick"
+}
+
+fn cpb_is_crud_cancel_label(lbl_lower: str) -> bool {
+    cpb_has_any(lbl_lower, ["取消", "关闭", "返回", "放弃", "cancel", "close", "dismiss", "back"])
+}
+
+fn cpb_is_crud_submit_label(lbl_lower: str) -> bool {
+    if (cpb_is_crud_cancel_label(lbl_lower.clone()) || cpb_is_delete_blob(lbl_lower.clone())) {
+        return false
+    }
+    cpb_has_any(lbl_lower, ["保存", "更新", "修改", "确定", "确认", "提交", "完成", "应用", "创建", "新建", "新增", "添加", "save", "update", "submit", "apply", "confirm", "create"])
+        || lbl_lower == "ok"
+}
+
+fn cpb_is_crud_create_label(lbl_lower: str) -> bool {
+    if (cpb_is_delete_blob(lbl_lower.clone())) { return false }
+    cpb_has_any(lbl_lower, ["新增", "新建", "创建", "添加", "create", "add", "new"])
+}
+
+fn cpb_is_crud_read_label(lbl_lower: str) -> bool {
+    cpb_has_any(lbl_lower, ["搜索", "查询", "检索", "筛选", "过滤", "关键词", "详情", "查看", "search", "filter", "query", "keyword", "detail", "view"])
+}
+
+fn cpb_crud_profile(actions: Vec<CpbActionStep>, extra_assertions: Vec<CpbActionStep>, title: str) -> (Vec<str>, bool) {
+    let assertion_count: u64 = extra_assertions.len()
+    let negative = false
+    let i: u64 = 0
+    while (i < actions.len()) {
+        if (actions[i].has_assertion) {
+            assertion_count += 1
+            if (cpb_lower(actions[i].assertion.clone()) != "not_contains") {
+                let exp = cpb_lower(cpb_clean_text(actions[i].expected.clone()))
+                if (cpb_has_any(exp, ["已存在", "不能为空", "必填", "请输入", "请选择", "失败", "错误", "非法", "不合法", "无效", "超出", "超过", "重复", "不允许", "error", "invalid", "required", "already exists", "fail"])) {
+                    negative = true
+                }
+            }
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while (j < extra_assertions.len()) {
+        if (cpb_lower(extra_assertions[j].assertion.clone()) != "not_contains") {
+            let exp = cpb_lower(cpb_clean_text(extra_assertions[j].expected.clone()))
+            if (cpb_has_any(exp, ["已存在", "不能为空", "必填", "请输入", "请选择", "失败", "错误", "非法", "不合法", "无效", "超出", "超过", "重复", "不允许", "error", "invalid", "required", "already exists", "fail"])) {
+                negative = true
+            }
+        }
+        j += 1
+    }
+
+    let is_auth = false
+    let k: u64 = 0
+    while (k < actions.len()) {
+        let act = cpb_lower(cpb_clean_text(actions[k].action.clone()))
+        let lbl = cpb_lower(cpb_clean_text(actions[k].label.clone()))
+        if (act == "captcha") { is_auth = true }
+        if (cpb_is_crud_write_action(act) && cpb_has_any(lbl, ["登录", "注册", "密码", "验证码", "login", "sign in", "sign up", "password", "captcha"])) {
+            is_auth = true
+        }
+        k += 1
+    }
+
+    if (assertion_count == 0 || negative || is_auth) {
+        return ([], negative)
+    }
+
+    let has_create = false
+    let has_read = false
+    let has_update = false
+    let has_delete = false
+    let clicks: u64 = 0
+    let writes: u64 = 0
+
+    // Delete ops
+    let d: u64 = 0
+    while (d < actions.len()) {
+        let act = cpb_lower(cpb_clean_text(actions[d].action.clone()))
+        let lbl = cpb_lower(cpb_clean_text(actions[d].label.clone()))
+        if (cpb_is_crud_click_action(act.clone())) { clicks += 1 }
+        if (cpb_is_crud_write_action(act.clone())) { writes += 1 }
+        if (cpb_is_crud_click_action(act) && cpb_is_delete_blob(lbl)) {
+            let cancelled = false
+            let nx = d + 1
+            while (nx < actions.len()) {
+                let nact = cpb_lower(cpb_clean_text(actions[nx].action.clone()))
+                if (cpb_is_crud_click_action(nact.clone()) || nact == "dialog") {
+                    if (nact == "dialog") {
+                        cancelled = cpb_lower(actions[nx].response.clone()) == "dismiss"
+                    } else {
+                        cancelled = cpb_is_crud_cancel_label(cpb_lower(cpb_clean_text(actions[nx].label.clone())))
+                    }
+                    break
+                }
+                nx += 1
+            }
+            if (!cancelled) { has_delete = true }
+        }
+        d += 1
+    }
+
+    // Write & read ops
+    let block_start: u64 = 0
+    let has_first_write = false
+    let first_write: u64 = 0
+    let w: u64 = 0
+    while (w < actions.len()) {
+        let act = cpb_lower(cpb_clean_text(actions[w].action.clone()))
+        let lbl = cpb_lower(cpb_clean_text(actions[w].label.clone()))
+        if (cpb_is_crud_write_action(act.clone())) {
+            if (cpb_is_search_ctrl_blob(lbl)) {
+                has_read = true
+            } else if (!has_first_write) {
+                has_first_write = true
+                first_write = w
+            }
+        } else if (has_first_write && cpb_is_crud_click_action(act.clone()) && cpb_is_crud_submit_label(lbl.clone())) {
+            let entered_create = cpb_is_crud_create_label(lbl)
+            let b = block_start
+            while (b < first_write && !entered_create) {
+                let bact = cpb_lower(cpb_clean_text(actions[b].action.clone()))
+                let blbl = cpb_lower(cpb_clean_text(actions[b].label.clone()))
+                if (cpb_is_crud_click_action(bact) && cpb_is_crud_create_label(blbl)) {
+                    entered_create = true
+                }
+                b += 1
+            }
+            if (entered_create) { has_create = true } else { has_update = true }
+            block_start = w + 1
+            has_first_write = false
+        }
+        if (cpb_is_crud_click_action(act) && cpb_is_crud_read_label(cpb_lower(cpb_clean_text(actions[w].label.clone())))) {
+            has_read = true
+        }
+        w += 1
+    }
+
+    // Declared ops from title
+    let tl = cpb_lower(cpb_clean_text(title))
+    if (tl != "") {
+        if (writes > 0 && clicks > 0 && cpb_has_any(tl.clone(), ["新增", "新建", "创建", "添加", "create", "add", "new"])) { has_create = true }
+        if (writes + clicks > 0 && cpb_has_any(tl.clone(), ["搜索", "查询", "检索", "筛选", "过滤", "查看", "详情", "search", "filter", "query"])) { has_read = true }
+        if (writes > 0 && clicks > 0 && cpb_has_any(tl.clone(), ["编辑", "修改", "更新", "edit", "update"])) { has_update = true }
+        if (clicks > 0 && cpb_has_any(tl, ["删除", "移除", "delete", "remove"])) { has_delete = true }
+    }
+
+    let ops: Vec<str> = []
+    if (has_create) { ops.push("create") }
+    if (has_read) { ops.push("read") }
+    if (has_update) { ops.push("update") }
+    if (has_delete) { ops.push("delete") }
+    (ops, negative)
+}
+
+fn cpb_crud_coverage(cases: Vec<CpbCaseInput>) -> Vec<CpbCrudCoverageRow> {
+    let modules: Vec<str> = []
+    let ops_by_mod: Vec<Vec<str>> = []
+    let i: u64 = 0
+    while (i < cases.len()) {
+        let c = cases[i].clone()
+        if (c.crud_ops.len() == 0) {
+            i += 1
+            continue
+        }
+        let mod_name = cpb_clean_text(c.module.clone())
+        if (mod_name == "") { mod_name = "未分组" }
+        let idx = modules.len()
+        let f: u64 = 0
+        while (f < modules.len()) {
+            if (modules[f] == mod_name) { idx = f; break }
+            f += 1
+        }
+        if (idx == modules.len()) {
+            modules.push(mod_name)
+            ops_by_mod.push([])
+        }
+        let row_ops = ops_by_mod[idx].clone()
+        let k: u64 = 0
+        while (k < c.crud_ops.len()) {
+            let op_s = cpb_lower(cpb_clean_text(c.crud_ops[k].clone()))
+            if (op_s != "" && !cpb_contains_str(cpb_clone_str_vec(row_ops.clone()), op_s.clone())) {
+                row_ops.push(op_s)
+            }
+            k += 1
+        }
+        ops_by_mod[idx] = row_ops
+        i += 1
+    }
+
+    let all_ops: Vec<str> = ["create", "read", "update", "delete"]
+    let out: Vec<CpbCrudCoverageRow> = []
+    let m: u64 = 0
+    while (m < modules.len()) {
+        let seen = ops_by_mod[m].clone()
+        let tested: Vec<str> = []
+        let missing: Vec<str> = []
+        let p: u64 = 0
+        while (p < all_ops.len()) {
+            let op_name = all_ops[p].clone()
+            if (cpb_contains_str(cpb_clone_str_vec(seen.clone()), op_name.clone())) {
+                tested.push(op_name)
+            } else {
+                missing.push(op_name)
+            }
+            p += 1
+        }
+        out.push(CpbCrudCoverageRow { module: modules[m].clone(), tested: tested, missing: missing })
+        m += 1
+    }
+    out
+}
+
+fn cpb_strip_trailing_marker(raw: str) -> str {
+    let b = std.bytes.of_str(cpb_clean_text(raw))
+    while (b.len() > 0) {
+        let last = b[b.len() - 1]
+        if (last == 32 || last == 42 || last == 58) {
+            let _ = b.pop() ?? 0u8
+        } else if (b.len() >= 3 && b[b.len() - 3] == 0xEF && b[b.len() - 2] == 0xBC && b[b.len() - 1] == 0x9A) {
+            // UTF-8 fullwidth colon '：'
+            let _ = b.pop() ?? 0u8; let _ = b.pop() ?? 0u8; let _ = b.pop() ?? 0u8
+        } else {
+            break
+        }
+    }
+    std.text.from_utf8(b) ?? ""
+}
+
+fn cpb_is_feature_role(role_lower: str) -> bool {
+    role_lower == "button" || role_lower == "switch" || role_lower == "checkbox" || role_lower == "radio"
+        || role_lower == "tab" || role_lower == "combobox" || role_lower == "textbox" || role_lower == "searchbox"
+        || role_lower == "menuitem" || role_lower == "slider" || role_lower == "spinbutton"
+}
+
+fn cpb_is_digits_only(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if (b.len() == 0) { return false }
+    let i: u64 = 0
+    while (i < b.len()) {
+        if (b[i] < 48 || b[i] > 57) { return false }
+        i += 1
+    }
+    true
+}
+
+fn cpb_is_candidate_feature_name(ctrl: CpbControl, name: str) -> bool {
+    if (!cpb_is_feature_role(cpb_lower(cpb_clean_text(ctrl.role.clone())))) { return false }
+    let char_len = cpb_utf8_char_count(name.clone())
+    if (char_len < 2 || char_len > 24) { return false }
+    let nl = cpb_lower(name.clone())
+    if (cpb_is_digits_only(nl.clone())) { return false }
+    if (nl == "取消" || nl == "关闭" || nl == "返回" || nl == "确定" || nl == "确认" || nl == "刷新" || nl == "重置"
+        || nl == "收起" || nl == "展开" || nl == "更多" || nl == "上一页" || nl == "下一页" || nl == "首页" || nl == "尾页"
+        || nl == "cancel" || nl == "close" || nl == "back" || nl == "ok") {
+        return false
+    }
+    if (cpb_has_any(nl.clone(), ["关闭此对话框", "条/页", "前往", "登录", "退出", "注销", "验证码"])) {
+        return false
+    }
+    if (cpb_starts_with(nl.clone(), "处理中") || cpb_starts_with(nl.clone(), "加载中")
+        || cpb_starts_with(nl.clone(), "思考中") || cpb_starts_with(nl.clone(), "生成中")
+        || cpb_starts_with(nl, "已完成")) {
+        return false
+    }
+    true
+}
+
+fn cpb_untested_controls(routes: Vec<CpbRouteControls>, cases: Vec<CpbCaseInput>, per_page: i64, active_page: str) -> Vec<CpbUntestedRow> {
+    let used: Vec<str> = []
+    let i: u64 = 0
+    while (i < cases.len()) {
+        let lbls = cases[i].used_step_labels.clone()
+        let j: u64 = 0
+        while (j < lbls.len()) {
+            let l = cpb_lower(cpb_clean_text(lbls[j].clone()))
+            if (l != "") { used.push(l) }
+            j += 1
+        }
+        i += 1
+    }
+    let limit_u: u64 = if (per_page > 0) { per_page.to_u64() } else { 8 }
+    let out: Vec<CpbUntestedRow> = []
+    let r: u64 = 0
+    while (r < routes.len()) {
+        let row = routes[r].clone()
+        let missing_all: Vec<str> = []
+        let touched: Vec<str> = []
+        let c_idx: u64 = 0
+        while (c_idx < row.controls.len()) {
+            let ctrl = row.controls[c_idx].clone()
+            let nm = cpb_strip_trailing_marker(ctrl.name.clone())
+            if (cpb_is_candidate_feature_name(ctrl, nm.clone())) {
+                let nl = cpb_lower(nm.clone())
+                let is_touched = false
+                let u: u64 = 0
+                while (u < used.len()) {
+                    if (cpb_has_sub(used[u].clone(), nl.clone())) {
+                        is_touched = true
+                        break
+                    }
+                    u += 1
+                }
+                if (is_touched) {
+                    touched = cpb_push_unique_limited(touched, nm, 1000)
+                } else {
+                    missing_all = cpb_push_unique_limited(missing_all, nm, 1000)
+                }
+            }
+            c_idx += 1
+        }
+        if (missing_all.len() > 0 && (row.page == active_page || touched.len() >= 2)) {
+            let sliced: Vec<str> = []
+            let s: u64 = 0
+            while (s < missing_all.len() && s < limit_u) {
+                sliced.push(missing_all[s].clone())
+                s += 1
+            }
+            out.push(CpbUntestedRow { page: row.page.clone(), missing: sliced, total: missing_all.len().to_i64() })
+        }
+        r += 1
+    }
+    out
+}
+
+pub fn route_inventory_control_playbooks_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<CpbEvalReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let op = req.op.trim()
+    let res = CpbEvalRes { op: op.clone() }
+    if (op == "matrix") {
+        res.matrix = cpb_matrix_lookup(req.control_kind.clone())
+    } else if (op == "is_global_nav") {
+        let g = cpb_is_global_nav_control(req.control.clone())
+        res.is_global_nav = g
+        res.flag = g
+    } else if (op == "classify_control") {
+        let c = req.control.clone()
+        let blob = cpb_lower(cpb_control_blob(c.clone()))
+        res.description = cpb_describe_control(c.clone())
+        res.is_global_nav = cpb_is_global_nav_control(c.clone())
+        res.is_pure_search = cpb_is_pure_search_field(c.clone())
+        res.is_form_field = cpb_is_form_field_control(c.clone())
+        res.is_form_submit = cpb_is_form_submit_control(c.clone())
+        res.is_upload = cpb_detect_kind(c.clone()) == "file" || cpb_is_upload_blob(blob.clone())
+        res.is_tab_or_menu = cpb_is_tab_or_menu_control(c.clone())
+        res.is_lifecycle = cpb_detect_kind(c.clone()) == "state_transition" || cpb_is_lifecycle_blob(cpb_lower(cpb_lifecycle_blob(c.clone())))
+        res.is_delete = cpb_is_delete_blob(blob.clone())
+        res.is_attachment_remove_only = cpb_is_attachment_remove_only(blob)
+        res.is_disabled = c.disabled
+    } else if (op == "synthesize_playbooks") {
+        let pbs = cpb_synthesize_playbooks(req)
+        res.total_playbooks = pbs.len().to_i64()
+        res.playbooks = pbs
+    } else if (op == "evaluate_coverage") {
+        let (ok, tot, sat, gaps, warns) = cpb_evaluate_coverage(req.playbooks, req.cases, req.out_of_scope)
+        res.ok = ok
+        res.flag = ok
+        res.total_playbooks = tot
+        res.satisfied_playbooks = sat
+        res.gaps = gaps
+        res.warnings = warns
+    } else if (op == "is_oos_exempt") {
+        let oos = cpb_extract_valid_oos(req.out_of_scope)
+        let ex = cpb_is_exempt_by_oos(oos, req.tokens)
+        res.flag = ex
+    } else if (op == "crud_profile") {
+        let (ops, neg) = cpb_crud_profile(req.actions, req.extra_assertions, req.title.clone())
+        res.crud_ops = ops
+        res.negative = neg
+    } else if (op == "crud_coverage") {
+        res.crud_coverage = cpb_crud_coverage(req.cases)
+    } else if (op == "untested_controls") {
+        res.untested = cpb_untested_controls(req.controls_by_route, req.cases, req.per_page, req.active_page.clone())
+    } else {
+        let err_msg = "unknown_op:${op}"
+        let err_res = CpbEvalRes {
+            ok: false,
+            op: op,
+            code: "UNKNOWN_OP",
+            error: err_msg,
+        }
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", std.json.encode(err_res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "r81 control_playbooks_rules synthesis coverage crud and untested controls" {
+    let m_all = cpb_matrix_lookup("")
+    assert(m_all.len() == 12)
+    let m_file = cpb_matrix_lookup("file")
+    assert(m_file.len() == 1 && m_file[0].scenarios.len() == 4)
+
+    let nav_ctrl = CpbControl { selector: "aside .ant-layout-sider a" }
+    assert(cpb_is_global_nav_control(nav_ctrl))
+    let main_upload = CpbControl { label: "上传附件", tag: "input", input_type: "file", accept: ".pdf", multiple: true, has_max_size: false }
+    assert(!cpb_is_global_nav_control(main_upload.clone()))
+    let form_field = CpbControl { label: "名称", tag: "input", input_type: "text" }
+    let submit_btn = CpbControl { label: "保存", tag: "button", role: "button" }
+    let del_btn = CpbControl { label: "删除记录", tag: "button", role: "button" }
+    let rm_att_btn = CpbControl { label: "移除附件", tag: "button", role: "button" }
+    assert(cpb_is_delete_blob(cpb_lower(cpb_control_blob(del_btn.clone()))))
+    assert(!cpb_is_delete_blob(cpb_lower(cpb_control_blob(rm_att_btn))))
+
+    let req = CpbEvalReq {
+        op: "synthesize_playbooks",
+        controls: [main_upload, form_field, submit_btn, del_btn],
+        has_state_graph: true,
+        has_permission_rules: true,
+    }
+    let pbs = cpb_synthesize_playbooks(req)
+    assert(pbs.len() == 5)
+
+    // Coverage check: empty cases should fail upload playbook with shallow warning
+    let (ok_empty, tot_pb, sat_pb, gaps, warns) = cpb_evaluate_coverage(pbs.clone(), [], [])
+    assert(!ok_empty && tot_pb == 5 && sat_pb == 0 && gaps.len() == 5 && warns.len() == 5)
+
+    // Blanket & login OOS must be ignored
+    let valid_oos = cpb_extract_valid_oos([
+        CpbOutOfScope { target: "*", reason: "skip all" },
+        CpbOutOfScope { target: "登录", reason: "precondition" },
+        CpbOutOfScope { target: "文件上传", reason: "deferred" },
+    ])
+    assert(valid_oos.len() == 1 && valid_oos[0].target == "文件上传")
+    assert(cpb_is_playbook_exempt(pbs[0].clone(), valid_oos))
+
+    // CRUD profile positive create+delete vs negative rejection
+    let (ops, neg) = cpb_crud_profile(
+        [
+            CpbActionStep { action: "click", label: "新建项目" },
+            CpbActionStep { action: "fill", label: "项目名称" },
+            CpbActionStep { action: "click", label: "保存", has_assertion: true, assertion: "contains", expected: "保存成功" },
+            CpbActionStep { action: "click", label: "删除项目" },
+            CpbActionStep { action: "dialog", response: "accept" },
+        ],
+        [],
+        "新建并删除项目",
+    )
+    assert(!neg && cpb_contains_str(ops.clone(), "create") && cpb_contains_str(ops, "delete"))
+
+    let (neg_ops, is_neg) = cpb_crud_profile(
+        [CpbActionStep { action: "click", label: "保存", has_assertion: true, assertion: "contains", expected: "不能为空" }],
+        [],
+        "空值校验",
+    )
+    assert(is_neg && neg_ops.len() == 0)
+
+    // Untested controls respects activePage and strips trailing colon
+    let untested = cpb_untested_controls(
+        [CpbRouteControls {
+            page: "/agents",
+            controls: [
+                CpbControl { role: "button", name: "发布应用：" },
+                CpbControl { role: "button", name: "导出报告" },
+                CpbControl { role: "button", name: "取消" },
+            ],
+        }],
+        [CpbCaseInput { used_step_labels: ["点击 发布应用"] }],
+        8,
+        "/agents",
+    )
+    assert(untested.len() == 1 && untested[0].total == 1 && untested[0].missing[0] == "导出报告")
+}

@@ -1,0 +1,1552 @@
+namespace autoskill_server
+
+// R81: Pure deterministic logic migrated from:
+// - skills/autoskill/app/autoskill/paging.mts
+// - skills/autoskill/app/autoskill/plan.mts (plan-schema.mts pure helpers)
+// - skills/autoskill/app/autoskill/data-preferences.mts
+// - skills/autoskill/app/autoskill/builder.mts
+// - skills/autoskill/app/autoskill/runner-evidence.mts
+// Windows-native compatible, zero fs/http/DB I/O, zero async.
+
+priv const PPD_BUILDER_SCHEMA_VERSION: str = "1.1.0"
+priv const PPD_BUILDER_DEFAULT_TITLE: str = "【待确认：具体功能测试目标】"
+priv const PPD_BUILDER_MISSING_STEPS: str = "【待确认：功能测试步骤尚未提供】；自动化动作和接口请求保留在执行明细。"
+priv const PPD_BUILDER_MISSING_EXPECTED: str = "【待确认：有来源支持的预期结果】；技术断言不是已编写的功能测试预期。"
+
+// ---------------------------------------------------------------------------
+// Shared string / vec helpers (all prefixed with ppd_)
+// ---------------------------------------------------------------------------
+
+fn ppd_trim(s: str) -> str {
+    s.trim()
+}
+
+fn ppd_ascii_lower(s: str) -> str {
+    let bs = std.bytes.of_str(s.clone())
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bs.len()) {
+        let c = bs[i]
+        if (c >= 65 && c <= 90) {
+            out.push(c + 32)
+        } else {
+            out.push(c)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn ppd_starts_with(s: str, prefix: str) -> bool {
+    s.starts_with(prefix)
+}
+
+fn ppd_contains(s: str, sub: str) -> bool {
+    if (sub.len() == 0) { return true }
+    let idx = s.find(sub) ?? s.len()
+    idx < s.len()
+}
+
+fn ppd_is_digit(c: u8) -> bool {
+    c >= 48 && c <= 57
+}
+
+fn ppd_is_ascii_ws(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12 || (c >= 28 && c <= 31)
+}
+
+fn ppd_clone_str_vec(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < xs.len()) {
+        out.push(xs[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn ppd_vec_contains(xs: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while (i < xs.len()) {
+        if (xs[i] == target) { return true }
+        i += 1
+    }
+    false
+}
+
+fn ppd_join_str_vec(xs: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while (i < xs.len()) {
+        if (i > 0) {
+            out = "${out}${sep}"
+        }
+        let item = xs[i].clone()
+        out = "${out}${item}"
+        i += 1
+    }
+    out
+}
+
+fn ppd_split_lines(s: str) -> Vec<str> {
+    let bs = std.bytes.of_str(s.clone())
+    let n = bs.len()
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while (i < n) {
+        let c = bs[i]
+        if (c == 13) {
+            out.push(s[start..i].clone())
+            if (i + 1 < n && bs[i + 1] == 10) {
+                i += 2
+            } else {
+                i += 1
+            }
+            start = i
+        } else if (c == 10 || c == 11 || c == 12) {
+            out.push(s[start..i].clone())
+            i += 1
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(s[start..n].clone())
+    out
+}
+
+fn ppd_parse_u64(s: str) -> (bool, u64) {
+    let t = ppd_trim(s)
+    if (t.len() == 0) { return (false, 0) }
+    let bs = std.bytes.of_str(t)
+    let val: u64 = 0
+    let i: u64 = 0
+    while (i < bs.len()) {
+        let c = bs[i]
+        if (!ppd_is_digit(c)) { return (false, 0) }
+        val = val * 10 + (c - 48).to_u64()
+        i += 1
+    }
+    (true, val)
+}
+
+fn ppd_bad_request(state: PersistedState, msg: str) -> RouteResult {
+    let body = std.json.encode(PpdErrResp {
+        ok: false,
+        error: msg.clone(),
+        backend: "blood",
+    })
+    RouteResult {
+        response: http_json_response(400, "Bad Request", body),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Data structs (JSON request/response envelopes)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct PpdErrResp {
+    pub ok: bool = false
+    pub error: str = ""
+    pub backend: str = "blood"
+}
+
+@derive(std.Json)
+pub struct PpdCursorPayload {
+    pub version: i64 = 1
+    pub revision: str = ""
+    pub query: str = ""
+    pub offset: i64 = 0
+}
+
+@derive(std.Json)
+pub struct PpdPagingReq {
+    pub op: str = ""
+    pub items: Vec<str> = []
+    pub content_revision: str = ""
+    pub query_revision: str = ""
+    pub cursor: str = ""
+    pub has_cursor: bool = false
+    pub offset: u64 = 0
+    pub limit: i64 = 50
+    pub all_items: bool = false
+    // plan helpers
+    pub status: str = ""
+    pub priority: str = ""
+    pub replay_ref: str = ""
+    pub actual_count: u64 = 0
+    pub expected_count: i64 = 0
+    pub module: str = ""
+    pub business_path: Vec<str> = []
+    pub lines: Vec<str> = []
+    pub is_steps: bool = false
+    pub code: str = ""
+    pub report_id: str = ""
+    // builder helpers
+    pub method: str = ""
+    pub line: str = ""
+    pub title: str = ""
+    pub text: str = ""
+    pub steps: Vec<str> = []
+    pub generated_steps: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct PpdPagingResp {
+    pub ok: bool = true
+    pub op: str = ""
+    pub error: str = ""
+    pub error_code: str = ""
+    pub selected: Vec<str> = []
+    pub total: u64 = 0
+    pub returned: u64 = 0
+    pub has_more: bool = false
+    pub next_cursor: str = ""
+    pub content_revision: str = ""
+    pub offset: u64 = 0
+    pub value: str = ""
+    pub part_a: str = ""
+    pub part_b: str = ""
+    pub part_c: str = ""
+    pub matched: bool = false
+    pub lines: Vec<str> = []
+    pub backend: str = "blood"
+}
+
+@derive(std.Json)
+pub struct PpdEvidenceReq {
+    pub op: str = ""
+    pub kind: str = ""
+    pub has_request: bool = false
+    pub response_status: i64 = 0
+    pub outcome_actions_total: i64 = 0
+    pub outcome_actions_verified: i64 = 0
+    pub fallback_action_total: u64 = 0
+    pub fallback_done_count: u64 = 0
+    pub expected_total: u64 = 0
+    pub inline_declared: u64 = 0
+    pub explicit_count: u64 = 0
+    pub explicit_passed: u64 = 0
+    pub inline_passed: u64 = 0
+    pub reported_total: i64 = 0
+    pub reused: bool = false
+    pub has_cold_replay_flag: bool = false
+    pub cold_replay_flag: bool = true
+    pub outcome_status: str = ""
+    pub target_started: bool = false
+    pub execution_status: str = ""
+    pub business_status: str = ""
+    pub verification: str = ""
+    pub cold_replay: bool = false
+    pub attempts_present: bool = false
+    pub actions_total: u64 = 0
+    pub actions_verified: u64 = 0
+    pub assertions_total: u64 = 0
+    pub assertions_passed: u64 = 0
+    pub stored_grade: str = ""
+    pub batch_statuses: Vec<str> = []
+    pub business_verified: bool = false
+    pub case_design_version: i64 = 0
+    pub ext_design_version: i64 = 0
+    pub binding_design_version: i64 = 0
+    pub doc_design_version: i64 = 0
+    pub manifest_design_version: i64 = 0
+    pub case_revision: i64 = 1
+}
+
+@derive(std.Json)
+pub struct PpdEvidenceResp {
+    pub ok: bool = true
+    pub op: str = ""
+    pub error: str = ""
+    pub actions_total: u64 = 0
+    pub actions_verified: u64 = 0
+    pub assertions_total: u64 = 0
+    pub assertions_passed: u64 = 0
+    pub cold_replay: bool = false
+    pub cold_replay_status: str = ""
+    pub execution: str = ""
+    pub evidence_complete: bool = false
+    pub stability_grade: str = ""
+    pub design_version: i64 = 1
+    pub backend: str = "blood"
+}
+
+@derive(std.Json)
+pub struct PpdJevSetting {
+    pub enabled: bool = false
+    pub url: str = ""
+    pub api_key: str = ""
+    pub model: str = "jev-latest"
+    pub auto: bool = true
+}
+
+@derive(std.Json)
+pub struct PpdPrefsReq {
+    pub op: str = ""
+    pub has_enabled: bool = false
+    pub enabled: bool = false
+    pub tier: str = ""
+    pub has_url: bool = false
+    pub url: str = ""
+    pub has_api_key: bool = false
+    pub api_key: str = ""
+    pub has_model: bool = false
+    pub model: str = ""
+    pub has_auto: bool = false
+    pub auto: bool = true
+    pub current_url: str = ""
+    pub current_api_key: str = ""
+    pub current_model: str = "jev-latest"
+    pub current_auto: bool = true
+    pub value: str = ""
+    pub name: str = ""
+    pub browser: str = ""
+    pub has_theme: bool = false
+    pub theme: str = ""
+    pub has_engine: bool = false
+    pub engine: str = ""
+    pub has_expected_data_id: bool = false
+    pub expected_data_id: str = ""
+    pub current_data_id: str = ""
+}
+
+@derive(std.Json)
+pub struct PpdPrefsResp {
+    pub ok: bool = true
+    pub op: str = ""
+    pub error: str = ""
+    pub error_code: str = ""
+    pub valid: bool = false
+    pub value: str = ""
+    pub enabled: bool = false
+    pub tier: str = ""
+    pub jev: PpdJevSetting = PpdJevSetting {}
+    pub backend: str = "blood"
+}
+
+// ---------------------------------------------------------------------------
+// 1. Paging helpers (from paging.mts)
+// ---------------------------------------------------------------------------
+
+fn ppd_b64url_byte(idx: u64) -> u8 {
+    let alphabet = std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+    if (idx < alphabet.len()) { return alphabet[idx] }
+    65
+}
+
+fn ppd_b64url_val(c: u8) -> i64 {
+    if (c >= 65 && c <= 90) { return (c - 65).to_i64() }
+    if (c >= 97 && c <= 122) { return (c - 97 + 26).to_i64() }
+    if (c >= 48 && c <= 57) { return (c - 48 + 52).to_i64() }
+    if (c == 45 || c == 43) { return 62 }
+    if (c == 95 || c == 47) { return 63 }
+    -1
+}
+
+fn ppd_base64url_encode(input: str) -> str {
+    let bs = std.bytes.of_str(input)
+    let n = bs.len()
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < n) {
+        let b0 = bs[i].to_u64()
+        let has1 = i + 1 < n
+        let has2 = i + 2 < n
+        let b1 = if (has1) { bs[i + 1].to_u64() } else { 0 }
+        let b2 = if (has2) { bs[i + 2].to_u64() } else { 0 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push(ppd_b64url_byte((triple >> 18) & 63))
+        out.push(ppd_b64url_byte((triple >> 12) & 63))
+        if (has1) {
+            out.push(ppd_b64url_byte((triple >> 6) & 63))
+        }
+        if (has2) {
+            out.push(ppd_b64url_byte(triple & 63))
+        }
+        i += 3
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+fn ppd_base64url_decode(input: str) -> (bool, str) {
+    let t = ppd_trim(input)
+    let bs = std.bytes.of_str(t)
+    let clean: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bs.len()) {
+        if (bs[i] != 61) {
+            clean.push(bs[i])
+        }
+        i += 1
+    }
+    let n = clean.len()
+    if (n % 4 == 1) { return (false, "") }
+    let out: Vec<u8> = []
+    let j: u64 = 0
+    while (j < n) {
+        let v0 = ppd_b64url_val(clean[j])
+        let v1 = if (j + 1 < n) { ppd_b64url_val(clean[j + 1]) } else { -1 }
+        if (v0 < 0 || v1 < 0) { return (false, "") }
+        let has2 = j + 2 < n
+        let has3 = j + 3 < n
+        let v2 = if (has2) { ppd_b64url_val(clean[j + 2]) } else { 0 }
+        let v3 = if (has3) { ppd_b64url_val(clean[j + 3]) } else { 0 }
+        if (has2 && v2 < 0) { return (false, "") }
+        if (has3 && v3 < 0) { return (false, "") }
+        let triple = (v0.to_u64() << 18) | (v1.to_u64() << 12) | (v2.to_u64() << 6) | v3.to_u64()
+        out.push(((triple >> 16) & 255).to_u8())
+        if (has2) {
+            out.push(((triple >> 8) & 255).to_u8())
+        }
+        if (has3) {
+            out.push((triple & 255).to_u8())
+        }
+        j += 4
+    }
+    let s = std.text.from_utf8(out) catch {
+        std.Malformed { .. } => { return (false, "") }
+    }
+    (true, s)
+}
+
+fn ppd_paging_encode_cursor(content_rev: str, query_rev: str, offset: u64) -> str {
+    let payload = PpdCursorPayload {
+        version: 1,
+        revision: content_rev.clone(),
+        query: query_rev.clone(),
+        offset: offset.to_i64(),
+    }
+    ppd_base64url_encode(std.json.encode(payload))
+}
+
+fn ppd_paging_decode_cursor(cursor: str, content_rev: str, query_rev: str) -> (bool, u64, str, str) {
+    if (cursor.len() == 0) {
+        return (true, 0, "", "")
+    }
+    let (dec_ok, raw) = ppd_base64url_decode(cursor)
+    if (!dec_ok) {
+        return (false, 0, "validation_error", "分页游标无效；请从第一页重新读取")
+    }
+    let parsed = std.json.decode<PpdCursorPayload>(raw) catch {
+        std.json.Bad { .. } => {
+            return (false, 0, "validation_error", "分页游标无效；请从第一页重新读取")
+        }
+    }
+    if (parsed.version != 1 || parsed.offset < 0) {
+        return (false, 0, "validation_error", "分页游标无效；请从第一页重新读取")
+    }
+    if (parsed.revision != content_rev || parsed.query != query_rev) {
+        return (false, 0, "cursor_expired", "内容或查询条件已变化；请从第一页重新读取")
+    }
+    (true, parsed.offset.to_u64(), "", "")
+}
+
+fn ppd_paging_select(
+    items: Vec<str>,
+    content_rev: str,
+    query_rev: str,
+    cursor: str,
+    has_cursor: bool,
+    limit: i64,
+    all_items: bool,
+) -> PpdPagingResp {
+    if (limit < 1) {
+        return PpdPagingResp {
+            ok: false,
+            op: "select",
+            error_code: "validation_error",
+            error: "每页数量需要是正整数",
+            backend: "blood",
+        }
+    }
+    let eff_cursor = if (has_cursor) { cursor.clone() } else { "" }
+    let (ok_pos, offset, err_code, err_msg) = ppd_paging_decode_cursor(eff_cursor.clone(), content_rev.clone(), query_rev.clone())
+    if (!ok_pos) {
+        return PpdPagingResp {
+            ok: false,
+            op: "select",
+            error_code: err_code,
+            error: err_msg,
+            backend: "blood",
+        }
+    }
+    if (all_items && eff_cursor.len() > 0) {
+        return PpdPagingResp {
+            ok: false,
+            op: "select",
+            error_code: "validation_error",
+            error: "--all 不能与分页游标同时使用",
+            backend: "blood",
+        }
+    }
+    let total = items.len()
+    let selected: Vec<str> = []
+    let end = offset
+    if (offset < total) {
+        let stop = if (all_items) { total } else {
+            let cand = offset + limit.to_u64()
+            if (cand < total) { cand } else { total }
+        }
+        let i = offset
+        while (i < stop) {
+            selected.push(items[i].clone())
+            i += 1
+        }
+        end = stop
+    }
+    let more = end < total
+    let next = if (more) {
+        ppd_paging_encode_cursor(content_rev.clone(), query_rev.clone(), end)
+    } else {
+        ""
+    }
+    PpdPagingResp {
+        ok: true,
+        op: "select",
+        selected: selected.clone(),
+        total: total,
+        returned: selected.len(),
+        has_more: more,
+        next_cursor: next,
+        content_revision: content_rev.clone(),
+        offset: offset,
+        backend: "blood",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Plan schema helpers (from plan.mts / plan-schema.mts)
+// ---------------------------------------------------------------------------
+
+fn ppd_plan_normalize_status(status: str) -> str {
+    let key = ppd_trim(status)
+    if (key == "NotRun" || key == "未执行") { return "未执行" }
+    if (key == "Pass" || key == "通过") { return "通过" }
+    if (key == "Fail" || key == "失败") { return "失败" }
+    if (key == "Blocked" || key == "阻塞") { return "阻塞" }
+    if (key == "Unverified" || key == "业务未验证" || key == "未验证") { return "未验证" }
+    "未执行"
+}
+
+fn ppd_plan_normalize_priority(value: str) -> str {
+    let cleaned = ppd_trim(value)
+    if (cleaned.len() == 0) { return "P1" }
+    let low = ppd_ascii_lower(cleaned.clone())
+    if (low == "p0" || cleaned == "高" || cleaned == "高优" || cleaned == "高风险" || low == "high" || low == "critical") {
+        return "P0"
+    }
+    if (low == "p1" || cleaned == "中" || cleaned == "中优" || cleaned == "中风险" || low == "medium" || low == "normal") {
+        return "P1"
+    }
+    if (low == "p2" || cleaned == "低" || cleaned == "低优" || cleaned == "低风险" || low == "low") {
+        return "P2"
+    }
+    cleaned
+}
+
+fn ppd_plan_split_replay_ref(value: str) -> (str, str, str) {
+    let text = ppd_trim(value)
+    let n = text.len()
+    let slash = text.find("/") ?? n
+    if (slash < n) {
+        let proj = text[0..slash].clone()
+        let rest = if (slash + 1 < n) { text[(slash + 1)..n].clone() } else { "" }
+        return (proj, rest.clone(), rest)
+    }
+    (text.clone(), "", text)
+}
+
+fn ppd_plan_validate_case_count(actual: u64, expected: i64) -> (bool, str) {
+    if (expected < 1) {
+        return (false, "--expected-cases 需要填写根据验收目标确定的正整数")
+    }
+    if (actual != expected.to_u64()) {
+        let exp_s = std.text.show(expected)
+        let act_s = std.text.show(actual)
+        let guidance = if (expected == 1) {
+            "请把通往同一目标的连续操作写进一条用例的 steps，把对应的检查写进 expected。"
+        } else {
+            "请按可独立验收的目标核对每条用例，然后重新提交。"
+        }
+        return (false, "本次计划期望 ${exp_s} 条用例，设计文件实际有 ${act_s} 条。${guidance}")
+    }
+    (true, "")
+}
+
+fn ppd_plan_status_fill_color(status: str) -> str {
+    let st = ppd_trim(status)
+    if (st == "通过") { return "E2F0D9" }
+    if (st == "失败") { return "FCE4D6" }
+    if (st == "阻塞" || st == "未验证") { return "FFF2CC" }
+    ""
+}
+
+fn ppd_plan_is_same_task_session(saved_session: str, current_session: str) -> bool {
+    let s1 = ppd_trim(saved_session)
+    let s2 = ppd_trim(current_session)
+    if (s1.len() == 0 && s2.len() == 0) { return true }
+    s1 == s2
+}
+
+fn ppd_plan_resolve_row_module(explicit_module: str, business_path: Vec<str>) -> str {
+    let exp = ppd_trim(explicit_module)
+    if (exp.len() > 0) { return exp }
+    let i = business_path.len()
+    while (i > 0) {
+        i -= 1
+        let part = ppd_trim(business_path[i].clone())
+        if (part.len() > 0) { return part }
+    }
+    "未分组"
+}
+
+fn ppd_starts_with_numbered(line: str) -> bool {
+    let bs = std.bytes.of_str(line)
+    let n = bs.len()
+    let i: u64 = 0
+    while (i < n && ppd_is_digit(bs[i])) {
+        i += 1
+    }
+    if (i == 0 || i + 1 >= n) { return false }
+    if (bs[i] != 46) { return false }
+    ppd_is_ascii_ws(bs[i + 1])
+}
+
+fn ppd_plan_normalize_design_text(lines: Vec<str>, is_steps: bool) -> str {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < lines.len()) {
+        let line = lines[i].clone()
+        if (is_steps && !ppd_starts_with_numbered(line.clone())) {
+            let num_s = std.text.show(i + 1)
+            out.push("${num_s}. ${line}")
+        } else {
+            out.push(line)
+        }
+        i += 1
+    }
+    ppd_join_str_vec(out, "\n")
+}
+
+fn ppd_plan_delivery_next_message(status: str, code: str, report_id: str) -> str {
+    if (status == "ready") {
+        return "请先按本次报告的 sha256 核对初版正式 14 列 Excel，用 initial_excel 交付独立副本。宿主交付成功后沿用本次会话，按 autoskill plan show 逐条执行：启动录制时必须绑定 autoskill record start <项目> --plan <用例编号>，用 check 断言预期后执行 record stop --title <标题> --wait（或用 case submit <项目> --file - --wait 提交声明式回放用例）。"
+    }
+    let recovery = if (code == "delivery_conflict") {
+        "保留手工修改的 Excel，按回执核对 report_artifacts 中的冻结原件，处理文件冲突后"
+    } else {
+        "请先按回执中的错误修复导出条件，再"
+    }
+    "首份正式 14 列 Excel 尚待交付。${recovery}执行 autoskill task-report ${report_id} --retry，从原任务快照恢复文件。回执为 ready 后核对 SHA-256 并交付初版，再继续执行本任务。"
+}
+
+// ---------------------------------------------------------------------------
+// 3. Builder helpers (from builder.mts)
+// ---------------------------------------------------------------------------
+
+fn ppd_builder_strip_leading_number(line: str) -> str {
+    let bs = std.bytes.of_str(line.clone())
+    let n = bs.len()
+    let i: u64 = 0
+    while (i < n && ppd_is_digit(bs[i])) {
+        i += 1
+    }
+    if (i == 0 || i + 1 >= n || bs[i] != 46 || !ppd_is_ascii_ws(bs[i + 1])) {
+        return ppd_trim(line)
+    }
+    let j = i + 1
+    while (j < n && ppd_is_ascii_ws(bs[j])) {
+        j += 1
+    }
+    if (j >= n) { return "" }
+    ppd_trim(line[j..n].clone())
+}
+
+fn ppd_builder_starts_with_http_dest(rest: str) -> bool {
+    let bs = std.bytes.of_str(rest.clone())
+    let n = bs.len()
+    if (n == 0 || !ppd_is_ascii_ws(bs[0])) { return false }
+    let j: u64 = 0
+    while (j < n && ppd_is_ascii_ws(bs[j])) {
+        j += 1
+    }
+    if (j >= n) { return false }
+    let tail = ppd_ascii_lower(rest[j..n].clone())
+    ppd_starts_with(tail.clone(), "http://") || ppd_starts_with(tail.clone(), "https://") || ppd_starts_with(tail, "/")
+}
+
+fn ppd_builder_is_http_step(line: str) -> bool {
+    let t = ppd_trim(line)
+    let low = ppd_ascii_lower(t.clone())
+    let n = low.len()
+    if (ppd_starts_with(low.clone(), "get") && n > 3) {
+        return ppd_builder_starts_with_http_dest(low[3..n].clone())
+    }
+    if (ppd_starts_with(low.clone(), "post") && n > 4) {
+        return ppd_builder_starts_with_http_dest(low[4..n].clone())
+    }
+    if (ppd_starts_with(low.clone(), "put") && n > 3) {
+        return ppd_builder_starts_with_http_dest(low[3..n].clone())
+    }
+    if (ppd_starts_with(low.clone(), "patch") && n > 5) {
+        return ppd_builder_starts_with_http_dest(low[5..n].clone())
+    }
+    if (ppd_starts_with(low.clone(), "delete") && n > 6) {
+        return ppd_builder_starts_with_http_dest(low[6..n].clone())
+    }
+    if (ppd_starts_with(low.clone(), "head") && n > 4) {
+        return ppd_builder_starts_with_http_dest(low[4..n].clone())
+    }
+    if (ppd_starts_with(low.clone(), "options") && n > 7) {
+        return ppd_builder_starts_with_http_dest(low[7..n].clone())
+    }
+    false
+}
+
+fn ppd_builder_is_technical_title(title: str) -> bool {
+    if (ppd_builder_is_http_step(title.clone())) { return true }
+    let t = ppd_trim(title)
+    let n = t.len()
+    if (ppd_starts_with(t.clone(), "查询") && n > "查询".len()) {
+        return ppd_builder_starts_with_http_dest(t["查询".len()..n].clone())
+    }
+    if (ppd_starts_with(t.clone(), "提交") && n > "提交".len()) {
+        return ppd_builder_starts_with_http_dest(t["提交".len()..n].clone())
+    }
+    if (ppd_starts_with(t.clone(), "修改") && n > "修改".len()) {
+        return ppd_builder_starts_with_http_dest(t["修改".len()..n].clone())
+    }
+    if (ppd_starts_with(t.clone(), "删除") && n > "删除".len()) {
+        return ppd_builder_starts_with_http_dest(t["删除".len()..n].clone())
+    }
+    false
+}
+
+fn ppd_builder_prose_steps(text: str) -> Vec<str> {
+    if (ppd_trim(text).len() == 0) { return [] }
+    let lines = ppd_split_lines(text)
+    let count = lines.len()
+    if (count > 0 && lines[count - 1].len() == 0) {
+        count -= 1
+    }
+    let trimmed_lines: Vec<str> = []
+    let has_numbered = false
+    let i: u64 = 0
+    while (i < count) {
+        let ln = lines[i].clone()
+        if (ppd_starts_with_numbered(ln.clone())) {
+            has_numbered = true
+        }
+        trimmed_lines.push(ln)
+        i += 1
+    }
+    if (!has_numbered) { return trimmed_lines }
+    let steps: Vec<str> = []
+    let j: u64 = 0
+    while (j < trimmed_lines.len()) {
+        let ln = trimmed_lines[j].clone()
+        if (ppd_starts_with_numbered(ln.clone()) || steps.len() == 0) {
+            steps.push(ln)
+        } else {
+            let last_idx = steps.len() - 1
+            let prev = steps[last_idx].clone()
+            steps[last_idx] = "${prev}\n${ln}"
+        }
+        j += 1
+    }
+    steps
+}
+
+fn ppd_builder_default_risk(method: str) -> str {
+    let m = ppd_ascii_lower(ppd_trim(method))
+    if (m == "get" || m == "head" || m == "options") { return "read" }
+    if (m == "delete") { return "delete" }
+    "write"
+}
+
+fn ppd_builder_sanitize_title(title: str) -> str {
+    if (ppd_trim(title).len() == 0 || ppd_builder_is_technical_title(title.clone())) {
+        return PPD_BUILDER_DEFAULT_TITLE
+    }
+    title.clone()
+}
+
+fn ppd_builder_normalize_priority(priority: str) -> str {
+    let local = ppd_trim(priority)
+    if (local == "高") { return "P0" }
+    if (local == "中") { return "P1" }
+    if (local == "低") { return "P2" }
+    priority.clone()
+}
+
+fn ppd_builder_is_technical_steps(steps: Vec<str>, generated_steps: Vec<str>) -> bool {
+    let stripped: Vec<str> = []
+    let all_http = steps.len() > 0
+    let i: u64 = 0
+    while (i < steps.len()) {
+        let st = ppd_builder_strip_leading_number(steps[i].clone())
+        if (!ppd_builder_is_http_step(st.clone())) {
+            all_http = false
+        }
+        stripped.push(st)
+        i += 1
+    }
+    if (all_http) { return true }
+    if (generated_steps.len() == 0 || stripped.len() != generated_steps.len()) { return false }
+    let j: u64 = 0
+    while (j < stripped.len()) {
+        if (stripped[j] != generated_steps[j]) { return false }
+        j += 1
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 4. Runner evidence helpers (from runner-evidence.mts)
+// ---------------------------------------------------------------------------
+
+fn ppd_ev_compute_action_counts(
+    kind: str,
+    has_request: bool,
+    response_status: i64,
+    outcome_actions_total: i64,
+    outcome_actions_verified: i64,
+    fallback_action_total: u64,
+    fallback_done_count: u64,
+) -> (u64, u64) {
+    if (kind == "api") {
+        let verified: u64 = if (has_request && response_status > 0) { 1 } else { 0 }
+        return (1, verified)
+    }
+    if (outcome_actions_total > 0) {
+        let total = outcome_actions_total.to_u64()
+        let raw_v: u64 = if (outcome_actions_verified > 0) { outcome_actions_verified.to_u64() } else { 0 }
+        let verified = if (raw_v < total) { raw_v } else { total }
+        return (total, verified)
+    }
+    if (fallback_action_total > 0) {
+        let v = if (fallback_done_count < fallback_action_total) { fallback_done_count } else { fallback_action_total }
+        return (fallback_action_total, v)
+    }
+    let nav_done: u64 = if (fallback_done_count > 0) { 1 } else { 0 }
+    (1, nav_done)
+}
+
+fn ppd_ev_compute_assertion_counts(
+    expected_total: u64,
+    inline_declared: u64,
+    explicit_count: u64,
+    explicit_passed: u64,
+    inline_passed: u64,
+    reported_total: i64,
+) -> (u64, u64) {
+    let exp_all = expected_total + inline_declared
+    let rows_all = explicit_count + inline_declared
+    let rep_all: u64 = if (reported_total > 0) { reported_total.to_u64() } else { 0 }
+    let total = exp_all
+    if (rows_all > total) { total = rows_all }
+    if (rep_all > total) { total = rep_all }
+    let sum_passed = explicit_passed + inline_passed
+    let passed = if (sum_passed < total) { sum_passed } else { total }
+    (total, passed)
+}
+
+fn ppd_ev_resolve_cold_replay_status(
+    reused: bool,
+    has_cold_replay_flag: bool,
+    cold_replay_flag: bool,
+    status: str,
+    target_started: bool,
+) -> str {
+    if (reused || (has_cold_replay_flag && !cold_replay_flag)) { return "reused" }
+    if (status == "Pass" && target_started) { return "passed" }
+    if (status == "Fail") { return "failed" }
+    if (status == "Cancelled") { return "cancelled" }
+    "blocked"
+}
+
+fn ppd_ev_resolve_canonical_execution(
+    outcome_status: str,
+    execution_status: str,
+    business_status: str,
+    assertions_total: u64,
+    assertions_passed: u64,
+) -> str {
+    if (outcome_status == "Blocked" || outcome_status == "Cancelled" || execution_status != "completed") {
+        return "blocked"
+    }
+    if (outcome_status == "Fail" || business_status == "Fail") {
+        return "failed"
+    }
+    let assertions_complete = assertions_total > 0 && assertions_passed == assertions_total
+    if (outcome_status == "Pass" && business_status == "Pass" && assertions_complete) {
+        return "passed"
+    }
+    "unverified"
+}
+
+fn ppd_ev_resolve_stability_grade(
+    outcome_status: str,
+    stored_grade: str,
+    batch_statuses: Vec<str>,
+    business_verified: bool,
+) -> str {
+    if (outcome_status == "Blocked" || outcome_status == "Cancelled") { return "Blocked" }
+    let has_pass = outcome_status == "Pass"
+    let has_fail = outcome_status == "Fail"
+    let i: u64 = 0
+    while (i < batch_statuses.len()) {
+        if (batch_statuses[i] == "Pass") { has_pass = true }
+        if (batch_statuses[i] == "Fail") { has_fail = true }
+        i += 1
+    }
+    if (batch_statuses.len() > 0 && has_pass && has_fail) { return "Flaky" }
+    if (outcome_status == "Fail") { return "Broken" }
+    if (stored_grade == "Flaky") { return "Flaky" }
+    if (stored_grade == "Stable") { return "Stable" }
+    if (business_verified) { "Verified" } else { "Recorded" }
+}
+
+fn ppd_ev_is_complete_cold_replay_evidence(
+    status: str,
+    verification: str,
+    cold_replay: bool,
+    attempts_present: bool,
+    actions_total: u64,
+    actions_verified: u64,
+    assertions_total: u64,
+    assertions_passed: u64,
+) -> bool {
+    let actions_ok = actions_total > 0 && actions_verified == actions_total
+    let assertions_ok = assertions_total > 0 && assertions_passed == assertions_total
+    status == "Pass"
+        && verification == "verified"
+        && cold_replay
+        && attempts_present
+        && actions_ok
+        && assertions_ok
+}
+
+fn ppd_ev_resolve_design_version(
+    case_dv: i64,
+    ext_dv: i64,
+    binding_dv: i64,
+    doc_dv: i64,
+    manifest_dv: i64,
+    case_rev: i64,
+) -> i64 {
+    if (case_dv > 0) { return case_dv }
+    if (ext_dv > 0) { return ext_dv }
+    if (binding_dv > 0) { return binding_dv }
+    if (doc_dv > 0) { return doc_dv }
+    if (manifest_dv > 0) { return manifest_dv }
+    if (case_rev > 0) { return case_rev }
+    1
+}
+
+// ---------------------------------------------------------------------------
+// 5. Data preferences helpers (from data-preferences.mts)
+// ---------------------------------------------------------------------------
+
+fn ppd_pref_is_valid_compaction_tier(tier: str) -> bool {
+    tier == "128k" || tier == "256k" || tier == "1m"
+}
+
+fn ppd_pref_validate_compaction(has_enabled: bool, enabled: bool, tier: str) -> (bool, str, bool, str) {
+    if (!has_enabled || !ppd_pref_is_valid_compaction_tier(tier.clone())) {
+        return (false, "dsh_compaction 需要 enabled（布尔值）和 tier（128k / 256k / 1m）", false, "")
+    }
+    (true, "", enabled, tier.clone())
+}
+
+fn ppd_pref_is_valid_jev_model(model: str) -> bool {
+    let bs = std.bytes.of_str(model)
+    let n = bs.len()
+    if (n == 0 || n > 120) { return false }
+    let i: u64 = 0
+    while (i < n) {
+        let c = bs[i]
+        let ok = (c >= 97 && c <= 122)
+            || (c >= 65 && c <= 90)
+            || (c >= 48 && c <= 57)
+            || c == 95 || c == 46 || c == 47 || c == 45
+        if (!ok) { return false }
+        i += 1
+    }
+    true
+}
+
+fn ppd_pref_validate_jev_url(url: str) -> (bool, str) {
+    let t = ppd_trim(url)
+    if (t.len() == 0) { return (false, "") }
+    let low = ppd_ascii_lower(t.clone())
+    if (ppd_starts_with(low.clone(), "https://") && t.len() > 8) {
+        return (true, t)
+    }
+    if (ppd_starts_with(low, "http://") && t.len() > 7) {
+        return (true, t)
+    }
+    (false, "")
+}
+
+fn ppd_pref_has_ws_or_nul(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    let i: u64 = 0
+    while (i < bs.len()) {
+        let c = bs[i]
+        if (c == 0 || ppd_is_ascii_ws(c)) { return true }
+        i += 1
+    }
+    false
+}
+
+fn ppd_pref_validate_jev(
+    has_enabled: bool,
+    enabled: bool,
+    has_url: bool,
+    url: str,
+    has_api_key: bool,
+    api_key: str,
+    has_model: bool,
+    model: str,
+    has_auto: bool,
+    auto: bool,
+    current_url: str,
+    current_api_key: str,
+    current_model: str,
+    current_auto: bool,
+) -> (bool, str, PpdJevSetting) {
+    let empty = PpdJevSetting {}
+    if (has_api_key && ppd_pref_has_ws_or_nul(ppd_trim(api_key.clone()))) {
+        return (false, "jev.api_key 必须是不含空白的字符串", empty)
+    }
+    if (has_url && url.len() > 0) {
+        let (url_ok, _) = ppd_pref_validate_jev_url(url.clone())
+        if (!url_ok) {
+            return (false, "jev.url 必须是 http:// 或 https:// 开头的地址", empty)
+        }
+    }
+    if (has_model && !ppd_pref_is_valid_jev_model(model.clone())) {
+        return (false, "jev.model 必须形如 jev-latest", empty)
+    }
+    let next_url_raw = if (has_url) { url.clone() } else { current_url.clone() }
+    let (next_url_ok, norm_url) = ppd_pref_validate_jev_url(next_url_raw)
+    let final_url = if (next_url_ok) { norm_url } else { "" }
+    let url_changed = next_url_raw != current_url
+    let final_key = if (has_api_key) {
+        ppd_trim(api_key.clone())
+    } else if (url_changed) {
+        ""
+    } else {
+        ppd_trim(current_api_key.clone())
+    }
+    let final_model = if (has_model) {
+        model.clone()
+    } else if (ppd_pref_is_valid_jev_model(current_model.clone())) {
+        current_model.clone()
+    } else {
+        "jev-latest"
+    }
+    let final_auto = if (has_auto) { auto } else { current_auto }
+    let final_enabled = if (has_enabled) { enabled } else { true }
+    (true, "", PpdJevSetting {
+        enabled: final_enabled,
+        url: final_url,
+        api_key: final_key,
+        model: final_model,
+        auto: final_auto,
+    })
+}
+
+fn ppd_pref_validate_folder_setting(value: str, name: str) -> (bool, str, str) {
+    let bs = std.bytes.of_str(value.clone())
+    let i: u64 = 0
+    while (i < bs.len()) {
+        let c = bs[i]
+        if (c == 0 || c == 13 || c == 10) {
+            return (false, "${name} 必须是有效的目录路径", "")
+        }
+        i += 1
+    }
+    (true, "", ppd_trim(value))
+}
+
+fn ppd_pref_validate_browser(browser: str) -> (bool, str) {
+    if (browser == "system" || browser == "bundled") {
+        return (true, "")
+    }
+    (false, "browser 只能是 system 或 bundled")
+}
+
+fn ppd_pref_validate_dashboard(has_theme: bool, theme: str, has_engine: bool, engine: str) -> (bool, str) {
+    if (has_theme && theme != "light" && theme != "dark") {
+        return (false, "theme 设置无效")
+    }
+    if (has_engine && engine != "playwright" && engine != "selenium") {
+        return (false, "engine 设置无效")
+    }
+    (true, "")
+}
+
+fn ppd_pref_check_expected_data_id(has_expected: bool, expected: str, current: str) -> (bool, str, str) {
+    if (has_expected && expected != current) {
+        return (false, "data_changed", "数据目录已变化，请刷新页面后在当前数据目录重新选择偏好")
+    }
+    (true, "", "")
+}
+
+// ---------------------------------------------------------------------------
+// Exposed HTTP routes
+// ---------------------------------------------------------------------------
+
+pub fn route_paging_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<PpdPagingReq>(body) catch {
+        std.json.Bad { .. } => { return ppd_bad_request(state, "invalid_json") }
+    }
+    let op = req.op.clone()
+    if (op == "select") {
+        let res = ppd_paging_select(
+            req.items, req.content_revision, req.query_revision,
+            req.cursor, req.has_cursor, req.limit, req.all_items,
+        )
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "encode_cursor") {
+        let enc = ppd_paging_encode_cursor(req.content_revision, req.query_revision, req.offset)
+        let res = PpdPagingResp { ok: true, op: op, next_cursor: enc, offset: req.offset, backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "decode_cursor") {
+        let (ok, off, ec, em) = ppd_paging_decode_cursor(req.cursor, req.content_revision, req.query_revision)
+        let res = PpdPagingResp { ok: ok, op: op, offset: off, error_code: ec, error: em, backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "plan_normalize_status") {
+        let res = PpdPagingResp { ok: true, op: op, value: ppd_plan_normalize_status(req.status), backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "plan_normalize_priority") {
+        let res = PpdPagingResp { ok: true, op: op, value: ppd_plan_normalize_priority(req.priority), backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "plan_split_replay_ref") {
+        let (a, b, c) = ppd_plan_split_replay_ref(req.replay_ref)
+        let res = PpdPagingResp { ok: true, op: op, part_a: a, part_b: b, part_c: c, backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "plan_validate_case_count") {
+        let (ok, em) = ppd_plan_validate_case_count(req.actual_count, req.expected_count)
+        let res = PpdPagingResp { ok: ok, op: op, error: em, backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "plan_status_fill") {
+        let res = PpdPagingResp { ok: true, op: op, value: ppd_plan_status_fill_color(req.status), backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "plan_resolve_module") {
+        let res = PpdPagingResp {
+            ok: true,
+            op: op,
+            value: ppd_plan_resolve_row_module(req.module, req.business_path),
+            backend: "blood",
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "plan_normalize_design_text") {
+        let res = PpdPagingResp {
+            ok: true,
+            op: op,
+            value: ppd_plan_normalize_design_text(req.lines, req.is_steps),
+            backend: "blood",
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "plan_delivery_next_message") {
+        let res = PpdPagingResp {
+            ok: true,
+            op: op,
+            value: ppd_plan_delivery_next_message(req.status, req.code, req.report_id),
+            backend: "blood",
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "builder_default_risk") {
+        let res = PpdPagingResp { ok: true, op: op, value: ppd_builder_default_risk(req.method), backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "builder_is_http_step") {
+        let res = PpdPagingResp { ok: true, op: op, matched: ppd_builder_is_http_step(req.line), backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "builder_is_technical_title") {
+        let res = PpdPagingResp { ok: true, op: op, matched: ppd_builder_is_technical_title(req.title), backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "builder_prose_steps") {
+        let res = PpdPagingResp { ok: true, op: op, lines: ppd_builder_prose_steps(req.text), backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "builder_sanitize_title") {
+        let res = PpdPagingResp { ok: true, op: op, value: ppd_builder_sanitize_title(req.title), backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "builder_is_technical_steps") {
+        let res = PpdPagingResp {
+            ok: true,
+            op: op,
+            matched: ppd_builder_is_technical_steps(req.steps, req.generated_steps),
+            backend: "blood",
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    ppd_bad_request(state, "unknown_op")
+}
+
+pub fn route_runner_evidence_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<PpdEvidenceReq>(body) catch {
+        std.json.Bad { .. } => { return ppd_bad_request(state, "invalid_json") }
+    }
+    let op = req.op.clone()
+    if (op == "compute_action_counts") {
+        let (at, av) = ppd_ev_compute_action_counts(
+            req.kind, req.has_request, req.response_status,
+            req.outcome_actions_total, req.outcome_actions_verified,
+            req.fallback_action_total, req.fallback_done_count,
+        )
+        let res = PpdEvidenceResp { ok: true, op: op, actions_total: at, actions_verified: av, backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "compute_assertion_counts") {
+        let (ast, asp) = ppd_ev_compute_assertion_counts(
+            req.expected_total, req.inline_declared, req.explicit_count,
+            req.explicit_passed, req.inline_passed, req.reported_total,
+        )
+        let res = PpdEvidenceResp { ok: true, op: op, assertions_total: ast, assertions_passed: asp, backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "resolve_cold_replay_status") {
+        let crs = ppd_ev_resolve_cold_replay_status(
+            req.reused, req.has_cold_replay_flag, req.cold_replay_flag,
+            req.outcome_status, req.target_started,
+        )
+        let res = PpdEvidenceResp { ok: true, op: op, cold_replay_status: crs, backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "resolve_canonical_execution") {
+        let ex = ppd_ev_resolve_canonical_execution(
+            req.outcome_status, req.execution_status, req.business_status,
+            req.assertions_total, req.assertions_passed,
+        )
+        let res = PpdEvidenceResp { ok: true, op: op, execution: ex, backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "resolve_stability_grade") {
+        let g = ppd_ev_resolve_stability_grade(
+            req.outcome_status, req.stored_grade, req.batch_statuses, req.business_verified,
+        )
+        let res = PpdEvidenceResp { ok: true, op: op, stability_grade: g, backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "is_complete_cold_replay_evidence") {
+        let ok_ev = ppd_ev_is_complete_cold_replay_evidence(
+            req.outcome_status, req.verification, req.cold_replay, req.attempts_present,
+            req.actions_total, req.actions_verified, req.assertions_total, req.assertions_passed,
+        )
+        let res = PpdEvidenceResp { ok: true, op: op, evidence_complete: ok_ev, backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "resolve_design_version") {
+        let dv = ppd_ev_resolve_design_version(
+            req.case_design_version, req.ext_design_version, req.binding_design_version,
+            req.doc_design_version, req.manifest_design_version, req.case_revision,
+        )
+        let res = PpdEvidenceResp { ok: true, op: op, design_version: dv, backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "evaluate_evidence") {
+        let (at, av) = ppd_ev_compute_action_counts(
+            req.kind, req.has_request, req.response_status,
+            req.outcome_actions_total, req.outcome_actions_verified,
+            req.fallback_action_total, req.fallback_done_count,
+        )
+        let (ast, asp) = ppd_ev_compute_assertion_counts(
+            req.expected_total, req.inline_declared, req.explicit_count,
+            req.explicit_passed, req.inline_passed, req.reported_total,
+        )
+        let crs = ppd_ev_resolve_cold_replay_status(
+            req.reused, req.has_cold_replay_flag, req.cold_replay_flag,
+            req.outcome_status.clone(), req.target_started,
+        )
+        let is_cold = req.target_started && !req.reused && (!req.has_cold_replay_flag || req.cold_replay_flag) && req.outcome_status == "Pass"
+        let ex = ppd_ev_resolve_canonical_execution(
+            req.outcome_status.clone(), req.execution_status, req.business_status, ast, asp,
+        )
+        let complete = ppd_ev_is_complete_cold_replay_evidence(
+            req.outcome_status.clone(), req.verification, is_cold, req.attempts_present, at, av, ast, asp,
+        )
+        let grade = ppd_ev_resolve_stability_grade(
+            req.outcome_status, req.stored_grade, req.batch_statuses, req.business_verified,
+        )
+        let dv = ppd_ev_resolve_design_version(
+            req.case_design_version, req.ext_design_version, req.binding_design_version,
+            req.doc_design_version, req.manifest_design_version, req.case_revision,
+        )
+        let res = PpdEvidenceResp {
+            ok: true,
+            op: op,
+            actions_total: at,
+            actions_verified: av,
+            assertions_total: ast,
+            assertions_passed: asp,
+            cold_replay: is_cold,
+            cold_replay_status: crs,
+            execution: ex,
+            evidence_complete: complete,
+            stability_grade: grade,
+            design_version: dv,
+            backend: "blood",
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    ppd_bad_request(state, "unknown_op")
+}
+
+pub fn route_data_preferences_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<PpdPrefsReq>(body) catch {
+        std.json.Bad { .. } => { return ppd_bad_request(state, "invalid_json") }
+    }
+    let op = req.op.clone()
+    if (op == "validate_compaction") {
+        let (ok, em, en, ti) = ppd_pref_validate_compaction(req.has_enabled, req.enabled, req.tier)
+        let res = PpdPrefsResp { ok: ok, valid: ok, op: op, error: em, enabled: en, tier: ti, backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "validate_jev") {
+        let (ok, em, jev) = ppd_pref_validate_jev(
+            req.has_enabled, req.enabled, req.has_url, req.url, req.has_api_key, req.api_key,
+            req.has_model, req.model, req.has_auto, req.auto,
+            req.current_url, req.current_api_key, req.current_model, req.current_auto,
+        )
+        let res = PpdPrefsResp { ok: ok, valid: ok, op: op, error: em, jev: jev, backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "validate_jev_url") {
+        let (ok, norm) = ppd_pref_validate_jev_url(req.url)
+        let res = PpdPrefsResp { ok: true, valid: ok, op: op, value: norm, backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "validate_jev_model") {
+        let ok = ppd_pref_is_valid_jev_model(req.model)
+        let res = PpdPrefsResp { ok: true, valid: ok, op: op, value: req.model, backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "validate_folder") {
+        let (ok, em, norm) = ppd_pref_validate_folder_setting(req.value, req.name)
+        let res = PpdPrefsResp { ok: ok, valid: ok, op: op, error: em, value: norm, backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "validate_browser") {
+        let (ok, em) = ppd_pref_validate_browser(req.browser)
+        let res = PpdPrefsResp { ok: ok, valid: ok, op: op, error: em, value: req.browser, backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "validate_dashboard") {
+        let (ok, em) = ppd_pref_validate_dashboard(req.has_theme, req.theme, req.has_engine, req.engine)
+        let res = PpdPrefsResp { ok: ok, valid: ok, op: op, error: em, backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "check_data_id") {
+        let (ok, ec, em) = ppd_pref_check_expected_data_id(
+            req.has_expected_data_id, req.expected_data_id, req.current_data_id,
+        )
+        let res = PpdPrefsResp { ok: ok, valid: ok, op: op, error_code: ec, error: em, backend: "blood" }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    ppd_bad_request(state, "unknown_op")
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "r81 paging_plan_prefs_demo core deterministic behaviors" {
+    // 1. Paging: encode/decode cursor, pagination, expiration & validation
+    let items: Vec<str> = ["a", "b", "c", "d", "e"]
+    let p1 = ppd_paging_select(items.clone(), "rev1", "q1", "", false, 2, false)
+    assert(p1.ok && p1.returned == 2 && p1.has_more && p1.selected[0] == "a" && p1.selected[1] == "b")
+    let p2 = ppd_paging_select(items.clone(), "rev1", "q1", p1.next_cursor.clone(), true, 2, false)
+    assert(p2.ok && p2.offset == 2 && p2.returned == 2 && p2.has_more && p2.selected[0] == "c")
+    let p_exp = ppd_paging_select(items.clone(), "rev2", "q1", p1.next_cursor.clone(), true, 2, false)
+    assert(!p_exp.ok && p_exp.error_code == "cursor_expired")
+    let p_all = ppd_paging_select(items, "rev1", "q1", p1.next_cursor, true, 2, true)
+    assert(!p_all.ok && p_all.error_code == "validation_error")
+
+    // 2. Plan schema helpers
+    assert(ppd_plan_normalize_status("Pass") == "通过")
+    assert(ppd_plan_normalize_status("业务未验证") == "未验证")
+    assert(ppd_plan_normalize_status("unknown") == "未执行")
+    assert(ppd_plan_normalize_priority("高优") == "P0")
+    assert(ppd_plan_normalize_priority("medium") == "P1")
+    assert(ppd_plan_normalize_priority("LOW") == "P2")
+    let (r_a, r_b, r_c) = ppd_plan_split_replay_ref("demo/case-1")
+    assert(r_a == "demo" && r_b == "case-1" && r_c == "case-1")
+    let (cnt_ok, _) = ppd_plan_validate_case_count(3, 3)
+    assert(cnt_ok)
+    let (cnt_bad, _) = ppd_plan_validate_case_count(2, 3)
+    assert(!cnt_bad)
+    assert(ppd_plan_status_fill_color("通过") == "E2F0D9")
+    assert(ppd_plan_resolve_row_module("", ["Root", "Orders"]) == "Orders")
+    assert(ppd_plan_normalize_design_text(["Open page", "2. Click save"], true) == "1. Open page\n2. Click save")
+
+    // 3. Builder helpers
+    assert(ppd_builder_is_http_step("GET https://example.com/api/orders"))
+    assert(ppd_builder_is_http_step("post /api/login"))
+    assert(!ppd_builder_is_http_step("Click login button"))
+    assert(ppd_builder_is_technical_title("查询 /api/orders"))
+    assert(ppd_builder_sanitize_title("GET /orders") == PPD_BUILDER_DEFAULT_TITLE)
+    assert(ppd_builder_default_risk("GET") == "read")
+    assert(ppd_builder_default_risk("DELETE") == "delete")
+    assert(ppd_builder_default_risk("POST") == "write")
+    let prose = ppd_builder_prose_steps("1. Step one\ncontinuation\n2. Step two\n")
+    assert(prose.len() == 2 && prose[0] == "1. Step one\ncontinuation" && prose[1] == "2. Step two")
+    assert(ppd_builder_is_technical_steps(["1. GET /api/a", "2. POST /api/b"], []))
+
+    // 4. Runner evidence helpers
+    let (at, av) = ppd_ev_compute_action_counts("api", true, 200, 0, 0, 0, 0)
+    assert(at == 1 && av == 1)
+    let (ast, asp) = ppd_ev_compute_assertion_counts(2, 1, 2, 2, 1, 0)
+    assert(ast == 3 && asp == 3)
+    assert(ppd_ev_resolve_cold_replay_status(false, true, true, "Pass", true) == "passed")
+    assert(ppd_ev_resolve_cold_replay_status(true, true, true, "Pass", true) == "reused")
+    assert(ppd_ev_resolve_canonical_execution("Pass", "completed", "Pass", 3, 3) == "passed")
+    assert(ppd_ev_resolve_canonical_execution("Pass", "completed", "Pass", 3, 2) == "unverified")
+    assert(ppd_ev_resolve_stability_grade("Pass", "Stable", ["Fail", "Pass"], true) == "Flaky")
+    assert(ppd_ev_is_complete_cold_replay_evidence("Pass", "verified", true, true, 1, 1, 3, 3))
+    assert(ppd_ev_resolve_design_version(0, 0, 4, 0, 2, 1) == 4)
+
+    // 5. Data preferences helpers
+    let (c_ok, _, c_en, c_tier) = ppd_pref_validate_compaction(true, true, "256k")
+    assert(c_ok && c_en && c_tier == "256k")
+    let (c_bad, _, _, _) = ppd_pref_validate_compaction(true, true, "64k")
+    assert(!c_bad)
+    let (j_ok, _, jev) = ppd_pref_validate_jev(
+        true, true, true, "https://jev.example.com/v1", false, "", true, "jev-latest",
+        true, true, "https://old.example.com/v1", "secret-old", "jev-old", true,
+    )
+    assert(j_ok && jev.api_key == "" && jev.model == "jev-latest")
+    let (f_bad, _, _) = ppd_pref_validate_folder_setting("/tmp/bad\npath", "sync_dir")
+    assert(!f_bad)
+    let (b_ok, _) = ppd_pref_validate_browser("bundled")
+    assert(b_ok)
+    let (d_ok, _) = ppd_pref_validate_dashboard(true, "dark", true, "playwright")
+    assert(d_ok)
+    let (id_bad, id_code, _) = ppd_pref_check_expected_data_id(true, "id-1", "id-2")
+    assert(!id_bad && id_code == "data_changed")
+}

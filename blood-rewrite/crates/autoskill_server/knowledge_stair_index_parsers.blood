@@ -1,0 +1,2607 @@
+namespace autoskill_server
+
+// R81: Pure deterministic logic migrated from:
+// - skills/autoskill/app/autoskill/knowledge-stair-index.mts
+// - skills/autoskill/app/autoskill/knowledge-stair-parsers.mts
+// Windows-native compatible, zero fs/SQLite/HTTP I/O.
+// Reuses pub helpers from knowledge_tokenize.blood and knowledge_search_load.blood.
+
+// ---------------------------------------------------------------------------
+// Constants (matching knowledge-stair-tokenize.mts / knowledge-stair-index.mts)
+// ---------------------------------------------------------------------------
+
+const KSI_BM25_K1: f64 = 1.4
+const KSI_BM25_K1_PLUS_1: f64 = 2.4
+const KSI_TF_TITLE_MUL: u64 = 4096
+const KSI_TF_ANC_MUL: u64 = 262144
+const KSI_TF_PATH_MUL: u64 = 16777216
+const KSI_MAX_PARSE_DEPTH: u64 = 32
+const KSI_MAX_JSON_LEAF_CHARS: u64 = 2200
+const KSI_MAX_FOLDED_RECORD_CHARS: u64 = 2600
+
+// ---------------------------------------------------------------------------
+// Public request / response structs (prefixed with ksi_ where private)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct ksi_DocumentLeaf {
+    pub section_id: str = ""
+    pub leaf_title: str = ""
+    pub section_title: str = ""
+    pub toc_path: str = ""
+    pub ancestors: str = ""
+    pub level: u64 = 1
+    pub offset: u64 = 0
+    pub length: u64 = 0
+    pub content: str = ""
+    pub is_leaf: bool = true
+    pub is_schema_leaf: bool = false
+    pub is_folded_json: bool = false
+    pub primary_text: str = ""
+}
+
+@derive(std.Json)
+pub struct ksi_CorpusDocInput {
+    pub path: str = ""
+    pub title: str = ""
+    pub leaves: Vec<ksi_DocumentLeaf> = []
+}
+
+@derive(std.Json)
+pub struct ksi_PostingSummary {
+    pub term: str = ""
+    pub idf: f64 = 0.0
+    pub doc_combined: f64 = 0.0
+    pub freq: u64 = 0
+    pub start: u64 = 0
+    pub end: u64 = 0
+}
+
+@derive(std.Json)
+pub struct ksi_IndexEntrySummary {
+    pub path: str = ""
+    pub doc_title: str = ""
+    pub doc_id: u64 = 0
+    pub section_id: str = ""
+    pub has_cjk: bool = false
+    pub norm_primary_text: str = ""
+}
+
+@derive(std.Json)
+pub struct ksi_PrimaryTerm {
+    pub orig: str = ""
+    pub term: str = ""
+    pub is_exact: bool = true
+    pub is_code_or_num: bool = false
+}
+
+@derive(std.Json)
+pub struct ksi_WeightedTerm {
+    pub term: str = ""
+    pub weight: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct ksi_ConceptItem {
+    pub id: str = ""
+    pub terms: Vec<str> = []
+    pub is_bridged: bool = false
+    pub group_weight: f64 = 1.0
+}
+
+@derive(std.Json)
+pub struct ksi_IndexEvalReq {
+    pub op: str = ""
+    pub text: str = ""
+    pub query: str = ""
+    pub noise_kind: str = "schema"
+    pub docs: Vec<ksi_CorpusDocInput> = []
+}
+
+@derive(std.Json)
+pub struct ksi_IndexEvalResp {
+    pub ok: bool = true
+    pub op: str = ""
+    pub matched: bool = false
+    pub total_docs: u64 = 0
+    pub total_leaves: u64 = 0
+    pub cjk_leaf_count: u64 = 0
+    pub cjk_token_ratio: f64 = 0.0
+    pub has_ascii_dominant_doc: bool = false
+    pub doc_is_ascii_dominant: Vec<u64> = []
+    pub avg_title: f64 = 1.0
+    pub avg_anc: f64 = 1.0
+    pub avg_body: f64 = 1.0
+    pub avg_path: f64 = 1.0
+    pub total_postings: u64 = 0
+    pub vocab_size: u64 = 0
+    pub postings: Vec<ksi_PostingSummary> = []
+    pub entries: Vec<ksi_IndexEntrySummary> = []
+    pub weighted_terms: Vec<ksi_WeightedTerm> = []
+    pub primary_terms: Vec<ksi_PrimaryTerm> = []
+    pub concepts: Vec<ksi_ConceptItem> = []
+    pub in_vocab_primary_count: u64 = 0
+    pub bridged_groups_count: u64 = 0
+    pub is_cross_lingual: bool = false
+    pub backend: str = "blood"
+}
+
+@derive(std.Json)
+pub struct ksi_ParsersEvalReq {
+    pub op: str = ""
+    pub rel_path: str = ""
+    pub text: str = ""
+    pub ext: str = ""
+}
+
+@derive(std.Json)
+pub struct ksi_ParsersEvalResp {
+    pub ok: bool = true
+    pub op: str = ""
+    pub text: str = ""
+    pub cells: Vec<str> = []
+    pub leaves: Vec<ksi_DocumentLeaf> = []
+    pub leaf_count: u64 = 0
+    pub backend: str = "blood"
+}
+
+// ---------------------------------------------------------------------------
+// Shared internal string / UTF-8 / vec helpers (all prefixed with ksi_)
+// ---------------------------------------------------------------------------
+
+struct ksi_RawPosting {
+    term: str
+    entry_indices: Vec<u64>
+    packed_tfs: Vec<u64>
+}
+
+struct ksi_StrCount {
+    key: str
+    count: u64
+}
+
+struct ksi_MdNode {
+    level: u64
+    title: str
+    line_index: u64
+    offset: u64
+}
+
+struct ksi_PlainHeader {
+    title: str
+    line_index: u64
+    offset: u64
+}
+
+struct ksi_YamlStackItem {
+    indent: u64
+    key: str
+    offset: u64
+    line_index: u64
+}
+
+struct ksi_YamlBlock {
+    indent: u64
+    key: str
+    ancestors: Vec<str>
+    offset: u64
+    line_index: u64
+}
+
+struct ksi_HtmlHeading {
+    level: u64
+    title: str
+    index: u64
+    end_index: u64
+}
+
+struct ksi_MatchedCjkGroup {
+    group_id: u64
+    phrase: str
+    peers: Vec<str>
+    weight: f64
+}
+
+struct ksi_BuiltIndex {
+    entries: Vec<ksi_IndexEntrySummary>
+    postings: Vec<ksi_PostingSummary>
+    posting_ids: Vec<u64>
+    posting_weights: Vec<f64>
+    total_docs: u64
+    total_leaves: u64
+    cjk_leaf_count: u64
+    cjk_token_ratio: f64
+    doc_is_ascii_dominant: Vec<u64>
+    has_ascii_dominant_doc: bool
+    ascii_vocab: Vec<str>
+    avg_title: f64
+    avg_anc: f64
+    avg_body: f64
+    avg_path: f64
+    total_postings: u64
+}
+
+fn ksi_ascii_lower(s: str) -> str {
+    let bs = std.bytes.of_str(s.clone())
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bs.len()) {
+        let c = bs[i]
+        if (c >= 65 && c <= 90) {
+            out.push(c + 32)
+        } else {
+            out.push(c)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn ksi_is_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn ksi_is_lower_alpha(b: u8) -> bool {
+    b >= 97 && b <= 122
+}
+
+fn ksi_is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn ksi_is_alnum(b: u8) -> bool {
+    ksi_is_alpha(b) || ksi_is_digit(b)
+}
+
+fn ksi_is_word_char(b: u8) -> bool {
+    ksi_is_alnum(b) || b == 95
+}
+
+fn ksi_is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn ksi_starts_with(s: str, prefix: str) -> bool {
+    if (prefix.len() > s.len()) { return false }
+    s[0..prefix.len()] == prefix
+}
+
+fn ksi_starts_with_at(s: str, pos: u64, prefix: str) -> bool {
+    if (pos + prefix.len() > s.len()) { return false }
+    s[pos..(pos + prefix.len())] == prefix
+}
+
+fn ksi_ends_with(s: str, suffix: str) -> bool {
+    if (suffix.len() > s.len()) { return false }
+    s[(s.len() - suffix.len())..s.len()] == suffix
+}
+
+fn ksi_contains(s: str, sub: str) -> bool {
+    if (sub.len() == 0) { return true }
+    let idx = s.find(sub) ?? s.len()
+    idx < s.len()
+}
+
+fn ksi_slice_safe(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let a = if (start < n) { start } else { n }
+    let b = if (end < n) { end } else { n }
+    if (a >= b) { return "" }
+    s[a..b].clone()
+}
+
+fn ksi_trim_start_len(s: str) -> u64 {
+    let bs = std.bytes.of_str(s)
+    let i: u64 = 0
+    while (i < bs.len() && ksi_is_ws(bs[i])) {
+        i += 1
+    }
+    i
+}
+
+fn ksi_trim_start(s: str) -> str {
+    let idx = ksi_trim_start_len(s.clone())
+    ksi_slice_safe(s, idx, s.len())
+}
+
+fn ksi_strip_bom(s: str) -> str {
+    let bs = std.bytes.of_str(s.clone())
+    if (bs.len() >= 3 && bs[0] == 239 && bs[1] == 187 && bs[2] == 191) {
+        return ksi_slice_safe(s, 3, bs.len())
+    }
+    s.clone()
+}
+
+fn ksi_replace_all(s: str, from: str, to: str) -> str {
+    if (from.len() == 0) { return s.clone() }
+    let out = ""
+    let pos: u64 = 0
+    let n = s.len()
+    while (pos < n) {
+        let rem = ksi_slice_safe(s, pos, n)
+        let idx = rem.find(from.clone()) ?? rem.len()
+        if (idx < rem.len()) {
+            out.push(ksi_slice_safe(rem, 0, idx))
+            out.push(to.clone())
+            pos = pos + idx + from.len()
+        } else {
+            out.push(rem)
+            break
+        }
+    }
+    out
+}
+
+fn ksi_split_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs = std.bytes.of_str(s.clone())
+    let n = bs.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while (i < n) {
+        if (bs[i] == 10) {
+            let end = if (i > start && bs[i - 1] == 13) { i - 1 } else { i }
+            out.push(ksi_slice_safe(s, start, end))
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(ksi_slice_safe(s, start, n))
+    out
+}
+
+fn ksi_join(xs: Vec<str>, sep: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while (i < xs.len()) {
+        if (i > 0) { out.push(sep.clone()) }
+        out.push(xs[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn ksi_clone_str_vec(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < xs.len()) {
+        out.push(xs[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn ksi_vec_contains(xs: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while (i < xs.len()) {
+        if (xs[i] == target) { return true }
+        i += 1
+    }
+    false
+}
+
+fn ksi_push_unique(xs: Vec<str>, item: str) -> Vec<str> {
+    let out = ksi_clone_str_vec(xs)
+    if (!ksi_vec_contains(ksi_clone_str_vec(out), item.clone())) {
+        out.push(item.clone())
+    }
+    out
+}
+
+fn ksi_decode_codepoints(s: str) -> Vec<u32> {
+    let bs = std.bytes.of_str(s)
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while (i < bs.len()) {
+        let b0 = bs[i].to_u32()
+        if (b0 < 0x80) {
+            out.push(b0)
+            i += 1
+        } else if ((b0 & 0xE0) == 0xC0 && i + 1 < bs.len()) {
+            let b1 = bs[i + 1].to_u32()
+            out.push(((b0 & 0x1F) << 6) | (b1 & 0x3F))
+            i += 2
+        } else if ((b0 & 0xF0) == 0xE0 && i + 2 < bs.len()) {
+            let b1 = bs[i + 1].to_u32()
+            let b2 = bs[i + 2].to_u32()
+            out.push(((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F))
+            i += 3
+        } else if ((b0 & 0xF8) == 0xF0 && i + 3 < bs.len()) {
+            let b1 = bs[i + 1].to_u32()
+            let b2 = bs[i + 2].to_u32()
+            let b3 = bs[i + 3].to_u32()
+            out.push(((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F))
+            i += 4
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+fn ksi_encode_codepoint(cp: u32) -> str {
+    let buf: Vec<u8> = []
+    if (cp < 0x80) {
+        buf.push(cp.to_u8())
+    } else if (cp < 0x800) {
+        buf.push((0xC0 | (cp >> 6)).to_u8())
+        buf.push((0x80 | (cp & 0x3F)).to_u8())
+    } else if (cp < 0x10000) {
+        buf.push((0xE0 | (cp >> 12)).to_u8())
+        buf.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        buf.push((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        buf.push((0xF0 | (cp >> 18)).to_u8())
+        buf.push((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        buf.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        buf.push((0x80 | (cp & 0x3F)).to_u8())
+    }
+    std.text.from_utf8(buf) ?? ""
+}
+
+fn ksi_has_cjk(s: str) -> bool {
+    let cps = ksi_decode_codepoints(s)
+    let i: u64 = 0
+    while (i < cps.len()) {
+        if (is_cjk_code(cps[i])) { return true }
+        i += 1
+    }
+    false
+}
+
+fn ksi_first_codepoint_is_cjk(s: str) -> bool {
+    let cps = ksi_decode_codepoints(s)
+    if (cps.len() == 0) { return false }
+    is_cjk_code(cps[0])
+}
+
+fn ksi_is_ascii_vocab_term(tok: str) -> bool {
+    let bs = std.bytes.of_str(tok)
+    if (bs.len() < 5) { return false }
+    let i: u64 = 0
+    while (i < bs.len()) {
+        if (!ksi_is_lower_alpha(bs[i])) { return false }
+        i += 1
+    }
+    true
+}
+
+fn ksi_pow12(x: f64) -> f64 {
+    // Approximate x^1.2 = x * exp(0.2 * ln(x)) for x > 0
+    if (x <= 0.0) { return 0.0 }
+    let lnx = ksl_ln(x)
+    let u = 0.2 * lnx
+    // exp(u) via range reduction + Taylor series
+    let k: i64 = 0
+    let r = u
+    while (r > 0.5) {
+        r = r - 0.6931471805599453
+        k += 1
+    }
+    while (r < -0.5) {
+        r = r + 0.6931471805599453
+        k -= 1
+    }
+    let term: f64 = 1.0
+    let sum: f64 = 1.0
+    let i: u64 = 1
+    while (i <= 10) {
+        term = term * r / i.to_f64()
+        sum = sum + term
+        i += 1
+    }
+    let p = sum
+    let j: i64 = 0
+    while (j < k) { p = p * 2.0; j += 1 }
+    let m: i64 = 0
+    while (m > k) { p = p * 0.5; m -= 1 }
+    x * p
+}
+
+fn ksi_round4(x: f64) -> f64 {
+    let scaled = ((x * 10000.0) + 0.5).to_i64()
+    scaled.to_f64() / 10000.0
+}
+
+fn ksi_make_section_id(rel_path: str, idx: u64, key: str) -> str {
+    let seed = "${rel_path}#${std.text.show(idx)}#${key}"
+    let hex = sha256_hex_str(seed)
+    let pref = hex[0..8].clone()
+    "sec_${pref}"
+}
+
+// ---------------------------------------------------------------------------
+// Regex equivalents from knowledge-stair-index.mts
+// ---------------------------------------------------------------------------
+
+// STRICT_CODE_RE = /[A-Z0-9]{2,}_[A-Z0-9_]+|\/[a-z0-9_/-]{4,}/i
+fn ksi_is_strict_code(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    let n = bs.len()
+    let i: u64 = 0
+    while (i < n) {
+        // Branch 1: [A-Za-z0-9]{2,}_[A-Za-z0-9_]+
+        if (ksi_is_alnum(bs[i])) {
+            let start = i
+            let j = i
+            while (j < n && ksi_is_alnum(bs[j])) { j += 1 }
+            if (j - start >= 2 && j < n && bs[j] == 95) {
+                if (j + 1 < n && (ksi_is_alnum(bs[j + 1]) || bs[j + 1] == 95)) {
+                    return true
+                }
+            }
+        }
+        // Branch 2: /[a-zA-Z0-9_/-]{4,}
+        if (bs[i] == 47) {
+            let k = i + 1
+            while (k < n) {
+                let c = bs[k]
+                if (ksi_is_alnum(c) || c == 95 || c == 47 || c == 45) {
+                    k += 1
+                } else {
+                    break
+                }
+            }
+            if (k - (i + 1) >= 4) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+// CODE_OR_NUM_RE = /[0-9_/:=-]|^[a-z][a-z0-9]+$/
+fn ksi_is_code_or_num(tok: str) -> bool {
+    let bs = std.bytes.of_str(tok)
+    let n = bs.len()
+    if (n == 0) { return false }
+    let i: u64 = 0
+    while (i < n) {
+        let c = bs[i]
+        if (ksi_is_digit(c) || c == 95 || c == 47 || c == 58 || c == 61 || c == 45) {
+            return true
+        }
+        i += 1
+    }
+    if (n >= 2 && ksi_is_lower_alpha(bs[0])) {
+        let all_ok = true
+        let j: u64 = 1
+        while (j < n) {
+            if (!ksi_is_lower_alpha(bs[j]) && !ksi_is_digit(bs[j])) {
+                all_ok = false
+                break
+            }
+            j += 1
+        }
+        if (all_ok) { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Noise token sets & bilingual concept synonyms (from knowledge-stair-tokenize.mts)
+// ---------------------------------------------------------------------------
+
+fn ksi_is_schema_noise(tok: str) -> bool {
+    tok == "type" || tok == "nullable" || tok == "primary" || tok == "primary_key"
+        || tok == "foreign_key" || tok == "unique" || tok == "default" || tok == "autoincrement"
+        || tok == "varchar" || tok == "nvarchar" || tok == "char" || tok == "text"
+        || tok == "int" || tok == "integer" || tok == "bigint" || tok == "smallint"
+        || tok == "tinyint" || tok == "decimal" || tok == "numeric" || tok == "float"
+        || tok == "double" || tok == "real" || tok == "boolean" || tok == "bool"
+        || tok == "date" || tok == "datetime" || tok == "timestamp" || tok == "json"
+        || tok == "jsonb" || tok == "blob" || tok == "clob" || tok == "uuid"
+        || tok == "enum" || tok == "null" || tok == "true" || tok == "false"
+        || tok == "csv" || tok == "tsv" || tok == "xlsx" || tok == "parquet"
+        || tok == "sql" || tok == "ddl" || tok == "worksheet" || tok == "columns"
+        || tok == "rows" || tok == "files" || tok == "tables" || tok == "format"
+        || tok == "source" || tok == "schema" || tok == "properties" || tok == "required"
+        || tok == "additionalproperties" || tok == "items" || tok == "string"
+        || tok == "number" || tok == "object" || tok == "array" || tok == "nullcells"
+        || tok == "nullsemantics" || tok == "originalddlavailable"
+}
+
+fn ksi_is_json_fold_noise(tok: str) -> bool {
+    tok == "null" || tok == "true" || tok == "false"
+}
+
+fn ksi_is_noise(tok: str, noise_kind: u64) -> bool {
+    if (noise_kind == 1) { return ksi_is_schema_noise(tok) }
+    if (noise_kind == 2) { return ksi_is_json_fold_noise(tok) }
+    false
+}
+
+fn ksi_synonym_peers(term: str) -> Vec<str> {
+    let t = ksi_ascii_lower(term)
+    if (t == "幂等" || t == "防重" || t == "重复提交" || t == "idempotency" || t == "idempotent" || t == "dedup") {
+        return ksi_remove_self(["幂等", "防重", "重复提交", "idempotency", "idempotent", "dedup"], t)
+    }
+    if (t == "限流" || t == "频控" || t == "rate" || t == "ratelimit" || t == "throttle" || t == "qps" || t == "429") {
+        return ksi_remove_self(["限流", "频控", "rate", "ratelimit", "throttle", "qps", "429"], t)
+    }
+    if (t == "熔断" || t == "降级" || t == "circuit" || t == "breaker" || t == "fallback" || t == "degrade") {
+        return ksi_remove_self(["熔断", "降级", "circuit", "breaker", "fallback", "degrade"], t)
+    }
+    if (t == "认证" || t == "登录" || t == "身份验证" || t == "authentication" || t == "authn" || t == "login" || t == "oauth") {
+        return ksi_remove_self(["认证", "登录", "身份验证", "authentication", "authn", "login", "oauth"], t)
+    }
+    if (t == "权限" || t == "鉴权" || t == "越权" || t == "rbac" || t == "idor" || t == "authorization" || t == "permission") {
+        return ksi_remove_self(["权限", "鉴权", "越权", "rbac", "idor", "authorization", "permission"], t)
+    }
+    if (t == "退款" || t == "退货" || t == "售后" || t == "refund" || t == "chargeback" || t == "aftersale") {
+        return ksi_remove_self(["退款", "退货", "售后", "refund", "chargeback", "aftersale"], t)
+    }
+    if (t == "库存" || t == "超卖" || t == "缺货" || t == "inventory" || t == "stock" || t == "oversell") {
+        return ksi_remove_self(["库存", "超卖", "缺货", "inventory", "stock", "oversell"], t)
+    }
+    if (t == "订单" || t == "下单" || t == "order" || t == "sales" || t == "revenue") {
+        return ksi_remove_self(["订单", "下单", "order", "sales", "revenue"], t)
+    }
+    if (t == "支付" || t == "付款" || t == "payment" || t == "pay" || t == "payout") {
+        return ksi_remove_self(["支付", "付款", "payment", "pay", "payout"], t)
+    }
+    if (t == "超时" || t == "timeout" || t == "ttl" || t == "expire" || t == "expiration") {
+        return ksi_remove_self(["超时", "timeout", "ttl", "expire", "expiration"], t)
+    }
+    if (t == "重试" || t == "退避" || t == "retry" || t == "retryable" || t == "backoff") {
+        return ksi_remove_self(["重试", "退避", "retry", "retryable", "backoff"], t)
+    }
+    if (t == "缓存" || t == "cache" || t == "caching" || t == "redis" || t == "etag") {
+        return ksi_remove_self(["缓存", "cache", "caching", "redis", "etag"], t)
+    }
+    if (t == "对账" || t == "清分" || t == "结算" || t == "reconcile" || t == "reconciliation" || t == "settlement") {
+        return ksi_remove_self(["对账", "清分", "结算", "reconcile", "reconciliation", "settlement"], t)
+    }
+    if (t == "优惠券" || t == "折扣" || t == "coupon" || t == "discount" || t == "voucher" || t == "promo") {
+        return ksi_remove_self(["优惠券", "折扣", "coupon", "discount", "voucher", "promo"], t)
+    }
+    if (t == "客户" || t == "用户" || t == "customer" || t == "client" || t == "user" || t == "buyer") {
+        return ksi_remove_self(["客户", "用户", "customer", "client", "user", "buyer"], t)
+    }
+    if (t == "欺诈" || t == "风控" || t == "fraud" || t == "fraudulent") {
+        return ksi_remove_self(["欺诈", "风控", "fraud", "fraudulent"], t)
+    }
+    []
+}
+
+fn ksi_remove_self(xs: Vec<str>, self_term: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < xs.len()) {
+        if (xs[i] != self_term) {
+            out.push(xs[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+fn ksi_cjk_phrase_group_id(phrase: str) -> u64 {
+    if (phrase == "重复提交" || phrase == "幂等" || phrase == "防重") { return 1 }
+    if (phrase == "速率限制" || phrase == "限流" || phrase == "频控") { return 2 }
+    if (phrase == "熔断" || phrase == "降级") { return 3 }
+    if (phrase == "身份验证" || phrase == "认证" || phrase == "登录") { return 4 }
+    if (phrase == "权限" || phrase == "鉴权" || phrase == "越权") { return 5 }
+    if (phrase == "退款" || phrase == "退货" || phrase == "售后") { return 6 }
+    if (phrase == "库存" || phrase == "超卖" || phrase == "缺货") { return 7 }
+    if (phrase == "订单" || phrase == "下单") { return 8 }
+    if (phrase == "支付" || phrase == "付款") { return 9 }
+    if (phrase == "超时") { return 10 }
+    if (phrase == "重试" || phrase == "退避") { return 11 }
+    if (phrase == "缓存") { return 12 }
+    if (phrase == "对账" || phrase == "清分" || phrase == "结算") { return 13 }
+    if (phrase == "优惠券" || phrase == "折扣") { return 14 }
+    if (phrase == "客户" || phrase == "用户") { return 15 }
+    if (phrase == "欺诈" || phrase == "风控") { return 16 }
+    0
+}
+
+fn ksi_cjk_known_phrases() -> Vec<str> {
+    // Sorted longest-first for greedy longest match
+    [
+        "重复提交", "速率限制", "身份验证", "优惠券",
+        "幂等", "防重", "限流", "频控", "熔断", "降级",
+        "认证", "登录", "权限", "鉴权", "越权",
+        "退款", "退货", "售后", "库存", "超卖", "缺货",
+        "订单", "下单", "支付", "付款", "超时",
+        "重试", "退避", "缓存", "对账", "清分", "结算",
+        "折扣", "客户", "用户", "欺诈", "风控",
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Postings & BM25F corpus index builder (knowledge-stair-index.mts)
+// ---------------------------------------------------------------------------
+
+fn ksi_find_posting(postings: Vec<ksi_RawPosting>, term: str) -> u64 {
+    let i: u64 = 0
+    while (i < postings.len()) {
+        if (postings[i].term == term) { return i }
+        i += 1
+    }
+    postings.len()
+}
+
+fn ksi_find_posting_summary(postings: Vec<ksi_PostingSummary>, term: str) -> u64 {
+    let i: u64 = 0
+    while (i < postings.len()) {
+        if (postings[i].term == term) { return i }
+        i += 1
+    }
+    postings.len()
+}
+
+fn ksi_add_posting(
+    postings: Vec<ksi_RawPosting>,
+    term: str,
+    entry_idx: u64,
+    packed_add: u64,
+) -> (Vec<ksi_RawPosting>, u64) {
+    let out = postings.clone()
+    let added: u64 = 0
+    let idx = ksi_find_posting_ref(out, term.clone())
+    if (idx < out.len()) {
+        let len_e = out[idx].entry_indices.len()
+        if (len_e > 0 && out[idx].entry_indices[len_e - 1] == entry_idx) {
+            out[idx].packed_tfs[len_e - 1] = out[idx].packed_tfs[len_e - 1] + packed_add
+        } else {
+            out[idx].entry_indices.push(entry_idx)
+            out[idx].packed_tfs.push(packed_add)
+            added = 1
+        }
+    } else {
+        let ei: Vec<u64> = [entry_idx]
+        let pt: Vec<u64> = [packed_add]
+        out.push(ksi_RawPosting { term: term.clone(), entry_indices: ei, packed_tfs: pt })
+        added = 1
+    }
+    (out, added)
+}
+
+fn ksi_find_posting_ref(postings: Vec<ksi_RawPosting>, term: str) -> u64 {
+    let i: u64 = 0
+    while (i < postings.len()) {
+        if (postings[i].term == term) { return i }
+        i += 1
+    }
+    postings.len()
+}
+
+fn ksi_inc_str_count(xs: Vec<ksi_StrCount>, key: str) -> Vec<ksi_StrCount> {
+    let out = xs.clone()
+    let i: u64 = 0
+    while (i < out.len()) {
+        if (out[i].key == key) {
+            out[i].count = out[i].count + 1
+            return out
+        }
+        i += 1
+    }
+    out.push(ksi_StrCount { key: key.clone(), count: 1 })
+    out
+}
+
+fn ksi_get_str_count(xs: Vec<ksi_StrCount>, key: str) -> u64 {
+    let i: u64 = 0
+    while (i < xs.len()) {
+        if (xs[i].key == key) { return xs[i].count }
+        i += 1
+    }
+    0
+}
+
+fn ksi_build_corpus_index(docs: Vec<ksi_CorpusDocInput>) -> ksi_BuiltIndex {
+    let entries: Vec<ksi_IndexEntrySummary> = []
+    let raw_postings: Vec<ksi_RawPosting> = []
+    let doc_paths: Vec<str> = []
+    let doc_term_sets: Vec<Vec<str>> = []
+    let ascii_vocab: Vec<str> = []
+
+    let d: u64 = 0
+    while (d < docs.len()) {
+        let dp = docs[d].path.clone()
+        if (!ksi_vec_contains(ksi_clone_str_vec(doc_paths), dp.clone())) {
+            doc_paths.push(dp)
+            let empty_set: Vec<str> = []
+            doc_term_sets.push(empty_set)
+        }
+        d += 1
+    }
+    let total_docs = doc_paths.len()
+    let track_doc_terms = total_docs >= 2
+
+    let title_lens: Vec<u64> = []
+    let anc_lens: Vec<u64> = []
+    let body_lens: Vec<u64> = []
+    let path_lens: Vec<u64> = []
+
+    let sum_title: u64 = 0
+    let sum_anc: u64 = 0
+    let sum_body: u64 = 0
+    let sum_path: u64 = 0
+    let cjk_leaf_count: u64 = 0
+    let cjk_token_count: u64 = 0
+    let ascii_token_count: u64 = 0
+    let total_postings: u64 = 0
+
+    let di: u64 = 0
+    while (di < docs.len()) {
+        let doc = docs[di]
+        let doc_id: u64 = 0
+        let pi: u64 = 0
+        while (pi < doc_paths.len()) {
+            if (doc_paths[pi] == doc.path) {
+                doc_id = pi
+                break
+            }
+            pi += 1
+        }
+
+        let (path_toks, _, _) = tokenize_text(doc.path.clone(), false)
+        let path_tf = build_term_freq(path_toks)
+        let path_len = if (path_toks.len() > 0) { path_toks.len() } else { 1 }
+
+        let li: u64 = 0
+        while (li < doc.leaves.len()) {
+            let leaf = doc.leaves[li]
+            let entry_idx = entries.len()
+            let noise_kind: u64 = if (leaf.is_schema_leaf) { 1 } else if (leaf.is_folded_json) { 2 } else { 0 }
+
+            let title_src = if (leaf.primary_text != "") {
+                "${leaf.leaf_title} ${leaf.primary_text}"
+            } else {
+                leaf.leaf_title.clone()
+            }
+            let (t_toks, t_ac, t_cc) = tokenize_text(title_src, false)
+            let (a_toks, a_ac, a_cc) = tokenize_text(leaf.ancestors.clone(), false)
+            let (b_toks, b_ac, b_cc) = tokenize_text(leaf.content.clone(), false)
+
+            ascii_token_count = ascii_token_count + t_ac + a_ac + b_ac
+            cjk_token_count = cjk_token_count + t_cc + a_cc + b_cc
+
+            let t_used: u64 = 0
+            let ti: u64 = 0
+            while (ti < t_toks.len()) {
+                let tok = t_toks[ti].clone()
+                if (!ksi_is_noise(tok.clone(), noise_kind)) {
+                    let (rp2, added) = ksi_add_posting(raw_postings, tok.clone(), entry_idx, KSI_TF_TITLE_MUL)
+                    raw_postings = rp2
+                    total_postings = total_postings + added
+                    if (track_doc_terms) {
+                        doc_term_sets[doc_id] = ksi_push_unique(doc_term_sets[doc_id], tok.clone())
+                    }
+                    if (ksi_is_ascii_vocab_term(tok.clone())) {
+                        ascii_vocab = ksi_push_unique(ascii_vocab, tok)
+                    }
+                    t_used += 1
+                }
+                ti += 1
+            }
+
+            let a_used: u64 = 0
+            let ai: u64 = 0
+            while (ai < a_toks.len()) {
+                let tok = a_toks[ai].clone()
+                if (!ksi_is_noise(tok.clone(), noise_kind)) {
+                    let (rp2, added) = ksi_add_posting(raw_postings, tok.clone(), entry_idx, KSI_TF_ANC_MUL)
+                    raw_postings = rp2
+                    total_postings = total_postings + added
+                    if (track_doc_terms) {
+                        doc_term_sets[doc_id] = ksi_push_unique(doc_term_sets[doc_id], tok.clone())
+                    }
+                    if (ksi_is_ascii_vocab_term(tok.clone())) {
+                        ascii_vocab = ksi_push_unique(ascii_vocab, tok)
+                    }
+                    a_used += 1
+                }
+                ai += 1
+            }
+
+            let b_used: u64 = 0
+            let bi: u64 = 0
+            while (bi < b_toks.len()) {
+                let tok = b_toks[bi].clone()
+                if (!ksi_is_noise(tok.clone(), noise_kind)) {
+                    let (rp2, added) = ksi_add_posting(raw_postings, tok.clone(), entry_idx, 1)
+                    raw_postings = rp2
+                    total_postings = total_postings + added
+                    if (track_doc_terms) {
+                        doc_term_sets[doc_id] = ksi_push_unique(doc_term_sets[doc_id], tok.clone())
+                    }
+                    if (ksi_is_ascii_vocab_term(tok.clone())) {
+                        ascii_vocab = ksi_push_unique(ascii_vocab, tok)
+                    }
+                    b_used += 1
+                }
+                bi += 1
+            }
+
+            let pe: u64 = 0
+            while (pe < path_tf.len()) {
+                let pterm = path_tf[pe].term.clone()
+                let pcnt = path_tf[pe].count
+                if (!ksi_is_noise(pterm.clone(), noise_kind)) {
+                    let (rp2, added) = ksi_add_posting(raw_postings, pterm.clone(), entry_idx, pcnt * KSI_TF_PATH_MUL)
+                    raw_postings = rp2
+                    total_postings = total_postings + added
+                    if (track_doc_terms) {
+                        doc_term_sets[doc_id] = ksi_push_unique(doc_term_sets[doc_id], pterm.clone())
+                    }
+                    if (ksi_is_ascii_vocab_term(pterm.clone())) {
+                        ascii_vocab = ksi_push_unique(ascii_vocab, pterm)
+                    }
+                }
+                pe += 1
+            }
+
+            let t_len = if (t_used > 0) { t_used } else { 1 }
+            let a_len = if (a_used > 0) { a_used } else { 1 }
+            let b_len = if (b_used > 0) { b_used } else { 1 }
+
+            title_lens.push(t_len)
+            anc_lens.push(a_len)
+            body_lens.push(b_len)
+            path_lens.push(path_len)
+
+            sum_title = sum_title + t_len
+            sum_anc = sum_anc + a_len
+            sum_body = sum_body + b_len
+            sum_path = sum_path + path_len
+
+            let lower_text = ksi_ascii_lower("${leaf.toc_path}\n${leaf.content}")
+            let leaf_cjk = ksi_has_cjk(lower_text)
+            if (leaf_cjk) { cjk_leaf_count += 1 }
+            let norm_primary = normalize_phrase_text(if (leaf.primary_text != "") { leaf.primary_text.clone() } else { leaf.leaf_title.clone() })
+            entries.push(ksi_IndexEntrySummary {
+                path: doc.path.clone(),
+                doc_title: doc.title.clone(),
+                doc_id: doc_id,
+                section_id: leaf.section_id.clone(),
+                has_cjk: leaf_cjk,
+                norm_primary_text: norm_primary,
+            })
+            li += 1
+        }
+        di += 1
+    }
+
+    let doc_df: Vec<ksi_StrCount> = []
+    let doc_is_ascii_dom: Vec<u64> = []
+    let has_ascii_dom = false
+    if (track_doc_terms) {
+        let d2: u64 = 0
+        while (d2 < total_docs) {
+            let d_cjk: u64 = 0
+            let d_ascii: u64 = 0
+            let tset = doc_term_sets[d2]
+            let ti2: u64 = 0
+            while (ti2 < tset.len()) {
+                let tm = tset[ti2].clone()
+                doc_df = ksi_inc_str_count(doc_df, tm.clone())
+                if (ksi_first_codepoint_is_cjk(tm)) {
+                    d_cjk += 1
+                } else {
+                    d_ascii += 1
+                }
+                ti2 += 1
+            }
+            if (d_ascii > 0 && (d_cjk.to_f64() / (d_cjk + d_ascii).to_f64()) < 0.25) {
+                doc_is_ascii_dom.push(1)
+                has_ascii_dom = true
+            } else {
+                doc_is_ascii_dom.push(0)
+            }
+            d2 += 1
+        }
+    } else if (total_docs == 1) {
+        if (ascii_token_count > 0 && (cjk_token_count.to_f64() / (cjk_token_count + ascii_token_count).to_f64()) < 0.25) {
+            doc_is_ascii_dom.push(1)
+            has_ascii_dom = true
+        } else {
+            doc_is_ascii_dom.push(0)
+        }
+    }
+
+    let total_leaves = entries.len()
+    let denom = if (total_leaves > 0) { total_leaves.to_f64() } else { 1.0 }
+    let avg_title = if (sum_title > 0) { sum_title.to_f64() / denom } else { 1.0 }
+    let avg_anc = if (sum_anc > 0) { sum_anc.to_f64() / denom } else { 1.0 }
+    let avg_body = if (sum_body > 0) { sum_body.to_f64() / denom } else { 1.0 }
+    let avg_path = if (sum_path > 0) { sum_path.to_f64() / denom } else { 1.0 }
+
+    let title_factors: Vec<f64> = []
+    let anc_factors: Vec<f64> = []
+    let body_factors: Vec<f64> = []
+    let path_factors: Vec<f64> = []
+    let fi: u64 = 0
+    while (fi < total_leaves) {
+        title_factors.push(3.4 / (0.45 + 0.55 * (title_lens[fi].to_f64() / avg_title)))
+        anc_factors.push(2.2 / (0.55 + 0.45 * (anc_lens[fi].to_f64() / avg_anc)))
+        body_factors.push(1.1 / (0.35 + 0.65 * (body_lens[fi].to_f64() / avg_body)))
+        path_factors.push(0.9 / (0.65 + 0.35 * (path_lens[fi].to_f64() / avg_path)))
+        fi += 1
+    }
+
+    let posting_ids: Vec<u64> = []
+    let posting_weights: Vec<f64> = []
+    let postings: Vec<ksi_PostingSummary> = []
+    let slab_cursor: u64 = 0
+
+    let ri: u64 = 0
+    while (ri < raw_postings.len()) {
+        let rp = raw_postings[ri]
+        let freq = rp.entry_indices.len()
+        let idf = ksl_ln(1.0 + (total_leaves.to_f64() - freq.to_f64() + 0.5) / (freq.to_f64() + 0.5))
+        let dfreq = if (track_doc_terms) { ksi_get_str_count(doc_df, rp.term.clone()) } else { 0 }
+        let doc_idf = if (dfreq > 0) {
+            ksl_ln(1.0 + (total_docs.to_f64() - dfreq.to_f64() + 0.5) / (dfreq.to_f64() + 0.5))
+        } else {
+            0.0
+        }
+        let doc_combined = if (track_doc_terms) {
+            ksi_pow12(doc_idf) * 1.45 + idf * 0.22
+        } else {
+            0.0
+        }
+        let start = slab_cursor
+        let k: u64 = 0
+        while (k < freq) {
+            let eidx = rp.entry_indices[k]
+            let packed = rp.packed_tfs[k]
+            let tf_body = (packed & 4095).to_f64()
+            let tf_title = ((packed >> 12) & 63).to_f64()
+            let tf_anc = ((packed >> 18) & 63).to_f64()
+            let tf_path = ((packed >> 24) & 63).to_f64()
+            let norm_tf = tf_title * title_factors[eidx]
+                + tf_anc * anc_factors[eidx]
+                + tf_body * body_factors[eidx]
+                + tf_path * path_factors[eidx]
+            let w = idf * ((norm_tf * KSI_BM25_K1_PLUS_1) / (norm_tf + KSI_BM25_K1))
+            posting_ids.push(eidx)
+            posting_weights.push(w)
+            slab_cursor += 1
+            k += 1
+        }
+        postings.push(ksi_PostingSummary {
+            term: rp.term.clone(),
+            idf: ksi_round4(idf),
+            doc_combined: ksi_round4(doc_combined),
+            freq: freq,
+            start: start,
+            end: slab_cursor,
+        })
+        ri += 1
+    }
+
+    let total_toks = cjk_token_count + ascii_token_count
+    let cjk_ratio = if (total_toks > 0) { cjk_token_count.to_f64() / total_toks.to_f64() } else { 0.0 }
+
+    ksi_BuiltIndex {
+        entries: entries,
+        postings: postings,
+        posting_ids: posting_ids,
+        posting_weights: posting_weights,
+        total_docs: total_docs,
+        total_leaves: total_leaves,
+        cjk_leaf_count: cjk_leaf_count,
+        cjk_token_ratio: ksi_round4(cjk_ratio),
+        doc_is_ascii_dominant: doc_is_ascii_dom,
+        has_ascii_dominant_doc: has_ascii_dom,
+        ascii_vocab: ascii_vocab,
+        avg_title: ksi_round4(avg_title),
+        avg_anc: ksi_round4(avg_anc),
+        avg_body: ksi_round4(avg_body),
+        avg_path: ksi_round4(avg_path),
+        total_postings: total_postings,
+    }
+}
+
+fn ksi_set_weighted(xs: Vec<ksi_WeightedTerm>, term: str, weight: f64, only_if_greater: bool) -> Vec<ksi_WeightedTerm> {
+    let out = xs.clone()
+    let i: u64 = 0
+    while (i < out.len()) {
+        if (out[i].term == term) {
+            if (!only_if_greater || out[i].weight < weight) {
+                out[i].weight = weight
+            }
+            return out
+        }
+        i += 1
+    }
+    out.push(ksi_WeightedTerm { term: term.clone(), weight: weight })
+    out
+}
+
+fn ksi_has_weighted(xs: Vec<ksi_WeightedTerm>, term: str) -> bool {
+    let i: u64 = 0
+    while (i < xs.len()) {
+        if (xs[i].term == term) { return true }
+        i += 1
+    }
+    false
+}
+
+fn ksi_extract_cjk_groups(query: str, postings: Vec<ksi_PostingSummary>) -> Vec<ksi_MatchedCjkGroup> {
+    let groups: Vec<ksi_MatchedCjkGroup> = []
+    let phrases = ksi_cjk_known_phrases()
+    let i: u64 = 0
+    let n = query.len()
+    while (i < n) {
+        let best_phrase = ""
+        let best_gid: u64 = 0
+        let best_peers: Vec<str> = []
+        let pi: u64 = 0
+        while (pi < phrases.len()) {
+            let ph = phrases[pi].clone()
+            if (ksi_starts_with_at(query.clone(), i, ph.clone())) {
+                let raw_peers = ksi_synonym_peers(ph.clone())
+                let in_vocab: Vec<str> = []
+                let ri: u64 = 0
+                while (ri < raw_peers.len()) {
+                    let p = raw_peers[ri].clone()
+                    if (ksi_find_posting_summary(postings, p.clone()) < postings.len()) {
+                        in_vocab.push(p)
+                    }
+                    ri += 1
+                }
+                if (in_vocab.len() > 0) {
+                    best_phrase = ph.clone()
+                    best_gid = ksi_cjk_phrase_group_id(ph)
+                    best_peers = in_vocab
+                    break
+                }
+            }
+            pi += 1
+        }
+        if (best_phrase != "" && best_gid > 0) {
+            let found = false
+            let gi: u64 = 0
+            while (gi < groups.len()) {
+                if (groups[gi].group_id == best_gid) {
+                    found = true
+                    if (best_phrase.len() > groups[gi].phrase.len()) {
+                        groups[gi].phrase = best_phrase.clone()
+                        groups[gi].peers = best_peers.clone()
+                    }
+                    break
+                }
+                gi += 1
+            }
+            if (!found) {
+                groups.push(ksi_MatchedCjkGroup {
+                    group_id: best_gid,
+                    phrase: best_phrase.clone(),
+                    peers: best_peers.clone(),
+                    weight: 1.0,
+                })
+            }
+            i = i + best_phrase.len()
+        } else {
+            i += 1
+        }
+    }
+    groups
+}
+
+fn ksi_expand_query(query: str, idx: ksi_BuiltIndex) -> ksi_IndexEvalResp {
+    let need_concepts = idx.total_docs >= 2
+    let (raw_toks, _, _) = tokenize_text(query.clone(), false)
+    let base_toks = if (raw_toks.len() > 0) {
+        raw_toks
+    } else {
+        let (uni_toks, _, _) = tokenize_text(query.clone(), true)
+        uni_toks
+    }
+
+    let weighted: Vec<ksi_WeightedTerm> = []
+    let seen_base: Vec<str> = []
+    let primary_terms: Vec<ksi_PrimaryTerm> = []
+    let concepts: Vec<ksi_ConceptItem> = []
+    let seen_concepts: Vec<str> = []
+
+    let in_vocab_primary: u64 = 0
+    let cjk_primary: u64 = 0
+    let in_vocab_cjk_primary: u64 = 0
+
+    let u: u64 = 0
+    while (u < base_toks.len()) {
+        let tok = base_toks[u].clone()
+        if (ksi_vec_contains(ksi_clone_str_vec(seen_base), tok.clone())) {
+            u += 1
+            continue
+        }
+        seen_base.push(tok.clone())
+        let is_code_num = ksi_is_code_or_num(tok.clone())
+        let boost = if (is_code_num) { 1.25 } else { 1.0 }
+        let resolved = tok.clone()
+        let weight = boost
+        let in_vocab = ksi_find_posting_summary(idx.postings, tok.clone()) < idx.postings.len()
+
+        // 1-edit typo tolerance for ASCII vocab terms >= 5 chars
+        if (!in_vocab && ksi_is_ascii_vocab_term(tok.clone())) {
+            let vi: u64 = 0
+            while (vi < idx.ascii_vocab.len()) {
+                let cand = idx.ascii_vocab[vi].clone()
+                if (is_within_edit_one(tok.clone(), cand.clone())) {
+                    resolved = cand
+                    weight = boost * 0.85f64
+                    in_vocab = true
+                    break
+                }
+                vi += 1
+            }
+        }
+
+        weighted = ksi_set_weighted(weighted, resolved.clone(), weight, true)
+        let tok_cjk = ksi_first_codepoint_is_cjk(tok.clone())
+        if (tok_cjk) { cjk_primary += 1 }
+        if (in_vocab) {
+            in_vocab_primary += 1
+            if (tok_cjk) { in_vocab_cjk_primary += 1 }
+            if (need_concepts) {
+                let ckey = "p:${resolved}"
+                if (!ksi_vec_contains(ksi_clone_str_vec(seen_concepts), ckey.clone())) {
+                    seen_concepts.push(ckey.clone())
+                    concepts.push(ksi_ConceptItem {
+                        id: ckey,
+                        terms: [resolved.clone()],
+                        is_bridged: false,
+                        group_weight: 1.0,
+                    })
+                }
+            }
+        }
+        primary_terms.push(ksi_PrimaryTerm {
+            orig: tok.clone(),
+            term: resolved.clone(),
+            is_exact: resolved == tok,
+            is_code_or_num: is_code_num,
+        })
+
+        // Token-level bilingual concept bridge
+        let peers = ksi_synonym_peers(resolved.clone())
+        let matched_peers: Vec<str> = []
+        let pi: u64 = 0
+        while (pi < peers.len()) {
+            let peer = peers[pi].clone()
+            if (ksi_find_posting_summary(idx.postings, peer.clone()) < idx.postings.len()) {
+                matched_peers.push(peer.clone())
+                if (!ksi_has_weighted(weighted, peer.clone())) {
+                    weighted = ksi_set_weighted(weighted, peer, 0.55, false)
+                }
+            }
+            pi += 1
+        }
+        if (need_concepts && matched_peers.len() > 0 && !in_vocab) {
+            let ckey = "t:${tok}"
+            if (!ksi_vec_contains(ksi_clone_str_vec(seen_concepts), ckey.clone())) {
+                seen_concepts.push(ckey.clone())
+                concepts.push(ksi_ConceptItem {
+                    id: ckey,
+                    terms: matched_peers,
+                    is_bridged: true,
+                    group_weight: 0.85,
+                })
+            }
+        }
+        u += 1
+    }
+
+    let cjk_groups = ksi_extract_cjk_groups(query.clone(), idx.postings)
+    let bridged_count = cjk_groups.len()
+    let query_has_cjk = ksi_has_cjk(query.clone())
+    let p_denom = if (primary_terms.len() > 0) { primary_terms.len().to_f64() } else { 1.0 }
+    let in_vocab_ratio = in_vocab_primary.to_f64() / p_denom
+    let in_vocab_cjk_ratio = if (cjk_primary > 0) { in_vocab_cjk_primary.to_f64() / cjk_primary.to_f64() } else { 0.0 }
+    let low_overlap = in_vocab_primary == 0
+        || (in_vocab_ratio < 0.18 && in_vocab_cjk_ratio < 0.18)
+        || (idx.has_ascii_dominant_doc && in_vocab_cjk_primary <= 1 && in_vocab_ratio < 0.22)
+    let is_cross_lingual = query_has_cjk
+        && (idx.cjk_token_ratio < 0.25 || idx.has_ascii_dominant_doc)
+        && bridged_count > 0
+        && low_overlap
+
+    let eff_concepts: Vec<ksi_ConceptItem> = []
+    if (need_concepts) {
+        let ci: u64 = 0
+        while (ci < concepts.len()) {
+            if (!is_cross_lingual || !concepts[ci].is_bridged) {
+                eff_concepts.push(concepts[ci].clone())
+            }
+            ci += 1
+        }
+    }
+
+    let eff_weighted: Vec<ksi_WeightedTerm> = []
+    let wi: u64 = 0
+    while (wi < weighted.len()) {
+        let wt = weighted[wi].clone()
+        let keep = true
+        if (is_cross_lingual) {
+            let in_p = ksi_find_posting_summary(idx.postings, wt.term.clone()) < idx.postings.len()
+            if (wt.weight <= 0.6 && !(wt.weight < 0.8 && !in_p)) {
+                keep = false
+            }
+        }
+        if (keep) {
+            eff_weighted.push(wt)
+        }
+        wi += 1
+    }
+
+    let gi: u64 = 0
+    while (gi < cjk_groups.len()) {
+        let grp = cjk_groups[gi]
+        if (need_concepts) {
+            let ckey = "g:${std.text.show(grp.group_id)}"
+            if (!ksi_vec_contains(ksi_clone_str_vec(seen_concepts), ckey.clone())) {
+                seen_concepts.push(ckey.clone())
+                eff_concepts.push(ksi_ConceptItem {
+                    id: ckey,
+                    terms: ksi_clone_str_vec(grp.peers),
+                    is_bridged: true,
+                    group_weight: grp.weight,
+                })
+            }
+        }
+        let bw = (if (is_cross_lingual) { 1.0 } else { 0.62 }) * grp.weight
+        let pj: u64 = 0
+        while (pj < grp.peers.len()) {
+            eff_weighted = ksi_set_weighted(eff_weighted, grp.peers[pj].clone(), bw, true)
+            pj += 1
+        }
+        gi += 1
+    }
+
+    ksi_IndexEvalResp {
+        ok: true,
+        op: "expand_query",
+        matched: true,
+        total_docs: idx.total_docs,
+        total_leaves: idx.total_leaves,
+        cjk_leaf_count: idx.cjk_leaf_count,
+        cjk_token_ratio: idx.cjk_token_ratio,
+        has_ascii_dominant_doc: idx.has_ascii_dominant_doc,
+        doc_is_ascii_dominant: idx.doc_is_ascii_dominant.clone(),
+        avg_title: idx.avg_title,
+        avg_anc: idx.avg_anc,
+        avg_body: idx.avg_body,
+        avg_path: idx.avg_path,
+        total_postings: idx.total_postings,
+        vocab_size: idx.postings.len(),
+        weighted_terms: eff_weighted,
+        primary_terms: primary_terms,
+        concepts: eff_concepts,
+        in_vocab_primary_count: in_vocab_primary,
+        bridged_groups_count: bridged_count,
+        is_cross_lingual: is_cross_lingual,
+        backend: "blood",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Format-native leaf parsers (knowledge-stair-parsers.mts)
+// ---------------------------------------------------------------------------
+
+fn ksi_decode_html_entities(s: str) -> str {
+    let out = ksi_replace_all(s, "&nbsp;", " ")
+    out = ksi_replace_all(out, "&amp;", "&")
+    out = ksi_replace_all(out, "&lt;", "<")
+    out = ksi_replace_all(out, "&gt;", ">")
+    out = ksi_replace_all(out, "&quot;", "\"")
+    out = ksi_replace_all(out, "&#39;", "'")
+    out
+}
+
+fn ksi_is_block_break_tag(tag_lower: str) -> bool {
+    tag_lower == "br" || tag_lower == "/p" || tag_lower == "/div"
+        || tag_lower == "/tr" || tag_lower == "/li"
+        || tag_lower == "/h1" || tag_lower == "/h2" || tag_lower == "/h3"
+        || tag_lower == "/h4" || tag_lower == "/h5" || tag_lower == "/h6"
+}
+
+fn ksi_strip_tags(html: str) -> str {
+    let n = html.len()
+    let raw = ""
+    let i: u64 = 0
+    while (i < n) {
+        if (html[i..(i + 1)] == "<") {
+            let rem = ksi_slice_safe(html, i + 1, n)
+            let close_rel = rem.find(">") ?? rem.len()
+            if (close_rel < rem.len()) {
+                let inner = ksi_slice_safe(rem, 0, close_rel).trim()
+                let tname_end = inner.find(" ") ?? inner.len()
+                let tname_end2 = inner.find("/") ?? inner.len()
+                let tname_raw = if (tname_end < inner.len()) { ksi_slice_safe(inner, 0, tname_end) } else { inner.clone() }
+                let tname = ksi_ascii_lower(tname_raw)
+                if (ksi_is_block_break_tag(tname)) {
+                    raw.push("\n")
+                } else {
+                    raw.push(" ")
+                }
+                i = i + 1 + close_rel + 1
+                continue
+            }
+        }
+        raw.push(html[i..(i + 1)].clone())
+        i += 1
+    }
+    // Collapse horizontal whitespace & 3+ newlines
+    let bs = std.bytes.of_str(raw.clone())
+    let out = ""
+    let prev_sp = false
+    let nl_run: u64 = 0
+    let j: u64 = 0
+    while (j < bs.len()) {
+        let c = bs[j]
+        if (c == 32 || c == 9) {
+            if (!prev_sp) {
+                out.push(" ")
+                prev_sp = true
+            }
+        } else if (c == 10) {
+            nl_run += 1
+            if (nl_run <= 2) {
+                out.push("\n")
+            }
+            prev_sp = false
+        } else if (c != 13) {
+            out.push(raw[j..(j + 1)].clone())
+            prev_sp = false
+            nl_run = 0
+        }
+        j += 1
+    }
+    ksi_decode_html_entities(out.trim())
+}
+
+fn ksi_strip_html_comments_and_blocks(s: str, strip_script_style: bool) -> str {
+    let cur = s.clone()
+    // Strip <!-- ... -->
+    let out = ""
+    let pos: u64 = 0
+    while (pos < cur.len()) {
+        let rem = ksi_slice_safe(cur, pos, cur.len())
+        let idx = rem.find("<!--") ?? rem.len()
+        if (idx < rem.len()) {
+            out.push(ksi_slice_safe(rem, 0, idx))
+            let after_open = ksi_slice_safe(rem, idx + 4, rem.len())
+            let end_rel = after_open.find("-->") ?? after_open.len()
+            if (end_rel < after_open.len()) {
+                out.push(" ")
+                pos = pos + idx + 4 + end_rel + 3
+            } else {
+                break
+            }
+        } else {
+            out.push(rem)
+            break
+        }
+    }
+    if (!strip_script_style) { return out }
+    let out2 = ksi_strip_paired_block(out, "script")
+    ksi_strip_paired_block(out2, "style")
+}
+
+fn ksi_strip_paired_block(s: str, tag: str) -> str {
+    let open_pat = "<${tag}"
+    let close_pat = "</${tag}>"
+    let low = ksi_ascii_lower(s.clone())
+    let out = ""
+    let pos: u64 = 0
+    let n = s.len()
+    while (pos < n) {
+        let rem_low = ksi_slice_safe(low, pos, n)
+        let idx = rem_low.find(open_pat.clone()) ?? rem_low.len()
+        if (idx < rem_low.len()) {
+            out.push(ksi_slice_safe(s, pos, pos + idx))
+            let after = ksi_slice_safe(rem_low, idx + open_pat.len(), rem_low.len())
+            let close_rel = after.find(close_pat.clone()) ?? after.len()
+            if (close_rel < after.len()) {
+                out.push(" ")
+                pos = pos + idx + open_pat.len() + close_rel + close_pat.len()
+            } else {
+                break
+            }
+        } else {
+            out.push(ksi_slice_safe(s, pos, n))
+            break
+        }
+    }
+    out
+}
+
+fn ksi_match_fence(trimmed: str) -> str {
+    let bs = std.bytes.of_str(trimmed.clone())
+    if (bs.len() < 3) { return "" }
+    let ch = bs[0]
+    if (ch != 96 && ch != 126) { return "" }
+    if (bs[1] == ch && bs[2] == ch) {
+        return trimmed[0..1].clone()
+    }
+    ""
+}
+
+fn ksi_match_atx_heading(line: str) -> (u64, str) {
+    let bs = std.bytes.of_str(line.clone())
+    let n = bs.len()
+    let lvl: u64 = 0
+    while (lvl < n && lvl < 6 && bs[lvl] == 35) {
+        lvl += 1
+    }
+    if (lvl == 0 || lvl >= n || (bs[lvl] != 32 && bs[lvl] != 9)) {
+        return (0, "")
+    }
+    let rest = ksi_slice_safe(line, lvl + 1, n).trim()
+    if (rest == "") { return (0, "") }
+    (lvl, clean_heading(rest))
+}
+
+fn ksi_match_bracket_heading(trimmed: str) -> str {
+    // Matches /^【([^】]{1,80})】/
+    let open = "【"
+    let close = "】"
+    if (!ksi_starts_with(trimmed.clone(), open)) { return "" }
+    let rest = ksi_slice_safe(trimmed, open.len(), trimmed.len())
+    let end_idx = rest.find(close) ?? rest.len()
+    if (end_idx == 0 || end_idx >= rest.len()) { return "" }
+    let inner = ksi_slice_safe(rest, 0, end_idx).trim()
+    if (inner == "" || inner.len() > 240) { return "" }
+    clean_heading(inner)
+}
+
+fn ksi_match_banner_heading(trimmed: str, ch_byte: u8, min_run: u64) -> str {
+    let bs = std.bytes.of_str(trimmed.clone())
+    let n = bs.len()
+    if (n < min_run * 2 + 2) { return "" }
+    let left: u64 = 0
+    while (left < n && bs[left] == ch_byte) { left += 1 }
+    if (left < min_run) { return "" }
+    let right: u64 = 0
+    let k = n
+    while (k > left && bs[k - 1] == ch_byte) {
+        right += 1
+        k -= 1
+    }
+    if (right < min_run) { return "" }
+    let mid = ksi_slice_safe(trimmed, left, k).trim()
+    if (mid.len() < 2 || mid.len() > 80) { return "" }
+    clean_heading(mid)
+}
+
+fn ksi_match_section_heading(trimmed: str) -> str {
+    if (ksi_starts_with(trimmed.clone(), "Section ") || ksi_starts_with(trimmed.clone(), "SECTION ")
+        || ksi_starts_with(trimmed.clone(), "Part ") || ksi_starts_with(trimmed.clone(), "PART ")
+        || ksi_starts_with(trimmed.clone(), "Chapter ")) {
+        let sp = trimmed.find(" ") ?? trimmed.len()
+        if (sp + 1 < trimmed.len()) {
+            let rest = ksi_slice_safe(trimmed, sp + 1, trimmed.len())
+            if (ksi_contains(rest.clone(), ":") || ksi_contains(rest.clone(), "-") || ksi_contains(rest.clone(), " ")) {
+                return clean_heading(trimmed)
+            }
+        }
+    }
+    ""
+}
+
+fn ksi_match_numbered_heading(trimmed: str) -> str {
+    let bs = std.bytes.of_str(trimmed.clone())
+    let n = bs.len()
+    let i: u64 = 0
+    while (i < n && ksi_is_digit(bs[i])) { i += 1 }
+    if (i == 0 || i >= n || bs[i] != 46) { return "" }
+    let dots: u64 = 0
+    while (i < n && bs[i] == 46) {
+        dots += 1
+        i += 1
+        let dstart = i
+        while (i < n && ksi_is_digit(bs[i])) { i += 1 }
+        if (i == dstart) { return "" }
+    }
+    if (dots < 1 || dots > 3 || i >= n || bs[i] != 32) { return "" }
+    let rest = ksi_slice_safe(trimmed, i + 1, n).trim()
+    if (rest.len() == 0 || rest.len() > 71) { return "" }
+    clean_heading(trimmed)
+}
+
+fn ksi_parse_plaintext_leaves(rel_path: str, raw_text: str) -> Vec<ksi_DocumentLeaf> {
+    let text = ksi_strip_bom(raw_text)
+    let lines = ksi_split_lines(text.clone())
+    let headers: Vec<ksi_PlainHeader> = []
+    let char_pos: u64 = 0
+
+    let i: u64 = 0
+    while (i < lines.len()) {
+        let line = lines[i].clone()
+        let trimmed = line.trim()
+        let hit = ksi_match_bracket_heading(trimmed.clone())
+        if (hit == "") { hit = ksi_match_banner_heading(trimmed.clone(), 61, 2) }
+        if (hit == "") { hit = ksi_match_banner_heading(trimmed.clone(), 45, 3) }
+        if (hit == "") { hit = ksi_match_section_heading(trimmed.clone()) }
+        if (hit == "") { hit = ksi_match_numbered_heading(trimmed.clone()) }
+        if (hit != "") {
+            headers.push(ksi_PlainHeader { title: hit, line_index: i, offset: char_pos })
+        }
+        char_pos = char_pos + line.len() + 1
+        i += 1
+    }
+
+    if (headers.len() >= 2) {
+        let leaves: Vec<ksi_DocumentLeaf> = []
+        let hi: u64 = 0
+        while (hi < headers.len()) {
+            let cur = headers[hi]
+            let end = if (hi + 1 < headers.len()) { headers[hi + 1].offset } else { text.len() }
+            let content = ksi_slice_safe(text, cur.offset, end).trim()
+            if (content != "") {
+                let len = if (end > cur.offset) { end - cur.offset } else { 0 }
+                leaves.push(ksi_DocumentLeaf {
+                    section_id: ksi_make_section_id(rel_path.clone(), leaves.len() + 1, cur.title.clone()),
+                    leaf_title: cur.title.clone(),
+                    section_title: cur.title.clone(),
+                    toc_path: "${rel_path} > ${cur.title}",
+                    ancestors: rel_path.clone(),
+                    level: 2,
+                    offset: cur.offset,
+                    length: len,
+                    content: content,
+                    is_leaf: true,
+                })
+            }
+            hi += 1
+        }
+        if (leaves.len() > 0) { return leaves }
+    }
+
+    // Paragraph fallback
+    let leaves: Vec<ksi_DocumentLeaf> = []
+    let p_start: u64 = 0
+    let p_buf = ""
+    let p_off: u64 = 0
+    let cur_off: u64 = 0
+    let li: u64 = 0
+    while (li < lines.len()) {
+        let line = lines[li].clone()
+        if (line.trim() == "") {
+            let content = p_buf.trim()
+            if (content != "") {
+                let plines = ksi_split_lines(content.clone())
+                let first = plines[0].trim()
+                let title = clean_heading(ksi_slice_safe(first, 0, 64))
+                leaves.push(ksi_DocumentLeaf {
+                    section_id: ksi_make_section_id(rel_path.clone(), leaves.len() + 1, "${title}_${std.text.show(p_off)}"),
+                    leaf_title: title.clone(),
+                    section_title: title.clone(),
+                    toc_path: "${rel_path} > ${title}",
+                    ancestors: rel_path.clone(),
+                    level: 2,
+                    offset: p_off,
+                    length: content.len(),
+                    content: content,
+                    is_leaf: true,
+                })
+            }
+            p_buf = ""
+            p_start = 0
+        } else {
+            if (p_start == 0) {
+                p_off = cur_off
+                p_start = 1
+            } else {
+                p_buf.push("\n")
+            }
+            p_buf.push(line.clone())
+        }
+        cur_off = cur_off + line.len() + 1
+        li += 1
+    }
+    let last_content = p_buf.trim()
+    if (last_content != "") {
+        let plines = ksi_split_lines(last_content.clone())
+        let first = plines[0].trim()
+        let title = clean_heading(ksi_slice_safe(first, 0, 64))
+        leaves.push(ksi_DocumentLeaf {
+            section_id: ksi_make_section_id(rel_path.clone(), leaves.len() + 1, "${title}_${std.text.show(p_off)}"),
+            leaf_title: title.clone(),
+            section_title: title.clone(),
+            toc_path: "${rel_path} > ${title}",
+            ancestors: rel_path.clone(),
+            level: 2,
+            offset: p_off,
+            length: last_content.len(),
+            content: last_content,
+            is_leaf: true,
+        })
+    }
+    leaves
+}
+
+fn ksi_parse_markdown_leaves(rel_path: str, raw_text: str) -> Vec<ksi_DocumentLeaf> {
+    let text = ksi_strip_bom(raw_text)
+    let lines = ksi_split_lines(text.clone())
+    let nodes: Vec<ksi_MdNode> = []
+    let in_fence = false
+    let fence_char = ""
+    let char_pos: u64 = 0
+
+    let i: u64 = 0
+    while (i < lines.len()) {
+        let line = lines[i].clone()
+        let line_len = line.len() + 1
+        let trimmed = line.trim()
+        let fm = ksi_match_fence(trimmed.clone())
+        if (fm != "") {
+            if (!in_fence) {
+                in_fence = true
+                fence_char = fm
+            } else if (ksi_starts_with(trimmed.clone(), fence_char.clone())) {
+                in_fence = false
+                fence_char = ""
+            }
+            char_pos = char_pos + line_len
+            i += 1
+            continue
+        }
+        if (!in_fence) {
+            let (lvl, title) = ksi_match_atx_heading(line.clone())
+            if (lvl > 0 && title != "") {
+                nodes.push(ksi_MdNode { level: lvl, title: title, line_index: i, offset: char_pos })
+            } else {
+                let bh = ksi_match_bracket_heading(trimmed)
+                if (bh != "") {
+                    nodes.push(ksi_MdNode { level: 2, title: bh, line_index: i, offset: char_pos })
+                }
+            }
+        }
+        char_pos = char_pos + line_len
+        i += 1
+    }
+
+    if (nodes.len() == 0) {
+        return ksi_parse_plaintext_leaves(rel_path, text)
+    }
+
+    let stack: Vec<ksi_MdNode> = []
+    let leaves: Vec<ksi_DocumentLeaf> = []
+    let ni: u64 = 0
+    while (ni < nodes.len()) {
+        let node = nodes[ni].clone()
+        while (stack.len() > 0) {
+            let top = stack[stack.len() - 1]
+            if (top.level < node.level) { break }
+            let _ = stack.pop() ?? ksi_MdNode { level: 0, title: "", line_index: 0, offset: 0 }
+        }
+        let anc_parts: Vec<str> = []
+        let si: u64 = 0
+        while (si < stack.len()) {
+            anc_parts.push(stack[si].title.clone())
+            si += 1
+        }
+        let has_next = ni + 1 < nodes.len()
+        let next_offset = if (has_next) { nodes[ni + 1].offset } else { text.len() }
+        let next_line = if (has_next) { nodes[ni + 1].line_index } else { lines.len() }
+        let has_child = has_next && nodes[ni + 1].level > node.level
+
+        let body_lines: Vec<str> = []
+        let bi = node.line_index + 1
+        while (bi < next_line && bi < lines.len()) {
+            body_lines.push(lines[bi].clone())
+            bi += 1
+        }
+        let body_text = ksi_join(body_lines, "\n").trim()
+        stack.push(node.clone())
+
+        if (has_child && body_text.len() < 40) {
+            ni += 1
+            continue
+        }
+        let toc_parts = ksi_clone_str_vec(anc_parts)
+        toc_parts.push(node.title.clone())
+        let toc_path = ksi_join(toc_parts, " > ")
+        let full_section = ksi_slice_safe(text, node.offset, next_offset).trim()
+        if (full_section != "") {
+            let len = if (next_offset > node.offset) { next_offset - node.offset } else { 0 }
+            leaves.push(ksi_DocumentLeaf {
+                section_id: ksi_make_section_id(rel_path.clone(), leaves.len() + 1, toc_path.clone()),
+                leaf_title: node.title.clone(),
+                section_title: node.title.clone(),
+                toc_path: toc_path,
+                ancestors: ksi_join(anc_parts, " > "),
+                level: node.level,
+                offset: node.offset,
+                length: len,
+                content: full_section,
+                is_leaf: true,
+            })
+        }
+        ni += 1
+    }
+
+    if (leaves.len() == 0) {
+        return ksi_parse_plaintext_leaves(rel_path, text)
+    }
+    leaves
+}
+
+fn ksi_strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if (t.len() >= 2) {
+        let first = t[0..1].clone()
+        let last = t[(t.len() - 1)..t.len()].clone()
+        if ((first == "\"" && last == "\"") || (first == "'" && last == "'")) {
+            return ksi_slice_safe(t, 1, t.len() - 1)
+        }
+    }
+    t
+}
+
+fn ksi_parse_yaml_leaves(rel_path: str, raw_text: str) -> Vec<ksi_DocumentLeaf> {
+    let text = ksi_strip_bom(raw_text)
+    let lines = ksi_split_lines(text.clone())
+    let stack: Vec<ksi_YamlStackItem> = []
+    let blocks: Vec<ksi_YamlBlock> = []
+    let char_pos: u64 = 0
+
+    let i: u64 = 0
+    while (i < lines.len()) {
+        let line = lines[i].clone()
+        let line_len = line.len() + 1
+        let trimmed = line.trim()
+        if (trimmed == "" || ksi_starts_with(trimmed.clone(), "#")) {
+            char_pos = char_pos + line_len
+            i += 1
+            continue
+        }
+        let indent = ksi_trim_start_len(line.clone())
+        let work = if (ksi_starts_with(trimmed.clone(), "- ")) {
+            ksi_slice_safe(trimmed, 2, trimmed.len())
+        } else {
+            trimmed.clone()
+        }
+        let colon_idx = work.find(":") ?? work.len()
+        if (colon_idx > 0 && colon_idx < work.len()) {
+            let key_raw = ksi_slice_safe(work, 0, colon_idx)
+            if (!ksi_contains(key_raw.clone(), "#")) {
+                let key = clean_heading(ksi_strip_quotes(key_raw))
+                let val = ksi_slice_safe(work, colon_idx + 1, work.len()).trim()
+                while (stack.len() > 0) {
+                    let top = stack[stack.len() - 1]
+                    if (top.indent < indent) { break }
+                    let _ = stack.pop() ?? ksi_YamlStackItem { indent: 0, key: "", offset: 0, line_index: 0 }
+                }
+                let anc: Vec<str> = []
+                let si: u64 = 0
+                while (si < stack.len()) {
+                    anc.push(stack[si].key.clone())
+                    si += 1
+                }
+                stack.push(ksi_YamlStackItem { indent: indent, key: key.clone(), offset: char_pos, line_index: i })
+                if (indent <= 6 && (val == "" || ksi_starts_with(val.clone(), "|") || ksi_starts_with(val, ">"))) {
+                    blocks.push(ksi_YamlBlock { indent: indent, key: key, ancestors: anc, offset: char_pos, line_index: i })
+                }
+            }
+        }
+        char_pos = char_pos + line_len
+        i += 1
+    }
+
+    if (blocks.len() == 0) {
+        return ksi_parse_plaintext_leaves(rel_path, text)
+    }
+
+    let leaves: Vec<ksi_DocumentLeaf> = []
+    let bi: u64 = 0
+    while (bi < blocks.len()) {
+        let cur = blocks[bi]
+        let end_offset = text.len()
+        let has_child = false
+        let j = bi + 1
+        while (j < blocks.len()) {
+            let nxt = blocks[j]
+            if (nxt.indent > cur.indent) {
+                has_child = true
+            } else {
+                end_offset = nxt.offset
+                break
+            }
+            j += 1
+        }
+        let snippet = ksi_slice_safe(text, cur.offset, end_offset).trim()
+        if (snippet != "" && !(has_child && snippet.len() > 900)) {
+            let toc_parts = ksi_clone_str_vec(cur.ancestors)
+            toc_parts.push(cur.key.clone())
+            let toc_path = ksi_join(toc_parts, " > ")
+            let len = if (end_offset > cur.offset) { end_offset - cur.offset } else { 0 }
+            leaves.push(ksi_DocumentLeaf {
+                section_id: ksi_make_section_id(rel_path.clone(), leaves.len() + 1, toc_path.clone()),
+                leaf_title: cur.key.clone(),
+                section_title: cur.key.clone(),
+                toc_path: toc_path,
+                ancestors: ksi_join(cur.ancestors, " > "),
+                level: cur.ancestors.len() + 1,
+                offset: cur.offset,
+                length: len,
+                content: snippet,
+                is_leaf: true,
+            })
+        }
+        bi += 1
+    }
+    if (leaves.len() > 0) { leaves } else { ksi_parse_plaintext_leaves(rel_path, text) }
+}
+
+fn ksi_split_csv_row(line: str) -> Vec<str> {
+    let cells: Vec<str> = []
+    let cur = ""
+    let in_quotes = false
+    let n = line.len()
+    let i: u64 = 0
+    while (i < n) {
+        let ch = line[i..(i + 1)].clone()
+        if (ch == "\"") {
+            if (in_quotes && i + 1 < n && line[(i + 1)..(i + 2)] == "\"") {
+                cur.push("\"")
+                i += 1
+            } else {
+                in_quotes = !in_quotes
+            }
+        } else if (ch == "," && !in_quotes) {
+            cells.push(cur.trim())
+            cur = ""
+        } else {
+            cur.push(ch)
+        }
+        i += 1
+    }
+    cells.push(cur.trim())
+    cells
+}
+
+fn ksi_parse_csv_leaves(rel_path: str, raw_text: str) -> Vec<ksi_DocumentLeaf> {
+    let text = ksi_strip_bom(raw_text)
+    let raw_lines = ksi_split_lines(text.clone())
+    let lines: Vec<str> = []
+    let li: u64 = 0
+    while (li < raw_lines.len()) {
+        if (raw_lines[li].trim() != "") {
+            lines.push(raw_lines[li].clone())
+        }
+        li += 1
+    }
+    if (lines.len() < 2) {
+        return ksi_parse_plaintext_leaves(rel_path, text)
+    }
+
+    let first_line = lines[0].clone()
+    let headers = ksi_split_csv_row(first_line.clone())
+    let leaves: Vec<ksi_DocumentLeaf> = []
+    let char_offset = first_line.len() + 1
+
+    let i: u64 = 1
+    while (i < lines.len()) {
+        let row_line = lines[i].clone()
+        let cells = ksi_split_csv_row(row_line.clone())
+        let has_any = false
+        let ci: u64 = 0
+        while (ci < cells.len()) {
+            if (cells[ci] != "") { has_any = true; break }
+            ci += 1
+        }
+        if (has_any) {
+            let pairs: Vec<str> = []
+            let hi: u64 = 0
+            while (hi < headers.len()) {
+                let h = if (headers[hi] != "") { headers[hi].clone() } else { "col${std.text.show(hi)}" }
+                let val = if (hi < cells.len()) { cells[hi].clone() } else { "" }
+                pairs.push("${h}: ${val}")
+                hi += 1
+            }
+            let primary = clean_heading(if (cells.len() > 0 && cells[0] != "") { cells[0].clone() } else { "row_${std.text.show(i)}" })
+            let sec_val = if (cells.len() > 2 && cells[2] != "") {
+                cells[2].clone()
+            } else if (cells.len() > 1 && cells[1] != "") {
+                cells[1].clone()
+            } else {
+                ""
+            }
+            let secondary = if (sec_val != "") { " (${clean_heading(sec_val)})" } else { "" }
+            let title = ksi_slice_safe("${primary}${secondary}", 0, 80)
+            leaves.push(ksi_DocumentLeaf {
+                section_id: ksi_make_section_id(rel_path.clone(), leaves.len() + 1, "${primary}_${std.text.show(i)}"),
+                leaf_title: title.clone(),
+                section_title: title.clone(),
+                toc_path: "${rel_path} > ${title}",
+                ancestors: rel_path.clone(),
+                level: 2,
+                offset: char_offset,
+                length: row_line.len(),
+                content: ksi_join(pairs, " | "),
+                is_leaf: true,
+            })
+        }
+        char_offset = char_offset + row_line.len() + 1
+        i += 1
+    }
+    if (leaves.len() > 0) { leaves } else { ksi_parse_plaintext_leaves(rel_path, text) }
+}
+
+fn ksi_extract_html_headings(cleaned: str) -> Vec<ksi_HtmlHeading> {
+    let headings: Vec<ksi_HtmlHeading> = []
+    let low = ksi_ascii_lower(cleaned.clone())
+    let n = cleaned.len()
+    let pos: u64 = 0
+    while (pos + 4 < n) {
+        if (low[pos..(pos + 2)] == "<h") {
+            let b = std.bytes.of_str(low[(pos + 2)..(pos + 3)])[0]
+            if (b >= 49 && b <= 54) {
+                let lvl = (b - 48).to_u64()
+                let next_ch = std.bytes.of_str(low[(pos + 3)..(pos + 4)])[0]
+                if (next_ch == 62 || ksi_is_ws(next_ch)) {
+                    let after_open = ksi_slice_safe(low, pos + 3, n)
+                    let gt_rel = after_open.find(">") ?? after_open.len()
+                    if (gt_rel < after_open.len()) {
+                        let inner_start = pos + 3 + gt_rel + 1
+                        let close_tag = "</h${std.text.show(lvl)}>"
+                        let after_gt = ksi_slice_safe(low, inner_start, n)
+                        let close_rel = after_gt.find(close_tag.clone()) ?? after_gt.len()
+                        if (close_rel < after_gt.len()) {
+                            let inner_html = ksi_slice_safe(cleaned, inner_start, inner_start + close_rel)
+                            let title = clean_heading(ksi_strip_tags(inner_html))
+                            let end_idx = inner_start + close_rel + close_tag.len()
+                            if (title != "") {
+                                headings.push(ksi_HtmlHeading {
+                                    level: lvl,
+                                    title: title,
+                                    index: pos,
+                                    end_index: end_idx,
+                                })
+                            }
+                            pos = end_idx
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        pos += 1
+    }
+    headings
+}
+
+fn ksi_parse_html_leaves(rel_path: str, raw_text: str) -> Vec<ksi_DocumentLeaf> {
+    let cleaned = ksi_strip_html_comments_and_blocks(ksi_strip_bom(raw_text), true)
+    let headings = ksi_extract_html_headings(cleaned.clone())
+    if (headings.len() == 0) {
+        return ksi_parse_plaintext_leaves(rel_path, ksi_strip_tags(cleaned))
+    }
+
+    let stack: Vec<ksi_HtmlHeading> = []
+    let leaves: Vec<ksi_DocumentLeaf> = []
+    let i: u64 = 0
+    while (i < headings.len()) {
+        let cur = headings[i].clone()
+        while (stack.len() > 0) {
+            let top = stack[stack.len() - 1]
+            if (top.level < cur.level) { break }
+            let _ = stack.pop() ?? ksi_HtmlHeading { level: 0, title: "", index: 0, end_index: 0 }
+        }
+        let anc: Vec<str> = []
+        let si: u64 = 0
+        while (si < stack.len()) {
+            anc.push(stack[si].title.clone())
+            si += 1
+        }
+        let has_next = i + 1 < headings.len()
+        let next_start = if (has_next) { headings[i + 1].index } else { cleaned.len() }
+        let has_child = has_next && headings[i + 1].level > cur.level
+        let body_text = ksi_strip_tags(ksi_slice_safe(cleaned, cur.end_index, next_start))
+        stack.push(cur.clone())
+        if (has_child && body_text.len() < 40) {
+            i += 1
+            continue
+        }
+        let toc_parts = ksi_clone_str_vec(anc)
+        toc_parts.push(cur.title.clone())
+        let toc_path = ksi_join(toc_parts, " > ")
+        let content = "${cur.title}\n${body_text}".trim()
+        let len = if (next_start > cur.index) { next_start - cur.index } else { 0 }
+        leaves.push(ksi_DocumentLeaf {
+            section_id: ksi_make_section_id(rel_path.clone(), leaves.len() + 1, toc_path.clone()),
+            leaf_title: cur.title.clone(),
+            section_title: cur.title.clone(),
+            toc_path: toc_path,
+            ancestors: ksi_join(anc, " > "),
+            level: cur.level,
+            offset: cur.index,
+            length: len,
+            content: content,
+            is_leaf: true,
+        })
+        i += 1
+    }
+    if (leaves.len() > 0) { leaves } else { ksi_parse_plaintext_leaves(rel_path, ksi_strip_tags(cleaned)) }
+}
+
+fn ksi_extract_xml_id_attr(attrs: str) -> str {
+    let keys: Vec<str> = ["id=", "name=", "code=", "key=", "type="]
+    let low = ksi_ascii_lower(attrs.clone())
+    let ki: u64 = 0
+    while (ki < keys.len()) {
+        let k = keys[ki].clone()
+        let idx = low.find(k.clone()) ?? low.len()
+        if (idx < low.len()) {
+            let vstart = idx + k.len()
+            if (vstart < attrs.len()) {
+                let q = attrs[vstart..(vstart + 1)].clone()
+                if (q == "\"" || q == "'") {
+                    let rem = ksi_slice_safe(attrs, vstart + 1, attrs.len())
+                    let end_q = rem.find(q) ?? rem.len()
+                    if (end_q > 0 && end_q < rem.len()) {
+                        return ksi_slice_safe(rem, 0, end_q)
+                    }
+                }
+            }
+        }
+        ki += 1
+    }
+    ""
+}
+
+fn ksi_has_child_xml_tag(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    let n = bs.len()
+    let i: u64 = 0
+    while (i + 1 < n) {
+        if (bs[i] == 60 && (ksi_is_alpha(bs[i + 1]) || bs[i + 1] == 95)) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn ksi_visit_xml(rel_path: str, xml: str, ancestors: Vec<str>, depth: u64, leaves: Vec<ksi_DocumentLeaf>) -> Vec<ksi_DocumentLeaf> {
+    let out = leaves.clone()
+    if (depth >= KSI_MAX_PARSE_DEPTH) { return out.clone() }
+    let n = xml.len()
+    let pos: u64 = 0
+    let bs = std.bytes.of_str(xml.clone())
+    while (pos < n) {
+        if (bs[pos] == 60 && pos + 1 < n && (ksi_is_alpha(bs[pos + 1]) || bs[pos + 1] == 95)) {
+            let tstart = pos + 1
+            let tend = tstart
+            while (tend < n && (ksi_is_word_char(bs[tend]) || bs[tend] == 58 || bs[tend] == 46 || bs[tend] == 45)) {
+                tend += 1
+            }
+            let tag = ksi_slice_safe(xml, tstart, tend)
+            let after_tag = ksi_slice_safe(xml, tend, n)
+            let gt_rel = after_tag.find(">") ?? after_tag.len()
+            if (gt_rel < after_tag.len()) {
+                let attrs = ksi_slice_safe(after_tag, 0, gt_rel).trim()
+                let inner_start = tend + gt_rel + 1
+                let close_tag = "</${tag}>"
+                let after_gt = ksi_slice_safe(xml, inner_start, n)
+                let close_rel = after_gt.find(close_tag.clone()) ?? after_gt.len()
+                if (close_rel < after_gt.len()) {
+                    let inner = ksi_slice_safe(after_gt, 0, close_rel)
+                    let id_val = ksi_extract_xml_id_attr(attrs.clone())
+                    let label = if (id_val != "") { "${tag}:${id_val}" } else { tag.clone() }
+                    let plain = ksi_strip_tags(inner.clone())
+                    let full_path = ksi_clone_str_vec(ancestors)
+                    full_path.push(label.clone())
+                    if (ksi_has_child_xml_tag(inner.clone()) && depth + 1 < KSI_MAX_PARSE_DEPTH && (ancestors.len() == 0 || plain.len() > 700)) {
+                        out = ksi_visit_xml(rel_path.clone(), inner, full_path, depth + 1, out)
+                    } else if (plain != "" || attrs != "") {
+                        let toc_path = ksi_join(full_path, " > ")
+                        let attr_part = if (attrs != "") { " (${attrs})" } else { "" }
+                        let content = "${label}${attr_part}: ${plain}".trim()
+                        out.push(ksi_DocumentLeaf {
+                            section_id: ksi_make_section_id(rel_path.clone(), out.len() + 1, toc_path.clone()),
+                            leaf_title: label.clone(),
+                            section_title: label.clone(),
+                            toc_path: toc_path,
+                            ancestors: ksi_join(ancestors, " > "),
+                            level: full_path.len(),
+                            offset: pos,
+                            length: (inner_start + close_rel + close_tag.len()) - pos,
+                            content: content,
+                            is_leaf: true,
+                        })
+                    }
+                    pos = inner_start + close_rel + close_tag.len()
+                    continue
+                }
+            }
+        }
+        pos += 1
+    }
+    out
+}
+
+fn ksi_strip_xml_decl(s: str) -> str {
+    let out = ""
+    let pos: u64 = 0
+    let n = s.len()
+    while (pos < n) {
+        let rem = ksi_slice_safe(s, pos, n)
+        let idx = rem.find("<?xml") ?? rem.len()
+        if (idx < rem.len()) {
+            out.push(ksi_slice_safe(rem, 0, idx))
+            let after = ksi_slice_safe(rem, idx + 5, rem.len())
+            let end_rel = after.find("?>") ?? after.len()
+            if (end_rel < after.len()) {
+                out.push(" ")
+                pos = pos + idx + 5 + end_rel + 2
+            } else {
+                break
+            }
+        } else {
+            out.push(rem)
+            break
+        }
+    }
+    out
+}
+
+fn ksi_parse_xml_leaves(rel_path: str, raw_text: str) -> Vec<ksi_DocumentLeaf> {
+    let cleaned = ksi_strip_xml_decl(ksi_strip_html_comments_and_blocks(ksi_strip_bom(raw_text), false))
+    let empty_anc: Vec<str> = []
+    let empty_leaves: Vec<ksi_DocumentLeaf> = []
+    let leaves = ksi_visit_xml(rel_path.clone(), cleaned.clone(), empty_anc, 0, empty_leaves)
+    if (leaves.len() > 0) { leaves } else { ksi_parse_plaintext_leaves(rel_path, ksi_strip_tags(cleaned)) }
+}
+
+fn ksi_parse_json_leaves(rel_path: str, raw_text: str) -> Vec<ksi_DocumentLeaf> {
+    let text = ksi_strip_bom(raw_text).trim()
+    if (text == "" || (!ksi_starts_with(text.clone(), "{") && !ksi_starts_with(text.clone(), "["))) {
+        return ksi_parse_plaintext_leaves(rel_path, text)
+    }
+    // Check if document looks like a schema doc
+    let is_schema = ksi_starts_with(text.clone(), "{") && (
+        ksi_contains(text.clone(), "\"tables\"")
+        || ksi_contains(text.clone(), "\"properties\"")
+        || ksi_contains(text.clone(), "\"definitions\"")
+        || ksi_contains(text.clone(), "\"$${defs\"")
+        || ksi_contains(text.clone(), "\"ddl\"")
+        || ksi_contains(text.clone(), "\"nullSemantics\"")
+    )
+
+    // Extract top-level JSON object/array blocks deterministically with bounded depth
+    let leaves: Vec<ksi_DocumentLeaf> = []
+    let bs = std.bytes.of_str(text.clone())
+    let n = bs.len()
+    if (ksi_starts_with(text.clone(), "[")) {
+        let i: u64 = 1
+        let item_idx: u64 = 0
+        while (i < n) {
+            while (i < n && (ksi_is_ws(bs[i]) || bs[i] == 44)) { i += 1 }
+            if (i >= n || bs[i] == 93) { break }
+            if (bs[i] == 123) {
+                let start = i
+                let depth: u64 = 0
+                let in_str = false
+                let esc = false
+                while (i < n) {
+                    let c = bs[i]
+                    if (in_str) {
+                        if (esc) { esc = false }
+                        else if (c == 92) { esc = true }
+                        else if (c == 34) { in_str = false }
+                    } else {
+                        if (c == 34) { in_str = true }
+                        else if (c == 123) { depth += 1 }
+                        else if (c == 125) {
+                            if (depth > 0) { depth -= 1 }
+                            if (depth == 0) { i += 1; break }
+                        }
+                    }
+                    i += 1
+                }
+                let raw_item = ksi_slice_safe(text, start, i)
+                let label = ksi_extract_json_label(raw_item.clone(), item_idx)
+                let is_folded = raw_item.len() > KSI_MAX_JSON_LEAF_CHARS
+                let content = if (is_folded) {
+                    "${ksi_slice_safe(raw_item, 0, KSI_MAX_FOLDED_RECORD_CHARS)}…"
+                } else {
+                    raw_item
+                }
+                leaves.push(ksi_DocumentLeaf {
+                    section_id: ksi_make_section_id(rel_path.clone(), leaves.len() + 1, label.clone()),
+                    leaf_title: label.clone(),
+                    section_title: label.clone(),
+                    toc_path: label.clone(),
+                    ancestors: "",
+                    level: 1,
+                    offset: start,
+                    length: content.len(),
+                    content: content,
+                    is_leaf: true,
+                    is_schema_leaf: is_schema,
+                    is_folded_json: is_folded,
+                })
+                item_idx += 1
+            } else {
+                break
+            }
+        }
+    } else {
+        // Top-level object: emit one leaf per top-level key
+        let i: u64 = 1
+        while (i < n) {
+            while (i < n && (ksi_is_ws(bs[i]) || bs[i] == 44)) { i += 1 }
+            if (i >= n || bs[i] == 125) { break }
+            if (bs[i] != 34) { break }
+            let kstart = i + 1
+            i += 1
+            while (i < n && bs[i] != 34) {
+                if (bs[i] == 92 && i + 1 < n) { i += 2 } else { i += 1 }
+            }
+            let key = ksi_slice_safe(text, kstart, i)
+            i += 1
+            while (i < n && (ksi_is_ws(bs[i]) || bs[i] == 58)) { i += 1 }
+            let vstart = i
+            let depth: u64 = 0
+            let in_str = false
+            let esc = false
+            while (i < n) {
+                let c = bs[i]
+                if (in_str) {
+                    if (esc) { esc = false }
+                    else if (c == 92) { esc = true }
+                    else if (c == 34) { in_str = false }
+                } else {
+                    if (c == 34) { in_str = true }
+                    else if (c == 123 || c == 91) { depth += 1 }
+                    else if (c == 125 || c == 93) {
+                        if (depth == 0) { break }
+                        depth -= 1
+                    } else if (c == 44 && depth == 0) {
+                        break
+                    }
+                }
+                i += 1
+            }
+            let val_str = ksi_slice_safe(text, vstart, i).trim()
+            let is_folded = val_str.len() > KSI_MAX_JSON_LEAF_CHARS
+            let content = if (is_folded) {
+                "${key}: ${ksi_slice_safe(val_str, 0, KSI_MAX_FOLDED_RECORD_CHARS)}…"
+            } else {
+                "${key}: ${val_str}"
+            }
+            let label = clean_heading(key.clone())
+            leaves.push(ksi_DocumentLeaf {
+                section_id: ksi_make_section_id(rel_path.clone(), leaves.len() + 1, label.clone()),
+                leaf_title: label.clone(),
+                section_title: label.clone(),
+                toc_path: label.clone(),
+                ancestors: "",
+                level: 1,
+                offset: vstart,
+                length: content.len(),
+                content: content,
+                is_leaf: true,
+                is_schema_leaf: is_schema,
+                is_folded_json: is_folded,
+            })
+        }
+    }
+    if (leaves.len() > 0) { leaves } else { ksi_parse_plaintext_leaves(rel_path, text) }
+}
+
+fn ksi_extract_json_label(obj_str: str, fallback_idx: u64) -> str {
+    let keys: Vec<str> = ["\"id\"", "\"code\"", "\"name\"", "\"title\"", "\"key\"", "\"role\"", "\"path\"", "\"file\""]
+    let ki: u64 = 0
+    while (ki < keys.len()) {
+        let k = keys[ki].clone()
+        let idx = obj_str.find(k.clone()) ?? obj_str.len()
+        if (idx < obj_str.len()) {
+            let after = ksi_slice_safe(obj_str, idx + k.len(), obj_str.len())
+            let col = after.find(":") ?? after.len()
+            if (col < after.len()) {
+                let vpart = ksi_trim_start(ksi_slice_safe(after, col + 1, after.len()))
+                if (ksi_starts_with(vpart.clone(), "\"")) {
+                    let vrest = ksi_slice_safe(vpart, 1, vpart.len())
+                    let end_q = vrest.find("\"") ?? vrest.len()
+                    if (end_q > 0 && end_q < vrest.len()) {
+                        return clean_heading(ksi_slice_safe(vrest, 0, end_q))
+                    }
+                }
+            }
+        }
+        ki += 1
+    }
+    "[${std.text.show(fallback_idx)}]"
+}
+
+fn ksi_extract_document_leaves(rel_path: str, raw_text: str, ext: str) -> Vec<ksi_DocumentLeaf> {
+    let lower_ext = ksi_ascii_lower(ext.trim())
+    if (lower_ext == ".md") { return ksi_parse_markdown_leaves(rel_path, raw_text) }
+    if (lower_ext == ".yaml" || lower_ext == ".yml") { return ksi_parse_yaml_leaves(rel_path, raw_text) }
+    if (lower_ext == ".json") { return ksi_parse_json_leaves(rel_path, raw_text) }
+    if (lower_ext == ".csv") { return ksi_parse_csv_leaves(rel_path, raw_text) }
+    if (lower_ext == ".html") { return ksi_parse_html_leaves(rel_path, raw_text) }
+    if (lower_ext == ".xml") { return ksi_parse_xml_leaves(rel_path, raw_text) }
+    ksi_parse_plaintext_leaves(rel_path, raw_text)
+}
+
+// ---------------------------------------------------------------------------
+// Public route handlers
+// ---------------------------------------------------------------------------
+
+pub fn route_knowledge_stair_index_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<ksi_IndexEvalReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let op = req.op.trim()
+    let res = if (op == "strict_code_check") {
+        ksi_IndexEvalResp { ok: true, op: op, matched: ksi_is_strict_code(req.text.clone()), backend: "blood" }
+    } else if (op == "code_or_num_check") {
+        ksi_IndexEvalResp { ok: true, op: op, matched: ksi_is_code_or_num(req.text.clone()), backend: "blood" }
+    } else if (op == "is_noise_token") {
+        let nk: u64 = if (req.noise_kind == "json_fold") { 2 } else { 1 }
+        ksi_IndexEvalResp { ok: true, op: op, matched: ksi_is_noise(req.text.clone(), nk), backend: "blood" }
+    } else if (op == "build_index") {
+        let idx = ksi_build_corpus_index(req.docs)
+        ksi_IndexEvalResp {
+            ok: true,
+            op: op,
+            matched: true,
+            total_docs: idx.total_docs,
+            total_leaves: idx.total_leaves,
+            cjk_leaf_count: idx.cjk_leaf_count,
+            cjk_token_ratio: idx.cjk_token_ratio,
+            has_ascii_dominant_doc: idx.has_ascii_dominant_doc,
+            doc_is_ascii_dominant: idx.doc_is_ascii_dominant,
+            avg_title: idx.avg_title,
+            avg_anc: idx.avg_anc,
+            avg_body: idx.avg_body,
+            avg_path: idx.avg_path,
+            total_postings: idx.total_postings,
+            vocab_size: idx.postings.len(),
+            postings: idx.postings,
+            entries: idx.entries,
+            backend: "blood",
+        }
+    } else if (op == "expand_query") {
+        let idx = ksi_build_corpus_index(req.docs)
+        ksi_expand_query(req.query.clone(), idx)
+    } else {
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"unknown_op\"}"),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+pub fn route_knowledge_stair_parsers_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<ksi_ParsersEvalReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let op = req.op.trim()
+    let res = if (op == "extract_leaves") {
+        let ls = ksi_extract_document_leaves(req.rel_path.clone(), req.text.clone(), req.ext.clone())
+        ksi_ParsersEvalResp { ok: true, op: op, leaf_count: ls.len(), leaves: ls, backend: "blood" }
+    } else if (op == "parse_markdown") {
+        let ls = ksi_parse_markdown_leaves(req.rel_path.clone(), req.text.clone())
+        ksi_ParsersEvalResp { ok: true, op: op, leaf_count: ls.len(), leaves: ls, backend: "blood" }
+    } else if (op == "parse_plaintext") {
+        let ls = ksi_parse_plaintext_leaves(req.rel_path.clone(), req.text.clone())
+        ksi_ParsersEvalResp { ok: true, op: op, leaf_count: ls.len(), leaves: ls, backend: "blood" }
+    } else if (op == "parse_yaml") {
+        let ls = ksi_parse_yaml_leaves(req.rel_path.clone(), req.text.clone())
+        ksi_ParsersEvalResp { ok: true, op: op, leaf_count: ls.len(), leaves: ls, backend: "blood" }
+    } else if (op == "parse_json") {
+        let ls = ksi_parse_json_leaves(req.rel_path.clone(), req.text.clone())
+        ksi_ParsersEvalResp { ok: true, op: op, leaf_count: ls.len(), leaves: ls, backend: "blood" }
+    } else if (op == "parse_csv") {
+        let ls = ksi_parse_csv_leaves(req.rel_path.clone(), req.text.clone())
+        ksi_ParsersEvalResp { ok: true, op: op, leaf_count: ls.len(), leaves: ls, backend: "blood" }
+    } else if (op == "split_csv_row") {
+        let cs = ksi_split_csv_row(req.text.clone())
+        ksi_ParsersEvalResp { ok: true, op: op, cells: cs, backend: "blood" }
+    } else if (op == "parse_html") {
+        let ls = ksi_parse_html_leaves(req.rel_path.clone(), req.text.clone())
+        ksi_ParsersEvalResp { ok: true, op: op, leaf_count: ls.len(), leaves: ls, backend: "blood" }
+    } else if (op == "parse_xml") {
+        let ls = ksi_parse_xml_leaves(req.rel_path.clone(), req.text.clone())
+        ksi_ParsersEvalResp { ok: true, op: op, leaf_count: ls.len(), leaves: ls, backend: "blood" }
+    } else if (op == "strip_tags") {
+        ksi_ParsersEvalResp { ok: true, op: op, text: ksi_strip_tags(req.text.clone()), backend: "blood" }
+    } else if (op == "decode_html_entities") {
+        ksi_ParsersEvalResp { ok: true, op: op, text: ksi_decode_html_entities(req.text.clone()), backend: "blood" }
+    } else {
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"unknown_op\"}"),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic unit test
+// ---------------------------------------------------------------------------
+
+test "r81 knowledge_stair_index_parsers index build, query expansion, and format parsers" {
+    assert(ksi_is_strict_code("ORDER_STATUS_OK"))
+    assert(ksi_is_strict_code("/api/v1/orders"))
+    assert(!ksi_is_strict_code("hello world"))
+    assert(ksi_is_code_or_num("login"))
+    assert(ksi_is_code_or_num("err_404"))
+    assert(ksi_is_noise("varchar", 1))
+    assert(!ksi_is_noise("order", 1))
+    assert(ksi_is_noise("null", 2))
+
+    // Markdown parser
+    let md = "# Guide\n## Login Flow\nAuthenticate with OAuth token and verify session.\n"
+    let md_leaves = ksi_extract_document_leaves("docs/guide.md", md, ".md")
+    assert(md_leaves.len() == 1 && md_leaves[0].leaf_title == "Login Flow" && md_leaves[0].ancestors == "Guide")
+
+    // CSV parser & quoted cells
+    let csv = "id,title,note\n1,\"Hello, World\",ok\n2,Login,verified\n"
+    let row = ksi_split_csv_row("1,\"Hello, World\",ok")
+    assert(row.len() == 3 && row[1] == "Hello, World")
+    let csv_leaves = ksi_extract_document_leaves("data/items.csv", csv, ".csv")
+    assert(csv_leaves.len() == 2)
+
+    // HTML / XML / YAML / JSON parsers
+    let html_leaves = ksi_extract_document_leaves("page.html", "<html><body><h2>Auth</h2><p>Token &amp; session</p></body></html>", ".html")
+    assert(html_leaves.len() == 1 && html_leaves[0].leaf_title == "Auth")
+    assert(ksi_decode_html_entities("a &amp; b &lt;c&gt;") == "a & b <c>")
+
+    let xml_leaves = ksi_extract_document_leaves("cfg.xml", "<root><item id=\"a1\">Hello XML</item></root>", ".xml")
+    assert(xml_leaves.len() == 1 && xml_leaves[0].leaf_title == "item:a1")
+
+    let yaml_leaves = ksi_extract_document_leaves("cfg.yml", "server:\n  host: localhost\n  port: 8080\n", ".yml")
+    assert(yaml_leaves.len() >= 1)
+
+    let json_leaves = ksi_extract_document_leaves("items.json", "[{\"id\":\"rec1\",\"title\":\"Login\"}]", ".json")
+    assert(json_leaves.len() == 1 && json_leaves[0].leaf_title == "rec1")
+
+    // BM25F corpus index & bilingual query expansion
+    let docs: Vec<ksi_CorpusDocInput> = [
+        ksi_CorpusDocInput { path: "docs/auth.md", title: "Auth", leaves: md_leaves },
+        ksi_CorpusDocInput { path: "docs/pay.md", title: "Pay", leaves: [
+            ksi_DocumentLeaf {
+                section_id: "sec_pay",
+                leaf_title: "Refund Policy",
+                section_title: "Refund Policy",
+                toc_path: "Pay > Refund Policy",
+                ancestors: "Pay",
+                level: 2,
+                offset: 0,
+                length: 40,
+                content: "Handle refund and idempotency checks.",
+                is_leaf: true,
+            },
+        ] },
+    ]
+    let idx = ksi_build_corpus_index(docs)
+    assert(idx.total_docs == 2 && idx.total_leaves == 2 && idx.has_ascii_dominant_doc && idx.postings.len() > 0)
+    let exp = ksi_expand_query("登录", idx)
+    assert(exp.is_cross_lingual && exp.bridged_groups_count >= 1 && exp.weighted_terms.len() >= 1)
+}
