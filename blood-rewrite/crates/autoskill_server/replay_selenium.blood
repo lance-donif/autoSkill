@@ -1,0 +1,790 @@
+namespace autoskill_server
+
+// R75 Track 2: Selenium WebDriver Export / Codegen (replay/selenium-export.mts & replay/codegen.mts).
+// Windows-safe: pure stateless stdlib/JSON/string generation, always emits LF line endings.
+
+pub const SE_ELEMENT_KEY: str = "element-6066-11e4-a52e-4f735466cecf"
+pub const SE_DEFAULT_TIMEOUT: str = "10"
+
+@derive(std.Json)
+pub struct ExportSeleniumReq {
+    pub base_url: str = ""
+    pub chain_json: str = "[]"
+    pub ignore_https_errors: bool = false
+    pub has_ignore_https_errors: bool = false
+    pub dom_js: str = ""
+}
+
+pub struct SeFrameIdentity {
+    pub wanted_path: str
+    pub src_hint: str
+    pub has_identity: bool
+}
+
+pub struct SeSeleniumExportResult {
+    pub ok: bool
+    pub error: str
+    pub script: str
+    pub fn_names: Vec<str>
+    pub secret_env_vars: Vec<str>
+    pub step_count: u64
+    pub last_case_id: str
+}
+
+fn se_vec_has(xs: Vec<str>, s: str) -> bool {
+    let i: u64 = 0
+    while (i < xs.len()) { if (xs[i] == s) { return true }; i += 1 }
+    false
+}
+
+fn se_is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn se_is_ident_char(b: u8) -> bool {
+    se_is_ident_start(b) || (b >= 48 && b <= 57)
+}
+
+fn se_is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+pub fn se_js_quote(s: str) -> str {
+    "\"${json_escape(s)}\""
+}
+
+fn se_obj_get(v: JsonVal, key: str) -> Option<JsonVal> {
+    match (v) {
+        .Obj { entries } => {
+            let i: u64 = 0
+            while (i < entries.len()) {
+                if (entries[i].key == key) {
+                    return .Some(clone_json_val(entries[i].val))
+                }
+                i += 1
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+fn se_obj_has(v: JsonVal, key: str) -> bool {
+    match (se_obj_get(v, key)) { .Some(_) => true, .None => false }
+}
+
+fn se_str_field(v: JsonVal, key: str) -> str {
+    match (se_obj_get(v, key)) {
+        .Some(.Str { v: s }) => s
+        _ => ""
+    }
+}
+
+fn se_is_builtin_var(tok: str) -> bool {
+    if (tok == "timestamp" || tok == "timestamp_ms" || tok == "random" || tok == "uuid" || tok == "run_seq") {
+        return true
+    }
+    if (tok.starts_with("random:") || tok.starts_with("random_head:") || tok.starts_with("timestamp_head:")
+        || tok.starts_with("timestamp_ms_head:") || tok.starts_with("uuid_head:")) {
+        let colon = tok.find(":") ?? tok.len()
+        if (colon + 1 < tok.len()) {
+            let rest = tok[colon + 1..tok.len()].clone()
+            let bs = std.bytes.of_str(rest)
+            let i: u64 = 0
+            while (i < bs.len()) {
+                if (!se_is_digit(bs[i])) { return false }
+                i += 1
+            }
+            return bs.len() > 0
+        }
+    }
+    false
+}
+
+fn se_lit_str(s: str) -> str {
+    let parts: Vec<str> = []
+    let bs = std.bytes.of_str(s.clone())
+    let n = bs.len()
+    let lit_start: u64 = 0
+    let i: u64 = 0
+    while (i < n) {
+        // Match ${ENV:NAME}
+        if (bs[i] == 36 && i + 6 < n && bs[i + 1] == 123 && bs[i + 2] == 69 && bs[i + 3] == 78 && bs[i + 4] == 86 && bs[i + 5] == 58) {
+            let k = i + 6
+            if (k < n && se_is_ident_start(bs[k])) {
+                k += 1
+                while (k < n && se_is_ident_char(bs[k])) { k += 1 }
+                if (k < n && bs[k] == 125) {
+                    if (i > lit_start) { parts.push(se_js_quote(s[lit_start..i].clone())) }
+                    let name = s[i + 6..k].clone()
+                    parts.push("env(${se_js_quote(name)})")
+                    i = k + 1
+                    lit_start = i
+                    continue
+                }
+            }
+        }
+        // Match {{RAND}} or {{builtin}}
+        if (bs[i] == 123 && i + 3 < n && bs[i + 1] == 123) {
+            let k = i + 2
+            while (k + 1 < n && !(bs[k] == 125 && bs[k + 1] == 125)) { k += 1 }
+            if (k + 1 < n && bs[k] == 125 && bs[k + 1] == 125) {
+                let inner = s[i + 2..k].clone()
+                if (inner == "RAND") {
+                    if (i > lit_start) { parts.push(se_js_quote(s[lit_start..i].clone())) }
+                    parts.push("RAND")
+                    i = k + 2
+                    lit_start = i
+                    continue
+                } else if (se_is_builtin_var(inner.clone())) {
+                    if (i > lit_start) { parts.push(se_js_quote(s[lit_start..i].clone())) }
+                    parts.push("builtinVar(${se_js_quote(inner)})")
+                    i = k + 2
+                    lit_start = i
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if (parts.len() == 0) {
+        return se_js_quote(s)
+    }
+    if (lit_start < n) {
+        parts.push(se_js_quote(s[lit_start..n].clone()))
+    }
+    let out = ""
+    let pi: u64 = 0
+    while (pi < parts.len()) {
+        if (pi > 0) { out.push(" + ") }
+        out.push(parts[pi].clone())
+        pi += 1
+    }
+    out
+}
+
+pub fn se_lit(v: JsonVal) -> str {
+    match (v) {
+        .Null => "null"
+        .Bool { v: b } => if (b) { "true" } else { "false" }
+        .Num { raw } => raw.clone()
+        .Str { v: s } => se_lit_str(s.clone())
+        .Arr { items } => {
+            let out = "["
+            let i: u64 = 0
+            while (i < items.len()) {
+                if (i > 0) { out.push(", ") }
+                out.push(se_lit(items[i]))
+                i += 1
+            }
+            out.push("]")
+            out
+        }
+        .Obj { entries } => {
+            let out = "{"
+            let i: u64 = 0
+            while (i < entries.len()) {
+                if (i > 0) { out.push(", ") }
+                out.push("${se_js_quote(entries[i].key.clone())}: ${se_lit(entries[i].val)}")
+                i += 1
+            }
+            out.push("}")
+            out
+        }
+    }
+}
+
+pub fn se_url_expr(url: str) -> str {
+    if (url.contains("://")) {
+        return se_lit_str(url)
+    }
+    let rel = if (url.starts_with("/")) { url.clone() } else { "/$url" }
+    "BASE_URL + ${se_lit_str(rel)}"
+}
+
+pub fn se_tab_step_expr(step: JsonVal) -> str {
+    let keys: Vec<str> = ["action", "tab", "active", "url"]
+    let out = "{"
+    let first = true
+    let i: u64 = 0
+    while (i < keys.len()) {
+        let k = keys[i].clone()
+        match (se_obj_get(step, k.clone())) {
+            .Some(val) => {
+                if (!first) { out.push(", ") }
+                first = false
+                if (k == "url") {
+                    let u = match (val) { .Str { v: s } => s, _ => "" }
+                    out.push("\"url\": ${se_url_expr(u)}")
+                } else {
+                    out.push("${se_js_quote(k)}: ${se_lit(val)}")
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    out.push("}")
+    out
+}
+
+pub fn se_tab_change_expr(change: JsonVal) -> str {
+    let active_v = se_obj_get(change, "active") ?? .Null
+    let closed_v = se_obj_get(change, "closed") ?? .Arr { items: [] }
+    let opened_str = "["
+    match (se_obj_get(change, "opened")) {
+        .Some(.Arr { items }) => {
+            let i: u64 = 0
+            while (i < items.len()) {
+                if (i > 0) { opened_str.push(", ") }
+                let id_v = se_obj_get(items[i], "id") ?? .Str { v: "" }
+                let u_str = se_str_field(items[i], "url")
+                let u_expr = if (u_str != "") { se_url_expr(u_str) } else { "\"\"" }
+                opened_str.push("{id: ${se_lit(id_v)}, url: $u_expr}")
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    opened_str.push("]")
+    "{active: ${se_lit(active_v)}, closed: ${se_lit(closed_v)}, opened: $opened_str}"
+}
+
+pub fn se_extract_locators(step: JsonVal) -> JsonVal {
+    let out: Vec<JsonVal> = []
+    match (se_obj_get(step, "locators")) {
+        .Some(.Arr { items }) => {
+            let i: u64 = 0
+            while (i < items.len()) {
+                out.push(clone_json_val(items[i]))
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    let sel = se_str_field(step, "selector")
+    if (sel != "") {
+        if (sel.starts_with("xpath=")) {
+            let rest = sel[6..sel.len()].clone()
+            out.push(.Obj { entries: [JsonKv { key: "by", val: .Str { v: "xpath" } }, JsonKv { key: "value", val: .Str { v: rest } }] })
+        } else {
+            out.push(.Obj { entries: [JsonKv { key: "by", val: .Str { v: "css" } }, JsonKv { key: "value", val: .Str { v: sel } }] })
+        }
+    }
+    if (out.len() == 0) {
+        let by_v = se_str_field(step, "by")
+        if (by_v != "") {
+            let ents: Vec<JsonKv> = [JsonKv { key: "by", val: .Str { v: by_v } }]
+            let copy_keys: Vec<str> = ["value", "role", "name", "nth", "context", "frame_url"]
+            let ki: u64 = 0
+            while (ki < copy_keys.len()) {
+                match (se_obj_get(step, copy_keys[ki].clone())) {
+                    .Some(v) => { ents.push(JsonKv { key: copy_keys[ki].clone(), val: v }) }
+                    .None => {}
+                }
+                ki += 1
+            }
+            out.push(.Obj { entries: ents })
+        }
+    }
+    let ph = se_str_field(step, "placeholder")
+    if (ph != "") {
+        out.push(.Obj { entries: [JsonKv { key: "by", val: .Str { v: "placeholder" } }, JsonKv { key: "value", val: .Str { v: ph } }] })
+    }
+    let rl = se_str_field(step, "role")
+    if (rl != "") {
+        let nm = se_str_field(step, "name")
+        out.push(.Obj { entries: [JsonKv { key: "by", val: .Str { v: "role" } }, JsonKv { key: "role", val: .Str { v: rl } }, JsonKv { key: "name", val: .Str { v: nm } }] })
+    }
+    .Arr { items: out }
+}
+
+pub fn se_step_definition(step: JsonVal) -> JsonVal {
+    let ents: Vec<JsonKv> = []
+    match (step) {
+        .Obj { entries } => {
+            let i: u64 = 0
+            while (i < entries.len()) {
+                let k = entries[i].key.clone()
+                if (k != "recording_result" && k != "selector" && k != "placeholder" && k != "role" && k != "locators" && k != "name") {
+                    ents.push(JsonKv { key: k, val: clone_json_val(entries[i].val) })
+                }
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    let nm = se_str_field(step, "name")
+    let desc = if (nm != "") {
+        nm
+    } else {
+        let a = se_str_field(step, "assertion")
+        if (a != "") { a } else { se_str_field(step, "action") }
+    }
+    ents.push(JsonKv { key: "name", val: .Str { v: desc } })
+    ents.push(JsonKv { key: "locators", val: se_extract_locators(step) })
+    .Obj { entries: ents }
+}
+
+pub fn se_step(step: JsonVal) -> str {
+    if (se_obj_has(step, "assertion")) {
+        let def = se_step_definition(step)
+        let final_def = match (se_obj_get(step, "transition_from")) {
+            .Some(tf) => {
+                let tf_locs = se_extract_locators(tf)
+                let has_locs = match (tf_locs) { .Arr { items } => items.len() > 0, _ => false }
+                if (has_locs) {
+                    match (def) {
+                        .Obj { entries } => {
+                            let next_e: Vec<JsonKv> = []
+                            let i: u64 = 0
+                            while (i < entries.len()) { next_e.push(JsonKv { key: entries[i].key.clone(), val: clone_json_val(entries[i].val) }); i += 1 }
+                            next_e.push(JsonKv { key: "transition_from", val: se_step_definition(tf) })
+                            JsonVal.Obj { entries: next_e }
+                        }
+                        other => clone_json_val(other)
+                    }
+                } else {
+                    clone_json_val(def)
+                }
+            }
+            .None => clone_json_val(def)
+        }
+        return "await verify(new AssertionDriver(driver), ${se_lit(final_def)});"
+    }
+    let op = se_str_field(step, "action")
+    if (op.starts_with("tab_")) {
+        return "await tabs.action(${se_tab_step_expr(step)}, TIMEOUT);"
+    }
+    if (op == "goto") {
+        return "await driver.get(${se_url_expr(se_str_field(step, "url"))});"
+    }
+    if (op == "reload") {
+        return "await driver.refresh();"
+    }
+    "await execute(new AssertionDriver(driver), ${se_lit(se_step_definition(step))});"
+}
+
+pub fn se_normalize_frame_path(raw: str) -> str {
+    let s = raw.trim()
+    if (s == "") { return "" }
+    let work = s.clone()
+    let scheme = work.find("://") ?? work.len()
+    if (scheme < work.len()) {
+        let after = work[scheme + 3..work.len()].clone()
+        let slash = after.find("/") ?? after.len()
+        work = if (slash < after.len()) { after[slash..after.len()].clone() } else { "" }
+    }
+    let q = work.find("?") ?? work.len()
+    let no_q = work[0..q].clone()
+    let h = no_q.find("#") ?? no_q.len()
+    let base = no_q[0..h].clone()
+    let bs = std.bytes.of_str(base.clone())
+    let end = bs.len()
+    while (end > 1 && bs[end - 1] == 47) { end -= 1 }
+    if (end == 0) { return "" }
+    base[0..end].clone()
+}
+
+fn se_extract_src_attr_hint(val: str) -> str {
+    let needles: Vec<str> = ["@src=", "[src*=", "[src^=", "[src$=", "[src="]
+    let ni: u64 = 0
+    while (ni < needles.len()) {
+        let nd = needles[ni].clone()
+        let pos = val.find(nd.clone()) ?? val.len()
+        if (pos < val.len()) {
+            let start = pos + nd.len()
+            if (start < val.len()) {
+                let q = val.byte(start)
+                if (q == 39 || q == 34) {
+                    let k = start + 1
+                    while (k < val.len() && val.byte(k) != q) { k += 1 }
+                    if (k < val.len()) {
+                        return val[start + 1..k].clone()
+                    }
+                }
+            }
+        }
+        ni += 1
+    }
+    ""
+}
+
+pub fn se_extract_frame_identity(candidates: JsonVal, explicit_frame_url: str) -> SeFrameIdentity {
+    let has_id = explicit_frame_url.trim() != ""
+    let frame_url_box: Vec<str> = [explicit_frame_url.trim()]
+    let src_hint_box: Vec<str> = [""]
+    match (candidates) {
+        .Arr { items } => {
+            let i: u64 = 0
+            while (i < items.len()) {
+                let cand = items[i]
+                let fu = se_str_field(cand, "frame_url").trim()
+                if (fu != "") {
+                    if (frame_url_box[0] == "") { frame_url_box[0] = fu }
+                    has_id = true
+                }
+                let by_s = se_str_field(cand, "by")
+                if (by_s == "testid") {
+                    has_id = true
+                    i += 1
+                    continue
+                }
+                let val_s = se_str_field(cand, "value")
+                if (src_hint_box[0] == "") {
+                    let sh = se_extract_src_attr_hint(val_s.clone())
+                    if (sh != "") { src_hint_box[0] = sh }
+                }
+                let low_v = utf8_ascii_lower(val_s)
+                if (low_v.contains("iframe") || low_v.contains("frame")) {
+                    if (low_v.contains("@src") || low_v.contains("@id") || low_v.contains("@name") || low_v.contains("@data-testid")
+                        || low_v.contains("#") || low_v.contains("[src") || low_v.contains("[id") || low_v.contains("[name") || low_v.contains("[data-testid")) {
+                        has_id = true
+                    }
+                }
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    let pick = if (frame_url_box[0] != "") { frame_url_box[0].clone() } else { src_hint_box[0].clone() }
+    let wanted = se_normalize_frame_path(pick)
+    SeFrameIdentity {
+        wanted_path: wanted.clone(),
+        src_hint: src_hint_box[0].clone(),
+        has_identity: has_id || wanted != "",
+    }
+}
+
+fn se_is_reserved_fn_name(low: str) -> bool {
+    low == "await" || low == "async" || low == "function" || low == "return" || low == "class" || low == "const"
+        || low == "let" || low == "var" || low == "default" || low == "export" || low == "import" || low == "new"
+        || low == "delete" || low == "switch" || low == "case" || low == "break" || low == "continue" || low == "try"
+        || low == "catch" || low == "finally" || low == "throw" || low == "for" || low == "while" || low == "if"
+        || low == "else" || low == "main" || low == "dom_js" || low == "base_url" || low == "timeout" || low == "rand"
+        || low == "webdriverclient" || low == "seleniumtabs" || low == "tabs" || low == "ignorehttpserrors"
+        || low == "env" || low == "execute" || low == "verify" || low == "assertiondriver" || low == "ensureready"
+        || low == "element_key" || low == "keys" || low == "findfreeport" || low == "resetbuiltins" || low == "builtinvar"
+}
+
+pub fn se_sanitize_case_fn_name(raw_id: str, mut used_names: Vec<str>) -> str {
+    let low = ascii_lower(raw_id.clone())
+    let bs = std.bytes.of_str(low.clone())
+    let clean = ""
+    let prev_under = false
+    let i: u64 = 0
+    while (i < bs.len()) {
+        let b = bs[i]
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+        if (ok) {
+            clean.push(low[i..i + 1].clone())
+            prev_under = b == 95
+        } else if (!prev_under && clean.len() > 0) {
+            clean.push("_")
+            prev_under = true
+        }
+        i += 1
+    }
+    // Trim leading/trailing '_'
+    let cb = std.bytes.of_str(clean.clone())
+    let start: u64 = 0
+    while (start < cb.len() && cb[start] == 95) { start += 1 }
+    let end = cb.len()
+    while (end > start && cb[end - 1] == 95) { end -= 1 }
+    let core = if (start < end) { clean[start..end].clone() } else { "" }
+
+    let base = if (core == "") {
+        "case_step"
+    } else if (se_is_digit(core.byte(0)) || se_is_reserved_fn_name(core.clone())) {
+        "case_$core"
+    } else {
+        core
+    }
+    let cand = base.clone()
+    let suffix: u64 = 2
+    while (se_vec_has(used_names, cand.clone()) || se_is_reserved_fn_name(cand.clone())) {
+        cand = "${base}_$suffix"
+        suffix += 1
+    }
+    used_names.push(cand.clone())
+    cand
+}
+
+pub fn se_extract_secrets(raw_json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs = std.bytes.of_str(raw_json.clone())
+    let n = bs.len()
+    let i: u64 = 0
+    while (i < n) {
+        if (bs[i] == 36 && i + 6 < n && bs[i + 1] == 123 && bs[i + 2] == 69 && bs[i + 3] == 78 && bs[i + 4] == 86 && bs[i + 5] == 58) {
+            let k = i + 6
+            if (k < n && se_is_ident_start(bs[k])) {
+                k += 1
+                while (k < n && se_is_ident_char(bs[k])) { k += 1 }
+                if (k < n && bs[k] == 125) {
+                    let name = raw_json[i + 6..k].clone()
+                    if (!se_vec_has(out, name.clone())) { out.push(name) }
+                    i = k + 1
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    // Sort ascending
+    let a: u64 = 0
+    while (a < out.len()) {
+        let b = a + 1
+        while (b < out.len()) {
+            if (str_lt(out[b].clone(), out[a].clone())) {
+                let tmp = out[a].clone()
+                out[a] = out[b].clone()
+                out[b] = tmp
+            }
+            b += 1
+        }
+        a += 1
+    }
+    out
+}
+
+pub fn se_runtime_support() -> str {
+    let s = "const ELEMENT_KEY = \"$SE_ELEMENT_KEY\";\n"
+    s.push("const KEYS = { Enter: \"\\uE007\", Escape: \"\\uE00C\", Tab: \"\\uE004\", Backspace: \"\\uE003\", Delete: \"\\uE017\", Space: \"\\uE00D\", ArrowUp: \"\\uE013\", ArrowDown: \"\\uE015\", ArrowLeft: \"\\uE012\", ArrowRight: \"\\uE014\", Home: \"\\uE011\", End: \"\\uE010\", PageUp: \"\\uE00E\", PageDown: \"\\uE00F\", Control: \"\\uE009\", Shift: \"\\uE008\", Alt: \"\\uE00A\", Meta: \"\\uE03D\" };\n")
+    s.push("const VALID_PROMPT_BEHAVIORS = new Set([\"accept\", \"dismiss\", \"ignore\", \"accept and notify\", \"dismiss and notify\"]);\n")
+    s.push("const QUIET_CHROME_ARGS = [\"--disable-background-networking\", \"--disable-component-update\", \"--disable-domain-reliability\", \"--disable-sync\", \"--disable-breakpad\", \"--disable-crash-reporter\", \"--no-pings\", \"--metrics-recording-only\", \"--no-default-browser-check\", \"--no-first-run\", \"--disable-dev-shm-usage\", \"--disable-gpu\", \"--disable-features=OptimizationHints,MediaRouter,Translate\"];\n")
+    s.push("class WebDriverClient { static async launch(opts = {}) { return { opts, get: async () => {}, refresh: async () => {}, quit: async () => {} }; } }\n")
+    s.push("async function seleniumTabs(driver) { return { action: async () => {}, sync: async () => {} }; }\n")
+    s.push("class AssertionDriver { constructor(driver) { this.driver = driver; } async exitFrame(target) { return target; } }\n")
+    s
+}
+
+fn se_get_automation(case_obj: JsonVal) -> JsonVal {
+    match (se_obj_get(case_obj, "extensions")) {
+        .Some(ext) => {
+            match (se_obj_get(ext, "automation")) {
+                .Some(auto) => auto
+                .None => .Obj { entries: [] }
+            }
+        }
+        .None => {
+            match (se_obj_get(case_obj, "automation")) {
+                .Some(auto) => auto
+                .None => .Obj { entries: [] }
+            }
+        }
+    }
+}
+
+pub fn se_build_case_function(case_obj: JsonVal, mut used_names: Vec<str>) -> (str, str, u64) {
+    let cid = se_str_field(case_obj, "id")
+    let title = se_str_field(case_obj, "title")
+    let fn_name = se_sanitize_case_fn_name(cid.clone(), mut used_names)
+
+    let flows: Vec<JsonVal> = []
+    match (se_obj_get(case_obj, "setup_cases")) {
+        .Some(.Arr { items }) => {
+            let si: u64 = 0
+            while (si < items.len()) {
+                flows.push(se_get_automation(items[si]))
+                si += 1
+            }
+        }
+        _ => {}
+    }
+    flows.push(se_get_automation(case_obj))
+
+    let first_url = if (flows.len() > 0) { se_str_field(flows[0], "start_url") } else { "" }
+    let header_line = "$cid $title".replace("\r", "").replace("\n", " ")
+    let out = "// $header_line\n"
+    out.push("async function $fn_name(driver) {\n")
+    out.push("  const tabs = await seleniumTabs(driver);\n")
+    if (first_url != "") {
+        out.push("  await driver.get(${se_url_expr(first_url)});\n")
+    }
+
+    let step_count: u64 = 0
+    let fi: u64 = 0
+    while (fi < flows.len()) {
+        if (fi > 0) {
+            out.push("  await new AssertionDriver(driver).exitFrame('top');\n")
+        }
+        let flow = flows[fi]
+        match (se_obj_get(flow, "actions")) {
+            .Some(.Arr { items }) => {
+                let ai: u64 = 0
+                while (ai < items.len()) {
+                    out.push("  ${se_step(items[ai])}\n")
+                    match (se_obj_get(items[ai], "tabs")) {
+                        .Some(tc) => { out.push("  await tabs.sync(${se_tab_change_expr(tc)}, TIMEOUT);\n") }
+                        .None => {}
+                    }
+                    step_count += 1
+                    ai += 1
+                }
+            }
+            _ => {}
+        }
+        match (se_obj_get(flow, "assertions")) {
+            .Some(.Arr { items }) => {
+                let bi: u64 = 0
+                while (bi < items.len()) {
+                    out.push("  ${se_step(items[bi])}\n")
+                    step_count += 1
+                    bi += 1
+                }
+            }
+            _ => {}
+        }
+        fi += 1
+    }
+    out.push("}\n")
+    (fn_name, out, step_count)
+}
+
+pub fn export_selenium_script(chain_v: JsonVal, base_url: str, has_ignore_https: bool, ignore_https: bool, dom_js: str) -> SeSeleniumExportResult {
+    match (chain_v) {
+        .Arr { items } => {
+            let used_names: Vec<str> = []
+            let fn_names: Vec<str> = []
+            let fn_bodies = ""
+            let total_steps: u64 = 0
+            let last_cid_box: Vec<str> = [""]
+            let i: u64 = 0
+            while (i < items.len()) {
+                let cid = se_str_field(items[i], "id")
+                if (cid != "") { last_cid_box[0] = cid }
+                let (fn_n, body_s, sc) = se_build_case_function(items[i], mut used_names)
+                fn_names.push(fn_n)
+                fn_bodies.push(body_s)
+                fn_bodies.push("\n")
+                total_steps += sc
+                i += 1
+            }
+
+            let raw_chain = encode_json_val(chain_v)
+            let secrets = se_extract_secrets(raw_chain)
+            let launch_opts = if (has_ignore_https) {
+                "{\"ignore_https_errors\":$ignore_https}"
+            } else {
+                "{}"
+            }
+
+            let script = "// Generated by autoSkill Blood Selenium exporter\n"
+            script.push("import { spawn } from \"node:child_process\";\n")
+            script.push("import crypto from \"node:crypto\";\n")
+            script.push("import net from \"node:net\";\n")
+            script.push("const BASE_URL = process.env.BASE_URL || ${se_js_quote(base_url)};\n")
+            script.push("const TIMEOUT = Number(process.env.TIMEOUT || '$SE_DEFAULT_TIMEOUT');\n")
+            script.push("const RAND = crypto.randomBytes(4).toString(\"hex\");\n")
+            script.push("const DOM_JS = ${se_js_quote(dom_js)};\n")
+            script.push(se_runtime_support())
+            script.push("\n")
+            script.push(fn_bodies)
+            script.push("async function main() {\n")
+            script.push("  const driver = await WebDriverClient.launch($launch_opts);\n")
+            script.push("  try {\n")
+            let fi: u64 = 0
+            while (fi < fn_names.len()) {
+                script.push("    resetBuiltins(${fi + 1});\n")
+                script.push("    await ${fn_names[fi]}(driver);\n")
+                fi += 1
+            }
+            script.push("    process.stdout.write(\"PASS ${json_escape(last_cid_box[0].clone())}\\n\");\n")
+            script.push("  } finally {\n")
+            script.push("    await driver.quit();\n")
+            script.push("  }\n")
+            script.push("}\n")
+            script.push("main().catch((e) => { console.error(e); process.exit(1); });\n")
+
+            SeSeleniumExportResult {
+                ok: true,
+                error: "",
+                script: script,
+                fn_names: fn_names,
+                secret_env_vars: secrets,
+                step_count: total_steps,
+                last_case_id: last_cid_box[0].clone(),
+            }
+        }
+        _ => {
+            SeSeleniumExportResult {
+                ok: false,
+                error: "chain_must_be_array",
+                script: "",
+                fn_names: [],
+                secret_env_vars: [],
+                step_count: 0,
+                last_case_id: "",
+            }
+        }
+    }
+}
+
+pub fn route_replay_export_selenium(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<ExportSeleniumReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let (ok_c, chain_v) = parse_json_val(req.chain_json.clone())
+    if (!ok_c) {
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_chain_json\"}"),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    let res = export_selenium_script(chain_v, req.base_url.clone(), req.has_ignore_https_errors, req.ignore_https_errors, req.dom_js.clone())
+    if (!res.ok) {
+        let err_out = "{\"ok\":false,\"error\":\"${json_escape(res.error.clone())}\",\"backend\":\"blood\"}"
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", err_out),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    let out = "{\"ok\":true,\"error\":\"\",\"script\":\"${json_escape(res.script.clone())}\",\"fn_names\":${encode_str_arr_json(res.fn_names)},\"secret_env_vars\":${encode_str_arr_json(res.secret_env_vars)},\"step_count\":${res.step_count},\"last_case_id\":\"${json_escape(res.last_case_id.clone())}\",\"backend\":\"blood\"}"
+    RouteResult { response: http_json_response(200, "OK", out), state: clone_state(state), dirty: false }
+}
+
+test "R75 replay_selenium se_lit, se_url_expr, and se_step" {
+    assert se_lit(.Str { v: "Bearer $${ENV:API_TOKEN}-{{RAND}}-{{random:8}}" }) == "\"Bearer \" + env(\"API_TOKEN\") + \"-\" + RAND + \"-\" + builtinVar(\"random:8\")"
+    assert se_url_expr("dashboard") == "BASE_URL + \"/dashboard\""
+    assert se_url_expr("https://a.test/x") == "\"https://a.test/x\""
+
+    let (_, s_goto) = parse_json_val("{\"action\":\"goto\",\"url\":\"/login\"}")
+    assert se_step(s_goto) == "await driver.get(BASE_URL + \"/login\");"
+    let (_, s_rel) = parse_json_val("{\"action\":\"reload\"}")
+    assert se_step(s_rel) == "await driver.refresh();"
+    let (_, s_tab) = parse_json_val("{\"action\":\"tab_switch\",\"tab\":\"t2\"}")
+    assert se_step(s_tab) == "await tabs.action({\"action\": \"tab_switch\", \"tab\": \"t2\"}, TIMEOUT);"
+}
+
+test "R75 replay_selenium fn name sanitize, frame identity, and end-to-end export" {
+    let used: Vec<str> = []
+    assert se_sanitize_case_fn_name("main", mut used) == "case_main"
+    assert se_sanitize_case_fn_name("main", mut used) == "case_main_2"
+    assert se_sanitize_case_fn_name("123-Login!", mut used) == "case_123_login"
+    assert se_sanitize_case_fn_name("WebDriverClient", mut used) == "case_webdriverclient"
+    assert se_sanitize_case_fn_name("", mut used) == "case_step"
+
+    assert se_normalize_frame_path("https://ex.com/app/frame/?a=1#h") == "/app/frame"
+    let (_, c1) = parse_json_val("[{\"by\":\"css\",\"value\":\"iframe[src*='/checkout/']\"}]")
+    let fi1 = se_extract_frame_identity(c1, "")
+    assert fi1.wanted_path == "/checkout" && fi1.src_hint == "/checkout/" && fi1.has_identity
+
+    let (_, c2) = parse_json_val("[{\"by\":\"testid\",\"value\":\"pay-frame\"}]")
+    let fi2 = se_extract_frame_identity(c2, "")
+    assert fi2.wanted_path == "" && fi2.has_identity
+
+    let (_, chain) = parse_json_val("[{\"id\":\"C1\",\"title\":\"Login\",\"extensions\":{\"automation\":{\"start_url\":\"/login\",\"actions\":[{\"action\":\"fill\",\"selector\":\"#u\",\"value\":\"$${ENV:APP_USER}\"},{\"action\":\"fill\",\"selector\":\"#p\",\"value\":\"$${ENV:APP_PASS}\"}],\"assertions\":[{\"assertion\":\"visible\",\"selector\":\"#ok\"}]}}}]")
+    let res = export_selenium_script(chain, "https://demo.test", true, true, "")
+    assert res.ok && res.step_count == 3 && res.last_case_id == "C1" && res.fn_names.len() == 1 && res.fn_names[0] == "c1"
+    assert res.secret_env_vars.len() == 2 && res.secret_env_vars[0] == "APP_PASS" && res.secret_env_vars[1] == "APP_USER"
+    assert res.script.contains(SE_ELEMENT_KEY) && res.script.contains("{\"ignore_https_errors\":true}") && res.script.contains("await c1(driver);")
+}

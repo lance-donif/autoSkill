@@ -1,0 +1,447 @@
+namespace autoskill_server
+
+// R75 Track 5: Knowledge Stair Tokenizer (knowledge-stair-tokenize.mts).
+// Windows-safe: pure UTF-8 codepoint & ASCII stemming/tokenization logic.
+
+@derive(std.Json)
+pub struct KnowledgeTokenizeReq {
+    pub text: str = ""
+    pub include_unigrams: bool = true
+    pub include_tf: bool = true
+    pub normalize_phrase: bool = false
+    pub clean_heading: bool = false
+    pub edit_check_a: str = ""
+    pub edit_check_b: str = ""
+}
+
+pub struct TermFreqEntry {
+    pub term: str
+    pub count: u64
+}
+
+pub struct KnowledgeTokenizeResult {
+    pub tokens: Vec<str>
+    pub tf: Vec<TermFreqEntry>
+    pub cjk_count: u64
+    pub ascii_count: u64
+    pub normalized_phrase: str
+    pub cleaned_heading: str
+    pub within_edit_one: bool
+    pub has_edit_check: bool
+}
+
+pub fn is_cjk_code(cp: u32) -> bool {
+    (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF)
+}
+
+fn kt_decode_codepoints(s: str) -> Vec<u32> {
+    let bs = std.bytes.of_str(s)
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while (i < bs.len()) {
+        let b0 = bs[i].to_u32()
+        if (b0 < 0x80) {
+            out.push(b0)
+            i += 1
+        } else if ((b0 & 0xE0) == 0xC0 && i + 1 < bs.len()) {
+            let b1 = bs[i + 1].to_u32()
+            out.push(((b0 & 0x1F) << 6) | (b1 & 0x3F))
+            i += 2
+        } else if ((b0 & 0xF0) == 0xE0 && i + 2 < bs.len()) {
+            let b1 = bs[i + 1].to_u32()
+            let b2 = bs[i + 2].to_u32()
+            out.push(((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F))
+            i += 3
+        } else if ((b0 & 0xF8) == 0xF0 && i + 3 < bs.len()) {
+            let b1 = bs[i + 1].to_u32()
+            let b2 = bs[i + 2].to_u32()
+            let b3 = bs[i + 3].to_u32()
+            out.push(((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F))
+            i += 4
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+fn kt_encode_codepoint(cp: u32) -> str {
+    let buf: Vec<u8> = []
+    if (cp < 0x80) {
+        buf.push(cp.to_u8())
+    } else if (cp < 0x800) {
+        buf.push((0xC0 | (cp >> 6)).to_u8())
+        buf.push((0x80 | (cp & 0x3F)).to_u8())
+    } else if (cp < 0x10000) {
+        buf.push((0xE0 | (cp >> 12)).to_u8())
+        buf.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        buf.push((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        buf.push((0xF0 | (cp >> 18)).to_u8())
+        buf.push((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        buf.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        buf.push((0x80 | (cp & 0x3F)).to_u8())
+    }
+    std.text.from_utf8(buf) ?? ""
+}
+
+fn kt_is_stopword(tok: str) -> bool {
+    tok == "the" || tok == "and" || tok == "for" || tok == "with" || tok == "that" || tok == "this"
+        || tok == "from" || tok == "are" || tok == "was" || tok == "were" || tok == "have" || tok == "has"
+        || tok == "had" || tok == "not" || tok == "but" || tok == "you" || tok == "your" || tok == "can"
+        || tok == "will" || tok == "into" || tok == "onto" || tok == "over" || tok == "under" || tok == "then"
+        || tok == "than" || tok == "when" || tok == "where" || tok == "what" || tok == "which" || tok == "who"
+        || tok == "why" || tok == "how" || tok == "all" || tok == "any" || tok == "use" || tok == "using"
+        || tok == "used" || tok == "的" || tok == "了" || tok == "和" || tok == "与" || tok == "在"
+        || tok == "是" || tok == "为" || tok == "对" || tok == "中" || tok == "及" || tok == "或"
+}
+
+fn kt_no_singularize(tok: str) -> bool {
+    tok == "status" || tok == "class" || tok == "address" || tok == "process" || tok == "access"
+        || tok == "success" || tok == "progress" || tok == "focus" || tok == "canvas" || tok == "alias"
+        || tok == "basis" || tok == "axis" || tok == "analysis" || tok == "series" || tok == "species"
+        || tok == "news" || tok == "data" || tok == "this" || tok == "plus" || tok == "bus"
+        || tok == "redis" || tok == "https" || tok == "cors" || tok == "logs" || tok == "args"
+        || tok == "params" || tok == "props" || tok == "attrs" || tok == "headers" || tok == "cookies"
+}
+
+pub fn stem_english_token(tok: str) -> str {
+    let t = utf8_ascii_lower(tok.trim())
+    if (t.len() < 4 || !t.ends_with("s") || kt_no_singularize(t.clone())) {
+        return t
+    }
+    if (t.ends_with("ss") || t.ends_with("us") || t.ends_with("is")) {
+        return t
+    }
+    if (t.len() >= 5 && t.ends_with("ies")) {
+        return "${t[0..t.len() - 3]}y"
+    }
+    if (t.len() >= 5 && (t.ends_with("xes") || t.ends_with("zes") || t.ends_with("ches") || t.ends_with("shes") || t.ends_with("sses"))) {
+        return t[0..t.len() - 2].clone()
+    }
+    t[0..t.len() - 1].clone()
+}
+
+pub fn kt_is_hex_digest_24(tok: str) -> bool {
+    let bs = std.bytes.of_str(tok)
+    if (bs.len() < 24) { return false }
+    let i: u64 = 0
+    while (i < bs.len()) {
+        let b = bs[i]
+        let is_hex = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+        if (!is_hex) { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn kt_split_compound_subparts(raw_tok: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs = std.bytes.of_str(raw_tok.clone())
+    let start: u64 = 0
+    let i: u64 = 0
+    while (i < bs.len()) {
+        let b = bs[i]
+        let is_sep = b == 95 || b == 45
+        if (is_sep) {
+            if (i > start) { out.push(raw_tok[start..i].clone()) }
+            start = i + 1
+        } else if (i > start) {
+            let prev = bs[i - 1]
+            let prev_lower = prev >= 97 && prev <= 122
+            let cur_upper = b >= 65 && b <= 90
+            let next_lower = i + 1 < bs.len() && bs[i + 1] >= 97 && bs[i + 1] <= 122
+            let prev_upper = prev >= 65 && prev <= 90
+            if ((prev_lower && cur_upper) || (prev_upper && cur_upper && next_lower)) {
+                out.push(raw_tok[start..i].clone())
+                start = i
+            }
+        }
+        i += 1
+    }
+    if (start < bs.len()) { out.push(raw_tok[start..bs.len()].clone()) }
+    out
+}
+
+pub fn tokenize_text(raw: str, include_unigrams: bool) -> (Vec<str>, u64, u64) {
+    let tokens: Vec<str> = []
+    let ascii_count: u64 = 0
+    let cjk_count: u64 = 0
+
+    // Pass 1: ASCII alphanumeric / underscore / hyphen runs
+    let bs = std.bytes.of_str(raw.clone())
+    let i: u64 = 0
+    while (i < bs.len()) {
+        let b = bs[i]
+        let is_tok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45
+        if (!is_tok) { i += 1; continue }
+        let start = i
+        while (i < bs.len()) {
+            let c = bs[i]
+            if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45) {
+                i += 1
+            } else {
+                break
+            }
+        }
+        let seg = raw[start..i].clone()
+        let low = utf8_ascii_lower(seg.clone())
+        if (low.len() >= 2 && !kt_is_hex_digest_24(low.clone())) {
+            let stemmed = stem_english_token(low.clone())
+            if (stemmed.len() >= 2 && !kt_is_stopword(stemmed.clone())) {
+                tokens.push(stemmed)
+                ascii_count += 1
+            }
+            let subs = kt_split_compound_subparts(seg)
+            if (subs.len() > 1) {
+                let si: u64 = 0
+                while (si < subs.len()) {
+                    let sl = utf8_ascii_lower(subs[si].clone())
+                    if (sl.len() >= 2 && !kt_is_hex_digest_24(sl.clone())) {
+                        let st = stem_english_token(sl)
+                        if (st.len() >= 2 && !kt_is_stopword(st.clone())) {
+                            tokens.push(st)
+                            ascii_count += 1
+                        }
+                    }
+                    si += 1
+                }
+            }
+        }
+    }
+
+    // Pass 2: CJK runs (full run <= 4, bigrams, optional unigrams)
+    let cps = kt_decode_codepoints(raw)
+    let ci: u64 = 0
+    while (ci < cps.len()) {
+        if (!is_cjk_code(cps[ci])) { ci += 1; continue }
+        let start = ci
+        let chars: Vec<str> = []
+        while (ci < cps.len() && is_cjk_code(cps[ci])) {
+            chars.push(kt_encode_codepoint(cps[ci]))
+            ci += 1
+        }
+        let run_len = chars.len()
+        if (run_len >= 2 && run_len <= 4) {
+            let full = ""
+            let k: u64 = 0
+            while (k < run_len) { full.push(chars[k].clone()); k += 1 }
+            if (!kt_is_stopword(full.clone())) {
+                tokens.push(full)
+                cjk_count += 1
+            }
+        }
+        if (run_len >= 2) {
+            let bi: u64 = 0
+            while (bi + 1 < run_len) {
+                let bg = "${chars[bi]}${chars[bi + 1]}"
+                if (!kt_is_stopword(bg.clone())) {
+                    tokens.push(bg)
+                    cjk_count += 1
+                }
+                bi += 1
+            }
+        }
+        if (include_unigrams) {
+            let ui: u64 = 0
+            while (ui < run_len) {
+                if (!kt_is_stopword(chars[ui].clone())) {
+                    tokens.push(chars[ui].clone())
+                    cjk_count += 1
+                }
+                ui += 1
+            }
+        }
+    }
+
+    (tokens, ascii_count, cjk_count)
+}
+
+pub fn build_term_freq(tokens: Vec<str>) -> Vec<TermFreqEntry> {
+    let entries: Vec<TermFreqEntry> = []
+    let i: u64 = 0
+    while (i < tokens.len()) {
+        let tok = tokens[i].clone()
+        let found = false
+        let j: u64 = 0
+        while (j < entries.len()) {
+            if (entries[j].term == tok) {
+                entries[j] = TermFreqEntry { term: entries[j].term.clone(), count: entries[j].count + 1 }
+                found = true
+                break
+            }
+            j += 1
+        }
+        if (!found) {
+            entries.push(TermFreqEntry { term: tok, count: 1 })
+        }
+        i += 1
+    }
+    let a: u64 = 0
+    while (a < entries.len()) {
+        let b = a + 1
+        while (b < entries.len()) {
+            let swap = if (entries[b].count != entries[a].count) {
+                entries[b].count > entries[a].count
+            } else {
+                str_lt(entries[b].term.clone(), entries[a].term.clone())
+            }
+            if (swap) {
+                let tmp = TermFreqEntry { term: entries[a].term.clone(), count: entries[a].count }
+                entries[a] = TermFreqEntry { term: entries[b].term.clone(), count: entries[b].count }
+                entries[b] = tmp
+            }
+            b += 1
+        }
+        a += 1
+    }
+    entries
+}
+
+pub fn clean_heading(raw: str) -> str {
+    let s = raw.trim()
+    let bs = std.bytes.of_str(s.clone())
+    let i: u64 = 0
+    while (i < bs.len() && (bs[i] == 35 || bs[i] == 32 || bs[i] == 9 || bs[i] == 45 || bs[i] == 42)) {
+        i += 1
+    }
+    let trimmed = s[i..s.len()].trim()
+    let collapsed = ""
+    let prev_ws = false
+    let tb = std.bytes.of_str(trimmed.clone())
+    let j: u64 = 0
+    while (j < tb.len()) {
+        let b = tb[j]
+        if (b == 32 || b == 9 || b == 10 || b == 13) {
+            if (!prev_ws) { collapsed.push(" "); prev_ws = true }
+        } else {
+            collapsed.push(trimmed[j..j + 1].clone())
+            prev_ws = false
+        }
+        j += 1
+    }
+    collapsed.trim()
+}
+
+pub fn normalize_phrase_text(raw: str) -> str {
+    let low = utf8_ascii_lower(raw.trim())
+    let out = ""
+    let prev_ws = false
+    let bs = std.bytes.of_str(low.clone())
+    let i: u64 = 0
+    while (i < bs.len()) {
+        let b = bs[i]
+        if (b == 32 || b == 9 || b == 10 || b == 13 || b == 95 || b == 45) {
+            if (!prev_ws && out.len() > 0) { out.push(" "); prev_ws = true }
+        } else {
+            out.push(low[i..i + 1].clone())
+            prev_ws = false
+        }
+        i += 1
+    }
+    out.trim()
+}
+
+pub fn is_within_edit_one(a: str, b: str) -> bool {
+    if (a == b) { return true }
+    let ca = kt_decode_codepoints(a)
+    let cb = kt_decode_codepoints(b)
+    let la = ca.len()
+    let lb = cb.len()
+    if (la > lb + 1 || lb > la + 1) { return false }
+    if (la == lb) {
+        let diffs: u64 = 0
+        let i: u64 = 0
+        while (i < la) {
+            if (ca[i] != cb[i]) {
+                diffs += 1
+                if (diffs > 1) { return false }
+            }
+            i += 1
+        }
+        return diffs <= 1
+    }
+    if (la < lb) {
+        return kt_edit_one_insert(ca, cb)
+    }
+    kt_edit_one_insert(cb, ca)
+}
+
+fn kt_edit_one_insert(short_v: Vec<u32>, long_v: Vec<u32>) -> bool {
+    let si: u64 = 0
+    let li: u64 = 0
+    let skipped = false
+    while (si < short_v.len() && li < long_v.len()) {
+        if (short_v[si] == long_v[li]) {
+            si += 1
+            li += 1
+        } else if (!skipped) {
+            skipped = true
+            li += 1
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+pub fn cli_knowledge_tokenize_json(body: str) -> (u64, str) {
+    let req = std.json.decode<KnowledgeTokenizeReq>(body) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"error\":\"invalid_json\"}")
+        }
+    }
+    let (toks, ascii_cnt, cjk_cnt) = tokenize_text(req.text.clone(), req.include_unigrams)
+    let tf_json = if (req.include_tf) {
+        let entries = build_term_freq(toks)
+        let s = "["
+        let i: u64 = 0
+        while (i < entries.len()) {
+            if (i > 0) { s.push(",") }
+            s.push("{\"term\":\"${json_escape(entries[i].term.clone())}\",\"count\":${entries[i].count}}")
+            i += 1
+        }
+        s.push("]")
+        s
+    } else {
+        "[]"
+    }
+    let norm_p = if (req.normalize_phrase) { normalize_phrase_text(req.text.clone()) } else { "" }
+    let clean_h = if (req.clean_heading) { clean_heading(req.text.clone()) } else { "" }
+    let has_ec = req.edit_check_a != "" || req.edit_check_b != ""
+    let within_1 = if (has_ec) { is_within_edit_one(req.edit_check_a.clone(), req.edit_check_b.clone()) } else { false }
+    let out = "{\"ok\":true,\"tokens\":${encode_str_arr_json(toks)},\"tf\":$tf_json,\"cjk_count\":$cjk_cnt,\"ascii_count\":$ascii_cnt,\"normalized_phrase\":\"${json_escape(norm_p)}\",\"cleaned_heading\":\"${json_escape(clean_h)}\",\"within_edit_one\":$within_1,\"has_edit_check\":$has_ec,\"backend\":\"blood\"}"
+    (0, out)
+}
+
+pub fn route_knowledge_tokenize(state: PersistedState, body: str) -> RouteResult {
+    let (code, out) = cli_knowledge_tokenize_json(body)
+    if (code != 0) {
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", out),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult { response: http_json_response(200, "OK", out), state: clone_state(state), dirty: false }
+}
+
+test "R75 knowledge_tokenize stemming, CJK bigrams, and edit distance" {
+    assert stem_english_token("policies") == "policy"
+    assert stem_english_token("boxes") == "box"
+    assert stem_english_token("status") == "status"
+    assert stem_english_token("orders") == "order"
+    assert kt_is_hex_digest_24("0123456789abcdef01234567")
+    assert !kt_is_hex_digest_24("order_status")
+
+    let (toks, ac, cc) = tokenize_text("orderItems 登录验证 0123456789abcdef01234567", true)
+    assert ac >= 3 && cc >= 5
+    let tf = build_term_freq(toks)
+    assert tf.len() > 0
+
+    assert clean_heading("###  Login   Flow ") == "Login Flow"
+    assert normalize_phrase_text("Order_Status-Check") == "order status check"
+    assert is_within_edit_one("login", "logins")
+    assert is_within_edit_one("登录页", "登录页面")
+    assert !is_within_edit_one("login", "logout")
+}

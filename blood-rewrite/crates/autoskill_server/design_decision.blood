@@ -357,14 +357,10 @@ fn dt_encode_kv_obj(kvs: Vec<DecisionKv>) -> str {
     out
 }
 
-pub fn route_design_decision_table(state: PersistedState, body: str) -> RouteResult {
+pub fn cli_decision_table_json(body: str) -> (u64, str) {
     let req = std.json.decode<DecisionTableReq>(body) catch {
         std.json.Bad { .. } => {
-            return RouteResult {
-                response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"),
-                state: clone_state(state),
-                dirty: false,
-            }
+            return (2, "{\"error\":\"invalid_json\"}")
         }
     }
     let res = generate_decision_table_scenarios(req)
@@ -399,6 +395,18 @@ pub fn route_design_decision_table(state: PersistedState, body: str) -> RouteRes
     tb.push("]")
 
     let out = "{\"ok\":true,\"scenarios\":$sc,\"pruned_rules\":$pr,\"table\":$tb,\"backend\":\"blood\"}"
+    (0, out)
+}
+
+pub fn route_design_decision_table(state: PersistedState, body: str) -> RouteResult {
+    let (code, out) = cli_decision_table_json(body)
+    if (code != 0) {
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", out),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
     RouteResult { response: http_json_response(200, "OK", out), state: clone_state(state), dirty: false }
 }
 

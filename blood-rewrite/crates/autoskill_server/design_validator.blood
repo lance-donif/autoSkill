@@ -1,0 +1,1299 @@
+namespace autoskill_server
+
+// R75 Track 3: Design Validator (design/validator.mts) & Inventory State Graph Analyzer (inventory/state-graph.mts).
+// Windows-safe: pure stateless stdlib/JSON logic; reuses normalize_feature_id, normalize_route_pattern, evaluate_branch_quota.
+
+// =========================================================================
+// Part A: Design Validator (design/validator.mts)
+// =========================================================================
+
+@derive(std.Json)
+pub struct ValidatorScenario {
+    pub scenario_id: str = ""
+    pub id: str = ""
+    pub feature_id: str = ""
+    pub method: str = ""
+    pub partition_key: str = ""
+    pub title: str = ""
+    pub name: str = ""
+    pub label: str = ""
+    pub expected: str = ""
+    pub expect_outcome: str = ""
+    pub steps: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct ValidatorExistingCase {
+    pub case_id: str = ""
+    pub id: str = ""
+    pub feature_id: str = ""
+    pub binding_feature_id: str = ""
+    pub method: str = ""
+    pub case_type: str = ""
+    pub expect_outcome: str = ""
+    pub binding_expect_outcome: str = ""
+    pub scenario_id: str = ""
+    pub binding_scenario_id: str = ""
+    pub covers: Vec<str> = []
+    pub title: str = ""
+    pub name: str = ""
+    pub expected: str = ""
+    pub steps: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct ValidatorControl {
+    pub feature_id: str = ""
+    pub control_kind: str = ""
+    pub input_type: str = ""
+    pub role: str = ""
+    pub in_global_nav: bool = false
+    pub required: bool = false
+    pub has_min: bool = false
+    pub has_max: bool = false
+    pub has_min_len: bool = false
+    pub min_len: u64 = 0
+    pub has_max_len: bool = false
+    pub has_pattern: bool = false
+    pub min_date: str = ""
+    pub max_date: str = ""
+    pub is_date_range: bool = false
+    pub has_min_size: bool = false
+    pub has_max_size: bool = false
+    pub has_max_files: bool = false
+    pub accept: str = ""
+    pub has_transitions: bool = false
+    pub has_permission_rules: bool = false
+}
+
+@derive(std.Json)
+pub struct ValidatorNote {
+    pub code: str = ""
+    pub feature_id: str = ""
+    pub field: str = ""
+    pub bound: str = ""
+    pub message: str = ""
+}
+
+@derive(std.Json)
+pub struct DesignValidateReq {
+    pub scenarios: Vec<ValidatorScenario> = []
+    pub controls: Vec<ValidatorControl> = []
+    pub cases: Vec<ValidatorExistingCase> = []
+    pub notes: Vec<ValidatorNote> = []
+    pub has_branch_quota: bool = false
+    pub branch_quota: BranchQuotaReq = BranchQuotaReq {}
+}
+
+pub struct DesignValidationIssue {
+    pub code: str
+    pub severity: str
+    pub message: str
+    pub has_index: bool
+    pub index: u64
+    pub scenario_id: str
+    pub case_id: str
+    pub feature_id: str
+    pub field: str
+    pub bound: str
+    pub route: str
+}
+
+pub struct DesignValidationResult {
+    pub ok: bool
+    pub valid: bool
+    pub score: u64
+    pub issues: Vec<DesignValidationIssue>
+    pub has_branch_quota: bool
+    pub branch_quota: BranchQuotaResult
+    pub total_scenarios: u64
+    pub error_count: u64
+    pub warning_count: u64
+}
+
+fn dv_ascii_upper(s: str) -> str {
+    let bs = std.bytes.of_str(s.clone())
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bs.len()) {
+        out.push(std.text.ascii_upper(bs[i]))
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn dv_vec_has(xs: Vec<str>, s: str) -> bool {
+    let i: u64 = 0
+    while (i < xs.len()) {
+        if (xs[i] == s) { return true }
+        i += 1
+    }
+    false
+}
+
+fn dv_vec_add(mut xs: Vec<str>, s: str) {
+    if (s != "" && !dv_vec_has(xs, s.clone())) { xs.push(s.clone()) }
+}
+
+fn dv_is_hex(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+fn dv_is_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn dv_is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn dv_is_ident(b: u8) -> bool {
+    dv_is_alpha(b) || dv_is_digit(b) || b == 95
+}
+
+fn dv_is_css_id_prev_blocked(b: u8) -> bool {
+    dv_is_ident(b) || b == 47 || b == 58 || b == 46 || b == 63 || b == 61 || b == 38 || b == 45
+}
+
+pub fn dv_has_tech_leak(text: str) -> bool {
+    let s = text.trim()
+    if (s == "") { return false }
+    let low = utf8_ascii_lower(s.clone())
+
+    // Explicit tech tokens
+    let tokens: Vec<str> = [
+        "xpath=", "css=", "testid=", "placeholder=", "role=", "qa_val_",
+        "equivalence.", "boundary.", "url_contains", "url_equals", "min_count",
+        "not_contains", "text_contains", "frame_enter", "frame_exit",
+        "wait_visible", "wait_hidden", "tab_switch", "document.queryselector",
+        "window.alert", "shadowroot", "innerhtml", "outerhtml",
+        "getbyrole(", "getbytestid(", "page.locator(",
+    ]
+    let ti: u64 = 0
+    while (ti < tokens.len()) {
+        if (low.contains(tokens[ti].clone())) { return true }
+        ti += 1
+    }
+
+    // Tag-attribute selectors: <tag>[
+    let tags: Vec<str> = [
+        "input[", "select[", "textarea[", "button[", "form[", "a[", "div[",
+        "span[", "label[", "li[", "ul[", "table[", "tr[", "td[", "th[",
+        "img[", "iframe[", "option[", "p[", "h1[", "h2[", "h3[", "h4[", "h5[", "h6[",
+    ]
+    let gi: u64 = 0
+    while (gi < tags.len()) {
+        if (low.contains(tags[gi].clone())) { return true }
+        gi += 1
+    }
+
+    // Raw command prefix: ^(?:digits.\s*)?(open|goto|fill|click|...)\s+(https?://|/|#|@e|\[)
+    let cmd_start: u64 = 0
+    let bs_low = std.bytes.of_str(low.clone())
+    while (cmd_start < bs_low.len() && dv_is_digit(bs_low[cmd_start])) { cmd_start += 1 }
+    if (cmd_start > 0 && cmd_start < bs_low.len() && bs_low[cmd_start] == 46) {
+        cmd_start += 1
+        while (cmd_start < bs_low.len() && bs_low[cmd_start] == 32) { cmd_start += 1 }
+    } else {
+        cmd_start = 0
+    }
+    let rest_cmd = low[cmd_start..low.len()].clone()
+    let cmds: Vec<str> = ["open ", "goto ", "fill ", "click ", "dblclick ", "check ", "uncheck ", "select ", "press ", "hover ", "snapshot ", "dialog "]
+    let ci: u64 = 0
+    while (ci < cmds.len()) {
+        let c = cmds[ci].clone()
+        if (rest_cmd.starts_with(c.clone())) {
+            let after = rest_cmd[c.len()..rest_cmd.len()].trim()
+            if (after.starts_with("http://") || after.starts_with("https://") || after.starts_with("/")
+                || after.starts_with("#") || after.starts_with("@e") || after.starts_with("[")) {
+                return true
+            }
+        }
+        ci += 1
+    }
+
+    let bs = std.bytes.of_str(s.clone())
+    let i: u64 = 0
+    while (i < bs.len()) {
+        // "//" not preceded by ':'
+        if (bs[i] == 47 && i + 1 < bs.len() && bs[i + 1] == 47) {
+            if (i == 0 || bs[i - 1] != 58) { return true }
+        }
+        // "@e<digits>" not surrounded by ident chars
+        if (bs[i] == 64 && i + 2 < bs.len() && (bs[i + 1] == 101 || bs[i + 1] == 69) && dv_is_digit(bs[i + 2])) {
+            let left_ok = i == 0 || !dv_is_ident(bs[i - 1])
+            let k = i + 2
+            while (k < bs.len() && dv_is_digit(bs[k])) { k += 1 }
+            let right_ok = k == bs.len() || !dv_is_ident(bs[k])
+            if (left_ok && right_ok) { return true }
+        }
+        // "#<alpha><alnum|_|-|...>" not a 3/6/8-digit hex color
+        if (bs[i] == 35 && i + 1 < bs.len() && dv_is_alpha(bs[i + 1])) {
+            let left_ok = i == 0 || !dv_is_css_id_prev_blocked(bs[i - 1])
+            if (left_ok) {
+                let k = i + 1
+                let all_hex = true
+                while (k < bs.len() && (dv_is_ident(bs[k]) || bs[k] == 45)) {
+                    if (!dv_is_hex(bs[k])) { all_hex = false }
+                    k += 1
+                }
+                let tok_len = k - (i + 1)
+                let is_hex_color = all_hex && (tok_len == 3 || tok_len == 6 || tok_len == 8)
+                if (!is_hex_color && tok_len >= 2) { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn dv_detect_kind(c: ValidatorControl) -> str {
+    let ck = utf8_ascii_lower(c.control_kind.trim())
+    if (ck == "textbox" || ck == "text" || ck == "email" || ck == "url" || ck == "tel" || ck == "password" || ck == "textarea") { return "textbox" }
+    if (ck == "number" || ck == "integer" || ck == "decimal" || ck == "float" || ck == "range") { return "number" }
+    if (ck == "date" || ck == "datetime-local") { return "date" }
+    if (ck == "file") { return "file" }
+    if (ck == "pagination" || ck == "pager") { return "pagination" }
+    if (ck == "enum" || ck == "select" || ck == "radio") { return "enum" }
+    if (ck == "switch" || ck == "checkbox" || ck == "boolean") { return "switch" }
+    if (ck == "search" || ck == "filter" || ck == "sort" || ck == "state_transition" || ck == "permission") { return ck }
+
+    if (c.has_transitions) { return "state_transition" }
+    let it = utf8_ascii_lower(c.input_type.trim())
+    let rl = utf8_ascii_lower(c.role.trim())
+    if (it == "file" || rl == "file" || c.accept != "" || c.has_min_size || c.has_max_size || c.has_max_files) { return "file" }
+    if (it == "checkbox" || it == "switch" || it == "boolean" || rl == "switch" || rl == "checkbox") { return "switch" }
+    if (it == "date" || it == "datetime-local" || c.min_date != "" || c.max_date != "" || c.is_date_range) { return "date" }
+    if (it == "number" || it == "range" || rl == "spinbutton") { return "number" }
+    if (it == "select" || it == "radio" || rl == "combobox" || rl == "listbox" || rl == "radiogroup") { return "enum" }
+    if (c.has_permission_rules) { return "permission" }
+    if (it == "text" || it == "email" || it == "url" || it == "tel" || it == "password" || rl == "textbox") { return "textbox" }
+    ""
+}
+
+pub fn dv_has_boundary_constraint(c: ValidatorControl, kind: str) -> bool {
+    if (c.in_global_nav) { return false }
+    if (kind == "number") { return c.has_min || c.has_max }
+    if (kind == "textbox") { return c.has_min_len || c.has_max_len || c.has_pattern }
+    if (kind == "date") { return c.min_date != "" || c.max_date != "" || c.has_min || c.has_max || c.is_date_range }
+    if (kind == "file" || kind == "pagination") { return true }
+    c.has_max_size || c.has_min_size
+}
+
+pub fn dv_required_methods_for_kind(c: ValidatorControl, kind: str) -> Vec<str> {
+    if (kind == "") { return [] }
+    if (kind == "state_transition") { return ["state_transition"] }
+    if (kind == "permission") {
+        return if (c.has_permission_rules) { ["decision_table", "equivalence"] } else { [] }
+    }
+    if (kind == "filter") { return ["equivalence", "pairwise"] }
+    ["equivalence"]
+}
+
+pub fn dv_requires_reject(c: ValidatorControl, kind: str) -> bool {
+    if (c.in_global_nav) { return false }
+    if (kind == "number" || kind == "date" || kind == "enum" || kind == "file" || kind == "pagination" || kind == "state_transition") {
+        return true
+    }
+    if (kind == "permission") { return c.has_permission_rules }
+    if (kind == "switch") { return c.required }
+    if (kind == "textbox") {
+        let it = utf8_ascii_lower(c.input_type.trim())
+        return c.required || c.has_pattern || it == "email" || it == "url" || it == "tel"
+            || (c.has_min_len && c.min_len > 0) || c.has_max_len
+    }
+    false
+}
+
+fn dv_record_methods_from_ref(sid: str, mut pairs: Vec<str>) {
+    let up = dv_ascii_upper(sid.clone())
+    let tokens: Vec<str> = ["BOUNDARY", "EQUIVALENCE", "DECISION_TABLE", "STATE_TRANSITION", "PAIRWISE"]
+    let lowers: Vec<str> = ["boundary", "equivalence", "decision_table", "state_transition", "pairwise"]
+    let i: u64 = 0
+    while (i < tokens.len()) {
+        let needle = ".${tokens[i]}."
+        let pos = up.find(needle.clone()) ?? up.len()
+        if (pos > 0 && pos < up.len()) {
+            let feat = normalize_feature_id(sid[0..pos].clone())
+            if (feat != "") {
+                dv_vec_add(mut pairs, "$feat|${lowers[i]}")
+            }
+        }
+        i += 1
+    }
+}
+
+fn dv_empty_bq_result() -> BranchQuotaResult {
+    BranchQuotaResult {
+        evaluated: false,
+        enforced: false,
+        passed: true,
+        pages: [],
+        issues: [],
+        total_pages: 0,
+        interactive_pages: 0,
+        static_pages: 0,
+        total_cases: 0,
+        negative_cases: 0,
+        negative_ratio_bps: 0,
+        target_negative_ratio_bps: 4500,
+    }
+}
+
+fn dv_make_issue(code: str, severity: str, message: str) -> DesignValidationIssue {
+    DesignValidationIssue {
+        code: code.clone(),
+        severity: severity.clone(),
+        message: message.clone(),
+        has_index: false,
+        index: 0,
+        scenario_id: "",
+        case_id: "",
+        feature_id: "",
+        field: "",
+        bound: "",
+        route: "",
+    }
+}
+
+pub fn validate_design(req: DesignValidateReq) -> DesignValidationResult {
+    let issues: Vec<DesignValidationIssue> = []
+    let seen_sids: Vec<str> = []
+    let covered_pairs: Vec<str> = []
+    let batch_features: Vec<str> = []
+    let batch_reject_features: Vec<str> = []
+    let any_batch_reject = false
+    let any_non_happy_edge = false
+    let edge_keys: Vec<str> = ["miss_empty", "reset_restore", "tie_stability", "repeat_idempotent", "clear_restore"]
+
+    // Check 1 & 2a: Scenario integrity + readability
+    let i: u64 = 0
+    while (i < req.scenarios.len()) {
+        let sc = req.scenarios[i]
+        let sid = if (sc.scenario_id.trim() != "") { sc.scenario_id.trim() } else { sc.id.trim() }
+        let sid_label = if (sid != "") { sid.clone() } else { "#$i" }
+        if (sid == "") {
+            let iss = dv_make_issue("unmapped_scenario_id", "error", "Scenario at index $i is missing scenario_id")
+            issues.push(DesignValidationIssue {
+                code: iss.code, severity: iss.severity, message: iss.message,
+                has_index: true, index: i, scenario_id: "", case_id: "",
+                feature_id: "", field: "", bound: "", route: "",
+            })
+        } else if (dv_vec_has(seen_sids, sid.clone())) {
+            let iss = dv_make_issue("duplicate_scenario_id", "error", "Duplicate scenario_id: $sid")
+            issues.push(DesignValidationIssue {
+                code: iss.code, severity: iss.severity, message: iss.message,
+                has_index: false, index: 0, scenario_id: sid.clone(), case_id: "",
+                feature_id: "", field: "", bound: "", route: "",
+            })
+        } else {
+            seen_sids.push(sid.clone())
+        }
+
+        let norm_feat = normalize_feature_id(sc.feature_id.clone())
+        if (sc.feature_id.trim() == "") {
+            issues.push(DesignValidationIssue {
+                code: "unmapped_feature_id", severity: "error",
+                message: "Scenario $sid_label is missing feature_id",
+                has_index: false, index: 0, scenario_id: sid_label.clone(), case_id: "",
+                feature_id: "", field: "", bound: "", route: "",
+            })
+        } else {
+            dv_vec_add(mut batch_features, norm_feat.clone())
+            let m = utf8_ascii_lower(sc.method.trim())
+            if (m != "") { dv_vec_add(mut covered_pairs, "$norm_feat|$m") }
+        }
+        if (sid != "") {
+            dv_record_methods_from_ref(sid.clone(), mut covered_pairs)
+        }
+
+        let outcome = utf8_ascii_lower(sc.expect_outcome.trim())
+        if (sc.expected.trim() == "" || (outcome != "" && outcome != "accept" && outcome != "reject")) {
+            issues.push(DesignValidationIssue {
+                code: "missing_assertion", severity: "error",
+                message: "Scenario $sid_label is missing valid expected/expect_outcome",
+                has_index: false, index: 0, scenario_id: sid_label.clone(), case_id: "",
+                feature_id: norm_feat.clone(), field: "", bound: "", route: "",
+            })
+        }
+        if (outcome == "reject") {
+            any_batch_reject = true
+            if (norm_feat != "") { dv_vec_add(mut batch_reject_features, norm_feat.clone()) }
+        }
+        let pk = utf8_ascii_lower(sc.partition_key.trim())
+        let ek: u64 = 0
+        while (ek < edge_keys.len()) {
+            if (pk.contains(edge_keys[ek].clone())) { any_non_happy_edge = true }
+            ek += 1
+        }
+
+        // Readability on scenario
+        let title_str = if (sc.title.trim() != "") { sc.title.trim() } else if (sc.name.trim() != "") { sc.name.trim() } else { sc.label.trim() }
+        if (title_str != "" && dv_has_tech_leak(title_str.clone())) {
+            issues.push(DesignValidationIssue {
+                code: "title_readability_issue", severity: "error",
+                message: "Scenario title contains selector or technical token",
+                has_index: false, index: 0, scenario_id: sid_label.clone(), case_id: "",
+                feature_id: norm_feat.clone(), field: "title", bound: "", route: "",
+            })
+        }
+        if (sc.expected.trim() != "" && dv_has_tech_leak(sc.expected.clone())) {
+            issues.push(DesignValidationIssue {
+                code: "expected_readability_issue", severity: "error",
+                message: "Scenario expected contains selector or technical token",
+                has_index: false, index: 0, scenario_id: sid_label.clone(), case_id: "",
+                feature_id: norm_feat.clone(), field: "expected", bound: "", route: "",
+            })
+        }
+        let si: u64 = 0
+        let step_leaked = false
+        while (si < sc.steps.len()) {
+            if (dv_has_tech_leak(sc.steps[si].clone())) { step_leaked = true; break }
+            si += 1
+        }
+        if (step_leaked) {
+            issues.push(DesignValidationIssue {
+                code: "steps_readability_issue", severity: "error",
+                message: "Scenario steps contain selector or technical token",
+                has_index: false, index: 0, scenario_id: sid_label.clone(), case_id: "",
+                feature_id: norm_feat.clone(), field: "steps", bound: "", route: "",
+            })
+        }
+        i += 1
+    }
+
+    // Check 2b: Existing cases coverage + readability + reject tracking
+    let case_reject_features: Vec<str> = []
+    let ci: u64 = 0
+    while (ci < req.cases.len()) {
+        let c = req.cases[ci]
+        let cid = if (c.case_id.trim() != "") { c.case_id.trim() } else { c.id.trim() }
+        let f_raw = if (c.feature_id.trim() != "") { c.feature_id.trim() } else { c.binding_feature_id.trim() }
+        let c_feat = normalize_feature_id(f_raw.clone())
+        let c_m = utf8_ascii_lower(c.method.trim())
+        if (c_feat != "" && c_m != "") { dv_vec_add(mut covered_pairs, "$c_feat|$c_m") }
+        if (c.scenario_id.trim() != "") { dv_record_methods_from_ref(c.scenario_id.trim(), mut covered_pairs) }
+        if (c.binding_scenario_id.trim() != "") { dv_record_methods_from_ref(c.binding_scenario_id.trim(), mut covered_pairs) }
+        let k: u64 = 0
+        while (k < c.covers.len()) {
+            dv_record_methods_from_ref(c.covers[k].clone(), mut covered_pairs)
+            k += 1
+        }
+        let eo1 = utf8_ascii_lower(c.expect_outcome.trim())
+        let eo2 = utf8_ascii_lower(c.binding_expect_outcome.trim())
+        let ct = utf8_ascii_lower(c.case_type.trim())
+        if ((eo1 == "reject" || eo2 == "reject" || ct == "negative") && c_feat != "") {
+            dv_vec_add(mut case_reject_features, c_feat.clone())
+        }
+        let c_title = if (c.title.trim() != "") { c.title.trim() } else { c.name.trim() }
+        if (c_title != "" && dv_has_tech_leak(c_title.clone())) {
+            issues.push(DesignValidationIssue {
+                code: "title_readability_issue", severity: "error",
+                message: "Case title contains selector or technical token",
+                has_index: false, index: 0, scenario_id: "", case_id: cid.clone(),
+                feature_id: c_feat.clone(), field: "title", bound: "", route: "",
+            })
+        }
+        if (c.expected.trim() != "" && dv_has_tech_leak(c.expected.clone())) {
+            issues.push(DesignValidationIssue {
+                code: "expected_readability_issue", severity: "error",
+                message: "Case expected contains selector or technical token",
+                has_index: false, index: 0, scenario_id: "", case_id: cid.clone(),
+                feature_id: c_feat.clone(), field: "expected", bound: "", route: "",
+            })
+        }
+        let cs: u64 = 0
+        let c_step_leak = false
+        while (cs < c.steps.len()) {
+            if (dv_has_tech_leak(c.steps[cs].clone())) { c_step_leak = true; break }
+            cs += 1
+        }
+        if (c_step_leak) {
+            issues.push(DesignValidationIssue {
+                code: "steps_readability_issue", severity: "error",
+                message: "Case steps contain selector or technical token",
+                has_index: false, index: 0, scenario_id: "", case_id: cid.clone(),
+                feature_id: c_feat.clone(), field: "steps", bound: "", route: "",
+            })
+        }
+        ci += 1
+    }
+
+    // Check 3: Control coverage
+    let any_ctrl_requires_reject = false
+    let qi: u64 = 0
+    while (qi < req.controls.len()) {
+        let ctrl = req.controls[qi]
+        if (!ctrl.in_global_nav) {
+            let kind = dv_detect_kind(ctrl)
+            let cf = normalize_feature_id(ctrl.feature_id.clone())
+            if (dv_requires_reject(ctrl, kind.clone())) { any_ctrl_requires_reject = true }
+            if (cf != "") {
+                if (dv_has_boundary_constraint(ctrl, kind.clone()) && !dv_vec_has(covered_pairs, "$cf|boundary")) {
+                    issues.push(DesignValidationIssue {
+                        code: "missing_boundary_coverage", severity: "error",
+                        message: "Control $cf requires boundary coverage",
+                        has_index: false, index: 0, scenario_id: "", case_id: "",
+                        feature_id: cf.clone(), field: "", bound: "", route: "",
+                    })
+                }
+                let wanted = dv_required_methods_for_kind(ctrl, kind.clone())
+                if (wanted.len() > 0) {
+                    let hit = false
+                    let wi: u64 = 0
+                    while (wi < wanted.len()) {
+                        if (dv_vec_has(covered_pairs, "$cf|${wanted[wi]}")) { hit = true; break }
+                        wi += 1
+                    }
+                    if (!hit) {
+                        issues.push(DesignValidationIssue {
+                            code: "missing_equivalence_coverage", severity: "error",
+                            message: "Control $cf requires ${wanted[0]} coverage",
+                            has_index: false, index: 0, scenario_id: "", case_id: "",
+                            feature_id: cf.clone(), field: "", bound: "", route: "",
+                        })
+                    }
+                }
+            }
+        }
+        qi += 1
+    }
+
+    // Check 4: Shallow happy path
+    if (req.scenarios.len() > 0) {
+        if (req.cases.len() > 0) {
+            let warned: Vec<str> = []
+            let ci2: u64 = 0
+            while (ci2 < req.controls.len()) {
+                let ctrl = req.controls[ci2]
+                let kind = dv_detect_kind(ctrl)
+                let cf = normalize_feature_id(ctrl.feature_id.clone())
+                if (cf != "" && dv_requires_reject(ctrl, kind) && dv_vec_has(batch_features, cf.clone()) && !dv_vec_has(warned, cf.clone())) {
+                    if (!dv_vec_has(batch_reject_features, cf.clone()) && !dv_vec_has(case_reject_features, cf.clone())) {
+                        warned.push(cf.clone())
+                        issues.push(DesignValidationIssue {
+                            code: "shallow_happy_path_only", severity: "warning",
+                            message: "Feature $cf only has happy-path scenarios without reject coverage",
+                            has_index: false, index: 0, scenario_id: "", case_id: "",
+                            feature_id: cf, field: "", bound: "", route: "",
+                        })
+                    }
+                }
+                ci2 += 1
+            }
+        } else if (!any_batch_reject) {
+            if (any_ctrl_requires_reject) {
+                issues.push(DesignValidationIssue {
+                    code: "shallow_happy_path_only", severity: "error",
+                    message: "Scenarios only cover happy path while constrained controls require reject cases",
+                    has_index: false, index: 0, scenario_id: "", case_id: "",
+                    feature_id: "", field: "", bound: "", route: "",
+                })
+            } else if (req.scenarios.len() >= 2 && !any_non_happy_edge) {
+                issues.push(DesignValidationIssue {
+                    code: "shallow_happy_path_only", severity: "warning",
+                    message: "Multiple scenarios lack reject or non-happy edge partitions",
+                    has_index: false, index: 0, scenario_id: "", case_id: "",
+                    feature_id: "", field: "", bound: "", route: "",
+                })
+            }
+        }
+    }
+
+    // Check 5: Unknown constraints
+    let ni: u64 = 0
+    while (ni < req.notes.len()) {
+        let note = req.notes[ni]
+        if (note.code == "unknown_bound") {
+            issues.push(DesignValidationIssue {
+                code: "unknown_constraint", severity: "warning",
+                message: note.message.clone(),
+                has_index: false, index: 0, scenario_id: "", case_id: "",
+                feature_id: note.feature_id.clone(), field: note.field.clone(),
+                bound: note.bound.clone(), route: "",
+            })
+        }
+        ni += 1
+    }
+
+    // Check 6: Optional branch quota
+    let bq_res = if (req.has_branch_quota) { evaluate_branch_quota(req.branch_quota) } else { dv_empty_bq_result() }
+    let has_bq = req.has_branch_quota && bq_res.evaluated
+    if (has_bq) {
+        let bi: u64 = 0
+        while (bi < bq_res.issues.len()) {
+            let biss = bq_res.issues[bi]
+            issues.push(DesignValidationIssue {
+                code: biss.code.clone(), severity: biss.severity.clone(), message: biss.message.clone(),
+                has_index: false, index: 0, scenario_id: "", case_id: "",
+                feature_id: "", field: "", bound: "", route: biss.route.clone(),
+            })
+            bi += 1
+        }
+    }
+
+    let err_cnt: u64 = 0
+    let warn_cnt: u64 = 0
+    let ii: u64 = 0
+    while (ii < issues.len()) {
+        if (issues[ii].severity == "error") { err_cnt += 1 } else { warn_cnt += 1 }
+        ii += 1
+    }
+    let penalty = err_cnt * 20 + warn_cnt * 5
+    let score: u64 = if (penalty >= 100) { 0 } else { 100 - penalty }
+    let valid = err_cnt == 0
+
+    DesignValidationResult {
+        ok: valid,
+        valid: valid,
+        score: score,
+        issues: issues,
+        has_branch_quota: has_bq,
+        branch_quota: bq_res,
+        total_scenarios: req.scenarios.len(),
+        error_count: err_cnt,
+        warning_count: warn_cnt,
+    }
+}
+
+pub fn route_design_validate(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<DesignValidateReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let res = validate_design(req)
+    let iss_json = "["
+    let i: u64 = 0
+    while (i < res.issues.len()) {
+        if (i > 0) { iss_json.push(",") }
+        let it = res.issues[i]
+        iss_json.push("{\"code\":\"${json_escape(it.code.clone())}\",\"severity\":\"${json_escape(it.severity.clone())}\",\"message\":\"${json_escape(it.message.clone())}\"")
+        if (it.has_index) { iss_json.push(",\"index\":${it.index}") }
+        if (it.scenario_id != "") { iss_json.push(",\"scenario_id\":\"${json_escape(it.scenario_id.clone())}\"") }
+        if (it.case_id != "") { iss_json.push(",\"case_id\":\"${json_escape(it.case_id.clone())}\"") }
+        if (it.feature_id != "") { iss_json.push(",\"feature_id\":\"${json_escape(it.feature_id.clone())}\"") }
+        if (it.field != "") { iss_json.push(",\"field\":\"${json_escape(it.field.clone())}\"") }
+        if (it.bound != "") { iss_json.push(",\"bound\":\"${json_escape(it.bound.clone())}\"") }
+        if (it.route != "") { iss_json.push(",\"route\":\"${json_escape(it.route.clone())}\"") }
+        iss_json.push("}")
+        i += 1
+    }
+    iss_json.push("]")
+    let out = "{\"ok\":${res.ok},\"valid\":${res.valid},\"score\":${res.score},\"issues\":$iss_json,\"summary\":{\"total_scenarios\":${res.total_scenarios},\"error_count\":${res.error_count},\"warning_count\":${res.warning_count}},\"backend\":\"blood\"}"
+    RouteResult { response: http_json_response(200, "OK", out), state: clone_state(state), dirty: false }
+}
+
+// =========================================================================
+// Part B: Inventory State Graph Analyzer (inventory/state-graph.mts)
+// =========================================================================
+
+@derive(std.Json)
+pub struct SgNodeInput {
+    pub page_id: str = ""
+    pub route_pattern: str = ""
+    pub sample_url: str = ""
+    pub title: str = ""
+    pub module: str = ""
+    pub status: str = ""
+    pub state_kind: str = "page"
+    pub node_kind: str = ""
+    pub parent_page_id: str = ""
+    pub active_tab: str = ""
+    pub business_state: str = ""
+    pub dialog_label: str = ""
+}
+
+@derive(std.Json)
+pub struct SgTransitionInput {
+    pub transition_id: str = ""
+    pub from_page_id: str = ""
+    pub from_url: str = ""
+    pub to_page_id: str = ""
+    pub to_url: str = ""
+    pub trigger_control_id: str = ""
+    pub action: str = "click"
+    pub label: str = ""
+    pub observed_count: u64 = 1
+    pub last_seen_at: str = ""
+}
+
+@derive(std.Json)
+pub struct StateGraphAnalyzeReq {
+    pub project_id: str = ""
+    pub module: str = ""
+    pub root_page_id: str = ""
+    pub from_page_id: str = ""
+    pub to_page_id: str = ""
+    pub nodes: Vec<SgNodeInput> = []
+    pub transitions: Vec<SgTransitionInput> = []
+}
+
+pub struct SgNodeOut {
+    pub page_id: str
+    pub route_pattern: str
+    pub title: str
+    pub module: str
+    pub status: str
+    pub state_kind: str
+    pub node_kind: str
+    pub in_degree: u64
+    pub out_degree: u64
+    pub reachable: bool
+}
+
+pub struct SgEdgeOut {
+    pub transition_id: str
+    pub from_page_id: str
+    pub to_page_id: str
+    pub trigger_control_id: str
+    pub action: str
+    pub label: str
+    pub observed_count: u64
+    pub last_seen_at: str
+}
+
+pub struct StateGraphAnalyzeResult {
+    pub project_id: str
+    pub start_node_id: str
+    pub nodes: Vec<SgNodeOut>
+    pub edges: Vec<SgEdgeOut>
+    pub reachable_nodes: Vec<str>
+    pub unreachable_nodes: Vec<str>
+    pub dead_end_nodes: Vec<str>
+    pub orphan_nodes: Vec<str>
+    pub has_cycle: bool
+    pub max_depth: u64
+    pub inferred_node_count: u64
+}
+
+pub fn sg_normalize_node_kind(raw: str, fallback: str) -> str {
+    let low = utf8_ascii_lower(raw.trim())
+    if (low == "dialog") { return "modal" }
+    if (low == "entry" || low == "auth" || low == "page" || low == "tab" || low == "modal" || low == "drawer") {
+        return low
+    }
+    fallback.clone()
+}
+
+pub fn sg_resolve_page_id(page_id: str, raw_url: str, module_name: str) -> str {
+    let trimmed = page_id.trim()
+    if (trimmed != "") { return trimmed }
+    let u = raw_url.trim()
+    if (u == "") { return "" }
+    let pat = normalize_route_pattern(u)
+    let parts = pat.split("/")
+    let segs: Vec<str> = []
+    let i: u64 = 0
+    while (i < parts.len() && segs.len() < 6) {
+        let p = parts[i].trim()
+        if (p != "") {
+            let clean = if (p.starts_with(":")) { "ID" } else { dv_ascii_upper(p) }
+            segs.push(clean)
+        }
+        i += 1
+    }
+    if (segs.len() == 0) {
+        let m = dv_ascii_upper(module_name.trim())
+        return if (m != "") { "PAGE.$m.ROOT" } else { "PAGE.ROOT" }
+    }
+    let out = "PAGE"
+    let j: u64 = 0
+    while (j < segs.len()) {
+        out.push(".")
+        out.push(segs[j].clone())
+        j += 1
+    }
+    out
+}
+
+fn sg_fnv1a_hex12(input: str) -> str {
+    let bs = std.bytes.of_str(input)
+    let mask48: u64 = 281474976710655
+    let h: u64 = 2271560481
+    let i: u64 = 0
+    while (i < bs.len()) {
+        h = (((h ^ bs[i].to_u64()) * 131) + 17) & mask48
+        i += 1
+    }
+    let hex_chars: Vec<str> = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    let out = ""
+    let shift: u64 = 44
+    let d: u64 = 0
+    while (d < 12) {
+        let nib = (h >> shift) & 15
+        out.push(hex_chars[nib].clone())
+        if (shift >= 4) { shift -= 4 }
+        d += 1
+    }
+    out
+}
+
+pub fn sg_canonical_transition_id(from_id: str, to_id: str, trigger_id: str, action: str, label: str) -> str {
+    let key = "$from_id|$to_id|$trigger_id|$action|$label"
+    "tr-${sg_fnv1a_hex12(key)}"
+}
+
+fn sg_clone_node(nd: SgNodeOut) -> SgNodeOut {
+    SgNodeOut {
+        page_id: nd.page_id.clone(), route_pattern: nd.route_pattern.clone(),
+        title: nd.title.clone(), module: nd.module.clone(), status: nd.status.clone(),
+        state_kind: nd.state_kind.clone(), node_kind: nd.node_kind.clone(),
+        in_degree: nd.in_degree, out_degree: nd.out_degree, reachable: nd.reachable,
+    }
+}
+
+fn sg_clone_edge(ed: SgEdgeOut) -> SgEdgeOut {
+    SgEdgeOut {
+        transition_id: ed.transition_id.clone(), from_page_id: ed.from_page_id.clone(),
+        to_page_id: ed.to_page_id.clone(), trigger_control_id: ed.trigger_control_id.clone(),
+        action: ed.action.clone(), label: ed.label.clone(),
+        observed_count: ed.observed_count, last_seen_at: ed.last_seen_at.clone(),
+    }
+}
+
+fn sg_find_node_idx(nodes: Vec<SgNodeOut>, page_id: str) -> Option<u64> {
+    let i: u64 = 0
+    while (i < nodes.len()) {
+        if (nodes[i].page_id == page_id) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn sg_sort_strs(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < xs.len()) { out.push(xs[i].clone()); i += 1 }
+    let a: u64 = 0
+    while (a < out.len()) {
+        let b = a + 1
+        while (b < out.len()) {
+            if (str_lt(out[b].clone(), out[a].clone())) {
+                let tmp = out[a].clone()
+                out[a] = out[b].clone()
+                out[b] = tmp
+            }
+            b += 1
+        }
+        a += 1
+    }
+    out
+}
+
+fn sg_dfs_has_cycle(u: u64, n: u64, edges: Vec<SgEdgeOut>, nodes: Vec<SgNodeOut>, mut color: Vec<u64>) -> bool {
+    color[u] = 1
+    let uid = nodes[u].page_id.clone()
+    let ei: u64 = 0
+    while (ei < edges.len()) {
+        if (edges[ei].from_page_id == uid) {
+            match (sg_find_node_idx(nodes, edges[ei].to_page_id.clone())) {
+                .Some(v) => {
+                    if (color[v] == 1) { return true }
+                    if (color[v] == 0 && sg_dfs_has_cycle(v, n, edges, nodes, mut color)) {
+                        return true
+                    }
+                }
+                .None => {}
+            }
+        }
+        ei += 1
+    }
+    color[u] = 2
+    false
+}
+
+pub fn analyze_state_graph(req: StateGraphAnalyzeReq) -> StateGraphAnalyzeResult {
+    let nodes: Vec<SgNodeOut> = []
+    let i: u64 = 0
+    while (i < req.nodes.len()) {
+        let nd = req.nodes[i]
+        let pid = sg_resolve_page_id(nd.page_id.clone(), if (nd.sample_url != "") { nd.sample_url.clone() } else { nd.route_pattern.clone() }, if (nd.module != "") { nd.module.clone() } else { req.module.clone() })
+        if (pid != "") {
+            let exists = match (sg_find_node_idx(nodes, pid.clone())) { .Some(_) => true, .None => false }
+            if (!exists) {
+                let sk = if (nd.state_kind.trim() != "") { nd.state_kind.trim() } else { "page" }
+                let nk = sg_normalize_node_kind(if (nd.node_kind.trim() != "") { nd.node_kind.trim() } else { sk.clone() }, "page")
+                nodes.push(SgNodeOut {
+                    page_id: pid,
+                    route_pattern: nd.route_pattern.clone(),
+                    title: nd.title.clone(),
+                    module: nd.module.clone(),
+                    status: nd.status.clone(),
+                    state_kind: sk,
+                    node_kind: nk,
+                    in_degree: 0,
+                    out_degree: 0,
+                    reachable: false,
+                })
+            }
+        }
+        i += 1
+    }
+
+    // Canonicalize, deduplicate, and filter edges
+    let edges: Vec<SgEdgeOut> = []
+    let inferred_count: u64 = 0
+    let ti: u64 = 0
+    while (ti < req.transitions.len()) {
+        let tr = req.transitions[ti]
+        let from_id = sg_resolve_page_id(tr.from_page_id.clone(), tr.from_url.clone(), req.module.clone())
+        let to_id = sg_resolve_page_id(tr.to_page_id.clone(), tr.to_url.clone(), req.module.clone())
+        if (from_id != "" && to_id != "") {
+            let act_raw = utf8_ascii_lower(tr.action.trim())
+            let act = if (act_raw != "") { act_raw } else { "click" }
+            let tid = if (tr.transition_id.trim() != "") {
+                tr.transition_id.trim()
+            } else {
+                sg_canonical_transition_id(from_id.clone(), to_id.clone(), tr.trigger_control_id.trim(), act.clone(), tr.label.trim())
+            }
+            let keep_from = req.from_page_id.trim() == "" || from_id == req.from_page_id.trim()
+            let keep_to = req.to_page_id.trim() == "" || to_id == req.to_page_id.trim()
+            if (keep_from && keep_to) {
+                let cnt = if (tr.observed_count == 0) { 1 } else { tr.observed_count }
+                let found_idx: u64 = edges.len()
+                let ei: u64 = 0
+                while (ei < edges.len()) {
+                    if (edges[ei].transition_id == tid) { found_idx = ei; break }
+                    ei += 1
+                }
+                if (found_idx < edges.len()) {
+                    let prev = sg_clone_edge(edges[found_idx])
+                    let trig = if (prev.trigger_control_id != "") { prev.trigger_control_id.clone() } else { tr.trigger_control_id.trim() }
+                    let lbl = if (prev.label != "") { prev.label.clone() } else { tr.label.trim() }
+                    let seen = if (str_lt(prev.last_seen_at.clone(), tr.last_seen_at.clone())) { tr.last_seen_at.clone() } else { prev.last_seen_at.clone() }
+                    edges[found_idx] = SgEdgeOut {
+                        transition_id: prev.transition_id.clone(),
+                        from_page_id: prev.from_page_id.clone(),
+                        to_page_id: prev.to_page_id.clone(),
+                        trigger_control_id: trig,
+                        action: prev.action.clone(),
+                        label: lbl,
+                        observed_count: prev.observed_count + cnt,
+                        last_seen_at: seen,
+                    }
+                } else {
+                    edges.push(SgEdgeOut {
+                        transition_id: tid,
+                        from_page_id: from_id.clone(),
+                        to_page_id: to_id.clone(),
+                        trigger_control_id: tr.trigger_control_id.trim(),
+                        action: act,
+                        label: tr.label.trim(),
+                        observed_count: cnt,
+                        last_seen_at: tr.last_seen_at.clone(),
+                    })
+                }
+                // Inferred nodes for missing endpoints
+                let has_f = match (sg_find_node_idx(nodes, from_id.clone())) { .Some(_) => true, .None => false }
+                if (!has_f) {
+                    inferred_count += 1
+                    nodes.push(SgNodeOut {
+                        page_id: from_id, route_pattern: "", title: "", module: "",
+                        status: "inferred", state_kind: "inferred", node_kind: "page",
+                        in_degree: 0, out_degree: 0, reachable: false,
+                    })
+                }
+                let has_t = match (sg_find_node_idx(nodes, to_id.clone())) { .Some(_) => true, .None => false }
+                if (!has_t) {
+                    inferred_count += 1
+                    nodes.push(SgNodeOut {
+                        page_id: to_id, route_pattern: "", title: "", module: "",
+                        status: "inferred", state_kind: "inferred", node_kind: "page",
+                        in_degree: 0, out_degree: 0, reachable: false,
+                    })
+                }
+            }
+        }
+        ti += 1
+    }
+
+    // Sort nodes by page_id ASC
+    let na: u64 = 0
+    while (na < nodes.len()) {
+        let nb = na + 1
+        while (nb < nodes.len()) {
+            if (str_lt(nodes[nb].page_id.clone(), nodes[na].page_id.clone())) {
+                let tmp = sg_clone_node(nodes[na])
+                nodes[na] = sg_clone_node(nodes[nb])
+                nodes[nb] = tmp
+            }
+            nb += 1
+        }
+        na += 1
+    }
+
+    // Sort edges by observed_count DESC, transition_id ASC
+    let ea: u64 = 0
+    while (ea < edges.len()) {
+        let eb = ea + 1
+        while (eb < edges.len()) {
+            let swap = if (edges[eb].observed_count != edges[ea].observed_count) {
+                edges[eb].observed_count > edges[ea].observed_count
+            } else {
+                str_lt(edges[eb].transition_id.clone(), edges[ea].transition_id.clone())
+            }
+            if (swap) {
+                let tmp = sg_clone_edge(edges[ea])
+                edges[ea] = sg_clone_edge(edges[eb])
+                edges[eb] = tmp
+            }
+            eb += 1
+        }
+        ea += 1
+    }
+
+    // Degrees
+    let ei2: u64 = 0
+    while (ei2 < edges.len()) {
+        match (sg_find_node_idx(nodes, edges[ei2].from_page_id.clone())) {
+            .Some(idx) => {
+                let nd = sg_clone_node(nodes[idx])
+                nodes[idx] = SgNodeOut {
+                    page_id: nd.page_id.clone(), route_pattern: nd.route_pattern.clone(),
+                    title: nd.title.clone(), module: nd.module.clone(), status: nd.status.clone(),
+                    state_kind: nd.state_kind.clone(), node_kind: nd.node_kind.clone(),
+                    in_degree: nd.in_degree, out_degree: nd.out_degree + 1, reachable: false,
+                }
+            }
+            .None => {}
+        }
+        match (sg_find_node_idx(nodes, edges[ei2].to_page_id.clone())) {
+            .Some(idx) => {
+                let nd = sg_clone_node(nodes[idx])
+                nodes[idx] = SgNodeOut {
+                    page_id: nd.page_id.clone(), route_pattern: nd.route_pattern.clone(),
+                    title: nd.title.clone(), module: nd.module.clone(), status: nd.status.clone(),
+                    state_kind: nd.state_kind.clone(), node_kind: nd.node_kind.clone(),
+                    in_degree: nd.in_degree + 1, out_degree: nd.out_degree, reachable: false,
+                }
+            }
+            .None => {}
+        }
+        ei2 += 1
+    }
+
+    // Pick start node
+    let start_box: Vec<str> = [""]
+    if (req.root_page_id.trim() != "") {
+        start_box[0] = req.root_page_id.trim()
+    } else {
+        let si: u64 = 0
+        while (si < nodes.len()) {
+            if (nodes[si].node_kind == "entry") { start_box[0] = nodes[si].page_id.clone(); break }
+            si += 1
+        }
+        if (start_box[0] == "") {
+            let si2: u64 = 0
+            while (si2 < nodes.len()) {
+                if (nodes[si2].node_kind == "auth") { start_box[0] = nodes[si2].page_id.clone(); break }
+                si2 += 1
+            }
+        }
+        if (start_box[0] == "" && nodes.len() > 0) {
+            start_box[0] = nodes[0].page_id.clone()
+        }
+    }
+    let start_id = start_box[0].clone()
+
+    // BFS reachability & max_depth
+    let dist: Vec<i64> = []
+    let di: u64 = 0
+    while (di < nodes.len()) { dist.push(-1); di += 1 }
+    let queue: Vec<u64> = []
+    let max_depth: u64 = 0
+    if (start_id != "") {
+        match (sg_find_node_idx(nodes, start_id.clone())) {
+            .Some(sidx) => {
+                dist[sidx] = 0
+                queue.push(sidx)
+                let head: u64 = 0
+                while (head < queue.len()) {
+                    let u = queue[head]
+                    head += 1
+                    let uid = nodes[u].page_id.clone()
+                    let d_u = dist[u]
+                    let k: u64 = 0
+                    while (k < edges.len()) {
+                        if (edges[k].from_page_id == uid) {
+                            match (sg_find_node_idx(nodes, edges[k].to_page_id.clone())) {
+                                .Some(v) => {
+                                    if (dist[v] < 0) {
+                                        let ndist = d_u + 1
+                                        dist[v] = ndist
+                                        if (ndist.to_u64() > max_depth) { max_depth = ndist.to_u64() }
+                                        queue.push(v)
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        k += 1
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let reachable_nodes: Vec<str> = []
+    let unreachable_nodes: Vec<str> = []
+    let dead_end_nodes: Vec<str> = []
+    let orphan_nodes: Vec<str> = []
+    let ni: u64 = 0
+    while (ni < nodes.len()) {
+        let is_reach = dist[ni] >= 0
+        let nd = sg_clone_node(nodes[ni])
+        nodes[ni] = SgNodeOut {
+            page_id: nd.page_id.clone(), route_pattern: nd.route_pattern.clone(),
+            title: nd.title.clone(), module: nd.module.clone(), status: nd.status.clone(),
+            state_kind: nd.state_kind.clone(), node_kind: nd.node_kind.clone(),
+            in_degree: nd.in_degree, out_degree: nd.out_degree, reachable: is_reach,
+        }
+        if (is_reach) { reachable_nodes.push(nd.page_id.clone()) } else { unreachable_nodes.push(nd.page_id.clone()) }
+        if (nd.out_degree == 0) { dead_end_nodes.push(nd.page_id.clone()) }
+        if (nd.in_degree == 0 && nd.out_degree == 0) { orphan_nodes.push(nd.page_id.clone()) }
+        ni += 1
+    }
+
+    // 3-color DFS cycle detection
+    let color: Vec<u64> = []
+    let ci: u64 = 0
+    while (ci < nodes.len()) { color.push(0); ci += 1 }
+    let has_cycle = false
+    let ui: u64 = 0
+    while (ui < nodes.len()) {
+        if (color[ui] == 0) {
+            if (sg_dfs_has_cycle(ui, nodes.len(), edges, nodes, mut color)) {
+                has_cycle = true
+                break
+            }
+        }
+        ui += 1
+    }
+
+    StateGraphAnalyzeResult {
+        project_id: req.project_id.clone(),
+        start_node_id: start_id,
+        nodes: nodes,
+        edges: edges,
+        reachable_nodes: sg_sort_strs(reachable_nodes),
+        unreachable_nodes: sg_sort_strs(unreachable_nodes),
+        dead_end_nodes: sg_sort_strs(dead_end_nodes),
+        orphan_nodes: sg_sort_strs(orphan_nodes),
+        has_cycle: has_cycle,
+        max_depth: max_depth,
+        inferred_node_count: inferred_count,
+    }
+}
+
+pub fn route_inventory_state_graph_analyze(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<StateGraphAnalyzeReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let res = analyze_state_graph(req)
+    let nj = "["
+    let i: u64 = 0
+    while (i < res.nodes.len()) {
+        if (i > 0) { nj.push(",") }
+        let nd = res.nodes[i]
+        nj.push("{\"page_id\":\"${json_escape(nd.page_id.clone())}\",\"route_pattern\":\"${json_escape(nd.route_pattern.clone())}\",\"title\":\"${json_escape(nd.title.clone())}\",\"module\":\"${json_escape(nd.module.clone())}\",\"status\":\"${json_escape(nd.status.clone())}\",\"state_kind\":\"${json_escape(nd.state_kind.clone())}\",\"node_kind\":\"${json_escape(nd.node_kind.clone())}\",\"in_degree\":${nd.in_degree},\"out_degree\":${nd.out_degree},\"reachable\":${nd.reachable}}")
+        i += 1
+    }
+    nj.push("]")
+
+    let ej = "["
+    let j: u64 = 0
+    while (j < res.edges.len()) {
+        if (j > 0) { ej.push(",") }
+        let ed = res.edges[j]
+        ej.push("{\"transition_id\":\"${json_escape(ed.transition_id.clone())}\",\"from_page_id\":\"${json_escape(ed.from_page_id.clone())}\",\"to_page_id\":\"${json_escape(ed.to_page_id.clone())}\",\"trigger_control_id\":\"${json_escape(ed.trigger_control_id.clone())}\",\"action\":\"${json_escape(ed.action.clone())}\",\"label\":\"${json_escape(ed.label.clone())}\",\"observed_count\":${ed.observed_count}}")
+        j += 1
+    }
+    ej.push("]")
+
+    let out = "{\"ok\":true,\"project_id\":\"${json_escape(res.project_id.clone())}\",\"start_node_id\":\"${json_escape(res.start_node_id.clone())}\",\"nodes\":$nj,\"edges\":$ej,\"reachable_nodes\":${encode_str_arr_json(res.reachable_nodes)},\"unreachable_nodes\":${encode_str_arr_json(res.unreachable_nodes)},\"dead_end_nodes\":${encode_str_arr_json(res.dead_end_nodes)},\"orphan_nodes\":${encode_str_arr_json(res.orphan_nodes)},\"has_cycle\":${res.has_cycle},\"max_depth\":${res.max_depth},\"summary\":{\"node_count\":${res.nodes.len()},\"edge_count\":${res.edges.len()},\"inferred_node_count\":${res.inferred_node_count},\"reachable_count\":${res.reachable_nodes.len()},\"unreachable_count\":${res.unreachable_nodes.len()},\"dead_end_count\":${res.dead_end_nodes.len()},\"orphan_count\":${res.orphan_nodes.len()}},\"backend\":\"blood\"}"
+    RouteResult { response: http_json_response(200, "OK", out), state: clone_state(state), dirty: false }
+}
+
+test "R75 design_validator clean constrained control and unknown_bound warning" {
+    let res = validate_design(DesignValidateReq {
+        scenarios: [
+            ValidatorScenario { scenario_id: "AGE.BOUNDARY.MIN_MINUS_1", feature_id: "AGE", method: "boundary", expected: "Error shown", expect_outcome: "reject" },
+            ValidatorScenario { scenario_id: "AGE.EQUIVALENCE.VALID", feature_id: "AGE", method: "equivalence", expected: "Saved", expect_outcome: "accept" },
+        ],
+        controls: [
+            ValidatorControl { feature_id: "AGE", control_kind: "number", has_min: true, has_max: true },
+        ],
+        notes: [
+            ValidatorNote { code: "unknown_bound", feature_id: "BIO", field: "bio", bound: "maxlength", message: "maxlength unknown" },
+        ],
+    })
+    assert res.ok && res.valid && res.error_count == 0 && res.warning_count == 1 && res.score == 95
+    assert res.issues[0].code == "unknown_constraint"
+}
+
+test "R75 design_validator integrity, tech leak, and hex color exemption" {
+    let res = validate_design(DesignValidateReq {
+        scenarios: [
+            ValidatorScenario { scenario_id: "AGE.S1", feature_id: "AGE", method: "equivalence", title: "Fill #submit-btn", expected: "Color is #ff00aa", expect_outcome: "accept", steps: ["Click @e12"] },
+            ValidatorScenario { scenario_id: "AGE.S1", feature_id: "", expected: "" },
+        ],
+        controls: [
+            ValidatorControl { feature_id: "AGE", control_kind: "number", has_min: true },
+        ],
+    })
+    assert !res.ok && !res.valid && res.score == 0
+    let has_title_err = false
+    let has_steps_err = false
+    let has_expected_err = false
+    let has_dup = false
+    let i: u64 = 0
+    while (i < res.issues.len()) {
+        if (res.issues[i].code == "title_readability_issue") { has_title_err = true }
+        if (res.issues[i].code == "steps_readability_issue") { has_steps_err = true }
+        if (res.issues[i].code == "expected_readability_issue") { has_expected_err = true }
+        if (res.issues[i].code == "duplicate_scenario_id") { has_dup = true }
+        i += 1
+    }
+    assert has_title_err && has_steps_err && !has_expected_err && has_dup
+}
+
+test "R75 inventory state_graph inferred nodes, reachability, and cycle detection" {
+    let g1 = analyze_state_graph(StateGraphAnalyzeReq {
+        nodes: [
+            SgNodeInput { page_id: "PAGE.ENTRY", node_kind: "entry" },
+            SgNodeInput { page_id: "PAGE.ORPHAN", node_kind: "page" },
+        ],
+        transitions: [
+            SgTransitionInput { from_page_id: "PAGE.ENTRY", to_page_id: "PAGE.MISSING", observed_count: 1 },
+            SgTransitionInput { from_page_id: "PAGE.ENTRY", to_page_id: "PAGE.MODAL", action: "CLICK", observed_count: 4 },
+        ],
+    })
+    assert g1.nodes.len() == 4 && g1.inferred_node_count == 2
+    assert g1.edges[0].to_page_id == "PAGE.MODAL" && g1.edges[0].observed_count == 4 && g1.edges[0].action == "click"
+    assert g1.reachable_nodes.len() == 3 && g1.unreachable_nodes.len() == 1 && g1.unreachable_nodes[0] == "PAGE.ORPHAN"
+    assert g1.orphan_nodes.len() == 1 && g1.dead_end_nodes.len() == 3 && !g1.has_cycle && g1.max_depth == 1
+
+    let g2 = analyze_state_graph(StateGraphAnalyzeReq {
+        nodes: [
+            SgNodeInput { page_id: "A", node_kind: "page" },
+            SgNodeInput { page_id: "B", node_kind: "dialog" },
+        ],
+        transitions: [
+            SgTransitionInput { from_page_id: "A", to_page_id: "B" },
+            SgTransitionInput { from_page_id: "B", to_page_id: "A" },
+        ],
+    })
+    assert g2.nodes[1].node_kind == "modal" && g2.has_cycle && g2.dead_end_nodes.len() == 0 && g2.max_depth == 1
+}

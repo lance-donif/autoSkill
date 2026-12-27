@@ -169,20 +169,29 @@ pub fn assert_workflow_gate(req: WorkflowGateReq) -> WorkflowGateDecision {
     WorkflowGateDecision { allowed: true, code: "OK", reason: "", required_phase: "", coverage_mode: cov }
 }
 
-pub fn route_testing_workflow_gate(state: PersistedState, body: str) -> RouteResult {
+pub fn cli_workflow_gate_json(body: str) -> (u64, str) {
     let req = std.json.decode<WorkflowGateReq>(body) catch {
         std.json.Bad { .. } => {
-            return RouteResult {
-                response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"),
-                state: clone_state(state),
-                dirty: false,
-            }
+            return (2, "{\"error\":\"invalid_json\"}")
         }
     }
     let res = assert_workflow_gate(req)
     let rp_json = if (res.required_phase == "") { "null" } else { "\"${res.required_phase}\"" }
     let er = json_escape(res.reason)
     let out = "{\"allowed\":${res.allowed},\"code\":\"${res.code}\",\"reason\":\"$er\",\"required_phase\":$rp_json,\"coverage_mode\":\"${res.coverage_mode}\",\"backend\":\"blood\"}"
+    let code: u64 = if (res.allowed) { 0 } else { 1 }
+    (code, out)
+}
+
+pub fn route_testing_workflow_gate(state: PersistedState, body: str) -> RouteResult {
+    let (code, out) = cli_workflow_gate_json(body)
+    if (code == 2) {
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", out),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
     RouteResult { response: http_json_response(200, "OK", out), state: clone_state(state), dirty: false }
 }
 
