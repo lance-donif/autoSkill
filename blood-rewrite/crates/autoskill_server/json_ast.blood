@@ -798,3 +798,22 @@ test "R70 json_ast redact, canonicalize, and har inferSchema/mergeSchemas" {
     let sc6 = encode_schema_node(infer_schema_val(v6, 0))
     assert sc6 == "{\"type\":\"object\",\"required\":[\"a\"],\"properties\":{\"a\":{\"type\":\"object\",\"required\":[\"b\"],\"properties\":{\"b\":{\"type\":\"object\",\"required\":[\"c\"]}}}}}"
 }
+
+
+pub fn cli_redact_json(raw_json: str) -> (u64, str) {
+    let (ok, val) = parse_json_val(raw_json)
+    if (!ok) {
+        return (2, "{\"error\":\"invalid_json\"}")
+    }
+    let redacted = redact_json_val(val, "")
+    (0, encode_json_val(redacted))
+}
+
+pub fn cli_infer_schema_json(raw_json: str) -> (u64, str) {
+    let (ok, val) = parse_json_val(raw_json)
+    if (!ok) {
+        return (2, "{\"error\":\"invalid_json\"}")
+    }
+    let schema = infer_schema_val(val, 0)
+    (0, encode_schema_node(schema))
+}

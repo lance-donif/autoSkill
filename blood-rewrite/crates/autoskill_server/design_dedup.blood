@@ -586,3 +586,12 @@ test "R70 design deduplicate and inventory unwrapConstraints" {
     let c4 = unwrap_constraints_json("{\"type\":\"file\",\"maxSize\":\"2MB\",\"disabled\":false,\"min\":0}", "number")
     assert c4 == "{\"min\":0,\"type\":\"file\",\"disabled\":false,\"maxSize\":\"2MB\"}"
 }
+
+
+pub fn cli_unwrap_constraints_json(raw_json: str, input_type_opt: str) -> (u64, str) {
+    let (ok, _v) = parse_json_val(raw_json.clone())
+    if (!ok) {
+        return (2, "{\"error\":\"invalid_json\"}")
+    }
+    (0, unwrap_constraints_json(raw_json, input_type_opt))
+}

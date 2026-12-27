@@ -1,0 +1,361 @@
+namespace autoskill_server
+
+// R71 Track 4: regression/scheduler.mts + coverage/matrix.mts + coverage/gaps.mts
+// - priority_topological_sort -> POST /api/regression/execution-order
+// - coverage_metric_entry / derive_row_status / classify_single_case_gap -> POST /api/coverage/gaps/classify
+
+@derive(std.Json)
+pub struct ScheduleNode {
+    pub case_id: str
+    pub layer: str = "ui"
+    pub tier: str = "tier3"
+    pub priority: str = "P2"
+    pub depends_on: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct ScheduleOrderReq {
+    pub nodes: Vec<ScheduleNode> = []
+}
+
+fn layer_rank(layer: str) -> u64 {
+    let lo = ascii_lower_key(layer.trim())
+    if (lo == "api") { return 0 }
+    if (lo == "ui") { return 1 }
+    2
+}
+
+fn find_node_idx(nodes: Vec<ScheduleNode>, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while (i < nodes.len()) {
+        if (nodes[i].case_id == id) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn schedule_node_lt(a: ScheduleNode, b: ScheduleNode) -> bool {
+    let la = layer_rank(a.layer.clone())
+    let lb = layer_rank(b.layer.clone())
+    if (la != lb) { return la < lb }
+    let ta = regression_tier_rank(a.tier.clone())
+    let tb = regression_tier_rank(b.tier.clone())
+    if (ta != tb) { return ta < tb }
+    let pa = regression_priority_weight(a.priority.clone())
+    let pb = regression_priority_weight(b.priority.clone())
+    if (pa != pb) { return pa < pb }
+    str_lt(a.case_id.clone(), b.case_id.clone())
+}
+
+fn sort_ready_indices(ready: Vec<u64>, nodes: Vec<ScheduleNode>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while (i < ready.len()) {
+        out.push(ready[i])
+        i += 1
+    }
+    let a: u64 = 0
+    while (a < out.len()) {
+        let b = a + 1
+        while (b < out.len()) {
+            if (schedule_node_lt(nodes[out[b]], nodes[out[a]])) {
+                let tmp = out[a]
+                out[a] = out[b]
+                out[b] = tmp
+            }
+            b += 1
+        }
+        a += 1
+    }
+    out
+}
+
+pub fn priority_topological_sort(nodes: Vec<ScheduleNode>) -> (Vec<str>, bool) {
+    let n = nodes.len()
+    let indeg: Vec<u64> = []
+    let i: u64 = 0
+    while (i < n) {
+        indeg.push(0)
+        i += 1
+    }
+    // Compute in-degrees (ignoring self-loops and unknown deps; deduplicating repeated deps per node)
+    let u: u64 = 0
+    while (u < n) {
+        let seen_deps: Vec<u64> = []
+        let d: u64 = 0
+        while (d < nodes[u].depends_on.len()) {
+            let dep_id = nodes[u].depends_on[d].clone()
+            if (dep_id != nodes[u].case_id) {
+                if find_node_idx(nodes, dep_id) is .Some(dep_idx) {
+                    let dup = false
+                    let s: u64 = 0
+                    while (s < seen_deps.len()) {
+                        if (seen_deps[s] == dep_idx) { dup = true; break }
+                        s += 1
+                    }
+                    if (!dup) {
+                        seen_deps.push(dep_idx)
+                        indeg[u] = indeg[u] + 1
+                    }
+                }
+            }
+            d += 1
+        }
+        u += 1
+    }
+
+    let emitted: Vec<bool> = []
+    let ready: Vec<u64> = []
+    let k: u64 = 0
+    while (k < n) {
+        emitted.push(false)
+        if (indeg[k] == 0) {
+            ready.push(k)
+        }
+        k += 1
+    }
+
+    let ordered: Vec<str> = []
+    while (ready.len() > 0) {
+        ready = sort_ready_indices(ready, nodes)
+        let cur = ready[0]
+        let next_ready: Vec<u64> = []
+        let r: u64 = 1
+        while (r < ready.len()) {
+            next_ready.push(ready[r])
+            r += 1
+        }
+        ready = next_ready
+        emitted[cur] = true
+        ordered.push(nodes[cur].case_id.clone())
+
+        // Decrement dependents of cur
+        let v: u64 = 0
+        while (v < n) {
+            if (!emitted[v]) {
+                let depends = false
+                let dd: u64 = 0
+                while (dd < nodes[v].depends_on.len()) {
+                    if (nodes[v].depends_on[dd] == nodes[cur].case_id) {
+                        depends = true
+                        break
+                    }
+                    dd += 1
+                }
+                if (depends && indeg[v] > 0) {
+                    indeg[v] = indeg[v] - 1
+                    if (indeg[v] == 0) {
+                        ready.push(v)
+                    }
+                }
+            }
+            v += 1
+        }
+    }
+
+    let had_cycle = ordered.len() < n
+    if (had_cycle) {
+        let m: u64 = 0
+        while (m < n) {
+            if (!emitted[m]) {
+                ordered.push(nodes[m].case_id.clone())
+            }
+            m += 1
+        }
+    }
+    (ordered, had_cycle)
+}
+
+// --- coverage/matrix.mts & coverage/gaps.mts ---
+
+@derive(std.Json)
+pub struct CoverageMetric {
+    pub unknown: bool
+    pub numerator: u64
+    pub denominator: u64
+    pub rate_x10000: u64
+    pub pct_x100: u64
+}
+
+pub fn coverage_metric_entry(numerator: u64, denominator: u64, unknown: bool) -> CoverageMetric {
+    if (unknown || denominator == 0) {
+        return CoverageMetric { unknown: true, numerator: 0, denominator: 0, rate_x10000: 0, pct_x100: 0 }
+    }
+    let rate_x10000 = (numerator * 10000 + denominator / 2) / denominator
+    CoverageMetric {
+        unknown: false,
+        numerator: numerator,
+        denominator: denominator,
+        rate_x10000: rate_x10000,
+        pct_x100: rate_x10000,
+    }
+}
+
+pub fn derive_row_status(out_of_scope: bool, designed: bool, has_case: bool, case_status: str) -> str {
+    if (out_of_scope) { return "out_of_scope" }
+    if (!designed) { return "missing_scenario" }
+    if (!has_case) { return "missing_case" }
+    let st = ascii_lower_key(case_status.trim())
+    if (st == "passed") { return "covered_pass" }
+    if (st == "failed") { return "covered_fail" }
+    if (st == "blocked") { return "blocked" }
+    if (st == "unverified") { return "unverified" }
+    "not_run"
+}
+
+@derive(std.Json)
+pub struct SingleCaseGapReq {
+    pub case_id: str = ""
+    pub status: str = "not_run"
+    pub reason: str = ""
+    pub executed: bool = false
+    pub assertion_verified: bool = false
+    pub automatable: bool = false
+    pub replay_verified: bool = false
+}
+
+@derive(std.Json)
+pub struct GapItem {
+    pub kind: str
+    pub priority: str
+    pub subtype: str
+}
+
+pub fn classify_single_case_gap(req: SingleCaseGapReq) -> Vec<GapItem> {
+    let out: Vec<GapItem> = []
+    let st = ascii_lower_key(req.status.trim())
+    if (st == "not_run") {
+        out.push(GapItem { kind: "unexecuted_case", priority: "P1", subtype: "" })
+        return out
+    }
+    if (st == "blocked") {
+        let rl = ascii_lower_key(req.reason.clone())
+        let sub = if (rl.contains("403") || rl.contains("forbidden") || rl.contains("permission")) {
+            "permission_insufficient"
+        } else {
+            ""
+        }
+        out.push(GapItem { kind: "blocked_item", priority: "P1", subtype: sub })
+        return out
+    }
+    if (st == "unverified") {
+        out.push(GapItem { kind: "unverified_item", priority: "P0", subtype: "" })
+    } else if (req.executed && !req.assertion_verified) {
+        out.push(GapItem { kind: "assertionless_case", priority: "P0", subtype: "" })
+    }
+    if (req.automatable && !req.replay_verified) {
+        out.push(GapItem { kind: "unreplayed_case", priority: "P1", subtype: "" })
+    }
+    out
+}
+
+pub fn route_regression_execution_order(state: PersistedState, body: str) -> RouteResult {
+    let parsed = std.json.decode<ScheduleOrderReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let (order, had_cycle) = priority_topological_sort(parsed.nodes)
+    let arr = "["
+    let i: u64 = 0
+    while (i < order.len()) {
+        if (i > 0) { arr.push(",") }
+        let e = json_escape(order[i].clone())
+        arr.push("\"$e\"")
+        i += 1
+    }
+    arr.push("]")
+    let out = "{\"order\":$arr,\"had_cycle\":$had_cycle,\"count\":${order.len()},\"backend\":\"blood\"}"
+    RouteResult {
+        response: http_json_response(200, "OK", out),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+pub fn route_coverage_gaps_classify(state: PersistedState, body: str) -> RouteResult {
+    let parsed = std.json.decode<SingleCaseGapReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let gaps = classify_single_case_gap(parsed)
+    let arr = "["
+    let i: u64 = 0
+    while (i < gaps.len()) {
+        if (i > 0) { arr.push(",") }
+        let g = gaps[i]
+        arr.push("{\"kind\":\"${g.kind}\",\"priority\":\"${g.priority}\",\"subtype\":\"${g.subtype}\"}")
+        i += 1
+    }
+    arr.push("]")
+    let out = "{\"gaps\":$arr,\"count\":${gaps.len()},\"backend\":\"blood\"}"
+    RouteResult {
+        response: http_json_response(200, "OK", out),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "R71 scheduler priority_topological_sort DAG and cycle fallback" {
+    let dag: Vec<ScheduleNode> = [
+        ScheduleNode { case_id: "TC-UI", layer: "ui", tier: "tier1", priority: "P0", depends_on: ["TC-API"] },
+        ScheduleNode { case_id: "TC-API", layer: "api", tier: "tier2", priority: "P1", depends_on: [] },
+        ScheduleNode { case_id: "TC-B", layer: "api", tier: "tier1", priority: "P0", depends_on: [] },
+    ]
+    let (ord, cyc) = priority_topological_sort(dag)
+    assert !cyc
+    assert ord.len() == 3
+    assert ord[0] == "TC-B"
+    assert ord[1] == "TC-API"
+    assert ord[2] == "TC-UI"
+
+    let cyclic: Vec<ScheduleNode> = [
+        ScheduleNode { case_id: "C1", layer: "ui", tier: "tier1", priority: "P0", depends_on: ["C2"] },
+        ScheduleNode { case_id: "C2", layer: "ui", tier: "tier1", priority: "P0", depends_on: ["C1"] },
+    ]
+    let (ord2, cyc2) = priority_topological_sort(cyclic)
+    assert cyc2
+    assert ord2.len() == 2
+    assert ord2[0] == "C1"
+    assert ord2[1] == "C2"
+}
+
+test "R71 coverage matrix and gaps classification" {
+    let m0 = coverage_metric_entry(3, 4, false)
+    assert !m0.unknown
+    assert m0.rate_x10000 == 7500
+    let m1 = coverage_metric_entry(3, 0, false)
+    assert m1.unknown
+
+    assert derive_row_status(true, false, false, "") == "out_of_scope"
+    assert derive_row_status(false, false, false, "") == "missing_scenario"
+    assert derive_row_status(false, true, false, "") == "missing_case"
+    assert derive_row_status(false, true, true, "passed") == "covered_pass"
+
+    let g1 = classify_single_case_gap(SingleCaseGapReq { status: "blocked", reason: "HTTP 403 Forbidden" })
+    assert g1.len() == 1
+    assert g1[0].kind == "blocked_item"
+    assert g1[0].subtype == "permission_insufficient"
+
+    let g2 = classify_single_case_gap(SingleCaseGapReq {
+        status: "passed",
+        executed: true,
+        assertion_verified: false,
+        automatable: true,
+        replay_verified: false,
+    })
+    assert g2.len() == 2
+    assert g2[0].kind == "assertionless_case"
+    assert g2[1].kind == "unreplayed_case"
+}

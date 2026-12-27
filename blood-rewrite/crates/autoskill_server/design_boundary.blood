@@ -1,0 +1,688 @@
+namespace autoskill_server
+
+// R71 Track 3: design/boundary.mts + inventory/risk-profile.mts
+// - generate_boundary_scenarios -> POST /api/design/boundary
+// - derive_page_risk_profile -> POST /api/inventory/risk-profile
+
+@derive(std.Json)
+pub struct BoundaryControlReq {
+    pub feature_id: str = ""
+    pub field: str = "value"
+    pub control_kind: str = ""
+    pub input_type: str = ""
+    pub constraint_source: str = "dom"
+    pub has_min: bool = false
+    pub min_num: i64 = 0
+    pub has_max: bool = false
+    pub max_num: i64 = 0
+    pub step_num: i64 = 1
+    pub exclusive_min: bool = false
+    pub exclusive_max: bool = false
+    pub has_min_len: bool = false
+    pub min_len: u64 = 0
+    pub has_max_len: bool = false
+    pub max_len: u64 = 0
+    pub has_pattern: bool = false
+    pub required: bool = false
+    pub min_date: str = ""
+    pub max_date: str = ""
+    pub is_date_range: bool = false
+    pub start_date_field: str = "start_date"
+    pub end_date_field: str = "end_date"
+    pub min_bytes: u64 = 0
+    pub max_bytes: u64 = 0
+    pub max_files: u64 = 0
+    pub total_pages: u64 = 0
+    pub total_items: u64 = 0
+    pub page_size: u64 = 0
+    pub max_page_unknown: bool = false
+    pub target_page_size: str = ""
+}
+
+@derive(std.Json)
+pub struct BoundaryScenario {
+    pub scenario_id: str
+    pub suffix: str
+    pub field: str
+    pub value_json: str
+    pub expect_outcome: str
+    pub priority: str
+    pub constraint_source: str
+}
+
+@derive(std.Json)
+pub struct UnknownBoundNote {
+    pub code: str
+    pub feature_id: str
+    pub field: str
+    pub bound: str
+    pub constraint_source: str
+}
+
+@derive(std.Json)
+pub struct BoundaryResult {
+    pub kind: str
+    pub scenarios: Vec<BoundaryScenario> = []
+    pub notes: Vec<UnknownBoundNote> = []
+}
+
+fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn days_in_month(y: i64, m: i64) -> i64 {
+    if (m == 2) {
+        return if (is_leap_year(y)) { 29 } else { 28 }
+    }
+    if (m == 4 || m == 6 || m == 9 || m == 11) {
+        return 30
+    }
+    31
+}
+
+fn pad2_i64(n: i64) -> str {
+    if (n < 10) { "0$n" } else { "$n" }
+}
+
+fn pad4_i64(n: i64) -> str {
+    if (n < 10) { "000$n" }
+    else if (n < 100) { "00$n" }
+    else if (n < 1000) { "0$n" }
+    else { "$n" }
+}
+
+pub fn shift_iso_date(raw: str, delta_days: i64) -> Option<str> {
+    let t = raw.trim()
+    if (t.len() < 10) {
+        return .None
+    }
+    let b = std.bytes.of_str(t)
+    if (b[4] != 45u8 || b[7] != 45u8) {
+        return .None
+    }
+    let y_u = std.num.parse_u64(t[0..4].clone()) ?? return .None
+    let m_u = std.num.parse_u64(t[5..7].clone()) ?? return .None
+    let d_u = std.num.parse_u64(t[8..10].clone()) ?? return .None
+    let y: i64 = y_u.to_i64()
+    let m: i64 = m_u.to_i64()
+    let d: i64 = d_u.to_i64()
+    if (m < 1 || m > 12 || d < 1 || d > days_in_month(y, m)) {
+        return .None
+    }
+    let rem = delta_days
+    while (rem > 0) {
+        d += 1
+        let dim = days_in_month(y, m)
+        if (d > dim) {
+            d = 1
+            m += 1
+            if (m > 12) {
+                m = 1
+                y += 1
+            }
+        }
+        rem -= 1
+    }
+    while (rem < 0) {
+        d -= 1
+        if (d < 1) {
+            m -= 1
+            if (m < 1) {
+                m = 12
+                y -= 1
+            }
+            d = days_in_month(y, m)
+        }
+        rem += 1
+    }
+    let suffix = if (t.len() > 10) { t[10..t.len()].clone() } else { "" }
+    let ys = pad4_i64(y)
+    let ms = pad2_i64(m)
+    let ds = pad2_i64(d)
+    .Some("${ys}-${ms}-${ds}${suffix}")
+}
+
+fn repeat_char_a(len: u64) -> str {
+    if (len == 0) {
+        return "\"\""
+    }
+    if (len <= 4096) {
+        let buf: Vec<u8> = []
+        let i: u64 = 0
+        while (i < len) {
+            buf.push(97u8)
+            i += 1
+        }
+        let s = std.text.from_utf8(buf) ?? ""
+        return "\"$s\""
+    }
+    "{\"fill_char\":\"a\",\"length\":$len,\"preview\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+}
+
+fn detect_boundary_kind(req: BoundaryControlReq) -> str {
+    let ck = ascii_lower_key(req.control_kind.trim())
+    if (ck == "number" || ck == "textbox" || ck == "search" || ck == "date" || ck == "file" || ck == "pagination") {
+        return ck
+    }
+    let it = ascii_lower_key(req.input_type.trim())
+    if (it == "number" || it == "integer" || it == "decimal" || it == "float" || it == "range") {
+        return "number"
+    }
+    if (it == "date" || it == "datetime-local" || req.is_date_range || req.min_date != "" || req.max_date != "") {
+        return "date"
+    }
+    if (it == "file" || req.max_bytes > 0 || req.min_bytes > 0 || req.max_files > 0) {
+        return "file"
+    }
+    if (req.total_pages > 0 || req.total_items > 0 || req.max_page_unknown) {
+        return "pagination"
+    }
+    if (it == "text" || it == "email" || it == "password" || it == "search" || it == "textarea" || req.has_min_len || req.has_max_len || req.has_pattern) {
+        return "textbox"
+    }
+    ""
+}
+
+fn make_b_scenario(fid: str, suffix: str, field: str, val_json: str, outcome: str, src: str) -> BoundaryScenario {
+    BoundaryScenario {
+        scenario_id: "${fid}.BOUNDARY.${suffix}",
+        suffix: suffix.clone(),
+        field: field.clone(),
+        value_json: val_json.clone(),
+        expect_outcome: outcome.clone(),
+        priority: "P1",
+        constraint_source: src.clone(),
+    }
+}
+
+pub fn generate_boundary_scenarios(req: BoundaryControlReq) -> BoundaryResult {
+    let kind = detect_boundary_kind(req)
+    let fid = normalize_feature_id(req.feature_id.clone())
+    let field = if (req.field.trim() == "") { "value" } else { req.field.trim() }
+    let src = if (req.constraint_source.trim() == "") { "dom" } else { req.constraint_source.trim() }
+    let scenarios: Vec<BoundaryScenario> = []
+    let notes: Vec<UnknownBoundNote> = []
+
+    if (kind == "number") {
+        let step: i64 = if (req.step_num > 0) { req.step_num } else { 1 }
+        if (!req.has_min) {
+            notes.push(UnknownBoundNote { code: "unknown_bound", feature_id: fid.clone(), field: field.clone(), bound: "min", constraint_source: src.clone() })
+        }
+        if (!req.has_max) {
+            notes.push(UnknownBoundNote { code: "unknown_bound", feature_id: fid.clone(), field: field.clone(), bound: "max", constraint_source: src.clone() })
+        }
+        if (req.has_min) {
+            let v_lo = req.min_num - step
+            let v_hi = req.min_num + step
+            scenarios.push(make_b_scenario(fid.clone(), "MIN_MINUS_1", field.clone(), "$v_lo", "reject", src.clone()))
+            let min_out = if (req.exclusive_min) { "reject" } else { "accept" }
+            scenarios.push(make_b_scenario(fid.clone(), "MIN", field.clone(), "${req.min_num}", min_out, src.clone()))
+            if (!req.has_max || v_hi < req.max_num) {
+                scenarios.push(make_b_scenario(fid.clone(), "MIN_PLUS_1", field.clone(), "$v_hi", "accept", src.clone()))
+            }
+        }
+        if (req.has_max) {
+            let v_lo = req.max_num - step
+            let v_hi = req.max_num + step
+            if (!req.has_min || v_lo > req.min_num) {
+                scenarios.push(make_b_scenario(fid.clone(), "MAX_MINUS_1", field.clone(), "$v_lo", "accept", src.clone()))
+            }
+            let max_out = if (req.exclusive_max) { "reject" } else { "accept" }
+            scenarios.push(make_b_scenario(fid.clone(), "MAX", field.clone(), "${req.max_num}", max_out, src.clone()))
+            scenarios.push(make_b_scenario(fid.clone(), "MAX_PLUS_1", field.clone(), "$v_hi", "reject", src.clone()))
+        }
+    } else if (kind == "textbox" || kind == "search") {
+        if (!req.has_max_len) {
+            notes.push(UnknownBoundNote { code: "unknown_bound", feature_id: fid.clone(), field: field.clone(), bound: "maxlength", constraint_source: src.clone() })
+        }
+        if (req.has_min_len) {
+            if (req.min_len > 0) {
+                scenarios.push(make_b_scenario(fid.clone(), "LENGTH_MIN_MINUS_1", field.clone(), repeat_char_a(req.min_len - 1), "reject", src.clone()))
+            }
+            scenarios.push(make_b_scenario(fid.clone(), "LENGTH_MIN", field.clone(), repeat_char_a(req.min_len), "accept", src.clone()))
+            if (!req.has_max_len || req.min_len + 1 < req.max_len) {
+                scenarios.push(make_b_scenario(fid.clone(), "LENGTH_MIN_PLUS_1", field.clone(), repeat_char_a(req.min_len + 1), "accept", src.clone()))
+            }
+        }
+        if (req.has_max_len) {
+            if (req.max_len > 0 && (!req.has_min_len || req.max_len - 1 > req.min_len)) {
+                scenarios.push(make_b_scenario(fid.clone(), "LENGTH_MAX_MINUS_1", field.clone(), repeat_char_a(req.max_len - 1), "accept", src.clone()))
+            }
+            scenarios.push(make_b_scenario(fid.clone(), "LENGTH_MAX", field.clone(), repeat_char_a(req.max_len), "accept", src.clone()))
+            scenarios.push(make_b_scenario(fid.clone(), "LENGTH_MAX_PLUS_1", field.clone(), repeat_char_a(req.max_len + 1), "reject", src.clone()))
+        }
+        if (!req.has_min_len && !req.has_max_len) {
+            if (req.has_pattern) {
+                scenarios.push(make_b_scenario(fid.clone(), "INVALID_PATTERN", field.clone(), "\"!@#$$__INVALID_PATTERN__\"", "reject", src.clone()))
+            } else {
+                let empty_out = if (req.required) { "reject" } else { "accept" }
+                scenarios.push(make_b_scenario(fid.clone(), "EMPTY", field.clone(), "\"\"", empty_out, src.clone()))
+                scenarios.push(make_b_scenario(fid.clone(), "MAX_LEN", field.clone(), repeat_char_a(255), "accept", src.clone()))
+            }
+        }
+    } else if (kind == "date") {
+        let min_d = req.min_date.trim()
+        let max_d = req.max_date.trim()
+        if (min_d == "") {
+            notes.push(UnknownBoundNote { code: "unknown_bound", feature_id: fid.clone(), field: field.clone(), bound: "minDate", constraint_source: src.clone() })
+        }
+        if (max_d == "") {
+            notes.push(UnknownBoundNote { code: "unknown_bound", feature_id: fid.clone(), field: field.clone(), bound: "maxDate", constraint_source: src.clone() })
+        }
+        if (min_d != "") {
+            if shift_iso_date(min_d.clone(), -1) is .Some(prev) {
+                scenarios.push(make_b_scenario(fid.clone(), "DATE_MIN_MINUS_1", field.clone(), "\"$prev\"", "reject", src.clone()))
+            }
+            scenarios.push(make_b_scenario(fid.clone(), "DATE_MIN", field.clone(), "\"$min_d\"", "accept", src.clone()))
+            if shift_iso_date(min_d.clone(), 1) is .Some(next) {
+                if (max_d == "" || !str_lt(max_d.clone(), next.clone())) {
+                    scenarios.push(make_b_scenario(fid.clone(), "DATE_MIN_PLUS_1", field.clone(), "\"$next\"", "accept", src.clone()))
+                }
+            }
+        }
+        if (max_d != "") {
+            if shift_iso_date(max_d.clone(), -1) is .Some(prev) {
+                if (min_d == "" || !str_lt(prev.clone(), min_d.clone())) {
+                    scenarios.push(make_b_scenario(fid.clone(), "DATE_MAX_MINUS_1", field.clone(), "\"$prev\"", "accept", src.clone()))
+                }
+            }
+            scenarios.push(make_b_scenario(fid.clone(), "DATE_MAX", field.clone(), "\"$max_d\"", "accept", src.clone()))
+            if shift_iso_date(max_d.clone(), 1) is .Some(next) {
+                scenarios.push(make_b_scenario(fid.clone(), "DATE_MAX_PLUS_1", field.clone(), "\"$next\"", "reject", src.clone()))
+            }
+        }
+        if (req.is_date_range) {
+            let anchor = if (min_d != "") { min_d.clone() }
+                else if (max_d != "") { max_d.clone() }
+                else if (ascii_lower_key(req.input_type.trim()) == "datetime-local") { "2026-06-15T09:00" }
+                else { "2026-06-15" }
+            let next_a = shift_iso_date(anchor.clone(), 1) ?? anchor.clone()
+            let sf = json_escape(req.start_date_field.clone())
+            let ef = json_escape(req.end_date_field.clone())
+            scenarios.push(make_b_scenario(fid.clone(), "DATE_ORDER_EQUAL", field.clone(), "{\"$sf\":\"$anchor\",\"$ef\":\"$anchor\"}", "accept", src.clone()))
+            scenarios.push(make_b_scenario(fid.clone(), "DATE_ORDER_VALID", field.clone(), "{\"$sf\":\"$anchor\",\"$ef\":\"$next_a\"}", "accept", src.clone()))
+            scenarios.push(make_b_scenario(fid.clone(), "DATE_ORDER_REVERSED", field.clone(), "{\"$sf\":\"$next_a\",\"$ef\":\"$anchor\"}", "reject", src.clone()))
+        }
+    } else if (kind == "file") {
+        if (req.max_bytes == 0) {
+            notes.push(UnknownBoundNote { code: "unknown_bound", feature_id: fid.clone(), field: field.clone(), bound: "maxSize", constraint_source: src.clone() })
+        }
+        scenarios.push(make_b_scenario(fid.clone(), "FILE_SIZE_ZERO", field.clone(), "{\"filename\":\"empty.txt\",\"size_bytes\":0}", "reject", src.clone()))
+        if (req.min_bytes > 0) {
+            let lo = req.min_bytes - 1
+            scenarios.push(make_b_scenario(fid.clone(), "FILE_SIZE_MIN_MINUS_1", field.clone(), "{\"size_bytes\":$lo}", "reject", src.clone()))
+            scenarios.push(make_b_scenario(fid.clone(), "FILE_SIZE_MIN", field.clone(), "{\"size_bytes\":${req.min_bytes}}", "accept", src.clone()))
+        }
+        if (req.max_bytes > 0) {
+            let hi = req.max_bytes + 1
+            scenarios.push(make_b_scenario(fid.clone(), "FILE_SIZE_MAX", field.clone(), "{\"size_bytes\":${req.max_bytes}}", "accept", src.clone()))
+            scenarios.push(make_b_scenario(fid.clone(), "FILE_SIZE_MAX_PLUS_1", field.clone(), "{\"size_bytes\":$hi}", "reject", src.clone()))
+        }
+        if (req.max_files > 0) {
+            let hf = req.max_files + 1
+            scenarios.push(make_b_scenario(fid.clone(), "FILE_COUNT_MAX", field.clone(), "{\"file_count\":${req.max_files}}", "accept", src.clone()))
+            scenarios.push(make_b_scenario(fid.clone(), "FILE_COUNT_MAX_PLUS_1", field.clone(), "{\"file_count\":$hf}", "reject", src.clone()))
+        }
+    } else if (kind == "pagination") {
+        let max_page: u64 = if (req.total_pages >= 1) {
+            req.total_pages
+        } else if (req.total_items > 0 && req.page_size > 0) {
+            let q = (req.total_items + req.page_size - 1) / req.page_size
+            if (q < 1) { 1 } else { q }
+        } else {
+            0
+        }
+        if (max_page == 0 && req.max_page_unknown) {
+            notes.push(UnknownBoundNote { code: "unknown_bound", feature_id: fid.clone(), field: field.clone(), bound: "totalPages", constraint_source: src.clone() })
+        }
+        let target_sz = if (req.target_page_size.trim() != "") {
+            let es = json_escape(req.target_page_size.trim())
+            "\"$es\""
+        } else {
+            "\"next_available_page_size\""
+        }
+        scenarios.push(make_b_scenario(fid.clone(), "PAGE_FIRST", field.clone(), "1", "accept", src.clone()))
+        let last_v = if (max_page > 0) { "$max_page" } else { "\"last\"" }
+        scenarios.push(make_b_scenario(fid.clone(), "PAGE_LAST", field.clone(), last_v, "accept", src.clone()))
+        scenarios.push(make_b_scenario(fid.clone(), "PAGE_SIZE_SWITCH", field.clone(), "{\"action\":\"change_page_size\",\"page_size\":$target_sz}", "accept", src.clone()))
+        scenarios.push(make_b_scenario(fid.clone(), "PAGE_OUT_OF_RANGE_LOW", field.clone(), "0", "reject", src.clone()))
+        let hi_v = if (max_page > 0) { let hp = max_page + 1; "$hp" } else { "\"last_plus_1\"" }
+        scenarios.push(make_b_scenario(fid.clone(), "PAGE_OUT_OF_RANGE_HIGH", field.clone(), hi_v, "reject", src.clone()))
+    }
+
+    BoundaryResult { kind: kind, scenarios: scenarios, notes: notes }
+}
+
+// --- inventory/risk-profile.mts ---
+
+@derive(std.Json)
+pub struct RiskProfileReq {
+    pub interaction_profile: str = "static_or_blank"
+    pub is_static_form_fixture: bool = false
+    pub has_js_behavior: bool = false
+    pub real_submittable_forms_count: u64 = 0
+    pub iframe_count: u64 = 0
+    pub empty_iframe_count: u64 = 0
+    pub disabled_count: u64 = 0
+    pub readonly_count: u64 = 0
+    pub validation_count: u64 = 0
+    pub has_password_field: bool = false
+    pub has_confirm_or_prompt: bool = false
+    pub has_alert: bool = false
+    pub has_iframe_form: bool = false
+    pub has_async_dom_mutation: bool = false
+    pub file_inputs_count: u64 = 0
+    pub composite_controls_count: u64 = 0
+    pub table_count: u64 = 0
+    pub has_hidden_text: bool = false
+    pub has_shadow_dom: bool = false
+    pub hidden_elements_count: u64 = 0
+    pub visible_controls_count: u64 = 0
+    pub active_visible_controls_count: u64 = 0
+}
+
+@derive(std.Json)
+pub struct RiskObligation {
+    pub tag: str
+    pub priority: str
+    pub category: str
+}
+
+@derive(std.Json)
+pub struct RiskCaseBudget {
+    pub min_cases: u64
+    pub max_cases: u64
+    pub min_negative_cases: u64
+    pub min_negative_ratio_pct: u64
+}
+
+@derive(std.Json)
+pub struct RiskProfileResult {
+    pub risk_level: str
+    pub risk_tags: Vec<str> = []
+    pub obligations: Vec<RiskObligation> = []
+    pub negative_obligations_count: u64
+    pub budget: RiskCaseBudget
+}
+
+fn is_neg_category(cat: str) -> bool {
+    cat == "negative" || cat == "boundary" || cat == "cancel_branch" || cat == "disabled_state"
+}
+
+pub fn derive_page_risk_profile(req: RiskProfileReq) -> RiskProfileResult {
+    let profile = req.interaction_profile.trim()
+    let is_bogus_static_form = req.is_static_form_fixture && !req.has_js_behavior && req.real_submittable_forms_count == 0
+    let is_static_iframe_shell = req.iframe_count > 0 && req.empty_iframe_count == req.iframe_count && !req.has_js_behavior
+
+    let tags: Vec<str> = []
+    let obs: Vec<RiskObligation> = []
+
+    if (req.disabled_count > 0) {
+        tags.push("has_disabled_controls")
+        obs.push(RiskObligation { tag: "has_disabled_controls", priority: "P1", category: "disabled_state" })
+    }
+    if (req.readonly_count > 0) {
+        tags.push("has_readonly_controls")
+        obs.push(RiskObligation { tag: "has_readonly_controls", priority: "P1", category: "boundary" })
+    }
+    if (req.validation_count > 0 && !is_bogus_static_form) {
+        tags.push("has_validation_rules")
+        obs.push(RiskObligation { tag: "has_validation_rules", priority: "P0", category: "negative" })
+    }
+    if (req.has_password_field && !is_bogus_static_form) {
+        tags.push("has_auth_credential_boundaries")
+        obs.push(RiskObligation { tag: "has_auth_credential_boundaries", priority: "P0", category: "boundary" })
+    }
+    if (req.has_confirm_or_prompt) {
+        tags.push("has_native_dialog")
+        obs.push(RiskObligation { tag: "has_native_dialog", priority: "P0", category: "cancel_branch" })
+    } else if (req.has_alert) {
+        tags.push("has_native_dialog")
+        obs.push(RiskObligation { tag: "has_native_dialog", priority: "P1", category: "positive" })
+    }
+    if (req.has_iframe_form && !is_static_iframe_shell) {
+        tags.push("has_iframe_form")
+        obs.push(RiskObligation { tag: "has_iframe_form", priority: "P0", category: "cross_frame" })
+    }
+    if (req.has_async_dom_mutation) {
+        tags.push("has_async_dom_mutation")
+        obs.push(RiskObligation { tag: "has_async_dom_mutation", priority: "P0", category: "async_state" })
+    }
+    if (req.file_inputs_count > 0) {
+        tags.push("has_file_upload")
+        obs.push(RiskObligation { tag: "has_file_upload", priority: "P1", category: "positive" })
+    }
+    if (req.composite_controls_count >= 2) {
+        tags.push("has_composite_controls")
+        obs.push(RiskObligation { tag: "has_composite_controls", priority: "P1", category: "positive" })
+    }
+    if (profile == "static_or_blank" && req.table_count > 0) {
+        tags.push("has_static_table_structure")
+        obs.push(RiskObligation { tag: "has_static_table_structure", priority: "P1", category: "boundary" })
+    }
+    if (is_bogus_static_form) {
+        tags.push("static_form_fixture")
+    }
+    if (req.has_shadow_dom) {
+        tags.push("has_shadow_dom")
+    }
+    if (req.hidden_elements_count > 0 && profile == "static_or_blank") {
+        tags.push("has_hidden_content")
+    }
+
+    let p0_count: u64 = 0
+    let neg_count: u64 = 0
+    let i: u64 = 0
+    while (i < obs.len()) {
+        if (obs[i].priority == "P0") { p0_count += 1 }
+        if (is_neg_category(obs[i].category.clone())) { neg_count += 1 }
+        i += 1
+    }
+
+    let is_interactive = profile == "form_workflow" || profile == "stateful_widget"
+    let is_lightweight = profile == "stateful_widget" && obs.len() == 0 && req.visible_controls_count > 0 && req.active_visible_controls_count <= 1
+    let risk_level = if (is_lightweight || !is_interactive) {
+        "low"
+    } else if (p0_count >= 1 || obs.len() >= 3) {
+        "high"
+    } else {
+        "medium"
+    }
+
+    let budget = if (is_interactive && !is_lightweight) {
+        let raw_min = obs.len() + 1
+        let clamped_hi = if (raw_min > 5) { 5 } else { raw_min }
+        let min_cases = if (clamped_hi < 3) { 3 } else { clamped_hi }
+        let max_cases = if (min_cases + 1 < 5) { 5 } else { min_cases + 1 }
+        let half_ceil = (min_cases + 1) / 2
+        let min_neg = if (half_ceil < 2) { 2 } else { half_ceil }
+        RiskCaseBudget { min_cases: min_cases, max_cases: max_cases, min_negative_cases: min_neg, min_negative_ratio_pct: 50 }
+    } else {
+        let min_neg: u64 = if (req.has_hidden_text) { 1 } else { 0 }
+        RiskCaseBudget { min_cases: 1, max_cases: 2, min_negative_cases: min_neg, min_negative_ratio_pct: 0 }
+    }
+
+    RiskProfileResult {
+        risk_level: risk_level,
+        risk_tags: tags,
+        obligations: obs,
+        negative_obligations_count: neg_count,
+        budget: budget,
+    }
+}
+
+pub fn route_design_boundary(state: PersistedState, body: str) -> RouteResult {
+    let parsed = std.json.decode<BoundaryControlReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let res = generate_boundary_scenarios(parsed)
+    let sc_json = "["
+    let i: u64 = 0
+    while (i < res.scenarios.len()) {
+        if (i > 0) { sc_json.push(",") }
+        let s = res.scenarios[i]
+        let sid = json_escape(s.scenario_id.clone())
+        let suf = json_escape(s.suffix.clone())
+        let fld = json_escape(s.field.clone())
+        let outc = json_escape(s.expect_outcome.clone())
+        let pri = json_escape(s.priority.clone())
+        let src = json_escape(s.constraint_source.clone())
+        sc_json.push("{\"scenario_id\":\"$sid\",\"suffix\":\"$suf\",\"field\":\"$fld\",\"value\":${s.value_json},\"expect_outcome\":\"$outc\",\"priority\":\"$pri\",\"constraint_source\":\"$src\"}")
+        i += 1
+    }
+    sc_json.push("]")
+    let nt_json = "["
+    let j: u64 = 0
+    while (j < res.notes.len()) {
+        if (j > 0) { nt_json.push(",") }
+        let n = res.notes[j]
+        let nf = json_escape(n.feature_id.clone())
+        let fld = json_escape(n.field.clone())
+        let bnd = json_escape(n.bound.clone())
+        let src = json_escape(n.constraint_source.clone())
+        nt_json.push("{\"code\":\"unknown_bound\",\"feature_id\":\"$nf\",\"field\":\"$fld\",\"bound\":\"$bnd\",\"constraint_source\":\"$src\"}")
+        j += 1
+    }
+    nt_json.push("]")
+    let ek = json_escape(res.kind)
+    let out = "{\"kind\":\"$ek\",\"scenarios\":$sc_json,\"notes\":$nt_json,\"backend\":\"blood\"}"
+    RouteResult {
+        response: http_json_response(200, "OK", out),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+pub fn route_inventory_risk_profile(state: PersistedState, body: str) -> RouteResult {
+    let parsed = std.json.decode<RiskProfileReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let res = derive_page_risk_profile(parsed)
+    let tags_json = "["
+    let i: u64 = 0
+    while (i < res.risk_tags.len()) {
+        if (i > 0) { tags_json.push(",") }
+        let t = json_escape(res.risk_tags[i].clone())
+        tags_json.push("\"$t\"")
+        i += 1
+    }
+    tags_json.push("]")
+    let obs_json = "["
+    let j: u64 = 0
+    while (j < res.obligations.len()) {
+        if (j > 0) { obs_json.push(",") }
+        let o = res.obligations[j]
+        obs_json.push("{\"tag\":\"${o.tag}\",\"priority\":\"${o.priority}\",\"category\":\"${o.category}\"}")
+        j += 1
+    }
+    obs_json.push("]")
+    let b = res.budget
+    let out = "{\"risk_level\":\"${res.risk_level}\",\"risk_tags\":$tags_json,\"required_obligations\":$obs_json,\"negative_obligations_count\":${res.negative_obligations_count},\"recommended_case_budget\":{\"min_cases\":${b.min_cases},\"max_cases\":${b.max_cases},\"min_negative_cases\":${b.min_negative_cases},\"min_negative_ratio_pct\":${b.min_negative_ratio_pct}},\"backend\":\"blood\"}"
+    RouteResult {
+        response: http_json_response(200, "OK", out),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "R71 design boundary numeric string and date range" {
+    let num_res = generate_boundary_scenarios(BoundaryControlReq {
+        feature_id: "order_qty",
+        field: "qty",
+        input_type: "integer",
+        constraint_source: "dom",
+        has_min: true,
+        min_num: 1,
+        has_max: true,
+        max_num: 10,
+        step_num: 1,
+    })
+    assert num_res.notes.len() == 0
+    assert num_res.scenarios.len() == 6
+    assert num_res.scenarios[0].scenario_id == "ORDER_QTY.BOUNDARY.MIN_MINUS_1"
+    assert num_res.scenarios[0].value_json == "0"
+    assert num_res.scenarios[5].value_json == "11"
+
+    let str_res = generate_boundary_scenarios(BoundaryControlReq {
+        feature_id: "username",
+        field: "username",
+        input_type: "text",
+        has_min_len: true,
+        min_len: 3,
+        has_max_len: true,
+        max_len: 5,
+    })
+    assert str_res.notes.len() == 0
+    assert str_res.scenarios.len() == 6
+    assert str_res.scenarios[0].value_json == "\"aa\""
+    assert str_res.scenarios[5].value_json == "\"aaaaaa\""
+
+    let dt_res = generate_boundary_scenarios(BoundaryControlReq {
+        feature_id: "booking_dates",
+        field: "dates",
+        input_type: "date",
+        is_date_range: true,
+        start_date_field: "start",
+        end_date_field: "end",
+        min_date: "2026-06-01",
+        max_date: "2026-06-02",
+        constraint_source: "requirement",
+    })
+    assert dt_res.notes.len() == 0
+    assert dt_res.scenarios.len() == 9
+    assert dt_res.scenarios[0].value_json == "\"2026-05-31\""
+    assert dt_res.scenarios[5].value_json == "\"2026-06-03\""
+    assert dt_res.scenarios[8].suffix == "DATE_ORDER_REVERSED"
+}
+
+test "R71 inventory derive_page_risk_profile 4 vectors" {
+    let r1 = derive_page_risk_profile(RiskProfileReq { interaction_profile: "static_or_blank" })
+    assert r1.risk_level == "low"
+    assert r1.obligations.len() == 0
+    assert r1.budget.min_cases == 1
+
+    let r2 = derive_page_risk_profile(RiskProfileReq {
+        interaction_profile: "static_or_blank",
+        is_static_form_fixture: true,
+        has_js_behavior: false,
+        real_submittable_forms_count: 0,
+        validation_count: 2,
+        has_password_field: true,
+    })
+    assert r2.risk_level == "low"
+    assert r2.obligations.len() == 0
+    assert r2.risk_tags.len() == 1
+    assert r2.risk_tags[0] == "static_form_fixture"
+
+    let r3 = derive_page_risk_profile(RiskProfileReq {
+        interaction_profile: "form_workflow",
+        validation_count: 2,
+        has_password_field: true,
+    })
+    assert r3.risk_level == "high"
+    assert r3.obligations.len() == 2
+    assert r3.negative_obligations_count == 2
+    assert r3.budget.min_cases == 3
+    assert r3.budget.max_cases == 5
+    assert r3.budget.min_negative_cases == 2
+
+    let r4 = derive_page_risk_profile(RiskProfileReq {
+        interaction_profile: "stateful_widget",
+        visible_controls_count: 1,
+        active_visible_controls_count: 1,
+    })
+    assert r4.risk_level == "low"
+    assert r4.budget.min_cases == 1
+}
