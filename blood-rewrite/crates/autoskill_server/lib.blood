@@ -217,6 +217,16 @@ pub struct SecretMetaItem {
     pub description: str = ""
     pub project_id: str = ""
     pub updated_at: str = ""
+    pub has_value: bool = false
+    pub cipher: str = ""
+    pub nonce_hex: str = ""
+    pub ciphertext_hex: str = ""
+}
+
+@derive(std.Json)
+pub struct ImportConfigReq {
+    pub format: str
+    pub content: str
 }
 
 @derive(std.Json)
@@ -1006,11 +1016,100 @@ fn lifecycle_error_resp(err: autoskill_lifecycle.LifecycleError, state: Persiste
     }
 }
 
+fn byte_hex_digit(n: u8) -> str {
+    if (n == 0) { return "0" }
+    if (n == 1) { return "1" }
+    if (n == 2) { return "2" }
+    if (n == 3) { return "3" }
+    if (n == 4) { return "4" }
+    if (n == 5) { return "5" }
+    if (n == 6) { return "6" }
+    if (n == 7) { return "7" }
+    if (n == 8) { return "8" }
+    if (n == 9) { return "9" }
+    if (n == 10) { return "a" }
+    if (n == 11) { return "b" }
+    if (n == 12) { return "c" }
+    if (n == 13) { return "d" }
+    if (n == 14) { return "e" }
+    "f"
+}
+
+fn hex_encode(data: [u8]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while (i < data.len()) {
+        let b = data[i]
+        out.push(byte_hex_digit(b >> 4))
+        out.push(byte_hex_digit(b & 15))
+        i += 1
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    if (b >= 48 && b <= 57) { return .Some(b - 48) }
+    if (b >= 97 && b <= 102) { return .Some(b - 87) }
+    if (b >= 65 && b <= 70) { return .Some(b - 55) }
+    .None
+}
+
+fn hex_decode(s: str) -> Option<Vec<u8>> {
+    if (s.len() % 2 != 0) {
+        return .None
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < s.len()) {
+        let hi = match hex_nibble(s.byte(i)) { .Some(v) => v, .None => { return .None } }
+        let lo = match hex_nibble(s.byte(i + 1)) { .Some(v) => v, .None => { return .None } }
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    .Some(out)
+}
+
+pub fn seal_secret_value(master_key: str, secret_name: str, plaintext: str, nonce: [u8]) -> (str, str) fails { std.crypto.AeadError } {
+    let key_arr = std.crypto.sha256(std.bytes.of_str(master_key).view_of())
+    let out = std.bytes.Bytes.with_capacity(plaintext.len() + 32)
+    std.crypto.aes_gcm_seal(key_arr, nonce, std.bytes.of_str(secret_name).view_of(), std.bytes.of_str(plaintext).view_of(), mut out)?
+    (hex_encode(nonce), hex_encode(out.view_of()))
+}
+
+pub fn open_secret_value(master_key: str, secret_name: str, nonce_hex: str, ciphertext_hex: str) -> str {
+    let key_arr = std.crypto.sha256(std.bytes.of_str(master_key).view_of())
+    let nonce_v = match hex_decode(nonce_hex) { .Some(v) => v, .None => { return "" } }
+    let ct_v = match hex_decode(ciphertext_hex) { .Some(v) => v, .None => { return "" } }
+    let plain = std.bytes.Bytes.with_capacity(ct_v.len())
+    std.crypto.aes_gcm_open(key_arr, nonce_v.view_of(), std.bytes.of_str(secret_name).view_of(), ct_v.view_of(), mut plain) catch { _ => { return "" } }
+    plain.to_str() catch { _ => "" }
+}
+
+fn secret_public_json(item: SecretMetaItem) -> str {
+    let esc_n = json_escape(item.name)
+    let esc_k = json_escape(item.kind)
+    let esc_d = json_escape(item.description)
+    let esc_p = json_escape(item.project_id)
+    let esc_u = json_escape(item.updated_at)
+    let hv = if (item.has_value) { "true" } else { "false" }
+    let esc_c = json_escape(item.cipher)
+    "{\"name\":\"$esc_n\",\"kind\":\"$esc_k\",\"description\":\"$esc_d\",\"project_id\":\"$esc_p\",\"updated_at\":\"$esc_u\",\"has_value\":$hv,\"cipher\":\"$esc_c\"}"
+}
+
+fn settings_to_toml(s: SettingsItem) -> str {
+    let raw = "theme = \"${s.theme}\"\nbrowser = \"${s.browser}\"\nloopback_only = true\ndefault_timeout_ms = ${s.default_timeout_ms}\nrunner = \"blood\"\n"
+    toml.format(raw) catch { _ => raw }
+}
+
 fn is_valid_theme(theme: str) -> bool {
     theme == "system" || theme == "light" || theme == "dark"
 }
 
 pub fn route_request_with_state(req: HttpRequest, state: PersistedState, required_token: str) -> RouteResult {
+    route_request_with_context(req, state, required_token, "", [])
+}
+
+pub fn route_request_with_context(req: HttpRequest, state: PersistedState, required_token: str, master_key: str, nonce: [u8]) -> RouteResult {
     let ok_boundary = autoskill_http_core.validate_request_boundary(req.host, req.origin) catch { _ => false }
     if (!ok_boundary) {
         return RouteResult {
@@ -2060,6 +2159,75 @@ pub fn route_request_with_state(req: HttpRequest, state: PersistedState, require
             dirty: true,
         }
     }
+    if (req.method == "GET" && req.path == "/api/settings/toml") {
+        let body = settings_to_toml(state.settings.clone())
+        return RouteResult {
+            response: http_typed_response(200, "OK", "application/toml; charset=utf-8", body),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    if (req.method == "POST" && req.path == "/api/settings/import-config") {
+        let parsed = std.json.decode<ImportConfigReq>(req.body) catch {
+            _ => {
+                return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_import_config_json\"}"), state: clone_state(state), dirty: false }
+            }
+        }
+        let next = clone_state(state)
+        let theme = next.settings.theme.clone()
+        let browser = next.settings.browser.clone()
+        let timeout_ms = next.settings.default_timeout_ms
+        let fmt = ascii_lower_key(parsed.format.trim())
+        if (fmt == "dotenv" || fmt == "env") {
+            let entries = config.dotenv.parse(parsed.content, "settings.env") catch {
+                _ => {
+                    return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_dotenv_syntax\"}"), state: clone_state(state), dirty: false }
+                }
+            }
+            let ei: u64 = 0
+            while (ei < entries.len()) {
+                let k = ascii_lower_key(entries[ei].key.trim())
+                let v = entries[ei].value.trim().clone()
+                if (k == "theme" || k == "autoskill_theme") {
+                    theme = v
+                } else if (k == "browser" || k == "autoskill_browser") {
+                    browser = v
+                } else if (k == "default_timeout_ms" || k == "autoskill_timeout_ms") {
+                    timeout_ms = std.num.parse_u64(v) catch { _ => 0 }
+                }
+                ei += 1
+            }
+        } else if (fmt == "toml") {
+            let tv = toml.parse(parsed.content) catch {
+                _ => {
+                    return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_toml_syntax\"}"), state: clone_state(state), dirty: false }
+                }
+            }
+            let tj = toml.encode_json(tv, false)
+            let decoded = std.json.decode<SettingsItem>(tj) catch {
+                _ => {
+                    return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_toml_settings_schema\"}"), state: clone_state(state), dirty: false }
+                }
+            }
+            theme = decoded.theme.clone()
+            browser = decoded.browser.clone()
+            timeout_ms = decoded.default_timeout_ms
+        } else {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"unsupported_config_format\"}"), state: clone_state(state), dirty: false }
+        }
+        if (!is_valid_theme(theme) || browser.trim() == "" || timeout_ms < 1000 || timeout_ms > 300000) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_imported_settings\"}"), state: clone_state(state), dirty: false }
+        }
+        next.settings = SettingsItem {
+            theme: theme,
+            browser: browser.trim().clone(),
+            loopback_only: true,
+            default_timeout_ms: timeout_ms,
+            runner: "blood",
+        }
+        let out_json = std.json.encode(next.settings.clone())
+        return RouteResult { response: http_json_response(200, "OK", out_json), state: next, dirty: true }
+    }
     if (req.method == "GET" && req.path == "/api/data/status") {
         let pc = state.projects.len()
         let cc = state.cases.len()
@@ -2529,10 +2697,17 @@ pub fn route_request_with_state(req: HttpRequest, state: PersistedState, require
         return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"deleted\":true,\"backend\":\"blood\"}"), state: next, dirty: true }
     }
     if (req.method == "GET" && req.path == "/api/secrets") {
-        let items_json = std.json.encode(state.secrets.clone())
+        let items_json = "["
+        let si: u64 = 0
+        while (si < state.secrets.len()) {
+            if (si > 0) { items_json.push(",") }
+            items_json.push(secret_public_json(state.secrets[si].clone()))
+            si += 1
+        }
+        items_json.push("]")
         let total = state.secrets.len()
         return RouteResult {
-            response: http_json_response(200, "OK", "{\"items\":$items_json,\"total\":$total,\"metadata_only\":true,\"backend\":\"blood\"}"),
+            response: http_json_response(200, "OK", "{\"items\":$items_json,\"total\":$total,\"cipher\":\"aes-256-gcm\",\"metadata_only\":true,\"backend\":\"blood\"}"),
             state: clone_state(state),
             dirty: false,
         }
@@ -2542,9 +2717,6 @@ pub fn route_request_with_state(req: HttpRequest, state: PersistedState, require
             _ => {
                 return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_secret_json\"}"), state: clone_state(state), dirty: false }
             }
-        }
-        if (parsed.value != "") {
-            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"plaintext_secret_value_rejected\"}"), state: clone_state(state), dirty: false }
         }
         let nm = parsed.name.trim().clone()
         if (!autoskill_secrets.is_valid_name(nm)) {
@@ -2560,16 +2732,38 @@ pub fn route_request_with_state(req: HttpRequest, state: PersistedState, require
             }
             dup_i += 1
         }
+        let has_val = false
+        let cipher_s = ""
+        let nonce_h = ""
+        let ct_h = ""
+        if (parsed.value != "") {
+            if (master_key == "" || nonce.len() != 12) {
+                return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"plaintext_secret_value_rejected\"}"), state: clone_state(state), dirty: false }
+            }
+            let (nh, ch) = seal_secret_value(master_key, nm, parsed.value, nonce) catch {
+                _ => {
+                    return RouteResult { response: http_json_response(500, "Internal Server Error", "{\"error\":\"secret_seal_failed\"}"), state: clone_state(state), dirty: false }
+                }
+            }
+            has_val = true
+            cipher_s = "aes-256-gcm"
+            nonce_h = nh
+            ct_h = ch
+        }
         let item = SecretMetaItem {
             name: nm.clone(),
             kind: parsed.kind.clone(),
             description: autoskill_knowledge.scrub_text(parsed.description, 200),
             project_id: parsed.project_id.trim().clone(),
             updated_at: parsed.updated_at.trim().clone(),
+            has_value: has_val,
+            cipher: cipher_s,
+            nonce_hex: nonce_h,
+            ciphertext_hex: ct_h,
         }
         let next = clone_state(state)
         next.secrets.push(item.clone())
-        let out_json = std.json.encode(item)
+        let out_json = secret_public_json(item)
         return RouteResult {
             response: http_json_response(201, "Created", out_json),
             state: next,
@@ -2585,7 +2779,7 @@ pub fn route_request_with_state(req: HttpRequest, state: PersistedState, require
             let si: u64 = 0
             while (si < state.secrets.len()) {
                 if (state.secrets[si].name == sname) {
-                    let out_json = std.json.encode(state.secrets[si].clone())
+                    let out_json = secret_public_json(state.secrets[si].clone())
                     return RouteResult { response: http_json_response(200, "OK", out_json), state: clone_state(state), dirty: false }
                 }
                 si += 1
@@ -2598,9 +2792,6 @@ pub fn route_request_with_state(req: HttpRequest, state: PersistedState, require
                     return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_secret_json\"}"), state: clone_state(state), dirty: false }
                 }
             }
-            if (parsed.value != "") {
-                return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"plaintext_secret_value_rejected\"}"), state: clone_state(state), dirty: false }
-            }
             if (!is_valid_secret_kind(parsed.kind)) {
                 return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_secret_kind\"}"), state: clone_state(state), dirty: false }
             }
@@ -2608,15 +2799,38 @@ pub fn route_request_with_state(req: HttpRequest, state: PersistedState, require
             let ui: u64 = 0
             while (ui < next.secrets.len()) {
                 if (next.secrets[ui].name == sname) {
+                    let prev = next.secrets[ui].clone()
+                    let has_val = prev.has_value
+                    let cipher_s = prev.cipher
+                    let nonce_h = prev.nonce_hex
+                    let ct_h = prev.ciphertext_hex
+                    if (parsed.value != "") {
+                        if (master_key == "" || nonce.len() != 12) {
+                            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"plaintext_secret_value_rejected\"}"), state: clone_state(state), dirty: false }
+                        }
+                        let (nh, ch) = seal_secret_value(master_key, sname, parsed.value, nonce) catch {
+                            _ => {
+                                return RouteResult { response: http_json_response(500, "Internal Server Error", "{\"error\":\"secret_seal_failed\"}"), state: clone_state(state), dirty: false }
+                            }
+                        }
+                        has_val = true
+                        cipher_s = "aes-256-gcm"
+                        nonce_h = nh
+                        ct_h = ch
+                    }
                     let updated = SecretMetaItem {
                         name: sname.clone(),
                         kind: parsed.kind.clone(),
                         description: autoskill_knowledge.scrub_text(parsed.description, 200),
                         project_id: parsed.project_id.trim().clone(),
                         updated_at: parsed.updated_at.trim().clone(),
+                        has_value: has_val,
+                        cipher: cipher_s,
+                        nonce_hex: nonce_h,
+                        ciphertext_hex: ct_h,
                     }
                     next.secrets[ui] = updated.clone()
-                    let out_json = std.json.encode(updated)
+                    let out_json = secret_public_json(updated)
                     return RouteResult { response: http_json_response(200, "OK", out_json), state: next, dirty: true }
                 }
                 ui += 1
@@ -2688,7 +2902,7 @@ pub fn route_request_with_state(req: HttpRequest, state: PersistedState, require
         let rc = state.runs.len()
         let dc = state.deliveries.len()
         let kc = state.knowledge.len()
-        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":68,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":70,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
     }
     let esc_path = json_escape(req.path)
     RouteResult {
@@ -2815,7 +3029,7 @@ fn read_http_request_strict(client: std.os.Fd) -> ReadOutcome needs { std.sys.Ne
     .Ok(final_s)
 }
 
-pub fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+pub fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random } {
     let addr = std.sys.SocketAddr.V4 {
         ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]),
         port: port,
@@ -2827,6 +3041,7 @@ pub fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs {
         }
     }
     let token = std.sys.Env.var("AUTOSKILL_HOST_TOKEN") ?? ""
+    let secret_key = std.sys.Env.var("AUTOSKILL_SECRET_KEY") ?? ""
     let ui_dir = std.sys.Env.var("AUTOSKILL_UI_DIR") ?? "../skills/autoskill/app/ui"
     let sqlite_bridge = ""
     let state = load_state_bsqlite(data_dir)
@@ -2893,7 +3108,11 @@ pub fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs {
                             }
                         }
                     } else {
-                        let res = route_request_with_state(req, state, token)
+                        let nonce_vec: Vec<u8> = []
+                        if (secret_key != "" && (req.method == "POST" || req.method == "PUT") && req.path.starts_with("/api/secrets")) {
+                            nonce_vec = std.sys.Random.bytes(12) catch { _ => [] }
+                        }
+                        let res = route_request_with_context(req, state, token, secret_key, nonce_vec.view_of())
                         if (res.dirty) {
                             if (save_state_with_bridge(data_dir, sqlite_bridge, clone_state(res.state))) {
                                 state = res.state
@@ -3198,4 +3417,30 @@ test "R46 persists settings, secrets metadata CRUD without plaintext values, and
     assert lc_nf.response.starts_with("HTTP/1.1 422 Unprocessable Entity")
     let lc4 = route_request_with_state(parse_http_request("POST /api/projects/p_lc/lifecycle/transition HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"to\":\"Ready\",\"design_version\":1,\"design_hash\":\"sha256:abc\",\"frozen_cases_total\":2}"), lc3.state, "")
     assert lc4.response.starts_with("HTTP/1.1 200 OK") && lc4.response.contains("\"phase\":\"Ready\"") && lc4.response.contains("\"design_version\":1")
+}
+
+test "R48 integrates std.crypto AES-256-GCM sealing, config dotenv import, and toml export/import" {
+    let nonce: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    let (nh, ch) = seal_secret_value("master-key-demo", "API_KEY", "s3cr3t-value", nonce) catch { _ => ("", "") }
+    assert nh != "" && ch != ""
+    assert open_secret_value("master-key-demo", "API_KEY", nh, ch) == "s3cr3t-value"
+    // Wrong key or wrong AAD must fail closed.
+    assert open_secret_value("wrong-key", "API_KEY", nh, ch) == ""
+    assert open_secret_value("master-key-demo", "OTHER_KEY", nh, ch) == ""
+
+    let st = empty_state()
+    let t0 = route_request_with_state(parse_http_request("GET /api/settings/toml HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), st, "")
+    assert t0.response.starts_with("HTTP/1.1 200 OK") && t0.response.contains("theme = \"system\"")
+
+    let env_imp = route_request_with_state(
+        parse_http_request("POST /api/settings/import-config HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"format\":\"dotenv\",\"content\":\"THEME=dark\\nBROWSER=webkit\\nDEFAULT_TIMEOUT_MS=12000\"}"),
+        st, ""
+    )
+    assert env_imp.response.starts_with("HTTP/1.1 200 OK") && env_imp.dirty && env_imp.response.contains("\"theme\":\"dark\"") && env_imp.response.contains("\"browser\":\"webkit\"")
+
+    let toml_imp = route_request_with_state(
+        parse_http_request("POST /api/settings/import-config HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"format\":\"toml\",\"content\":\"theme = \\\"light\\\"\\nbrowser = \\\"firefox\\\"\\ndefault_timeout_ms = 9000\"}"),
+        env_imp.state, ""
+    )
+    assert toml_imp.response.starts_with("HTTP/1.1 200 OK") && toml_imp.dirty && toml_imp.response.contains("\"theme\":\"light\"")
 }
