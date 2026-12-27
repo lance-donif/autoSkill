@@ -1,0 +1,405 @@
+namespace autoskill_server
+
+// R73 Track 4: testing/effective-test-gate.mts (5 ASCII assertion guards)
+// + testing/execution-policy.mts (classify_action + evaluate_execution_policy)
+// - POST /api/testing/effective-gate/check
+// - POST /api/testing/execution-policy/evaluate
+
+@derive(std.Json)
+pub struct GateActionInput {
+    pub action: str = ""
+    pub selector: str = ""
+    pub target: str = ""
+    pub value: str = ""
+}
+
+@derive(std.Json)
+pub struct GateAssertionInput {
+    pub assertion: str = ""
+    pub expected: str = ""
+    pub attribute: str = ""
+    pub selector: str = ""
+    pub target: str = ""
+}
+
+@derive(std.Json)
+pub struct EffectiveGateReq {
+    pub case_id: str = ""
+    pub start_url: str = ""
+    pub has_mid_case_navigation: bool = false
+    pub interaction_profile: str = ""
+    pub has_non_display_controls: bool = false
+    pub raw_actions: Vec<GateActionInput> = []
+    pub interactive_actions: Vec<GateActionInput> = []
+    pub all_assertions: Vec<GateAssertionInput> = []
+}
+
+@derive(std.Json)
+pub struct EffectiveGateResult {
+    pub ok: bool
+    pub code: str
+}
+
+fn is_field_write_op(op: str) -> bool {
+    op == "fill" || op == "type" || op == "select" || op == "check" || op == "uncheck" || op == "upload"
+}
+
+fn is_trigger_op(op: str) -> bool {
+    op == "click" || op == "dblclick" || op == "press" || op == "drag" || op == "dialog"
+}
+
+fn is_mutating_op(op: str) -> bool {
+    is_field_write_op(op.clone()) || is_trigger_op(op)
+}
+
+fn is_nav_only_op(op: str) -> bool {
+    op == "reload" || op == "goto" || op == "open"
+}
+
+fn is_style_only_kind(k: str) -> bool {
+    k == "style" || k == "css" || k == "color" || k == "class" || k == "visible"
+        || k == "hidden" || k == "font" || k == "width" || k == "height" || k == "opacity"
+}
+
+fn is_style_attr_name(attr: str) -> bool {
+    let lo = utf8_ascii_lower(attr.trim())
+    lo == "style" || lo == "class" || lo == "color" || lo == "background" || lo == "background-color"
+        || lo == "font" || lo.starts_with("font-") || lo == "width" || lo == "height"
+        || lo == "opacity" || lo == "display" || lo == "visibility"
+}
+
+fn extract_path_and_search(raw_url: str) -> str {
+    let lo = utf8_ascii_lower(raw_url.trim())
+    if (lo.starts_with("http://") || lo.starts_with("https://")) {
+        let off: u64 = if (lo.starts_with("http://")) { 7 } else { 8 }
+        let rest = lo[off..lo.len()].clone()
+        let slash = rest.find("/") ?? rest.len()
+        if (slash < rest.len()) {
+            let p = rest[slash..rest.len()].clone()
+            let hash = p.find("#") ?? p.len()
+            return p[0..hash].clone()
+        }
+        return "/"
+    }
+    lo
+}
+
+fn is_start_url_echo(a: GateAssertionInput, start_url: str) -> bool {
+    let k = utf8_ascii_lower(a.assertion.trim())
+    if (k != "url_contains" && k != "url_equals") { return false }
+    let exp = utf8_ascii_lower(a.expected.trim())
+    if (exp == "") { return true }
+    let sl = utf8_ascii_lower(start_url.trim())
+    if (sl == "") { return false }
+    if (sl.contains(exp.clone())) { return true }
+    let sp = extract_path_and_search(sl)
+    let ep = extract_path_and_search(exp)
+    sp != "" && ep != "" && sp.contains(ep)
+}
+
+fn is_self_echo(a: GateAssertionInput, actions: Vec<GateActionInput>) -> bool {
+    let k = utf8_ascii_lower(a.assertion.trim())
+    if (k != "value" && k != "checked") { return false }
+    let asel = utf8_ascii_lower(a.selector.trim())
+    let atgt = utf8_ascii_lower(a.target.trim())
+    if (asel == "" && atgt == "") { return false }
+    let exp = utf8_ascii_lower(a.expected.trim())
+    let i: u64 = 0
+    while (i < actions.len()) {
+        let op = utf8_ascii_lower(actions[i].action.trim())
+        if (is_field_write_op(op.clone())) {
+            let wsel = utf8_ascii_lower(actions[i].selector.trim())
+            let wtgt = utf8_ascii_lower(actions[i].target.trim())
+            let overlap = (asel != "" && asel == wsel) || (atgt != "" && atgt == wtgt)
+            if (overlap) {
+                if (k == "value" && utf8_ascii_lower(actions[i].value.trim()) == exp) {
+                    return true
+                }
+                if (k == "checked") {
+                    if (op == "check" && (exp == "true" || exp == "checked")) { return true }
+                    if (op == "uncheck" && (exp == "false" || exp == "unchecked")) { return true }
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn evaluate_effective_test_gate(req: EffectiveGateReq) -> EffectiveGateResult {
+    // 1. START_URL_ECHO_ASSERTION
+    if (req.start_url.trim() != "" && req.all_assertions.len() > 0) {
+        let all_echo = true
+        let i: u64 = 0
+        while (i < req.all_assertions.len()) {
+            if (!is_start_url_echo(req.all_assertions[i], req.start_url.clone())) {
+                all_echo = false
+                break
+            }
+            i += 1
+        }
+        if (all_echo) {
+            return EffectiveGateResult { ok: false, code: "START_URL_ECHO_ASSERTION" }
+        }
+    }
+
+    // 2. SELF_ECHO_ASSERTION
+    if (!req.has_mid_case_navigation && req.all_assertions.len() > 0) {
+        let has_write = false
+        let wi: u64 = 0
+        while (wi < req.interactive_actions.len()) {
+            if (is_field_write_op(utf8_ascii_lower(req.interactive_actions[wi].action.trim()))) {
+                has_write = true
+                break
+            }
+            wi += 1
+        }
+        if (has_write) {
+            let any_self = false
+            let all_self_or_url = true
+            let ai: u64 = 0
+            while (ai < req.all_assertions.len()) {
+                let se = is_self_echo(req.all_assertions[ai], req.interactive_actions)
+                if (se) { any_self = true }
+                if (!se && !is_start_url_echo(req.all_assertions[ai], req.start_url.clone())) {
+                    all_self_or_url = false
+                    break
+                }
+                ai += 1
+            }
+            if (any_self && all_self_or_url) {
+                return EffectiveGateResult { ok: false, code: "SELF_ECHO_ASSERTION" }
+            }
+        }
+    }
+
+    let has_mut = false
+    let mi: u64 = 0
+    while (mi < req.interactive_actions.len()) {
+        if (is_mutating_op(utf8_ascii_lower(req.interactive_actions[mi].action.trim()))) {
+            has_mut = true
+            break
+        }
+        mi += 1
+    }
+
+    // 3. COUNT_ONLY_ASSERTION
+    if (has_mut && req.all_assertions.len() > 0) {
+        let all_cnt = true
+        let ci: u64 = 0
+        while (ci < req.all_assertions.len()) {
+            let k = utf8_ascii_lower(req.all_assertions[ci].assertion.trim())
+            if (k != "count" && k != "min_count") { all_cnt = false; break }
+            ci += 1
+        }
+        if (all_cnt) {
+            return EffectiveGateResult { ok: false, code: "COUNT_ONLY_ASSERTION" }
+        }
+    }
+
+    // 4. STYLE_ONLY_ASSERTION
+    if (has_mut && req.all_assertions.len() > 0) {
+        let all_style = true
+        let si: u64 = 0
+        while (si < req.all_assertions.len()) {
+            let k = utf8_ascii_lower(req.all_assertions[si].assertion.trim())
+            let is_st = is_style_only_kind(k.clone()) || (k == "attribute" && is_style_attr_name(req.all_assertions[si].attribute.clone()))
+            if (!is_st) { all_style = false; break }
+            si += 1
+        }
+        if (all_style) {
+            return EffectiveGateResult { ok: false, code: "STYLE_ONLY_ASSERTION" }
+        }
+    }
+
+    // 5. RELOAD_ONLY_PROBE
+    let prof = utf8_ascii_lower(req.interaction_profile.trim())
+    let is_interactive_prof = prof == "form_workflow" || prof == "stateful_widget"
+    if (!req.has_mid_case_navigation && req.interactive_actions.len() == 0 && is_interactive_prof && req.has_non_display_controls && req.raw_actions.len() > 0) {
+        let nav_count: u64 = 0
+        let all_nav = true
+        let has_reload = false
+        let ri: u64 = 0
+        while (ri < req.raw_actions.len()) {
+            let op = utf8_ascii_lower(req.raw_actions[ri].action.trim())
+            if (op != "") {
+                nav_count += 1
+                if (!is_nav_only_op(op.clone())) { all_nav = false; break }
+                if (op == "reload") { has_reload = true }
+            }
+            ri += 1
+        }
+        if (all_nav && nav_count > 0 && (has_reload || nav_count > 1)) {
+            return EffectiveGateResult { ok: false, code: "RELOAD_ONLY_PROBE" }
+        }
+    }
+
+    EffectiveGateResult { ok: true, code: "" }
+}
+
+// --- testing/execution-policy.mts ---
+
+@derive(std.Json)
+pub struct ExecPolicyReq {
+    pub phase: str = ""
+    pub action: str = ""
+    pub mode: str = ""
+    pub is_login: bool = false
+    pub case_id: str = ""
+    pub design_id: str = ""
+    pub scenario_id: str = ""
+    pub design_hash: str = ""
+    pub frozen_design_hash: str = ""
+    pub design_version: str = ""
+    pub frozen_design_version: str = ""
+    pub create_design_on_stop: bool = false
+}
+
+@derive(std.Json)
+pub struct ExecPolicyResult {
+    pub allowed: bool
+    pub mode: str
+    pub code: str
+}
+
+fn is_post_hoc_action(a: str) -> bool {
+    a == "post_hoc_design" || a == "create_design_at_stop" || a == "backfill_design_on_stop"
+}
+
+fn is_exploration_action(a: str) -> bool {
+    a == "open" || a == "navigate" || a == "goto" || a == "reload" || a == "back" || a == "forward"
+        || a == "login" || a == "inspect" || a == "inspect_menu" || a == "inspect_menus"
+        || a == "inspect_tab" || a == "inspect_tabs" || a == "inspect_dialog" || a == "inspect_dialogs"
+        || a == "snapshot" || a == "discover" || a == "diag" || a == "describe" || a == "links"
+        || a == "probe" || a == "screenshot" || a == "scroll" || a == "scrollintoview" || a == "hover"
+        || a == "wait" || a == "get" || a == "is" || a == "tab" || a == "frame" || a == "shadow"
+        || a == "context" || a == "status" || a == "read"
+}
+
+fn is_exploration_allowed_phase(p: str) -> bool {
+    p == "INITIALIZED" || p == "DISCOVERING" || p == "DESIGNING" || p == "REVIEWING"
+        || p == "READY" || p == "EXECUTING" || p == "VERIFYING" || p == "AUDITING"
+}
+
+pub fn evaluate_execution_policy(req: ExecPolicyReq) -> ExecPolicyResult {
+    let act = utf8_ascii_lower(req.action.trim())
+    let mode = utf8_ascii_lower(req.mode.trim())
+    let phase = ascii_upper_method(req.phase.trim())
+
+    if (req.create_design_on_stop || is_post_hoc_action(act.clone())) {
+        return ExecPolicyResult { allowed: false, mode: "execute", code: "POST_HOC_DESIGN_FORBIDDEN" }
+    }
+    let eff_mode = if (req.is_login) {
+        "explore"
+    } else if (mode == "execute") {
+        "execute"
+    } else if (is_exploration_action(act)) {
+        "explore"
+    } else {
+        "execute"
+    }
+
+    if (eff_mode == "explore") {
+        if (!is_exploration_allowed_phase(phase)) {
+            return ExecPolicyResult { allowed: false, mode: "explore", code: "EXPLORATION_PHASE_CLOSED" }
+        }
+        return ExecPolicyResult { allowed: true, mode: "explore", code: "ALLOWED" }
+    }
+
+    if (phase != "READY" && phase != "EXECUTING") {
+        return ExecPolicyResult { allowed: false, mode: "execute", code: "PHASE_NOT_EXECUTABLE" }
+    }
+    if (req.case_id.trim() == "" && req.design_id.trim() == "" && req.scenario_id.trim() == "") {
+        return ExecPolicyResult { allowed: false, mode: "execute", code: "MISSING_DESIGN_BINDING" }
+    }
+    let dh = req.design_hash.trim()
+    let fdh = req.frozen_design_hash.trim()
+    if (dh == "" && fdh == "") {
+        return ExecPolicyResult { allowed: false, mode: "execute", code: "MISSING_FROZEN_DESIGN_HASH" }
+    }
+    if (dh != "" && fdh != "" && dh != fdh) {
+        return ExecPolicyResult { allowed: false, mode: "execute", code: "DESIGN_HASH_MISMATCH" }
+    }
+    let dv = req.design_version.trim()
+    let fdv = req.frozen_design_version.trim()
+    if (dv != "" && fdv != "" && dv != fdv) {
+        return ExecPolicyResult { allowed: false, mode: "execute", code: "DESIGN_VERSION_MISMATCH" }
+    }
+    ExecPolicyResult { allowed: true, mode: "execute", code: "ALLOWED" }
+}
+
+pub fn route_testing_effective_gate(state: PersistedState, body: str) -> RouteResult {
+    let parsed = std.json.decode<EffectiveGateReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"), state: clone_state(state), dirty: false }
+        }
+    }
+    let res = evaluate_effective_test_gate(parsed)
+    let out = "{\"ok\":${res.ok},\"code\":\"${res.code}\",\"backend\":\"blood\"}"
+    RouteResult { response: http_json_response(200, "OK", out), state: clone_state(state), dirty: false }
+}
+
+pub fn route_testing_execution_policy(state: PersistedState, body: str) -> RouteResult {
+    let parsed = std.json.decode<ExecPolicyReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"), state: clone_state(state), dirty: false }
+        }
+    }
+    let res = evaluate_execution_policy(parsed)
+    let out = "{\"allowed\":${res.allowed},\"mode\":\"${res.mode}\",\"code\":\"${res.code}\",\"backend\":\"blood\"}"
+    RouteResult { response: http_json_response(200, "OK", out), state: clone_state(state), dirty: false }
+}
+
+test "R73 testing effective_test_gate 5 guards" {
+    let g1 = evaluate_effective_test_gate(EffectiveGateReq {
+        start_url: "https://app.test/orders?tab=open",
+        all_assertions: [GateAssertionInput { assertion: "url_contains", expected: "/orders" }],
+    })
+    assert !g1.ok && g1.code == "START_URL_ECHO_ASSERTION"
+
+    let g2 = evaluate_effective_test_gate(EffectiveGateReq {
+        start_url: "https://app.test/form",
+        interactive_actions: [GateActionInput { action: "fill", selector: "#name", value: "Alice" }],
+        all_assertions: [
+            GateAssertionInput { assertion: "value", selector: "#name", expected: "Alice" },
+            GateAssertionInput { assertion: "url_contains", expected: "/form" },
+        ],
+    })
+    assert !g2.ok && g2.code == "SELF_ECHO_ASSERTION"
+
+    let g3 = evaluate_effective_test_gate(EffectiveGateReq {
+        interactive_actions: [GateActionInput { action: "click" }],
+        all_assertions: [GateAssertionInput { assertion: "count", expected: "3" }],
+    })
+    assert !g3.ok && g3.code == "COUNT_ONLY_ASSERTION"
+
+    let g4 = evaluate_effective_test_gate(EffectiveGateReq {
+        interactive_actions: [GateActionInput { action: "fill" }],
+        all_assertions: [GateAssertionInput { assertion: "attribute", attribute: "background-color" }],
+    })
+    assert !g4.ok && g4.code == "STYLE_ONLY_ASSERTION"
+
+    let g5 = evaluate_effective_test_gate(EffectiveGateReq {
+        interaction_profile: "form_workflow",
+        has_non_display_controls: true,
+        raw_actions: [GateActionInput { action: "reload" }],
+    })
+    assert !g5.ok && g5.code == "RELOAD_ONLY_PROBE"
+}
+
+test "R73 testing execution_policy 5 vectors" {
+    let p1 = evaluate_execution_policy(ExecPolicyReq { phase: "READY", action: "click", case_id: "TC-1", design_hash: "h1", frozen_design_hash: "h1", design_version: "1", frozen_design_version: "1" })
+    assert p1.allowed && p1.code == "ALLOWED"
+
+    let p2 = evaluate_execution_policy(ExecPolicyReq { phase: "DESIGNING", action: "click", case_id: "TC-1", design_hash: "h1", frozen_design_hash: "h1" })
+    assert !p2.allowed && p2.code == "PHASE_NOT_EXECUTABLE"
+
+    let p3 = evaluate_execution_policy(ExecPolicyReq { phase: "COMPLETED", action: "snapshot" })
+    assert !p3.allowed && p3.code == "EXPLORATION_PHASE_CLOSED"
+
+    let p4 = evaluate_execution_policy(ExecPolicyReq { phase: "EXECUTING", action: "fill", case_id: "TC-1", design_hash: "h1", frozen_design_hash: "h2" })
+    assert !p4.allowed && p4.code == "DESIGN_HASH_MISMATCH"
+
+    let p5 = evaluate_execution_policy(ExecPolicyReq { phase: "READY", action: "post_hoc_design", is_login: true })
+    assert !p5.allowed && p5.code == "POST_HOC_DESIGN_FORBIDDEN"
+}

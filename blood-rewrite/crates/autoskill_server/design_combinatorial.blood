@@ -732,6 +732,52 @@ pub fn route_design_state_transition(state: PersistedState, body: str) -> RouteR
     }
 }
 
+pub fn cli_pairwise_json(body: str) -> (u64, str) {
+    let parsed = std.json.decode<PairwiseReq>(body) catch {
+        std.json.Bad { .. } => return (2, "{\"error\":\"invalid_json\"}")
+    }
+    let res = generate_pairwise_combinations(parsed)
+    let combos = "["
+    let r: u64 = 0
+    while (r < res.rows.len()) {
+        if (r > 0) { combos.push(",") }
+        combos.push("{")
+        let c: u64 = 0
+        while (c < res.param_names.len()) {
+            if (c > 0) { combos.push(",") }
+            let k = json_escape(res.param_names[c].clone())
+            let v = json_escape(res.rows[r][c].clone())
+            combos.push("\"$k\":\"$v\"")
+            c += 1
+        }
+        combos.push("}")
+        r += 1
+    }
+    combos.push("]")
+    (0, "{\"ok\":${res.ok},\"covered_pairs\":${res.covered_pairs},\"total_pairs\":${res.total_pairs},\"count\":${res.rows.len()},\"combinations\":$combos,\"backend\":\"blood\"}")
+}
+
+pub fn cli_state_transition_json(body: str) -> (u64, str) {
+    let parsed = std.json.decode<StateTransitionReq>(body) catch {
+        std.json.Bad { .. } => return (2, "{\"error\":\"invalid_json\"}")
+    }
+    let res = generate_state_transition_scenarios(parsed)
+    let arr = "["
+    let i: u64 = 0
+    while (i < res.scenarios.len()) {
+        if (i > 0) { arr.push(",") }
+        let s = res.scenarios[i]
+        let sid = json_escape(s.scenario_id.clone())
+        let sf = json_escape(s.from.clone())
+        let sev = json_escape(s.event.clone())
+        let sto = json_escape(s.to.clone())
+        arr.push("{\"scenario_id\":\"$sid\",\"kind\":\"${s.kind}\",\"from\":\"$sf\",\"event\":\"$sev\",\"to\":\"$sto\",\"expect_outcome\":\"${s.expect_outcome}\",\"priority\":\"${s.priority}\",\"precondition_len\":${s.precondition_len}}")
+        i += 1
+    }
+    arr.push("]")
+    (0, "{\"coverage\":{\"total_states\":${res.total_states},\"reachable_states\":${res.reachable_states},\"valid_transitions\":${res.valid_transitions},\"invalid_transitions\":${res.invalid_transitions},\"repeat_transitions\":${res.repeat_transitions}},\"scenarios\":$arr,\"backend\":\"blood\"}")
+}
+
 test "R72 design pairwise 3x2x2 and 1-param exclude" {
     let r1 = generate_pairwise_combinations(PairwiseReq {
         feature_id: "checkout",

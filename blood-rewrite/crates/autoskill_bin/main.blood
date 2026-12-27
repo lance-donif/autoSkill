@@ -64,7 +64,7 @@ fn parse_phase(raw: str) -> Option<autoskill_lifecycle.Phase> {
 }
 
 pub fn help_text() -> str {
-    "autoskill-blood commands: version | serve [port] [max_reqs] [data_dir] | context <project_id> [data_dir] | run-pw <cmd> [args...] | doctor | scrub | validate | lock-key | xlsx-cell | evidence | grade | gate | emit-mjs | emit-e2e-py | preserve-reason | ipc-encode | dom-classify | gateway-check | secret-check | sec-audit | lifecycle-check <from> <to> | normalize-route <url> | prioritize <json> | case-graph <json> | redact <json> | infer-schema <json> | unwrap-constraints <json> [input_type] | boundary <json> | risk-profile <json> | execution-order <json> | help\n"
+    "autoskill-blood commands: version | serve [port] [max_reqs] [data_dir] | context <project_id> [data_dir] | run-pw <cmd> [args...] | doctor | scrub | validate | lock-key | xlsx-cell | evidence | grade | gate | emit-mjs | emit-e2e-py | preserve-reason | ipc-encode | dom-classify | gateway-check | secret-check | sec-audit | lifecycle-check <from> <to> | normalize-route <url> | prioritize <json> | case-graph <json> | redact <json> | infer-schema <json> | unwrap-constraints <json> [input_type] | boundary <json> | risk-profile <json> | execution-order <json> | pairwise <json> | state-transition <json> | coverage-gate <json> | help\n"
 }
 
 fn grade_name(g: autoskill_stability.StabilityGrade) -> str {
@@ -467,6 +467,33 @@ pub fn main() -> u8 {
                 return 2
             }
             let (code, out_json) = autoskill_server.cli_execution_order_json(args[1].clone())
+            std.sys.Stdio.write_out("$out_json\n") catch { std.sys.IoError { .. } => return 1 }
+            return code.to_u8()
+        }
+        if (verb == "pairwise") {
+            if (args.len() < 2) {
+                std.sys.Stdio.write_out("usage: autoskill-blood pairwise <json>\n") catch { std.sys.IoError { .. } => return 1 }
+                return 2
+            }
+            let (code, out_json) = autoskill_server.cli_pairwise_json(args[1].clone())
+            std.sys.Stdio.write_out("$out_json\n") catch { std.sys.IoError { .. } => return 1 }
+            return code.to_u8()
+        }
+        if (verb == "state-transition") {
+            if (args.len() < 2) {
+                std.sys.Stdio.write_out("usage: autoskill-blood state-transition <json>\n") catch { std.sys.IoError { .. } => return 1 }
+                return 2
+            }
+            let (code, out_json) = autoskill_server.cli_state_transition_json(args[1].clone())
+            std.sys.Stdio.write_out("$out_json\n") catch { std.sys.IoError { .. } => return 1 }
+            return code.to_u8()
+        }
+        if (verb == "coverage-gate") {
+            if (args.len() < 2) {
+                std.sys.Stdio.write_out("usage: autoskill-blood coverage-gate <json>\n") catch { std.sys.IoError { .. } => return 1 }
+                return 2
+            }
+            let (code, out_json) = autoskill_server.cli_coverage_gate_json(args[1].clone())
             std.sys.Stdio.write_out("$out_json\n") catch { std.sys.IoError { .. } => return 1 }
             return code.to_u8()
         }

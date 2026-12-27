@@ -1,0 +1,608 @@
+namespace autoskill_server
+
+// R73 Track 3: design/equivalence.mts + inventory/diff.mts
+// - compute_numeric_midpoint + generate_equivalence_scenarios -> POST /api/design/equivalence
+// - diff_inventory_snapshots -> POST /api/inventory/diff
+
+@derive(std.Json)
+pub struct EquivalenceControlReq {
+    pub feature_id: str = "CONTROL"
+    pub field: str = "value"
+    pub kind: str = ""
+    pub input_type: str = ""
+    pub role: str = ""
+    pub constraint_source: str = "dom"
+    pub required: bool = false
+    pub has_min: bool = false
+    pub min_num: i64 = 0
+    pub has_max: bool = false
+    pub max_num: i64 = 0
+    pub has_pattern: bool = false
+    pub valid_sample: str = ""
+    pub min_date: str = ""
+    pub max_date: str = ""
+    pub options: Vec<str> = []
+    pub accept: str = ""
+    pub sort_field: str = ""
+    pub allowed_roles: Vec<str> = []
+    pub readonly_roles: Vec<str> = []
+    pub denied_roles: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct EqScenarioOut {
+    pub scenario_id: str
+    pub method: str
+    pub suffix: str
+    pub value_json: str
+    pub expect_outcome: str
+    pub priority: str
+    pub constraint_source: str
+}
+
+@derive(std.Json)
+pub struct EquivalenceResult {
+    pub kind: str
+    pub scenarios: Vec<EqScenarioOut> = []
+    pub notes: Vec<UnknownBoundNote> = []
+}
+
+pub fn compute_numeric_midpoint_int(has_min: bool, min_v: i64, has_max: bool, max_v: i64) -> i64 {
+    if (has_min && has_max) {
+        let sum = min_v + max_v
+        // Half toward +infinity: floor((sum + 1) / 2)
+        let mid = if (sum >= 0) { (sum + 1) / 2 } else { sum / 2 }
+        if (mid >= min_v && mid <= max_v) { mid } else { min_v }
+    } else if (has_min) {
+        min_v + 10
+    } else if (has_max) {
+        max_v - 10
+    } else {
+        10
+    }
+}
+
+fn make_eq_sc(fid: str, method: str, suffix: str, val_json: str, outcome: str, src: str) -> EqScenarioOut {
+    let tag = if (method == "decision_table") { "DECISION_TABLE" } else { "EQUIVALENCE" }
+    EqScenarioOut {
+        scenario_id: "${fid}.${tag}.${suffix}",
+        method: method.clone(),
+        suffix: suffix.clone(),
+        value_json: val_json.clone(),
+        expect_outcome: outcome.clone(),
+        priority: "P1",
+        constraint_source: src.clone(),
+    }
+}
+
+fn detect_eq_kind(req: EquivalenceControlReq) -> str {
+    let k = utf8_ascii_lower(req.kind.trim())
+    if (k != "") { return k }
+    if (req.allowed_roles.len() > 0 || req.readonly_roles.len() > 0 || req.denied_roles.len() > 0) {
+        return "permission"
+    }
+    let it = utf8_ascii_lower(req.input_type.trim())
+    if (it == "integer" || it == "number" || it == "decimal" || it == "float" || it == "quantity") { return "number" }
+    if (it == "date" || it == "datetime-local" || it == "datetime") { return "date" }
+    if (it == "file") { return "file" }
+    if (it == "checkbox" || it == "switch") { return "switch" }
+    if (it == "search") { return "search" }
+    if (req.options.len() > 0 || utf8_ascii_lower(req.role.trim()) == "combobox") { return "enum" }
+    "textbox"
+}
+
+pub fn generate_equivalence_scenarios(req: EquivalenceControlReq) -> EquivalenceResult {
+    let kind = detect_eq_kind(req)
+    let fid = normalize_feature_id(req.feature_id.clone())
+    let field = if (req.field.trim() == "") { "value" } else { req.field.trim() }
+    let src = if (req.constraint_source.trim() == "") { "dom" } else { req.constraint_source.trim() }
+    let out: Vec<EqScenarioOut> = []
+    let notes: Vec<UnknownBoundNote> = []
+
+    if (kind == "number") {
+        let mid = compute_numeric_midpoint_int(req.has_min, req.min_num, req.has_max, req.max_num)
+        out.push(make_eq_sc(fid.clone(), "equivalence", "VALID_MID", "$mid", "accept", src.clone()))
+        let it = utf8_ascii_lower(req.input_type.trim())
+        if (it != "decimal" && it != "float") {
+            out.push(make_eq_sc(fid.clone(), "equivalence", "INVALID_DECIMAL", "1.5", "reject", src.clone()))
+        }
+        out.push(make_eq_sc(fid.clone(), "equivalence", "INVALID_NON_NUMERIC", "\"abc\"", "reject", src.clone()))
+        if (req.required) {
+            out.push(make_eq_sc(fid.clone(), "equivalence", "REQUIRED_EMPTY", "\"\"", "reject", src.clone()))
+            out.push(make_eq_sc(fid.clone(), "equivalence", "REQUIRED_WHITESPACE", "\"   \"", "reject", src.clone()))
+        } else {
+            out.push(make_eq_sc(fid.clone(), "equivalence", "OPTIONAL_EMPTY", "\"\"", "accept", src.clone()))
+        }
+    } else if (kind == "textbox") {
+        let it = utf8_ascii_lower(req.input_type.trim())
+        let strict = false
+        if (it == "email") {
+            strict = true
+            out.push(make_eq_sc(fid.clone(), "equivalence", "VALID_EMAIL", "\"mock-user@autoskill.test\"", "accept", src.clone()))
+            out.push(make_eq_sc(fid.clone(), "equivalence", "INVALID_EMAIL_FORMAT", "\"invalid-email-format\"", "reject", src.clone()))
+            out.push(make_eq_sc(fid.clone(), "equivalence", "INVALID_EMAIL_DOMAIN", "\"mock-user@\"", "reject", src.clone()))
+        } else if (it == "url") {
+            strict = true
+            out.push(make_eq_sc(fid.clone(), "equivalence", "VALID_URL", "\"https://app.autoskill.test/resource\"", "accept", src.clone()))
+            out.push(make_eq_sc(fid.clone(), "equivalence", "INVALID_URL_FORMAT", "\"not-a-valid-url\"", "reject", src.clone()))
+            out.push(make_eq_sc(fid.clone(), "equivalence", "INVALID_URL_SCHEME", "\"javascript:alert(1)\"", "reject", src.clone()))
+        } else if (it == "tel") {
+            strict = true
+            out.push(make_eq_sc(fid.clone(), "equivalence", "VALID_TEL", "\"13800138000\"", "accept", src.clone()))
+            out.push(make_eq_sc(fid.clone(), "equivalence", "INVALID_TEL_FORMAT", "\"tel-abc-invalid\"", "reject", src.clone()))
+        } else {
+            let samp = if (req.valid_sample.trim() != "") { req.valid_sample.trim() } else { "valid_sample_text" }
+            let es = json_escape(samp)
+            out.push(make_eq_sc(fid.clone(), "equivalence", "VALID_TEXT", "\"$es\"", "accept", src.clone()))
+        }
+        if (req.has_pattern) {
+            out.push(make_eq_sc(fid.clone(), "equivalence", "INVALID_PATTERN", "\"!@#$$__INVALID_PATTERN__\"", "reject", src.clone()))
+        }
+        let empty_out = if (req.required) { "reject" } else { "accept" }
+        let empty_suf = if (req.required) { "REQUIRED_EMPTY" } else { "OPTIONAL_EMPTY" }
+        out.push(make_eq_sc(fid.clone(), "equivalence", empty_suf, "\"\"", empty_out, src.clone()))
+        let ws_out = if (req.required || strict) { "reject" } else { "accept" }
+        let ws_suf = if (req.required) { "REQUIRED_WHITESPACE" } else { "WHITESPACE_ONLY" }
+        out.push(make_eq_sc(fid.clone(), "equivalence", ws_suf, "\"   \"", ws_out, src.clone()))
+    } else if (kind == "date") {
+        let rep = if (req.min_date.trim() != "") { req.min_date.trim() }
+            else if (req.max_date.trim() != "") { req.max_date.trim() }
+            else { "2026-06-15" }
+        let er = json_escape(rep)
+        out.push(make_eq_sc(fid.clone(), "equivalence", "VALID_DATE", "\"$er\"", "accept", src.clone()))
+        out.push(make_eq_sc(fid.clone(), "equivalence", "INVALID_DATE_FORMAT", "\"2026-13-45\"", "reject", src.clone()))
+        let esuf = if (req.required) { "REQUIRED_EMPTY" } else { "OPTIONAL_EMPTY" }
+        let eout = if (req.required) { "reject" } else { "accept" }
+        out.push(make_eq_sc(fid.clone(), "equivalence", esuf, "\"\"", eout, src.clone()))
+    } else if (kind == "enum") {
+        if (req.options.len() == 0) {
+            notes.push(UnknownBoundNote { code: "unknown_bound", feature_id: fid.clone(), field: field.clone(), bound: "options", constraint_source: src.clone() })
+            if (utf8_ascii_lower(req.input_type.trim()) == "radio" || utf8_ascii_lower(req.role.trim()) == "radio") {
+                out.push(make_eq_sc(fid.clone(), "equivalence", "VALID_RADIO_CHECK", "true", "accept", src.clone()))
+            }
+        } else {
+            let i: u64 = 0
+            while (i < req.options.len()) {
+                let opt = req.options[i].trim()
+                let suf = if (i == 0 && req.options.len() == 1) { "VALID_OPTION" } else { "VALID_OPTION_${normalize_feature_id(opt.clone())}" }
+                let eo = json_escape(opt)
+                out.push(make_eq_sc(fid.clone(), "equivalence", suf, "\"$eo\"", "accept", src.clone()))
+                i += 1
+            }
+        }
+        out.push(make_eq_sc(fid.clone(), "equivalence", "INVALID_OPTION", "\"__INVALID_OPTION__\"", "reject", src.clone()))
+        if (req.required) {
+            out.push(make_eq_sc(fid.clone(), "equivalence", "REQUIRED_EMPTY", "\"\"", "reject", src.clone()))
+        } else {
+            out.push(make_eq_sc(fid.clone(), "equivalence", "ENUM_CLEAR_RESET", "\"\"", "accept", src.clone()))
+        }
+        out.push(make_eq_sc(fid.clone(), "equivalence", "DEFAULT_VALUE_CHECK", "{\"action\":\"verify_default\",\"expected_default\":null}", "accept", src.clone()))
+    } else if (kind == "switch") {
+        out.push(make_eq_sc(fid.clone(), "equivalence", "TOGGLE_ON", "true", "accept", src.clone()))
+        out.push(make_eq_sc(fid.clone(), "equivalence", "TOGGLE_OFF", "false", "accept", src.clone()))
+        out.push(make_eq_sc(fid.clone(), "equivalence", "TOGGLE_REPEAT_IDEMPOTENT", "{\"action\":\"repeat_toggle\",\"sequence\":[true,true]}", "accept", src.clone()))
+        out.push(make_eq_sc(fid.clone(), "equivalence", "TOGGLE_REFRESH_PERSISTED", "{\"action\":\"toggle_and_reload\",\"expect_persisted\":true,\"value\":true}", "accept", src.clone()))
+        if (req.required) {
+            out.push(make_eq_sc(fid.clone(), "equivalence", "REQUIRED_UNCHECKED", "false", "reject", src.clone()))
+        }
+    } else if (kind == "search") {
+        let hit = if (req.valid_sample.trim() != "") { req.valid_sample.trim() } else { "{{existing_keyword}}" }
+        let eh = json_escape(hit)
+        out.push(make_eq_sc(fid.clone(), "equivalence", "SEARCH_HIT", "\"$eh\"", "accept", src.clone()))
+        out.push(make_eq_sc(fid.clone(), "equivalence", "SEARCH_MISS_EMPTY", "\"__NO_MATCH_KEYWORD_9999__\"", "accept", src.clone()))
+        out.push(make_eq_sc(fid.clone(), "equivalence", "SEARCH_CLEAR_RESTORE", "\"\"", "accept", src.clone()))
+    } else if (kind == "sort") {
+        let sk = if (req.sort_field.trim() != "") { req.sort_field.trim() } else { field.clone() }
+        let esk = json_escape(sk)
+        out.push(make_eq_sc(fid.clone(), "equivalence", "SORT_ASC", "{\"field\":\"$esk\",\"order\":\"asc\"}", "accept", src.clone()))
+        out.push(make_eq_sc(fid.clone(), "equivalence", "SORT_DESC", "{\"field\":\"$esk\",\"order\":\"desc\"}", "accept", src.clone()))
+        out.push(make_eq_sc(fid.clone(), "equivalence", "SORT_TIE_STABILITY", "{\"field\":\"$esk\",\"stable\":true}", "accept", src.clone()))
+    } else if (kind == "file") {
+        let raw_acc = req.accept.trim()
+        if (raw_acc == "" || raw_acc == "*" || raw_acc == "*/*") {
+            notes.push(UnknownBoundNote { code: "unknown_bound", feature_id: fid.clone(), field: field.clone(), bound: "accept", constraint_source: src.clone() })
+            out.push(make_eq_sc(fid.clone(), "equivalence", "VALID_FILE_TYPE", "\"synthetic-sample.txt\"", "accept", src.clone()))
+        } else {
+            let ext = if (raw_acc.contains("pdf")) { ".pdf" } else if (raw_acc.contains("csv")) { ".csv" } else if (raw_acc.contains("jpg") || raw_acc.contains("jpeg")) { ".jpg" } else { ".png" }
+            out.push(make_eq_sc(fid.clone(), "equivalence", "VALID_FILE_TYPE", "\"sample${ext}\"", "accept", src.clone()))
+        }
+        let bad_ext = if (!raw_acc.contains(".exe")) { ".exe" } else if (!raw_acc.contains(".bat")) { ".bat" } else { ".unsupported" }
+        out.push(make_eq_sc(fid.clone(), "equivalence", "INVALID_FILE_TYPE", "\"blocked${bad_ext}\"", "reject", src.clone()))
+        out.push(make_eq_sc(fid.clone(), "equivalence", "FILE_REMOVE_SELECTED", "{\"action\":\"remove_file\"}", "accept", src.clone()))
+        if (req.required) {
+            out.push(make_eq_sc(fid.clone(), "equivalence", "REQUIRED_EMPTY", "\"\"", "reject", src.clone()))
+        }
+    } else if (kind == "permission") {
+        let all_roles: Vec<str> = []
+        let a: u64 = 0
+        while (a < req.allowed_roles.len()) {
+            let r = req.allowed_roles[a].trim()
+            if (r != "" && !vec_contains_str(all_roles, r.clone())) { all_roles.push(r) }
+            a += 1
+        }
+        let b: u64 = 0
+        while (b < req.readonly_roles.len()) {
+            let r = req.readonly_roles[b].trim()
+            if (r != "" && !vec_contains_str(all_roles, r.clone())) { all_roles.push(r) }
+            b += 1
+        }
+        let c: u64 = 0
+        while (c < req.denied_roles.len()) {
+            let r = req.denied_roles[c].trim()
+            if (r != "" && !vec_contains_str(all_roles, r.clone())) { all_roles.push(r) }
+            c += 1
+        }
+        if (all_roles.len() == 0) {
+            notes.push(UnknownBoundNote { code: "unknown_bound", feature_id: fid.clone(), field: field.clone(), bound: "permissions", constraint_source: src.clone() })
+        } else {
+            let sorted_roles = sort_str_vec(all_roles)
+            let has_reject = false
+            let ri: u64 = 0
+            while (ri < sorted_roles.len()) {
+                let role = sorted_roles[ri].clone()
+                let slug = normalize_feature_id(role.clone())
+                let er = json_escape(role.clone())
+                if (vec_contains_str(req.allowed_roles, role.clone())) {
+                    out.push(make_eq_sc(fid.clone(), "decision_table", "ROLE_${slug}_ALLOW_WRITE", "{\"operation\":\"write\",\"role\":\"$er\"}", "accept", src.clone()))
+                } else if (vec_contains_str(req.readonly_roles, role.clone())) {
+                    out.push(make_eq_sc(fid.clone(), "decision_table", "ROLE_${slug}_VISIBLE_READONLY", "{\"operation\":\"view\",\"role\":\"$er\"}", "accept", src.clone()))
+                    out.push(make_eq_sc(fid.clone(), "decision_table", "ROLE_${slug}_DENY_WRITE_403", "{\"operation\":\"write\",\"role\":\"$er\"}", "reject", src.clone()))
+                    has_reject = true
+                } else {
+                    out.push(make_eq_sc(fid.clone(), "decision_table", "ROLE_${slug}_FORBIDDEN_403", "{\"operation\":\"write\",\"role\":\"$er\"}", "reject", src.clone()))
+                    has_reject = true
+                }
+                ri += 1
+            }
+            if (!has_reject) {
+                out.push(make_eq_sc(fid.clone(), "decision_table", "UNAUTHORIZED_NON_MEMBER_403", "{\"operation\":\"write\",\"role_authorized\":false}", "reject", src.clone()))
+            }
+        }
+    } else if (kind == "pagination") {
+        out.push(make_eq_sc(fid.clone(), "equivalence", "PAGE_NAVIGATION_VALID", "{\"action\":\"goto_page\",\"page\":1}", "accept", src.clone()))
+    }
+
+    EquivalenceResult { kind: kind, scenarios: out, notes: notes }
+}
+
+// --- inventory/diff.mts ---
+
+@derive(std.Json)
+pub struct InvPageItem {
+    pub page_id: str
+    pub route_pattern: str = ""
+    pub title: str = ""
+    pub module: str = ""
+    pub state_hash: str = ""
+    pub status: str = ""
+}
+
+@derive(std.Json)
+pub struct InvFeatureItem {
+    pub feature_id: str
+    pub page_id: str = ""
+    pub name: str = ""
+    pub category: str = ""
+    pub status: str = ""
+    pub constraints_json: str = "{}"
+}
+
+@derive(std.Json)
+pub struct InvControlItem {
+    pub control_id: str
+    pub page_id: str = ""
+    pub feature_id: str = ""
+    pub field: str = ""
+    pub input_type: str = ""
+    pub control_kind: str = ""
+    pub selector: str = ""
+    pub constraints_json: str = "{}"
+}
+
+@derive(std.Json)
+pub struct InvSnapshotInput {
+    pub pages: Vec<InvPageItem> = []
+    pub features: Vec<InvFeatureItem> = []
+    pub controls: Vec<InvControlItem> = []
+}
+
+@derive(std.Json)
+pub struct InventoryDiffReq {
+    pub before: InvSnapshotInput = InvSnapshotInput {}
+    pub after: InvSnapshotInput = InvSnapshotInput {}
+}
+
+pub struct DigestDelta {
+    pub added: Vec<str>
+    pub modified: Vec<str>
+    pub removed: Vec<str>
+}
+
+pub struct InventoryDiffResult {
+    pub pages: DigestDelta
+    pub features: DigestDelta
+    pub controls: DigestDelta
+    pub removed_routes: Vec<str>
+    pub modified_routes: Vec<str>
+    pub has_changes: bool
+}
+
+fn short_sha16(raw: str) -> str {
+    let h = sha256_hex_str(raw)
+    if (h.len() >= 16) { h[0..16].clone() } else { h }
+}
+
+fn page_digest(p: InvPageItem) -> str {
+    let raw = "{\"module\":\"${json_escape(p.module.clone())}\",\"page_id\":\"${json_escape(p.page_id.clone())}\",\"route_pattern\":\"${json_escape(p.route_pattern.clone())}\",\"state_hash\":\"${json_escape(p.state_hash.clone())}\",\"status\":\"${json_escape(p.status.clone())}\",\"title\":\"${json_escape(p.title.clone())}\"}"
+    short_sha16(raw)
+}
+
+fn feature_digest(f: InvFeatureItem) -> str {
+    let c = unwrap_constraints_json(f.constraints_json.clone(), "")
+    let raw = "{\"category\":\"${json_escape(f.category.clone())}\",\"constraints\":$c,\"feature_id\":\"${json_escape(f.feature_id.clone())}\",\"name\":\"${json_escape(f.name.clone())}\",\"page_id\":\"${json_escape(f.page_id.clone())}\",\"status\":\"${json_escape(f.status.clone())}\"}"
+    short_sha16(raw)
+}
+
+fn control_digest(c: InvControlItem) -> str {
+    let uw = unwrap_constraints_json(c.constraints_json.clone(), c.input_type.clone())
+    let raw = "{\"constraints\":$uw,\"control_id\":\"${json_escape(c.control_id.clone())}\",\"control_kind\":\"${json_escape(c.control_kind.clone())}\",\"feature_id\":\"${json_escape(c.feature_id.clone())}\",\"field\":\"${json_escape(c.field.clone())}\",\"input_type\":\"${json_escape(c.input_type.clone())}\",\"page_id\":\"${json_escape(c.page_id.clone())}\",\"selector\":\"${json_escape(c.selector.clone())}\"}"
+    short_sha16(raw)
+}
+
+fn diff_kv_digests(b_ids: Vec<str>, b_digs: Vec<str>, a_ids: Vec<str>, a_digs: Vec<str>) -> DigestDelta {
+    let added: Vec<str> = []
+    let modified: Vec<str> = []
+    let removed: Vec<str> = []
+
+    let ai: u64 = 0
+    while (ai < a_ids.len()) {
+        let id = a_ids[ai].clone()
+        let found = false
+        let bi: u64 = 0
+        while (bi < b_ids.len()) {
+            if (b_ids[bi] == id) {
+                found = true
+                if (b_digs[bi] != a_digs[ai]) { modified.push(id.clone()) }
+                break
+            }
+            bi += 1
+        }
+        if (!found) { added.push(id) }
+        ai += 1
+    }
+    let bi2: u64 = 0
+    while (bi2 < b_ids.len()) {
+        let id = b_ids[bi2].clone()
+        if (!vec_contains_str(a_ids, id.clone())) {
+            removed.push(id)
+        }
+        bi2 += 1
+    }
+    DigestDelta {
+        added: sort_str_vec(added),
+        modified: sort_str_vec(modified),
+        removed: sort_str_vec(removed),
+    }
+}
+
+fn routes_for_pages(pages: Vec<InvPageItem>, ids: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < pages.len()) {
+        if (vec_contains_str(ids, pages[i].page_id.clone())) {
+            let rp = pages[i].route_pattern.trim()
+            if (rp != "" && !vec_contains_str(out, rp.clone())) {
+                out.push(rp)
+            }
+        }
+        i += 1
+    }
+    sort_str_vec(out)
+}
+
+pub fn diff_inventory_snapshots(req: InventoryDiffReq) -> InventoryDiffResult {
+    let bp_ids: Vec<str> = []
+    let bp_digs: Vec<str> = []
+    let i: u64 = 0
+    while (i < req.before.pages.len()) {
+        if (req.before.pages[i].page_id != "") {
+            bp_ids.push(req.before.pages[i].page_id.clone())
+            bp_digs.push(page_digest(req.before.pages[i]))
+        }
+        i += 1
+    }
+    let ap_ids: Vec<str> = []
+    let ap_digs: Vec<str> = []
+    let i2: u64 = 0
+    while (i2 < req.after.pages.len()) {
+        if (req.after.pages[i2].page_id != "") {
+            ap_ids.push(req.after.pages[i2].page_id.clone())
+            ap_digs.push(page_digest(req.after.pages[i2]))
+        }
+        i2 += 1
+    }
+    let p_delta = diff_kv_digests(bp_ids, bp_digs, ap_ids, ap_digs)
+
+    let bf_ids: Vec<str> = []
+    let bf_digs: Vec<str> = []
+    let f1: u64 = 0
+    while (f1 < req.before.features.len()) {
+        if (req.before.features[f1].feature_id != "") {
+            bf_ids.push(req.before.features[f1].feature_id.clone())
+            bf_digs.push(feature_digest(req.before.features[f1]))
+        }
+        f1 += 1
+    }
+    let af_ids: Vec<str> = []
+    let af_digs: Vec<str> = []
+    let f2: u64 = 0
+    while (f2 < req.after.features.len()) {
+        if (req.after.features[f2].feature_id != "") {
+            af_ids.push(req.after.features[f2].feature_id.clone())
+            af_digs.push(feature_digest(req.after.features[f2]))
+        }
+        f2 += 1
+    }
+    let f_delta = diff_kv_digests(bf_ids, bf_digs, af_ids, af_digs)
+
+    let bc_ids: Vec<str> = []
+    let bc_digs: Vec<str> = []
+    let c1: u64 = 0
+    while (c1 < req.before.controls.len()) {
+        if (req.before.controls[c1].control_id != "") {
+            bc_ids.push(req.before.controls[c1].control_id.clone())
+            bc_digs.push(control_digest(req.before.controls[c1]))
+        }
+        c1 += 1
+    }
+    let ac_ids: Vec<str> = []
+    let ac_digs: Vec<str> = []
+    let c2: u64 = 0
+    while (c2 < req.after.controls.len()) {
+        if (req.after.controls[c2].control_id != "") {
+            ac_ids.push(req.after.controls[c2].control_id.clone())
+            ac_digs.push(control_digest(req.after.controls[c2]))
+        }
+        c2 += 1
+    }
+    let c_delta = diff_kv_digests(bc_ids, bc_digs, ac_ids, ac_digs)
+
+    let rem_routes = routes_for_pages(req.before.pages, p_delta.removed)
+    let mod_routes = routes_for_pages(req.after.pages, p_delta.modified)
+    let total_chg = p_delta.added.len() + p_delta.modified.len() + p_delta.removed.len()
+        + f_delta.added.len() + f_delta.modified.len() + f_delta.removed.len()
+        + c_delta.added.len() + c_delta.modified.len() + c_delta.removed.len()
+
+    InventoryDiffResult {
+        pages: p_delta,
+        features: f_delta,
+        controls: c_delta,
+        removed_routes: rem_routes,
+        modified_routes: mod_routes,
+        has_changes: total_chg > 0,
+    }
+}
+
+fn encode_str_arr_json(xs: Vec<str>) -> str {
+    let s = "["
+    let i: u64 = 0
+    while (i < xs.len()) {
+        if (i > 0) { s.push(",") }
+        let e = json_escape(xs[i].clone())
+        s.push("\"$e\"")
+        i += 1
+    }
+    s.push("]")
+    s
+}
+
+pub fn route_design_equivalence(state: PersistedState, body: str) -> RouteResult {
+    let parsed = std.json.decode<EquivalenceControlReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let res = generate_equivalence_scenarios(parsed)
+    let sc = "["
+    let i: u64 = 0
+    while (i < res.scenarios.len()) {
+        if (i > 0) { sc.push(",") }
+        let s = res.scenarios[i]
+        let sid = json_escape(s.scenario_id.clone())
+        let suf = json_escape(s.suffix.clone())
+        sc.push("{\"scenario_id\":\"$sid\",\"method\":\"${s.method}\",\"suffix\":\"$suf\",\"value\":${s.value_json},\"expect_outcome\":\"${s.expect_outcome}\",\"priority\":\"${s.priority}\"}")
+        i += 1
+    }
+    sc.push("]")
+    let nt = "["
+    let j: u64 = 0
+    while (j < res.notes.len()) {
+        if (j > 0) { nt.push(",") }
+        let n = res.notes[j]
+        nt.push("{\"code\":\"unknown_bound\",\"feature_id\":\"${json_escape(n.feature_id.clone())}\",\"field\":\"${json_escape(n.field.clone())}\",\"bound\":\"${json_escape(n.bound.clone())}\"}")
+        j += 1
+    }
+    nt.push("]")
+    let out = "{\"ok\":true,\"kind\":\"${json_escape(res.kind)}\",\"count\":${res.scenarios.len()},\"scenarios\":$sc,\"notes\":$nt,\"backend\":\"blood\"}"
+    RouteResult { response: http_json_response(200, "OK", out), state: clone_state(state), dirty: false }
+}
+
+pub fn route_inventory_diff(state: PersistedState, body: str) -> RouteResult {
+    let parsed = std.json.decode<InventoryDiffReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let res = diff_inventory_snapshots(parsed)
+    let pj = "{\"added\":${encode_str_arr_json(res.pages.added)},\"modified\":${encode_str_arr_json(res.pages.modified)},\"removed\":${encode_str_arr_json(res.pages.removed)}}"
+    let fj = "{\"added\":${encode_str_arr_json(res.features.added)},\"modified\":${encode_str_arr_json(res.features.modified)},\"removed\":${encode_str_arr_json(res.features.removed)}}"
+    let cj = "{\"added\":${encode_str_arr_json(res.controls.added)},\"modified\":${encode_str_arr_json(res.controls.modified)},\"removed\":${encode_str_arr_json(res.controls.removed)}}"
+    let out = "{\"ok\":true,\"has_changes\":${res.has_changes},\"pages\":$pj,\"features\":$fj,\"controls\":$cj,\"removed_routes\":${encode_str_arr_json(res.removed_routes)},\"modified_routes\":${encode_str_arr_json(res.modified_routes)},\"backend\":\"blood\"}"
+    RouteResult { response: http_json_response(200, "OK", out), state: clone_state(state), dirty: false }
+}
+
+test "R73 design equivalence midpoint, integer, permission, and empty enum" {
+    assert compute_numeric_midpoint_int(true, 0, true, 100) == 50
+    assert compute_numeric_midpoint_int(true, 1, true, 2) == 2
+    assert compute_numeric_midpoint_int(false, 0, true, 5) == -5
+    assert compute_numeric_midpoint_int(true, 10, false, 0) == 20
+    assert compute_numeric_midpoint_int(false, 0, false, 0) == 10
+
+    let r1 = generate_equivalence_scenarios(EquivalenceControlReq {
+        feature_id: "qty", field: "quantity", input_type: "integer", has_min: true, min_num: 1, has_max: true, max_num: 10, required: true,
+    })
+    assert r1.scenarios.len() == 5 && r1.scenarios[0].value_json == "6"
+
+    let r2 = generate_equivalence_scenarios(EquivalenceControlReq {
+        feature_id: "del", field: "delete_btn", allowed_roles: ["admin"], readonly_roles: ["viewer"], denied_roles: ["guest"],
+    })
+    assert r2.scenarios.len() == 4 && r2.scenarios[0].method == "decision_table"
+
+    let r3 = generate_equivalence_scenarios(EquivalenceControlReq {
+        feature_id: "edit", field: "edit_btn", allowed_roles: ["editor"],
+    })
+    assert r3.scenarios.len() == 2 && r3.scenarios[1].suffix == "UNAUTHORIZED_NON_MEMBER_403"
+
+    let r4 = generate_equivalence_scenarios(EquivalenceControlReq {
+        feature_id: "status", field: "status", kind: "enum", options: [], required: false,
+    })
+    assert r4.notes.len() == 1 && r4.scenarios.len() == 3
+}
+
+test "R73 inventory diff added, modified, removed, and routes" {
+    let res = diff_inventory_snapshots(InventoryDiffReq {
+        before: InvSnapshotInput {
+            pages: [
+                InvPageItem { page_id: "p1", route_pattern: "/orders", title: "Orders" },
+                InvPageItem { page_id: "p2", route_pattern: "/legacy", title: "Legacy" },
+            ],
+            controls: [
+                InvControlItem { control_id: "c1", field: "qty", constraints_json: "{\"min\":1,\"max\":10}" },
+            ],
+        },
+        after: InvSnapshotInput {
+            pages: [
+                InvPageItem { page_id: "p1", route_pattern: "/orders", title: "Orders v2" },
+                InvPageItem { page_id: "p3", route_pattern: "/invoices", title: "Invoices" },
+            ],
+            controls: [
+                InvControlItem { control_id: "c1", field: "qty", constraints_json: "{\"min\":1,\"max\":20}" },
+            ],
+        },
+    })
+    assert res.has_changes
+    assert res.pages.added.len() == 1 && res.pages.added[0] == "p3"
+    assert res.pages.modified.len() == 1 && res.pages.modified[0] == "p1"
+    assert res.pages.removed.len() == 1 && res.pages.removed[0] == "p2"
+    assert res.controls.modified.len() == 1 && res.controls.modified[0] == "c1"
+    assert res.removed_routes.len() == 1 && res.removed_routes[0] == "/legacy"
+    assert res.modified_routes.len() == 1 && res.modified_routes[0] == "/orders"
+}

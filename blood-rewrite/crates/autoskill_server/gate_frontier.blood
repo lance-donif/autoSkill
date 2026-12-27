@@ -453,6 +453,32 @@ pub fn route_coverage_gate_completion(state: PersistedState, body: str) -> Route
     }
 }
 
+pub fn cli_coverage_gate_json(body: str) -> (u64, str) {
+    let parsed = std.json.decode<CompletionGateReq>(body) catch {
+        std.json.Bad { .. } => return (2, "{\"error\":\"invalid_json\"}")
+    }
+    let res = evaluate_completion_coverage_gate(parsed)
+    let bjson = "["
+    let i: u64 = 0
+    while (i < res.blockers.len()) {
+        if (i > 0) { bjson.push(",") }
+        let eb = json_escape(res.blockers[i].clone())
+        bjson.push("\"$eb\"")
+        i += 1
+    }
+    bjson.push("]")
+    let wjson = "["
+    let j: u64 = 0
+    while (j < res.warnings.len()) {
+        if (j > 0) { wjson.push(",") }
+        let ew = json_escape(res.warnings[j].clone())
+        wjson.push("\"$ew\"")
+        j += 1
+    }
+    wjson.push("]")
+    (0, "{\"passed\":${res.passed},\"can_claim_full_coverage\":${res.can_claim_full_coverage},\"can_claim_all_passed\":${res.can_claim_all_passed},\"verdict\":\"${res.verdict}\",\"blockers\":$bjson,\"warnings\":$wjson,\"backend\":\"blood\"}")
+}
+
 pub fn route_exploration_frontier_plan(state: PersistedState, body: str) -> RouteResult {
     let parsed = std.json.decode<FrontierPlanReq>(body) catch {
         std.json.Bad { .. } => {
