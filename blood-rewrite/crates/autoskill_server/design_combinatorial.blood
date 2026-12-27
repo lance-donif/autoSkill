@@ -1,0 +1,786 @@
+namespace autoskill_server
+
+// R72 Track 3: design/pairwise.mts (2-way IPO) + design/state-transition.mts (FSM coverage)
+// - generate_pairwise_combinations -> POST /api/design/pairwise
+// - generate_state_transition_scenarios -> POST /api/design/state-transition
+
+@derive(std.Json)
+pub struct PairwiseParam {
+    pub name: str
+    pub values: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct PairwiseExcludeKv {
+    pub name: str
+    pub value: str
+}
+
+@derive(std.Json)
+pub struct PairwiseExcludeRule {
+    pub match_kvs: Vec<PairwiseExcludeKv> = []
+}
+
+@derive(std.Json)
+pub struct PairwiseReq {
+    pub feature_id: str = "PAIRWISE"
+    pub parameters: Vec<PairwiseParam> = []
+    pub exclude: Vec<PairwiseExcludeRule> = []
+    pub max_rows: u64 = 10000
+}
+
+@derive(std.Json)
+pub struct PairwiseResult {
+    pub feature_id: str
+    pub param_names: Vec<str> = []
+    pub rows: Vec<Vec<str>> = []
+    pub covered_pairs: u64
+    pub total_pairs: u64
+    pub ok: bool
+}
+
+fn clone_str_vec_dc(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < xs.len()) { out.push(xs[i].clone()); i += 1 }
+    out
+}
+
+fn clone_pw_param(p: PairwiseParam) -> PairwiseParam {
+    PairwiseParam { name: p.name.clone(), values: clone_str_vec_dc(p.values) }
+}
+
+fn clone_st_edge(e: StateTransitionEdge) -> StateTransitionEdge {
+    StateTransitionEdge {
+        from: e.from.clone(),
+        event: e.event.clone(),
+        to: e.to.clone(),
+        idempotent: e.idempotent,
+        has_side_effects: e.has_side_effects,
+    }
+}
+
+fn dedup_str_vec_preserve(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < items.len()) {
+        let v = items[i].trim()
+        if (v != "" && !vec_contains_str(out, v.clone())) {
+            out.push(v)
+        }
+        i += 1
+    }
+    out
+}
+
+fn normalize_pairwise_params(raw: Vec<PairwiseParam>) -> Vec<PairwiseParam> {
+    let names: Vec<str> = []
+    let vals_list: Vec<Vec<str>> = []
+    let i: u64 = 0
+    while (i < raw.len()) {
+        let nm = raw[i].name.trim()
+        let vs = dedup_str_vec_preserve(raw[i].values)
+        if (nm != "" && vs.len() > 0) {
+            let found = false
+            let k: u64 = 0
+            while (k < names.len()) {
+                if (names[k] == nm) {
+                    vals_list[k] = clone_str_vec_dc(vs)
+                    found = true
+                    break
+                }
+                k += 1
+            }
+            if (!found) {
+                names.push(nm)
+                vals_list.push(vs)
+            }
+        }
+        i += 1
+    }
+    // Sort by param name ascending
+    let out: Vec<PairwiseParam> = []
+    let j: u64 = 0
+    while (j < names.len()) {
+        out.push(PairwiseParam { name: names[j].clone(), values: clone_str_vec_dc(vals_list[j]) })
+        j += 1
+    }
+    let a: u64 = 0
+    while (a < out.len()) {
+        let b = a + 1
+        while (b < out.len()) {
+            if (str_lt(out[b].name.clone(), out[a].name.clone())) {
+                let tmp = clone_pw_param(out[a])
+                out[a] = clone_pw_param(out[b])
+                out[b] = tmp
+            }
+            b += 1
+        }
+        a += 1
+    }
+    out
+}
+
+fn row_is_excluded(params: Vec<PairwiseParam>, row: Vec<str>, rules: Vec<PairwiseExcludeRule>) -> bool {
+    let r: u64 = 0
+    while (r < rules.len()) {
+        let kvs = rules[r].match_kvs
+        if (kvs.len() > 0) {
+            let all_match = true
+            let k: u64 = 0
+            while (k < kvs.len()) {
+                let matched_field = false
+                let p: u64 = 0
+                while (p < params.len()) {
+                    if (params[p].name == kvs[k].name && row[p] == kvs[k].value) {
+                        matched_field = true
+                        break
+                    }
+                    p += 1
+                }
+                if (!matched_field) {
+                    all_match = false
+                    break
+                }
+                k += 1
+            }
+            if (all_match) {
+                return true
+            }
+        }
+        r += 1
+    }
+    false
+}
+
+fn pair_is_excluded(params: Vec<PairwiseParam>, c1: u64, v1: str, c2: u64, v2: str, rules: Vec<PairwiseExcludeRule>) -> bool {
+    let r: u64 = 0
+    while (r < rules.len()) {
+        let kvs = rules[r].match_kvs
+        if (kvs.len() > 0 && kvs.len() <= 2) {
+            let all_hit = true
+            let k: u64 = 0
+            while (k < kvs.len()) {
+                let hit1 = params[c1].name == kvs[k].name && v1 == kvs[k].value
+                let hit2 = params[c2].name == kvs[k].name && v2 == kvs[k].value
+                if (!hit1 && !hit2) {
+                    all_hit = false
+                    break
+                }
+                k += 1
+            }
+            if (all_hit) {
+                return true
+            }
+        }
+        r += 1
+    }
+    false
+}
+
+fn canonical_row_key(params: Vec<PairwiseParam>, row: Vec<str>) -> str {
+    let s = ""
+    let i: u64 = 0
+    while (i < params.len()) {
+        if (i > 0) { s.push("&") }
+        s.push(params[i].name.clone())
+        s.push("=")
+        s.push(row[i].clone())
+        i += 1
+    }
+    s
+}
+
+pub fn generate_pairwise_combinations(req: PairwiseReq) -> PairwiseResult {
+    let fid = normalize_feature_id(req.feature_id.clone())
+    let params = normalize_pairwise_params(req.parameters)
+    let pnames: Vec<str> = []
+    let pi: u64 = 0
+    while (pi < params.len()) {
+        pnames.push(params[pi].name.clone())
+        pi += 1
+    }
+    let max_rows: u64 = if (req.max_rows == 0) { 10000 } else { req.max_rows }
+    if (params.len() == 0) {
+        return PairwiseResult { feature_id: fid, param_names: pnames, rows: [], covered_pairs: 0, total_pairs: 0, ok: true }
+    }
+    if (params.len() == 1) {
+        let out_rows: Vec<Vec<str>> = []
+        let vi: u64 = 0
+        while (vi < params[0].values.len()) {
+            let row: Vec<str> = [params[0].values[vi].clone()]
+            if (!row_is_excluded(params, row, req.exclude)) {
+                out_rows.push(row)
+            }
+            vi += 1
+        }
+        return PairwiseResult { feature_id: fid, param_names: pnames, rows: out_rows, covered_pairs: 0, total_pairs: 0, ok: true }
+    }
+
+    // 2-way IPO using i64 indices (-1 = WILD)
+    let idx_rows: Vec<Vec<i64>> = []
+    let v0: u64 = 0
+    while (v0 < params[0].values.len() && idx_rows.len() < max_rows) {
+        let v1: u64 = 0
+        while (v1 < params[1].values.len() && idx_rows.len() < max_rows) {
+            let r: Vec<i64> = [v0.to_i64(), v1.to_i64()]
+            idx_rows.push(r)
+            v1 += 1
+        }
+        v0 += 1
+    }
+
+    let col: u64 = 2
+    while (col < params.len()) {
+        let k_cnt = params[col].values.len()
+        // Build uncovered pairs for (prev_col, prev_val, col_val)
+        let uncov_c: Vec<u64> = []
+        let uncov_v: Vec<i64> = []
+        let uncov_k: Vec<i64> = []
+        let pc: u64 = 0
+        while (pc < col) {
+            let pv: u64 = 0
+            while (pv < params[pc].values.len()) {
+                let kv: u64 = 0
+                while (kv < k_cnt) {
+                    uncov_c.push(pc)
+                    uncov_v.push(pv.to_i64())
+                    uncov_k.push(kv.to_i64())
+                    kv += 1
+                }
+                pv += 1
+            }
+            pc += 1
+        }
+        let uncov_done: Vec<bool> = []
+        let ui: u64 = 0
+        while (ui < uncov_c.len()) {
+            uncov_done.push(false)
+            ui += 1
+        }
+
+        // Horizontal extend
+        let ri: u64 = 0
+        while (ri < idx_rows.len()) {
+            let best_k: i64 = (ri % k_cnt).to_i64()
+            let best_gain: i64 = -1
+            let kv: u64 = 0
+            while (kv < k_cnt) {
+                let k_i = kv.to_i64()
+                let gain: i64 = 0
+                let u: u64 = 0
+                while (u < uncov_c.len()) {
+                    if (!uncov_done[u] && uncov_k[u] == k_i && idx_rows[ri][uncov_c[u]] == uncov_v[u]) {
+                        gain += 1
+                    }
+                    u += 1
+                }
+                if (gain > best_gain) {
+                    best_gain = gain
+                    best_k = k_i
+                }
+                kv += 1
+            }
+            idx_rows[ri].push(best_k)
+            let u2: u64 = 0
+            while (u2 < uncov_c.len()) {
+                if (!uncov_done[u2] && uncov_k[u2] == best_k && idx_rows[ri][uncov_c[u2]] == uncov_v[u2]) {
+                    uncov_done[u2] = true
+                }
+                u2 += 1
+            }
+            ri += 1
+        }
+
+        // Vertical extend
+        let u3: u64 = 0
+        while (u3 < uncov_c.len()) {
+            if (!uncov_done[u3]) {
+                let tc = uncov_c[u3]
+                let tv = uncov_v[u3]
+                let tk = uncov_k[u3]
+                let placed = false
+                let rj: u64 = 0
+                while (rj < idx_rows.len()) {
+                    let cur_prev = idx_rows[rj][tc]
+                    let cur_col = idx_rows[rj][col]
+                    if ((cur_prev == -1 || cur_prev == tv) && (cur_col == -1 || cur_col == tk)) {
+                        idx_rows[rj][tc] = tv
+                        idx_rows[rj][col] = tk
+                        placed = true
+                        break
+                    }
+                    rj += 1
+                }
+                if (!placed && idx_rows.len() < max_rows) {
+                    let nr: Vec<i64> = []
+                    let c0: u64 = 0
+                    while (c0 <= col) {
+                        nr.push(-1)
+                        c0 += 1
+                    }
+                    nr[tc] = tv
+                    nr[col] = tk
+                    idx_rows.push(nr)
+                }
+                uncov_done[u3] = true
+            }
+            u3 += 1
+        }
+        col += 1
+    }
+
+    // Fill wildcards, convert to strings, filter excludes, dedup & sort
+    let str_rows: Vec<Vec<str>> = []
+    let keys: Vec<str> = []
+    let r: u64 = 0
+    while (r < idx_rows.len()) {
+        let srow: Vec<str> = []
+        let c: u64 = 0
+        while (c < params.len()) {
+            let idx_val = idx_rows[r][c]
+            let chosen = if (idx_val < 0) { r % params[c].values.len() } else { idx_val.to_u64() }
+            srow.push(params[c].values[chosen].clone())
+            c += 1
+        }
+        if (!row_is_excluded(params, srow, req.exclude)) {
+            let k = canonical_row_key(params, srow)
+            if (!vec_contains_str(keys, k.clone())) {
+                keys.push(k)
+                str_rows.push(srow)
+            }
+        }
+        r += 1
+    }
+
+    // Sort str_rows by canonical key ascending
+    let sa: u64 = 0
+    while (sa < str_rows.len()) {
+        let sb = sa + 1
+        while (sb < str_rows.len()) {
+            if (str_lt(keys[sb].clone(), keys[sa].clone())) {
+                let tk = keys[sa].clone()
+                keys[sa] = keys[sb].clone()
+                keys[sb] = tk
+                let tr = clone_str_vec_dc(str_rows[sa])
+                str_rows[sa] = clone_str_vec_dc(str_rows[sb])
+                str_rows[sb] = tr
+            }
+            sb += 1
+        }
+        sa += 1
+    }
+
+    // Verify all feasible 2-way pairs
+    let total_pairs: u64 = 0
+    let covered_pairs: u64 = 0
+    let c1: u64 = 0
+    while (c1 < params.len()) {
+        let c2 = c1 + 1
+        while (c2 < params.len()) {
+            let i1: u64 = 0
+            while (i1 < params[c1].values.len()) {
+                let i2: u64 = 0
+                while (i2 < params[c2].values.len()) {
+                    let v1s = params[c1].values[i1].clone()
+                    let v2s = params[c2].values[i2].clone()
+                    if (!pair_is_excluded(params, c1, v1s.clone(), c2, v2s.clone(), req.exclude)) {
+                        total_pairs += 1
+                        let hit = false
+                        let rr: u64 = 0
+                        while (rr < str_rows.len()) {
+                            if (str_rows[rr][c1] == v1s && str_rows[rr][c2] == v2s) {
+                                hit = true
+                                break
+                            }
+                            rr += 1
+                        }
+                        if (hit) { covered_pairs += 1 }
+                    }
+                    i2 += 1
+                }
+                i1 += 1
+            }
+            c2 += 1
+        }
+        c1 += 1
+    }
+
+    PairwiseResult {
+        feature_id: fid,
+        param_names: pnames,
+        rows: str_rows,
+        covered_pairs: covered_pairs,
+        total_pairs: total_pairs,
+        ok: covered_pairs == total_pairs,
+    }
+}
+
+// --- design/state-transition.mts ---
+
+@derive(std.Json)
+pub struct StateTransitionEdge {
+    pub from: str
+    pub event: str
+    pub to: str
+    pub idempotent: bool = false
+    pub has_side_effects: bool = false
+}
+
+@derive(std.Json)
+pub struct InvalidTransitionInput {
+    pub from: str
+    pub event: str
+    pub reason: str = ""
+}
+
+@derive(std.Json)
+pub struct StateTransitionReq {
+    pub feature_id: str = "FSM"
+    pub initial_state: str = ""
+    pub states: Vec<str> = []
+    pub transitions: Vec<StateTransitionEdge> = []
+    pub invalid_transitions: Vec<InvalidTransitionInput> = []
+    pub derive_invalid: bool = true
+    pub include_repeat: bool = true
+    pub max_invalid: u64 = 32
+}
+
+@derive(std.Json)
+pub struct StateScenarioOut {
+    pub scenario_id: str
+    pub kind: str
+    pub from: str
+    pub event: str
+    pub to: str
+    pub expect_outcome: str
+    pub priority: str
+    pub precondition_len: u64
+}
+
+@derive(std.Json)
+pub struct StateTransitionResult {
+    pub total_states: u64
+    pub reachable_states: u64
+    pub valid_transitions: u64
+    pub invalid_transitions: u64
+    pub repeat_transitions: u64
+    pub scenarios: Vec<StateScenarioOut> = []
+}
+
+fn upper_slug(raw: str) -> str {
+    normalize_feature_id(raw)
+}
+
+pub fn generate_state_transition_scenarios(req: StateTransitionReq) -> StateTransitionResult {
+    let fid = normalize_feature_id(req.feature_id.clone())
+    let states: Vec<str> = []
+    let i: u64 = 0
+    while (i < req.states.len()) {
+        let s = req.states[i].trim()
+        if (s != "" && !vec_contains_str(states, s.clone())) { states.push(s) }
+        i += 1
+    }
+    let edges: Vec<StateTransitionEdge> = []
+    let edge_keys: Vec<str> = []
+    let valid_pairs: Vec<str> = []
+    let events: Vec<str> = []
+    let t: u64 = 0
+    while (t < req.transitions.len()) {
+        let f = req.transitions[t].from.trim()
+        let ev = req.transitions[t].event.trim()
+        let to = req.transitions[t].to.trim()
+        if (f != "" && ev != "" && to != "") {
+            if (!vec_contains_str(states, f.clone())) { states.push(f.clone()) }
+            if (!vec_contains_str(states, to.clone())) { states.push(to.clone()) }
+            if (!vec_contains_str(events, ev.clone())) { events.push(ev.clone()) }
+            let ek = "${f}::${ev}::${to}"
+            if (!vec_contains_str(edge_keys, ek.clone())) {
+                edge_keys.push(ek)
+                let pk = "${f}::${ev}"
+                if (!vec_contains_str(valid_pairs, pk.clone())) { valid_pairs.push(pk) }
+                edges.push(StateTransitionEdge {
+                    from: f,
+                    event: ev,
+                    to: to,
+                    idempotent: req.transitions[t].idempotent,
+                    has_side_effects: req.transitions[t].has_side_effects,
+                })
+            }
+        }
+        t += 1
+    }
+    if (states.len() == 0 && edges.len() == 0) {
+        return StateTransitionResult { total_states: 0, reachable_states: 0, valid_transitions: 0, invalid_transitions: 0, repeat_transitions: 0, scenarios: [] }
+    }
+
+    let sorted_states = sort_str_vec(states)
+    let sorted_events = sort_str_vec(events)
+    let initial = if (req.initial_state.trim() != "") {
+        req.initial_state.trim()
+    } else if (req.states.len() > 0 && req.states[0].trim() != "") {
+        req.states[0].trim()
+    } else {
+        sorted_states[0].clone()
+    }
+
+    // Sort edges by (from, event, to)
+    let ea: u64 = 0
+    while (ea < edges.len()) {
+        let eb = ea + 1
+        while (eb < edges.len()) {
+            let ka = "${edges[ea].from}\t${edges[ea].event}\t${edges[ea].to}"
+            let kb = "${edges[eb].from}\t${edges[eb].event}\t${edges[eb].to}"
+            if (str_lt(kb, ka)) {
+                let tmp = clone_st_edge(edges[ea])
+                edges[ea] = clone_st_edge(edges[eb])
+                edges[eb] = tmp
+            }
+            eb += 1
+        }
+        ea += 1
+    }
+
+    // BFS shortest path distances from initial_state
+    let dist_states: Vec<str> = [initial.clone()]
+    let dist_vals: Vec<u64> = [0]
+    let head: u64 = 0
+    while (head < dist_states.len()) {
+        let cur = dist_states[head].clone()
+        let cur_d = dist_vals[head]
+        head += 1
+        let ei: u64 = 0
+        while (ei < edges.len()) {
+            if (edges[ei].from == cur && !vec_contains_str(dist_states, edges[ei].to.clone())) {
+                dist_states.push(edges[ei].to.clone())
+                dist_vals.push(cur_d + 1)
+            }
+            ei += 1
+        }
+    }
+
+    let scenarios: Vec<StateScenarioOut> = []
+    let repeat_seen: Vec<str> = []
+    let repeat_cnt: u64 = 0
+    let e2: u64 = 0
+    while (e2 < edges.len()) {
+        let tr = edges[e2]
+        let pre_len: u64 = 0
+        let di: u64 = 0
+        while (di < dist_states.len()) {
+            if (dist_states[di] == tr.from) { pre_len = dist_vals[di]; break }
+            di += 1
+        }
+        let pri = if (tr.has_side_effects) { "P0" } else { "P1" }
+        scenarios.push(StateScenarioOut {
+            scenario_id: "${fid}.STATE_TRANSITION.VALID_${upper_slug(tr.from.clone())}_ON_${upper_slug(tr.event.clone())}_TO_${upper_slug(tr.to.clone())}",
+            kind: "valid",
+            from: tr.from.clone(),
+            event: tr.event.clone(),
+            to: tr.to.clone(),
+            expect_outcome: "accept",
+            priority: pri,
+            precondition_len: pre_len,
+        })
+        if (req.include_repeat) {
+            let rk = "${tr.from}::${tr.event}"
+            if (!vec_contains_str(repeat_seen, rk.clone())) {
+                repeat_seen.push(rk)
+                repeat_cnt += 1
+                scenarios.push(StateScenarioOut {
+                    scenario_id: "${fid}.STATE_TRANSITION.REPEAT_${upper_slug(tr.from.clone())}_ON_${upper_slug(tr.event.clone())}",
+                    kind: "repeat",
+                    from: tr.from.clone(),
+                    event: tr.event.clone(),
+                    to: tr.to.clone(),
+                    expect_outcome: if (tr.idempotent) { "accept" } else { "reject" },
+                    priority: "P1",
+                    precondition_len: pre_len,
+                })
+            }
+        }
+        e2 += 1
+    }
+
+    // Invalid transitions: explicit first, then derived up to max_invalid
+    let seen_inv: Vec<str> = []
+    let inv_cnt: u64 = 0
+    let ii: u64 = 0
+    while (ii < req.invalid_transitions.len()) {
+        let f = req.invalid_transitions[ii].from.trim()
+        let ev = req.invalid_transitions[ii].event.trim()
+        let pk = "${f}::${ev}"
+        if (f != "" && ev != "" && !vec_contains_str(valid_pairs, pk.clone()) && !vec_contains_str(seen_inv, pk.clone())) {
+            seen_inv.push(pk)
+            inv_cnt += 1
+            scenarios.push(StateScenarioOut {
+                scenario_id: "${fid}.STATE_TRANSITION.INVALID_${upper_slug(f.clone())}_ON_${upper_slug(ev.clone())}",
+                kind: "invalid",
+                from: f,
+                event: ev,
+                to: "",
+                expect_outcome: "reject",
+                priority: "P1",
+                precondition_len: 0,
+            })
+        }
+        ii += 1
+    }
+    if (req.derive_invalid) {
+        let si: u64 = 0
+        while (si < sorted_states.len() && inv_cnt < req.max_invalid) {
+            let evi: u64 = 0
+            while (evi < sorted_events.len() && inv_cnt < req.max_invalid) {
+                let f = sorted_states[si].clone()
+                let ev = sorted_events[evi].clone()
+                let pk = "${f}::${ev}"
+                if (!vec_contains_str(valid_pairs, pk.clone()) && !vec_contains_str(seen_inv, pk.clone())) {
+                    seen_inv.push(pk)
+                    inv_cnt += 1
+                    scenarios.push(StateScenarioOut {
+                        scenario_id: "${fid}.STATE_TRANSITION.INVALID_${upper_slug(f.clone())}_ON_${upper_slug(ev.clone())}",
+                        kind: "invalid",
+                        from: f,
+                        event: ev,
+                        to: "",
+                        expect_outcome: "reject",
+                        priority: "P1",
+                        precondition_len: 0,
+                    })
+                }
+                evi += 1
+            }
+            si += 1
+        }
+    }
+
+    StateTransitionResult {
+        total_states: sorted_states.len(),
+        reachable_states: dist_states.len(),
+        valid_transitions: edges.len(),
+        invalid_transitions: inv_cnt,
+        repeat_transitions: repeat_cnt,
+        scenarios: scenarios,
+    }
+}
+
+pub fn route_design_pairwise(state: PersistedState, body: str) -> RouteResult {
+    let parsed = std.json.decode<PairwiseReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let res = generate_pairwise_combinations(parsed)
+    let combos = "["
+    let r: u64 = 0
+    while (r < res.rows.len()) {
+        if (r > 0) { combos.push(",") }
+        combos.push("{")
+        let c: u64 = 0
+        while (c < res.param_names.len()) {
+            if (c > 0) { combos.push(",") }
+            let k = json_escape(res.param_names[c].clone())
+            let v = json_escape(res.rows[r][c].clone())
+            combos.push("\"$k\":\"$v\"")
+            c += 1
+        }
+        combos.push("}")
+        r += 1
+    }
+    combos.push("]")
+    let out = "{\"ok\":${res.ok},\"covered_pairs\":${res.covered_pairs},\"total_pairs\":${res.total_pairs},\"count\":${res.rows.len()},\"combinations\":$combos,\"backend\":\"blood\"}"
+    RouteResult {
+        response: http_json_response(200, "OK", out),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+pub fn route_design_state_transition(state: PersistedState, body: str) -> RouteResult {
+    let parsed = std.json.decode<StateTransitionReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let res = generate_state_transition_scenarios(parsed)
+    let arr = "["
+    let i: u64 = 0
+    while (i < res.scenarios.len()) {
+        if (i > 0) { arr.push(",") }
+        let s = res.scenarios[i]
+        let sid = json_escape(s.scenario_id.clone())
+        let sf = json_escape(s.from.clone())
+        let sev = json_escape(s.event.clone())
+        let sto = json_escape(s.to.clone())
+        arr.push("{\"scenario_id\":\"$sid\",\"kind\":\"${s.kind}\",\"from\":\"$sf\",\"event\":\"$sev\",\"to\":\"$sto\",\"expect_outcome\":\"${s.expect_outcome}\",\"priority\":\"${s.priority}\",\"precondition_len\":${s.precondition_len}}")
+        i += 1
+    }
+    arr.push("]")
+    let out = "{\"coverage\":{\"total_states\":${res.total_states},\"reachable_states\":${res.reachable_states},\"valid_transitions\":${res.valid_transitions},\"invalid_transitions\":${res.invalid_transitions},\"repeat_transitions\":${res.repeat_transitions}},\"scenarios\":$arr,\"backend\":\"blood\"}"
+    RouteResult {
+        response: http_json_response(200, "OK", out),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "R72 design pairwise 3x2x2 and 1-param exclude" {
+    let r1 = generate_pairwise_combinations(PairwiseReq {
+        feature_id: "checkout",
+        parameters: [
+            PairwiseParam { name: "browser", values: ["chrome", "safari", "firefox"] },
+            PairwiseParam { name: "os", values: ["mac", "win"] },
+            PairwiseParam { name: "theme", values: ["light", "dark"] },
+        ],
+    })
+    assert r1.ok
+    assert r1.total_pairs == 16
+    assert r1.covered_pairs == 16
+    assert r1.rows.len() == 6
+
+    let r2 = generate_pairwise_combinations(PairwiseReq {
+        parameters: [PairwiseParam { name: "mode", values: ["a", "b", "a"] }],
+        exclude: [PairwiseExcludeRule { match_kvs: [PairwiseExcludeKv { name: "mode", value: "b" }] }],
+    })
+    assert r2.ok && r2.rows.len() == 1 && r2.rows[0][0] == "a"
+}
+
+test "R72 design state-transition order lifecycle and unreachable state" {
+    let r1 = generate_state_transition_scenarios(StateTransitionReq {
+        feature_id: "order",
+        initial_state: "pending",
+        states: ["pending", "paid", "cancelled", "refunded"],
+        transitions: [
+            StateTransitionEdge { from: "pending", event: "pay", to: "paid", has_side_effects: true },
+            StateTransitionEdge { from: "pending", event: "cancel", to: "cancelled", idempotent: true, has_side_effects: true },
+            StateTransitionEdge { from: "paid", event: "refund", to: "refunded", has_side_effects: true },
+        ],
+        derive_invalid: true,
+        include_repeat: true,
+        max_invalid: 5,
+    })
+    assert r1.total_states == 4
+    assert r1.reachable_states == 4
+    assert r1.valid_transitions == 3
+    assert r1.repeat_transitions == 3
+    assert r1.invalid_transitions == 5
+
+    let r2 = generate_state_transition_scenarios(StateTransitionReq {
+        feature_id: "gate",
+        initial_state: "open",
+        states: ["open", "closed", "orphan"],
+        transitions: [StateTransitionEdge { from: "open", event: "close", to: "closed" }],
+        derive_invalid: true,
+        include_repeat: false,
+        max_invalid: 32,
+    })
+    assert r2.total_states == 3 && r2.reachable_states == 2 && r2.invalid_transitions == 2
+}

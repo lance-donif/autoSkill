@@ -359,3 +359,21 @@ test "R71 coverage matrix and gaps classification" {
     assert g2[0].kind == "assertionless_case"
     assert g2[1].kind == "unreplayed_case"
 }
+
+
+pub fn cli_execution_order_json(body: str) -> (u64, str) {
+    let parsed = std.json.decode<ScheduleOrderReq>(body) catch {
+        std.json.Bad { .. } => { return (2, "{\"error\":\"invalid_json\"}") }
+    }
+    let (order, had_cycle) = priority_topological_sort(parsed.nodes)
+    let arr = "["
+    let i: u64 = 0
+    while (i < order.len()) {
+        if (i > 0) { arr.push(",") }
+        let e = json_escape(order[i].clone())
+        arr.push("\"$e\"")
+        i += 1
+    }
+    arr.push("]")
+    (0, "{\"order\":$arr,\"had_cycle\":$had_cycle,\"count\":${order.len()},\"backend\":\"blood\"}")
+}

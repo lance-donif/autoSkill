@@ -2675,6 +2675,27 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     if (req.method == "POST" && req.path == "/api/plan/normalize-row") {
         return route_plan_normalize_row(state, req.body)
     }
+    if (req.method == "POST" && req.path == "/api/recorder/combine-network-evidence") {
+        return route_recorder_combine_network_evidence(state, req.body)
+    }
+    if (req.method == "POST" && req.path == "/api/replay/verify-response") {
+        return route_replay_verify_response(state, req.body)
+    }
+    if (req.method == "POST" && req.path == "/api/design/pairwise") {
+        return route_design_pairwise(state, req.body)
+    }
+    if (req.method == "POST" && req.path == "/api/design/state-transition") {
+        return route_design_state_transition(state, req.body)
+    }
+    if (req.method == "POST" && req.path == "/api/coverage/gate/completion") {
+        return route_coverage_gate_completion(state, req.body)
+    }
+    if (req.method == "POST" && req.path == "/api/exploration/frontier/plan") {
+        return route_exploration_frontier_plan(state, req.body)
+    }
+    if (req.method == "POST" && req.path == "/api/data-refs/resolve") {
+        return route_data_refs_resolve(state, req.body)
+    }
     if (req.method == "POST" && req.path == "/api/traffic/classify") {
         return route_traffic_classify(state, req.body)
     }
@@ -3094,7 +3115,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         let rc = state.runs.len()
         let dc = state.deliveries.len()
         let kc = state.knowledge.len()
-        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":97,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":104,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
     }
     let esc_path = json_escape(req.path)
     RouteResult {

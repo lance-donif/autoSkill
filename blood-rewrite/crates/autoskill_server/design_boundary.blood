@@ -686,3 +686,68 @@ test "R71 inventory derive_page_risk_profile 4 vectors" {
     assert r4.risk_level == "low"
     assert r4.budget.min_cases == 1
 }
+
+
+pub fn cli_boundary_json(body: str) -> (u64, str) {
+    let parsed = std.json.decode<BoundaryControlReq>(body) catch {
+        std.json.Bad { .. } => { return (2, "{\"error\":\"invalid_json\"}") }
+    }
+    let res = generate_boundary_scenarios(parsed)
+    let sc_json = "["
+    let i: u64 = 0
+    while (i < res.scenarios.len()) {
+        if (i > 0) { sc_json.push(",") }
+        let s = res.scenarios[i]
+        let sid = json_escape(s.scenario_id.clone())
+        let suf = json_escape(s.suffix.clone())
+        let fld = json_escape(s.field.clone())
+        let outc = json_escape(s.expect_outcome.clone())
+        let pri = json_escape(s.priority.clone())
+        let src = json_escape(s.constraint_source.clone())
+        sc_json.push("{\"scenario_id\":\"$sid\",\"suffix\":\"$suf\",\"field\":\"$fld\",\"value\":${s.value_json},\"expect_outcome\":\"$outc\",\"priority\":\"$pri\",\"constraint_source\":\"$src\"}")
+        i += 1
+    }
+    sc_json.push("]")
+    let nt_json = "["
+    let j: u64 = 0
+    while (j < res.notes.len()) {
+        if (j > 0) { nt_json.push(",") }
+        let n = res.notes[j]
+        let nf = json_escape(n.feature_id.clone())
+        let fld = json_escape(n.field.clone())
+        let bnd = json_escape(n.bound.clone())
+        let src = json_escape(n.constraint_source.clone())
+        nt_json.push("{\"code\":\"unknown_bound\",\"feature_id\":\"$nf\",\"field\":\"$fld\",\"bound\":\"$bnd\",\"constraint_source\":\"$src\"}")
+        j += 1
+    }
+    nt_json.push("]")
+    let ek = json_escape(res.kind)
+    (0, "{\"kind\":\"$ek\",\"scenarios\":$sc_json,\"notes\":$nt_json,\"backend\":\"blood\"}")
+}
+
+pub fn cli_risk_profile_json(body: str) -> (u64, str) {
+    let parsed = std.json.decode<RiskProfileReq>(body) catch {
+        std.json.Bad { .. } => { return (2, "{\"error\":\"invalid_json\"}") }
+    }
+    let res = derive_page_risk_profile(parsed)
+    let tags_json = "["
+    let i: u64 = 0
+    while (i < res.risk_tags.len()) {
+        if (i > 0) { tags_json.push(",") }
+        let t = json_escape(res.risk_tags[i].clone())
+        tags_json.push("\"$t\"")
+        i += 1
+    }
+    tags_json.push("]")
+    let obs_json = "["
+    let j: u64 = 0
+    while (j < res.obligations.len()) {
+        if (j > 0) { obs_json.push(",") }
+        let o = res.obligations[j]
+        obs_json.push("{\"tag\":\"${o.tag}\",\"priority\":\"${o.priority}\",\"category\":\"${o.category}\"}")
+        j += 1
+    }
+    obs_json.push("]")
+    let b = res.budget
+    (0, "{\"risk_level\":\"${res.risk_level}\",\"risk_tags\":$tags_json,\"required_obligations\":$obs_json,\"negative_obligations_count\":${res.negative_obligations_count},\"recommended_case_budget\":{\"min_cases\":${b.min_cases},\"max_cases\":${b.max_cases},\"min_negative_cases\":${b.min_negative_cases},\"min_negative_ratio_pct\":${b.min_negative_ratio_pct}},\"backend\":\"blood\"}")
+}
