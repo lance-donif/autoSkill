@@ -206,6 +206,119 @@ pub fn route_har_analyze(state: PersistedState, body: str) -> RouteResult {
     }
 }
 
+
+@derive(std.Json)
+pub struct HarRequestEntry {
+    pub method: str
+    pub path: str
+    pub params_json: str = "{}"
+}
+
+@derive(std.Json)
+priv struct HarDropTypeaheadReq {
+    entries: Vec<HarRequestEntry> = []
+}
+
+@derive(std.Json)
+priv struct HarDropTypeaheadResp {
+    ok: bool
+    kept: Vec<HarRequestEntry>
+    dropped_count: u64
+    backend: str
+}
+
+priv struct PathVariants {
+    path: str
+    variants: Vec<str>
+}
+
+pub fn drop_typeahead(entries: Vec<HarRequestEntry>) -> Vec<HarRequestEntry> {
+    let seen: Vec<PathVariants> = []
+    let ei: u64 = 0
+    while (ei < entries.len()) {
+        let item = entries[ei].clone()
+        if (item.method == "GET") {
+            let found_idx: Option<u64> = .None
+            let si: u64 = 0
+            while (si < seen.len()) {
+                if (seen[si].path == item.path) {
+                    found_idx = .Some(si)
+                }
+                si += 1
+            }
+            match found_idx {
+                .Some(idx) => {
+                    let dup = false
+                    let vi: u64 = 0
+                    while (vi < seen[idx].variants.len()) {
+                        if (seen[idx].variants[vi] == item.params_json) {
+                            dup = true
+                        }
+                        vi += 1
+                    }
+                    if (!dup) {
+                        seen[idx].variants.push(item.params_json.clone())
+                    }
+                }
+                .None => {
+                    let vs: Vec<str> = [item.params_json.clone()]
+                    seen.push(PathVariants { path: item.path.clone(), variants: vs })
+                }
+            }
+        }
+        ei += 1
+    }
+    let out: Vec<HarRequestEntry> = []
+    let oj: u64 = 0
+    while (oj < entries.len()) {
+        let item = entries[oj].clone()
+        let keep = true
+        if (item.method == "GET") {
+            let si: u64 = 0
+            while (si < seen.len()) {
+                if (seen[si].path == item.path && seen[si].variants.len() >= 3) {
+                    let last = seen[si].variants[seen[si].variants.len() - 1].clone()
+                    if (item.params_json != last) {
+                        keep = false
+                    }
+                }
+                si += 1
+            }
+        }
+        if (keep) {
+            out.push(item)
+        }
+        oj += 1
+    }
+    out
+}
+
+pub fn route_har_drop_typeahead(state: PersistedState, body: str) -> RouteResult {
+    let parsed = std.json.decode<HarDropTypeaheadReq>(body) catch {
+        _ => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
+                state: clone_state(state)
+                dirty: false
+            }
+        }
+    }
+    let orig_len = parsed.entries.len()
+    let kept = drop_typeahead(parsed.entries)
+    let dropped = if (orig_len >= kept.len()) { orig_len - kept.len() } else { 0 }
+    let resp = HarDropTypeaheadResp {
+        ok: true
+        kept: kept
+        dropped_count: dropped
+        backend: "blood"
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(resp))
+        state: clone_state(state)
+        dirty: false
+    }
+}
+
 test "R62 har classifiers and cookie parser match recorder/har.mts" {
     assert is_sensitive_key("Authorization")
     assert is_sensitive_key("x_api_key")
@@ -229,4 +342,22 @@ test "R62 har classifiers and cookie parser match recorder/har.mts" {
     assert r.response.contains("\"sensitive_keys\":[\"api_key\"]")
     assert r.response.contains("\"enum_keys\":[\"status\"]")
     assert !r.response.contains("s1")
+}
+
+test "R63 drop_typeahead matches recorder/har.mts" {
+    let entries: Vec<HarRequestEntry> = [
+        HarRequestEntry { method: "GET", path: "/search", params_json: "{\"q\":\"a\"}" }
+        HarRequestEntry { method: "GET", path: "/search", params_json: "{\"q\":\"ap\"}" }
+        HarRequestEntry { method: "GET", path: "/search", params_json: "{\"q\":\"app\"}" }
+        HarRequestEntry { method: "POST", path: "/search", params_json: "{\"q\":\"keep\"}" }
+        HarRequestEntry { method: "GET", path: "/list", params_json: "{\"page\":1}" }
+        HarRequestEntry { method: "GET", path: "/list", params_json: "{\"page\":2}" }
+    ]
+    let kept = drop_typeahead(entries)
+    assert kept.len() == 4
+    assert kept[0].path == "/search" && kept[0].params_json.contains("app")
+    assert kept[1].method == "POST"
+    assert kept[2].path == "/list" && kept[3].path == "/list"
+    let r = route_har_drop_typeahead(empty_state(), "{\"entries\":[{\"method\":\"GET\",\"path\":\"/s\",\"params_json\":\"1\"},{\"method\":\"GET\",\"path\":\"/s\",\"params_json\":\"2\"},{\"method\":\"GET\",\"path\":\"/s\",\"params_json\":\"3\"}]}")
+    assert r.response.starts_with("HTTP/1.1 200 OK") && r.response.contains("\"dropped_count\":2") && r.response.contains("\"3\"")
 }

@@ -2621,6 +2621,9 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         let epid = json_escape(rg_pid)
         return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"project_id\":\"$epid\",\"total_cases\":$q_count,\"queue\":$q_json,\"regression_hints\":$hints_json,\"backend\":\"blood\"}"), state: clone_state(state), dirty: false }
     }
+    if (req.method == "POST" && req.path == "/api/har/drop-typeahead") {
+        return route_har_drop_typeahead(state, req.body)
+    }
     if (req.method == "POST" && req.path == "/api/har/analyze") {
         return route_har_analyze(state, req.body)
     }
@@ -3012,7 +3015,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         let rc = state.runs.len()
         let dc = state.deliveries.len()
         let kc = state.knowledge.len()
-        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":71,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":72,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
     }
     let esc_path = json_escape(req.path)
     RouteResult {
