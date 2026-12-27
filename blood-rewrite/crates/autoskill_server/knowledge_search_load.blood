@@ -1,0 +1,720 @@
+namespace autoskill_server
+
+// R77 Track 5: knowledge-stair-search.mts + load-report.mts (+ load-outcome.mts)
+// Reuses knowledge_tokenize.blood (tokenize_text, build_term_freq, normalize_phrase_text, is_within_edit_one).
+// - POST /api/knowledge/stair-search
+// - POST /api/load-testing/report
+
+pub const KSL_BM25_K1: f64 = 1.4
+pub const KSL_BM25_K1_PLUS_1: f64 = 2.4
+
+@derive(std.Json)
+pub struct StairLeafInput {
+    pub path: str = ""
+    pub doc_title: str = ""
+    pub section_id: str = ""
+    pub leaf_title: str = ""
+    pub section_title: str = ""
+    pub primary_text: str = ""
+    pub ancestors: str = ""
+    pub toc_path: str = ""
+    pub content: str = ""
+    pub offset: u64 = 0
+    pub length: u64 = 0
+}
+
+@derive(std.Json)
+pub struct KnowledgeStairSearchReq {
+    pub query: str = ""
+    pub limit: u64 = 50
+    pub leaves: Vec<StairLeafInput> = []
+}
+
+@derive(std.Json)
+pub struct StairSearchMatch {
+    pub path: str = ""
+    pub title: str = ""
+    pub excerpt: str = ""
+    pub section_id: str = ""
+    pub leaf_title: str = ""
+    pub section_title: str = ""
+    pub toc_path: str = ""
+    pub is_leaf: bool = true
+    pub offset: u64 = 0
+    pub length: u64 = 0
+    pub score: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct KnowledgeStairSearchResp {
+    pub ok: bool = true
+    pub matches: Vec<StairSearchMatch> = []
+    pub abstained: bool = false
+    pub total_leaves: u64 = 0
+    pub backend: str = "blood"
+}
+
+@derive(std.Json)
+pub struct LoadSampleInput {
+    pub label: str = ""
+    pub kind: str = "api"
+    pub start_ms: f64 = -1.0
+    pub elapsed_ms: f64 = 0.0
+    pub success: bool = true
+    pub stage: u64 = 0
+    pub code: u64 = 0
+    pub category: str = ""
+    pub failed_assertion: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct LoadThreadEvent {
+    pub time_ms: f64 = 0.0
+    pub count: u64 = 0
+}
+
+@derive(std.Json)
+pub struct LoadStageEvent {
+    pub index: u64 = 0
+    pub concurrency: u64 = 0
+    pub start_ms: f64 = 0.0
+    pub has_end: bool = false
+    pub end_ms: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct LoadReportReq {
+    pub driver: str = ""
+    pub samples: Vec<LoadSampleInput> = []
+    pub threads: Vec<LoadThreadEvent> = []
+    pub stages: Vec<LoadStageEvent> = []
+    pub max_error_rate: f64 = 0.05
+    pub max_p95_ms: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct LoadReportSummary {
+    pub total: u64 = 0
+    pub passed: u64 = 0
+    pub failed: u64 = 0
+    pub error_rate: f64 = 0.0
+    pub min_ms: f64 = 0.0
+    pub max_ms: f64 = 0.0
+    pub avg_ms: f64 = 0.0
+    pub p50_ms: f64 = 0.0
+    pub p90_ms: f64 = 0.0
+    pub p95_ms: f64 = 0.0
+    pub p99_ms: f64 = 0.0
+    pub duration_ms: f64 = 0.0
+    pub throughput_rps: f64 = 0.0
+    pub verdict: str = "empty"
+}
+
+@derive(std.Json)
+pub struct LoadReportResp {
+    pub ok: bool = true
+    pub samples: Vec<LoadSampleInput> = []
+    pub threads: Vec<LoadThreadEvent> = []
+    pub stages: Vec<LoadStageEvent> = []
+    pub thread_events: bool = false
+    pub granularity_ms: u64 = 1000
+    pub summary: LoadReportSummary = LoadReportSummary {}
+    pub backend: str = "blood"
+}
+
+// Pure portable natural log (range-reduced Taylor series around 1, machine precision, zero OS/math deps)
+pub fn ksl_ln(x_in: f64) -> f64 {
+    if (x_in <= 0.0) { return 0.0 }
+    let x = x_in
+    let k: i64 = 0
+    while (x > 1.5) {
+        x = x * 0.5
+        k += 1
+    }
+    while (x < 0.75) {
+        x = x * 2.0
+        k -= 1
+    }
+    let t = (x - 1.0) / (x + 1.0)
+    let t2 = t * t
+    let term = t
+    let sum = t
+    let d: f64 = 3.0
+    let i: u64 = 0
+    while (i < 12) {
+        term = term * t2
+        sum = sum + term / d
+        d = d + 2.0
+        i += 1
+    }
+    2.0 * sum + k.to_f64() * 0.6931471805599453
+}
+
+fn ksl_round3(x: f64) -> f64 {
+    let scaled = ((x * 1000.0) + 0.5).to_i64()
+    scaled.to_f64() / 1000.0
+}
+
+fn ksl_tf_lookup(tf: Vec<TermFreqEntry>, term: str) -> u64 {
+    let i: u64 = 0
+    while (i < tf.len()) {
+        if (tf[i].term == term) {
+            return tf[i].count
+        }
+        i += 1
+    }
+    0
+}
+
+fn ksl_has_term(tf: Vec<TermFreqEntry>, term: str) -> bool {
+    ksl_tf_lookup(tf, term) > 0
+}
+
+fn ksl_is_code_or_num(t: str) -> bool {
+    let b = std.bytes.of_str(t)
+    let i: u64 = 0
+    while (i < b.len()) {
+        let c = b[i]
+        if ((c >= 48u8 && c <= 57u8) || c == 95u8 || c == 47u8) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn ksl_make_excerpt(content: str, exact_q: str) -> str {
+    let c = content.trim().clone()
+    if (c.len() <= 220) {
+        return c
+    }
+    let lo = ascii_lower(c)
+    let pos = if (exact_q.len() > 0) { lo.find(exact_q) ?? 0 } else { 0 }
+    if (pos > 20) {
+        let start = if (pos > 48) { pos - 48 } else { 0 }
+        let end = if (start + 220 < c.len()) { start + 220 } else { c.len() }
+        return "…${c[start..end].clone()}"
+    }
+    c[0..220].clone()
+}
+
+pub fn search_knowledge_stair(req: KnowledgeStairSearchReq) -> KnowledgeStairSearchResp {
+    let n_leaves = req.leaves.len()
+    let limit = if (req.limit == 0) { 0u64 } else { req.limit }
+    let q_trim = req.query.trim().clone()
+    if (n_leaves == 0 || limit == 0 || q_trim.len() == 0) {
+        return KnowledgeStairSearchResp { ok: true, matches: [], abstained: false, total_leaves: n_leaves, backend: "blood" }
+    }
+    let (q_toks0, _, _) = tokenize_text(q_trim.clone(), false)
+    let q_toks = if (q_toks0.len() > 0) { q_toks0 } else {
+        let (qt1, _, _) = tokenize_text(q_trim.clone(), true)
+        qt1
+    }
+    let exact_q = ascii_lower(q_trim.clone())
+    let norm_q = normalize_phrase_text(q_trim.clone())
+
+    // Short-query substring fallback
+    if (q_toks.len() == 0) {
+        let fb_matches: Vec<StairSearchMatch> = []
+        let i: u64 = 0
+        while (i < n_leaves && fb_matches.len() < limit) {
+            let lf = req.leaves[i]
+            let title_hit = ascii_lower(lf.leaf_title).contains(exact_q) || ascii_lower(lf.primary_text).contains(exact_q)
+            let body_hit = ascii_lower(lf.content).contains(exact_q)
+            if (title_hit || body_hit) {
+                let sc = if (title_hit) { 20.0 } else { 10.0 }
+                fb_matches.push(StairSearchMatch {
+                    path: lf.path.clone(),
+                    title: if (lf.doc_title.len() > 0) { lf.doc_title.clone() } else { lf.leaf_title.clone() },
+                    excerpt: ksl_make_excerpt(lf.content, exact_q),
+                    section_id: lf.section_id.clone(),
+                    leaf_title: lf.leaf_title.clone(),
+                    section_title: lf.section_title.clone(),
+                    toc_path: lf.toc_path.clone(),
+                    is_leaf: true,
+                    offset: lf.offset,
+                    length: lf.length,
+                    score: sc,
+                })
+            }
+            i += 1
+        }
+        return KnowledgeStairSearchResp { ok: true, matches: fb_matches, abstained: false, total_leaves: n_leaves, backend: "blood" }
+    }
+
+    // Tokenize all leaves per field
+    let title_tfs: Vec<Vec<TermFreqEntry>> = []
+    let anc_tfs: Vec<Vec<TermFreqEntry>> = []
+    let body_tfs: Vec<Vec<TermFreqEntry>> = []
+    let path_tfs: Vec<Vec<TermFreqEntry>> = []
+    let t_lens: Vec<f64> = []
+    let a_lens: Vec<f64> = []
+    let b_lens: Vec<f64> = []
+    let p_lens: Vec<f64> = []
+    let sum_t: f64 = 0.0
+    let sum_a: f64 = 0.0
+    let sum_b: f64 = 0.0
+    let sum_p: f64 = 0.0
+    let vocab: Vec<str> = []
+
+    let i: u64 = 0
+    while (i < n_leaves) {
+        let lf = req.leaves[i]
+        let t_src = if (lf.primary_text.len() > 0) { "${lf.leaf_title} ${lf.primary_text}" } else { lf.leaf_title.clone() }
+        let (tt, _, _) = tokenize_text(t_src, false)
+        let (at, _, _) = tokenize_text(lf.ancestors.clone(), false)
+        let (bt, _, _) = tokenize_text(lf.content.clone(), false)
+        let (pt, _, _) = tokenize_text(lf.path.clone(), false)
+        let tl = if (tt.len() > 0) { tt.len().to_f64() } else { 1.0 }
+        let al = if (at.len() > 0) { at.len().to_f64() } else { 1.0 }
+        let bl = if (bt.len() > 0) { bt.len().to_f64() } else { 1.0 }
+        let pl = if (pt.len() > 0) { pt.len().to_f64() } else { 1.0 }
+        t_lens.push(tl); sum_t = sum_t + tl
+        a_lens.push(al); sum_a = sum_a + al
+        b_lens.push(bl); sum_b = sum_b + bl
+        p_lens.push(pl); sum_p = sum_p + pl
+        let ttf = build_term_freq(tt)
+        let atf = build_term_freq(at)
+        let btf = build_term_freq(bt)
+        let ptf = build_term_freq(pt)
+        let vi: u64 = 0
+        while (vi < ttf.len()) { ri_push_unique(mut vocab, ttf[vi].term.clone()); vi += 1 }
+        let vj: u64 = 0
+        while (vj < btf.len()) { ri_push_unique(mut vocab, btf[vj].term.clone()); vj += 1 }
+        title_tfs.push(ttf)
+        anc_tfs.push(atf)
+        body_tfs.push(btf)
+        path_tfs.push(ptf)
+        i += 1
+    }
+    let nf = n_leaves.to_f64()
+    let avg_t = sum_t / nf
+    let avg_a = sum_a / nf
+    let avg_b = sum_b / nf
+    let avg_p = sum_p / nf
+
+    // Build expanded query terms + weights (exact + 1-edit fuzzy for len >= 5)
+    let exp_terms: Vec<str> = []
+    let exp_weights: Vec<f64> = []
+    let total_primary_idf: f64 = 0.0
+    let in_vocab_prim: u64 = 0
+    let qi: u64 = 0
+    while (qi < q_toks.len()) {
+        let qt = q_toks[qi].clone()
+        let boost = if (ksl_is_code_or_num(qt)) { 1.25 } else { 1.0 }
+        if (ri_vec_has(vocab, qt)) {
+            in_vocab_prim += 1
+            if (!ri_vec_has(exp_terms, qt)) {
+                exp_terms.push(qt)
+                exp_weights.push(boost)
+            }
+        } else {
+            let matched_fuzzy = false
+            if (qt.len() >= 5) {
+                let vk: u64 = 0
+                while (vk < vocab.len()) {
+                    let vt = vocab[vk].clone()
+                    if (vt.len() >= 4 && is_within_edit_one(qt, vt)) {
+                        matched_fuzzy = true
+                        if (!ri_vec_has(exp_terms, vt)) {
+                            exp_terms.push(vt)
+                            exp_weights.push(boost * 0.85)
+                        }
+                    }
+                    vk += 1
+                }
+            }
+            if (!matched_fuzzy) {
+                total_primary_idf = total_primary_idf + (if (ksl_is_code_or_num(qt)) { 3.5 } else { 2.2 })
+            }
+        }
+        qi += 1
+    }
+
+    // Compute IDF per expanded term
+    let exp_idfs: Vec<f64> = []
+    let ei: u64 = 0
+    while (ei < exp_terms.len()) {
+        let term = exp_terms[ei].clone()
+        let df: u64 = 0
+        let li: u64 = 0
+        while (li < n_leaves) {
+            if (ksl_has_term(title_tfs[li], term) || ksl_has_term(anc_tfs[li], term) || ksl_has_term(body_tfs[li], term) || ksl_has_term(path_tfs[li], term)) {
+                df += 1
+            }
+            li += 1
+        }
+        let dff = df.to_f64()
+        let idf = ksl_ln(1.0 + (nf - dff + 0.5) / (dff + 0.5))
+        exp_idfs.push(idf)
+        if (exp_weights[ei] >= 0.8) {
+            total_primary_idf = total_primary_idf + idf
+        }
+        ei += 1
+    }
+
+    // Score each leaf
+    let scores: Vec<f64> = []
+    let matched_idfs: Vec<f64> = []
+    let exact_hits: Vec<bool> = []
+    let li: u64 = 0
+    while (li < n_leaves) {
+        let tf_f = 3.4 / (0.45 + 0.55 * (t_lens[li] / avg_t))
+        let af_f = 2.2 / (0.55 + 0.45 * (a_lens[li] / avg_a))
+        let bf_f = 1.1 / (0.35 + 0.65 * (b_lens[li] / avg_b))
+        let pf_f = 0.9 / (0.65 + 0.35 * (p_lens[li] / avg_p))
+        let raw_score: f64 = 0.0
+        let m_idf: f64 = 0.0
+        let prim_hits: u64 = 0
+        let ti: u64 = 0
+        while (ti < exp_terms.len()) {
+            let term = exp_terms[ti].clone()
+            let t_cnt = ksl_tf_lookup(title_tfs[li], term).to_f64()
+            let a_cnt = ksl_tf_lookup(anc_tfs[li], term).to_f64()
+            let b_cnt = ksl_tf_lookup(body_tfs[li], term).to_f64()
+            let p_cnt = ksl_tf_lookup(path_tfs[li], term).to_f64()
+            let norm_tf = t_cnt * tf_f + a_cnt * af_f + b_cnt * bf_f + p_cnt * pf_f
+            if (norm_tf > 0.0) {
+                let idf = exp_idfs[ti]
+                let pw = idf * ((norm_tf * KSL_BM25_K1_PLUS_1) / (norm_tf + KSL_BM25_K1))
+                let qw = exp_weights[ti]
+                raw_score = raw_score + pw * qw
+                if (qw >= 0.8) {
+                    m_idf = m_idf + idf
+                    prim_hits += 1
+                } else {
+                    m_idf = m_idf + idf * 0.5
+                }
+            }
+            ti += 1
+        }
+        let lf = req.leaves[li]
+        let prim_src = if (lf.primary_text.len() > 0) { lf.primary_text.clone() } else { lf.leaf_title.clone() }
+        let norm_prim = normalize_phrase_text(prim_src)
+        let lower_txt = ascii_lower("${lf.toc_path}\n${lf.content}")
+        let has_exact = lower_txt.contains(exact_q) || (norm_q.len() >= 2 && norm_prim.contains(norm_q))
+        let mult: f64 = 1.0
+        if (prim_hits > 0 && raw_score > 0.0) {
+            if (norm_q.len() >= 2 && norm_prim.contains(norm_q)) {
+                let ppos = norm_prim.find(norm_q) ?? 0
+                let np_len = if (norm_prim.len() > 0) { norm_prim.len().to_f64() } else { 1.0 }
+                let cov_raw = norm_q.len().to_f64() / np_len
+                let cov = if (cov_raw > 1.0) { 1.0 } else { cov_raw }
+                let lead = 1.0 - (ppos.to_f64() / np_len)
+                mult = 1.38 + 0.78 * cov + 0.22 * lead
+            } else if (exact_q.len() >= 2 && lower_txt.contains(exact_q)) {
+                let pos = lower_txt.find(exact_q) ?? 999
+                mult = if (pos < 260) { 1.52 } else { 1.45 }
+            }
+        }
+        scores.push(raw_score * mult)
+        matched_idfs.push(m_idf)
+        exact_hits.push(has_exact)
+        li += 1
+    }
+
+    // Collect positive-score indices and sort (score desc, matched_idf desc, path asc)
+    let idxs: Vec<u64> = []
+    let k: u64 = 0
+    while (k < n_leaves) {
+        if (scores[k] > 0.0) {
+            idxs.push(k)
+        }
+        k += 1
+    }
+    let a: u64 = 0
+    while (a < idxs.len()) {
+        let b = a + 1
+        while (b < idxs.len()) {
+            let ia = idxs[a]
+            let ib = idxs[b]
+            let swap = if (scores[ib] > scores[ia]) {
+                true
+            } else if (scores[ib] == scores[ia] && matched_idfs[ib] > matched_idfs[ia]) {
+                true
+            } else if (scores[ib] == scores[ia] && matched_idfs[ib] == matched_idfs[ia] && str_lt(req.leaves[ib].path, req.leaves[ia].path)) {
+                true
+            } else {
+                false
+            }
+            if (swap) {
+                idxs[a] = ib
+                idxs[b] = ia
+            }
+            b += 1
+        }
+        a += 1
+    }
+
+    // Abstention gate
+    if (idxs.len() > 0 && q_toks.len() >= 2) {
+        let top_i = idxs[0]
+        if (!exact_hits[top_i]) {
+            let denom = if (total_primary_idf > 1.0) { total_primary_idf } else { 1.0 }
+            let idf_cov = matched_idfs[top_i] / denom
+            let vocab_ratio = in_vocab_prim.to_f64() / q_toks.len().to_f64()
+            if ((vocab_ratio < 0.25 && in_vocab_prim < 2) || (idf_cov < 0.22 && scores[top_i] < 8.5)) {
+                return KnowledgeStairSearchResp { ok: true, matches: [], abstained: true, total_leaves: n_leaves, backend: "blood" }
+            }
+        }
+    }
+
+    let out_matches: Vec<StairSearchMatch> = []
+    let mi: u64 = 0
+    while (mi < idxs.len() && out_matches.len() < limit) {
+        let idx = idxs[mi]
+        let lf = req.leaves[idx]
+        out_matches.push(StairSearchMatch {
+            path: lf.path.clone(),
+            title: if (lf.doc_title.len() > 0) { lf.doc_title.clone() } else { lf.leaf_title.clone() },
+            excerpt: ksl_make_excerpt(lf.content, exact_q),
+            section_id: lf.section_id.clone(),
+            leaf_title: lf.leaf_title.clone(),
+            section_title: lf.section_title.clone(),
+            toc_path: lf.toc_path.clone(),
+            is_leaf: true,
+            offset: lf.offset,
+            length: lf.length,
+            score: ksl_round3(scores[idx]),
+        })
+        mi += 1
+    }
+    KnowledgeStairSearchResp {
+        ok: true,
+        matches: out_matches,
+        abstained: false,
+        total_leaves: n_leaves,
+        backend: "blood",
+    }
+}
+
+// ---------- Part B: load-report.mts + summary percentiles ----------
+
+pub fn ksl_sample_error(s: LoadSampleInput) -> str {
+    if (s.failed_assertion.trim().len() > 0) {
+        let fa = s.failed_assertion.trim().clone()
+        return if (fa.len() > 200) { fa[0..200].clone() } else { fa }
+    }
+    if (s.code >= 400) {
+        return "HTTP ${s.code}"
+    }
+    let cat = ascii_lower(s.category.trim())
+    if (cat == "assertion_failed") { return "断言失败" }
+    if (cat == "timeout") { return "请求超时" }
+    if (cat == "cancelled") { return "执行已取消" }
+    if (cat == "environment") { return "执行环境错误" }
+    if (cat == "element_not_found") { return "未找到元素" }
+    "执行失败"
+}
+
+fn ksl_percentile(sorted: Vec<f64>, p: f64) -> f64 {
+    let n = sorted.len()
+    if (n == 0) { return 0.0 }
+    let raw = (p / 100.0) * n.to_f64()
+    let ceiled = raw.to_u64()
+    let rank = if (ceiled.to_f64() < raw) { ceiled + 1 } else { ceiled }
+    let idx = if (rank == 0) { 0u64 } else if (rank - 1 >= n) { n - 1 } else { rank - 1 }
+    sorted[idx]
+}
+
+pub fn build_load_report(req: LoadReportReq) -> LoadReportResp {
+    let valid_threads: Vec<LoadThreadEvent> = []
+    let ti: u64 = 0
+    while (ti < req.threads.len()) {
+        let th = req.threads[ti]
+        if (th.time_ms >= 0.0) {
+            valid_threads.push(LoadThreadEvent { time_ms: th.time_ms, count: th.count })
+        }
+        ti += 1
+    }
+    let valid_stages: Vec<LoadStageEvent> = []
+    let si: u64 = 0
+    while (si < req.stages.len()) {
+        let st = req.stages[si]
+        let end_ok = !st.has_end || st.end_ms >= st.start_ms
+        if (st.index > 0 && st.concurrency > 0 && st.start_ms >= 0.0 && end_ok) {
+            valid_stages.push(LoadStageEvent {
+                index: st.index,
+                concurrency: st.concurrency,
+                start_ms: st.start_ms,
+                has_end: st.has_end,
+                end_ms: st.end_ms,
+            })
+        }
+        si += 1
+    }
+    let out_samples: Vec<LoadSampleInput> = []
+    let lats: Vec<f64> = []
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let sum_lat: f64 = 0.0
+    let timed_cnt: u64 = 0
+    let first_start: f64 = 0.0
+    let last_end: f64 = 0.0
+
+    let i: u64 = 0
+    while (i < req.samples.len()) {
+        let s = req.samples[i]
+        let k = ascii_lower(s.kind.trim())
+        if ((k == "api" || k == "ui") && s.elapsed_ms >= 0.0) {
+            let err_msg = if (!s.success) {
+                if (s.error.trim().len() > 0) { s.error.trim().clone() } else { ksl_sample_error(s) }
+            } else {
+                ""
+            }
+            if (s.success) { passed += 1 } else { failed += 1 }
+            lats.push(s.elapsed_ms)
+            sum_lat = sum_lat + s.elapsed_ms
+            if (s.start_ms >= 0.0) {
+                let end_t = s.start_ms + s.elapsed_ms
+                if (timed_cnt == 0) {
+                    first_start = s.start_ms
+                    last_end = end_t
+                } else {
+                    if (s.start_ms < first_start) { first_start = s.start_ms }
+                    if (end_t > last_end) { last_end = end_t }
+                }
+                timed_cnt += 1
+            }
+            out_samples.push(LoadSampleInput {
+                label: s.label.clone(),
+                kind: k,
+                start_ms: s.start_ms,
+                elapsed_ms: s.elapsed_ms,
+                success: s.success,
+                stage: s.stage,
+                code: s.code,
+                category: s.category.clone(),
+                failed_assertion: s.failed_assertion.clone(),
+                error: err_msg,
+            })
+        }
+        i += 1
+    }
+
+    // Sort latencies ascending
+    let a: u64 = 0
+    while (a < lats.len()) {
+        let b = a + 1
+        while (b < lats.len()) {
+            if (lats[b] < lats[a]) {
+                let tmp = lats[a]
+                lats[a] = lats[b]
+                lats[b] = tmp
+            }
+            b += 1
+        }
+        a += 1
+    }
+
+    let n = lats.len()
+    let duration_ms = if (timed_cnt > 0 && last_end > first_start) { last_end - first_start } else { 0.0 }
+    let drv = ascii_lower(req.driver.trim())
+    let thread_events = drv == "locust" || drv == "node24"
+    let gran: u64 = if (thread_events) {
+        if (duration_ms < 600000.0) { 1000 } else { 60000 }
+    } else {
+        1000
+    }
+    let err_rate = if (n == 0) { 0.0 } else { failed.to_f64() / n.to_f64() }
+    let p95 = ksl_percentile(lats, 95.0)
+    let rps = if (duration_ms > 0.0) { n.to_f64() / (duration_ms / 1000.0) } else { 0.0 }
+    let max_er = if (req.max_error_rate > 0.0) { req.max_error_rate } else { 0.05 }
+    let verdict = if (n == 0) {
+        "empty"
+    } else if (err_rate > max_er || (req.max_p95_ms > 0.0 && p95 > req.max_p95_ms)) {
+        "fail"
+    } else {
+        "pass"
+    }
+
+    LoadReportResp {
+        ok: true,
+        samples: out_samples,
+        threads: valid_threads,
+        stages: valid_stages,
+        thread_events: thread_events,
+        granularity_ms: gran,
+        summary: LoadReportSummary {
+            total: n,
+            passed: passed,
+            failed: failed,
+            error_rate: ksl_round3(err_rate),
+            min_ms: if (n > 0) { lats[0] } else { 0.0 },
+            max_ms: if (n > 0) { lats[n - 1] } else { 0.0 },
+            avg_ms: if (n > 0) { ksl_round3(sum_lat / n.to_f64()) } else { 0.0 },
+            p50_ms: ksl_percentile(lats, 50.0),
+            p90_ms: ksl_percentile(lats, 90.0),
+            p95_ms: p95,
+            p99_ms: ksl_percentile(lats, 99.0),
+            duration_ms: duration_ms,
+            throughput_rps: ksl_round3(rps),
+            verdict: verdict,
+        },
+        backend: "blood",
+    }
+}
+
+pub fn route_knowledge_stair_search(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<KnowledgeStairSearchReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let res = search_knowledge_stair(req)
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+pub fn route_load_testing_report(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<LoadReportReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let res = build_load_report(req)
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "R77 knowledge_search_load BM25F ranking and load report granularity" {
+    let res = search_knowledge_stair(KnowledgeStairSearchReq {
+        query: "login flow",
+        leaves: [
+            StairLeafInput { path: "docs/auth.md", leaf_title: "Login Flow", content: "login oauth token" },
+            StairLeafInput { path: "docs/orders.md", leaf_title: "Order Status", content: "order status check" },
+        ],
+    })
+    assert(res.ok && res.matches.len() == 1 && res.matches[0].path == "docs/auth.md" && res.matches[0].score > 5.0)
+    let lr1 = build_load_report(LoadReportReq {
+        driver: "node24",
+        samples: [
+            LoadSampleInput { label: "s1", start_ms: 0.0, elapsed_ms: 100.0, success: true, code: 200 },
+            LoadSampleInput { label: "s2", start_ms: 599899.0, elapsed_ms: 100.0, success: true, code: 200 },
+        ],
+    })
+    assert(lr1.thread_events && lr1.granularity_ms == 1000 && lr1.summary.verdict == "pass")
+    let lr2 = build_load_report(LoadReportReq {
+        driver: "locust",
+        samples: [
+            LoadSampleInput { label: "s1", start_ms: 0.0, elapsed_ms: 100.0, success: true, code: 200 },
+            LoadSampleInput { label: "s2", start_ms: 599900.0, elapsed_ms: 100.0, success: false, code: 500 },
+        ],
+    })
+    assert(lr2.thread_events && lr2.granularity_ms == 60000 && lr2.summary.verdict == "fail" && lr2.samples[1].error == "HTTP 500")
+}

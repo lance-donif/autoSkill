@@ -740,3 +740,13 @@ test "test_regression_impact_and_exploration_transition" {
     assert(et.blocked_edge_count == 1)
     assert(et.records[0].kind == "navigation")
 }
+
+pub fn cli_regression_impact_json(body: str) -> (u64, str) {
+    let req = std.json.decode<RiAnalyzeReq>(body) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"ok\":false,\"error\":\"invalid_json\"}")
+        }
+    }
+    let res = analyze_regression_impact(req)
+    (0, std.json.encode(res))
+}

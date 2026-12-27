@@ -1,0 +1,625 @@
+namespace autoskill_server
+
+// R77 Track 2: replay/ui-locator.mts + replay/frame-helpers.mts + replay/drag.mts
+// Reuses replay_selenium.blood (se_extract_frame_identity, se_normalize_frame_path),
+// json_ast.blood (parse_json_val, encode_json_val, clone_json_val), json_escape, ascii_lower.
+// - POST /api/replay/locator/eval
+
+pub const RL_POLL_MS: u64 = 100
+pub const RL_PRIMARY_GRACE_MS: u64 = 1500
+pub const RL_WATCH_PAUSE_MS: u64 = 300
+pub const RL_FRAME_COMMIT_MS: u64 = 2000
+pub const RL_FRAME_IDLE_MS: u64 = 5000
+pub const RL_FRAME_POLL_MS: u64 = 50
+pub const RL_DRAG_STEPS: u64 = 16
+pub const RL_DRAG_MISSING_BOX_ERR: str = "拖拽起点或终点已不可见"
+
+@derive(std.Json)
+pub struct RlLocatorEvalReq {
+    pub op: str = ""
+    pub spec: str = ""
+    pub context_json: str = "[]"
+    pub candidates_json: str = "[]"
+    pub expected: str = ""
+    pub actual: str = ""
+    pub frame_url: str = ""
+    pub src: str = ""
+    pub loading: str = ""
+    pub has_from: bool = false
+    pub from_x: f64 = 0.0
+    pub from_y: f64 = 0.0
+    pub from_w: f64 = 0.0
+    pub from_h: f64 = 0.0
+    pub has_to: bool = false
+    pub to_x: f64 = 0.0
+    pub to_y: f64 = 0.0
+    pub to_w: f64 = 0.0
+    pub to_h: f64 = 0.0
+    pub is_html5: bool = false
+    pub has_drag_to: bool = false
+}
+
+@derive(std.Json)
+pub struct RlDragPlan {
+    pub ok: bool = true
+    pub error: str = ""
+    pub fx: f64 = 0.0
+    pub fy: f64 = 0.0
+    pub tx: f64 = 0.0
+    pub ty: f64 = 0.0
+    pub strategy: str = ""
+    pub steps: u64 = 0
+    pub synthetic_events: Vec<str> = []
+}
+
+fn rl_collapse_ws(s: str) -> str {
+    let b = std.bytes.of_str(s.trim())
+    let out: Vec<u8> = []
+    let prev_ws = false
+    let i: u64 = 0
+    while (i < b.len()) {
+        let c = b[i]
+        let is_ws = c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8
+        if (is_ws) {
+            if (!prev_ws) {
+                out.push(32u8)
+                prev_ws = true
+            }
+        } else {
+            out.push(c)
+            prev_ws = false
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+pub fn rl_same_text(expected: str, actual: str) -> bool {
+    rl_collapse_ws(expected) == rl_collapse_ws(actual)
+}
+
+fn rl_jget(v: JsonVal, key: str) -> Option<JsonVal> {
+    match (v) {
+        JsonVal.Obj { entries } => {
+            let i: u64 = 0
+            while (i < entries.len()) {
+                if (entries[i].key == key) {
+                    return .Some(clone_json_val(entries[i].val))
+                }
+                i += 1
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+fn rl_jstr(v: JsonVal, key: str) -> str {
+    match (rl_jget(v, key)) {
+        .Some(JsonVal.Str { v: s }) => s
+        _ => ""
+    }
+}
+
+fn rl_jbool(v: JsonVal, key: str) -> bool {
+    match (rl_jget(v, key)) {
+        .Some(JsonVal.Bool { v: b }) => b
+        _ => false
+    }
+}
+
+fn rl_is_shorthand_role(k: str) -> bool {
+    k == "heading" || k == "button" || k == "link" || k == "textbox" || k == "tab" || k == "dialog" || k == "checkbox" || k == "combobox" || k == "radio" || k == "menuitem" || k == "option" || k == "switch" || k == "img"
+}
+
+fn rl_is_known_target_kind(k: str) -> bool {
+    k == "testid" || k == "text" || k == "label" || k == "placeholder" || k == "xpath" || k == "css"
+}
+
+fn rl_is_runtime_keep_key(k: str) -> bool {
+    k == "by" || k == "value" || k == "role" || k == "name" || k == "exact" || k == "nth"
+}
+
+pub fn rl_strip_runtime_locator_fields(loc: JsonVal) -> Option<JsonVal> {
+    match (loc) {
+        JsonVal.Obj { entries } => {
+            let kept: Vec<JsonKv> = []
+            let has_by = false
+            let i: u64 = 0
+            while (i < entries.len()) {
+                let k = entries[i].key.clone()
+                if (rl_is_runtime_keep_key(k)) {
+                    if (k == "by") {
+                        match (entries[i].val) {
+                            JsonVal.Str { v: bv } => {
+                                if (bv.len() > 0) { has_by = true }
+                            }
+                            _ => {}
+                        }
+                    }
+                    kept.push(JsonKv { key: k, val: clone_json_val(entries[i].val) })
+                }
+                i += 1
+            }
+            if (!has_by) {
+                return .None
+            }
+            .Some(JsonVal.Obj { entries: kept })
+        }
+        _ => .None
+    }
+}
+
+pub fn rl_parse_target_locator(spec: str, ctx_opt: Option<JsonVal>) -> JsonVal {
+    let raw = spec.trim().clone()
+    let entries: Vec<JsonKv> = []
+    let eq_raw = raw.find("=") ?? raw.len()
+    let matched_prefix = false
+    if (eq_raw > 0 && eq_raw < raw.len()) {
+        let kind = raw[0..eq_raw].trim().clone()
+        let eq_orig = spec.find("=") ?? spec.len()
+        let raw_val = if (eq_orig < spec.len()) { spec[eq_orig + 1..spec.len()].clone() } else { "" }
+        let value = if (kind == "text") { raw_val } else { raw_val.trim().clone() }
+        if (rl_is_known_target_kind(kind) && value.len() > 0) {
+            entries.push(JsonKv { key: "by", val: JsonVal.Str { v: kind } })
+            entries.push(JsonKv { key: "value", val: JsonVal.Str { v: value } })
+            matched_prefix = true
+        } else if (rl_is_shorthand_role(kind) && value.len() > 0) {
+            entries.push(JsonKv { key: "by", val: JsonVal.Str { v: "role" } })
+            entries.push(JsonKv { key: "role", val: JsonVal.Str { v: kind } })
+            entries.push(JsonKv { key: "name", val: JsonVal.Str { v: value } })
+            matched_prefix = true
+        } else if (kind == "role" && value.len() > 0) {
+            let lb = value.find("[") ?? value.len()
+            let rb = value.find("]") ?? value.len()
+            let r_name = ""
+            let r_role = ""
+            if (lb > 0 && lb < rb && rb == value.len() - 1) {
+                r_role = value[0..lb].trim().clone()
+                let inner = value[lb + 1..rb].trim().clone()
+                let ieq = inner.find("=") ?? inner.len()
+                if (ieq < inner.len() && ascii_lower(inner[0..ieq].trim()) == "name") {
+                    let nv = inner[ieq + 1..inner.len()].trim().clone()
+                    if (nv.len() >= 2) {
+                        let nb = std.bytes.of_str(nv)
+                        if ((nb[0] == 34u8 && nb[nb.len() - 1] == 34u8) || (nb[0] == 39u8 && nb[nb.len() - 1] == 39u8)) {
+                            r_name = nv[1..nv.len() - 1].clone()
+                        } else {
+                            r_name = nv
+                        }
+                    } else {
+                        r_name = nv
+                    }
+                }
+            } else {
+                let col = value.find(":") ?? value.len()
+                if (col < value.len()) {
+                    r_role = value[0..col].trim().clone()
+                    r_name = value[col + 1..value.len()].trim().clone()
+                } else {
+                    r_role = value
+                }
+            }
+            entries.push(JsonKv { key: "by", val: JsonVal.Str { v: "role" } })
+            entries.push(JsonKv { key: "role", val: JsonVal.Str { v: r_role } })
+            if (r_name.len() > 0) {
+                entries.push(JsonKv { key: "name", val: JsonVal.Str { v: r_name } })
+            }
+            matched_prefix = true
+        }
+    }
+    if (!matched_prefix) {
+        if (raw.starts_with("//") || raw.starts_with(".//")) {
+            entries.push(JsonKv { key: "by", val: JsonVal.Str { v: "xpath" } })
+            entries.push(JsonKv { key: "value", val: JsonVal.Str { v: raw } })
+        } else {
+            entries.push(JsonKv { key: "by", val: JsonVal.Str { v: "css" } })
+            entries.push(JsonKv { key: "value", val: JsonVal.Str { v: raw } })
+        }
+    }
+    match (ctx_opt) {
+        .Some(cv) => {
+            let is_non_empty = match (cv) {
+                JsonVal.Arr { items } => items.len() > 0
+                _ => false
+            }
+            if (is_non_empty) {
+                entries.push(JsonKv { key: "context", val: clone_json_val(cv) })
+            }
+        }
+        .None => {}
+    }
+    JsonVal.Obj { entries: entries }
+}
+
+pub fn rl_recorded_field(candidates: JsonVal) -> (bool, JsonVal, JsonVal) {
+    let items: Vec<JsonVal> = match (candidates) {
+        JsonVal.Arr { items } => items
+        _ => []
+    }
+    if (items.len() < 3) {
+        return (false, JsonVal.Null, JsonVal.Null)
+    }
+    let first = clone_json_val(items[0])
+    let xpath = clone_json_val(items[items.len() - 1])
+    if (rl_jstr(first, "by") != "label" || rl_jstr(xpath, "by") != "xpath") {
+        return (false, JsonVal.Null, JsonVal.Null)
+    }
+    let xp_val = rl_jstr(xpath, "value")
+    let xp_ok = xp_val.starts_with(".//*[@id=") || xp_val.starts_with(".//*[@data-testid=") || (rl_jbool(xpath, "fragile") && xp_val.contains("local-name()"))
+    if (!xp_ok) {
+        return (false, JsonVal.Null, JsonVal.Null)
+    }
+    let first_val = rl_jstr(first, "value")
+    let found_role = false
+    let role_item = JsonVal.Null
+    let found_css = false
+    let css_item = JsonVal.Null
+    let i: u64 = 0
+    while (i < items.len()) {
+        let it = clone_json_val(items[i])
+        let by = rl_jstr(it, "by")
+        if (!found_role && by == "role" && rl_jstr(it, "name") == first_val) {
+            found_role = true
+            role_item = it
+        } else if (!found_css && by == "css") {
+            found_css = true
+            css_item = it
+        }
+        i += 1
+    }
+    if (!found_role || !found_css) {
+        return (false, JsonVal.Null, JsonVal.Null)
+    }
+    // primary = { ...first, conflict_role: role.role }
+    let prim_entries: Vec<JsonKv> = match (first) {
+        JsonVal.Obj { entries } => entries
+        _ => []
+    }
+    prim_entries.push(JsonKv { key: "conflict_role", val: JsonVal.Str { v: rl_jstr(role_item, "role") } })
+    let primary = JsonVal.Obj { entries: prim_entries }
+
+    // guarded = clone(role) without nth, with unique: true, optional anchor
+    let guard_entries: Vec<JsonKv> = []
+    match (role_item) {
+        JsonVal.Obj { entries } => {
+            let j: u64 = 0
+            while (j < entries.len()) {
+                if (entries[j].key != "nth") {
+                    guard_entries.push(JsonKv { key: entries[j].key.clone(), val: clone_json_val(entries[j].val) })
+                }
+                j += 1
+            }
+        }
+        _ => {}
+    }
+    guard_entries.push(JsonKv { key: "unique", val: JsonVal.Bool { v: true } })
+    let css_val = rl_jstr(css_item, "value")
+    let has_nth = match (rl_jget(css_item, "nth")) {
+        .Some(JsonVal.Null) => false
+        .Some(JsonVal.Bool { v: false }) => false
+        .Some(JsonVal.Num { raw: "0" }) => false
+        .Some(_) => true
+        .None => false
+    }
+    if (!has_nth && css_val.starts_with("#") && !css_val.contains(" > ")) {
+        let anc: Vec<JsonKv> = []
+        anc.push(JsonKv { key: "by", val: JsonVal.Str { v: "css" } })
+        anc.push(JsonKv { key: "value", val: JsonVal.Str { v: css_val } })
+        guard_entries.push(JsonKv { key: "anchor", val: JsonVal.Obj { entries: anc } })
+    }
+    (true, primary, JsonVal.Obj { entries: guard_entries })
+}
+
+fn rl_extract_quoted_after(haystack: str, needle_low: str) -> str {
+    let low = ascii_lower(haystack)
+    let pos = low.find(needle_low) ?? low.len()
+    if (pos >= low.len()) {
+        return ""
+    }
+    let idx = pos + needle_low.len()
+    let b = std.bytes.of_str(haystack)
+    while (idx < b.len() && (b[idx] == 32u8 || b[idx] == 9u8)) {
+        idx += 1
+    }
+    if (idx < b.len() && b[idx] == 61u8) {
+        idx += 1
+    }
+    while (idx < b.len() && (b[idx] == 32u8 || b[idx] == 9u8)) {
+        idx += 1
+    }
+    if (idx >= b.len()) {
+        return ""
+    }
+    let q = b[idx]
+    if (q != 34u8 && q != 39u8) {
+        return ""
+    }
+    let start = idx + 1
+    let end = start
+    while (end < b.len() && b[end] != q) {
+        end += 1
+    }
+    if (end >= b.len()) {
+        return ""
+    }
+    haystack[start..end].trim().clone()
+}
+
+fn rl_detect_xpath_tag(xp: str) -> str {
+    let low = ascii_lower(xp)
+    if (low.contains("//button")) { return "button" }
+    if (low.contains("//input")) { return "input" }
+    if (low.contains("//textarea")) { return "textarea" }
+    if (low.contains("//select")) { return "select" }
+    if (low.contains("//img")) { return "img" }
+    if (low.contains("//a[") || low.contains("//a/") || low.ends_with("//a")) { return "a" }
+    ""
+}
+
+fn rl_mk_loc(by: str, val: str, role: str, name: str, ctx_opt: Option<JsonVal>) -> JsonVal {
+    let es: Vec<JsonKv> = []
+    es.push(JsonKv { key: "by", val: JsonVal.Str { v: by.clone() } })
+    if (val.len() > 0) {
+        es.push(JsonKv { key: "value", val: JsonVal.Str { v: val.clone() } })
+    }
+    if (role.len() > 0) {
+        es.push(JsonKv { key: "role", val: JsonVal.Str { v: role.clone() } })
+    }
+    if (name.len() > 0) {
+        es.push(JsonKv { key: "name", val: JsonVal.Str { v: name.clone() } })
+    }
+    match (ctx_opt) {
+        .Some(c) => {
+            es.push(JsonKv { key: "context", val: clone_json_val(c) })
+        }
+        .None => {}
+    }
+    JsonVal.Obj { entries: es }
+}
+
+pub fn rl_extract_semantic_locators_from_xpath(xp: str, ctx_opt: Option<JsonVal>) -> Vec<JsonVal> {
+    let out: Vec<JsonVal> = []
+    let tag = rl_detect_xpath_tag(xp)
+    let tid = rl_extract_quoted_after(xp, "@data-testid")
+    if (tid.len() > 0) {
+        out.push(rl_mk_loc("testid", tid, "", "", ctx_opt))
+    }
+    let ph = rl_extract_quoted_after(xp, "@placeholder")
+    if (ph.len() > 0) {
+        out.push(rl_mk_loc("placeholder", ph, "", "", ctx_opt))
+    }
+    let al = rl_extract_quoted_after(xp, "@aria-label")
+    if (al.len() > 0) {
+        out.push(rl_mk_loc("label", al.clone(), "", "", ctx_opt))
+        let esc = json_escape(al)
+        out.push(rl_mk_loc("css", "[aria-label=\"$esc\"]", "", "", ctx_opt))
+    }
+    let nm = rl_extract_quoted_after(xp, "@name")
+    if (nm.len() > 0 && (tag == "input" || tag == "textarea" || tag == "select")) {
+        let esc = json_escape(nm)
+        out.push(rl_mk_loc("css", "$tag[name=\"$esc\"]", "", "", ctx_opt))
+    }
+    let alt = rl_extract_quoted_after(xp, "@alt")
+    if (alt.len() > 0 && tag == "img") {
+        let esc = json_escape(alt)
+        out.push(rl_mk_loc("css", "img[alt=\"$esc\"]", "", "", ctx_opt))
+    }
+    let ttl = rl_extract_quoted_after(xp, "@title")
+    if (ttl.len() > 0) {
+        let pref = if (tag.len() > 0) { tag.clone() } else { "*" }
+        let esc = json_escape(ttl)
+        out.push(rl_mk_loc("css", "$pref[title=\"$esc\"]", "", "", ctx_opt))
+    }
+    let txt = rl_extract_quoted_after(xp, "normalize-space(.)")
+    if (txt.len() == 0) {
+        txt = rl_extract_quoted_after(xp, "normalize-space()")
+    }
+    if (txt.len() == 0) {
+        txt = rl_extract_quoted_after(xp, "text()")
+    }
+    if (txt.len() > 0 && txt.len() <= 80) {
+        let role_attr = ascii_lower(rl_extract_quoted_after(xp, "@role"))
+        if (tag == "button") {
+            out.push(rl_mk_loc("role", "", "button", txt.clone(), ctx_opt))
+        } else if (tag == "a") {
+            out.push(rl_mk_loc("role", "", "link", txt.clone(), ctx_opt))
+        } else if (role_attr == "button" || role_attr == "link" || role_attr == "tab" || role_attr == "menuitem" || role_attr == "checkbox" || role_attr == "switch" || role_attr == "radio" || role_attr == "combobox" || role_attr == "textbox") {
+            out.push(rl_mk_loc("role", "", role_attr, txt.clone(), ctx_opt))
+        }
+        if (txt.len() >= 2) {
+            out.push(rl_mk_loc("text", txt, "", "", ctx_opt))
+        }
+    }
+    out
+}
+
+pub fn rl_derive_semantic_fallbacks(candidates: JsonVal) -> Vec<JsonVal> {
+    let items: Vec<JsonVal> = match (candidates) {
+        JsonVal.Arr { items } => items
+        _ => []
+    }
+    let seen: Vec<str> = []
+    let i: u64 = 0
+    while (i < items.len()) {
+        match (rl_strip_runtime_locator_fields(clone_json_val(items[i]))) {
+            .Some(st) => {
+                let sig = encode_json_val(st)
+                if (!ri_vec_has(seen, sig)) {
+                    seen.push(sig)
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    let out: Vec<JsonVal> = []
+    let j: u64 = 0
+    while (j < items.len()) {
+        let it = clone_json_val(items[j])
+        let by = rl_jstr(it, "by")
+        let val = rl_jstr(it, "value")
+        let ctx_opt = rl_jget(it, "context")
+        let derived: Vec<JsonVal> = []
+        if (by == "xpath" && val.len() > 0) {
+            derived = rl_extract_semantic_locators_from_xpath(val, ctx_opt)
+        } else if (by == "css" && val.len() > 0) {
+            let ph = rl_extract_quoted_after(val, "[placeholder")
+            if (ph.len() > 0) { derived.push(rl_mk_loc("placeholder", ph, "", "", ctx_opt)) }
+            let al = rl_extract_quoted_after(val, "[aria-label")
+            if (al.len() > 0) { derived.push(rl_mk_loc("label", al, "", "", ctx_opt)) }
+            let tid = rl_extract_quoted_after(val, "[data-testid")
+            if (tid.len() > 0) { derived.push(rl_mk_loc("testid", tid, "", "", ctx_opt)) }
+        }
+        let k: u64 = 0
+        while (k < derived.len()) {
+            let cand = clone_json_val(derived[k])
+            match (rl_strip_runtime_locator_fields(clone_json_val(cand))) {
+                .Some(st) => {
+                    let sig = encode_json_val(st)
+                    if (!ri_vec_has(seen, sig)) {
+                        seen.push(sig)
+                        out.push(cand)
+                    }
+                }
+                .None => {}
+            }
+            k += 1
+        }
+        j += 1
+    }
+    out
+}
+
+pub fn rl_is_named_frame_src(src: str, loading: str) -> bool {
+    let s = ascii_lower(src.trim())
+    s.len() > 0 && !s.starts_with("about:") && !s.starts_with("javascript:") && ascii_lower(loading.trim()) != "lazy"
+}
+
+pub fn rl_is_blank_frame_url(url: str) -> bool {
+    url.len() == 0 || ascii_lower(url) == "about:blank"
+}
+
+pub fn rl_compute_drag_plan(has_from: bool, fx0: f64, fy0: f64, fw: f64, fh: f64, has_to: bool, tx0: f64, ty0: f64, tw: f64, th: f64, is_html5: bool, has_drag_to: bool) -> RlDragPlan {
+    if (!has_from || !has_to) {
+        return RlDragPlan { ok: false, error: RL_DRAG_MISSING_BOX_ERR }
+    }
+    let fx = fx0 + fw / 2.0
+    let fy = fy0 + fh / 2.0
+    let tx = tx0 + tw / 2.0
+    let ty = ty0 + th / 2.0
+    if (is_html5 && has_drag_to) {
+        return RlDragPlan { ok: true, fx: fx, fy: fy, tx: tx, ty: ty, strategy: "drag_to", steps: 0, synthetic_events: [] }
+    }
+    if (is_html5 && !has_drag_to) {
+        return RlDragPlan {
+            ok: true,
+            fx: fx,
+            fy: fy,
+            tx: tx,
+            ty: ty,
+            strategy: "mouse_and_html5_events",
+            steps: RL_DRAG_STEPS,
+            synthetic_events: ["dragstart", "dragenter", "dragover", "drop", "dragend"],
+        }
+    }
+    RlDragPlan { ok: true, fx: fx, fy: fy, tx: tx, ty: ty, strategy: "mouse_only", steps: RL_DRAG_STEPS, synthetic_events: [] }
+}
+
+pub fn route_replay_locator_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<RlLocatorEvalReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let op = ascii_lower(req.op.trim())
+    if (op == "parse_target") {
+        let (ok_c, ctx_v) = parse_json_val(req.context_json)
+        if (!ok_c) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_context_json\"}"), state: clone_state(state), dirty: false }
+        }
+        let loc = rl_parse_target_locator(req.spec, .Some(ctx_v))
+        let loc_s = encode_json_val(loc)
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"locator\":$loc_s,\"backend\":\"blood\"}"), state: clone_state(state), dirty: false }
+    }
+    if (op == "strip_runtime") {
+        let (ok_p, loc_v) = parse_json_val(req.spec)
+        if (!ok_p) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_spec_json\"}"), state: clone_state(state), dirty: false }
+        }
+        let loc_s = match (rl_strip_runtime_locator_fields(loc_v)) {
+            .Some(v) => encode_json_val(v)
+            .None => "null"
+        }
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"locator\":$loc_s,\"backend\":\"blood\"}"), state: clone_state(state), dirty: false }
+    }
+    if (op == "recorded_field") {
+        let (ok_c, cands) = parse_json_val(req.candidates_json)
+        if (!ok_c) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_candidates_json\"}"), state: clone_state(state), dirty: false }
+        }
+        let (matched, prim, guard) = rl_recorded_field(cands)
+        let ps = encode_json_val(prim)
+        let gs = encode_json_val(guard)
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"matched\":$matched,\"primary\":$ps,\"guarded\":$gs,\"backend\":\"blood\"}"), state: clone_state(state), dirty: false }
+    }
+    if (op == "derive_semantic_fallbacks") {
+        let (ok_c, cands) = parse_json_val(req.candidates_json)
+        if (!ok_c) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_candidates_json\"}"), state: clone_state(state), dirty: false }
+        }
+        let fbs = rl_derive_semantic_fallbacks(cands)
+        let fbs_s = encode_json_val(JsonVal.Arr { items: fbs })
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"fallbacks\":$fbs_s,\"backend\":\"blood\"}"), state: clone_state(state), dirty: false }
+    }
+    if (op == "same_text") {
+        let same = rl_same_text(req.expected, req.actual)
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"same\":$same,\"backend\":\"blood\"}"), state: clone_state(state), dirty: false }
+    }
+    if (op == "frame_identity") {
+        let (ok_c, cands) = parse_json_val(req.candidates_json)
+        if (!ok_c) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_candidates_json\"}"), state: clone_state(state), dirty: false }
+        }
+        let fid = se_extract_frame_identity(cands, req.frame_url)
+        let named = rl_is_named_frame_src(req.src, req.loading)
+        let blank = rl_is_blank_frame_url(req.frame_url)
+        let wp = json_escape(fid.wanted_path)
+        let sh = json_escape(fid.src_hint)
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"wanted_path\":\"$wp\",\"src_hint\":\"$sh\",\"has_identity\":${fid.has_identity},\"named_src\":$named,\"blank_url\":$blank,\"backend\":\"blood\"}"), state: clone_state(state), dirty: false }
+    }
+    if (op == "drag_plan") {
+        let dp = rl_compute_drag_plan(req.has_from, req.from_x, req.from_y, req.from_w, req.from_h, req.has_to, req.to_x, req.to_y, req.to_w, req.to_h, req.is_html5, req.has_drag_to)
+        let dp_s = std.json.encode(dp)
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":${dp.ok},\"plan\":$dp_s,\"backend\":\"blood\"}"), state: clone_state(state), dirty: false }
+    }
+    RouteResult {
+        response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"unknown_op\"}"),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "R77 replay_locator parse_target, fallbacks, recorded_field, and drag_plan" {
+    let l1 = rl_parse_target_locator("button=Submit", .None)
+    assert(rl_jstr(l1, "by") == "role" && rl_jstr(l1, "role") == "button" && rl_jstr(l1, "name") == "Submit")
+    let l2 = rl_parse_target_locator("role=tab[name=\"Orders\"]", .None)
+    assert(rl_jstr(l2, "role") == "tab" && rl_jstr(l2, "name") == "Orders")
+    let l3 = rl_parse_target_locator("text= hello ", .None)
+    assert(rl_jstr(l3, "by") == "text" && rl_jstr(l3, "value") == " hello ")
+    assert(rl_same_text("  Hello   world \n", "Hello world"))
+    assert(!rl_is_named_frame_src("about:blank", ""))
+    assert(rl_is_named_frame_src("/embed", ""))
+    assert(rl_is_blank_frame_url("ABOUT:BLANK"))
+    let (_, cands) = parse_json_val("[{\"by\":\"xpath\",\"value\":\"//button[@data-testid='save-btn' and normalize-space(.)='Save']\"}]")
+    let fbs = rl_derive_semantic_fallbacks(cands)
+    assert(fbs.len() == 3)
+    let dp = rl_compute_drag_plan(true, 10.0, 20.0, 100.0, 40.0, true, 200.0, 100.0, 60.0, 20.0, true, false)
+    assert(dp.ok && dp.strategy == "mouse_and_html5_events" && dp.steps == 16 && dp.synthetic_events.len() == 5)
+    let dp_miss = rl_compute_drag_plan(true, 0.0, 0.0, 10.0, 10.0, false, 0.0, 0.0, 0.0, 0.0, false, false)
+    assert(!dp_miss.ok)
+}

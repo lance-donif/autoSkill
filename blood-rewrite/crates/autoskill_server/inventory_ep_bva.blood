@@ -702,3 +702,13 @@ test "test_inventory_ep_bva_and_obligations" {
     assert(ob_res.requirement_obligations.len() == 1)
     assert(ob_res.warnings.len() == 1)
 }
+
+pub fn cli_ep_bva_card_json(body: str) -> (u64, str) {
+    let req = std.json.decode<EpBvaCardReq>(body) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"ok\":false,\"error\":\"invalid_json\"}")
+        }
+    }
+    let res = ep_build_batch_card(req)
+    (0, std.json.encode(res))
+}

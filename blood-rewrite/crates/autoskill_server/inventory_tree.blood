@@ -1,0 +1,836 @@
+namespace autoskill_server
+
+// R77 Track 3: inventory/html-ast-analyzer.mts + inventory/state-tree.mts + inventory/deduplicate.mts
+// Reuses sg_normalize_node_kind (design_validator.blood), normalize_route_pattern (design_priority.blood),
+// sha256_hex_str (network_evidence.blood), str_lt (json_ast.blood).
+// - POST /api/inventory/state-tree/analyze
+// - POST /api/inventory/controls/deduplicate
+
+pub const IT_MAX_STATE_TREE_DEPTH: u64 = 32
+
+@derive(std.Json)
+pub struct StateTreeEntryAction {
+    pub action: str = ""
+    pub locator: str = ""
+    pub selector: str = ""
+    pub target: str = ""
+    pub display_name: str = ""
+    pub label: str = ""
+    pub name: str = ""
+    pub value: str = ""
+    pub has_value: bool = false
+    pub url: str = ""
+}
+
+@derive(std.Json)
+pub struct StateTreeNodeInput {
+    pub page_id: str = ""
+    pub parent_page_id: str = ""
+    pub node_kind: str = "page"
+    pub route_pattern: str = ""
+    pub sample_url: str = ""
+    pub title: str = ""
+    pub state_hash: str = ""
+    pub first_seen_at: str = ""
+    pub entry_actions: Vec<StateTreeEntryAction> = []
+}
+
+@derive(std.Json)
+pub struct StateTreeCaseAnchor {
+    pub case_id: str = ""
+    pub anchor_node_id: str = ""
+    pub archived: bool = false
+}
+
+@derive(std.Json)
+pub struct StateTreeHtmlInput {
+    pub url: str = ""
+    pub html: str = ""
+}
+
+@derive(std.Json)
+pub struct StateTreeAnalyzeReq {
+    pub nodes: Vec<StateTreeNodeInput> = []
+    pub cases: Vec<StateTreeCaseAnchor> = []
+    pub anchor_node_id: str = ""
+    pub check_page_id: str = ""
+    pub check_parent_page_id: str = ""
+    pub reuse_route_pattern: str = ""
+    pub reuse_node_kind: str = "page"
+    pub reuse_state_hash: str = ""
+    pub html_input: StateTreeHtmlInput = StateTreeHtmlInput {}
+}
+
+@derive(std.Json)
+pub struct NormalizedEntryActionOut {
+    pub action: str = ""
+    pub locator: str = ""
+    pub display_name: str = ""
+    pub value: str = ""
+    pub has_value: bool = false
+    pub url: str = ""
+    pub node_id: str = ""
+    pub node_label: str = ""
+}
+
+@derive(std.Json)
+pub struct AncestorNodeOut {
+    pub node_id: str = ""
+    pub node_kind: str = "page"
+    pub parent_page_id: str = ""
+    pub route_pattern: str = ""
+    pub sample_url: str = ""
+    pub label: str = ""
+    pub entry_actions: Vec<NormalizedEntryActionOut> = []
+}
+
+@derive(std.Json)
+pub struct HtmlAstSummaryOut {
+    pub engine: str = "fallback"
+    pub url: str = ""
+    pub script_count: u64 = 0
+    pub inline_handler_count: u64 = 0
+    pub has_js_behavior: bool = false
+    pub has_window_dialog_api: bool = false
+    pub has_ajax_or_async: bool = false
+    pub has_shadow_dom: bool = false
+    pub links_count: u64 = 0
+    pub buttons_count: u64 = 0
+    pub inputs_count: u64 = 0
+    pub has_native_details: bool = false
+    pub details_count: u64 = 0
+    pub has_native_dialog_el: bool = false
+    pub hidden_elements_count: u64 = 0
+    pub iframe_count: u64 = 0
+    pub empty_iframe_count: u64 = 0
+    pub table_count: u64 = 0
+    pub has_colspan_or_rowspan: bool = false
+    pub archetype: str = "pure_static"
+}
+
+@derive(std.Json)
+pub struct StateTreeAnalyzeRes {
+    pub ok: bool = true
+    pub ancestor_nodes: Vec<AncestorNodeOut> = []
+    pub ancestor_entry_actions: Vec<NormalizedEntryActionOut> = []
+    pub cycle_detected: bool = false
+    pub would_create_cycle: bool = false
+    pub reusable_node_id: str = ""
+    pub downstream_case_count: u64 = 0
+    pub anchor_is_auth_route: bool = false
+    pub html_analysis: HtmlAstSummaryOut = HtmlAstSummaryOut {}
+    pub backend: str = "blood"
+}
+
+@derive(std.Json)
+pub struct InvControlInput {
+    pub control_id: str = ""
+    pub page_id: str = ""
+    pub feature_id: str = ""
+    pub name: str = ""
+    pub label: str = ""
+    pub field: str = ""
+    pub role: str = ""
+    pub tag: str = ""
+    pub input_type: str = ""
+    pub control_kind: str = ""
+    pub selector: str = ""
+    pub click_target: str = ""
+    pub locator_json: str = ""
+    pub constraints_json: str = ""
+    pub in_dialog: bool = false
+    pub has_in_dialog: bool = false
+    pub in_global_nav: bool = false
+    pub has_in_global_nav: bool = false
+    pub dialog_label: str = ""
+    pub frame_path: Vec<str> = []
+    pub frame_selector: str = ""
+    pub shadow_path: Vec<str> = []
+    pub source: str = ""
+    pub last_seen_at: str = ""
+}
+
+@derive(std.Json)
+pub struct InvControlsDedupReq {
+    pub existing: Vec<InvControlInput> = []
+    pub incoming: Vec<InvControlInput> = []
+    pub canonicalize_missing_ids: bool = false
+}
+
+@derive(std.Json)
+pub struct InvControlsDedupRes {
+    pub ok: bool = true
+    pub controls: Vec<InvControlInput> = []
+    pub input_count: u64 = 0
+    pub output_count: u64 = 0
+    pub merged_count: u64 = 0
+    pub backend: str = "blood"
+}
+
+fn it_ascii_upper(raw: str) -> str {
+    let b = std.bytes.of_str(raw)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < b.len()) {
+        let c = b[i]
+        if (c >= 97u8 && c <= 122u8) { out.push(c - 32u8) } else { out.push(c) }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? raw.clone()
+}
+
+fn it_count_substr(hay: str, needle: str) -> u64 {
+    if (needle.len() == 0 || hay.len() < needle.len()) {
+        return 0
+    }
+    let cnt: u64 = 0
+    let pos: u64 = 0
+    while (pos + needle.len() <= hay.len()) {
+        let sub = hay[pos..hay.len()]
+        let found = sub.find(needle) ?? sub.len()
+        if (found >= sub.len()) {
+            return cnt
+        }
+        cnt += 1
+        pos = pos + found + needle.len()
+    }
+    cnt
+}
+
+pub fn it_analyze_html_ast(html: str, url: str) -> HtmlAstSummaryOut {
+    let lo = ascii_lower(html)
+    let script_count = it_count_substr(lo, "<script")
+    let inline_cnt = it_count_substr(lo, "onclick=") + it_count_substr(lo, "onchange=") + it_count_substr(lo, "onsubmit=") + it_count_substr(lo, "oninput=") + it_count_substr(lo, "onkeydown=") + it_count_substr(lo, "onkeyup=") + it_count_substr(lo, "onload=") + it_count_substr(lo, "onblur=") + it_count_substr(lo, "onfocus=")
+    let has_js = script_count > 0 || inline_cnt > 0 || lo.contains("javascript:")
+    let has_win_dlg = lo.contains("alert(") || lo.contains("confirm(") || lo.contains("prompt(")
+    let has_ajax = lo.contains("fetch(") || lo.contains("xmlhttprequest") || lo.contains("settimeout(") || lo.contains("setinterval(") || lo.contains("createelement") || lo.contains("appendchild") || lo.contains("innerhtml")
+    let has_shadow = lo.contains("attachshadow(")
+    let links = it_count_substr(lo, "<a ")
+    let buttons = it_count_substr(lo, "<button")
+    let inputs = it_count_substr(lo, "<input") + it_count_substr(lo, "<select") + it_count_substr(lo, "<textarea")
+    let details = it_count_substr(lo, "<details")
+    let has_dlg_el = lo.contains("<dialog")
+    let hidden = it_count_substr(lo, "aria-hidden=\"true\"") + it_count_substr(lo, "display:none") + it_count_substr(lo, "display: none") + it_count_substr(lo, "visibility:hidden")
+    let iframes = it_count_substr(lo, "<iframe")
+    let empty_iframes = it_count_substr(lo, "src=\"about:blank\"") + it_count_substr(lo, "src='about:blank'")
+    let tables = it_count_substr(lo, "<table")
+    let has_span = lo.contains("colspan=") || lo.contains("rowspan=")
+
+    let arch = if (has_win_dlg) {
+        "real_native_dialog"
+    } else if (has_ajax && !has_shadow) {
+        "real_async_form"
+    } else if (has_shadow && !has_ajax && inline_cnt == 0) {
+        "shadow_dom_page"
+    } else if (has_js && (buttons > 0 || inputs > 0 || inline_cnt > 0)) {
+        "real_interactive"
+    } else if (iframes > 0 && empty_iframes >= iframes && !has_js) {
+        "static_iframe_shell"
+    } else if (details > 0 && !has_js) {
+        if (hidden > 0) { "static_hidden_content" } else { "native_disclosure_widget" }
+    } else if (hidden > 0) {
+        "static_hidden_content"
+    } else {
+        "pure_static"
+    }
+
+    HtmlAstSummaryOut {
+        engine: "fallback",
+        url: url.clone(),
+        script_count: script_count,
+        inline_handler_count: inline_cnt,
+        has_js_behavior: has_js,
+        has_window_dialog_api: has_win_dlg,
+        has_ajax_or_async: has_ajax,
+        has_shadow_dom: has_shadow,
+        links_count: links,
+        buttons_count: buttons,
+        inputs_count: inputs,
+        has_native_details: details > 0,
+        details_count: details,
+        has_native_dialog_el: has_dlg_el,
+        hidden_elements_count: hidden,
+        iframe_count: iframes,
+        empty_iframe_count: empty_iframes,
+        table_count: tables,
+        has_colspan_or_rowspan: has_span,
+        archetype: arch,
+    }
+}
+
+pub fn it_is_auth_route_pattern(route_or_url: str) -> bool {
+    let lo = ascii_lower(route_or_url.trim())
+    if (lo.len() == 0) {
+        return false
+    }
+    let segs = lo.split("/")
+    let i: u64 = 0
+    while (i < segs.len()) {
+        let s = segs[i].trim()
+        if (s == "login" || s == "signin" || s == "sign-in" || s == "auth" || s == "passport" || s == "sso" || s.starts_with("login?") || s.starts_with("signin?") || s.starts_with("auth?")) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn it_find_node_idx(nodes: Vec<StateTreeNodeInput>, page_id: str) -> Option<u64> {
+    let i: u64 = 0
+    while (i < nodes.len()) {
+        if (nodes[i].page_id.trim() == page_id) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn it_would_create_parent_cycle(nodes: Vec<StateTreeNodeInput>, page_id: str, parent_page_id: str) -> bool {
+    let p = page_id.trim().clone()
+    let par = parent_page_id.trim().clone()
+    if (par.len() == 0) {
+        return false
+    }
+    if (p.len() == 0 || p == par) {
+        return true
+    }
+    let visited: Vec<str> = [p]
+    let cursor = par
+    let depth: u64 = 0
+    while (depth < IT_MAX_STATE_TREE_DEPTH && cursor.len() > 0) {
+        if (ri_vec_has(visited, cursor)) {
+            return true
+        }
+        visited.push(cursor.clone())
+        match (it_find_node_idx(nodes, cursor)) {
+            .Some(idx) => {
+                cursor = nodes[idx].parent_page_id.trim().clone()
+            }
+            .None => {
+                return false
+            }
+        }
+        depth += 1
+    }
+    cursor.len() > 0
+}
+
+pub fn it_find_reusable_state_node(nodes: Vec<StateTreeNodeInput>, route_pattern: str, node_kind: str, state_hash: str) -> str {
+    let rp = route_pattern.trim()
+    let sh = state_hash.trim()
+    if (rp.len() == 0 || sh.len() == 0) {
+        return ""
+    }
+    let nk = sg_normalize_node_kind(node_kind, "page")
+    let best_id = ""
+    let best_ts = ""
+    let i: u64 = 0
+    while (i < nodes.len()) {
+        let nd = nodes[i]
+        if (nd.route_pattern.trim() == rp && sg_normalize_node_kind(nd.node_kind, "page") == nk && nd.state_hash.trim() == sh) {
+            let cid = nd.page_id.trim().clone()
+            let cts = nd.first_seen_at.trim().clone()
+            if (best_id.len() == 0 || str_lt(cts, best_ts) || (cts == best_ts && str_lt(cid, best_id))) {
+                best_id = cid
+                best_ts = cts
+            }
+        }
+        i += 1
+    }
+    best_id
+}
+
+pub fn it_count_downstream_anchored_cases(nodes: Vec<StateTreeNodeInput>, cases: Vec<StateTreeCaseAnchor>, node_id: str) -> u64 {
+    let root = node_id.trim().clone()
+    if (root.len() == 0) {
+        return 0
+    }
+    let subtree: Vec<str> = [root.clone()]
+    let q: Vec<str> = [root]
+    let head: u64 = 0
+    while (head < q.len()) {
+        let cur = q[head].clone()
+        head += 1
+        let i: u64 = 0
+        while (i < nodes.len()) {
+            let pid = nodes[i].page_id.trim().clone()
+            let par = nodes[i].parent_page_id.trim()
+            if (pid.len() > 0 && par == cur && !ri_vec_has(subtree, pid)) {
+                subtree.push(pid.clone())
+                q.push(pid)
+            }
+            i += 1
+        }
+    }
+    let cnt: u64 = 0
+    let c: u64 = 0
+    while (c < cases.len()) {
+        let anc = cases[c].anchor_node_id.trim()
+        if (!cases[c].archived && anc.len() > 0 && ri_vec_has(subtree, anc)) {
+            cnt += 1
+        }
+        c += 1
+    }
+    cnt
+}
+
+pub fn it_analyze_state_tree(req: StateTreeAnalyzeReq) -> StateTreeAnalyzeRes {
+    let anc_rev: Vec<AncestorNodeOut> = []
+    let visited: Vec<str> = []
+    let cycle_detected = false
+    let cursor = req.anchor_node_id.trim().clone()
+    let depth: u64 = 0
+    while (depth < IT_MAX_STATE_TREE_DEPTH && cursor.len() > 0) {
+        if (ri_vec_has(visited, cursor)) {
+            cycle_detected = true
+            cursor = ""
+        } else {
+            visited.push(cursor.clone())
+            match (it_find_node_idx(req.nodes, cursor)) {
+                .Some(idx) => {
+                    let nd = req.nodes[idx]
+                    let lbl = if (nd.title.trim().len() > 0) { nd.title.trim().clone() } else if (nd.route_pattern.trim().len() > 0) { nd.route_pattern.trim().clone() } else { nd.page_id.trim().clone() }
+                    let eas: Vec<NormalizedEntryActionOut> = []
+                    let k: u64 = 0
+                    while (k < nd.entry_actions.len()) {
+                        let a = nd.entry_actions[k]
+                        let act = ascii_lower(a.action.trim())
+                        if (act.len() > 0) {
+                            let loc = if (a.locator.trim().len() > 0) { a.locator.trim().clone() } else if (a.selector.trim().len() > 0) { a.selector.trim().clone() } else if (a.target.trim().len() > 0) { a.target.trim().clone() } else { a.url.trim().clone() }
+                            let dn = if (a.display_name.trim().len() > 0) { a.display_name.trim().clone() } else if (a.label.trim().len() > 0) { a.label.trim().clone() } else if (a.name.trim().len() > 0) { a.name.trim().clone() } else if (loc.len() > 0) { loc.clone() } else { act.clone() }
+                            eas.push(NormalizedEntryActionOut {
+                                action: act,
+                                locator: loc,
+                                display_name: dn,
+                                value: if (a.has_value) { a.value.clone() } else { "" },
+                                has_value: a.has_value,
+                                url: a.url.trim().clone(),
+                                node_id: nd.page_id.trim().clone(),
+                                node_label: lbl.clone(),
+                            })
+                        }
+                        k += 1
+                    }
+                    anc_rev.push(AncestorNodeOut {
+                        node_id: nd.page_id.trim().clone(),
+                        node_kind: sg_normalize_node_kind(nd.node_kind, "page"),
+                        parent_page_id: nd.parent_page_id.trim().clone(),
+                        route_pattern: nd.route_pattern.trim().clone(),
+                        sample_url: nd.sample_url.trim().clone(),
+                        label: lbl,
+                        entry_actions: eas,
+                    })
+                    cursor = nd.parent_page_id.trim().clone()
+                }
+                .None => {
+                    cursor = ""
+                }
+            }
+        }
+        depth += 1
+    }
+    let anc_nodes: Vec<AncestorNodeOut> = []
+    let flat_actions: Vec<NormalizedEntryActionOut> = []
+    let r: u64 = anc_rev.len()
+    while (r > 0) {
+        r -= 1
+        let an = anc_rev[r]
+        let copied_eas: Vec<NormalizedEntryActionOut> = []
+        let m: u64 = 0
+        while (m < an.entry_actions.len()) {
+            let ea = an.entry_actions[m]
+            let ea_c = NormalizedEntryActionOut {
+                action: ea.action.clone(),
+                locator: ea.locator.clone(),
+                display_name: ea.display_name.clone(),
+                value: ea.value.clone(),
+                has_value: ea.has_value,
+                url: ea.url.clone(),
+                node_id: ea.node_id.clone(),
+                node_label: ea.node_label.clone(),
+            }
+            flat_actions.push(NormalizedEntryActionOut {
+                action: ea.action.clone(),
+                locator: ea.locator.clone(),
+                display_name: ea.display_name.clone(),
+                value: ea.value.clone(),
+                has_value: ea.has_value,
+                url: ea.url.clone(),
+                node_id: ea.node_id.clone(),
+                node_label: ea.node_label.clone(),
+            })
+            copied_eas.push(ea_c)
+            m += 1
+        }
+        anc_nodes.push(AncestorNodeOut {
+            node_id: an.node_id.clone(),
+            node_kind: an.node_kind.clone(),
+            parent_page_id: an.parent_page_id.clone(),
+            route_pattern: an.route_pattern.clone(),
+            sample_url: an.sample_url.clone(),
+            label: an.label.clone(),
+            entry_actions: copied_eas,
+        })
+    }
+    let anchor_is_auth = if (anc_nodes.len() > 0) {
+        it_is_auth_route_pattern(anc_nodes[anc_nodes.len() - 1].route_pattern)
+    } else {
+        false
+    }
+    StateTreeAnalyzeRes {
+        ok: true,
+        ancestor_nodes: anc_nodes,
+        ancestor_entry_actions: flat_actions,
+        cycle_detected: cycle_detected,
+        would_create_cycle: it_would_create_parent_cycle(req.nodes, req.check_page_id, req.check_parent_page_id),
+        reusable_node_id: it_find_reusable_state_node(req.nodes, req.reuse_route_pattern, req.reuse_node_kind, req.reuse_state_hash),
+        downstream_case_count: it_count_downstream_anchored_cases(req.nodes, req.cases, req.anchor_node_id),
+        anchor_is_auth_route: anchor_is_auth,
+        html_analysis: it_analyze_html_ast(req.html_input.html, req.html_input.url),
+        backend: "blood",
+    }
+}
+
+// ---------- Part C: inventory/deduplicate.mts ----------
+
+pub fn it_canonicalize_token(raw: str, fallback: str) -> str {
+    let t = raw.trim()
+    if (t.len() == 0) {
+        return fallback.clone()
+    }
+    let b = std.bytes.of_str(t)
+    let has_non_ascii = false
+    let out: Vec<u8> = []
+    let prev_us = true
+    let i: u64 = 0
+    while (i < b.len()) {
+        let c = b[i]
+        if (c >= 128u8) {
+            has_non_ascii = true
+            if (!prev_us) {
+                out.push(95u8)
+                prev_us = true
+            }
+        } else if ((c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8)) {
+            out.push(c)
+            prev_us = false
+        } else if (c >= 97u8 && c <= 122u8) {
+            out.push(c - 32u8)
+            prev_us = false
+        } else {
+            if (!prev_us) {
+                out.push(95u8)
+                prev_us = true
+            }
+        }
+        i += 1
+    }
+    while (out.len() > 0 && out[out.len() - 1] == 95u8) {
+        let _ = out.pop() ?? 0u8
+    }
+    let asc = std.text.from_utf8(out) ?? ""
+    if (!has_non_ascii) {
+        return if (asc.len() > 0) { asc } else { fallback.clone() }
+    }
+    let h = sha256_hex_str(t.clone())
+    let h8 = if (h.len() >= 8) { it_ascii_upper(h[0..8].clone()) } else { it_ascii_upper(h) }
+    if (asc.len() > 0) { "${asc}_U$h8" } else { "U$h8" }
+}
+
+pub fn it_normalize_row_template(selector: str) -> str {
+    let s = selector.clone()
+    let patterns = [":nth-child(", ":nth-of-type("]
+    let pi: u64 = 0
+    while (pi < patterns.len()) {
+        let pat = patterns[pi]
+        let out = ""
+        let pos: u64 = 0
+        while (pos < s.len()) {
+            let sub = s[pos..s.len()]
+            let f = sub.find(pat) ?? sub.len()
+            if (f >= sub.len()) {
+                out = "$out$sub"
+                pos = s.len()
+            } else {
+                let start = pos + f + pat.len()
+                let b = std.bytes.of_str(s)
+                let k = start
+                while (k < b.len() && b[k] >= 48u8 && b[k] <= 57u8) {
+                    k += 1
+                }
+                if (k > start && k < b.len() && b[k] == 41u8) {
+                    let prefix = s[pos..start]
+                    out = "$out$prefix*)"
+                    pos = k + 1
+                } else {
+                    let prefix = s[pos..start]
+                    out = "$out$prefix"
+                    pos = start
+                }
+            }
+        }
+        s = out
+        pi += 1
+    }
+    s
+}
+
+fn it_is_html_tag(tag: str) -> bool {
+    let t = ascii_lower(tag.trim())
+    t == "input" || t == "select" || t == "textarea" || t == "button" || t == "a" || t == "form" || t == "dialog" || t == "summary" || t == "option" || t == "label" || t == "div" || t == "span" || t == "li"
+}
+
+fn it_source_rank(src: str) -> u64 {
+    let s = ascii_lower(src.trim())
+    if (s == "requirement") { return 4 }
+    if (s == "source") { return 3 }
+    if (s == "dom") { return 2 }
+    if (s == "observed") { return 1 }
+    0
+}
+
+pub fn it_pick_higher_constraint_source(left: str, right: str) -> str {
+    let l = ascii_lower(left.trim())
+    let r = ascii_lower(right.trim())
+    if (l.len() == 0 && r.len() == 0) { return "dom" }
+    if (l.len() == 0) { return if (it_source_rank(r) > 0) { r } else { "dom" } }
+    if (r.len() == 0) { return if (it_source_rank(l) > 0) { l } else { "dom" } }
+    let lr = it_source_rank(l)
+    let rr = it_source_rank(r)
+    if (rr >= lr) {
+        if (rr > 0) { r } else { "dom" }
+    } else {
+        if (lr > 0) { l } else { "dom" }
+    }
+}
+
+fn it_clone_ctrl(c: InvControlInput) -> InvControlInput {
+    let fp: Vec<str> = []
+    let i: u64 = 0
+    while (i < c.frame_path.len()) { fp.push(c.frame_path[i].clone()); i += 1 }
+    let sp: Vec<str> = []
+    let j: u64 = 0
+    while (j < c.shadow_path.len()) { sp.push(c.shadow_path[j].clone()); j += 1 }
+    InvControlInput {
+        control_id: c.control_id.clone(),
+        page_id: c.page_id.clone(),
+        feature_id: c.feature_id.clone(),
+        name: c.name.clone(),
+        label: c.label.clone(),
+        field: c.field.clone(),
+        role: c.role.clone(),
+        tag: c.tag.clone(),
+        input_type: c.input_type.clone(),
+        control_kind: c.control_kind.clone(),
+        selector: c.selector.clone(),
+        click_target: c.click_target.clone(),
+        locator_json: c.locator_json.clone(),
+        constraints_json: c.constraints_json.clone(),
+        in_dialog: c.in_dialog,
+        has_in_dialog: c.has_in_dialog,
+        in_global_nav: c.in_global_nav,
+        has_in_global_nav: c.has_in_global_nav,
+        dialog_label: c.dialog_label.clone(),
+        frame_path: fp,
+        frame_selector: c.frame_selector.clone(),
+        shadow_path: sp,
+        source: c.source.clone(),
+        last_seen_at: c.last_seen_at.clone(),
+    }
+}
+
+fn it_join_non_empty(xs: Vec<str>, sep: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while (i < xs.len()) {
+        let t = xs[i].trim()
+        if (t.len() > 0) {
+            if (out.len() > 0) { out = "$out$sep" }
+            out = "$out$t"
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn it_control_dedup_key(c: InvControlInput) -> str {
+    if (c.control_id.trim().len() > 0) {
+        return c.control_id.trim().clone()
+    }
+    let scope = if (c.in_dialog) { "dialog" } else { "page" }
+    let role = ascii_lower(if (c.role.trim().len() > 0) { c.role.trim() } else { c.tag.trim() })
+    let fs = it_join_non_empty(c.frame_path, ">")
+    let fscope = if (fs.len() > 0) { fs } else { c.frame_selector.trim().clone() }
+    let sscope = it_join_non_empty(c.shadow_path, ">")
+    let norm_sel = it_normalize_row_template(c.selector)
+    let ident = if (norm_sel.trim().len() > 0) { norm_sel.trim().clone() } else if (c.field.trim().len() > 0) { c.field.trim().clone() } else if (c.label.trim().len() > 0) { c.label.trim().clone() } else { c.name.trim().clone() }
+    "${c.page_id}|$fscope|$sscope|$scope|$role|$ident"
+}
+
+pub fn it_merge_control_pair(ex: InvControlInput, inc: InvControlInput) -> InvControlInput {
+    let out = it_clone_ctrl(ex)
+    if (out.control_id.len() == 0) { out.control_id = inc.control_id.clone() }
+    if (out.page_id.len() == 0) { out.page_id = inc.page_id.clone() }
+    if (out.role.len() == 0) { out.role = inc.role.clone() }
+    if (inc.feature_id.len() > 0) { out.feature_id = inc.feature_id.clone() }
+    if (inc.name.len() > 0) { out.name = inc.name.clone() }
+    if (inc.label.len() > 0) { out.label = inc.label.clone() }
+    if (inc.field.len() > 0) { out.field = inc.field.clone() }
+    if (inc.input_type.len() > 0) { out.input_type = inc.input_type.clone() }
+    if (inc.selector.len() > 0) { out.selector = inc.selector.clone() }
+    if (inc.click_target.len() > 0) { out.click_target = inc.click_target.clone() }
+    if (it_is_html_tag(inc.tag)) {
+        out.tag = inc.tag.clone()
+    } else if (!it_is_html_tag(ex.tag) && inc.tag.len() > 0) {
+        out.tag = inc.tag.clone()
+    }
+    if (inc.control_kind.len() > 0 && inc.control_kind != "action") {
+        out.control_kind = inc.control_kind.clone()
+    } else if (out.control_kind.len() == 0) {
+        out.control_kind = inc.control_kind.clone()
+    }
+    let inc_loc = inc.locator_json.trim()
+    if (inc_loc.len() > 0 && inc_loc != "{}" && inc_loc != "[]" && inc_loc != "null") {
+        out.locator_json = inc.locator_json.clone()
+    }
+    if (inc.constraints_json.trim().len() > 0) {
+        out.constraints_json = inc.constraints_json.clone()
+    }
+    if (inc.has_in_dialog) {
+        out.in_dialog = inc.in_dialog
+        out.has_in_dialog = true
+    }
+    if (inc.has_in_global_nav) {
+        out.in_global_nav = inc.in_global_nav
+        out.has_in_global_nav = true
+    }
+    out.source = it_pick_higher_constraint_source(ex.source, inc.source)
+    if (str_lt(ex.last_seen_at, inc.last_seen_at)) {
+        out.last_seen_at = inc.last_seen_at.clone()
+    }
+    out
+}
+
+pub fn it_deduplicate_controls(req: InvControlsDedupReq) -> InvControlsDedupRes {
+    let keys: Vec<str> = []
+    let out: Vec<InvControlInput> = []
+    let total_in = req.existing.len() + req.incoming.len()
+    let i: u64 = 0
+    while (i < req.existing.len()) {
+        let c = it_clone_ctrl(req.existing[i])
+        let k = it_control_dedup_key(c)
+        let found: Option<u64> = .None
+        let fi: u64 = 0
+        while (fi < keys.len()) {
+            if (keys[fi] == k) { found = .Some(fi) }
+            fi += 1
+        }
+        match (found) {
+            .Some(idx) => {
+                let merged = it_merge_control_pair(out[idx], c)
+                out[idx] = merged
+            }
+            .None => {
+                keys.push(k)
+                out.push(c)
+            }
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while (j < req.incoming.len()) {
+        let c = it_clone_ctrl(req.incoming[j])
+        let k = it_control_dedup_key(c)
+        let found: Option<u64> = .None
+        let fi: u64 = 0
+        while (fi < keys.len()) {
+            if (keys[fi] == k) { found = .Some(fi) }
+            fi += 1
+        }
+        match (found) {
+            .Some(idx) => {
+                let merged = it_merge_control_pair(out[idx], c)
+                out[idx] = merged
+            }
+            .None => {
+                keys.push(k)
+                out.push(c)
+            }
+        }
+        j += 1
+    }
+    let merged_cnt = if (total_in > out.len()) { total_in - out.len() } else { 0u64 }
+    InvControlsDedupRes {
+        ok: true,
+        controls: out,
+        input_count: total_in,
+        output_count: keys.len(),
+        merged_count: merged_cnt,
+        backend: "blood",
+    }
+}
+
+pub fn route_inventory_state_tree_analyze(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<StateTreeAnalyzeReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let res = it_analyze_state_tree(req)
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+pub fn route_inventory_controls_deduplicate(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<InvControlsDedupReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let res = it_deduplicate_controls(req)
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "R77 inventory_tree html ast, state tree cycles, and control dedup" {
+    assert(it_canonicalize_token("order-item:status", "UNKNOWN") == "ORDER_ITEM_STATUS")
+    assert(it_normalize_row_template("table > tbody > tr:nth-child(3) > td button") == "table > tbody > tr:nth-child(*) > td button")
+    let ast1 = it_analyze_html_ast("<button onclick=\"alert('hi')\">Go</button>", "/p")
+    assert(ast1.archetype == "real_native_dialog" && ast1.inline_handler_count == 1)
+    let ast2 = it_analyze_html_ast("<details><summary>More</summary><p>Text</p></details>", "/p")
+    assert(ast2.archetype == "native_disclosure_widget")
+    let nodes: Vec<StateTreeNodeInput> = [
+        StateTreeNodeInput { page_id: "A", parent_page_id: "" },
+        StateTreeNodeInput { page_id: "B", parent_page_id: "A" },
+        StateTreeNodeInput { page_id: "C", parent_page_id: "B" },
+    ]
+    assert(it_would_create_parent_cycle(nodes, "A", "C"))
+    assert(!it_would_create_parent_cycle(nodes, "D", "C"))
+    let cases: Vec<StateTreeCaseAnchor> = [
+        StateTreeCaseAnchor { case_id: "c1", anchor_node_id: "C", archived: false },
+        StateTreeCaseAnchor { case_id: "c2", anchor_node_id: "B", archived: true },
+        StateTreeCaseAnchor { case_id: "c3", anchor_node_id: "A", archived: false },
+    ]
+    assert(it_count_downstream_anchored_cases(nodes, cases, "B") == 1)
+    let dedup = it_deduplicate_controls(InvControlsDedupReq {
+        existing: [InvControlInput { control_id: "c1", page_id: "P", tag: "input", control_kind: "number", source: "requirement", last_seen_at: "2026-05-02T00:00:00Z", label: "Old" }],
+        incoming: [InvControlInput { control_id: "c1", page_id: "P", tag: "custom-el", control_kind: "action", source: "dom", last_seen_at: "2026-05-01T00:00:00Z", label: "New" }],
+    })
+    assert(dedup.output_count == 1 && dedup.merged_count == 1)
+    assert(dedup.controls[0].tag == "input" && dedup.controls[0].control_kind == "number" && dedup.controls[0].source == "requirement" && dedup.controls[0].label == "New")
+}

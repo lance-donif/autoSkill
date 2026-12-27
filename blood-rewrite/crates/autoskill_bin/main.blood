@@ -64,7 +64,7 @@ fn parse_phase(raw: str) -> Option<autoskill_lifecycle.Phase> {
 }
 
 pub fn help_text() -> str {
-    "autoskill-blood commands: version | serve [port] [max_reqs] [data_dir] | context <project_id> [data_dir] | run-pw <cmd> [args...] | doctor | scrub | validate | lock-key | xlsx-cell | evidence | grade | gate | emit-mjs | emit-e2e-py | preserve-reason | ipc-encode | dom-classify | gateway-check | secret-check | sec-audit | lifecycle-check <from> <to> | normalize-route <url> | prioritize <json> | case-graph <json> | redact <json> | infer-schema <json> | unwrap-constraints <json> [input_type] | boundary <json> | risk-profile <json> | execution-order <json> | pairwise <json> | state-transition <json> | coverage-gate <json> | har-leaves <json> | effective-gate <json> | folders-validate <json> | decision-table <json> | workflow-gate <json> | schedule-eval <json> | design-validate <json> | state-graph <json> | knowledge-tokenize <json> | help\n"
+    "autoskill-blood commands: version | serve [port] [max_reqs] [data_dir] | context <project_id> [data_dir] | run-pw <cmd> [args...] | doctor | scrub | validate | lock-key | xlsx-cell | evidence | grade | gate | emit-mjs | emit-e2e-py | preserve-reason | ipc-encode | dom-classify | gateway-check | secret-check | sec-audit | lifecycle-check <from> <to> | normalize-route <url> | prioritize <json> | case-graph <json> | redact <json> | infer-schema <json> | unwrap-constraints <json> [input_type] | boundary <json> | risk-profile <json> | execution-order <json> | pairwise <json> | state-transition <json> | coverage-gate <json> | har-leaves <json> | effective-gate <json> | folders-validate <json> | decision-table <json> | workflow-gate <json> | schedule-eval <json> | design-validate <json> | state-graph <json> | knowledge-tokenize <json> | ep-bva-card <json> | regression-impact <json> | dependency-graph <json> | help\n"
 }
 
 fn grade_name(g: autoskill_stability.StabilityGrade) -> str {
@@ -575,6 +575,33 @@ pub fn main() -> u8 {
                 return 2
             }
             let (code, out_json) = autoskill_server.cli_knowledge_tokenize_json(args[1].clone())
+            std.sys.Stdio.write_out("$out_json\n") catch { std.sys.IoError { .. } => return 1 }
+            return code.to_u8()
+        }
+        if (verb == "ep-bva-card") {
+            if (args.len() < 2) {
+                std.sys.Stdio.write_out("usage: autoskill-blood ep-bva-card <json>\n") catch { std.sys.IoError { .. } => return 1 }
+                return 2
+            }
+            let (code, out_json) = autoskill_server.cli_ep_bva_card_json(args[1].clone())
+            std.sys.Stdio.write_out("$out_json\n") catch { std.sys.IoError { .. } => return 1 }
+            return code.to_u8()
+        }
+        if (verb == "regression-impact") {
+            if (args.len() < 2) {
+                std.sys.Stdio.write_out("usage: autoskill-blood regression-impact <json>\n") catch { std.sys.IoError { .. } => return 1 }
+                return 2
+            }
+            let (code, out_json) = autoskill_server.cli_regression_impact_json(args[1].clone())
+            std.sys.Stdio.write_out("$out_json\n") catch { std.sys.IoError { .. } => return 1 }
+            return code.to_u8()
+        }
+        if (verb == "dependency-graph") {
+            if (args.len() < 2) {
+                std.sys.Stdio.write_out("usage: autoskill-blood dependency-graph <json>\n") catch { std.sys.IoError { .. } => return 1 }
+                return 2
+            }
+            let (code, out_json) = autoskill_server.cli_dependency_graph_analyze_json(args[1].clone())
             std.sys.Stdio.write_out("$out_json\n") catch { std.sys.IoError { .. } => return 1 }
             return code.to_u8()
         }

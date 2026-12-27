@@ -1,0 +1,604 @@
+namespace autoskill_server
+
+// R77 Track 1: recorder/screenshots.mts + recorder/navigation.mts pure deterministic helpers
+// Reuses url.blood (same_origin_or_https_upgrade), replay_postman.blood (core/text.mts), json_escape, ascii_lower.
+// - POST /api/recorder/nav-media/eval
+
+pub const NM_MAX_SCREENSHOT_BYTES: u64 = 15728640
+pub const NM_BOX_TOLERANCE_PX: f64 = 2.0
+pub const NM_DEFAULT_CLICK_TIMEOUT_MS: u64 = 20000
+pub const NM_MAX_HEADINGS: u64 = 15
+pub const NM_MAX_HEADING_LEN: u64 = 120
+pub const NM_MAX_NAME_LEN: u64 = 100
+pub const NM_MAX_REGION_LEN: u64 = 24
+pub const NM_MAX_CTX_LEN: u64 = 50
+pub const NM_MAX_CTX_CELLS: u64 = 3
+pub const NM_MAX_CELL_LEN: u64 = 20
+
+@derive(std.Json)
+pub struct NmArgsResult {
+    pub ok: bool = true
+    pub error: str = ""
+    pub options: Vec<str> = []
+    pub positional: Vec<str> = []
+    pub directory: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct NmTargetResult {
+    pub selector: Option<str> = .None
+    pub file_path: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct NmElementSettingsResult {
+    pub ok: bool = true
+    pub error: str = ""
+    pub format: str = "png"
+    pub quality: Option<u64> = .None
+}
+
+@derive(std.Json)
+pub struct NmValidationResult {
+    pub ok: bool = true
+    pub code: str = ""
+    pub error: str = ""
+    pub native_only: bool = false
+    pub native_selector: str = ""
+}
+
+@derive(std.Json)
+pub struct NmBoxVerifyResult {
+    pub ok: bool = true
+    pub code: str = ""
+    pub scale: str = ""
+    pub clipping_ancestor: str = ""
+}
+
+@derive(std.Json)
+pub struct RecorderNavMediaReq {
+    pub op: str = ""
+    pub argv: Vec<str> = []
+    pub positional: Vec<str> = []
+    pub options: Vec<str> = []
+    pub requested_file: str = ""
+    pub selector: str = ""
+    pub scoped: bool = false
+    pub actual_w: f64 = 0.0
+    pub actual_h: f64 = 0.0
+    pub box_w: f64 = 0.0
+    pub box_h: f64 = 0.0
+    pub pixel_ratio: f64 = 1.0
+    pub clipped: bool = false
+    pub has_clipped_w: bool = false
+    pub clipped_w: f64 = 0.0
+    pub has_clipped_h: bool = false
+    pub clipped_h: f64 = 0.0
+    pub ancestor: str = ""
+    pub text: str = ""
+    pub max_len: u64 = 100
+    pub timeout_ms: f64 = 0.0
+    pub timeout_seconds: f64 = 0.0
+    pub timeout_seconds_snake: f64 = 0.0
+    pub config_timeout_seconds: f64 = 0.0
+    pub ref_token: str = ""
+    pub explicit_role: str = ""
+    pub has_link: bool = false
+    pub tag_name: str = ""
+    pub cell_texts: Vec<str> = []
+    pub index: u64 = 0
+    pub role: str = ""
+    pub name: str = ""
+    pub ctx: str = ""
+    pub region_name: str = ""
+    pub in_dialog: bool = false
+    pub headings: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct RecorderNavMediaRes {
+    pub ok: bool = true
+    pub op: str = ""
+    pub text: str = ""
+    pub num: u64 = 0
+    pub num_opt: Option<u64> = .None
+    pub lines: Vec<str> = []
+    pub args: Option<NmArgsResult> = .None
+    pub target: Option<NmTargetResult> = .None
+    pub element_settings: Option<NmElementSettingsResult> = .None
+    pub validation: Option<NmValidationResult> = .None
+    pub box_verify: Option<NmBoxVerifyResult> = .None
+    pub backend: str = "blood"
+}
+
+fn nm_extname_lower(path: str) -> str {
+    let b = std.bytes.of_str(path)
+    let last_sep: i64 = -1
+    let last_dot: i64 = -1
+    let i: u64 = 0
+    while (i < b.len()) {
+        let c = b[i]
+        if (c == 47u8 || c == 92u8) {
+            last_sep = i.to_i64()
+        } else if (c == 46u8) {
+            last_dot = i.to_i64()
+        }
+        i += 1
+    }
+    if (last_dot <= last_sep + 1) {
+        return ""
+    }
+    let start = last_dot.to_u64()
+    ascii_lower(path[start..path.len()].clone())
+}
+
+fn nm_parse_u64_strict(s: str) -> Option<u64> {
+    let t = s.trim()
+    if (t.len() == 0) {
+        return .None
+    }
+    let b = std.bytes.of_str(t)
+    let acc: u64 = 0
+    let i: u64 = 0
+    while (i < b.len()) {
+        let c = b[i]
+        if (c < 48u8 || c > 57u8) {
+            return .None
+        }
+        if (acc > 1000000000) {
+            return .None
+        }
+        acc = acc * 10 + (c - 48u8).to_u64()
+        i += 1
+    }
+    .Some(acc)
+}
+
+fn nm_has_opt(options: Vec<str>, flag: str) -> bool {
+    let i: u64 = 0
+    while (i < options.len()) {
+        if (options[i] == flag) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn nm_opt_value(options: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0
+    while (i < options.len()) {
+        if (options[i] == flag && i + 1 < options.len()) {
+            return .Some(options[i + 1].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn parse_screenshot_args(argv: Vec<str>) -> NmArgsResult {
+    let options: Vec<str> = []
+    let positional: Vec<str> = []
+    let directory: Option<str> = .None
+    let i: u64 = 0
+    while (i < argv.len()) {
+        let tok = argv[i].clone()
+        if (!tok.starts_with("-")) {
+            positional.push(tok)
+            i += 1
+        } else if (tok == "--full" || tok == "-f" || tok == "--annotate" || tok == "--if-changed" || tok == "--json") {
+            options.push(tok)
+            i += 1
+        } else {
+            let eq = tok.find("=") ?? tok.len()
+            let flag = if (eq < tok.len()) { tok[0..eq].clone() } else { tok.clone() }
+            let is_valued = flag == "--threshold" || flag == "--screenshot-quality" || flag == "--screenshot-format" || flag == "--screenshot-dir"
+            if (!is_valued) {
+                return NmArgsResult { ok: false, error: "截图不支持这个选项：$flag" }
+            }
+            let val = ""
+            if (eq < tok.len()) {
+                val = tok[eq + 1..tok.len()].clone()
+                i += 1
+            } else {
+                if (i + 1 < argv.len()) {
+                    val = argv[i + 1].clone()
+                }
+                i += 2
+            }
+            if (val.len() == 0 || val.starts_with("-")) {
+                return NmArgsResult { ok: false, error: "截图选项缺少参数：$flag" }
+            }
+            if (flag == "--screenshot-dir") {
+                match (directory) {
+                    .Some(_) => {
+                        return NmArgsResult { ok: false, error: "每次截图只可指定一个输出目录" }
+                    }
+                    .None => {
+                        directory = .Some(val)
+                    }
+                }
+            } else {
+                options.push(flag)
+                options.push(val)
+            }
+        }
+    }
+    if (positional.len() > 2) {
+        return NmArgsResult { ok: false, error: "截图参数为可选的元素选择器和输出文件路径" }
+    }
+    NmArgsResult {
+        ok: true,
+        error: "",
+        options: options,
+        positional: positional,
+        directory: directory,
+    }
+}
+
+fn nm_is_win_drive_path(v: str) -> bool {
+    let b = std.bytes.of_str(v)
+    if (b.len() < 3) {
+        return false
+    }
+    let c0 = b[0]
+    let is_alpha = (c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8)
+    is_alpha && b[1] == 58u8 && (b[2] == 47u8 || b[2] == 92u8)
+}
+
+pub fn resolve_screenshot_target(positional: Vec<str>) -> NmTargetResult {
+    if (positional.len() == 0) {
+        return NmTargetResult { selector: .None, file_path: .None }
+    }
+    if (positional.len() >= 2) {
+        return NmTargetResult { selector: .Some(positional[0].clone()), file_path: .Some(positional[1].clone()) }
+    }
+    let v = positional[0].clone()
+    if (v.starts_with("/") || v.starts_with("\\") || v.starts_with("./") || v.starts_with("../") || v.starts_with(".\\") || v.starts_with("..\\") || v.starts_with("~/") || v.starts_with("~\\") || nm_is_win_drive_path(v)) {
+        return NmTargetResult { selector: .None, file_path: .Some(v) }
+    }
+    let b = std.bytes.of_str(v)
+    if (b.len() > 0) {
+        let c0 = b[0]
+        if (c0 == 35u8 || c0 == 46u8 || c0 == 64u8 || c0 == 91u8 || c0 == 58u8 || v.contains("[") || v.contains("=")) {
+            return NmTargetResult { selector: .Some(v), file_path: .None }
+        }
+    }
+    let ext = nm_extname_lower(v)
+    if (v.contains("/") || v.contains("\\") || ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp") {
+        return NmTargetResult { selector: .None, file_path: .Some(v) }
+    }
+    NmTargetResult { selector: .Some(v), file_path: .None }
+}
+
+pub fn compute_element_settings(options: Vec<str>, requested_file: str) -> NmElementSettingsResult {
+    let fmt = "png"
+    match (nm_opt_value(options, "--screenshot-format")) {
+        .Some(raw_f) => {
+            let lf = ascii_lower(raw_f.trim())
+            if (lf != "png" && lf != "jpeg") {
+                return NmElementSettingsResult { ok: false, error: "元素截图格式须为 png 或 jpeg" }
+            }
+            fmt = lf
+        }
+        .None => {
+            if (requested_file.len() > 0) {
+                let ext = nm_extname_lower(requested_file)
+                if (ext == ".jpg" || ext == ".jpeg") {
+                    fmt = "jpeg"
+                }
+            }
+        }
+    }
+    let qual: Option<u64> = .None
+    if (fmt == "jpeg") {
+        match (nm_opt_value(options, "--screenshot-quality")) {
+            .Some(raw_q) => {
+                match (nm_parse_u64_strict(raw_q)) {
+                    .Some(qv) => {
+                        if (qv > 100) {
+                            return NmElementSettingsResult { ok: false, error: "JPEG 截图质量须在 0 至 100 之间" }
+                        }
+                        qual = .Some(qv)
+                    }
+                    .None => {
+                        return NmElementSettingsResult { ok: false, error: "JPEG 截图质量须在 0 至 100 之间" }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    NmElementSettingsResult { ok: true, error: "", format: fmt, quality: qual }
+}
+
+pub fn validate_capture_options(selector: str, options: Vec<str>, scoped: bool) -> NmValidationResult {
+    let native_only = nm_has_opt(options, "--annotate") || nm_has_opt(options, "--if-changed") || nm_has_opt(options, "--threshold")
+    let native_selector = if (selector.starts_with("css=")) { selector[4..selector.len()].clone() } else { selector.clone() }
+    if (selector.len() > 0) {
+        if (nm_has_opt(options, "--full") || nm_has_opt(options, "-f")) {
+            return NmValidationResult { ok: false, code: "unsupported_option_combination", error: "元素截图不可与 --full 同时使用", native_only: native_only, native_selector: native_selector }
+        }
+        if (nm_has_opt(options, "--annotate")) {
+            return NmValidationResult { ok: false, code: "unsupported_option_combination", error: "元素截图不可与 --annotate 同时使用", native_only: native_only, native_selector: native_selector }
+        }
+        if (scoped && native_only) {
+            return NmValidationResult { ok: false, code: "unsupported_option_combination", error: "frame/shadow 作用域截图不支持原生扩展选项", native_only: native_only, native_selector: native_selector }
+        }
+        let eq = selector.find("=") ?? selector.len()
+        let prefix = ascii_lower(selector[0..eq].trim())
+        if (native_only && (prefix == "testid" || prefix == "text" || prefix == "label" || prefix == "placeholder" || prefix == "role")) {
+            return NmValidationResult { ok: false, code: "unsupported_option_combination", error: "语义选择器不可与原生扩展选项同时使用", native_only: native_only, native_selector: native_selector }
+        }
+        if (native_selector.trim().len() == 0) {
+            return NmValidationResult { ok: false, code: "validation_error", error: "截图需要非空元素选择器", native_only: native_only, native_selector: native_selector }
+        }
+    }
+    NmValidationResult { ok: true, code: "", error: "", native_only: native_only, native_selector: native_selector }
+}
+
+fn nm_abs_f64(x: f64) -> f64 {
+    if (x < 0.0) { 0.0 - x } else { x }
+}
+
+pub fn verify_element_box_receipt(actual_w: f64, actual_h: f64, box_w: f64, box_h: f64, pixel_ratio: f64, clipped: bool, has_clipped_w: bool, clipped_w: f64, has_clipped_h: bool, clipped_h: f64, ancestor: str) -> NmBoxVerifyResult {
+    if (clipped) {
+        let cw = if (has_clipped_w) { clipped_w } else { box_w }
+        let ch = if (has_clipped_h) { clipped_h } else { box_h }
+        if (cw < box_w - NM_BOX_TOLERANCE_PX || ch < box_h - NM_BOX_TOLERANCE_PX) {
+            let anc = if (ancestor.trim().len() > 0) { ancestor.trim().clone() } else { "overflow container" }
+            return NmBoxVerifyResult { ok: false, code: "screenshot_scroll_clipped", scale: "", clipping_ancestor: anc }
+        }
+    }
+    if (nm_abs_f64(actual_w - box_w) <= NM_BOX_TOLERANCE_PX && nm_abs_f64(actual_h - box_h) <= NM_BOX_TOLERANCE_PX) {
+        return NmBoxVerifyResult { ok: true, code: "", scale: "css", clipping_ancestor: "" }
+    }
+    let ratio = if (pixel_ratio > 0.0) { pixel_ratio } else { 1.0 }
+    if (nm_abs_f64(actual_w - box_w * ratio) <= NM_BOX_TOLERANCE_PX && nm_abs_f64(actual_h - box_h * ratio) <= NM_BOX_TOLERANCE_PX) {
+        return NmBoxVerifyResult { ok: true, code: "", scale: "device", clipping_ancestor: "" }
+    }
+    NmBoxVerifyResult { ok: false, code: "screenshot_size_mismatch", scale: "", clipping_ancestor: "" }
+}
+
+pub fn nm_clean_meta(raw: str, max_len: u64) -> str {
+    let b = std.bytes.of_str(raw)
+    let out: Vec<u8> = []
+    let prev_space = true
+    let char_count: u64 = 0
+    let cap = if (max_len == 0) { NM_MAX_NAME_LEN } else { max_len }
+    let i: u64 = 0
+    while (i < b.len() && char_count < cap) {
+        let c = b[i]
+        // Drop UTF-8 Private Use Area U+E000..=U+F8FF (3-byte sequence: EE 80 80 .. EF A3 BF)
+        if (c == 0xEEu8 && i + 2 < b.len()) {
+            i += 3
+        } else if (c == 0xEFu8 && i + 2 < b.len() && b[i + 1] <= 0xA3u8) {
+            i += 3
+        } else if (c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 34u8 || c == 39u8 || c == 96u8 || c == 91u8 || c == 93u8 || c == 92u8) {
+            if (!prev_space) {
+                out.push(32u8)
+                prev_space = true
+                char_count += 1
+            }
+            i += 1
+        } else {
+            let seq_len: u64 = if (c < 0x80u8) { 1 } else if (c < 0xE0u8) { 2 } else if (c < 0xF0u8) { 3 } else { 4 }
+            let k: u64 = 0
+            while (k < seq_len && i + k < b.len()) {
+                out.push(b[i + k])
+                k += 1
+            }
+            prev_space = false
+            char_count += 1
+            i += seq_len
+        }
+    }
+    while (out.len() > 0 && out[out.len() - 1] == 32u8) {
+        let _ = out.pop() ?? 0u8
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+pub fn resolve_click_timeout_ms(timeout_ms: f64, timeout_seconds: f64, timeout_seconds_snake: f64, config_timeout_seconds: f64) -> u64 {
+    let val = if (timeout_ms > 0.0) {
+        timeout_ms
+    } else if (timeout_seconds > 0.0) {
+        timeout_seconds * 1000.0
+    } else if (timeout_seconds_snake > 0.0) {
+        timeout_seconds_snake * 1000.0
+    } else if (config_timeout_seconds > 0.0) {
+        config_timeout_seconds * 1000.0
+    } else {
+        0.0
+    }
+    if (val > 0.0) {
+        return (val + 0.5).to_u64()
+    }
+    NM_DEFAULT_CLICK_TIMEOUT_MS
+}
+
+pub fn nm_parse_nav_ref(ref_token: str) -> Option<u64> {
+    let t = ref_token.trim()
+    if (!t.starts_with("@e") || t.len() <= 2) {
+        return .None
+    }
+    match (nm_parse_u64_strict(t[2..t.len()].clone())) {
+        .Some(n) => {
+            if (n >= 1) {
+                return .Some(n - 1)
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+pub fn infer_nav_role(explicit_role: str, has_link: bool, tag_name: str) -> str {
+    if (explicit_role.trim().len() > 0) {
+        return explicit_role.trim().clone()
+    }
+    if (has_link) {
+        return "link"
+    }
+    if (tag_name == "BUTTON") {
+        return "button"
+    }
+    "textbox"
+}
+
+fn nm_take_chars(s: str, max_chars: u64) -> str {
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    let cnt: u64 = 0
+    while (i < b.len() && cnt < max_chars) {
+        let c = b[i]
+        let seq_len: u64 = if (c < 0x80u8) { 1 } else if (c < 0xE0u8) { 2 } else if (c < 0xF0u8) { 3 } else { 4 }
+        i += seq_len
+        cnt += 1
+    }
+    if (i >= b.len()) {
+        return s.clone()
+    }
+    s[0..i].clone()
+}
+
+pub fn build_ctx_summary(cell_texts: Vec<str>) -> str {
+    let picked: Vec<str> = []
+    let i: u64 = 0
+    while (i < cell_texts.len() && picked.len() < NM_MAX_CTX_CELLS) {
+        let v = nm_take_chars(cell_texts[i].clone(), NM_MAX_CELL_LEN).trim().clone()
+        if (v.len() > 0) {
+            picked.push(v)
+        }
+        i += 1
+    }
+    let out = ""
+    let j: u64 = 0
+    while (j < picked.len()) {
+        let v = picked[j].clone()
+        let next = if (out.len() == 0) { v.clone() } else { "$out / $v" }
+        if (next.len() <= NM_MAX_CTX_LEN) {
+            out = next
+        } else {
+            let overhead = if (out.len() == 0) { 0u64 } else { out.len() + 3 }
+            if (NM_MAX_CTX_LEN > overhead) {
+                let remain = NM_MAX_CTX_LEN - overhead
+                if (remain >= 2) {
+                    let part = nm_take_chars(v, remain).trim().clone()
+                    if (part.len() > 0) {
+                        out = if (out.len() == 0) { part } else { "$out / $part" }
+                    }
+                }
+            }
+            return out
+        }
+        j += 1
+    }
+    out
+}
+
+pub fn format_nav_snapshot_line(index: u64, role: str, name: str, ctx: str, region_name: str, in_dialog: bool) -> str {
+    let n_esc = json_escape(name.clone())
+    let out = "- $role \"$n_esc\" [ref=e${index + 1}]"
+    if (ctx.trim().len() > 0) {
+        let c_esc = json_escape(ctx.clone())
+        out = "$out [ctx=\"$c_esc\"]"
+    }
+    if (region_name.trim().len() > 0) {
+        let r_esc = json_escape(region_name.clone())
+        out = "$out [region=\"$r_esc\"]"
+    }
+    if (in_dialog) {
+        out = "$out [dialog=true]"
+    }
+    out
+}
+
+pub fn format_nav_headings(headings: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < headings.len() && out.len() < NM_MAX_HEADINGS) {
+        let t = nm_take_chars(headings[i].clone(), NM_MAX_HEADING_LEN)
+        let esc = json_escape(t)
+        out.push("- StaticText \"$esc\"")
+        i += 1
+    }
+    out
+}
+
+pub fn route_recorder_nav_media_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<RecorderNavMediaReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let op = ascii_lower(req.op.trim())
+    let res = RecorderNavMediaRes { ok: true, op: op.clone(), backend: "blood" }
+    if (op == "parse_screenshot_args") {
+        let a = parse_screenshot_args(req.argv)
+        res.ok = a.ok
+        res.args = .Some(a)
+    } else if (op == "resolve_screenshot_target") {
+        res.target = .Some(resolve_screenshot_target(req.positional))
+    } else if (op == "element_settings") {
+        let es = compute_element_settings(req.options, req.requested_file)
+        res.ok = es.ok
+        res.element_settings = .Some(es)
+    } else if (op == "validate_capture_options") {
+        let v = validate_capture_options(req.selector, req.options, req.scoped)
+        res.ok = v.ok
+        res.validation = .Some(v)
+    } else if (op == "verify_element_box") {
+        let bv = verify_element_box_receipt(req.actual_w, req.actual_h, req.box_w, req.box_h, req.pixel_ratio, req.clipped, req.has_clipped_w, req.clipped_w, req.has_clipped_h, req.clipped_h, req.ancestor)
+        res.ok = bv.ok
+        res.box_verify = .Some(bv)
+    } else if (op == "clean_meta") {
+        res.text = nm_clean_meta(req.text, req.max_len)
+    } else if (op == "resolve_click_timeout_ms") {
+        res.num = resolve_click_timeout_ms(req.timeout_ms, req.timeout_seconds, req.timeout_seconds_snake, req.config_timeout_seconds)
+    } else if (op == "parse_nav_ref") {
+        res.num_opt = nm_parse_nav_ref(req.ref_token)
+    } else if (op == "infer_nav_role") {
+        res.text = infer_nav_role(req.explicit_role, req.has_link, req.tag_name)
+    } else if (op == "build_ctx_summary") {
+        res.text = build_ctx_summary(req.cell_texts)
+    } else if (op == "format_nav_snapshot_line") {
+        res.text = format_nav_snapshot_line(req.index, req.role, req.name, req.ctx, req.region_name, req.in_dialog)
+    } else if (op == "format_nav_headings") {
+        res.lines = format_nav_headings(req.headings)
+    } else {
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"unknown_op\"}"),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "R77 recorder_nav_media screenshots and navigation helpers" {
+    let a = parse_screenshot_args(["--full", "--screenshot-format=jpeg", "--screenshot-dir", "out", "#btn", "a.jpg"])
+    assert(a.ok)
+    assert(a.options.len() == 3)
+    assert(a.positional.len() == 2)
+    let t1 = resolve_screenshot_target(["shot.png"])
+    match (t1.file_path) {
+        .Some(fp) => assert(fp == "shot.png")
+        .None => assert(false)
+    }
+    let bv = verify_element_box_receipt(200.0, 100.0, 100.0, 50.0, 2.0, false, false, 0.0, false, 0.0, "")
+    assert(bv.ok && bv.scale == "device")
+    let bv2 = verify_element_box_receipt(100.0, 50.0, 100.0, 50.0, 2.0, true, true, 90.0, false, 0.0, "")
+    assert(!bv2.ok && bv2.code == "screenshot_scroll_clipped")
+    assert(nm_clean_meta("  Hello\n\t\"World\" [1]  ", 11) == "Hello World")
+    assert(format_nav_snapshot_line(2, "button", "Save", "Order 1", "Main", true) == "- button \"Save\" [ref=e3] [ctx=\"Order 1\"] [region=\"Main\"] [dialog=true]")
+    assert(build_ctx_summary(["123456789012345678901", "ABCDEFGHIJKLMNOPQRST", "ZZZZZZZZZZZZZZZZZZZZ"]) == "12345678901234567890 / ABCDEFGHIJKLMNOPQRST / ZZZZ")
+}

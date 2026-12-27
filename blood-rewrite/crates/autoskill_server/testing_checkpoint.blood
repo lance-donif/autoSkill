@@ -1,0 +1,543 @@
+namespace autoskill_server
+
+// R77 Track 4: testing/design-gate.mts + exploration/checkpoint.mts
+// Reuses ascii_lower, ascii_upper_method, ri_vec_has, http_json_response, clone_state.
+// - POST /api/testing/design-gate/eval
+// - POST /api/exploration/checkpoint/eval
+
+pub const CHECKPOINT_VERSION: u64 = 1
+
+@derive(std.Json)
+pub struct DesignBinding {
+    pub project_id: str = ""
+    pub task_id: str = ""
+    pub feature_id: str = ""
+    pub scenario_id: str = ""
+    pub case_id: str = ""
+    pub design_id: str = ""
+    pub design_version: str = ""
+    pub design_hash: str = ""
+}
+
+@derive(std.Json)
+pub struct DesignStepInput {
+    pub action: str = ""
+    pub type_name: str = ""
+    pub assertion: str = ""
+    pub expect_kind: str = ""
+    pub expect_assertion: str = ""
+}
+
+@derive(std.Json)
+pub struct DesignFrozenInput {
+    pub present: bool = false
+    pub project_id: str = ""
+    pub task_id: str = ""
+    pub design_version: str = ""
+    pub design_hash: str = ""
+}
+
+@derive(std.Json)
+pub struct DesignGateEvalReq {
+    pub kind: str = ""
+    pub method: str = ""
+    pub path: str = ""
+    pub project_id: str = ""
+    pub task_id: str = ""
+    pub feature_id: str = ""
+    pub scenario_id: str = ""
+    pub case_id: str = ""
+    pub plan_case: str = ""
+    pub plan: str = ""
+    pub design_id: str = ""
+    pub design_version: str = ""
+    pub design_hash: str = ""
+    pub plan_design_hash: str = ""
+    pub covers: Vec<str> = []
+    pub expected: Vec<str> = []
+    pub steps: Vec<str> = []
+    pub has_target_shape: bool = false
+    pub has_api_assertion_status: bool = false
+    pub has_automation: bool = false
+    pub auto_start_url: str = ""
+    pub auto_actions: Vec<DesignStepInput> = []
+    pub auto_assertions: Vec<DesignStepInput> = []
+    pub actions: Vec<DesignStepInput> = []
+    pub assertions: Vec<DesignStepInput> = []
+    pub binding_override: DesignBinding = DesignBinding {}
+    pub doc_feature_id: str = ""
+    pub doc_scenario_id: str = ""
+    pub doc_source_case_id: str = ""
+    pub doc_source_task_id: str = ""
+    pub doc_source_design_version: str = ""
+    pub doc_source_design_hash: str = ""
+    pub doc_source_plan_design_hash: str = ""
+    pub ext_covers: Vec<str> = []
+    pub frozen: DesignFrozenInput = DesignFrozenInput {}
+    pub lifecycle_phase: str = ""
+    pub lifecycle_task_id: str = ""
+    pub lifecycle_design_version: str = ""
+    pub lifecycle_design_hash: str = ""
+}
+
+@derive(std.Json)
+pub struct DesignGateEvalResult {
+    pub ok: bool = true
+    pub ready: bool = false
+    pub valid_binding: bool = false
+    pub has_business_actions: bool = false
+    pub has_valid_assertions: bool = false
+    pub code: str = ""
+    pub mode: str = "target"
+    pub errors: Vec<str> = []
+    pub binding: DesignBinding = DesignBinding {}
+    pub backend: str = "blood"
+}
+
+@derive(std.Json)
+pub struct CheckpointEvalReq {
+    pub op: str = "build"
+    pub project_id: str = ""
+    pub session_id: str = ""
+    pub root: str = ""
+    pub version: i64 = 1
+    pub status: str = ""
+    pub origin: str = ""
+    pub frontier_origin: str = ""
+    pub entry_url: str = ""
+    pub frontier_entry_url: str = ""
+    pub visited_fingerprints: Vec<str> = []
+    pub frontier_visited_fingerprints: Vec<str> = []
+    pub has_frontier_json: bool = false
+    pub nodes_count: u64 = 0
+    pub transitions_count: u64 = 0
+    pub blocked_actions_count: u64 = 0
+    pub now_iso: str = ""
+}
+
+@derive(std.Json)
+pub struct CheckpointPayload {
+    pub version: u64 = 1
+    pub project_id: str = ""
+    pub session_id: str = ""
+    pub status: str = "in_progress"
+    pub origin: str = ""
+    pub entry_url: str = ""
+    pub visited_fingerprints: Vec<str> = []
+    pub nodes_count: u64 = 0
+    pub transitions_count: u64 = 0
+    pub blocked_actions_count: u64 = 0
+    pub updated_at: str = ""
+}
+
+@derive(std.Json)
+pub struct CheckpointEvalResult {
+    pub ok: bool = true
+    pub code: str = "OK"
+    pub error: str = ""
+    pub rel_dir: str = ""
+    pub rel_path: str = ""
+    pub removed: bool = false
+    pub checkpoint: CheckpointPayload = CheckpointPayload {}
+    pub backend: str = "blood"
+}
+
+fn tc_is_all_dashes(s: str) -> bool {
+    if (s.len() == 0) { return false }
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while (i < b.len()) {
+        if (b[i] != 45u8) { return false }
+        i += 1
+    }
+    true
+}
+
+fn tc_is_placeholder(s: str) -> bool {
+    let lo = ascii_lower(s.trim())
+    if (lo.len() == 0) { return true }
+    lo == "待确认" || lo == "待补充" || lo == "tbd" || lo == "todo" || lo == "none" || lo == "n/a" || tc_is_all_dashes(lo)
+}
+
+fn tc_is_hollow_assertion(s: str) -> bool {
+    let lo = ascii_lower(s.trim())
+    while (lo.ends_with("。") || lo.ends_with("！") || lo.ends_with("!") || lo.ends_with(".")) {
+        if (lo.ends_with("。")) {
+            lo = lo[0..lo.len() - 3].clone()
+        } else if (lo.ends_with("！")) {
+            lo = lo[0..lo.len() - 3].clone()
+        } else {
+            lo = lo[0..lo.len() - 1].clone()
+        }
+    }
+    let prefixes = ["页面", "系统", "功能", "数据", "列表", "表单"]
+    let pi: u64 = 0
+    let stripped = false
+    while (pi < prefixes.len() && !stripped) {
+        if (lo.starts_with(prefixes[pi])) {
+            let plen = prefixes[pi].len()
+            lo = lo[plen..lo.len()].clone()
+            stripped = true
+        }
+        pi += 1
+    }
+    lo == "显示正常" || lo == "正常显示" || lo == "加载正常" || lo == "加载成功" || lo == "打开正常" || lo == "展示正常" || lo == "渲染正常" || lo == "无报错" || lo == "无异常" || lo == "符合预期" || lo == "如预期" || lo == "正常运行" || lo == "一切正常" || lo == "ok" || lo == "pass" || lo == "passed" || lo == "work" || lo == "works"
+}
+
+pub fn tc_is_substantive_text(value: str) -> bool {
+    let t = value.trim()
+    if (t.len() == 0) { return false }
+    !tc_is_placeholder(t) && !tc_is_hollow_assertion(t)
+}
+
+pub fn tc_is_substantive_text_list(values: Vec<str>) -> bool {
+    let i: u64 = 0
+    while (i < values.len()) {
+        if (tc_is_substantive_text(values[i])) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn tc_first_non_empty(xs: Vec<str>) -> str {
+    let i: u64 = 0
+    while (i < xs.len()) {
+        let t = xs[i].trim()
+        if (t.len() > 0) {
+            return t.clone()
+        }
+        i += 1
+    }
+    ""
+}
+
+pub fn tc_extract_binding_fields(req: DesignGateEvalReq) -> DesignBinding {
+    let cid = tc_first_non_empty([
+        req.case_id.clone(),
+        req.plan_case.clone(),
+        req.plan.clone(),
+        req.design_id.clone(),
+        req.binding_override.case_id.clone(),
+        req.binding_override.design_id.clone(),
+        req.doc_source_case_id.clone(),
+    ])
+    let cov1 = tc_first_non_empty(req.covers)
+    let cov2 = tc_first_non_empty(req.ext_covers)
+    let sid = tc_first_non_empty([
+        req.scenario_id.clone(),
+        req.binding_override.scenario_id.clone(),
+        req.doc_scenario_id.clone(),
+        cov1,
+        cov2,
+    ])
+    let fid = tc_first_non_empty([req.feature_id.clone(), req.binding_override.feature_id.clone(), req.doc_feature_id.clone()])
+    let pid = tc_first_non_empty([req.project_id.clone(), req.binding_override.project_id.clone()])
+    let tid = tc_first_non_empty([req.task_id.clone(), req.binding_override.task_id.clone(), req.doc_source_task_id.clone()])
+    let dver = tc_first_non_empty([req.design_version.clone(), req.binding_override.design_version.clone(), req.doc_source_design_version.clone()])
+    let dhash = tc_first_non_empty([
+        req.design_hash.clone(),
+        req.plan_design_hash.clone(),
+        req.binding_override.design_hash.clone(),
+        req.doc_source_plan_design_hash.clone(),
+        req.doc_source_design_hash.clone(),
+    ])
+    DesignBinding {
+        project_id: pid,
+        task_id: tid,
+        feature_id: fid,
+        scenario_id: sid,
+        case_id: cid.clone(),
+        design_id: cid,
+        design_version: dver,
+        design_hash: dhash,
+    }
+}
+
+pub fn tc_has_valid_assertions(req: DesignGateEvalReq) -> bool {
+    if (ascii_lower(req.kind.trim()) == "api") {
+        return req.has_api_assertion_status
+    }
+    if (req.has_automation) {
+        let i: u64 = 0
+        while (i < req.auto_assertions.len()) {
+            if (req.auto_assertions[i].assertion.trim().len() > 0) { return true }
+            i += 1
+        }
+        let j: u64 = 0
+        while (j < req.auto_actions.len()) {
+            let a = req.auto_actions[j]
+            if (a.assertion.trim().len() > 0 || a.expect_kind.trim().len() > 0 || a.expect_assertion.trim().len() > 0) { return true }
+            j += 1
+        }
+        return false
+    }
+    if (req.assertions.len() > 0) {
+        let i: u64 = 0
+        while (i < req.assertions.len()) {
+            if (req.assertions[i].assertion.trim().len() > 0 || req.assertions[i].type_name.trim().len() > 0) { return true }
+            i += 1
+        }
+        return false
+    }
+    if (req.has_api_assertion_status) { return true }
+    tc_is_substantive_text_list(req.expected)
+}
+
+pub fn tc_has_business_actions(req: DesignGateEvalReq) -> bool {
+    if (ascii_lower(req.kind.trim()) == "api") {
+        return req.method.trim().len() > 0 && req.path.trim().len() > 0
+    }
+    if (req.has_automation) {
+        let i: u64 = 0
+        while (i < req.auto_actions.len()) {
+            let a = req.auto_actions[i]
+            if (a.action.trim().len() > 0 || a.assertion.trim().len() > 0 || a.expect_kind.trim().len() > 0) { return true }
+            i += 1
+        }
+        return req.auto_start_url.trim().len() > 0 && tc_has_valid_assertions(req)
+    }
+    if (req.actions.len() > 0) {
+        let i: u64 = 0
+        while (i < req.actions.len()) {
+            let a = req.actions[i]
+            if (a.action.trim().len() > 0 || a.type_name.trim().len() > 0 || a.assertion.trim().len() > 0) { return true }
+            i += 1
+        }
+        return false
+    }
+    tc_is_substantive_text_list(req.steps)
+}
+
+pub fn evaluate_design_gate(req: DesignGateEvalReq) -> DesignGateEvalResult {
+    let binding = tc_extract_binding_fields(req)
+    let is_lifecycle = !req.frozen.present && req.project_id.trim().len() > 0 && !req.has_target_shape && req.kind.trim().len() == 0 && req.method.trim().len() == 0 && req.actions.len() == 0 && req.steps.len() == 0 && !req.has_automation
+    let errors: Vec<str> = []
+    if (is_lifecycle) {
+        let phase = ascii_upper_method(req.lifecycle_phase.trim())
+        if (phase != "READY" && phase != "EXECUTING") {
+            errors.push("Lifecycle phase must be READY or EXECUTING before formal execution (current: ${req.lifecycle_phase}).")
+        }
+        if (req.lifecycle_design_hash.trim().len() == 0 || req.lifecycle_design_version.trim().len() == 0) {
+            errors.push("Frozen design (design_version & design_hash) is required before execution.")
+        }
+        let ready = errors.len() == 0
+        return DesignGateEvalResult {
+            ok: true,
+            ready: ready,
+            valid_binding: ready,
+            has_business_actions: ready,
+            has_valid_assertions: ready,
+            code: if (ready) { "" } else { "DESIGN_GATE_FAILED" },
+            mode: "lifecycle_lookup",
+            errors: errors,
+            binding: binding,
+            backend: "blood",
+        }
+    }
+    let valid_binding = true
+    if (binding.case_id.len() == 0 && binding.design_id.len() == 0 && binding.scenario_id.len() == 0) {
+        valid_binding = false
+        errors.push("Missing design binding: non-empty case_id, design_id, or scenario_id is required.")
+    }
+    if (req.frozen.present) {
+        let fh = req.frozen.design_hash.trim()
+        let fv = req.frozen.design_version.trim()
+        if (fh.len() == 0) {
+            errors.push("Frozen design state is missing design_hash.")
+        } else if (binding.design_hash.len() == 0) {
+            valid_binding = false
+            errors.push("Missing design_hash: target must bind to the frozen design_hash.")
+        } else if (binding.design_hash != fh) {
+            valid_binding = false
+            errors.push("Design hash mismatch: expected $fh, got ${binding.design_hash}.")
+        }
+        if (fv.len() > 0) {
+            if (binding.design_version.len() == 0) {
+                valid_binding = false
+                errors.push("Missing design_version: target must bind to the frozen design_version.")
+            } else if (binding.design_version != fv) {
+                valid_binding = false
+                errors.push("Design version mismatch: expected $fv, got ${binding.design_version}.")
+            }
+        }
+    }
+    let has_act = tc_has_business_actions(req)
+    let has_ass = tc_has_valid_assertions(req)
+    if (!has_act) {
+        errors.push("Design has no executable business steps or actions.")
+    }
+    if (!has_ass) {
+        errors.push("Design has no valid business assertions or expected outcomes.")
+    }
+    let ready = errors.len() == 0
+    DesignGateEvalResult {
+        ok: true,
+        ready: ready,
+        valid_binding: valid_binding,
+        has_business_actions: has_act,
+        has_valid_assertions: has_ass,
+        code: if (ready) { "" } else { "DESIGN_GATE_FAILED" },
+        mode: "target",
+        errors: errors,
+        binding: binding,
+        backend: "blood",
+    }
+}
+
+// ---------- Part B: exploration/checkpoint.mts ----------
+
+pub fn sanitize_checkpoint_segment(value: str, label: str) -> (bool, str, str) {
+    let cleaned = value.trim().clone()
+    if (cleaned.len() == 0 || cleaned == "." || cleaned == "..") {
+        return (false, "", "非法的探索检查点 $label: $value")
+    }
+    let b = std.bytes.of_str(cleaned)
+    let i: u64 = 0
+    while (i < b.len()) {
+        let c = b[i]
+        if (c == 47u8 || c == 92u8 || c == 0u8) {
+            return (false, "", "非法的探索检查点 $label: $value")
+        }
+        i += 1
+    }
+    (true, cleaned, "")
+}
+
+pub fn evaluate_checkpoint(req: CheckpointEvalReq) -> CheckpointEvalResult {
+    let (ok_p, safe_p, err_p) = sanitize_checkpoint_segment(req.project_id, "projectId")
+    if (!ok_p) {
+        return CheckpointEvalResult { ok: false, code: "INVALID_SEGMENT", error: err_p, backend: "blood" }
+    }
+    let (ok_s, safe_s, err_s) = sanitize_checkpoint_segment(req.session_id, "sessionId")
+    if (!ok_s) {
+        return CheckpointEvalResult { ok: false, code: "INVALID_SEGMENT", error: err_s, backend: "blood" }
+    }
+    let base = req.root.trim().clone()
+    if (base.len() == 0) { base = ".local" }
+    while (base.len() > 1 && base.ends_with("/")) {
+        base = base[0..base.len() - 1].clone()
+    }
+    let rel_dir = "$base/exploration/$safe_p"
+    let rel_path = "$rel_dir/$safe_s.json"
+    let op = ascii_lower(req.op.trim())
+    if (op == "validate") {
+        if (req.version != 1) {
+            return CheckpointEvalResult { ok: false, code: "INVALID_VERSION", error: "无法识别的探索检查点格式: $rel_path", rel_dir: rel_dir, rel_path: rel_path, backend: "blood" }
+        }
+    }
+    if (op == "clear") {
+        return CheckpointEvalResult { ok: true, code: "OK", rel_dir: rel_dir, rel_path: rel_path, removed: true, backend: "blood" }
+    }
+    let status = if (req.status.trim().len() > 0) { req.status.trim().clone() } else { "in_progress" }
+    let origin = if (req.origin.trim().len() > 0) { req.origin.trim().clone() } else { req.frontier_origin.trim().clone() }
+    let entry_url = if (req.entry_url.trim().len() > 0) { req.entry_url.trim().clone() } else { req.frontier_entry_url.trim().clone() }
+    let fp_src = if (req.visited_fingerprints.len() > 0) { req.visited_fingerprints } else { req.frontier_visited_fingerprints }
+    let dedup_fps: Vec<str> = []
+    let i: u64 = 0
+    while (i < fp_src.len()) {
+        let f = fp_src[i].clone()
+        if (!ri_vec_has(dedup_fps, f)) {
+            dedup_fps.push(f)
+        }
+        i += 1
+    }
+    CheckpointEvalResult {
+        ok: true,
+        code: "OK",
+        error: "",
+        rel_dir: rel_dir,
+        rel_path: rel_path,
+        removed: false,
+        checkpoint: CheckpointPayload {
+            version: CHECKPOINT_VERSION,
+            project_id: safe_p,
+            session_id: safe_s,
+            status: status,
+            origin: origin,
+            entry_url: entry_url,
+            visited_fingerprints: dedup_fps,
+            nodes_count: req.nodes_count,
+            transitions_count: req.transitions_count,
+            blocked_actions_count: req.blocked_actions_count,
+            updated_at: req.now_iso.clone(),
+        },
+        backend: "blood",
+    }
+}
+
+pub fn route_testing_design_gate_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<DesignGateEvalReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let res = evaluate_design_gate(req)
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+pub fn route_exploration_checkpoint_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<CheckpointEvalReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let res = evaluate_checkpoint(req)
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "R77 testing_checkpoint design gate and exploration checkpoint" {
+    let g1 = evaluate_design_gate(DesignGateEvalReq {
+        case_id: "TC-1",
+        steps: ["点击提交按钮"],
+        expected: ["页面显示正常！"],
+    })
+    assert(!g1.ready && g1.valid_binding && g1.has_business_actions && !g1.has_valid_assertions && g1.code == "DESIGN_GATE_FAILED")
+    let g2 = evaluate_design_gate(DesignGateEvalReq {
+        kind: "api",
+        method: "POST",
+        path: "/api/orders",
+        case_id: "TC-2",
+        design_hash: "h1",
+        design_version: "3",
+        has_api_assertion_status: true,
+        frozen: DesignFrozenInput { present: true, design_hash: "h1", design_version: "3" },
+    })
+    assert(g2.ready && g2.code == "")
+    let g3 = evaluate_design_gate(DesignGateEvalReq {
+        project_id: "proj-a",
+        lifecycle_phase: "DESIGNING",
+    })
+    assert(!g3.ready && g3.mode == "lifecycle_lookup" && g3.errors.len() == 2)
+    let cp_bad = evaluate_checkpoint(CheckpointEvalReq { op: "path", project_id: "proj/a", session_id: "s1" })
+    assert(!cp_bad.ok && cp_bad.code == "INVALID_SEGMENT")
+    let cp_ok = evaluate_checkpoint(CheckpointEvalReq {
+        op: "build",
+        project_id: "p1",
+        session_id: "s1",
+        frontier_origin: "https://app.test",
+        frontier_entry_url: "https://app.test/",
+        visited_fingerprints: ["fp1", "fp2", "fp1", "fp3"],
+        now_iso: "2026-12-26T00:00:00Z",
+    })
+    assert(cp_ok.ok && cp_ok.rel_path == ".local/exploration/p1/s1.json" && cp_ok.checkpoint.visited_fingerprints.len() == 3)
+    let cp_ver = evaluate_checkpoint(CheckpointEvalReq { op: "validate", project_id: "p1", session_id: "s1", version: 2 })
+    assert(!cp_ver.ok && cp_ver.code == "INVALID_VERSION")
+}
