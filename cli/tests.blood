@@ -76,6 +76,18 @@ test "recording state machine is idempotent, emits playwright-cli script, and gu
     assert diag.contains("step_click_failed") && diag.contains("step 8") && diag.contains("strict mode violation") && !diag.contains("super_secret_token")
     let diag_plain = format_ui_failure(5, RecordedStep { action: "assert_text", by: "css", target: "h1", value: "" }, "assert_text_failed", "element not found")
     assert diag_plain.contains("assert_text_failed") && diag_plain.contains("step 6") && diag_plain.contains("element not found")
+    assert pw_target_arg("css", "#content-frame >> #layui-layer-iframe1 >> input[name='name']") is .None
+    let scoped_js = pw_locator_js("css", "#content-frame >> #layui-layer-iframe1 >> input[name='name']")
+    assert scoped_js.contains("frame_missing") && scoped_js.contains("contentDocument") && scoped_js.contains("#layui-layer-iframe1")
+    let auto_js = pw_locator_js("placeholder", "请输入品牌名称")
+    assert auto_js.contains("findIn") && auto_js.contains("iframe,frame")
+    let rep_st = empty_state()
+    rep_st.runs.push(RunItem { id: "r_loc", project_id: "p1", case_id: "c_tab", status: "failed", reason: "iframe_context_timeout: step 2", kind: "ui" })
+    rep_st.runs.push(RunItem { id: "r_bug", project_id: "p1", case_id: "c_biz", status: "failed", reason: "assert_text_failed: expected text not found", kind: "ui" })
+    let (_, rep_json) = build_report(rep_st, "p1", "json")
+    assert rep_json.contains("\"product_bugs\":1") && rep_json.contains("\"locator_issues\":1")
+    let (_, rep_bugs) = build_report(rep_st, "p1", "bugs")
+    assert rep_bugs.contains("Product Bug Candidates (1)") && rep_bugs.contains("Non-Product (1)")
 }
 
 test "API replay rejects status-only oracles, passes strong checks, and archives failures to KB" {
@@ -202,6 +214,20 @@ test "serve router enforces loopback, bearer auth, static traversal guard, and C
     assert r_sdel.dirty && r_sdel.response.contains("\"cleared\":1") && r_sdel.state.recordings.len() == 0
     let r_dget = route_request(parse_http_request("GET /api/diagnostics/diag-1 HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r_sdel.state, "", "/tmp/as-test")
     assert r_dget.response.starts_with("HTTP/1.1 200") && r_dget.response.contains("\"status\":\"Completed\"")
+    let r_logs = route_request(parse_http_request("GET /api/diagnostics/logs/download HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r_sdel.state, "", "/tmp/as-test")
+    assert r_logs.response.starts_with("HTTP/1.1 200") && r_logs.response.contains("autoskill-runtime-logs.jsonl")
+    let r_fadd = route_request(parse_http_request("POST /api/projects/p1/folders HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"name\":\"Smoke\",\"parent_id\":null}"), r_sdel.state, "", "/tmp/as-test")
+    assert r_fadd.dirty && r_fadd.state.folders.len() == 1 && r_fadd.state.folders[0].id != ""
+    let fid = r_fadd.state.folders[0].id.clone()
+    let r_fpat = route_request(parse_http_request("PATCH /api/projects/p1/folders/$fid HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"name\":\"Smoke2\"}"), r_fadd.state, "", "/tmp/as-test")
+    assert r_fpat.dirty && r_fpat.state.folders[0].name == "Smoke2"
+    let r_fdel = route_request(parse_http_request("DELETE /api/projects/p1/folders/$fid HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r_fpat.state, "", "/tmp/as-test")
+    assert r_fdel.dirty && r_fdel.state.folders.len() == 0
+    let r_cdel = route_request(parse_http_request("DELETE /api/projects/p1/cases/c1 HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r_fdel.state, "", "/tmp/as-test")
+    assert r_cdel.dirty && r_cdel.state.cases.len() == 0 && r_cdel.response.contains("\"deleted\":[\"c1\"]")
+    let r_cadd2 = route_request(parse_http_request("POST /api/cases HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"c2\",\"project_id\":\"p1\",\"title\":\"UI2\",\"kind\":\"ui\"}"), r_cdel.state, "", "/tmp/as-test")
+    let r_cbdel = route_request(parse_http_request("POST /api/cases/delete HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"items\":[{\"project_id\":\"p1\",\"case_id\":\"c2\"}]}"), r_cadd2.state, "", "/tmp/as-test")
+    assert r_cbdel.dirty && r_cbdel.state.cases.len() == 0 && r_cbdel.response.contains("\"deleted\":[\"c2\"]")
 }
 
 test "pbt: scrub_text is idempotent and strips secret tokens" (seed: u64, mut t: std.Tape) {

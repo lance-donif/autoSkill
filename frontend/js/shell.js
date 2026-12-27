@@ -239,7 +239,7 @@ function mountSettings(host) {
   if (host) host.append(runSettings());
 }
 
-const SCOPE_PAGES = new Set(['dashboard', 'cases', 'runs', 'load-tests', 'schedules']);
+const SCOPE_PAGES = new Set(['dashboard', 'cases', 'runs', 'schedules']);
 
 function projectMenu(menu, close, selection, projects) {
   const choose = (ids) => { close(); setScope({ projects: ids }); };
@@ -293,7 +293,7 @@ function ScopeBar({ page, selection, projects }) {
       key: 'range', name: '筛选时间范围', glyph: 'clock', label: rangeText(selection),
       build: (menu, close) => rangeMenu(menu, close, selection),
     }),
-    reset && v(ResetScope, { key: 'reset', timeless }), spacer, page !== 'load-tests' && settings,
+    reset && v(ResetScope, { key: 'reset', timeless }), spacer, settings,
   ];
 }
 

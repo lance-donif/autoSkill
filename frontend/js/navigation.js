@@ -18,14 +18,11 @@ const CENTER = [
   ['schedules', '定时巡检', 'clock'],
   ['data', '同步与数据', 'folder'],
 ];
-const EXECUTION = [['runs', '功能回归记录'], ['load-tests', '接口压测记录']];
-const GROUPS = {
-  runs: EXECUTION,
-  'load-tests': EXECUTION,
-};
+const EXECUTION = [['runs', '功能回归记录']];
+const GROUPS = {};
 const PAGE_LABELS = {
   inventory: '功能清单', coverage: '覆盖矩阵',
-  'load-tests': '接口压测记录', schedules: '定时巡检',
+  schedules: '定时巡检',
   diagnostics: '运行诊断',
 };
 

@@ -499,22 +499,26 @@ cases.forEach((c, idx) => {
     }
   }
 
+  const rawReason = String(run?.reason || '');
+  const isLocatorIssue = /^(iframe_context_timeout|locator_not_found|replay_timeout|playwright_cli_)/.test(rawReason);
   let bugId = cm.bug_id || '';
-  if (st === '失败' && !bugId) {
+  if (st === '失败' && !isLocatorIssue && !bugId) {
     bugId = `BUG-${String(bugs.length + 1).padStart(3, '0')}`;
   }
   const actualText = cm.actual || (run ? humanizeReason(run.reason) : '尚未执行');
   if (st === '失败') {
-    bugs.push({
-      id: bugId,
+    const entry = {
+      id: isLocatorIssue ? `LOC-${String((globalThis.__locIssues ||= []).length + 1).padStart(3, '0')}` : bugId,
       caseId: cm.display_id || `TC-${String(idx + 1).padStart(3, '0')}`,
       title: cm.bug_title || stripTechnicalLocators(c.title),
-      severity: cm.severity || (c.kind === 'api' ? '高' : '高'),
+      severity: isLocatorIssue ? '脚本/定位' : (cm.severity || '高'),
       module: cm.module || (c.kind === 'api' ? '核心接口' : '核心流程'),
       steps: stripTechnicalLocators(stepsText),
       expected: stripTechnicalLocators(expectedText),
       actual: actualText,
-    });
+    };
+    if (isLocatorIssue) globalThis.__locIssues.push(entry);
+    else bugs.push(entry);
   }
 
   xlsxRows.push([
@@ -531,10 +535,11 @@ cases.forEach((c, idx) => {
     stripTechnicalLocators(actualText),
     st,
     stripTechnicalLocators(cm.note || (rec ? `共 ${rec.steps.length} 步自动校验` : '')),
-    bugId,
+    bugId || (isLocatorIssue ? '定位器问题(非产品缺陷)' : ''),
   ]);
 });
 
+const locatorIssues = globalThis.__locIssues || [];
 const xlsxPath = join(outDir, '测试用例.xlsx');
 const summaryPath = join(outDir, '测试简报.md');
 const bugPath = join(outDir, 'Bug清单.md');
@@ -546,7 +551,8 @@ const summaryMd = `# ${project.name} 测试简报
 - **目标地址**：${project.base_url}
 - **用例总数**：${cases.length}（通过 **${passCount}** / 失败 **${failCount}** / 未执行 **${unrunCount}**）
 - **UI 自动化总步数**：${totalUiSteps} 步
-- **发现缺陷数**：${bugs.length}
+- **产品缺陷候选数**：${bugs.length}
+- **脚本/定位器问题（非产品缺陷）**：${locatorIssues.length}
 - **知识库沉淀条数**：${kbItems.length}
 - **生成时间**：${new Date().toISOString()}
 
@@ -558,12 +564,16 @@ ${xlsxRows.map((r) => `| ${r[0]} | ${r[1]} | ${r[3]} | ${r[4]} | ${r[11]} | ${r[
 `;
 writeFileSync(summaryPath, summaryMd, 'utf8');
 
-const bugMd = bugs.length === 0
-  ? `# ${project.name} Bug 清单\n\n本次执行未发现失败缺陷。\n`
-  : `# ${project.name} Bug 清单\n\n共发现 **${bugs.length}** 个问题：\n\n` + bugs.map((b) =>
-    `## ${b.id}：${b.title}\n\n- **严重级别**：${b.severity}\n- **所属模块**：${b.module}\n- **关联用例**：${b.caseId}\n- **复现步骤**：\n${b.steps.split('\n').map((l) => `  ${l}`).join('\n')}\n- **预期结果**：${b.expected}\n- **实际结果**：${b.actual}\n`
-  ).join('\n---\n\n');
-writeFileSync(bugPath, bugMd, 'utf8');
+const fmtEntry = (b) =>
+  `## ${b.id}：${b.title}\n\n- **分类/级别**：${b.severity}\n- **所属模块**：${b.module}\n- **关联用例**：${b.caseId}\n- **复现步骤**：\n${b.steps.split('\n').map((l) => `  ${l}`).join('\n')}\n- **预期结果**：${b.expected}\n- **实际结果**：${b.actual}\n`;
+const parts = [`# ${project.name} Bug 清单\n`];
+parts.push(bugs.length === 0
+  ? `## 产品缺陷候选（0 条）\n\n本次执行未发现确认或疑似产品缺陷。\n`
+  : `## 产品缺陷候选（${bugs.length} 条）\n\n` + bugs.map(fmtEntry).join('\n---\n\n'));
+if (locatorIssues.length > 0) {
+  parts.push(`\n---\n\n## 脚本/定位器问题 — 非产品缺陷（${locatorIssues.length} 条）\n\n` + locatorIssues.map(fmtEntry).join('\n---\n\n'));
+}
+writeFileSync(bugPath, parts.join('\n'), 'utf8');
 
 console.log(JSON.stringify({
   ok: true,
@@ -574,5 +584,6 @@ console.log(JSON.stringify({
   unrun: unrunCount,
   total_ui_steps: totalUiSteps,
   bugs: bugs.length,
+  locator_issues: locatorIssues.length,
   files: { xlsx: xlsxPath, summary: summaryPath, bugs: bugPath },
 }));

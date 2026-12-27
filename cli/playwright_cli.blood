@@ -110,6 +110,7 @@ priv fn run_pw_checked(session: str, pw_cmd: str, args: Vec<str>) -> (u8, bool, 
 }
 
 priv fn pw_target_arg(by: str, target: str) -> Option<str> {
+    if target.contains(">>") { return .None }
     let b = std.text.ascii_lower_str(by.trim())
     if b == "ref" || b == "css" { return .Some(target.clone()) }
     if b == "testid" { return .Some("[data-testid=${std.json.encode(target)}]") }
@@ -120,15 +121,36 @@ priv fn pw_target_arg(by: str, target: str) -> Option<str> {
     .None
 }
 
-priv fn pw_locator_js(by: str, target: str) -> str {
+priv fn pw_single_query_js(by: str, target: str) -> str {
     let b = std.text.ascii_lower_str(by.trim())
     let t = std.json.encode(target)
-    if b == "css" { return "document.querySelector($t)" }
-    if b == "testid" { return "document.querySelector('[data-testid=' + JSON.stringify($t) + ']')" }
-    if b == "xpath" { return "document.evaluate($t, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue" }
-    if b == "label" { return "Array.from(document.querySelectorAll('label')).filter(l => (l.textContent||'').trim().includes($t)).map(l => l.control || document.getElementById(l.htmlFor)).find(Boolean)" }
-    if b == "placeholder" { return "document.querySelector('[placeholder=' + JSON.stringify($t) + ']')" }
-    if b == "text" { return "Array.from(document.querySelectorAll('a,button,label,h1,h2,h3,h4,p,span,div,li,td,th')).find(e => (e.innerText||e.textContent||'').includes($t))" }
-    if b == "role" { return "document.querySelector('[role=' + JSON.stringify($t) + ']') || document.querySelector($t)" }
+    if b == "css" { return "doc.querySelector($t)" }
+    if b == "testid" { return "doc.querySelector('[data-testid=' + JSON.stringify($t) + ']')" }
+    if b == "xpath" { return "doc.evaluate($t, doc, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue" }
+    if b == "label" { return "Array.from(doc.querySelectorAll('label')).filter(l => (l.textContent||'').trim().includes($t)).map(l => l.control || doc.getElementById(l.htmlFor)).find(Boolean)" }
+    if b == "placeholder" { return "doc.querySelector('[placeholder=' + JSON.stringify($t) + ']')" }
+    if b == "text" { return "Array.from(doc.querySelectorAll('a,button,label,h1,h2,h3,h4,p,span,div,li,td,th')).find(e => (e.innerText||e.textContent||'').includes($t))" }
+    if b == "role" { return "doc.querySelector('[role=' + JSON.stringify($t) + ']') || doc.querySelector($t)" }
     "null"
+}
+
+priv fn pw_locator_js(by: str, target: str) -> str {
+    if target.contains(">>") {
+        let segs = target.split(">>")
+        let n = segs.len()
+        if n >= 2 {
+            let leaf = segs[n - 1].trim().clone()
+            let chain = ""
+            let i: u64 = 0
+            while i < n - 1 {
+                if i > 0 { chain.push(",") }
+                chain.push(std.json.encode(segs[i].trim()))
+                i += 1
+            }
+            let leaf_q = pw_single_query_js(by, leaf)
+            return "(function(){ let doc = document; const frames = [$chain]; for (let i = 0; i < frames.length; i++) { const sel = frames[i]; let fr = null; try { fr = doc.querySelector(sel); } catch { fr = null; } if (!fr) return { frame_missing: i + 1, el: null }; let cd = null; try { cd = fr.contentDocument || fr.shadowRoot; } catch { cd = null; } if (!cd) return { frame_missing: i + 1, el: null }; doc = cd; } let el = null; try { el = $leaf_q; } catch { el = null; } return { frame_missing: 0, el }; })()"
+        }
+    }
+    let q = pw_single_query_js(by, target)
+    "(function(){ function findIn(doc, depth) { if (!doc || depth > 5) return null; try { const direct = $q; if (direct) return direct; } catch {} let hosts = []; try { hosts = Array.from(doc.querySelectorAll('iframe,frame')); } catch {} for (const fr of hosts) { try { const cd = fr.contentDocument; if (cd) { const hit = findIn(cd, depth + 1); if (hit) return hit; } } catch {} } try { for (const node of doc.querySelectorAll('*')) { if (node.shadowRoot) { const hit = findIn(node.shadowRoot, depth + 1); if (hit) return hit; } } } catch {} return null; } return { frame_missing: 0, el: findIn(document, 0) }; })()"
 }

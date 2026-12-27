@@ -188,6 +188,24 @@ priv struct CasePutBody {
     case: Option<CaseItem> = .None
 }
 
+@derive(std.Json)
+priv struct FolderCreateBody {
+    id: str = ""
+    name: str = ""
+    parent_id: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct DeleteCaseRef {
+    project_id: str = ""
+    case_id: str = ""
+}
+
+@derive(std.Json)
+priv struct DeleteCasesBody {
+    items: Vec<DeleteCaseRef> = []
+}
+
 priv fn trim_cr(line: str) -> str {
     if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
 }
@@ -361,25 +379,40 @@ priv fn build_coverage_matrix_json(state: PersistedState, pid: str) -> str {
     "{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"items\":[$rows],\"total\":$count}"
 }
 
+priv fn is_locator_or_timing_reason(reason: str) -> bool {
+    reason.starts_with("iframe_context_timeout")
+        || reason.starts_with("locator_not_found")
+        || reason.starts_with("replay_timeout")
+        || reason.starts_with("playwright_cli_")
+}
+
 priv fn build_report(state: PersistedState, pid: str, part: str) -> (str, str) {
     let p: u64 = 0
     let f: u64 = 0
+    let loc_f: u64 = 0
     let bugs = ""
+    let locator_issues = ""
     for r in state.runs {
         if r.project_id != pid { continue }
         if r.status == "passed" { p += 1 }
         else if r.status == "failed" {
             f += 1
-            bugs.push("- `${r.case_id}` (${r.id}): ${r.reason}\n")
+            if is_locator_or_timing_reason(r.reason) {
+                loc_f += 1
+                locator_issues.push("- `${r.case_id}` (${r.id}): ${r.reason}\n")
+            } else {
+                bugs.push("- `${r.case_id}` (${r.id}): ${r.reason}\n")
+            }
         }
     }
+    let bug_f = f - loc_f
     if part == "markdown" {
-        return ("text/markdown; charset=utf-8", "# Test Report: $pid\n\n- Passed: $p\n- Failed: $f\n\n## Failures\n$bugs")
+        return ("text/markdown; charset=utf-8", "# Test Report: $pid\n\n- Passed: $p\n- Product Bug Candidates: $bug_f\n- Script / Locator Issues (Non-Product): $loc_f\n\n## Product Bug Candidates\n$bugs\n## Script / Locator Issues (Non-Product)\n$locator_issues")
     }
     if part == "bugs" {
-        return ("text/markdown; charset=utf-8", "# Bugs: $pid\n\n$bugs")
+        return ("text/markdown; charset=utf-8", "# Bugs: $pid\n\n## Product Bug Candidates ($bug_f)\n$bugs\n## Script / Locator Issues — Non-Product ($loc_f)\n$locator_issues")
     }
-    ("application/json; charset=utf-8", "{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"passed\":$p,\"failed\":$f}")
+    ("application/json; charset=utf-8", "{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"passed\":$p,\"failed\":$f,\"product_bugs\":$bug_f,\"locator_issues\":$loc_f}")
 }
 
 priv fn settings_response_json(s: SettingsItem, data_id: str) -> str {
@@ -888,11 +921,37 @@ priv fn route_request(req: HttpRequest, state: PersistedState, required_token: s
             return rr(200, "OK", "{\"items\":$fjson,\"folders\":$fjson,\"assignments\":{},\"revision\":${state.revision},\"total\":${items.len()}}", state, false)
         }
         if m == "POST" {
-            let f = std.json.decode<FolderItem>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+            let raw = std.json.decode<FolderCreateBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+            if raw.name.trim() == "" { return rr_err(400, "Bad Request", "invalid_folder_name", state) }
             let next = state.clone()
-            let item = FolderItem { id: f.id.clone(), project_id: fl_pid.clone(), name: f.name.clone(), parent_id: f.parent_id.clone() }
+            let fid = if raw.id != "" { raw.id.clone() } else { "fld_${next.revision}_${next.folders.len() + 1}" }
+            let par = match raw.parent_id { .Some(v) => v.clone(), .None => "" }
+            let item = FolderItem { id: fid, project_id: fl_pid.clone(), name: raw.name.trim().clone(), parent_id: par }
             next.folders.push(item.clone())
             return rr(200, "OK", std.json.encode(item), next, true)
+        }
+    }
+    if p.starts_with("/api/projects/") && p.contains("/folders/") && !p.ends_with("/move-cases") && !p.ends_with("/export") {
+        let inner = p[14..p.len()].clone()
+        let parts = inner.split("/folders/")
+        if parts.len() == 2 && is_valid_id(parts[0]) && is_valid_id(parts[1]) {
+            if m == "PATCH" {
+                let raw = std.json.decode<FolderCreateBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+                let next = state.clone()
+                let .Some(idx) = next.folders.find_index({ f => f.project_id == parts[0] && f.id == parts[1] }) else { return rr_err(404, "Not Found", "folder_not_found", state) }
+                if raw.name.trim() != "" { next.folders[idx].name = raw.name.trim().clone() }
+                if raw.parent_id is .Some(v) { next.folders[idx].parent_id = v.clone() }
+                return rr(200, "OK", std.json.encode(next.folders[idx]), next, true)
+            }
+            if m == "DELETE" {
+                let next = state.clone()
+                let .Some(idx) = next.folders.find_index({ f => f.project_id == parts[0] && f.id == parts[1] }) else { return rr_err(404, "Not Found", "folder_not_found", state) }
+                let _ = next.folders.remove(idx) ?? return rr_err(500, "Internal Server Error", "delete_failed", state)
+                for c in mut next.cases {
+                    if c.project_id == parts[0] && c.folder_id == parts[1] { c.folder_id = "" }
+                }
+                return rr(200, "OK", "{\"ok\":true,\"deleted\":${std.json.encode(parts[1])}}", next, true)
+            }
         }
     }
     let mv_pid = extract_project_subpath(p, "/folders/move-cases")
@@ -957,7 +1016,30 @@ priv fn route_request(req: HttpRequest, state: PersistedState, required_token: s
                 if !ok { return rr_err(if err == "api_oracle_status_only" { 422 } else { 400 }, "Unprocessable Entity", err, state) }
                 return rr(200, "OK", "{\"ok\":true,\"changed\":true,\"id\":${std.json.encode(parts[1])}}", next, true)
             }
+            if m == "DELETE" {
+                let next = state.clone()
+                let .Some(idx) = next.cases.find_index({ c => c.project_id == parts[0] && c.id == parts[1] }) else { return rr_err(404, "Not Found", "case_not_found", state) }
+                let _ = next.cases.remove(idx) ?? return rr_err(500, "Internal Server Error", "delete_failed", state)
+                return rr(200, "OK", "{\"ok\":true,\"deleted\":[${std.json.encode(parts[1])}],\"errors\":[]}", next, true)
+            }
         }
+    }
+    if m == "POST" && p == "/api/cases/delete" {
+        let body = std.json.decode<DeleteCasesBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        let next = state.clone()
+        let del_json = ""
+        let deleted: u64 = 0
+        for item in body.items {
+            if next.cases.find_index({ c => c.project_id == item.project_id && c.id == item.case_id }) is .Some(idx) {
+                let removed = try { let _ = next.cases.remove(idx)?; true } catch { std.NotFound { .. } => false }
+                if removed {
+                    if deleted > 0 { del_json.push(",") }
+                    del_json.push(std.json.encode(item.case_id))
+                    deleted += 1
+                }
+            }
+        }
+        return rr(200, "OK", "{\"ok\":true,\"deleted\":[$del_json],\"errors\":[]}", next, deleted > 0)
     }
     if p.starts_with("/api/tasks/") && p.len() > 11 && !p[11..p.len()].contains("/") {
         let tid = p[11..p.len()].clone()
@@ -978,6 +1060,13 @@ priv fn route_request(req: HttpRequest, state: PersistedState, required_token: s
             let .Some(idx) = next.tasks.find_index({ t => t.id == tid }) else { return rr_err(404, "Not Found", "task_not_found", state) }
             let _ = next.tasks.remove(idx) ?? return rr_err(500, "Internal Server Error", "delete_failed", state)
             return rr(200, "OK", "{\"ok\":true,\"deleted\":${std.json.encode(tid)}}", next, true)
+        }
+    }
+    if m == "GET" && p == "/api/diagnostics/logs/download" {
+        let line = "{\"store\":\"bsqlite\",\"workspace\":${std.json.encode(data_dir)},\"revision\":${state.revision},\"projects\":${state.projects.len()},\"cases\":${state.cases.len()},\"runs\":${state.runs.len()}}\n"
+        return RouteResult {
+            response: "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson; charset=utf-8\r\nContent-Disposition: attachment; filename=\"autoskill-runtime-logs.jsonl\"\r\nContent-Length: ${line.len()}\r\nConnection: close\r\n\r\n$line",
+            state: state.clone(), dirty: false
         }
     }
     if m == "GET" && p.starts_with("/api/diagnostics/") && p.len() > 17 {
@@ -1099,6 +1188,20 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
+                        } else if req.body.contains("\"verify\"") {
+                            let req_files = ["package.json", "cordis.patch.yml", "plugin/index.js", "plugin/client.js", "frontend/index.html", "skills/autoskill/SKILL.md"]
+                            let miss = ""
+                            let mcnt: u64 = 0
+                            for rf in req_files {
+                                if !(std.sys.Fs.exists(bundle_path(rf)) ?? false) {
+                                    if mcnt > 0 { miss.push(",") }
+                                    miss.push(std.json.encode(rf))
+                                    mcnt += 1
+                                }
+                            }
+                            let ok_v = mcnt == 0
+                            let body = "{\"id\":\"diag-$served\",\"status\":\"Completed\",\"result\":{\"ok\":$ok_v,\"files\":${req_files.len()},\"missing\":[$miss],\"changed\":[]}}"
+                            resp_out = http_json_response(200, "OK", body)
                         } else {
                             let has_browser = browser_installed()
                             let db_ok = writable_directory(data_dir)
@@ -1123,10 +1226,19 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             let fresh = load_state(data_dir)
                             if fresh.tasks.find_index({ t => t.id == tid }) is .Some(tidx) {
                                 let task = fresh.tasks[tidx].clone()
+                                let run_cids: Vec<str> = if task.case_ids.len() > 0 {
+                                    task.case_ids.clone()
+                                } else {
+                                    let all_ids: Vec<str> = []
+                                    for c in fresh.cases {
+                                        if c.project_id == task.project_id { all_ids.push(c.id.clone()) }
+                                    }
+                                    all_ids
+                                }
                                 let results = ""
                                 let ri: u64 = 0
                                 let first_rid = "task_${tid}_${served}_0"
-                                for cid in task.case_ids {
+                                for cid in run_cids {
                                     let rid = "task_${tid}_${served}_${ri}"
                                     let (_, rb) = execute_case_replay(data_dir, ReplayTarget {
                                         project_id: task.project_id.clone(), case_id: cid.clone(), run_id: rid

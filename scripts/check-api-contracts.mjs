@@ -18,25 +18,14 @@ function walkJs(dir, out = []) {
 }
 
 // Intentionally deferred/unwired legacy TS-era UI routes (do not fake 200 for these).
-const ALLOWLIST_LEGACY = new Set([
-  'POST /api/candidates/:id/rerun',
-  'POST /api/candidates/delete',
-  'GET /api/load-tests/options',
-  'POST /api/load-tests',
-  'POST /api/load-tests/:id/cancel',
-  'POST /api/sync/conflicts/:id/resolve',
-  'POST /api/sync/export',
-  'POST /api/sync/import',
-  'POST /api/sync/scan',
-  'POST /api/data/export',
-  'POST /api/system/apply-patch',
-]);
+const ALLOWLIST_LEGACY = new Set([]);
 
 // Known implemented route patterns in cli/serve.blood (checked by literal presence below).
 const BLOOD_ROUTES = [
   ['GET', '/api/status', '"/api/status"'],
   ['GET', '/api/diagnostics', '"/api/diagnostics"'],
   ['POST', '/api/diagnostics', 'req.path == "/api/diagnostics"'],
+  ['GET', '/api/diagnostics/logs/download', '"/api/diagnostics/logs/download"'],
   ['GET', '/api/diagnostics/:id', '"/api/diagnostics/"'],
   ['GET', '/api/dashboard', '"/api/dashboard"'],
   ['GET', '/api/state-revision', '"/api/state-revision"'],
@@ -53,9 +42,14 @@ const BLOOD_ROUTES = [
   ['PUT', '/api/projects/:id/active-context', '"/active-context"'],
   ['PUT', '/api/projects/:id/environments', '"/environments"'],
   ['GET', '/api/projects/:id/folders', '"/folders"'],
+  ['POST', '/api/projects/:id/folders', 'FolderCreateBody'],
+  ['PATCH', '/api/projects/:id/folders/:id', '"/folders/"'],
+  ['DELETE', '/api/projects/:id/folders/:id', '"/folders/"'],
   ['POST', '/api/projects/:id/folders/move-cases', '"/folders/move-cases"'],
   ['GET', '/api/projects/:id/cases/:id', '"/cases/"'],
   ['PUT', '/api/projects/:id/cases/:id', '"/cases/"'],
+  ['DELETE', '/api/projects/:id/cases/:id', '"/cases/"'],
+  ['POST', '/api/cases/delete', '"/api/cases/delete"'],
   ['GET', '/api/case-definitions/:id/:id', '"/api/case-definitions/"'],
   ['GET', '/api/cases', '"/api/cases"'],
   ['GET', '/api/runs', '"/api/runs"'],

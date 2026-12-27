@@ -63,43 +63,47 @@ priv fn run_ui_replay(session: str, steps: Vec<RecordedStep>) -> str needs { std
             } else {
                 let loc = pw_locator_js(st.by, st.target)
                 let val = std.json.encode(step_val)
-                let js = if act == "click" {
-                    "() => { const el = $loc; if (!el) return 'not_found'; el.click(); return 'ok'; }"
+                let act_js = if act == "click" {
+                    "el.click(); return 'ok';"
                 } else if act == "fill" {
-                    "() => { const el = $loc; if (!el) return 'not_found'; el.value = $val; el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true})); return 'ok'; }"
+                    "el.value = $val; el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true})); return 'ok';"
                 } else {
-                    "() => { const el = $loc; if (!el) return 'not_found'; el.value = $val; el.dispatchEvent(new Event('change',{bubbles:true})); return 'ok'; }"
+                    "el.value = $val; el.dispatchEvent(new Event('change',{bubbles:true})); return 'ok';"
                 }
+                let js = "async () => { const deadline = Date.now() + 4000; let last = 'element_not_found'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (res && res.el) { const el = res.el; $act_js } else { last = 'element_not_found'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
                 let (r_ok, r_out, r_err) = pw_exec(session, ["eval", "--format=json", js], true, 15_000_000_000)
                 ok = r_ok && r_out == "\"ok\""; out_msg = r_out; err = r_err
             }
         } else if act == "assert_visible" {
             let loc = pw_locator_js(st.by, st.target)
-            let js = "() => { const el = $loc; if (!el) return 'assert_visible_failed'; const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); return (r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none') ? 'autoskill:verified' : 'assert_visible_failed'; }"
+            let js = "async () => { const deadline = Date.now() + 4000; let last = 'assert_visible_failed'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (res && res.el) { const el = res.el; const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); if (r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none') return 'autoskill:verified'; last = 'assert_visible_failed'; } else { last = 'element_not_found'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
             let (r_ok, r_out, r_err) = pw_exec(session, ["eval", "--format=json", js], true, 15_000_000_000)
             if !r_ok || r_out != "\"autoskill:verified\"" {
                 pw_close(session, cfg)
-                let code = if r_err == "playwright_cli_timeout" { "replay_timeout" } else { "assert_visible_failed" }
-                let detail = if r_err.trim() != "" { r_err } else if r_out.contains("assert_visible_failed") { "element missing or hidden" } else { r_out }
+                let code = if r_err == "playwright_cli_timeout" { "replay_timeout" } else if r_out.contains("frame_not_ready") { "iframe_context_timeout" } else if r_out.contains("element_not_found") { "locator_not_found" } else { "assert_visible_failed" }
+                let detail = if r_err.trim() != "" { r_err } else if r_out.contains("frame_not_ready") { r_out } else if r_out.contains("element_not_found") { "element not found" } else if r_out.contains("assert_visible_failed") { "element missing or hidden" } else { r_out }
                 return format_ui_failure(i, st, code, detail)
             }
             ok = true
         } else if act == "assert_text" {
             let loc = pw_locator_js(st.by, st.target)
             let expected = std.json.encode(st.value)
-            let js = "() => { const el = $loc; if (!el) return 'element_not_found'; const t = (el.innerText || el.textContent || ''); return t.includes($expected) ? 'autoskill:verified' : 'text_mismatch'; }"
+            let js = "async () => { const deadline = Date.now() + 4000; let last = 'element_not_found'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (res && res.el) { const el = res.el; const t = (el.innerText || el.textContent || ''); if (t.includes($expected)) return 'autoskill:verified'; last = 'text_mismatch'; } else { last = 'element_not_found'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
             let (r_ok, r_out, r_err) = pw_exec(session, ["eval", "--format=json", js], true, 15_000_000_000)
             if !r_ok || r_out != "\"autoskill:verified\"" {
                 pw_close(session, cfg)
-                let code = if r_err == "playwright_cli_timeout" { "replay_timeout" } else { "assert_text_failed" }
-                let detail = if r_err.trim() != "" { r_err } else if r_out.contains("element_not_found") { "element not found" } else if r_out.contains("text_mismatch") { "expected text not found" } else { r_out }
+                let code = if r_err == "playwright_cli_timeout" { "replay_timeout" } else if r_out.contains("frame_not_ready") { "iframe_context_timeout" } else if r_out.contains("element_not_found") { "locator_not_found" } else { "assert_text_failed" }
+                let detail = if r_err.trim() != "" { r_err } else if r_out.contains("frame_not_ready") { r_out } else if r_out.contains("element_not_found") { "element not found" } else if r_out.contains("text_mismatch") { "expected text not found" } else { r_out }
                 return format_ui_failure(i, st, code, detail)
             }
             ok = true
         }
         if !ok {
             pw_close(session, cfg)
-            let code = if err == "playwright_cli_spawn_failed" || err == "playwright_cli_timeout" { err.clone() } else { "step_${act}_failed" }
+            let code = if err == "playwright_cli_spawn_failed" || err == "playwright_cli_timeout" { err.clone() }
+                else if out_msg.contains("frame_not_ready") { "iframe_context_timeout" }
+                else if out_msg.contains("element_not_found") { "locator_not_found" }
+                else { "step_${act}_failed" }
             let detail = if err.trim() != "" && err != "step_${act}_failed" { err } else { out_msg }
             return format_ui_failure(i, st, code, detail)
         }

@@ -258,7 +258,6 @@ function CaseSelection({ visibleKeys, trees, scopedProjects, update }) {
   const cands = items.filter((item) => item.is_candidate);
   const published = items.filter((item) => !item.is_candidate);
   const grouped = targets(items, runTargetFor);
-  const apiTargets = targets(published.filter((item) => item.kind === 'api'), (project_id, case_ids) => ({ project_id, case_ids }));
   const hidden = items.filter((item) => !visibleKeys.has(selKey(item)));
   const scopeReady = published.every((item) => !scopedProjects.has(item.project_id) || !!trees.get(item.project_id)?.data);
   const version = JSON.stringify([published.map(keyOf), scopeReady]);
@@ -269,11 +268,6 @@ function CaseSelection({ visibleKeys, trees, scopedProjects, update }) {
     v('button', { class: 'btn ghost', onClick: (event) => clearSelection(null, update, event.currentTarget) }, '清除'),
     v(DeleteCases, { items }),
     published.length > 0 && v('button', { class: 'btn', disabled: !scopeReady, onClick: () => moveCases(published) }, v(Glyph, { name: 'folder' }), '移动到文件夹'),
-    apiTargets.length > 0 && v('button', { class: 'btn', type: 'button', onClick: () => {
-      void import('./load-tests.js').then(({ openLoadTest }) => openLoadTest(apiTargets));
-    } }, v(Glyph, { name: 'sliders' }), '压测所选'),
-    cands.length > 0 && v('button', { class: published.length ? 'btn' : 'btn primary', title: '重新冷启回放验真，通过后自动入库',
-      onClick: (event) => { void rerunCandidates(cands, event.currentTarget); } }, v(Glyph, { name: 'play' }), `重新验真 ${cands.length} 条`),
     published.length > 0 && v(NativeRegion, { class: 'native-inline', version, build: () =>
       runButton(`运行所选 ${published.length} 条`, () => targets(published, runTargetFor),
         { disabled: !scopeReady, title: scopeReady ? '运行所有勾选的用例，包含当前筛选隐藏的用例' : '文件夹范围尚未加载，请刷新后再运行' }) }));
@@ -463,15 +457,9 @@ function ProjectHeader({ project, candidateCount = 0 }) {
       onClick: () => projectSettings(project.id) }, v(Glyph, { name: 'edit' })),
     v(MoreMenu, { label: '项目更多操作', build: (menu, close) => {
       menu.append(h('a', { class: 'menu-item', role: 'menuitem', download: '', onClick: close,
-        href: `/api/projects/${encodeURIComponent(project.id)}/folders/export` }, icon('table'), '导出测试用例'));
-      menu.append(h('a', { class: 'menu-item', role: 'menuitem', download: '', onClick: close,
         href: `/api/projects/${encodeURIComponent(project.id)}/report?part=markdown` }, icon('list'), '下载测试报告 (.md)'));
       menu.append(h('a', { class: 'menu-item', role: 'menuitem', download: '', onClick: close,
         href: `/api/projects/${encodeURIComponent(project.id)}/report?part=bugs` }, icon('warn'), '下载 Bug 清单 (.md)'));
-      if (apiCases) menu.append(menuItem('压测', { glyph: 'sliders', onPick: () => {
-        close();
-        void import('./load-tests.js').then(({ openLoadTest }) => openLoadTest([{ project_id: project.id }]));
-      } }));
     } }));
 }
 
@@ -507,51 +495,7 @@ function candidatePill(item) {
   return h('span', { class: `status ${cls}`, title: item.unpublished_reason || text }, icon(glyph), text);
 }
 
-async function rerunCandidate(item, button) {
-  const started = await attempt(
-    () => api(`/candidates/${encodeURIComponent(item.candidate_id)}/rerun`, {
-      method: 'POST',
-      body: { case_ids: [item.case_id], headed: preferredHeaded() },
-    }),
-    button,
-  );
-  if (!started) return null;
-  toast('已启动候选验真回放，通过后自动入库');
-  await refreshShell();
-  refresh();
-  return started;
-}
-
-async function rerunCandidates(items, button) {
-  const groups = new Map();
-  for (const item of items) {
-    if (!groups.has(item.candidate_id)) groups.set(item.candidate_id, []);
-    groups.get(item.candidate_id).push(item.case_id);
-  }
-  const started = await attempt(() => Promise.all([...groups].map(([id, caseIds]) =>
-    api(`/candidates/${encodeURIComponent(id)}/rerun`, { method: 'POST', body: { case_ids: caseIds, headed: preferredHeaded() } }))), button);
-  if (!started) return;
-  for (const item of items) selected.delete(selKey(item));
-  toast(`已启动 ${items.length} 条候选验真回放，通过后自动入库`);
-  await refreshShell();
-  refresh();
-}
-
-function CandidateActions({ item }) {
-  return v('td', { class: 'actions case-actions', onClick: (event) => event.stopPropagation() },
-    v('div', { class: 'row-action-controls' },
-      v('button', { class: 'btn primary sm', title: '重新启动冷启回放验真',
-        onClick: (event) => { void rerunCandidate(item, event.currentTarget); } },
-      v(Glyph, { name: 'play' }), '重新验真'),
-      v(MoreMenu, { label: `更多操作 ${item.case_id}`, floating: true, build: (menu, close) => {
-        if (item.last_run_id) menu.append(h('a', { class: 'menu-item', role: 'menuitem', href: href('runs/' + encodeURIComponent(item.last_run_id)), onClick: close },
-          icon('info'), '查看最近运行'), h('div', { class: 'menu-sep', role: 'separator' }));
-        menu.append(menuItem('删除', { glyph: 'trash', onPick: () => { close(); void deleteCases([item], null, false); } }));
-      } })));
-}
-
 function CaseActions({ item, tree }) {
-  if (item.is_candidate) return v(CandidateActions, { item });
   return v('td', { class: 'actions case-actions', onClick: (event) => event.stopPropagation() },
     v('div', { class: 'row-action-controls' },
       v('button', { class: 'btn primary sm', title: '只运行这一条', onClick: (event) => {
@@ -564,10 +508,6 @@ function CaseActions({ item, tree }) {
         menu.append(menuItem('编辑', { glyph: 'edit', onPick: pick(() => {
           void import('../case-editor.js').then(({ editCase }) => editCase(item.project_id, item.case_id));
         }) }), move);
-        if (item.kind === 'api') menu.append(menuItem('压测', { glyph: 'sliders',
-          onPick: pick(() => {
-            void import('./load-tests.js').then(({ openLoadTest }) => openLoadTest([{ project_id: item.project_id, case_ids: [item.case_id] }]));
-          }) }));
         menu.append(h('div', { class: 'menu-sep', role: 'separator' }),
           menuItem('删除', { glyph: 'trash', onPick: pick(() => deleteCases([item], null, false)) }));
       } })));
@@ -756,9 +696,6 @@ function ProjectFolderTools({ project, tree, folderId, count }) {
     v('h3', {}, folderId === ALL_FOLDERS ? '全部用例' : folderPath(tree, folderId)),
     v('p', { class: 'sub' }, `${count} 条用例`)),
   folder && v('button', { class: 'btn sm', onClick: () => folderEditor(project, tree, folder.parent_id, folder) }, v(Glyph, { name: 'edit' }), '编辑文件夹'),
-  folderId !== ALL_FOLDERS && v('a', { class: 'btn sm', download: '', title: '包含当前文件夹及全部子文件夹的用例',
-    href: `/api/projects/${encodeURIComponent(project.id)}/folders/export?folder_id=${encodeURIComponent(folderId || 'root')}&recursive=true&expected_revision=${encodeURIComponent(tree.revision)}` },
-  v(Glyph, { name: 'table' }), '导出文件夹 Excel'),
   v('button', { class: 'btn sm', disabled: !tree, onClick: () => folderEditor(project, tree, folderId === ALL_FOLDERS ? null : folderId) }, v(Glyph, { name: 'plus' }), '新建文件夹'));
 }
 
@@ -767,13 +704,8 @@ function DeleteCases({ items }) {
     v(Glyph, { name: 'trash' }), '删除所选');
 }
 
-async function performCaseDeletions(cands, library, bulk) {
+async function performCaseDeletions(_cands, library, bulk) {
   const out = { deleted: [], errors: [] };
-  if (cands.length) {
-    const res = await api('/candidates/delete', { method: 'POST', body: { items: cands.map(({ candidate_id, case_id }) => ({ candidate_id, case_id })) } });
-    out.deleted.push(...(res.deleted || []));
-    out.errors.push(...(res.errors || []));
-  }
   if (library.length) {
     const res = library.length > 1 || bulk
       ? await deleteSelection('/cases/delete', library, { method: 'POST', body: { items: library.map(({ project_id, case_id }) => ({ project_id, case_id })) } })
@@ -1121,9 +1053,7 @@ async function caseDrawer(projectId, caseId, lastRunAt, candidateItem = null, ev
   ];
   const run = h('button', { class: 'btn primary' }, icon('play'), isCandidate ? '重新验真回放' : '运行这条用例');
   run.addEventListener('click', async () => {
-    const started = isCandidate
-      ? await rerunCandidate(candidateItem, run)
-      : await startRun([runTargetFor(projectId, [caseId])], run);
+    const started = await startRun([runTargetFor(projectId, [caseId])], run);
     if (started) closeOverlay();
   });
   const kindText = item.kind === 'ui' ? '页面用例' : '接口用例';

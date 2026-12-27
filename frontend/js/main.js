@@ -11,14 +11,13 @@ const PAGES = {
   inventory: () => import('./pages/inventory.js'),
   coverage: () => import('./pages/coverage.js'),
   cases: () => import('./pages/cases.js'),
-  'load-tests': () => import('./pages/load-tests.js'),
   'project-materials': () => import('./pages/project-materials.js'),
   diagnostics: () => import('./pages/diagnostics.js'),
   runs: () => import('./pages/runs.js'),
   schedules: () => import('./pages/schedules.js'),
   data: () => import('./pages/data.js'),
 };
-const EVENT_VIEWS = new Set(['dashboard', 'inventory', 'coverage', 'cases', 'runs', 'schedules', 'load-tests', 'project-materials', 'data']);
+const EVENT_VIEWS = new Set(['dashboard', 'inventory', 'coverage', 'cases', 'runs', 'schedules', 'project-materials', 'data']);
 const view = document.getElementById('view');
 const loadingText = '正在加载页面…';
 // Keep the announcement outside the busy view so assistive technology can announce it immediately.
@@ -75,13 +74,6 @@ function kickstartRuns(id, params) {
   }));
 }
 
-function kickstartLoadTests(id, params) {
-  if (id) { prefetchApi('/load-tests/' + encodeURIComponent(id)); return; }
-  const mode = params.get('mode') === 'stress' ? 'stress' : 'performance';
-  const offset = Math.max(0, Number(params.get('offset')) || 0);
-  prefetchApi('/load-tests' + scopeQuery({ mode, limit: 50, offset, include_metrics: 'false' }));
-}
-
 function kickstartCoverage(_id, params) {
   const projectId = params.get('project') || scope().projects[0];
   if (!projectId) return;
@@ -103,7 +95,6 @@ const KICKSTARTS = {
   schedules: () => prefetchApi('/tasks' + scopeQuery()),
   data: () => { prefetchApi('/data/status'); prefetchApi('/sync'); },
   runs: kickstartRuns,
-  'load-tests': kickstartLoadTests,
 };
 
 function kickstartRoute({ page, id, params }) {
@@ -173,15 +164,14 @@ await firstView;
 
 // A late baseline stays unknown, forcing a fresh snapshot for writes during startup.
 let knownRevision = initialRevision;
-let latestEvent = null;
 const demo = document.documentElement.dataset.autoskillPreview === 'true';
 const polling = revisionPoll({
   initialRevision,
-  interval: demo ? 250 : null,
+  interval: demo ? 250 : 3000,
   read: async (signal) => {
-    if (!demo) return latestEvent;
     const value = await api('/state-revision', { knownRevision, signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) });
     knownRevision = value.revision;
+    if (!state.online) { state.online = true; renderSide(); }
     return value;
   },
   changed: async () => {
@@ -193,21 +183,9 @@ const polling = revisionPoll({
 });
 const pollingLifetime = new AbortController();
 const listeners = { signal: pollingLifetime.signal };
-const events = demo ? null : new EventSource('/api/events');
-events?.addEventListener('revision', ({ data }) => {
-  try {
-    latestEvent = JSON.parse(data);
-  } catch (error) {
-    // biome-ignore lint/suspicious/noConsole: report malformed SSE frame without breaking the listener
-    console.warn('Ignored malformed SSE revision event:', error);
-    return;
-  }
-  void polling.check();
-}, listeners);
-events?.addEventListener('error', () => { latestEvent = null; polling.failure(); }, listeners);
 document.addEventListener('visibilitychange', polling.visibilityChanged, listeners);
 window.addEventListener('focus', () => { void polling.check(); }, listeners);
 window.addEventListener('pageshow', polling.visibilityChanged, listeners);
 window.addEventListener('pagehide', (event) => {
-  if (!event.persisted) { events?.close(); polling.close(); pollingLifetime.abort(); }
+  if (!event.persisted) { polling.close(); pollingLifetime.abort(); }
 }, listeners);
