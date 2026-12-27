@@ -1,0 +1,192 @@
+namespace autoskill_server
+
+@derive(std.Json)
+pub struct ReplayStep {
+    pub action: str = ""
+    pub url: str = ""
+    pub target: str = ""
+    pub value: str = ""
+    pub passed: Option<bool> = .None
+    pub has_tabs: bool = false
+}
+
+@derive(std.Json)
+priv struct CompactReplayReq {
+    steps: Vec<ReplayStep> = []
+    start_url: str = ""
+    approved_entry: str = ""
+}
+
+@derive(std.Json)
+priv struct CompactReplayResp {
+    ok: bool
+    original_count: u64
+    compacted_count: u64
+    steps: Vec<ReplayStep>
+    backend: str
+}
+
+priv fn norm_step_url(raw: str) -> str {
+    let trimmed = raw.trim()
+    if (trimmed == "") {
+        return ""
+    }
+    let end = trimmed.len()
+    while (end > 1 && trimmed.byte(end - 1) == 47) {
+        end -= 1
+    }
+    trimmed[0..end].clone()
+}
+
+priv fn is_write_action(action: str) -> bool {
+    action == "fill"
+        || action == "type"
+        || action == "select"
+        || action == "check"
+        || action == "uncheck"
+        || action == "captcha"
+        || action == "upload"
+        || action == "dialog"
+}
+
+priv fn is_nav_action(action: str) -> bool {
+    action == "goto" || action == "open"
+}
+
+priv fn is_fill_target(step: ReplayStep) -> bool {
+    step.action == "fill" && step.target.trim() != ""
+}
+
+pub fn compact_replay_steps(steps_in: Vec<ReplayStep>, start_url: str, approved_entry: str) -> Vec<ReplayStep> {
+    if (steps_in.is_empty()) {
+        return []
+    }
+    let start_rel = norm_step_url(start_url)
+    let approved = norm_step_url(approved_entry)
+    let last_reset_idx: Option<u64> = .None
+    let seen_passing = false
+    let seen_write = false
+    let i: u64 = 0
+    while (i < steps_in.len()) {
+        let s = steps_in[i].clone()
+        match s.passed {
+            .Some(true) => { seen_passing = true }
+            _ => ()
+        }
+        if (is_write_action(s.action)) {
+            seen_write = true
+        }
+        if (!seen_passing && !seen_write && is_nav_action(s.action)) {
+            let tgt = norm_step_url(s.url)
+            if (tgt != "" && (tgt == start_rel || tgt == approved)) {
+                last_reset_idx = .Some(i)
+            }
+        }
+        i += 1
+    }
+    let slice_start: u64 = match last_reset_idx {
+        .Some(idx) => if (idx + 1 < steps_in.len()) { idx + 1 } else { 0 }
+        .None => 0
+    }
+    let trimmed_steps: Vec<ReplayStep> = []
+    let ti = slice_start
+    while (ti < steps_in.len()) {
+        trimmed_steps.push(steps_in[ti].clone())
+        ti += 1
+    }
+    let has_pass = false
+    let pi: u64 = 0
+    while (pi < trimmed_steps.len()) {
+        match trimmed_steps[pi].passed {
+            .Some(true) => { has_pass = true }
+            _ => ()
+        }
+        pi += 1
+    }
+    let filtered: Vec<ReplayStep> = []
+    let fi: u64 = 0
+    while (fi < trimmed_steps.len()) {
+        let s = trimmed_steps[fi].clone()
+        let is_fail = match s.passed {
+            .Some(false) => true
+            _ => false
+        }
+        if (!has_pass || !is_fail) {
+            filtered.push(s)
+        }
+        fi += 1
+    }
+    let out: Vec<ReplayStep> = []
+    let oi: u64 = 0
+    while (oi < filtered.len()) {
+        let step = filtered[oi].clone()
+        if (!out.is_empty()) {
+            let prev = out[out.len() - 1].clone()
+            if (is_fill_target(prev) && is_fill_target(step) && prev.target.trim() == step.target.trim()) {
+                let last_idx = out.len() - 1
+                out[last_idx] = step
+                oi += 1
+                continue
+            }
+            if (is_nav_action(prev.action) && is_nav_action(step.action) && !prev.has_tabs && !step.has_tabs) {
+                let pu = norm_step_url(prev.url)
+                let su = norm_step_url(step.url)
+                if (pu != "" && pu == su) {
+                    let last_idx = out.len() - 1
+                    out[last_idx] = step
+                    oi += 1
+                    continue
+                }
+            }
+        }
+        out.push(step)
+        oi += 1
+    }
+    out
+}
+
+pub fn route_replay_compact(state: PersistedState, body: str) -> RouteResult {
+    let parsed = std.json.decode<CompactReplayReq>(body) catch {
+        _ => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
+                state: clone_state(state)
+                dirty: false
+            }
+        }
+    }
+    let orig = parsed.steps.len()
+    let compacted = compact_replay_steps(parsed.steps, parsed.start_url, parsed.approved_entry)
+    let resp = CompactReplayResp {
+        ok: true
+        original_count: orig
+        compacted_count: compacted.len()
+        steps: compacted
+        backend: "blood"
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(resp))
+        state: clone_state(state)
+        dirty: false
+    }
+}
+
+test "R65 compact_replay_steps matches recorder/session-primitives.mts" {
+    let steps: Vec<ReplayStep> = [
+        ReplayStep { action: "goto", url: "https://shop.test/", target: "", value: "", passed: .None, has_tabs: false }
+        ReplayStep { action: "goto", url: "https://shop.test", target: "", value: "", passed: .None, has_tabs: false }
+        ReplayStep { action: "fill", url: "", target: "#q", value: "a", passed: .None, has_tabs: false }
+        ReplayStep { action: "fill", url: "", target: "#q", value: "apple", passed: .None, has_tabs: false }
+        ReplayStep { action: "check", url: "", target: "", value: "", passed: .Some(false), has_tabs: false }
+        ReplayStep { action: "check", url: "", target: "", value: "", passed: .Some(true), has_tabs: false }
+    ]
+    let out = compact_replay_steps(steps, "https://shop.test/", "")
+    assert out.len() == 2
+    assert out[0].action == "fill" && out[0].value == "apple"
+    match out[1].passed {
+        .Some(true) => assert true
+        _ => assert false
+    }
+    let r = route_replay_compact(empty_state(), "{\"start_url\":\"https://shop.test\",\"steps\":[{\"action\":\"goto\",\"url\":\"https://shop.test/\"},{\"action\":\"fill\",\"target\":\"#u\",\"value\":\"1\"},{\"action\":\"fill\",\"target\":\"#u\",\"value\":\"2\"}]}")
+    assert r.response.starts_with("HTTP/1.1 200 OK") && r.response.contains("\"original_count\":3") && r.response.contains("\"compacted_count\":1") && r.response.contains("\"2\"")
+}
