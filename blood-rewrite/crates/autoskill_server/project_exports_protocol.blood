@@ -1,0 +1,967 @@
+namespace autoskill_server
+
+// R84: Pure deterministic protocol/validation/state/formatting logic migrated from:
+// - skills/autoskill/app/autoskill/core/project-exports.mts
+// Zero fs/xlsx binary/http/async I/O (Windows-native compatible).
+
+@derive(std.Json)
+pub struct PeColSpec {
+    pub key: str = ""
+    pub label: str = ""
+}
+
+@derive(std.Json)
+pub struct PeSummaryCounts {
+    pub pass_count: i64 = 0
+    pub fail_count: i64 = 0
+    pub blocked_count: i64 = 0
+    pub not_run_count: i64 = 0
+}
+
+@derive(std.Json)
+pub struct PeEvalReq {
+    pub op: str = ""
+    pub status: str = ""
+    pub key: str = ""
+    pub kind: str = ""
+    pub sheet_name: str = ""
+    pub text: str = ""
+    pub json: str = ""
+    pub rows_json: str = "[]"
+    pub coverage_json: str = "[]"
+    pub cols_json: str = ""
+    pub source_sha256_json: str = "{}"
+    pub generated_at: str = ""
+    pub cleanup_status: str = ""
+    pub version: str = "1.1.0"
+    pub col_idx: i64 = 1
+    pub max_row: i64 = 0
+    pub selected_count: i64 = 0
+}
+
+@derive(std.Json)
+pub struct PeEvalRes {
+    pub ok: bool = true
+    pub op: str = ""
+    pub code: str = "OK"
+    pub error: str = ""
+    pub valid: bool = false
+    pub result_str: str = ""
+    pub result_i64: i64 = 0
+    pub result_json: str = ""
+    pub items: Vec<str> = []
+    pub summary: PeSummaryCounts = PeSummaryCounts {}
+    pub backend: str = "blood"
+}
+
+fn pe_replace_all(s: str, needle: str, repl: str) -> str {
+    if (needle.len() == 0) { return s.clone() }
+    let sb = std.bytes.of_str(s)
+    let nb = std.bytes.of_str(needle)
+    let rb = std.bytes.of_str(repl)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < sb.len()) {
+        let matched = false
+        if (i + nb.len() <= sb.len()) {
+            let ok = true
+            let j: u64 = 0
+            while (j < nb.len()) {
+                if (sb[i + j] != nb[j]) {
+                    ok = false
+                    break
+                }
+                j += 1
+            }
+            matched = ok
+        }
+        if (matched) {
+            let k: u64 = 0
+            while (k < rb.len()) {
+                out.push(rb[k])
+                k += 1
+            }
+            i += nb.len()
+        } else {
+            out.push(sb[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn pe_strip_control_chars(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        let drop = (b <= 8) || (b == 11) || (b == 12) || (b >= 14 && b <= 31)
+        if (!drop) {
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn pe_json_escape_str(s: str) -> str {
+    encode_json_val(.Str { v: s.clone() })
+}
+
+fn pe_obj_entries(v: JsonVal) -> (bool, Vec<JsonKv>) {
+    match (v) {
+        .Obj { entries: ents } => (true, ents.clone())
+        _ => (false, [])
+    }
+}
+
+fn pe_arr_items(v: JsonVal) -> (bool, Vec<JsonVal>) {
+    match (v) {
+        .Arr { items: arr } => (true, arr.clone())
+        _ => (false, [])
+    }
+}
+
+fn pe_obj_get(ents: Vec<JsonKv>, key: str) -> (bool, JsonVal) {
+    let i: u64 = 0
+    while (i < ents.len()) {
+        if (ents[i].key == key) { return (true, clone_json_val(ents[i].val)) }
+        i += 1
+    }
+    (false, .Null)
+}
+
+fn pe_obj_get_str(ents: Vec<JsonKv>, key: str) -> (bool, str) {
+    let (ok, val) = pe_obj_get(ents, key)
+    if (!ok) { return (false, "") }
+    match (val) {
+        .Str { v: sv } => (true, sv.clone())
+        _ => (false, "")
+    }
+}
+
+fn pe_obj_get_bool(ents: Vec<JsonKv>, key: str) -> (bool, bool) {
+    let (ok, val) = pe_obj_get(ents, key)
+    if (!ok) { return (false, false) }
+    match (val) {
+        .Bool { v: b } => (true, b)
+        _ => (false, false)
+    }
+}
+
+fn pe_text_or_empty(v: JsonVal) -> str {
+    match (v) {
+        .Null => ""
+        .Bool { v: b } => if (b) { "true" } else { "false" }
+        .Num { raw: r } => r.clone()
+        .Str { v: sv } => sv.clone()
+        _ => encode_json_val(v)
+    }
+}
+
+fn pe_str_vec_to_json(items: Vec<str>) -> str {
+    let acc = "["
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (i > 0) { acc = "${acc}," }
+        let esc = pe_json_escape_str(items[i].clone())
+        acc = "${acc}${esc}"
+        i += 1
+    }
+    "${acc}]"
+}
+
+fn pe_cols_to_json_pairs(cols: Vec<PeColSpec>) -> str {
+    let acc = "["
+    let i: u64 = 0
+    while (i < cols.len()) {
+        if (i > 0) { acc = "${acc}," }
+        let k = pe_json_escape_str(cols[i].key.clone())
+        let l = pe_json_escape_str(cols[i].label.clone())
+        acc = "${acc}[${k},${l}]"
+        i += 1
+    }
+    "${acc}]"
+}
+
+pub fn pe_status_color(status: str) -> str {
+    if (status == "Pass") { return "E2F0D9" }
+    if (status == "Fail") { return "FCE4D6" }
+    if (status == "Blocked") { return "FFF2CC" }
+    if (status == "Not Run") { return "E7E6E6" }
+    "FFFFFF"
+}
+
+pub fn pe_column_width(key: str) -> i64 {
+    if (key == "steps"
+        || key == "expected"
+        || key == "actual"
+        || key == "extensions"
+        || key == "json"
+        || key == "assertions") {
+        return 46
+    }
+    24
+}
+
+pub fn pe_col_letter(col_idx: i64) -> str {
+    if (col_idx <= 0) { return "A" }
+    let n = col_idx
+    let rev: Vec<u8> = []
+    while (n > 0) {
+        let rem = (n - 1) % 26
+        let code = (65 + rem).to_u64()
+        rev.push(code.to_u8())
+        n = (n - 1) / 26
+    }
+    let out: Vec<u8> = []
+    let idx: u64 = 0
+    let len = rev.len()
+    while (idx < len) {
+        out.push(rev[len - idx - 1])
+        idx += 1
+    }
+    std.text.from_utf8(out) ?? "A"
+}
+
+pub fn pe_escape_md_cell(s: str) -> str {
+    let escaped = pe_replace_all(s, "|", "\\|")
+    pe_replace_all(escaped, "\n", " ")
+}
+
+pub fn pe_cell_text(v: JsonVal) -> str {
+    let s = match (v) {
+        .Null => ""
+        .Bool { v: b } => if (b) { "true" } else { "false" }
+        .Num { raw: r } => r.clone()
+        .Str { v: sv } => sv.clone()
+        .Obj { entries: _ } => encode_json_val(v)
+        .Arr { items: arr } => {
+            let acc = ""
+            let i: u64 = 0
+            while (i < arr.len()) {
+                let piece = match (arr[i]) {
+                    .Str { v: sv } => sv.clone()
+                    _ => encode_json_val(clone_json_val(arr[i]))
+                }
+                if (i > 0) {
+                    acc = "${acc}\n${piece}"
+                } else {
+                    acc = piece
+                }
+                i += 1
+            }
+            acc
+        }
+    }
+    let clean = pe_strip_control_chars(s)
+    if (clean.len() > 32000) {
+        let head = clean[0..32000].clone()
+        "${head}\n[内容过长，请查看权威源 JSON]"
+    } else {
+        clean
+    }
+}
+
+pub fn pe_validate_export_row_count(max_row: i64, selected_count: i64) -> (bool, str) {
+    if (selected_count < 0) {
+        return (false, "导出用例数量不一致")
+    }
+    if (max_row != selected_count + 1) {
+        return (false, "导出用例数量不一致")
+    }
+    (true, "")
+}
+
+pub fn pe_export_sources() -> Vec<str> {
+    [
+        "project.json",
+        "analysis/requirements.json",
+        "testcases/functional-cases.json",
+        "testcases/api-cases.json",
+        "execution/ui-results.json",
+        "execution/api-results.json",
+    ]
+}
+
+pub fn pe_export_artifacts() -> Vec<str> {
+    [
+        "output/功能测试用例.xlsx",
+        "output/接口测试用例.xlsx",
+        "analysis/traceability-matrix.xlsx",
+    ]
+}
+
+pub fn pe_export_limitations() -> Vec<str> {
+    [
+        "Excel 单元格长度受限，JSON 为权威源",
+        "敏感凭据不得写入源 JSON；导出前由操作者核查",
+    ]
+}
+
+fn pe_common_cols() -> Vec<PeColSpec> {
+    [
+        PeColSpec { key: "schema_version", label: "格式版本" },
+        PeColSpec { key: "id", label: "用例编号" },
+        PeColSpec { key: "kind", label: "用例类型" },
+        PeColSpec { key: "revision", label: "用例修订" },
+        PeColSpec { key: "lifecycle", label: "生命周期" },
+        PeColSpec { key: "module", label: "所属模块" },
+        PeColSpec { key: "requirement_ids", label: "关联需求" },
+        PeColSpec { key: "title", label: "用例标题" },
+        PeColSpec { key: "priority", label: "优先级" },
+        PeColSpec { key: "preconditions", label: "前置条件" },
+        PeColSpec { key: "steps", label: "测试步骤" },
+        PeColSpec { key: "test_data", label: "测试数据" },
+        PeColSpec { key: "expected", label: "预期结果" },
+        PeColSpec { key: "source", label: "来源" },
+        PeColSpec { key: "risk", label: "执行风险" },
+        PeColSpec { key: "tags", label: "标签" },
+        PeColSpec { key: "extensions", label: "扩展字段" },
+    ]
+}
+
+fn pe_api_cols() -> Vec<PeColSpec> {
+    [
+        PeColSpec { key: "api_source", label: "接口来源" },
+        PeColSpec { key: "source_ref", label: "来源定位" },
+        PeColSpec { key: "method", label: "请求方式" },
+        PeColSpec { key: "path", label: "接口地址" },
+        PeColSpec { key: "headers", label: "Headers" },
+        PeColSpec { key: "params", label: "Query 参数" },
+        PeColSpec { key: "json", label: "请求体" },
+        PeColSpec { key: "assertions", label: "预期断言" },
+    ]
+}
+
+fn pe_result_cols() -> Vec<PeColSpec> {
+    [
+        PeColSpec { key: "status", label: "测试状态" },
+        PeColSpec { key: "actual", label: "实际结果" },
+        PeColSpec { key: "reason", label: "失败或阻塞原因" },
+        PeColSpec { key: "evidence", label: "证据" },
+        PeColSpec { key: "run_id", label: "运行编号" },
+        PeColSpec { key: "case_revision", label: "执行用例修订" },
+        PeColSpec { key: "started_at", label: "执行时间" },
+        PeColSpec { key: "actual_assertions", label: "实际断言" },
+    ]
+}
+
+fn pe_coverage_cols() -> Vec<PeColSpec> {
+    [
+        PeColSpec { key: "requirement_id", label: "需求编号" },
+        PeColSpec { key: "module", label: "模块" },
+        PeColSpec { key: "title", label: "需求" },
+        PeColSpec { key: "case_ids", label: "关联用例" },
+        PeColSpec { key: "covered", label: "已关联用例" },
+    ]
+}
+
+fn pe_summary_cols() -> Vec<PeColSpec> {
+    [
+        PeColSpec { key: "status", label: "状态" },
+        PeColSpec { key: "count", label: "数量" },
+    ]
+}
+
+fn pe_push_cols(dst: Vec<PeColSpec>, src: Vec<PeColSpec>) -> Vec<PeColSpec> {
+    let out = dst.clone()
+    let i: u64 = 0
+    while (i < src.len()) {
+        out.push(PeColSpec {
+            key: src[i].key.clone(),
+            label: src[i].label.clone(),
+        })
+        i += 1
+    }
+    out
+}
+
+pub fn pe_columns_for_kind(kind: str) -> Vec<PeColSpec> {
+    if (kind == "coverage" || kind == "traceability") {
+        return pe_coverage_cols()
+    }
+    if (kind == "summary") {
+        return pe_summary_cols()
+    }
+    let cols = pe_common_cols()
+    if (kind == "api") {
+        cols = pe_push_cols(cols, pe_api_cols())
+    }
+    pe_push_cols(cols, pe_result_cols())
+}
+
+pub fn pe_columns_mapping_json(cols: Vec<PeColSpec>) -> str {
+    let acc = "{"
+    let i: u64 = 0
+    while (i < cols.len()) {
+        if (i > 0) { acc = "${acc}," }
+        let k = pe_json_escape_str(cols[i].key.clone())
+        let l = pe_json_escape_str(cols[i].label.clone())
+        acc = "${acc}${k}:${l}"
+        i += 1
+    }
+    "${acc}}"
+}
+
+fn pe_parse_cols_override(raw: str, kind: str) -> (bool, Vec<PeColSpec>, str) {
+    if (raw.trim() == "") {
+        return (true, pe_columns_for_kind(kind), "")
+    }
+    let (ok, val) = parse_json_val(raw)
+    if (!ok) {
+        return (false, [], "invalid cols_json")
+    }
+    let (is_arr, items) = pe_arr_items(val)
+    if (!is_arr) {
+        return (false, [], "cols_json must be an array")
+    }
+    let out: Vec<PeColSpec> = []
+    let i: u64 = 0
+    while (i < items.len()) {
+        let (ok_pair, pair) = pe_arr_items(clone_json_val(items[i]))
+        if (!ok_pair || pair.len() != 2) {
+            return (false, [], "cols_json entries must be [key, label] pairs")
+        }
+        let k = pe_text_or_empty(clone_json_val(pair[0]))
+        let l = pe_text_or_empty(clone_json_val(pair[1]))
+        out.push(PeColSpec { key: k, label: l })
+        i += 1
+    }
+    (true, out, "")
+}
+
+pub fn pe_build_sheet_spec(name: str, cols: Vec<PeColSpec>, data: JsonVal) -> (bool, str, str) {
+    let (is_arr, items) = pe_arr_items(data)
+    if (!is_arr) {
+        return (false, "", "data must be a JSON array")
+    }
+    let headers_acc = "["
+    let widths_acc = "["
+    let status_idx: i64 = -1
+    let ci: u64 = 0
+    while (ci < cols.len()) {
+        if (ci > 0) {
+            headers_acc = "${headers_acc},"
+            widths_acc = "${widths_acc},"
+        }
+        let ck = cols[ci].key.clone()
+        let cl = cols[ci].label.clone()
+        if (ck == "status") {
+            status_idx = ci.to_i64()
+        }
+        let col_num = ci.to_i64() + 1
+        let letter = pe_col_letter(col_num)
+        let width = pe_column_width(ck.clone())
+        let esc_k = pe_json_escape_str(ck)
+        let esc_l = pe_json_escape_str(cl)
+        let esc_let = pe_json_escape_str(letter)
+        let width_s = std.text.show(width)
+        let col_num_s = std.text.show(col_num)
+        headers_acc = "${headers_acc}${esc_l}"
+        widths_acc = "${widths_acc}{\"key\":${esc_k},\"label\":${esc_l},\"col_idx\":${col_num_s},\"column_letter\":${esc_let},\"width\":${width_s}}"
+        ci += 1
+    }
+    headers_acc = "${headers_acc}]"
+    widths_acc = "${widths_acc}]"
+
+    let rows_acc = "["
+    let colors_acc = "["
+    let ri: u64 = 0
+    while (ri < items.len()) {
+        if (ri > 0) {
+            rows_acc = "${rows_acc},"
+            colors_acc = "${colors_acc},"
+        }
+        let (is_obj, ents) = pe_obj_entries(clone_json_val(items[ri]))
+        let row_acc = "["
+        let row_status_color = "FFFFFF"
+        let cj: u64 = 0
+        while (cj < cols.len()) {
+            if (cj > 0) { row_acc = "${row_acc}," }
+            let cell_val: JsonVal = if (is_obj) {
+                let (found, fv) = pe_obj_get(ents.clone(), cols[cj].key.clone())
+                if (found) { fv } else { .Str { v: "" } }
+            } else {
+                .Str { v: "" }
+            }
+            let rendered = pe_cell_text(clone_json_val(cell_val))
+            if (status_idx >= 0 && cj.to_i64() == status_idx) {
+                row_status_color = pe_status_color(pe_text_or_empty(cell_val))
+            }
+            let esc_cell = pe_json_escape_str(rendered)
+            row_acc = "${row_acc}${esc_cell}"
+            cj += 1
+        }
+        row_acc = "${row_acc}]"
+        rows_acc = "${rows_acc}${row_acc}"
+        let esc_col = pe_json_escape_str(row_status_color)
+        colors_acc = "${colors_acc}${esc_col}"
+        ri += 1
+    }
+    rows_acc = "${rows_acc}]"
+    colors_acc = "${colors_acc}]"
+
+    let row_count = items.len().to_i64() + 1
+    let row_count_s = std.text.show(row_count)
+    let status_idx_s = std.text.show(status_idx)
+    let last_col = if (cols.len() > 0) { pe_col_letter(cols.len().to_i64()) } else { "A" }
+    let auto_filter = "A1:${last_col}${row_count_s}"
+    let esc_name = pe_json_escape_str(name)
+    let esc_filter = pe_json_escape_str(auto_filter)
+    let spec = "{\"name\":${esc_name},\"freeze_panes\":\"A2\",\"auto_filter_ref\":${esc_filter},\"header_style\":{\"font_color\":\"FFFFFF\",\"bold\":true,\"fill_type\":\"solid\",\"fg_color\":\"214A66\"},\"cell_alignment\":{\"vertical\":\"top\",\"wrap_text\":true},\"row_count\":${row_count_s},\"status_col_idx\":${status_idx_s},\"headers\":${headers_acc},\"column_widths\":${widths_acc},\"rows\":${rows_acc},\"status_colors\":${colors_acc}}"
+    (true, spec, "")
+}
+
+pub fn pe_build_manifest_json(generated_at: str, source_sha256_json: str, version: str) -> (bool, str, str) {
+    let raw_sha = if (source_sha256_json.trim() == "") { "{}" } else { source_sha256_json.clone() }
+    let (ok_sha, sha_val) = parse_json_val(raw_sha)
+    if (!ok_sha) {
+        return (false, "", "invalid source_sha256_json")
+    }
+    let (is_sha_obj, _) = pe_obj_entries(clone_json_val(sha_val))
+    if (!is_sha_obj) {
+        return (false, "", "source_sha256_json must be a JSON object")
+    }
+    let ver = if (version.trim() == "") { "1.1.0" } else { version.clone() }
+    let esc_ver = pe_json_escape_str(ver)
+    let esc_ts = pe_json_escape_str(generated_at)
+    let sha_out = encode_json_val(sha_val)
+    let artifacts_out = pe_str_vec_to_json(pe_export_artifacts())
+    let limitations_out = pe_str_vec_to_json(pe_export_limitations())
+    let ui_map = pe_columns_mapping_json(pe_columns_for_kind("ui"))
+    let api_map = pe_columns_mapping_json(pe_columns_for_kind("api"))
+    let manifest = "{\"schema_version\":${esc_ver},\"mapping_version\":${esc_ver},\"generated_at\":${esc_ts},\"source_sha256\":${sha_out},\"artifacts\":${artifacts_out},\"columns\":{\"ui\":${ui_map},\"api\":${api_map}},\"limitations\":${limitations_out}}"
+    (true, manifest, "")
+}
+
+pub fn pe_summary(rows: JsonVal) -> (bool, PeSummaryCounts, str) {
+    let (is_arr, items) = pe_arr_items(rows)
+    if (!is_arr) {
+        return (false, PeSummaryCounts {}, "rows must be a JSON array")
+    }
+    let pass_c: i64 = 0
+    let fail_c: i64 = 0
+    let blocked_c: i64 = 0
+    let not_run_c: i64 = 0
+    let i: u64 = 0
+    while (i < items.len()) {
+        let (is_obj, ents) = pe_obj_entries(clone_json_val(items[i]))
+        if (is_obj) {
+            let (has_lc, lc) = pe_obj_get_str(ents.clone(), "lifecycle")
+            if (has_lc && lc == "active") {
+                let (has_st, st_val) = pe_obj_get(ents, "status")
+                let status = if (has_st) {
+                    match (st_val) {
+                        .Str { v: sv } => sv.clone()
+                        .Null => "Not Run"
+                        _ => ""
+                    }
+                } else {
+                    "Not Run"
+                }
+                if (status == "Pass") {
+                    pass_c += 1
+                } else if (status == "Fail") {
+                    fail_c += 1
+                } else if (status == "Blocked") {
+                    blocked_c += 1
+                } else if (status == "Not Run") {
+                    not_run_c += 1
+                }
+            }
+        }
+        i += 1
+    }
+    (true, PeSummaryCounts {
+        pass_count: pass_c,
+        fail_count: fail_c,
+        blocked_count: blocked_c,
+        not_run_count: not_run_c,
+    }, "")
+}
+
+fn pe_evidence_text(v: JsonVal) -> str {
+    let (is_arr, items) = pe_arr_items(v)
+    if (!is_arr) { return "" }
+    let acc = ""
+    let i: u64 = 0
+    while (i < items.len()) {
+        let piece = pe_text_or_empty(clone_json_val(items[i]))
+        if (i > 0) {
+            acc = "${acc}, ${piece}"
+        } else {
+            acc = piece
+        }
+        i += 1
+    }
+    acc
+}
+
+pub fn pe_render_report(
+    rows_val: JsonVal,
+    cov_rows_val: JsonVal,
+    generated_at: str,
+    cleanup_status: str,
+    version: str,
+) -> (bool, str, str) {
+    let (is_rows, rows) = pe_arr_items(clone_json_val(rows_val))
+    if (!is_rows) {
+        return (false, "", "rows_json must be a JSON array")
+    }
+    let (is_cov, cov_rows) = pe_arr_items(cov_rows_val)
+    if (!is_cov) {
+        return (false, "", "coverage_json must be a JSON array")
+    }
+    let (ok_sum, stats, err_sum) = pe_summary(rows_val)
+    if (!ok_sum) {
+        return (false, "", err_sum)
+    }
+
+    let req_total: i64 = cov_rows.len().to_i64()
+    let req_covered: i64 = 0
+    let uncovered_lines: Vec<str> = []
+    let ci: u64 = 0
+    while (ci < cov_rows.len()) {
+        let (is_obj, ents) = pe_obj_entries(clone_json_val(cov_rows[ci]))
+        if (is_obj) {
+            let (has_cov, is_c) = pe_obj_get_bool(ents.clone(), "covered")
+            if (has_cov && is_c) {
+                req_covered += 1
+            } else {
+                let (_, rid) = pe_obj_get_str(ents.clone(), "requirement_id")
+                let (_, rtitle) = pe_obj_get_str(ents, "title")
+                uncovered_lines.push("- ${rid}：${rtitle}")
+            }
+        }
+        ci += 1
+    }
+
+    let ver = if (version.trim() == "") { "1.1.0" } else { version.clone() }
+    let cov_line = if (req_total > 0) {
+        let cov_s = std.text.show(req_covered)
+        let tot_s = std.text.show(req_total)
+        "需求关联覆盖：${cov_s}/${tot_s}"
+    } else {
+        "需求关联覆盖：无需求，无法计算；不是 100%"
+    }
+
+    let lines: Vec<str> = [
+        "# 测试执行报告",
+        "",
+        "生成时间：${generated_at}",
+        "",
+        "用例格式版本：${ver}",
+        "",
+        cov_line,
+        "需求关联不代表场景充分或测试通过。",
+        "",
+        "| 状态 | 数量 |",
+        "| --- | --- |",
+        "| Pass | ${std.text.show(stats.pass_count)} |",
+        "| Fail | ${std.text.show(stats.fail_count)} |",
+        "| Blocked | ${std.text.show(stats.blocked_count)} |",
+        "| Not Run | ${std.text.show(stats.not_run_count)} |",
+        "",
+        "| 用例 | 修订 | 状态 | 实际结果/原因 | 证据 |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+
+    let ri: u64 = 0
+    while (ri < rows.len()) {
+        let (is_obj, ents) = pe_obj_entries(clone_json_val(rows[ri]))
+        if (is_obj) {
+            let (has_lc, lc) = pe_obj_get_str(ents.clone(), "lifecycle")
+            if (has_lc && lc == "active") {
+                let (has_id, cid_v) = pe_obj_get(ents.clone(), "id")
+                let cid = if (has_id) { pe_text_or_empty(cid_v) } else { "" }
+                let (has_rev, rev_v) = pe_obj_get(ents.clone(), "revision")
+                let rev = if (has_rev) { pe_text_or_empty(rev_v) } else { "" }
+                let (has_st, st_v) = pe_obj_get(ents.clone(), "status")
+                let st = if (has_st) {
+                    match (st_v) {
+                        .Null => "Not Run"
+                        _ => pe_text_or_empty(st_v)
+                    }
+                } else {
+                    "Not Run"
+                }
+                let (has_rsn, rsn_v) = pe_obj_get(ents.clone(), "reason")
+                let rsn = if (has_rsn) { pe_text_or_empty(rsn_v) } else { "" }
+                let (has_act, act_v) = pe_obj_get(ents.clone(), "actual")
+                let act = if (has_act) { pe_text_or_empty(act_v) } else { "" }
+                let outcome = if (rsn != "") { rsn } else if (act != "") { act } else { "尚未执行" }
+                let (has_ev, ev_v) = pe_obj_get(ents, "evidence")
+                let ev_text = if (has_ev) { pe_evidence_text(ev_v) } else { "" }
+
+                let c_id = pe_escape_md_cell(cid)
+                let c_rev = pe_escape_md_cell(rev)
+                let c_st = pe_escape_md_cell(st)
+                let c_out = pe_escape_md_cell(outcome)
+                let c_ev = pe_escape_md_cell(ev_text)
+                lines.push("| ${c_id} | ${c_rev} | ${c_st} | ${c_out} | ${c_ev} |")
+            }
+        }
+        ri += 1
+    }
+
+    lines.push("")
+    lines.push("## 未覆盖需求")
+    let ui: u64 = 0
+    while (ui < uncovered_lines.len()) {
+        lines.push(uncovered_lines[ui].clone())
+        ui += 1
+    }
+    if (uncovered_lines.len() == 0) {
+        lines.push("无已登记的未关联需求。文档遗漏与场景充分性仍需分析核对。")
+    }
+
+    let cleanup = if (cleanup_status != "") { cleanup_status.clone() } else { "未提供清理状态" }
+    lines.push("")
+    lines.push("## 缺陷与限制")
+    lines.push("逐项失败见上表；没有实际执行证据的用例不得视为通过。")
+    lines.push("本引擎不自动实施项目数据初始化与清理；业务场景需项目适配。")
+    lines.push("")
+    lines.push("## 测试数据清理")
+    lines.push(cleanup)
+
+    let report = ""
+    let li: u64 = 0
+    while (li < lines.len()) {
+        if (li > 0) {
+            let line = lines[li].clone()
+            report = "${report}\n${line}"
+        } else {
+            report = lines[li].clone()
+        }
+        li += 1
+    }
+    (true, "${report}\n", "")
+}
+
+fn pe_dispatch(body: str) -> (u64, str, PeEvalRes) {
+    let req = std.json.decode<PeEvalReq>(body) catch {
+        std.json.Bad { .. } => {
+            let bad = PeEvalRes {
+                ok: false,
+                code: "INVALID_JSON",
+                error: "invalid_json",
+            }
+            return (400, "Bad Request", bad)
+        }
+    }
+    let op = req.op.trim()
+    let res = PeEvalRes { op: op.clone() }
+    if (op == "metadata") {
+        res.valid = true
+        res.result_str = "1.1.0"
+        res.items = pe_export_artifacts()
+        let sources_j = pe_str_vec_to_json(pe_export_sources())
+        let artifacts_j = pe_str_vec_to_json(pe_export_artifacts())
+        let lims_j = pe_str_vec_to_json(pe_export_limitations())
+        res.result_json = "{\"version\":\"1.1.0\",\"status_colors\":{\"Pass\":\"E2F0D9\",\"Fail\":\"FCE4D6\",\"Blocked\":\"FFF2CC\",\"Not Run\":\"E7E6E6\"},\"wide_columns\":[\"steps\",\"expected\",\"actual\",\"extensions\",\"json\",\"assertions\"],\"sources\":${sources_j},\"artifacts\":${artifacts_j},\"limitations\":${lims_j}}"
+    } else if (op == "status_color") {
+        res.valid = true
+        res.result_str = pe_status_color(req.status)
+    } else if (op == "column_width") {
+        res.valid = true
+        res.result_i64 = pe_column_width(req.key)
+    } else if (op == "col_letter") {
+        res.valid = true
+        res.result_str = pe_col_letter(req.col_idx)
+    } else if (op == "escape_md_cell") {
+        res.valid = true
+        res.result_str = pe_escape_md_cell(req.text)
+    } else if (op == "cell_text") {
+        let (ok, val) = parse_json_val(req.json)
+        if (!ok) {
+            res.ok = false
+            res.code = "INVALID_JSON"
+            res.error = "invalid json field"
+        } else {
+            res.valid = true
+            res.result_str = pe_cell_text(val)
+        }
+    } else if (op == "columns_for_kind") {
+        let kind = if (req.kind == "") { "ui" } else { req.kind.clone() }
+        let cols = pe_columns_for_kind(kind)
+        res.valid = true
+        res.result_json = "{\"pairs\":${pe_cols_to_json_pairs(cols.clone())},\"mapping\":${pe_columns_mapping_json(cols)}}"
+    } else if (op == "validate_export_row_count") {
+        let (ok_rc, err_rc) = pe_validate_export_row_count(req.max_row, req.selected_count)
+        res.valid = ok_rc
+        res.error = err_rc
+    } else if (op == "build_sheet_spec") {
+        let kind = if (req.kind == "") { "ui" } else { req.kind.clone() }
+        let (ok_c, cols, err_c) = pe_parse_cols_override(req.cols_json, kind)
+        if (!ok_c) {
+            res.ok = false
+            res.code = "INVALID_INPUT"
+            res.error = err_c
+        } else {
+            let (ok_d, data_val) = parse_json_val(req.rows_json)
+            if (!ok_d) {
+                res.ok = false
+                res.code = "INVALID_JSON"
+                res.error = "invalid rows_json field"
+            } else {
+                let sheet_name = if (req.sheet_name == "") { "测试用例" } else { req.sheet_name.clone() }
+                let (ok_s, spec_j, err_s) = pe_build_sheet_spec(sheet_name, cols, data_val)
+                if (ok_s) {
+                    res.valid = true
+                    res.result_json = spec_j
+                } else {
+                    res.ok = false
+                    res.code = "INVALID_INPUT"
+                    res.error = err_s
+                }
+            }
+        }
+    } else if (op == "build_manifest") {
+        let (ok_m, man_j, err_m) = pe_build_manifest_json(req.generated_at, req.source_sha256_json, req.version)
+        if (ok_m) {
+            res.valid = true
+            res.result_json = man_j
+        } else {
+            res.ok = false
+            res.code = "INVALID_INPUT"
+            res.error = err_m
+        }
+    } else if (op == "summary") {
+        let (ok_r, rows_val) = parse_json_val(req.rows_json)
+        if (!ok_r) {
+            res.ok = false
+            res.code = "INVALID_JSON"
+            res.error = "invalid rows_json field"
+        } else {
+            let (ok_s, counts, err_s) = pe_summary(rows_val)
+            if (ok_s) {
+                res.valid = true
+                res.summary = counts
+            } else {
+                res.ok = false
+                res.code = "INVALID_INPUT"
+                res.error = err_s
+            }
+        }
+    } else if (op == "render_report") {
+        let (ok_r, rows_val) = parse_json_val(req.rows_json)
+        if (!ok_r) {
+            res.ok = false
+            res.code = "INVALID_JSON"
+            res.error = "invalid rows_json field"
+        } else {
+            let (ok_cov, cov_val) = parse_json_val(req.coverage_json)
+            if (!ok_cov) {
+                res.ok = false
+                res.code = "INVALID_JSON"
+                res.error = "invalid coverage_json field"
+            } else {
+                let (ok_md, md_text, err_md) = pe_render_report(
+                    rows_val,
+                    cov_val,
+                    req.generated_at,
+                    req.cleanup_status,
+                    req.version,
+                )
+                if (ok_md) {
+                    res.valid = true
+                    res.result_str = md_text
+                } else {
+                    res.ok = false
+                    res.code = "INVALID_INPUT"
+                    res.error = err_md
+                }
+            }
+        }
+    } else {
+        let err_res = PeEvalRes {
+            ok: false,
+            op: op.clone(),
+            code: "UNKNOWN_OP",
+            error: "unknown_op:${op}",
+        }
+        return (400, "Bad Request", err_res)
+    }
+    (200, "OK", res)
+}
+
+pub fn route_project_exports_eval(state: PersistedState, body: str) -> RouteResult {
+    let (status, reason, res) = pe_dispatch(body)
+    RouteResult {
+        response: http_json_response(status, reason, std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+pub fn handle_project_exports_eval(req: HttpRequest) -> str {
+    let (status, reason, res) = pe_dispatch(req.body.clone())
+    http_json_response(status, reason, std.json.encode(res))
+}
+
+test "autoskill_server.r84 project_exports_protocol validates colors, columns, sheets, manifest, and markdown report" {
+    // status colors & column widths & column letters
+    assert(pe_status_color("Pass") == "E2F0D9")
+    assert(pe_status_color("Fail") == "FCE4D6")
+    assert(pe_status_color("Blocked") == "FFF2CC")
+    assert(pe_status_color("Not Run") == "E7E6E6")
+    assert(pe_status_color("Other") == "FFFFFF")
+    assert(pe_column_width("steps") == 46)
+    assert(pe_column_width("assertions") == 46)
+    assert(pe_column_width("title") == 24)
+    assert(pe_col_letter(1) == "A")
+    assert(pe_col_letter(26) == "Z")
+    assert(pe_col_letter(27) == "AA")
+
+    // escape_md_cell & row count check
+    assert(pe_escape_md_cell("a|b\nc") == "a\\|b c")
+    let (ok_rc, _) = pe_validate_export_row_count(3, 2)
+    assert(ok_rc)
+    let (bad_rc, err_rc) = pe_validate_export_row_count(2, 2)
+    assert(!bad_rc && err_rc == "导出用例数量不一致")
+
+    // columns for kind
+    let ui_cols = pe_columns_for_kind("ui")
+    let api_cols = pe_columns_for_kind("api")
+    assert(ui_cols.len() == 25)
+    assert(api_cols.len() == 33)
+    assert(pe_columns_for_kind("coverage").len() == 5)
+    assert(pe_columns_for_kind("summary").len() == 2)
+
+    // export metadata vectors
+    assert(pe_export_sources().len() == 6)
+    assert(pe_export_artifacts().len() == 3)
+    assert(pe_export_limitations().len() == 2)
+
+    // build_sheet_spec
+    let (_, sheet_rows) = parse_json_val("[{\"status\":\"Pass\",\"count\":3},{\"status\":\"Fail\",\"count\":1}]")
+    let (ok_sh, spec_j, _) = pe_build_sheet_spec("执行统计", pe_columns_for_kind("summary"), sheet_rows)
+    assert(ok_sh && spec_j.starts_with("{\"name\":\"执行统计\""))
+
+    // build_manifest
+    let (ok_man, man_j, _) = pe_build_manifest_json("2026-12-27T00:00:00Z", "{\"project.json\":\"abc\"}", "1.1.0")
+    assert(ok_man && man_j.starts_with("{\"schema_version\":\"1.1.0\""))
+
+    // summary counts
+    let (_, rows_v) = parse_json_val("[{\"id\":\"TC-1\",\"revision\":1,\"lifecycle\":\"active\",\"status\":\"Pass\",\"actual\":\"ok\",\"evidence\":[\"e1.png\",\"e2.png\"]},{\"id\":\"TC-2\",\"revision\":2,\"lifecycle\":\"active\"},{\"id\":\"TC-3\",\"revision\":1,\"lifecycle\":\"archived\",\"status\":\"Fail\"}]")
+    let (ok_sum, counts, _) = pe_summary(rows_v.clone())
+    assert(ok_sum && counts.pass_count == 1 && counts.not_run_count == 1 && counts.fail_count == 0)
+
+    // render_report
+    let (_, cov_v) = parse_json_val("[{\"requirement_id\":\"REQ-1\",\"title\":\"登录\",\"covered\":true},{\"requirement_id\":\"REQ-2\",\"title\":\"退出\",\"covered\":false}]")
+    let (ok_rep, md_out, _) = pe_render_report(rows_v, cov_v, "2026-12-27T00:00:00Z", "已清理", "1.1.0")
+    assert(ok_rep && md_out.starts_with("# 测试执行报告\n"))
+
+    // HTTP dispatch error paths
+    let bad_req = HttpRequest { method: "POST", path: "/eval", query: "", host: "localhost", origin: "", auth: "", body: "{bad" }
+    let bad_resp = handle_project_exports_eval(bad_req)
+    assert(bad_resp.starts_with("HTTP/1.1 400"))
+    let unk_req = HttpRequest { method: "POST", path: "/eval", query: "", host: "localhost", origin: "", auth: "", body: "{\"op\":\"nope\"}" }
+    let unk_resp = handle_project_exports_eval(unk_req)
+    assert(unk_resp.starts_with("HTTP/1.1 400"))
+    let ok_req = HttpRequest { method: "POST", path: "/eval", query: "", host: "localhost", origin: "", auth: "", body: "{\"op\":\"status_color\",\"status\":\"Pass\"}" }
+    let ok_resp = handle_project_exports_eval(ok_req)
+    assert(ok_resp.starts_with("HTTP/1.1 200"))
+}

@@ -1,0 +1,2088 @@
+namespace autoskill_server
+
+// R84: Pure deterministic protocol/validation/state/formatting logic migrated from:
+// - skills/autoskill/app/autoskill/failure-archive.mts
+// - skills/autoskill/app/autoskill/task-markdown.mts
+// - skills/autoskill/app/autoskill/task-workbook.mts
+// Zero fs/SQLite/http/subprocess I/O (Windows-native compatible).
+
+// --- Data Models (JSON Request / Response) ---
+
+@derive(std.Json)
+pub struct fat_ManifestFile {
+    pub path: str = ""
+    pub size: i64 = 0
+    pub sha256: str = ""
+}
+
+@derive(std.Json)
+pub struct fat_ExternalErrorItem {
+    pub case_id: str = ""
+    pub case_title: str = ""
+    pub status: str = ""
+    pub category: str = ""
+    pub reason: str = ""
+    pub request_method: str = ""
+    pub response_status: str = ""
+    pub duration_ms: str = ""
+    pub assertion_paths: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct fat_FailureArchiveReq {
+    pub op: str = ""
+    pub value: str = ""
+    pub fallback: str = "item"
+    pub path: str = ""
+    pub status: str = ""
+    pub family: str = ""
+    pub trigger: str = ""
+    pub error_dir: str = ""
+    pub local_root: str = ""
+    pub project_id: str = ""
+    pub run_id: str = ""
+    pub recorded_at: str = ""
+    pub fallback_day: str = ""
+    pub text: str = ""
+    pub key: str = ""
+    pub category: str = ""
+    pub assertion_name: str = ""
+    pub created_at: str = ""
+    pub pack_exists: bool = false
+    pub evidence_count: i64 = 0
+    pub secrets: Vec<str> = []
+    pub files: Vec<fat_ManifestFile> = []
+    pub errors: Vec<fat_ExternalErrorItem> = []
+    pub screenshots: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct fat_FailureArchiveRes {
+    pub ok: bool = true
+    pub op: str = ""
+    pub code: str = "OK"
+    pub error: str = ""
+    pub value: str = ""
+    pub matched: bool = false
+    pub allowed: bool = false
+    pub items: Vec<str> = []
+    pub backend: str = "blood"
+}
+
+@derive(std.Json)
+pub struct fat_TaskIssue {
+    pub case_id: str = ""
+    pub status: str = ""
+    pub blocked: bool = false
+    pub reason: str = ""
+}
+
+@derive(std.Json)
+pub struct fat_TaskRepair {
+    pub case_id: str = ""
+    pub title: str = ""
+    pub blocked: bool = false
+    pub reason: str = ""
+}
+
+@derive(std.Json)
+pub struct fat_CrudModule {
+    pub module: str = ""
+    pub tested: Vec<str> = []
+    pub missing: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct fat_DeviationRow {
+    pub case_id: str = ""
+    pub req_id: str = ""
+    pub deviation_type: str = ""
+    pub expected: str = ""
+    pub observed: str = ""
+    pub source: str = ""
+}
+
+@derive(std.Json)
+pub struct fat_CoverageMatrixItem {
+    pub feature_id: str = ""
+    pub feature_name: str = ""
+    pub scenario_id: str = ""
+    pub scenario_type: str = ""
+    pub scenario_name: str = ""
+    pub excluded: bool = false
+    pub case_names: Vec<str> = []
+    pub case_statuses: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct fat_OutOfScopeItem {
+    pub target: str = ""
+    pub reason: str = ""
+}
+
+@derive(std.Json)
+pub struct fat_WorkbookRowCheck {
+    pub id: str = ""
+    pub expected_conclusion: str = ""
+    pub actual_conclusion: str = ""
+    pub expected_author: str = ""
+    pub actual_author: str = ""
+    pub name_cell: str = ""
+    pub trace_cell: str = ""
+    pub step_cell: str = ""
+    pub expected_cell: str = ""
+    pub execution: str = ""
+    pub assertions_total: i64 = 0
+    pub assertions_passed: i64 = 0
+    pub original_id: str = ""
+    pub definition_hash: str = ""
+    pub comment_text: str = ""
+    pub font_name: str = "宋体"
+}
+
+@derive(std.Json)
+pub struct fat_TasksWorkbookReq {
+    pub op: str = ""
+    pub value: str = ""
+    pub limit: u64 = 160
+    pub status: str = ""
+    pub conclusion: str = ""
+    pub kind: str = ""
+    pub cycle_id: str = ""
+    pub project_name: str = ""
+    pub project_id: str = ""
+    pub title: str = ""
+    pub task_id: str = ""
+    pub started_at: str = ""
+    pub finished_at: str = ""
+    pub account: str = ""
+    pub conclusion_text: str = ""
+    pub excel_link: str = ""
+    pub cases_count: i64 = 0
+    pub execution_rows: i64 = 0
+    pub total: i64 = 0
+    pub executed: i64 = 0
+    pub passed: i64 = 0
+    pub failed: i64 = 0
+    pub blocked: i64 = 0
+    pub unverified: i64 = 0
+    pub not_run: i64 = 0
+    pub count_not_run: i64 = 0
+    pub count_pass: i64 = 0
+    pub count_fail: i64 = 0
+    pub crud_reason: str = ""
+    pub blocker_category: str = ""
+    pub blocker_reason: str = ""
+    pub coverage_measured: bool = false
+    pub has_feature_coverage: bool = false
+    pub feature_coverage_pct: i64 = 0
+    pub has_scenario_coverage: bool = false
+    pub scenario_coverage_pct: i64 = 0
+    pub has_control_attribution: bool = false
+    pub control_attribution_pct: i64 = 0
+    pub rounds: Vec<str> = []
+    pub environment: Vec<str> = []
+    pub issues: Vec<fat_TaskIssue> = []
+    pub repairs: Vec<fat_TaskRepair> = []
+    pub crud_modules: Vec<fat_CrudModule> = []
+    pub deviations: Vec<fat_DeviationRow> = []
+    pub coverage_matrix: Vec<fat_CoverageMatrixItem> = []
+    pub out_of_scope: Vec<fat_OutOfScopeItem> = []
+    pub coverage_warnings: Vec<str> = []
+    pub depth: i64 = 1
+    pub lines: i64 = 1
+    pub col_width: i64 = 20
+    pub is_title: bool = false
+    pub active_title: str = ""
+    pub col_count: i64 = 0
+    pub sheet_names: Vec<str> = []
+    pub group_names: Vec<str> = []
+    pub pending_label: str = "待补充功能"
+    pub row_id: str = ""
+    pub step_cell: str = ""
+    pub expected_cell: str = ""
+    pub execution: str = ""
+    pub assertions_total: i64 = 0
+    pub assertions_passed: i64 = 0
+    pub original_id: str = ""
+    pub definition_hash: str = ""
+    pub comment_text: str = ""
+    pub font_name: str = ""
+    pub rows: Vec<fat_WorkbookRowCheck> = []
+}
+
+@derive(std.Json)
+pub struct fat_TasksWorkbookRes {
+    pub ok: bool = true
+    pub op: str = ""
+    pub code: str = "OK"
+    pub error: str = ""
+    pub value: str = ""
+    pub secondary: str = ""
+    pub valid: bool = false
+    pub number: i64 = 0
+    pub items: Vec<str> = []
+    pub backend: str = "blood"
+}
+
+// --- Safe Byte, ASCII & String Helpers ---
+
+fn fat_is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn fat_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn fat_is_ascii_alnum(b: u8) -> bool {
+    fat_is_ascii_alpha(b) || fat_is_ascii_digit(b)
+}
+
+fn fat_is_ascii_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+fn fat_to_lower_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b >= 65 && b <= 90) {
+            out.push(b + 32)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn fat_contains_sub(haystack: str, needle: str) -> bool {
+    let h = std.bytes.of_str(haystack)
+    let n = std.bytes.of_str(needle)
+    if (n.len() == 0) {
+        return true
+    }
+    if (n.len() > h.len()) {
+        return false
+    }
+    let max_start = h.len() - n.len()
+    let i: u64 = 0
+    while (i <= max_start) {
+        let matched = true
+        let j: u64 = 0
+        while (j < n.len()) {
+            if (h[i + j] != n[j]) {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if (matched) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn fat_replace_all(s: str, needle: str, replacement: str) -> str {
+    let n = std.bytes.of_str(needle).len()
+    if (n == 0) {
+        return s.clone()
+    }
+    let h = std.bytes.of_str(s)
+    let nb = std.bytes.of_str(needle)
+    let rb = std.bytes.of_str(replacement)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < h.len()) {
+        let hit = false
+        if (i + n <= h.len()) {
+            hit = true
+            let j: u64 = 0
+            while (j < n) {
+                if (h[i + j] != nb[j]) {
+                    hit = false
+                    break
+                }
+                j += 1
+            }
+        }
+        if (hit) {
+            let k: u64 = 0
+            while (k < rb.len()) {
+                out.push(rb[k])
+                k += 1
+            }
+            i += n
+        } else {
+            out.push(h[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn fat_vec_contains(items: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (items[i] == target) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn fat_join_vec(items: Vec<str>, sep: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while (i < items.len()) {
+        let item = items[i].clone()
+        if (i == 0) {
+            out = item
+        } else {
+            out = "${out}${sep}${item}"
+        }
+        i += 1
+    }
+    out
+}
+
+fn fat_sort_str_asc(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < items.len()) {
+        out.push(items[i].clone())
+        i += 1
+    }
+    let n = out.len()
+    let a: u64 = 0
+    while (a < n) {
+        let b = a + 1
+        while (b < n) {
+            if (out[b] < out[a]) {
+                let tmp = out[a].clone()
+                out[a] = out[b].clone()
+                out[b] = tmp
+            }
+            b += 1
+        }
+        a += 1
+    }
+    out
+}
+
+fn fat_sort_str_len_desc(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < items.len()) {
+        out.push(items[i].clone())
+        i += 1
+    }
+    let n = out.len()
+    let a: u64 = 0
+    while (a < n) {
+        let b = a + 1
+        while (b < n) {
+            let la = std.bytes.of_str(out[a]).len()
+            let lb = std.bytes.of_str(out[b]).len()
+            if (lb > la || (lb == la && out[b] < out[a])) {
+                let tmp = out[a].clone()
+                out[a] = out[b].clone()
+                out[b] = tmp
+            }
+            b += 1
+        }
+        a += 1
+    }
+    out
+}
+
+fn fat_json_quote(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = [34]
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b == 34) {
+            out.push(92)
+            out.push(34)
+        } else if (b == 92) {
+            out.push(92)
+            out.push(92)
+        } else if (b == 10) {
+            out.push(92)
+            out.push(110)
+        } else if (b == 13) {
+            out.push(92)
+            out.push(114)
+        } else if (b == 9) {
+            out.push(92)
+            out.push(116)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    out.push(34)
+    std.text.from_utf8(out) ?? "\"\""
+}
+
+fn fat_basename(path: str) -> str {
+    let norm = fat_replace_all(path.trim(), "\\", "/")
+    let bytes = std.bytes.of_str(norm)
+    let n = bytes.len()
+    if (n == 0) {
+        return ""
+    }
+    let last_found = false
+    let last_pos: u64 = 0
+    let i: u64 = 0
+    while (i < n) {
+        if (bytes[i] == 47) {
+            last_found = true
+            last_pos = i
+        }
+        i += 1
+    }
+    if (!last_found) {
+        return norm
+    }
+    if (last_pos + 1 >= n) {
+        return ""
+    }
+    norm[(last_pos + 1)..n].clone()
+}
+
+fn fat_extname(path: str) -> str {
+    let base = fat_basename(path)
+    let bytes = std.bytes.of_str(base)
+    let n = bytes.len()
+    let last_dot_found = false
+    let last_dot: u64 = 0
+    let i: u64 = 0
+    while (i < n) {
+        if (bytes[i] == 46) {
+            last_dot_found = true
+            last_dot = i
+        }
+        i += 1
+    }
+    if (!last_dot_found || last_dot == 0) {
+        return ""
+    }
+    fat_to_lower_ascii(base[last_dot..n].clone())
+}
+
+fn fat_join_slash(base: str, child: str) -> str {
+    let b = base.trim()
+    let c = child.trim()
+    let bb = std.bytes.of_str(b)
+    let bn = bb.len()
+    let end = bn
+    while (end > 0 && (bb[end - 1] == 47 || bb[end - 1] == 92)) {
+        end = end - 1
+    }
+    let clean_b = if (end < bn) { b[0..end].clone() } else { b }
+    let cb = std.bytes.of_str(c)
+    let cn = cb.len()
+    let start: u64 = 0
+    while (start < cn && (cb[start] == 47 || cb[start] == 92)) {
+        start += 1
+    }
+    let clean_c = if (start > 0) { c[start..cn].clone() } else { c }
+    if (clean_b.len() == 0) {
+        return clean_c
+    }
+    if (clean_c.len() == 0) {
+        return clean_b
+    }
+    "${clean_b}/${clean_c}"
+}
+
+fn fat_utf8_char_len(b: u8) -> u64 {
+    if ((b & 128) == 0) {
+        1
+    } else if ((b & 224) == 192) {
+        2
+    } else if ((b & 240) == 224) {
+        3
+    } else if ((b & 248) == 240) {
+        4
+    } else {
+        1
+    }
+}
+
+fn fat_truncate_chars(s: str, limit: u64) -> (bool, str) {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let i: u64 = 0
+    let count: u64 = 0
+    while (i < n) {
+        if (count >= limit) {
+            return (true, s[0..i].clone())
+        }
+        let step = fat_utf8_char_len(bytes[i])
+        if (i + step <= n) {
+            i += step
+        } else {
+            i = n
+        }
+        count += 1
+    }
+    (false, s.clone())
+}
+
+// ============================================================
+// Section 1: failure-archive.mts pure protocol logic
+// ============================================================
+
+pub fn fat_safe_segment(value: str, fallback: str) -> str {
+    let bytes = std.bytes.of_str(value)
+    let out: Vec<u8> = []
+    let prev_underscore = false
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        let ok = fat_is_ascii_alnum(b) || b == 46 || b == 95 || b == 45
+        if (ok) {
+            out.push(b)
+            prev_underscore = (b == 95)
+        } else if (!prev_underscore) {
+            out.push(95)
+            prev_underscore = true
+        }
+        i += 1
+    }
+    let start: u64 = 0
+    while (start < out.len() && out[start] == 95) {
+        start += 1
+    }
+    let end = out.len()
+    while (end > start && out[end - 1] == 95) {
+        end = end - 1
+    }
+    if (start >= end) {
+        return if (fallback.len() > 0) { fallback.clone() } else { "item" }
+    }
+    let trimmed: Vec<u8> = []
+    let j = start
+    while (j < end) {
+        trimmed.push(out[j])
+        j += 1
+    }
+    std.text.from_utf8(trimmed) ?? (if (fallback.len() > 0) { fallback.clone() } else { "item" })
+}
+
+pub fn fat_is_skip_basename(name: str) -> bool {
+    let lower = fat_to_lower_ascii(fat_basename(name))
+    lower == "session.json" ||
+        lower == "storage-state.json" ||
+        lower == "credentials.json" ||
+        lower == "auth.json"
+}
+
+pub fn fat_is_text_extension(path: str) -> bool {
+    let ext = fat_extname(path)
+    ext == ".txt" || ext == ".log" || ext == ".json" || ext == ".jsonl" ||
+        ext == ".md" || ext == ".xml" || ext == ".html" || ext == ".htm" ||
+        ext == ".csv" || ext == ".yaml" || ext == ".yml" || ext == ".har" ||
+        ext == ".mjs" || ext == ".js"
+}
+
+pub fn fat_is_screenshot_path(rel_path: str) -> bool {
+    let ext = fat_extname(rel_path)
+    ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp"
+}
+
+pub fn fat_is_safe_evidence_rel(rel_path: str) -> bool {
+    let norm = fat_replace_all(rel_path.trim(), "\\", "/")
+    if (norm.len() == 0) {
+        return false
+    }
+    if (norm.starts_with("/") || norm.starts_with("..")) {
+        return false
+    }
+    if (fat_contains_sub(norm, "..")) {
+        return false
+    }
+    if (fat_is_skip_basename(norm)) {
+        return false
+    }
+    true
+}
+
+pub fn fat_is_failure_status(status: str) -> bool {
+    let s = fat_to_lower_ascii(status.trim())
+    s == "fail" || s == "failed" || s == "error" || s == "blocked" || s == "flaky"
+}
+
+pub fn fat_has_error_pack_state(pack_exists: bool, status: str, evidence_count: i64) -> bool {
+    pack_exists || fat_is_failure_status(status) || evidence_count > 0
+}
+
+pub fn fat_should_archive_external(error_dir: str, family: str, trigger: str, status: str) -> bool {
+    if (error_dir.trim().len() == 0) {
+        return false
+    }
+    let fam = if (family.trim().len() > 0) { family.trim() } else { "replay" }
+    if (fam != "replay") {
+        return false
+    }
+    if (trigger.trim() == "login") {
+        return false
+    }
+    fat_is_failure_status(status)
+}
+
+pub fn fat_is_secret_env_key(key: str) -> bool {
+    let lower = fat_to_lower_ascii(key)
+    fat_contains_sub(lower, "pass") ||
+        fat_contains_sub(lower, "secret") ||
+        fat_contains_sub(lower, "token") ||
+        fat_contains_sub(lower, "key") ||
+        fat_contains_sub(lower, "auth")
+}
+
+pub fn fat_order_secrets(secrets: Vec<str>) -> Vec<str> {
+    let dedup: Vec<str> = []
+    let i: u64 = 0
+    while (i < secrets.len()) {
+        let s = secrets[i].clone()
+        if (std.bytes.of_str(s).len() >= 3 && !fat_vec_contains(dedup.clone(), s.clone())) {
+            dedup.push(s)
+        }
+        i += 1
+    }
+    fat_sort_str_len_desc(dedup)
+}
+
+fn fat_is_value_delim(b: u8) -> bool {
+    fat_is_ascii_ws(b) || b == 34 || b == 39 || b == 44 || b == 125 || b == 93
+}
+
+fn fat_match_keyword_ci(bytes: Vec<u8>, pos: u64, kw: str) -> bool {
+    let kb = std.bytes.of_str(kw)
+    let kn = kb.len()
+    if (pos + kn > bytes.len()) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < kn) {
+        let b = bytes[pos + i]
+        let bl = if (b >= 65 && b <= 90) { b + 32 } else { b }
+        if (bl != kb[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn fat_match_kv_key(bytes: Vec<u8>, pos: u64) -> (bool, u64) {
+    let kws: Vec<str> = ["authorization", "bearer", "password", "passwd", "secret", "token"]
+    let i: u64 = 0
+    while (i < kws.len()) {
+        let kw = kws[i].clone()
+        if (fat_match_keyword_ci(bytes.clone(), pos, kw.clone())) {
+            return (true, pos + std.bytes.of_str(kw).len())
+        }
+        i += 1
+    }
+    (false, pos)
+}
+
+fn fat_match_auth_scheme(bytes: Vec<u8>, pos: u64) -> (bool, u64) {
+    let schemes: Vec<str> = ["bearer", "basic", "token"]
+    let i: u64 = 0
+    while (i < schemes.len()) {
+        let sc = schemes[i].clone()
+        let sn = std.bytes.of_str(sc).len()
+        if (fat_match_keyword_ci(bytes.clone(), pos, sc)) {
+            let after = pos + sn
+            if (after < bytes.len() && fat_is_ascii_ws(bytes[after])) {
+                let p = after
+                while (p < bytes.len() && fat_is_ascii_ws(bytes[p])) {
+                    p += 1
+                }
+                return (true, p)
+            }
+        }
+        i += 1
+    }
+    (false, pos)
+}
+
+fn fat_redact_kv_patterns(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < n) {
+        let (key_ok, key_end) = fat_match_kv_key(bytes.clone(), i)
+        if (key_ok) {
+            let p = key_end
+            if (p < n && (bytes[p] == 34 || bytes[p] == 39)) {
+                p += 1
+            }
+            while (p < n && fat_is_ascii_ws(bytes[p])) {
+                p += 1
+            }
+            if (p < n && (bytes[p] == 58 || bytes[p] == 61)) {
+                p += 1
+                while (p < n && fat_is_ascii_ws(bytes[p])) {
+                    p += 1
+                }
+                if (p < n && (bytes[p] == 34 || bytes[p] == 39)) {
+                    p += 1
+                }
+                let val_start = p
+                let (sc_ok, sc_val) = fat_match_auth_scheme(bytes.clone(), p)
+                if (sc_ok) {
+                    val_start = sc_val
+                }
+                let val_end = val_start
+                while (val_end < n && !fat_is_value_delim(bytes[val_end])) {
+                    val_end += 1
+                }
+                if (val_end > val_start) {
+                    let k = i
+                    while (k < val_start) {
+                        out.push(bytes[k])
+                        k += 1
+                    }
+                    out.push(42)
+                    out.push(42)
+                    out.push(42)
+                    i = val_end
+                    continue
+                }
+            }
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    std.text.from_utf8(out) ?? text.clone()
+}
+
+fn fat_redact_scheme_tokens(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < n) {
+        let at_word_start = (i == 0) || !fat_is_ascii_alnum(bytes[i - 1])
+        if (at_word_start) {
+            let is_bearer = fat_match_keyword_ci(bytes.clone(), i, "bearer")
+            let is_basic = if (!is_bearer) { fat_match_keyword_ci(bytes.clone(), i, "basic") } else { false }
+            if (is_bearer || is_basic) {
+                let kw_len: u64 = if (is_bearer) { 6 } else { 5 }
+                let after = i + kw_len
+                if (after < n && fat_is_ascii_ws(bytes[after])) {
+                    let p = after
+                    while (p < n && fat_is_ascii_ws(bytes[p])) {
+                        p += 1
+                    }
+                    let val_end = p
+                    while (val_end < n && !fat_is_value_delim(bytes[val_end])) {
+                        val_end += 1
+                    }
+                    if (val_end > p) {
+                        let k = i
+                        while (k < p) {
+                            out.push(bytes[k])
+                            k += 1
+                        }
+                        out.push(42)
+                        out.push(42)
+                        out.push(42)
+                        i = val_end
+                        continue
+                    }
+                }
+            }
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    std.text.from_utf8(out) ?? text.clone()
+}
+
+pub fn fat_sanitize_text(text: str, secrets: Vec<str>) -> str {
+    let out = text.clone()
+    let ordered = fat_order_secrets(secrets)
+    let i: u64 = 0
+    while (i < ordered.len()) {
+        let secret = ordered[i].clone()
+        if (fat_contains_sub(out.clone(), secret.clone())) {
+            out = fat_replace_all(out, secret, "***")
+        }
+        i += 1
+    }
+    let step1 = fat_redact_kv_patterns(out)
+    fat_redact_scheme_tokens(step1)
+}
+
+pub fn fat_extract_assertion_path(name: str) -> str {
+    let prefix = "字段 /"
+    if (!name.starts_with(prefix)) {
+        return ""
+    }
+    let prefix_len = std.bytes.of_str("字段 ").len()
+    let bytes = std.bytes.of_str(name)
+    let n = bytes.len()
+    if (prefix_len >= n) {
+        return ""
+    }
+    let tail_len = n - prefix_len
+    if (tail_len > 181) {
+        return ""
+    }
+    let i = prefix_len + 1
+    while (i < n) {
+        let b = bytes[i]
+        let ok = fat_is_ascii_alnum(b) || b == 95 || b == 126 || b == 46 || b == 47 || b == 45
+        if (!ok) {
+            return ""
+        }
+        i += 1
+    }
+    name[prefix_len..n].clone()
+}
+
+pub fn fat_external_error_reason(category: str) -> str {
+    if (category == "assertion_failed") {
+        "业务断言未通过"
+    } else {
+        "回放失败或受阻，请查看本机运行记录"
+    }
+}
+
+pub fn fat_is_date_prefix(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if (b.len() < 10) {
+        return false
+    }
+    fat_is_ascii_digit(b[0]) && fat_is_ascii_digit(b[1]) &&
+        fat_is_ascii_digit(b[2]) && fat_is_ascii_digit(b[3]) &&
+        b[4] == 45 &&
+        fat_is_ascii_digit(b[5]) && fat_is_ascii_digit(b[6]) &&
+        b[7] == 45 &&
+        fat_is_ascii_digit(b[8]) && fat_is_ascii_digit(b[9])
+}
+
+pub fn fat_extract_day_prefix(recorded_at: str, fallback_day: str) -> str {
+    if (fat_is_date_prefix(recorded_at)) {
+        return recorded_at[0..10].clone()
+    }
+    if (fat_is_date_prefix(fallback_day)) {
+        return fallback_day[0..10].clone()
+    }
+    let fn_len = std.bytes.of_str(fallback_day).len()
+    if (fn_len > 10) {
+        fallback_day[0..10].clone()
+    } else {
+        fallback_day.clone()
+    }
+}
+
+pub fn fat_format_error_pack_path(local_root: str, run_id: str) -> str {
+    let seg = fat_safe_segment(run_id, "item")
+    fat_join_slash(fat_join_slash(local_root, "error-packs"), "${seg}.zip")
+}
+
+pub fn fat_format_external_error_dir(
+    error_dir: str,
+    recorded_at: str,
+    fallback_day: str,
+    project_id: str,
+    run_id: str,
+) -> str {
+    let day = fat_extract_day_prefix(recorded_at, fallback_day)
+    let proj = fat_safe_segment(project_id, "project")
+    let run = fat_safe_segment(run_id, "run")
+    let d1 = fat_join_slash(error_dir, day)
+    let d2 = fat_join_slash(d1, proj)
+    fat_join_slash(d2, run)
+}
+
+pub fn fat_format_errors_markdown(
+    run_id: str,
+    status: str,
+    errors: Vec<fat_ExternalErrorItem>,
+    screenshots: Vec<str>,
+) -> str {
+    let lines: Vec<str> = [
+        "# 回放错误：${run_id}",
+        "",
+        "状态：${status}",
+    ]
+    let i: u64 = 0
+    while (i < errors.len()) {
+        let item = errors[i].clone()
+        let reason = if (item.reason.trim().len() > 0) {
+            item.reason.clone()
+        } else {
+            fat_external_error_reason(item.category.clone())
+        }
+        lines.push("")
+        lines.push("## ${item.case_id} ${item.case_title}")
+        lines.push("")
+        lines.push("结果：${item.status}")
+        lines.push("")
+        lines.push(reason)
+        if (item.assertion_paths.len() > 0) {
+            let paths_s = fat_join_vec(item.assertion_paths.clone(), "、")
+            lines.push("")
+            lines.push("断言字段：${paths_s}")
+        }
+        if (item.request_method.len() > 0) {
+            let resp_s = if (item.response_status.len() > 0) { item.response_status.clone() } else { "无" }
+            let dur_s = if (item.duration_ms.len() > 0) { item.duration_ms.clone() } else { "未知" }
+            lines.push("")
+            lines.push("HTTP 请求方法：${item.request_method}；响应状态：${resp_s}；耗时：${dur_s} ms")
+        }
+        i += 1
+    }
+    if (screenshots.len() > 0) {
+        lines.push("")
+        lines.push("## 截图（运行证据相对路径）")
+        lines.push("")
+        let j: u64 = 0
+        while (j < screenshots.len()) {
+            let sp = screenshots[j].clone()
+            lines.push("- ${sp}")
+            j += 1
+        }
+    }
+    let body = fat_join_vec(lines, "\n")
+    "${body}\n"
+}
+
+pub fn fat_build_manifest_json(
+    run_id: str,
+    project_id: str,
+    status: str,
+    created_at: str,
+    files: Vec<fat_ManifestFile>,
+) -> str {
+    let entries: Vec<str> = []
+    let i: u64 = 0
+    while (i < files.len()) {
+        let f = files[i].clone()
+        let qp = fat_json_quote(f.path)
+        let qs = fat_json_quote(f.sha256)
+        let sz = std.text.show(f.size)
+        entries.push("{\"path\":${qp},\"sha256\":${qs},\"size\":${sz}}")
+        i += 1
+    }
+    let files_json = fat_join_vec(entries, ",")
+    let q_created = fat_json_quote(created_at)
+    let q_proj = fat_json_quote(project_id)
+    let q_run = fat_json_quote(run_id)
+    let q_status = fat_json_quote(status)
+    "{\"created_at\":${q_created},\"files\":[${files_json}],\"project_id\":${q_proj},\"run_id\":${q_run},\"schema_version\":1,\"status\":${q_status}}"
+}
+
+// ============================================================
+// Section 2: task-markdown.mts pure formatting logic
+// ============================================================
+
+pub fn fat_status_label(status: str) -> str {
+    if (status == "NotRun") {
+        "未执行"
+    } else if (status == "Pass") {
+        "通过"
+    } else if (status == "Fail") {
+        "失败"
+    } else if (status == "Blocked") {
+        "受阻"
+    } else if (status == "Unverified") {
+        "未验证"
+    } else {
+        status.clone()
+    }
+}
+
+pub fn fat_crud_label(op: str) -> str {
+    if (op == "create") {
+        "新增"
+    } else if (op == "read") {
+        "查询"
+    } else if (op == "update") {
+        "编辑"
+    } else if (op == "delete") {
+        "删除"
+    } else if (op == "search") {
+        "搜索"
+    } else if (op == "list") {
+        "列表"
+    } else {
+        op.clone()
+    }
+}
+
+pub fn fat_html_escape(text: str) -> str {
+    let a = fat_replace_all(text, "&", "&amp;")
+    let b = fat_replace_all(a, "<", "&lt;")
+    fat_replace_all(b, ">", "&gt;")
+}
+
+pub fn fat_md_text(value: str, limit: u64) -> str {
+    if (value.len() == 0) {
+        return "未记录"
+    }
+    let bytes = std.bytes.of_str(value)
+    let cleaned: Vec<u8> = []
+    let prev_ws = false
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (fat_is_ascii_ws(b)) {
+            if (cleaned.len() > 0 && !prev_ws) {
+                cleaned.push(32)
+                prev_ws = true
+            }
+        } else if (b < 32 || b == 127) {
+            // strip ASCII control characters
+        } else {
+            cleaned.push(b)
+            prev_ws = false
+        }
+        i += 1
+    }
+    let end = cleaned.len()
+    while (end > 0 && cleaned[end - 1] == 32) {
+        end = end - 1
+    }
+    if (end == 0) {
+        return ""
+    }
+    let trimmed_bytes: Vec<u8> = []
+    let k: u64 = 0
+    while (k < end) {
+        trimmed_bytes.push(cleaned[k])
+        k += 1
+    }
+    let collapsed = std.text.from_utf8(trimmed_bytes) ?? ""
+    let eff_limit = if (limit == 0) { 160 } else { limit }
+    let (was_cut, cut) = fat_truncate_chars(collapsed, eff_limit)
+    let truncated = if (was_cut) { "${cut}…" } else { cut }
+    let escaped = fat_html_escape(truncated)
+    let eb = std.bytes.of_str(escaped)
+    let out: Vec<u8> = []
+    let j: u64 = 0
+    while (j < eb.len()) {
+        let b = eb[j]
+        if (b == 92 || b == 96 || b == 42 || b == 95 || b == 91 || b == 93 || b == 124) {
+            out.push(92)
+        }
+        out.push(b)
+        j += 1
+    }
+    std.text.from_utf8(out) ?? escaped
+}
+
+pub fn fat_format_local_time_prefix(value: str) -> str {
+    let b = std.bytes.of_str(value)
+    if (b.len() >= 19 && fat_is_date_prefix(value) && b[10] == 84 &&
+        fat_is_ascii_digit(b[11]) && fat_is_ascii_digit(b[12]) &&
+        b[13] == 58 &&
+        fat_is_ascii_digit(b[14]) && fat_is_ascii_digit(b[15]) &&
+        b[16] == 58 &&
+        fat_is_ascii_digit(b[17]) && fat_is_ascii_digit(b[18])) {
+        let day = value[0..10].clone()
+        let time = value[11..19].clone()
+        return "${day} ${time}"
+    }
+    value.clone()
+}
+
+pub fn fat_format_rounds(kind: str, cycle_id: str, rounds: Vec<str>) -> str {
+    if (kind == "recording") {
+        return "录制定义，尚未回放"
+    }
+    let dedup: Vec<str> = []
+    let i: u64 = 0
+    while (i < rounds.len()) {
+        let r = rounds[i].clone()
+        if (r.len() > 0 && !fat_vec_contains(dedup.clone(), r.clone())) {
+            dedup.push(r)
+        }
+        i += 1
+    }
+    let sorted = fat_sort_str_asc(dedup)
+    let values: Vec<str> = []
+    if (cycle_id.len() > 0) {
+        let cid = fat_md_text(cycle_id, 160)
+        values.push("周期 ${cid}")
+    }
+    if (sorted.len() > 0) {
+        let rs = fat_md_text(fat_join_vec(sorted, "、"), 160)
+        values.push("验证轮次 ${rs}")
+    }
+    if (values.len() == 0) {
+        return "本次运行"
+    }
+    fat_join_vec(values, "；")
+}
+
+pub fn fat_format_coverage_pct(has_value: bool, value_pct: i64) -> str {
+    if (!has_value) {
+        "未采集"
+    } else {
+        let s = std.text.show(value_pct)
+        "${s}%"
+    }
+}
+
+pub fn fat_format_pass_rate(passed: i64, failed: i64) -> str {
+    let judged = passed + failed
+    if (judged <= 0) {
+        return "未知"
+    }
+    let tenths = (passed * 1000 + judged / 2) / judged
+    let whole = tenths / 10
+    let rem = tenths - whole * 10
+    let ws = std.text.show(whole)
+    let rs = std.text.show(rem)
+    "${ws}.${rs}%"
+}
+
+pub fn fat_compute_row_breakdown(
+    not_run_rows: i64,
+    pass_rows: i64,
+    fail_rows: i64,
+    blocked: i64,
+    unverified: i64,
+) -> (i64, i64, i64, i64, i64) {
+    let blocked_rows = if (blocked < not_run_rows) { blocked } else { not_run_rows }
+    let remaining_after_blocked = if (not_run_rows > blocked_rows) { not_run_rows - blocked_rows } else { 0 }
+    let unverified_rows = if (unverified < remaining_after_blocked) { unverified } else { remaining_after_blocked }
+    let net_not_run = not_run_rows - blocked_rows - unverified_rows
+    (net_not_run, pass_rows, fail_rows, blocked_rows, unverified_rows)
+}
+
+fn fat_first_line(s: str) -> str {
+    let bytes = std.bytes.of_str(s.trim())
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (bytes[i] == 10 || bytes[i] == 13) {
+            return s.trim()[0..i].clone()
+        }
+        i += 1
+    }
+    s.trim()
+}
+
+pub fn fat_format_issue_line(case_id: str, status: str, blocked: bool, reason: str) -> str {
+    let base_reason = if (reason.trim().len() > 0) { reason.clone() } else { "具体原因见 Excel" }
+    let first = fat_first_line(base_reason)
+    let final_reason = if (first.starts_with("{") || first.starts_with("[")) {
+        "原因明细见 Excel"
+    } else {
+        first
+    }
+    let cid = fat_md_text(case_id, 160)
+    let st_label = if (blocked) {
+        "受阻"
+    } else {
+        fat_md_text(fat_status_label(status), 160)
+    }
+    let r_md = fat_md_text(final_reason, 160)
+    "- ${cid}：${st_label}；${r_md}"
+}
+
+fn fat_format_crud_list(ops: Vec<str>) -> str {
+    if (ops.len() == 0) {
+        return "无"
+    }
+    let labels: Vec<str> = []
+    let i: u64 = 0
+    while (i < ops.len()) {
+        labels.push(fat_crud_label(ops[i].clone()))
+        i += 1
+    }
+    fat_join_vec(labels, "、")
+}
+
+pub fn fat_render_task_markdown(req: fat_TasksWorkbookReq) -> str {
+    let proj_raw = if (req.project_name.len() > 0) { req.project_name.clone() } else { req.project_id.clone() }
+    let proj = fat_md_text(proj_raw, 160)
+    let title = fat_md_text(req.title.clone(), 160)
+    let tid = fat_md_text(req.task_id.clone(), 160)
+    let rounds = fat_format_rounds(req.kind.clone(), req.cycle_id.clone(), req.rounds.clone())
+    let started = fat_md_text(fat_format_local_time_prefix(req.started_at.clone()), 160)
+    let finished = fat_md_text(fat_format_local_time_prefix(req.finished_at.clone()), 160)
+    let env_text = if (req.environment.len() > 0) {
+        fat_md_text(fat_join_vec(req.environment.clone(), "；"), 240)
+    } else {
+        "未记录"
+    }
+    let acct_raw = if (req.account.len() > 0) { req.account.clone() } else { "未指定/免登录" }
+    let acct = fat_md_text(acct_raw, 120)
+    let status = fat_md_text(req.status.clone(), 160)
+    let concl = fat_md_text(req.conclusion_text.clone(), 120)
+    let pass_rate = fat_format_pass_rate(req.passed, req.failed)
+    let raw_strict = req.not_run - req.unverified
+    let strictly_not_run = if (raw_strict > 0) { raw_strict } else { 0 }
+    let (net_not_run, pass_rows, fail_rows, blocked_rows, unverified_rows) = fat_compute_row_breakdown(
+        req.count_not_run,
+        req.count_pass,
+        req.count_fail,
+        req.blocked,
+        req.unverified,
+    )
+    let s_cases = std.text.show(req.cases_count)
+    let s_exec_rows = std.text.show(req.execution_rows)
+    let s_total = std.text.show(req.total)
+    let s_exec = std.text.show(req.executed)
+    let s_pass = std.text.show(req.passed)
+    let s_fail = std.text.show(req.failed)
+    let s_blk = std.text.show(req.blocked)
+    let s_unv = std.text.show(req.unverified)
+    let s_snr = std.text.show(strictly_not_run)
+    let s_nnr = std.text.show(net_not_run)
+    let s_pr = std.text.show(pass_rows)
+    let s_fr = std.text.show(fail_rows)
+    let lines: Vec<str> = [
+        "# 测试任务简报",
+        "",
+        "- 项目：${proj}",
+        "- 任务：${title}（${tid}）",
+        "- 轮次：${rounds}",
+        "- 时间：${started} → ${finished}",
+        "- 环境：${env_text}",
+        "- 账号：${acct}",
+        "- 执行/流程状态：${status}",
+        "- 结论：${concl}",
+        "",
+        "## 结果汇总",
+        "",
+        "逻辑用例 ${s_cases} 条；执行结果行 ${s_exec_rows} 条。",
+        "总用例 ${s_total} ｜ 本次执行 ${s_exec} ｜ 通过 ${s_pass} ｜ 失败 ${s_fail} ｜ 受阻 ${s_blk} ｜ 未验证 ${s_unv} ｜ 未执行 ${s_snr} ｜ 通过率 ${pass_rate}",
+        "",
+        "| 结果 | 数量 |",
+        "| --- | ---: |",
+        "| 未执行 | ${s_nnr} |",
+        "| 通过 | ${s_pr} |",
+        "| 失败 | ${s_fr} |",
+    ]
+    if (blocked_rows > 0) {
+        let sb = std.text.show(blocked_rows)
+        lines.push("| 受阻 | ${sb} |")
+    }
+    if (unverified_rows > 0) {
+        let su = std.text.show(unverified_rows)
+        lines.push("| 未验证 | ${su} |")
+    }
+    lines.push("")
+    lines.push("## 主要问题")
+    lines.push("")
+    if (req.issues.len() == 0) {
+        lines.push("本次汇总未发现主要问题。")
+    } else {
+        let max_show: u64 = if (req.issues.len() < 5) { req.issues.len() } else { 5 }
+        let i: u64 = 0
+        while (i < max_show) {
+            let iss = req.issues[i].clone()
+            lines.push(fat_format_issue_line(iss.case_id, iss.status, iss.blocked, iss.reason))
+            i += 1
+        }
+        if (req.issues.len() > 5) {
+            let extra = req.issues.len() - 5
+            let se = std.text.show(extra)
+            lines.push("- 另有 ${se} 项问题，详见 Excel。")
+        }
+    }
+    if (req.repairs.len() > 0) {
+        lines.push("")
+        lines.push("## 待修复用例（不是产品缺陷）")
+        lines.push("")
+        lines.push("| 用例 | 标题 | 状态 | 原因 |")
+        lines.push("| --- | --- | --- | --- |")
+        let i: u64 = 0
+        while (i < req.repairs.len()) {
+            let rep = req.repairs[i].clone()
+            let rcid = fat_md_text(rep.case_id, 160)
+            let rt = fat_md_text(rep.title, 60)
+            let rs = if (rep.blocked) { "受阻" } else { "回放未通过" }
+            let rr = fat_md_text(rep.reason, 200)
+            lines.push("| ${rcid} | ${rt} | ${rs} | ${rr} |")
+            i += 1
+        }
+    }
+    if (req.crud_modules.len() > 0 || req.crud_reason.len() > 0) {
+        lines.push("")
+        lines.push("## 增删改查覆盖")
+        lines.push("")
+        lines.push("| 模块 | 已测 | 未测 |")
+        lines.push("| --- | --- | --- |")
+        if (req.crud_modules.len() == 0) {
+            lines.push("| 全部模块 | 无 | 新增、查询、编辑、删除 |")
+        } else {
+            let i: u64 = 0
+            while (i < req.crud_modules.len()) {
+                let cm = req.crud_modules[i].clone()
+                let mod_name = fat_md_text(cm.module, 60)
+                let tested_s = fat_format_crud_list(cm.tested)
+                let missing_s = fat_format_crud_list(cm.missing)
+                lines.push("| ${mod_name} | ${tested_s} | ${missing_s} |")
+                i += 1
+            }
+        }
+        if (req.crud_reason.len() > 0) {
+            let cr = fat_md_text(req.crud_reason, 300)
+            lines.push("")
+            lines.push("未测说明：${cr}")
+        }
+    }
+    if (req.blocker_reason.len() > 0) {
+        let bcat_raw = if (req.blocker_category.len() > 0) { req.blocker_category.clone() } else { "环境" }
+        let bcat = fat_md_text(bcat_raw, 160)
+        let brea = fat_md_text(req.blocker_reason, 300)
+        lines.push("")
+        lines.push("## 环境阻塞")
+        lines.push("")
+        lines.push("- ${bcat}：${brea}")
+    }
+    if (req.deviations.len() > 0) {
+        lines.push("")
+        lines.push("## 需求偏差")
+        lines.push("")
+        lines.push("| 用例 | 需求ID | 偏差类型 | 需求预期 | 实际观测证据 | 来源 |")
+        lines.push("| --- | --- | --- | --- | --- | --- |")
+        let i: u64 = 0
+        while (i < req.deviations.len()) {
+            let d = req.deviations[i].clone()
+            let dc_raw = if (d.case_id.len() > 0) { d.case_id.clone() } else { "—" }
+            let dc = fat_md_text(dc_raw, 40)
+            let dr = fat_md_text(d.req_id, 40)
+            let dt = fat_md_text(d.deviation_type, 40)
+            let de = fat_md_text(d.expected, 120)
+            let dob = fat_md_text(d.observed, 160)
+            let ds = fat_md_text(d.source, 30)
+            lines.push("| ${dc} | ${dr} | ${dt} | ${de} | ${dob} | ${ds} |")
+            i += 1
+        }
+    }
+    if (req.coverage_measured) {
+        let fc = fat_format_coverage_pct(req.has_feature_coverage, req.feature_coverage_pct)
+        let sc = fat_format_coverage_pct(req.has_scenario_coverage, req.scenario_coverage_pct)
+        let ca = fat_format_coverage_pct(req.has_control_attribution, req.control_attribution_pct)
+        lines.push("")
+        lines.push("## 覆盖矩阵")
+        lines.push("")
+        lines.push("功能点覆盖 ${fc} ｜ 场景覆盖 ${sc} ｜ 控件归属 ${ca}")
+        if (req.coverage_matrix.len() > 0) {
+            lines.push("")
+            lines.push("| 功能点 | 场景 | 用例 | 结果 |")
+            lines.push("| --- | --- | --- | --- |")
+            let i: u64 = 0
+            while (i < req.coverage_matrix.len()) {
+                let row = req.coverage_matrix[i].clone()
+                let feat = fat_md_text("${row.feature_id} ${row.feature_name}".trim(), 60)
+                let scen = fat_md_text("${row.scenario_id} [${row.scenario_type}] ${row.scenario_name}".trim(), 80)
+                if (row.excluded) {
+                    lines.push("| ${feat} | ${scen} | 范围外 | 范围外 |")
+                } else if (row.case_names.len() == 0) {
+                    lines.push("| ${feat} | ${scen} | 未覆盖 | 未覆盖 |")
+                } else {
+                    let cn = fat_md_text(fat_join_vec(row.case_names.clone(), "、"), 60)
+                    let cs = fat_md_text(fat_join_vec(row.case_statuses.clone(), "、"), 40)
+                    lines.push("| ${feat} | ${scen} | ${cn} | ${cs} |")
+                }
+                i += 1
+            }
+        }
+        if (req.out_of_scope.len() > 0) {
+            lines.push("")
+            lines.push("### 未纳入范围")
+            lines.push("")
+            let i: u64 = 0
+            while (i < req.out_of_scope.len()) {
+                let item = req.out_of_scope[i].clone()
+                let ot = fat_md_text(item.target, 80)
+                let or_s = fat_md_text(item.reason, 120)
+                lines.push("- ${ot}：${or_s}")
+                i += 1
+            }
+        }
+        if (req.coverage_warnings.len() > 0) {
+            lines.push("")
+            lines.push("### 覆盖提醒")
+            lines.push("")
+            let i: u64 = 0
+            while (i < req.coverage_warnings.len()) {
+                let w = fat_md_text(req.coverage_warnings[i].clone(), 200)
+                lines.push("- ${w}")
+                i += 1
+            }
+        }
+    }
+    lines.push("")
+    lines.push("[查看完整 Excel](${req.excel_link})")
+    lines.push("")
+    fat_join_vec(lines, "\n")
+}
+
+// ============================================================
+// Section 3: task-workbook.mts pure validation/styling logic
+// ============================================================
+
+pub fn fat_workbook_template_id() -> str {
+    "test-cases-14-column-v1"
+}
+
+pub fn fat_workbook_headers() -> Vec<str> {
+    [
+        "用例标识", "用例名称", "功能需求追踪", "测试说明", "前置条件",
+        "测试步骤", "预期结果", "用例编制人", "实际结果", "测试结论",
+        "测试执行人", "验证环境", "备注", "截图",
+    ]
+}
+
+pub fn fat_workbook_fields() -> Vec<str> {
+    [
+        "id", "name", "trace", "description", "preconditions",
+        "steps", "expected", "author", "actual", "conclusion",
+        "executor", "environment", "remarks", "screenshots",
+    ]
+}
+
+pub fn fat_group_fill_hex(depth: i64) -> str {
+    if (depth <= 1) {
+        "FFD966"
+    } else if (depth == 2) {
+        "A9D18E"
+    } else if (depth == 3) {
+        "F4B183"
+    } else {
+        "BFBFBF"
+    }
+}
+
+pub fn fat_conclusion_fill_hex(conclusion: str, status: str) -> str {
+    let key = if (conclusion.len() > 0) { conclusion.clone() } else { status.clone() }
+    if (key == "Pass" || key == "通过") {
+        "E2F0D9"
+    } else if (key == "Fail" || key == "失败") {
+        "FCE4D6"
+    } else if (key == "NotRun" || key == "未执行") {
+        "EDEDED"
+    } else if (key == "未验证" || key == "受阻") {
+        "FFF2CC"
+    } else if (status == "Pass" || status == "通过") {
+        "E2F0D9"
+    } else if (status == "Fail" || status == "失败") {
+        "FCE4D6"
+    } else if (status == "NotRun" || status == "未执行") {
+        "EDEDED"
+    } else if (status == "未验证" || status == "受阻") {
+        "FFF2CC"
+    } else {
+        "EDEDED"
+    }
+}
+
+pub fn fat_row_height_for_lines(lines: i64, is_title: bool) -> i64 {
+    if (is_title) {
+        return 28
+    }
+    let eff = if (lines < 1) { 1 } else { lines }
+    let raw = eff * 16 + 8
+    if (raw < 48) {
+        48
+    } else if (raw > 409) {
+        409
+    } else {
+        raw
+    }
+}
+
+pub fn fat_estimate_display_lines(text: str, col_width: i64) -> i64 {
+    let width = if (col_width < 4) { 4 } else { col_width }
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    if (n == 0) {
+        return 1
+    }
+    let lines: i64 = 1
+    let cur: i64 = 0
+    let i: u64 = 0
+    while (i < n) {
+        let b = bytes[i]
+        if (b == 10) {
+            lines += 1
+            cur = 0
+            i += 1
+            continue
+        }
+        if (b == 13) {
+            i += 1
+            continue
+        }
+        let step = fat_utf8_char_len(b)
+        let char_w: i64 = if (step >= 3) { 2 } else { 1 }
+        if (cur + char_w > width) {
+            lines += 1
+            cur = char_w
+        } else {
+            cur += char_w
+        }
+        if (i + step <= n) {
+            i += step
+        } else {
+            i = n
+        }
+    }
+    lines
+}
+
+pub fn fat_validate_sheet_names(sheet_names: Vec<str>, active_title: str) -> (bool, str) {
+    let ok = sheet_names.len() == 2 &&
+        sheet_names[0] == "概览" &&
+        sheet_names[1] == "功能测试用例" &&
+        active_title == "概览"
+    if (!ok) {
+        let actual = fat_join_vec(sheet_names, "、")
+        return (false, "测试用例工作簿必须仅包含「概览」、「功能测试用例」，实际为：${actual}")
+    }
+    (true, "")
+}
+
+pub fn fat_validate_column_count(col_count: i64) -> (bool, str) {
+    if (col_count != 14) {
+        return (false, "测试用例工作簿主表 14 列结构不匹配")
+    }
+    (true, "")
+}
+
+pub fn fat_validate_group_header_name(name: str, pending_label: str) -> (bool, str) {
+    let trimmed = name.trim()
+    if (trimmed == "未分组" || (pending_label.len() > 0 && trimmed == pending_label)) {
+        return (false, "正式 Excel 质量门禁失败：分组行包含非法占位分组「${trimmed}」")
+    }
+    (true, "")
+}
+
+pub fn fat_has_placeholder_quality(step_cell: str, expected_cell: str) -> bool {
+    if (expected_cell.trim().len() == 0) {
+        return true
+    }
+    let sl = fat_to_lower_ascii(step_cell)
+    let el = fat_to_lower_ascii(expected_cell)
+    fat_contains_sub(sl.clone(), "tbd") || fat_contains_sub(el.clone(), "tbd") ||
+        fat_contains_sub(sl.clone(), "todo") || fat_contains_sub(el.clone(), "todo") ||
+        fat_contains_sub(sl.clone(), "待确认") || fat_contains_sub(el.clone(), "待确认") ||
+        fat_contains_sub(sl.clone(), "待补充") || fat_contains_sub(el.clone(), "待补充") ||
+        fat_contains_sub(sl, "待定") || fat_contains_sub(el, "待定")
+}
+
+pub fn fat_is_raw_automation_step(line: str) -> bool {
+    let l = fat_to_lower_ascii(line.trim())
+    if (l.len() == 0) {
+        return false
+    }
+    fat_contains_sub(l.clone(), "click(") ||
+        fat_contains_sub(l.clone(), "fill(") ||
+        fat_contains_sub(l.clone(), "goto(") ||
+        fat_contains_sub(l.clone(), "locator(") ||
+        fat_contains_sub(l.clone(), "page.") ||
+        fat_contains_sub(l.clone(), "driver.") ||
+        fat_contains_sub(l.clone(), "xpath=") ||
+        fat_contains_sub(l.clone(), "css=") ||
+        l.starts_with("await ")
+}
+
+pub fn fat_assert_step_and_expected_quality(row_id: str, step_cell: str, expected_cell: str) -> (bool, str) {
+    if (fat_has_placeholder_quality(step_cell.clone(), expected_cell)) {
+        return (false, "正式 Excel 质量门禁失败：用例 ${row_id} 存在「待确认/TBD/TODO」步骤或缺失预期")
+    }
+    let bytes = std.bytes.of_str(step_cell)
+    let start: u64 = 0
+    let i: u64 = 0
+    while (i <= bytes.len()) {
+        let is_end = (i == bytes.len())
+        if (is_end || bytes[i] == 10 || bytes[i] == 13) {
+            if (i > start) {
+                let line = step_cell[start..i].clone()
+                if (fat_is_raw_automation_step(line.clone())) {
+                    return (false, "正式 Excel 质量门禁失败：用例 ${row_id} 包含裸自动化指令（${line}）")
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    (true, "")
+}
+
+pub fn fat_assert_conclusion_evidence_gate(
+    row_id: str,
+    conclusion: str,
+    execution: str,
+    assertions_total: i64,
+    assertions_passed: i64,
+) -> (bool, str) {
+    if (conclusion != "通过") {
+        return (true, "")
+    }
+    if (execution != "passed" || assertions_total <= 0 || assertions_passed < assertions_total) {
+        return (false, "正式 Excel 质量门禁失败：用例 ${row_id} 未执行或缺少独立断言证据，严禁标为「通过」")
+    }
+    (true, "")
+}
+
+fn fat_extract_after_prefix(text: str, prefix: str) -> str {
+    let pb = std.bytes.of_str(prefix)
+    let pn = pb.len()
+    let tb = std.bytes.of_str(text)
+    let tn = tb.len()
+    if (pn == 0 || tn < pn) {
+        return ""
+    }
+    let max_start = tn - pn
+    let i: u64 = 0
+    while (i <= max_start) {
+        let hit = true
+        let j: u64 = 0
+        while (j < pn) {
+            if (tb[i + j] != pb[j]) {
+                hit = false
+                break
+            }
+            j += 1
+        }
+        if (hit) {
+            let start = i + pn
+            let end = start
+            while (end < tn && tb[end] != 10 && tb[end] != 13) {
+                end += 1
+            }
+            return text[start..end].trim()
+        }
+        i += 1
+    }
+    ""
+}
+
+pub fn fat_parse_identity_comment(comment_text: str) -> (str, str) {
+    let orig = fat_extract_after_prefix(comment_text.clone(), "原始用例标识：")
+    let hash = fat_extract_after_prefix(comment_text, "定义哈希：")
+    (orig, hash)
+}
+
+pub fn fat_format_identity_comment(original_id: str, definition_hash: str) -> str {
+    "原始用例标识：${original_id}\n定义哈希：${definition_hash}"
+}
+
+pub fn fat_validate_songti_font(font_name: str) -> bool {
+    font_name == "宋体"
+}
+
+pub fn fat_validate_saved_row_quality(row: fat_WorkbookRowCheck) -> (bool, str) {
+    if (row.actual_conclusion != row.expected_conclusion || row.actual_author != row.expected_author) {
+        return (false, "保存后的用例身份或执行结论不匹配，未交付文件")
+    }
+    if (fat_contains_sub(row.name_cell.clone(), "未分组") || row.trace_cell == "未分组") {
+        return (false, "正式 Excel 质量门禁失败：用例 ${row.id} 存在「未分组」归属")
+    }
+    let (step_ok, step_err) = fat_assert_step_and_expected_quality(row.id.clone(), row.step_cell.clone(), row.expected_cell.clone())
+    if (!step_ok) {
+        return (false, step_err)
+    }
+    let (ev_ok, ev_err) = fat_assert_conclusion_evidence_gate(
+        row.id.clone(),
+        row.actual_conclusion.clone(),
+        row.execution.clone(),
+        row.assertions_total,
+        row.assertions_passed,
+    )
+    if (!ev_ok) {
+        return (false, ev_err)
+    }
+    if (row.original_id.len() > 0 || row.definition_hash.len() > 0) {
+        let (parsed_id, parsed_hash) = fat_parse_identity_comment(row.comment_text.clone())
+        if (parsed_id != row.original_id || parsed_hash != row.definition_hash) {
+            return (false, "保存后的原始用例批注标识不匹配，未交付文件")
+        }
+    }
+    if (row.font_name.len() > 0 && !fat_validate_songti_font(row.font_name.clone())) {
+        return (false, "保存后的工作簿字体不符合宋体规则，未交付文件")
+    }
+    (true, "")
+}
+
+pub fn fat_validate_workbook_metadata(req: fat_TasksWorkbookReq) -> (bool, Vec<str>) {
+    let errors: Vec<str> = []
+    let (sn_ok, sn_err) = fat_validate_sheet_names(req.sheet_names.clone(), req.active_title.clone())
+    if (!sn_ok) {
+        errors.push(sn_err)
+    }
+    let (col_ok, col_err) = fat_validate_column_count(req.col_count)
+    if (!col_ok) {
+        errors.push(col_err)
+    }
+    let g: u64 = 0
+    while (g < req.group_names.len()) {
+        let (gk_ok, gk_err) = fat_validate_group_header_name(req.group_names[g].clone(), req.pending_label.clone())
+        if (!gk_ok) {
+            errors.push(gk_err)
+        }
+        g += 1
+    }
+    let r: u64 = 0
+    while (r < req.rows.len()) {
+        let (rk_ok, rk_err) = fat_validate_saved_row_quality(req.rows[r].clone())
+        if (!rk_ok) {
+            errors.push(rk_err)
+        }
+        r += 1
+    }
+    (errors.len() == 0, errors)
+}
+
+// --- HTTP Route Handlers (matching runtime_paths_win32_lock.blood) ---
+
+pub fn route_failure_archive_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<fat_FailureArchiveReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let op = req.op.trim()
+    let res = fat_FailureArchiveRes { op: op.clone() }
+    if (op == "safe_segment") {
+        res.value = fat_safe_segment(req.value.clone(), req.fallback.clone())
+        res.matched = true
+    } else if (op == "is_skip_basename") {
+        res.matched = fat_is_skip_basename(req.path.clone())
+    } else if (op == "is_text_extension") {
+        res.matched = fat_is_text_extension(req.path.clone())
+    } else if (op == "is_screenshot_path") {
+        res.matched = fat_is_screenshot_path(req.path.clone())
+    } else if (op == "is_safe_evidence_rel") {
+        res.matched = fat_is_safe_evidence_rel(req.path.clone())
+    } else if (op == "is_failure_status") {
+        res.matched = fat_is_failure_status(req.status.clone())
+    } else if (op == "has_error_pack_state") {
+        res.matched = fat_has_error_pack_state(req.pack_exists, req.status.clone(), req.evidence_count)
+    } else if (op == "should_archive_external") {
+        res.allowed = fat_should_archive_external(
+            req.error_dir.clone(),
+            req.family.clone(),
+            req.trigger.clone(),
+            req.status.clone(),
+        )
+        res.matched = res.allowed
+    } else if (op == "is_secret_env_key") {
+        res.matched = fat_is_secret_env_key(req.key.clone())
+    } else if (op == "order_secrets") {
+        res.items = fat_order_secrets(req.secrets.clone())
+        res.matched = true
+    } else if (op == "sanitize_text") {
+        res.value = fat_sanitize_text(req.text.clone(), req.secrets.clone())
+        res.matched = true
+    } else if (op == "extract_assertion_path") {
+        let p = fat_extract_assertion_path(req.assertion_name.clone())
+        res.value = p.clone()
+        res.matched = p.len() > 0
+    } else if (op == "external_error_reason") {
+        res.value = fat_external_error_reason(req.category.clone())
+        res.matched = true
+    } else if (op == "extract_day_prefix") {
+        res.value = fat_extract_day_prefix(req.recorded_at.clone(), req.fallback_day.clone())
+        res.matched = true
+    } else if (op == "error_pack_path") {
+        res.value = fat_format_error_pack_path(req.local_root.clone(), req.run_id.clone())
+        res.matched = true
+    } else if (op == "external_error_dir") {
+        res.value = fat_format_external_error_dir(
+            req.error_dir.clone(),
+            req.recorded_at.clone(),
+            req.fallback_day.clone(),
+            req.project_id.clone(),
+            req.run_id.clone(),
+        )
+        res.matched = true
+    } else if (op == "format_errors_markdown") {
+        res.value = fat_format_errors_markdown(
+            req.run_id.clone(),
+            req.status.clone(),
+            req.errors.clone(),
+            req.screenshots.clone(),
+        )
+        res.matched = true
+    } else if (op == "build_manifest_json") {
+        res.value = fat_build_manifest_json(
+            req.run_id.clone(),
+            req.project_id.clone(),
+            req.status.clone(),
+            req.created_at.clone(),
+            req.files.clone(),
+        )
+        res.matched = true
+    } else {
+        let err_res = fat_FailureArchiveRes {
+            ok: false,
+            op: op.clone(),
+            code: "UNKNOWN_OP",
+            error: "unknown_op:${op}",
+        }
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", std.json.encode(err_res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+pub fn route_tasks_workbook_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<fat_TasksWorkbookReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let op = req.op.trim()
+    let res = fat_TasksWorkbookRes { op: op.clone() }
+    if (op == "status_label") {
+        res.value = fat_status_label(req.status.clone())
+        res.valid = true
+    } else if (op == "crud_label") {
+        res.value = fat_crud_label(req.value.clone())
+        res.valid = true
+    } else if (op == "html_escape") {
+        res.value = fat_html_escape(req.value.clone())
+        res.valid = true
+    } else if (op == "md_text") {
+        res.value = fat_md_text(req.value.clone(), req.limit)
+        res.valid = true
+    } else if (op == "local_time") {
+        res.value = fat_format_local_time_prefix(req.value.clone())
+        res.valid = true
+    } else if (op == "format_rounds") {
+        res.value = fat_format_rounds(req.kind.clone(), req.cycle_id.clone(), req.rounds.clone())
+        res.valid = true
+    } else if (op == "format_pass_rate") {
+        res.value = fat_format_pass_rate(req.passed, req.failed)
+        res.valid = true
+    } else if (op == "format_issue_line") {
+        let iss_blocked = req.status == "Blocked" || req.blocker_reason.len() > 0
+        res.value = fat_format_issue_line(req.row_id.clone(), req.status.clone(), iss_blocked, req.value.clone())
+        res.valid = true
+    } else if (op == "render_task_markdown") {
+        res.value = fat_render_task_markdown(req)
+        res.valid = true
+    } else if (op == "workbook_meta") {
+        res.value = fat_workbook_template_id()
+        res.items = fat_workbook_headers()
+        res.number = 14
+        res.valid = true
+    } else if (op == "group_fill_hex") {
+        res.value = fat_group_fill_hex(req.depth)
+        res.valid = true
+    } else if (op == "conclusion_fill_hex") {
+        res.value = fat_conclusion_fill_hex(req.conclusion.clone(), req.status.clone())
+        res.valid = true
+    } else if (op == "row_height") {
+        res.number = fat_row_height_for_lines(req.lines, req.is_title)
+        res.valid = true
+    } else if (op == "estimate_display_lines") {
+        res.number = fat_estimate_display_lines(req.value.clone(), req.col_width)
+        res.valid = true
+    } else if (op == "validate_sheet_names") {
+        let (ok, err) = fat_validate_sheet_names(req.sheet_names.clone(), req.active_title.clone())
+        res.valid = ok
+        if (!ok) {
+            res.error = err
+            res.code = "INVALID_SHEETS"
+        }
+    } else if (op == "validate_column_count") {
+        let (ok, err) = fat_validate_column_count(req.col_count)
+        res.valid = ok
+        if (!ok) {
+            res.error = err
+            res.code = "INVALID_COLUMNS"
+        }
+    } else if (op == "validate_group_header") {
+        let (ok, err) = fat_validate_group_header_name(req.value.clone(), req.pending_label.clone())
+        res.valid = ok
+        if (!ok) {
+            res.error = err
+            res.code = "INVALID_GROUP"
+        }
+    } else if (op == "has_placeholder_quality") {
+        res.valid = !fat_has_placeholder_quality(req.step_cell.clone(), req.expected_cell.clone())
+    } else if (op == "is_raw_automation_step") {
+        res.valid = !fat_is_raw_automation_step(req.value.clone())
+    } else if (op == "assert_step_quality") {
+        let (ok, err) = fat_assert_step_and_expected_quality(req.row_id.clone(), req.step_cell.clone(), req.expected_cell.clone())
+        res.valid = ok
+        if (!ok) {
+            res.error = err
+            res.code = "STEP_QUALITY_FAIL"
+        }
+    } else if (op == "assert_conclusion_evidence") {
+        let (ok, err) = fat_assert_conclusion_evidence_gate(
+            req.row_id.clone(),
+            req.conclusion.clone(),
+            req.execution.clone(),
+            req.assertions_total,
+            req.assertions_passed,
+        )
+        res.valid = ok
+        if (!ok) {
+            res.error = err
+            res.code = "EVIDENCE_GATE_FAIL"
+        }
+    } else if (op == "parse_identity_comment") {
+        let (orig, hash) = fat_parse_identity_comment(req.comment_text.clone())
+        res.value = orig.clone()
+        res.secondary = hash.clone()
+        res.valid = orig.len() > 0 && hash.len() > 0
+    } else if (op == "format_identity_comment") {
+        res.value = fat_format_identity_comment(req.original_id.clone(), req.definition_hash.clone())
+        res.valid = true
+    } else if (op == "validate_songti_font") {
+        res.valid = fat_validate_songti_font(req.font_name.clone())
+    } else if (op == "validate_workbook") {
+        let (ok, errs) = fat_validate_workbook_metadata(req)
+        res.valid = ok
+        res.items = errs
+        if (!ok) {
+            res.code = "WORKBOOK_GATE_FAIL"
+            res.error = fat_join_vec(res.items.clone(), "；")
+        }
+    } else {
+        let err_res = fat_TasksWorkbookRes {
+            ok: false,
+            op: op.clone(),
+            code: "UNKNOWN_OP",
+            error: "unknown_op:${op}",
+        }
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", std.json.encode(err_res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+// --- Unit Tests ---
+
+test "autoskill_server.r84 failure_archive_tasks_protocol pure helpers" {
+    // failure-archive.mts
+    assert(fat_safe_segment("__run:/123?__", "run") == "run_123")
+    assert(fat_safe_segment("///", "fallback") == "fallback")
+    assert(fat_is_skip_basename("evidence/Credentials.JSON"))
+    assert(!fat_is_skip_basename("evidence/report.json"))
+    assert(fat_is_text_extension("trace.jsonl"))
+    assert(!fat_is_text_extension("shot.png"))
+    assert(fat_is_screenshot_path("shots/step1.JPEG"))
+    assert(fat_is_safe_evidence_rel("shots/step1.png"))
+    assert(!fat_is_safe_evidence_rel("../secret.txt"))
+    assert(!fat_is_safe_evidence_rel("dir/auth.json"))
+    assert(fat_is_failure_status("Blocked"))
+    assert(!fat_is_failure_status("Pass"))
+    assert(fat_has_error_pack_state(false, "failed", 0))
+    assert(fat_has_error_pack_state(false, "passed", 2))
+    assert(!fat_has_error_pack_state(false, "passed", 0))
+    assert(fat_should_archive_external("C:/err", "replay", "manual", "fail"))
+    assert(!fat_should_archive_external("C:/err", "replay", "login", "fail"))
+    assert(!fat_should_archive_external("", "replay", "manual", "fail"))
+    assert(fat_is_secret_env_key("API_TOKEN"))
+    assert(!fat_is_secret_env_key("APP_REGION"))
+    let secs: Vec<str> = ["ab", "secret123", "secret12345"]
+    let ordered = fat_order_secrets(secs)
+    assert(ordered.len() == 2)
+    assert(ordered[0] == "secret12345")
+    let sanitized = fat_sanitize_text("Authorization: Bearer tok_abc password=secret12345", secs)
+    assert(fat_contains_sub(sanitized.clone(), "Bearer ***"))
+    assert(!fat_contains_sub(sanitized, "secret12345"))
+    assert(fat_extract_assertion_path("字段 /data/items/0/id") == "/data/items/0/id")
+    assert(fat_extract_assertion_path("状态码 200") == "")
+    assert(fat_external_error_reason("assertion_failed") == "业务断言未通过")
+    assert(fat_extract_day_prefix("2026-12-27T14:00:00Z", "2026-01-01") == "2026-12-27")
+    assert(fat_format_error_pack_path("C:\\data", "run:1") == "C:\\data/error-packs/run_1.zip")
+    let ext_dir = fat_format_external_error_dir("C:/err", "2026-12-27T10:00:00Z", "2026-01-01", "proj/1", "run/2")
+    assert(ext_dir == "C:/err/2026-12-27/proj_1/run_2")
+    let mf: Vec<fat_ManifestFile> = [fat_ManifestFile { path: "run.json", size: 12, sha256: "abc" }]
+    let mjson = fat_build_manifest_json("r1", "p1", "fail", "2026-12-27T00:00:00Z", mf)
+    assert(fat_contains_sub(mjson, "\"schema_version\":1"))
+
+    // task-markdown.mts
+    assert(fat_status_label("NotRun") == "未执行")
+    assert(fat_status_label("Blocked") == "受阻")
+    assert(fat_crud_label("delete") == "删除")
+    assert(fat_html_escape("<a>&b") == "&lt;a&gt;&amp;b")
+    assert(fat_md_text("", 10) == "未记录")
+    assert(fat_md_text("a *b* [c]", 20) == "a \\*b\\* \\[c\\]")
+    assert(fat_format_local_time_prefix("2026-12-27T08:30:45Z") == "2026-12-27 08:30:45")
+    assert(fat_format_local_time_prefix("n/a") == "n/a")
+    let rlist: Vec<str> = ["R2", "R1", "R2"]
+    assert(fat_format_rounds("replay", "C1", rlist) == "周期 C1；验证轮次 R1、R2")
+    assert(fat_format_rounds("recording", "C1", rlist) == "录制定义，尚未回放")
+    assert(fat_format_coverage_pct(false, 50) == "未采集")
+    assert(fat_format_coverage_pct(true, 85) == "85%")
+    assert(fat_format_pass_rate(0, 0) == "未知")
+    assert(fat_format_pass_rate(2, 1) == "66.7%")
+    let (nnr, _, _, br, ur) = fat_compute_row_breakdown(5, 3, 1, 2, 10)
+    assert(br == 2 && ur == 3 && nnr == 0)
+    assert(fat_format_issue_line("TC-001", "Fail", false, "{\"raw\":1}") == "- TC-001：失败；原因明细见 Excel")
+
+    // task-workbook.mts
+    assert(fat_workbook_template_id() == "test-cases-14-column-v1")
+    assert(fat_workbook_headers().len() == 14)
+    assert(fat_group_fill_hex(1) == "FFD966")
+    assert(fat_group_fill_hex(5) == "BFBFBF")
+    assert(fat_conclusion_fill_hex("通过", "") == "E2F0D9")
+    assert(fat_conclusion_fill_hex("受阻", "") == "FFF2CC")
+    assert(fat_row_height_for_lines(1, true) == 28)
+    assert(fat_row_height_for_lines(1, false) == 48)
+    assert(fat_row_height_for_lines(100, false) == 409)
+    assert(fat_estimate_display_lines("a\nb\nc", 20) == 3)
+    let ok_sheets: Vec<str> = ["概览", "功能测试用例"]
+    let (s_ok, _) = fat_validate_sheet_names(ok_sheets, "概览")
+    assert(s_ok)
+    let (c_ok, _) = fat_validate_column_count(14)
+    assert(c_ok)
+    let (g_bad, _) = fat_validate_group_header_name("未分组", "待补充功能")
+    assert(!g_bad)
+    assert(fat_has_placeholder_quality("1. 点击 TBD 按钮", "成功"))
+    assert(!fat_has_placeholder_quality("1. 点击保存按钮", "提示保存成功"))
+    assert(fat_is_raw_automation_step("await page.click('#ok')"))
+    assert(!fat_is_raw_automation_step("1. 点击确定按钮"))
+    let (ev_bad, _) = fat_assert_conclusion_evidence_gate("TC-001", "通过", "passed", 0, 0)
+    assert(!ev_bad)
+    let (ev_ok, _) = fat_assert_conclusion_evidence_gate("TC-001", "通过", "passed", 2, 2)
+    assert(ev_ok)
+    let comment = fat_format_identity_comment("orig-1", "deadbeef")
+    let (oid, dhash) = fat_parse_identity_comment(comment)
+    assert(oid == "orig-1" && dhash == "deadbeef")
+    assert(fat_validate_songti_font("宋体"))
+    assert(!fat_validate_songti_font("Arial"))
+}

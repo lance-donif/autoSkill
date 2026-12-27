@@ -1,0 +1,1633 @@
+namespace autoskill_server
+
+// R84: Pure deterministic protocol/validation/normalization/redaction/statistics/aggregation logic migrated from:
+// - skills/autoskill/app/autoskill/telemetry.mts
+// - skills/autoskill/app/autoskill/runtime-log.mts (pure redaction & scrubbing rules)
+// Zero fs/SQLite/http/locking/async I/O (Windows-native compatible).
+
+const TP_SCHEMA_ID: str = "autoskill.tool_telemetry.v1"
+const TP_SCHEMA_V: i64 = 1
+const TP_TOKEN_ESTIMATOR: str = "utf8_class_v1"
+const TP_DEFAULT_MAX_SEGMENT_BYTES: i64 = 67108864
+const TP_MIN_SEGMENT_BYTES: i64 = 128
+const TP_MAX_FAILURE_REASON_CHARS: i64 = 300
+const TP_MAX_TOOL_CHARS: i64 = 80
+const TP_MAX_OP_CHARS: i64 = 160
+const TP_MAX_STEM_CHARS: i64 = 96
+const TP_MAX_RETRY_SCOPES: i64 = 128
+const TP_MAX_RETRY_KEYS: i64 = 512
+const TP_MAX_TRACKED_PATHS: i64 = 64
+const TP_MAX_TRACKED_SESSIONS: i64 = 128
+const TP_WILSON_Z_95: f64 = 1.959963984540054
+const TP_MAD_NORMAL_SCALE: f64 = 1.4826
+
+@derive(std.Json)
+pub struct TpEvalReq {
+    pub op: str = ""
+    pub value: str = ""
+    pub input_text: str = ""
+    pub output_text: str = ""
+    pub json: str = ""
+    pub jsonl: str = ""
+    pub base_name: str = ""
+    pub candidate_name: str = ""
+    pub part_index: i64 = 0
+    pub max_segment_bytes: i64 = 67108864
+    pub max_chars: i64 = 300
+    pub default_seq: i64 = 1
+    pub error_code: str = ""
+    pub failure_reason: str = ""
+    pub values: Vec<f64> = []
+    pub q: f64 = 0.5
+    pub df: i64 = 1
+    pub successes: i64 = 0
+    pub total: i64 = 0
+    pub z: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct TpTokenPair {
+    pub input_bytes: i64 = 0
+    pub output_bytes: i64 = 0
+    pub est_input_tokens: i64 = 0
+    pub est_output_tokens: i64 = 0
+    pub token_estimator: str = "utf8_class_v1"
+}
+
+@derive(std.Json)
+pub struct TpWilsonInterval {
+    pub lower: f64 = 0.0
+    pub upper: f64 = 1.0
+    pub observed: f64 = 0.0
+    pub z: f64 = 1.959963984540054
+}
+
+@derive(std.Json)
+pub struct TpThresholdBound {
+    pub upper: f64 = 0.0
+    pub basis: str = "insufficient_baseline"
+    pub sample_count: i64 = 0
+    pub has_stats: bool = false
+    pub median: f64 = 0.0
+    pub mad_sigma: f64 = 0.0
+    pub t_critical_95: f64 = 0.0
+    pub observed_max: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct TpTelemetryEvent {
+    pub schema: str = "autoskill.tool_telemetry.v1"
+    pub schema_v: i64 = 1
+    pub seq: i64 = 1
+    pub ts: str = ""
+    pub started_at: str = ""
+    pub call_id: str = ""
+    pub parent_call_id: str = ""
+    pub hop: str = "cli"
+    pub run_id: str = ""
+    pub session_id: str = ""
+    pub agent_id: str = ""
+    pub project_id: str = ""
+    pub phase: str = ""
+    pub round: i64 = 0
+    pub tool: str = "unknown"
+    pub operation: str = "default"
+    pub action: str = "default"
+    pub request_id: str = ""
+    pub target_key: str = ""
+    pub duration_ms: f64 = 0.0
+    pub input_bytes: i64 = 0
+    pub raw_output_bytes: i64 = 0
+    pub output_bytes: i64 = 0
+    pub est_input_tokens: i64 = 0
+    pub est_output_tokens: i64 = 0
+    pub est_raw_output_tokens: i64 = 0
+    pub token_estimator: str = "utf8_class_v1"
+    pub cum_est_tokens: i64 = 0
+    pub peak_context_est_tokens: i64 = 0
+    pub has_host_tokens: bool = false
+    pub host_tokens: i64 = 0
+    pub ok: bool = true
+    pub has_exit_code: bool = false
+    pub exit_code: i64 = 0
+    pub error_code: str = ""
+    pub failure_reason: str = ""
+    pub retry_of: str = ""
+    pub retry_of_seq: i64 = 0
+    pub retry_count: i64 = 0
+    pub truncated: bool = false
+}
+
+@derive(std.Json)
+pub struct TpRetryEntry {
+    pub key: str = ""
+    pub first_call_id: str = ""
+    pub first_seq: i64 = 0
+    pub count: i64 = 0
+}
+
+@derive(std.Json)
+pub struct TpTelemetrySummary {
+    pub total_calls: i64 = 0
+    pub ok_calls: i64 = 0
+    pub failed_calls: i64 = 0
+    pub retried_calls: i64 = 0
+    pub first_try_calls: i64 = 0
+    pub first_try_success_calls: i64 = 0
+    pub tool_success_rate: f64 = 1.0
+    pub tool_accuracy_rate: f64 = 1.0
+    pub validation_error_count: i64 = 0
+    pub validation_error_rate: f64 = 0.0
+    pub stale_ref_count: i64 = 0
+    pub stale_ref_rate: f64 = 0.0
+    pub retry_rate: f64 = 0.0
+    pub total_input_bytes: i64 = 0
+    pub total_raw_output_bytes: i64 = 0
+    pub total_output_bytes: i64 = 0
+    pub total_est_input_tokens: i64 = 0
+    pub total_est_output_tokens: i64 = 0
+    pub total_est_raw_output_tokens: i64 = 0
+    pub total_est_tokens: i64 = 0
+    pub compression_ratio: f64 = 1.0
+    pub peak_context_est_tokens: i64 = 0
+    pub peak_source: str = "cumulative_est"
+    pub total_duration_ms: f64 = 0.0
+    pub tool_duration_p50_ms: f64 = 0.0
+    pub tool_duration_p95_ms: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct TpEvalRes {
+    pub ok: bool = true
+    pub op: str = ""
+    pub code: str = "OK"
+    pub error: str = ""
+    pub valid: bool = false
+    pub result_bool: bool = false
+    pub result_i64: i64 = 0
+    pub result_f64: f64 = 0.0
+    pub result_str: str = ""
+    pub result_json: str = ""
+    pub is_validation_error: bool = false
+    pub is_stale_ref: bool = false
+    pub skipped_lines: i64 = 0
+    pub items: Vec<str> = []
+    pub token_pair: TpTokenPair = TpTokenPair {}
+    pub wilson: TpWilsonInterval = TpWilsonInterval {}
+    pub bound: TpThresholdBound = TpThresholdBound {}
+    pub summary: TpTelemetrySummary = TpTelemetrySummary {}
+    pub backend: str = "blood"
+}
+
+// ---------- Low-level ASCII / UTF-8 / string helpers ----------
+
+fn tp_is_ascii_upper(b: u8) -> bool {
+    b >= 65 && b <= 90
+}
+
+fn tp_is_ascii_lower(b: u8) -> bool {
+    b >= 97 && b <= 122
+}
+
+fn tp_is_ascii_alpha(b: u8) -> bool {
+    tp_is_ascii_upper(b) || tp_is_ascii_lower(b)
+}
+
+fn tp_is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn tp_is_ascii_alnum(b: u8) -> bool {
+    tp_is_ascii_alpha(b) || tp_is_ascii_digit(b)
+}
+
+fn tp_is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn tp_is_token_char(b: u8) -> bool {
+    tp_is_ascii_alnum(b) || b == 46 || b == 95 || b == 126 || b == 43 || b == 47 || b == 61 || b == 45
+}
+
+fn tp_is_stem_char(b: u8) -> bool {
+    tp_is_ascii_alnum(b) || b == 46 || b == 95 || b == 45
+}
+
+fn tp_is_stem_edge(b: u8) -> bool {
+    b == 46 || b == 95 || b == 45
+}
+
+fn tp_to_lower_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (tp_is_ascii_upper(b)) {
+            out.push(b + 32)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn tp_contains_str(s: str, needle: str) -> bool {
+    if (needle.len() == 0) { return true }
+    let sb = std.bytes.of_str(s)
+    let nb = std.bytes.of_str(needle)
+    if (nb.len() > sb.len()) { return false }
+    let i: u64 = 0
+    while (i + nb.len() <= sb.len()) {
+        let ok = true
+        let j: u64 = 0
+        while (j < nb.len()) {
+            if (sb[i + j] != nb[j]) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if (ok) { return true }
+        i += 1
+    }
+    false
+}
+
+fn tp_split_lines(s: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (bytes[i] == 10) {
+            let end = if (i > start && bytes[i - 1] == 13) { i - 1 } else { i }
+            out.push(s[start..end].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if (start < bytes.len()) {
+        let end = bytes.len()
+        let trim_end = if (end > start && bytes[end - 1] == 13) { end - 1 } else { end }
+        out.push(s[start..trim_end].clone())
+    }
+    out
+}
+
+fn tp_truncate_chars(s: str, max_chars: i64) -> str {
+    if (max_chars <= 0) { return s.clone() }
+    let bytes = std.bytes.of_str(s)
+    let limit = max_chars.to_u64()
+    let chars: u64 = 0
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if ((bytes[i] & 192) != 128) {
+            if (chars >= limit) {
+                let prefix = s[0..i].clone()
+                return "${prefix}..."
+            }
+            chars += 1
+        }
+        i += 1
+    }
+    s.clone()
+}
+
+fn tp_slice_max_chars(s: str, max_chars: i64) -> str {
+    if (max_chars <= 0) { return "" }
+    let bytes = std.bytes.of_str(s)
+    let limit = max_chars.to_u64()
+    let chars: u64 = 0
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if ((bytes[i] & 192) != 128) {
+            if (chars >= limit) {
+                return s[0..i].clone()
+            }
+            chars += 1
+        }
+        i += 1
+    }
+    s.clone()
+}
+
+fn tp_parse_i64_raw(raw: str) -> (bool, i64) {
+    let s = raw.trim()
+    let bytes = std.bytes.of_str(s)
+    if (bytes.len() == 0) { return (false, 0) }
+    let neg = false
+    let i: u64 = 0
+    if (bytes[0] == 45) {
+        neg = true
+        i = 1
+    } else if (bytes[0] == 43) {
+        i = 1
+    }
+    if (i >= bytes.len()) { return (false, 0) }
+    let acc: i64 = 0
+    let digits: i64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b == 46) { break }
+        if (!tp_is_ascii_digit(b)) { return (false, 0) }
+        if (digits < 15) {
+            acc = acc * 10 + (b - 48).to_i64()
+        }
+        digits += 1
+        i += 1
+    }
+    if (digits == 0) { return (false, 0) }
+    if (neg) { (true, 0 - acc) } else { (true, acc) }
+}
+
+fn tp_parse_f64_raw(raw: str) -> (bool, f64) {
+    let s = raw.trim()
+    let bytes = std.bytes.of_str(s)
+    if (bytes.len() == 0) { return (false, 0.0) }
+    let neg = false
+    let i: u64 = 0
+    if (bytes[0] == 45) {
+        neg = true
+        i = 1
+    } else if (bytes[0] == 43) {
+        i = 1
+    }
+    if (i >= bytes.len()) { return (false, 0.0) }
+    let int_part: f64 = 0.0
+    let seen_digit = false
+    while (i < bytes.len() && tp_is_ascii_digit(bytes[i])) {
+        int_part = int_part * 10.0 + (bytes[i] - 48).to_f64()
+        seen_digit = true
+        i += 1
+    }
+    let frac_part: f64 = 0.0
+    let frac_scale: f64 = 1.0
+    if (i < bytes.len() && bytes[i] == 46) {
+        i += 1
+        while (i < bytes.len() && tp_is_ascii_digit(bytes[i])) {
+            frac_scale = frac_scale * 10.0
+            frac_part = frac_part + (bytes[i] - 48).to_f64() / frac_scale
+            seen_digit = true
+            i += 1
+        }
+    }
+    if (!seen_digit) { return (false, 0.0) }
+    let val = int_part + frac_part
+    if (neg) { (true, 0.0 - val) } else { (true, val) }
+}
+
+fn tp_floor_i64(value: f64) -> i64 {
+    let t = value.to_i64()
+    if (t.to_f64() > value) { t - 1 } else { t }
+}
+
+fn tp_round_i64(value: f64) -> i64 {
+    if (value >= 0.0) {
+        (value + 0.5).to_i64()
+    } else {
+        (value - 0.5).to_i64()
+    }
+}
+
+fn tp_round_2(value: f64) -> f64 {
+    tp_round_i64(value * 100.0).to_f64() / 100.0
+}
+
+fn tp_abs_f64(value: f64) -> f64 {
+    if (value < 0.0) { 0.0 - value } else { value }
+}
+
+fn tp_sqrt_newton(x: f64) -> f64 {
+    if (x <= 0.0) { return 0.0 }
+    let g = if (x >= 1.0) { x } else { 1.0 }
+    let iter: i64 = 0
+    while (iter < 32) {
+        let next = 0.5 * (g + x / g)
+        if (tp_abs_f64(next - g) <= 0.000000000001 * g) {
+            return next
+        }
+        g = next
+        iter += 1
+    }
+    g
+}
+
+fn tp_clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if (v < lo) { return lo }
+    if (v > hi) { return hi }
+    v
+}
+
+// ---------- Redaction & scrubbing (matches runtime-log.mts + telemetry.mts) ----------
+
+pub fn tp_is_sensitive_key(key: str) -> bool {
+    let k = tp_to_lower_ascii(key.trim())
+    k == "password" || k == "passwd" || k == "passwords" || k == "secret" || k == "secrets"
+        || k == "token" || k == "access_token" || k == "refresh_token" || k == "authorization"
+        || k == "cookie" || k == "cookies" || k == "set-cookie" || k == "api_key"
+        || k == "apikey" || k == "x-api-key" || k == "x-auth-token" || k == "x-access-token"
+        || k == "session" || k == "sessionid" || k == "sid" || k == "credential"
+        || k == "credentials"
+}
+
+fn tp_push_str_bytes(mut out: Vec<u8>, s: str) {
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while (i < b.len()) {
+        out.push(b[i])
+        i += 1
+    }
+}
+
+fn tp_match_word_ci(bytes: Vec<u8>, pos: u64, word_lower: str) -> bool {
+    let wb = std.bytes.of_str(word_lower)
+    if (pos + wb.len() > bytes.len()) { return false }
+    let i: u64 = 0
+    while (i < wb.len()) {
+        let b = bytes[pos + i]
+        let lb = if (tp_is_ascii_upper(b)) { b + 32 } else { b }
+        if (lb != wb[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+fn tp_match_sensitive_name_at(bytes: Vec<u8>, pos: u64) -> u64 {
+    let names: Vec<str> = [
+        "x-access-token", "x-auth-token", "refresh_token", "access_token",
+        "authorization", "credentials", "set-cookie", "x-api-key",
+        "credential", "passwords", "sessionid", "password",
+        "secrets", "cookies", "session", "api_key",
+        "passwd", "secret", "cookie", "apikey", "token", "sid",
+    ]
+    let i: u64 = 0
+    while (i < names.len()) {
+        let name = names[i].clone()
+        let nlen = std.bytes.of_str(name).len()
+        if (tp_match_word_ci(bytes, pos, name)) {
+            let prev_ok = if (pos == 0) {
+                true
+            } else {
+                !tp_is_ascii_alnum(bytes[pos - 1]) && bytes[pos - 1] != 95
+            }
+            if (prev_ok) {
+                return nlen
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+pub fn tp_scrub_text(text: str, max_chars: i64) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        // Redact Bearer <token> or Basic <token>
+        let scheme_len: u64 = 0
+        let prev_ok = if (i == 0) { true } else { !tp_is_ascii_alnum(bytes[i - 1]) && bytes[i - 1] != 95 }
+        if (prev_ok && tp_match_word_ci(bytes, i, "bearer")) {
+            scheme_len = 6
+        } else if (prev_ok && tp_match_word_ci(bytes, i, "basic")) {
+            scheme_len = 5
+        }
+        if (scheme_len > 0 && i + scheme_len < bytes.len() && tp_is_ws(bytes[i + scheme_len])) {
+            let j = i + scheme_len
+            while (j < bytes.len() && tp_is_ws(bytes[j])) {
+                j += 1
+            }
+            if (j < bytes.len() && tp_is_token_char(bytes[j])) {
+                let k = i
+                while (k < j) {
+                    out.push(bytes[k])
+                    k += 1
+                }
+                tp_push_str_bytes(mut out, "[REDACTED]")
+                while (j < bytes.len() && tp_is_token_char(bytes[j])) {
+                    j += 1
+                }
+                i = j
+                continue
+            }
+        }
+
+        // Redact sensitive key=value or key: value pairs
+        let key_len = tp_match_sensitive_name_at(bytes, i)
+        if (key_len > 0) {
+            let after = i + key_len
+            let close_q: u8 = 0
+            if (after < bytes.len() && (bytes[after] == 34 || bytes[after] == 39)) {
+                close_q = bytes[after]
+                after += 1
+            }
+            while (after < bytes.len() && (bytes[after] == 32 || bytes[after] == 9)) {
+                after += 1
+            }
+            if (after < bytes.len() && (bytes[after] == 61 || bytes[after] == 58)) {
+                let sep = bytes[after]
+                after += 1
+                while (after < bytes.len() && (bytes[after] == 32 || bytes[after] == 9)) {
+                    after += 1
+                }
+                let val_q: u8 = 0
+                if (after < bytes.len() && (bytes[after] == 34 || bytes[after] == 39)) {
+                    val_q = bytes[after]
+                    after += 1
+                }
+                let k = i
+                while (k < after) {
+                    out.push(bytes[k])
+                    k += 1
+                }
+                tp_push_str_bytes(mut out, "[REDACTED]")
+                if (val_q != 0) {
+                    while (after < bytes.len() && bytes[after] != val_q) {
+                        if (bytes[after] == 92 && after + 1 < bytes.len()) {
+                            after += 2
+                        } else {
+                            after += 1
+                        }
+                    }
+                    if (after < bytes.len() && bytes[after] == val_q) {
+                        out.push(val_q)
+                        after += 1
+                    }
+                } else if (sep == 58 && tp_is_ascii_alpha(bytes[i])) {
+                    while (after < bytes.len() && bytes[after] != 10 && bytes[after] != 13 && bytes[after] != 44 && bytes[after] != 125 && bytes[after] != 59) {
+                        after += 1
+                    }
+                } else {
+                    while (after < bytes.len() && !tp_is_ws(bytes[after]) && bytes[after] != 38 && bytes[after] != 34 && bytes[after] != 39 && bytes[after] != 44 && bytes[after] != 125 && bytes[after] != 59) {
+                        after += 1
+                    }
+                }
+                i = after
+                continue
+            }
+        }
+
+        out.push(bytes[i])
+        i += 1
+    }
+    let scrubbed = std.text.from_utf8(out) ?? text.clone()
+    let trimmed = scrubbed.trim()
+    if (max_chars > 0) {
+        tp_truncate_chars(trimmed, max_chars)
+    } else {
+        trimmed
+    }
+}
+
+fn tp_redact_json_val(v: JsonVal) -> JsonVal {
+    match (v) {
+        .Str { v: s } => .Str { v: tp_scrub_text(s.clone(), 0) }
+        .Arr { items: arr } => {
+            let out: Vec<JsonVal> = []
+            let i: u64 = 0
+            while (i < arr.len()) {
+                out.push(tp_redact_json_val(clone_json_val(arr[i])))
+                i += 1
+            }
+            .Arr { items: out }
+        }
+        .Obj { entries: ents } => {
+            let out: Vec<JsonKv> = []
+            let i: u64 = 0
+            while (i < ents.len()) {
+                let k = ents[i].key.clone()
+                if (tp_is_sensitive_key(k.clone())) {
+                    out.push(JsonKv { key: k, val: .Str { v: "[REDACTED]" } })
+                } else {
+                    out.push(JsonKv { key: k, val: tp_redact_json_val(clone_json_val(ents[i].val)) })
+                }
+                i += 1
+            }
+            .Obj { entries: out }
+        }
+        _ => clone_json_val(v)
+    }
+}
+
+pub fn tp_redact_json(raw_json: str) -> (bool, str) {
+    let (ok, val) = parse_json_val(raw_json)
+    if (!ok) { return (false, "") }
+    (true, encode_json_val(tp_redact_json_val(val)))
+}
+
+// ---------- Segment naming & path stem sanitization ----------
+
+pub fn tp_sanitize_file_stem(raw: str) -> str {
+    let trimmed = raw.trim()
+    let bytes = std.bytes.of_str(trimmed)
+    let out: Vec<u8> = []
+    let prev_under = false
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (tp_is_stem_char(b)) {
+            out.push(b)
+            prev_under = false
+        } else if (!prev_under) {
+            out.push(95)
+            prev_under = true
+        }
+        i += 1
+    }
+    let start: u64 = 0
+    let end = out.len()
+    while (start < end && tp_is_stem_edge(out[start])) {
+        start += 1
+    }
+    while (end > start && tp_is_stem_edge(out[end - 1])) {
+        end -= 1
+    }
+    if (start >= end) { return "default" }
+    let sliced: Vec<u8> = []
+    let j = start
+    while (j < end && sliced.len() < TP_MAX_STEM_CHARS.to_u64()) {
+        sliced.push(out[j])
+        j += 1
+    }
+    let res = std.text.from_utf8(sliced) ?? "default"
+    if (res.len() == 0) { "default" } else { res }
+}
+
+fn tp_split_stem_ext(base_name: str) -> (str, str) {
+    let bytes = std.bytes.of_str(base_name)
+    let dot_idx = bytes.len()
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (bytes[i] == 46) {
+            dot_idx = i
+        }
+        i += 1
+    }
+    if (dot_idx == 0 || dot_idx >= bytes.len()) {
+        return (base_name.clone(), ".jsonl")
+    }
+    (base_name[0..dot_idx].clone(), base_name[dot_idx..bytes.len()].clone())
+}
+
+fn tp_pad_left_4(n: i64) -> str {
+    let s = std.text.show(n)
+    if (s.len() >= 4) { return s }
+    if (s.len() == 3) { return "0${s}" }
+    if (s.len() == 2) { return "00${s}" }
+    "000${s}"
+}
+
+pub fn tp_format_part_name(base_name: str, part_index: i64) -> str {
+    let clean = if (base_name.trim().len() == 0) { "default.jsonl" } else { base_name.trim() }
+    if (part_index <= 0) { return clean }
+    let (stem, ext) = tp_split_stem_ext(clean)
+    let padded = tp_pad_left_4(part_index)
+    "${stem}.part-${padded}${ext}"
+}
+
+pub fn tp_parse_part_index(base_name: str, candidate_name: str) -> i64 {
+    let clean = if (base_name.trim().len() == 0) { "default.jsonl" } else { base_name.trim() }
+    let (stem, ext) = tp_split_stem_ext(clean)
+    let prefix = "${stem}.part-"
+    if (!candidate_name.starts_with(prefix)) { return 0 }
+    let cb = std.bytes.of_str(candidate_name)
+    let pb = std.bytes.of_str(prefix)
+    let eb = std.bytes.of_str(ext)
+    if (cb.len() <= pb.len() + eb.len()) { return 0 }
+    let ext_start = cb.len() - eb.len()
+    let i: u64 = 0
+    while (i < eb.len()) {
+        if (cb[ext_start + i] != eb[i]) { return 0 }
+        i += 1
+    }
+    let digits = candidate_name[pb.len()..ext_start].clone()
+    let db = std.bytes.of_str(digits)
+    if (db.len() == 0) { return 0 }
+    let acc: i64 = 0
+    let j: u64 = 0
+    while (j < db.len()) {
+        if (!tp_is_ascii_digit(db[j])) { return 0 }
+        acc = acc * 10 + (db[j] - 48).to_i64()
+        j += 1
+    }
+    acc
+}
+
+pub fn tp_clamp_segment_limit(max_segment_bytes: i64) -> i64 {
+    if (max_segment_bytes < TP_MIN_SEGMENT_BYTES) {
+        TP_MIN_SEGMENT_BYTES
+    } else {
+        max_segment_bytes
+    }
+}
+
+pub fn tp_normalize_hop(hop: str) -> str {
+    let h = tp_to_lower_ascii(hop.trim())
+    if (h == "plugin" || h == "cli" || h == "http" || h == "script" || h == "substep") {
+        h
+    } else {
+        "cli"
+    }
+}
+
+// ---------- Token estimation ----------
+
+pub fn tp_utf8_byte_len(text: str) -> i64 {
+    std.bytes.of_str(text).len().to_i64()
+}
+
+// Deterministic unicode-class token estimator: ceil(ascii/4) + ceil(nonAscii/1.5).
+// Note: ceil(nonAscii / 1.5) == ceil(2 * nonAscii / 3) == (2 * nonAscii + 2) / 3.
+pub fn tp_estimate_tokens(text: str) -> i64 {
+    let bytes = std.bytes.of_str(text)
+    if (bytes.len() == 0) { return 0 }
+    let ascii: i64 = 0
+    let non_ascii: i64 = 0
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b < 128) {
+            ascii += 1
+        } else if ((b & 192) != 128) {
+            non_ascii += 1
+        }
+        i += 1
+    }
+    let a_tok = if (ascii > 0) { (ascii + 3) / 4 } else { 0 }
+    let n_tok = if (non_ascii > 0) { (2 * non_ascii + 2) / 3 } else { 0 }
+    a_tok + n_tok
+}
+
+pub fn tp_estimate_token_pair(input_text: str, output_text: str) -> TpTokenPair {
+    TpTokenPair {
+        input_bytes: tp_utf8_byte_len(input_text.clone()),
+        output_bytes: tp_utf8_byte_len(output_text.clone()),
+        est_input_tokens: tp_estimate_tokens(input_text),
+        est_output_tokens: tp_estimate_tokens(output_text),
+        token_estimator: TP_TOKEN_ESTIMATOR,
+    }
+}
+
+// ---------- Pure statistical helpers ----------
+
+fn tp_sort_f64(values: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    while (i < values.len()) {
+        out.push(values[i])
+        i += 1
+    }
+    let a: u64 = 1
+    while (a < out.len()) {
+        let key = out[a]
+        let b = a
+        while (b > 0 && out[b - 1] > key) {
+            out[b] = out[b - 1]
+            b -= 1
+        }
+        out[b] = key
+        a += 1
+    }
+    out
+}
+
+pub fn tp_quantile(values: Vec<f64>, q: f64) -> f64 {
+    if (values.len() == 0) { return 0.0 }
+    let sorted = tp_sort_f64(values)
+    let cq = tp_clamp_f64(q, 0.0, 1.0)
+    let pos = (sorted.len() - 1).to_f64() * cq
+    let base = tp_floor_i64(pos)
+    let rest = pos - base.to_f64()
+    let bi = base.to_u64()
+    let low = if (bi < sorted.len()) { sorted[bi] } else { 0.0 }
+    let high = if (bi + 1 < sorted.len()) { sorted[bi + 1] } else { low }
+    low + rest * (high - low)
+}
+
+pub fn tp_median(values: Vec<f64>) -> f64 {
+    tp_quantile(values, 0.5)
+}
+
+pub fn tp_mad_sigma(values: Vec<f64>) -> f64 {
+    if (values.len() == 0) { return 0.0 }
+    let med = tp_median(values.clone())
+    let devs: Vec<f64> = []
+    let i: u64 = 0
+    while (i < values.len()) {
+        devs.push(tp_abs_f64(values[i] - med))
+        i += 1
+    }
+    TP_MAD_NORMAL_SCALE * tp_median(devs)
+}
+
+pub fn tp_t_critical_95(df: i64) -> f64 {
+    if (df == 1) { return 12.7062 }
+    if (df == 2) { return 4.3027 }
+    if (df == 3) { return 3.1824 }
+    if (df == 4) { return 2.7764 }
+    if (df == 5) { return 2.5706 }
+    if (df == 6) { return 2.4469 }
+    if (df == 7) { return 2.3646 }
+    if (df == 8) { return 2.306 }
+    if (df == 9) { return 2.2622 }
+    if (df == 10) { return 2.2281 }
+    if (df == 11) { return 2.201 }
+    if (df == 12) { return 2.1788 }
+    if (df == 13) { return 2.1604 }
+    if (df == 14) { return 2.1448 }
+    if (df == 15) { return 2.1314 }
+    if (df == 16) { return 2.1199 }
+    if (df == 17) { return 2.1098 }
+    if (df == 18) { return 2.1009 }
+    if (df == 19) { return 2.093 }
+    if (df == 20) { return 2.086 }
+    if (df == 21) { return 2.0796 }
+    if (df == 22) { return 2.0739 }
+    if (df == 23) { return 2.0687 }
+    if (df == 24) { return 2.0639 }
+    if (df == 25) { return 2.0595 }
+    if (df == 26) { return 2.0555 }
+    if (df == 27) { return 2.0518 }
+    if (df == 28) { return 2.0484 }
+    if (df == 29) { return 2.0452 }
+    if (df == 30) { return 2.0423 }
+    TP_WILSON_Z_95
+}
+
+pub fn tp_wilson_interval(successes: i64, total: i64, z_in: f64) -> TpWilsonInterval {
+    let z = if (z_in > 0.0) { z_in } else { TP_WILSON_Z_95 }
+    if (total <= 0) {
+        return TpWilsonInterval { lower: 0.0, upper: 1.0, observed: 0.0, z: z }
+    }
+    let k = if (successes < 0) { 0 } else if (successes > total) { total } else { successes }
+    let nf = total.to_f64()
+    let p = k.to_f64() / nf
+    let z2 = z * z
+    let denom = 1.0 + z2 / nf
+    let center = (p + z2 / (2.0 * nf)) / denom
+    let margin = (z * tp_sqrt_newton((p * (1.0 - p)) / nf + z2 / (4.0 * nf * nf))) / denom
+    TpWilsonInterval {
+        lower: tp_clamp_f64(center - margin, 0.0, 1.0),
+        upper: tp_clamp_f64(center + margin, 0.0, 1.0),
+        observed: p,
+        z: z,
+    }
+}
+
+pub fn tp_derive_upper_bound(values: Vec<f64>) -> TpThresholdBound {
+    let clean: Vec<f64> = []
+    let i: u64 = 0
+    while (i < values.len()) {
+        if (values[i] >= 0.0) {
+            clean.push(values[i])
+        }
+        i += 1
+    }
+    let m = clean.len().to_i64()
+    if (m == 0) {
+        return TpThresholdBound { upper: 0.0, basis: "insufficient_baseline", sample_count: 0, has_stats: false }
+    }
+    let obs_max = clean[0]
+    let j: u64 = 1
+    while (j < clean.len()) {
+        if (clean[j] > obs_max) { obs_max = clean[j] }
+        j += 1
+    }
+    let med = tp_median(clean.clone())
+    if (m <= 2) {
+        return TpThresholdBound {
+            upper: obs_max,
+            basis: "observed_max_single_or_pair_baseline",
+            sample_count: m,
+            has_stats: true,
+            median: med,
+            observed_max: obs_max,
+        }
+    }
+    let sigma = tp_mad_sigma(clean)
+    let t_crit = tp_t_critical_95(m - 1)
+    if (sigma == 0.0) {
+        return TpThresholdBound {
+            upper: obs_max,
+            basis: "zero_spread_baseline_max",
+            sample_count: m,
+            has_stats: true,
+            median: med,
+            mad_sigma: 0.0,
+            t_critical_95: t_crit,
+            observed_max: obs_max,
+        }
+    }
+    let upper = med + t_crit * sigma * tp_sqrt_newton(1.0 + 1.0 / m.to_f64())
+    TpThresholdBound {
+        upper: upper,
+        basis: "median_plus_t95_mad_pred",
+        sample_count: m,
+        has_stats: true,
+        median: med,
+        mad_sigma: sigma,
+        t_critical_95: t_crit,
+        observed_max: obs_max,
+    }
+}
+
+// ---------- Error classification ----------
+
+pub fn tp_is_validation_or_arg_error(error_code: str, failure_reason: str) -> bool {
+    let code = tp_to_lower_ascii(error_code.trim())
+    if (code == "validation_error" || code == "invalid_args" || code == "idempotency_conflict") {
+        return true
+    }
+    let reason_lc = tp_to_lower_ascii(failure_reason.clone())
+    tp_contains_str(reason_lc, "validation_error")
+        || tp_contains_str(failure_reason.clone(), "未声明的参数")
+        || tp_contains_str(failure_reason, "参数错误")
+}
+
+pub fn tp_is_stale_ref_error(error_code: str, failure_reason: str) -> bool {
+    let code = tp_to_lower_ascii(error_code.trim())
+    code == "stale_ref" || tp_contains_str(failure_reason, "Unknown ref")
+}
+
+pub fn tp_classify_error(error_code: str, failure_reason: str) -> str {
+    if (tp_is_validation_or_arg_error(error_code.clone(), failure_reason.clone())) {
+        return "validation_error"
+    }
+    if (tp_is_stale_ref_error(error_code.clone(), failure_reason.clone())) {
+        return "stale_ref"
+    }
+    if (error_code.trim().len() > 0 || failure_reason.trim().len() > 0) {
+        return "other_error"
+    }
+    "none"
+}
+
+// ---------- JSON extraction helpers ----------
+
+fn tp_obj_get_val(ents: Vec<JsonKv>, key: str) -> (bool, JsonVal) {
+    let i: u64 = 0
+    while (i < ents.len()) {
+        if (ents[i].key == key) {
+            return (true, clone_json_val(ents[i].val))
+        }
+        i += 1
+    }
+    (false, .Null)
+}
+
+fn tp_obj_str(ents: Vec<JsonKv>, key: str) -> str {
+    let (ok, val) = tp_obj_get_val(ents, key)
+    if (!ok) { return "" }
+    match (val) {
+        .Str { v: s } => s.trim()
+        _ => ""
+    }
+}
+
+fn tp_obj_str_raw(ents: Vec<JsonKv>, key: str) -> str {
+    let (ok, val) = tp_obj_get_val(ents, key)
+    if (!ok) { return "" }
+    match (val) {
+        .Str { v: s } => s.clone()
+        _ => ""
+    }
+}
+
+fn tp_obj_bool(ents: Vec<JsonKv>, key: str, fallback: bool) -> bool {
+    let (ok, val) = tp_obj_get_val(ents, key)
+    if (!ok) { return fallback }
+    match (val) {
+        .Bool { v: b } => b
+        _ => fallback
+    }
+}
+
+fn tp_obj_i64_opt(ents: Vec<JsonKv>, key: str) -> (bool, i64) {
+    let (ok, val) = tp_obj_get_val(ents, key)
+    if (!ok) { return (false, 0) }
+    match (val) {
+        .Num { raw: r } => tp_parse_i64_raw(r)
+        _ => (false, 0)
+    }
+}
+
+fn tp_obj_f64_opt(ents: Vec<JsonKv>, key: str) -> (bool, f64) {
+    let (ok, val) = tp_obj_get_val(ents, key)
+    if (!ok) { return (false, 0.0) }
+    match (val) {
+        .Num { raw: r } => tp_parse_f64_raw(r)
+        _ => (false, 0.0)
+    }
+}
+
+// ---------- Event normalization & JSONL framing ----------
+
+pub fn tp_normalize_event(raw: JsonVal, default_seq: i64) -> (bool, TpTelemetryEvent, str) {
+    let ents: Vec<JsonKv> = match (raw) {
+        .Obj { entries: e } => e.clone()
+        _ => { return (false, TpTelemetryEvent {}, "event must be a JSON object") }
+    }
+    let (has_seq, raw_seq) = tp_obj_i64_opt(ents.clone(), "seq")
+    let seq = if (has_seq && raw_seq > 0) {
+        raw_seq
+    } else if (default_seq > 0) {
+        default_seq
+    } else {
+        1
+    }
+    let ts = tp_obj_str(ents.clone(), "ts")
+    let started_at_raw = tp_obj_str(ents.clone(), "started_at")
+    let started_at = if (started_at_raw.len() > 0) { started_at_raw } else { ts.clone() }
+    let hop = tp_normalize_hop(tp_obj_str(ents.clone(), "hop"))
+    let op_raw = tp_obj_str(ents.clone(), "operation")
+    let act_raw = tp_obj_str(ents.clone(), "action")
+    let operation = if (op_raw.len() > 0) { op_raw } else if (act_raw.len() > 0) { act_raw.clone() } else { "default" }
+    let action = if (act_raw.len() > 0) { act_raw } else { operation.clone() }
+
+    let host_sid = tp_obj_str(ents.clone(), "host_session_id")
+    let task_sid = tp_obj_str(ents.clone(), "task_session_id")
+    let sid_raw = tp_obj_str(ents.clone(), "session_id")
+    let session_id = if (sid_raw.len() > 0) { sid_raw } else if (host_sid.len() > 0) { host_sid } else { task_sid }
+
+    let input_text = tp_obj_str_raw(ents.clone(), "input_text")
+    let output_text = tp_obj_str_raw(ents.clone(), "output_text")
+    let raw_out_text_in = tp_obj_str_raw(ents.clone(), "raw_output_text")
+    let raw_out_text = if (raw_out_text_in.len() > 0) { raw_out_text_in } else { output_text.clone() }
+
+    let (has_ib, ib_v) = tp_obj_i64_opt(ents.clone(), "input_bytes")
+    let input_bytes = if (has_ib && ib_v >= 0) { ib_v } else { tp_utf8_byte_len(input_text.clone()) }
+    let (has_ob, ob_v) = tp_obj_i64_opt(ents.clone(), "output_bytes")
+    let output_bytes = if (has_ob && ob_v >= 0) { ob_v } else { tp_utf8_byte_len(output_text.clone()) }
+    let (has_rob, rob_v) = tp_obj_i64_opt(ents.clone(), "raw_output_bytes")
+    let calc_rob = tp_utf8_byte_len(raw_out_text.clone())
+    let raw_output_bytes = if (has_rob && rob_v >= 0) {
+        rob_v
+    } else if (calc_rob > output_bytes) {
+        calc_rob
+    } else {
+        output_bytes
+    }
+
+    let (has_eit, eit_v) = tp_obj_i64_opt(ents.clone(), "est_input_tokens")
+    let est_input_tokens = if (has_eit && eit_v >= 0) {
+        eit_v
+    } else if (input_text.len() > 0) {
+        tp_estimate_tokens(input_text)
+    } else if (input_bytes > 0) {
+        (input_bytes + 3) / 4
+    } else {
+        0
+    }
+    let (has_eot, eot_v) = tp_obj_i64_opt(ents.clone(), "est_output_tokens")
+    let est_output_tokens = if (has_eot && eot_v >= 0) {
+        eot_v
+    } else if (output_text.len() > 0) {
+        tp_estimate_tokens(output_text)
+    } else if (output_bytes > 0) {
+        (output_bytes + 3) / 4
+    } else {
+        0
+    }
+    let (has_erot, erot_v) = tp_obj_i64_opt(ents.clone(), "est_raw_output_tokens")
+    let est_raw_output_tokens = if (has_erot && erot_v >= 0) {
+        erot_v
+    } else if (raw_out_text.len() > 0) {
+        tp_estimate_tokens(raw_out_text)
+    } else if (raw_output_bytes > 0) {
+        (raw_output_bytes + 3) / 4
+    } else {
+        est_output_tokens
+    }
+
+    let (has_cum, cum_v) = tp_obj_i64_opt(ents.clone(), "cum_est_tokens")
+    let cum_est_tokens = if (has_cum && cum_v >= 0) { cum_v } else { est_input_tokens + est_output_tokens }
+
+    let (has_ht, ht_v) = tp_obj_i64_opt(ents.clone(), "host_tokens")
+    let (has_cut, cut_v) = tp_obj_i64_opt(ents.clone(), "context_used_tokens")
+    let has_host_tokens = has_ht || has_cut
+    let host_tokens = if (has_ht) { ht_v } else if (has_cut) { cut_v } else { 0 }
+
+    let (has_peak, peak_v) = tp_obj_i64_opt(ents.clone(), "peak_context_est_tokens")
+    let peak_base = if (has_host_tokens && host_tokens > cum_est_tokens) { host_tokens } else { cum_est_tokens }
+    let peak_context_est_tokens = if (has_peak && peak_v > peak_base) { peak_v } else { peak_base }
+
+    let (has_dur, dur_v) = tp_obj_f64_opt(ents.clone(), "duration_ms")
+    let duration_ms = if (has_dur && dur_v > 0.0) { tp_round_2(dur_v) } else { 0.0 }
+
+    let (has_round, round_v) = tp_obj_i64_opt(ents.clone(), "round")
+    let round = if (has_round && round_v >= 0) { round_v } else { 0 }
+
+    let tool_raw = tp_obj_str(ents.clone(), "tool")
+    let tool = tp_scrub_text(if (tool_raw.len() > 0) { tool_raw } else { "unknown" }, TP_MAX_TOOL_CHARS)
+    let op_scrubbed = tp_scrub_text(operation, TP_MAX_OP_CHARS)
+    let act_scrubbed = tp_scrub_text(action, TP_MAX_OP_CHARS)
+    let target_key_raw = tp_obj_str(ents.clone(), "target_key")
+    let target_key = if (target_key_raw.len() > 0) { tp_scrub_text(target_key_raw, TP_MAX_OP_CHARS) } else { "" }
+
+    let err_code_raw = tp_obj_str(ents.clone(), "error_code")
+    let error_code = if (err_code_raw.len() > 0) { tp_scrub_text(err_code_raw, TP_MAX_TOOL_CHARS) } else { "" }
+    let reason_raw = tp_obj_str(ents.clone(), "failure_reason")
+    let failure_reason = if (reason_raw.len() > 0) { tp_scrub_text(reason_raw, TP_MAX_FAILURE_REASON_CHARS) } else { "" }
+
+    let (has_exit, exit_v) = tp_obj_i64_opt(ents.clone(), "exit_code")
+    let (has_rseq, rseq_v) = tp_obj_i64_opt(ents.clone(), "retry_of_seq")
+    let (has_rcnt, rcnt_v) = tp_obj_i64_opt(ents.clone(), "retry_count")
+    let retry_count = if (has_rcnt && rcnt_v >= 0) { rcnt_v } else { 0 }
+
+    let ev = TpTelemetryEvent {
+        schema: TP_SCHEMA_ID,
+        schema_v: TP_SCHEMA_V,
+        seq: seq,
+        ts: ts,
+        started_at: started_at,
+        call_id: tp_obj_str(ents.clone(), "call_id"),
+        parent_call_id: tp_obj_str(ents.clone(), "parent_call_id"),
+        hop: hop,
+        run_id: tp_obj_str(ents.clone(), "run_id"),
+        session_id: session_id,
+        agent_id: tp_obj_str(ents.clone(), "agent_id"),
+        project_id: tp_obj_str(ents.clone(), "project_id"),
+        phase: tp_obj_str(ents.clone(), "phase"),
+        round: round,
+        tool: tool,
+        operation: op_scrubbed,
+        action: act_scrubbed,
+        request_id: tp_obj_str(ents.clone(), "request_id"),
+        target_key: target_key,
+        duration_ms: duration_ms,
+        input_bytes: input_bytes,
+        raw_output_bytes: raw_output_bytes,
+        output_bytes: output_bytes,
+        est_input_tokens: est_input_tokens,
+        est_output_tokens: est_output_tokens,
+        est_raw_output_tokens: est_raw_output_tokens,
+        token_estimator: TP_TOKEN_ESTIMATOR,
+        cum_est_tokens: cum_est_tokens,
+        peak_context_est_tokens: peak_context_est_tokens,
+        has_host_tokens: has_host_tokens,
+        host_tokens: host_tokens,
+        ok: tp_obj_bool(ents.clone(), "ok", true),
+        has_exit_code: has_exit,
+        exit_code: if (has_exit) { exit_v } else { 0 },
+        error_code: error_code,
+        failure_reason: failure_reason,
+        retry_of: tp_obj_str(ents.clone(), "retry_of"),
+        retry_of_seq: if (has_rseq && rseq_v > 0) { rseq_v } else { 0 },
+        retry_count: retry_count,
+        truncated: tp_obj_bool(ents, "truncated", false),
+    }
+    (true, ev, "")
+}
+
+pub fn tp_frame_jsonl(ev: TpTelemetryEvent) -> str {
+    let encoded = std.json.encode(ev)
+    "${encoded}\n"
+}
+
+pub fn tp_parse_jsonl(jsonl: str) -> (Vec<TpTelemetryEvent>, i64) {
+    let lines = tp_split_lines(jsonl)
+    let events: Vec<TpTelemetryEvent> = []
+    let skipped: i64 = 0
+    let i: u64 = 0
+    while (i < lines.len()) {
+        let line = lines[i].trim()
+        if (line.len() == 0) {
+            i += 1
+            continue
+        }
+        let (ok, val) = parse_json_val(line)
+        if (!ok) {
+            skipped += 1
+            i += 1
+            continue
+        }
+        let is_v1 = match (val) {
+            .Obj { entries: ents } => {
+                let (has_sv, sv) = tp_obj_i64_opt(ents.clone(), "schema_v")
+                has_sv && sv == 1
+            }
+            _ => false
+        }
+        if (!is_v1) {
+            skipped += 1
+            i += 1
+            continue
+        }
+        let (ok_ev, ev, _) = tp_normalize_event(val, (events.len().to_i64()) + 1)
+        if (ok_ev) {
+            events.push(ev)
+        } else {
+            skipped += 1
+        }
+        i += 1
+    }
+    (events, skipped)
+}
+
+// ---------- Summary aggregation with offline retry replay ----------
+
+fn tp_find_retry_idx(entries: Vec<TpRetryEntry>, key: str) -> (bool, u64) {
+    let i: u64 = 0
+    while (i < entries.len()) {
+        if (entries[i].key == key) {
+            return (true, i)
+        }
+        i += 1
+    }
+    (false, 0)
+}
+
+fn tp_remove_retry_at(entries: Vec<TpRetryEntry>, idx: u64) -> Vec<TpRetryEntry> {
+    let out: Vec<TpRetryEntry> = []
+    let i: u64 = 0
+    while (i < entries.len()) {
+        if (i != idx) {
+            out.push(TpRetryEntry {
+                key: entries[i].key.clone(),
+                first_call_id: entries[i].first_call_id.clone(),
+                first_seq: entries[i].first_seq,
+                count: entries[i].count,
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn tp_summarize_events(events: Vec<TpTelemetryEvent>) -> TpTelemetrySummary {
+    let offline_retries: Vec<TpRetryEntry> = []
+    let durations: Vec<f64> = []
+    let ok_calls: i64 = 0
+    let failed_calls: i64 = 0
+    let retried_calls: i64 = 0
+    let first_try_calls: i64 = 0
+    let first_try_success_calls: i64 = 0
+    let validation_error_count: i64 = 0
+    let stale_ref_count: i64 = 0
+    let total_input_bytes: i64 = 0
+    let total_raw_output_bytes: i64 = 0
+    let total_output_bytes: i64 = 0
+    let total_est_input_tokens: i64 = 0
+    let total_est_output_tokens: i64 = 0
+    let total_est_raw_output_tokens: i64 = 0
+    let total_duration_ms: f64 = 0.0
+    let max_cum_est_tokens: i64 = 0
+    let has_host_peak = false
+    let max_host_tokens: i64 = 0
+
+    let i: u64 = 0
+    while (i < events.len()) {
+        let ev = events[i]
+        let sid = if (ev.session_id.len() > 0) { ev.session_id.clone() } else { "default" }
+        let aid = if (ev.agent_id.len() > 0) { ev.agent_id.clone() } else { "main" }
+        let target_id = if (ev.request_id.len() > 0) { ev.request_id.clone() } else { ev.target_key.clone() }
+        let retry_key = "${ev.run_id}|${sid}|${aid}|${ev.tool}|${ev.operation}|${target_id}"
+        let (has_prev, prev_idx) = tp_find_retry_idx(offline_retries.clone(), retry_key.clone())
+        let is_retry = ev.retry_count > 0 || ev.retry_of.len() > 0 || ev.retry_of_seq > 0 || has_prev
+        if (is_retry) {
+            retried_calls += 1
+        } else {
+            first_try_calls += 1
+            if (ev.ok && !tp_is_validation_or_arg_error(ev.error_code.clone(), ev.failure_reason.clone())) {
+                first_try_success_calls += 1
+            }
+        }
+        if (!ev.ok) {
+            failed_calls += 1
+            if (has_prev) {
+                offline_retries[prev_idx].count += 1
+            } else {
+                offline_retries.push(TpRetryEntry {
+                    key: retry_key,
+                    first_call_id: ev.call_id.clone(),
+                    first_seq: ev.seq,
+                    count: 1,
+                })
+            }
+            if (tp_is_validation_or_arg_error(ev.error_code.clone(), ev.failure_reason.clone())) {
+                validation_error_count += 1
+            }
+            if (tp_is_stale_ref_error(ev.error_code.clone(), ev.failure_reason.clone())) {
+                stale_ref_count += 1
+            }
+        } else {
+            ok_calls += 1
+            if (has_prev) {
+                offline_retries = tp_remove_retry_at(offline_retries, prev_idx)
+            }
+        }
+
+        total_input_bytes += ev.input_bytes
+        total_raw_output_bytes += ev.raw_output_bytes
+        total_output_bytes += ev.output_bytes
+        total_est_input_tokens += ev.est_input_tokens
+        total_est_output_tokens += ev.est_output_tokens
+        total_est_raw_output_tokens += ev.est_raw_output_tokens
+        total_duration_ms += ev.duration_ms
+        durations.push(ev.duration_ms)
+
+        let running_sum = total_est_input_tokens + total_est_output_tokens
+        let cum_cand = if (ev.cum_est_tokens > running_sum) { ev.cum_est_tokens } else { running_sum }
+        if (cum_cand > max_cum_est_tokens) { max_cum_est_tokens = cum_cand }
+        if (ev.has_host_tokens && ev.host_tokens > 0) {
+            if (!has_host_peak || ev.host_tokens > max_host_tokens) {
+                has_host_peak = true
+                max_host_tokens = ev.host_tokens
+            }
+        }
+        i += 1
+    }
+
+    let total_calls = events.len().to_i64()
+    let total_f = total_calls.to_f64()
+    TpTelemetrySummary {
+        total_calls: total_calls,
+        ok_calls: ok_calls,
+        failed_calls: failed_calls,
+        retried_calls: retried_calls,
+        first_try_calls: first_try_calls,
+        first_try_success_calls: first_try_success_calls,
+        tool_success_rate: if (total_calls > 0) { ok_calls.to_f64() / total_f } else { 1.0 },
+        tool_accuracy_rate: if (first_try_calls > 0) { first_try_success_calls.to_f64() / first_try_calls.to_f64() } else { 1.0 },
+        validation_error_count: validation_error_count,
+        validation_error_rate: if (total_calls > 0) { validation_error_count.to_f64() / total_f } else { 0.0 },
+        stale_ref_count: stale_ref_count,
+        stale_ref_rate: if (total_calls > 0) { stale_ref_count.to_f64() / total_f } else { 0.0 },
+        retry_rate: if (total_calls > 0) { retried_calls.to_f64() / total_f } else { 0.0 },
+        total_input_bytes: total_input_bytes,
+        total_raw_output_bytes: total_raw_output_bytes,
+        total_output_bytes: total_output_bytes,
+        total_est_input_tokens: total_est_input_tokens,
+        total_est_output_tokens: total_est_output_tokens,
+        total_est_raw_output_tokens: total_est_raw_output_tokens,
+        total_est_tokens: total_est_input_tokens + total_est_output_tokens,
+        compression_ratio: if (total_output_bytes > 0) { total_raw_output_bytes.to_f64() / total_output_bytes.to_f64() } else { 1.0 },
+        peak_context_est_tokens: if (has_host_peak) { max_host_tokens } else { max_cum_est_tokens },
+        peak_source: if (has_host_peak) { "host_measured" } else { "cumulative_est" },
+        total_duration_ms: tp_round_2(total_duration_ms),
+        tool_duration_p50_ms: tp_round_2(tp_quantile(durations.clone(), 0.5)),
+        tool_duration_p95_ms: tp_round_2(tp_quantile(durations, 0.95)),
+    }
+}
+
+// ---------- HTTP Dispatch Handlers ----------
+
+fn tp_dispatch_eval(body: str) -> (u64, str, str) {
+    let req = std.json.decode<TpEvalReq>(body) catch {
+        std.json.Bad { .. } => {
+            return (400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}")
+        }
+    }
+    let op = req.op.trim()
+    let res = TpEvalRes { op: op.clone() }
+    if (op == "metadata") {
+        res.valid = true
+        res.result_str = TP_SCHEMA_ID
+        res.result_i64 = TP_SCHEMA_V
+        res.result_f64 = TP_WILSON_Z_95
+        res.items = ["plugin", "cli", "http", "script", "substep"]
+        res.result_json = "{\"schema\":\"autoskill.tool_telemetry.v1\",\"schema_v\":1,\"token_estimator\":\"utf8_class_v1\",\"default_max_segment_bytes\":67108864,\"max_failure_reason_chars\":300,\"wilson_z_95\":1.959963984540054,\"mad_normal_scale\":1.4826,\"max_retry_scopes\":128,\"max_retry_keys\":512,\"max_tracked_paths\":64,\"max_tracked_sessions\":128}"
+    } else if (op == "sanitize_file_stem") {
+        res.valid = true
+        res.result_str = tp_sanitize_file_stem(req.value)
+    } else if (op == "estimate_tokens") {
+        let tok = tp_estimate_tokens(req.input_text.clone())
+        let bytes_len = tp_utf8_byte_len(req.input_text)
+        res.valid = true
+        res.result_i64 = tok
+        res.result_str = TP_TOKEN_ESTIMATOR
+        res.token_pair = TpTokenPair {
+            input_bytes: bytes_len,
+            est_input_tokens: tok,
+            token_estimator: TP_TOKEN_ESTIMATOR,
+        }
+    } else if (op == "estimate_token_pair") {
+        res.valid = true
+        res.token_pair = tp_estimate_token_pair(req.input_text, req.output_text)
+    } else if (op == "resolve_segment_name") {
+        res.valid = true
+        res.result_str = tp_format_part_name(req.base_name, req.part_index)
+    } else if (op == "parse_part_index") {
+        let idx = tp_parse_part_index(req.base_name, req.candidate_name)
+        res.valid = idx > 0
+        res.result_i64 = idx
+    } else if (op == "clamp_segment_limit") {
+        res.valid = true
+        res.result_i64 = tp_clamp_segment_limit(req.max_segment_bytes)
+    } else if (op == "normalize_hop") {
+        res.valid = true
+        res.result_str = tp_normalize_hop(req.value)
+    } else if (op == "scrub_text") {
+        res.valid = true
+        res.result_str = tp_scrub_text(req.value, req.max_chars)
+    } else if (op == "redact_json") {
+        let (ok_r, redacted) = tp_redact_json(req.json)
+        if (!ok_r) {
+            return (400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\",\"op\":\"redact_json\"}")
+        }
+        res.valid = true
+        res.result_json = redacted
+    } else if (op == "classify_error") {
+        let cls = tp_classify_error(req.error_code.clone(), req.failure_reason.clone())
+        res.valid = true
+        res.result_str = cls
+        res.is_validation_error = tp_is_validation_or_arg_error(req.error_code.clone(), req.failure_reason.clone())
+        res.is_stale_ref = tp_is_stale_ref_error(req.error_code, req.failure_reason)
+    } else if (op == "normalize_event") {
+        let (ok_p, val) = parse_json_val(req.json)
+        if (!ok_p) {
+            return (400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\",\"op\":\"normalize_event\"}")
+        }
+        let (ok_e, ev, err_s) = tp_normalize_event(val, req.default_seq)
+        if (!ok_e) {
+            res.ok = false
+            res.code = "INVALID_EVENT"
+            res.error = err_s
+        } else {
+            res.valid = true
+            res.result_json = std.json.encode(ev)
+        }
+    } else if (op == "frame_jsonl") {
+        let (ok_p, val) = parse_json_val(req.json)
+        if (!ok_p) {
+            return (400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\",\"op\":\"frame_jsonl\"}")
+        }
+        let (ok_e, ev, err_s) = tp_normalize_event(val, req.default_seq)
+        if (!ok_e) {
+            res.ok = false
+            res.code = "INVALID_EVENT"
+            res.error = err_s
+        } else {
+            res.valid = true
+            res.result_str = tp_frame_jsonl(ev)
+        }
+    } else if (op == "parse_jsonl") {
+        let (events, skipped) = tp_parse_jsonl(req.jsonl)
+        res.valid = true
+        res.result_i64 = events.len().to_i64()
+        res.skipped_lines = skipped
+        res.result_json = std.json.encode(events)
+    } else if (op == "quantile") {
+        res.valid = true
+        res.result_f64 = tp_quantile(req.values, req.q)
+    } else if (op == "median") {
+        res.valid = true
+        res.result_f64 = tp_median(req.values)
+    } else if (op == "mad_sigma") {
+        res.valid = true
+        res.result_f64 = tp_mad_sigma(req.values)
+    } else if (op == "t_critical_95") {
+        res.valid = true
+        res.result_f64 = tp_t_critical_95(req.df)
+    } else if (op == "wilson_interval") {
+        res.valid = true
+        res.wilson = tp_wilson_interval(req.successes, req.total, req.z)
+    } else if (op == "derive_upper_bound") {
+        res.valid = true
+        res.bound = tp_derive_upper_bound(req.values)
+    } else if (op == "summarize_events") {
+        let events: Vec<TpTelemetryEvent> = []
+        let skipped: i64 = 0
+        if (req.jsonl.trim().len() > 0) {
+            let (parsed, sk) = tp_parse_jsonl(req.jsonl)
+            events = parsed
+            skipped = sk
+        } else {
+            let (ok_p, val) = parse_json_val(req.json)
+            if (!ok_p) {
+                return (400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\",\"op\":\"summarize_events\"}")
+            }
+            match (val) {
+                .Arr { items: arr } => {
+                    let i: u64 = 0
+                    while (i < arr.len()) {
+                        let (ok_e, ev, _) = tp_normalize_event(clone_json_val(arr[i]), (i + 1).to_i64())
+                        if (ok_e) {
+                            events.push(ev)
+                        } else {
+                            skipped += 1
+                        }
+                        i += 1
+                    }
+                }
+                _ => {
+                    return (400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_events_array\",\"op\":\"summarize_events\"}")
+                }
+            }
+        }
+        res.valid = true
+        res.skipped_lines = skipped
+        res.summary = tp_summarize_events(events)
+    } else {
+        let err_res = TpEvalRes {
+            ok: false,
+            op: op.clone(),
+            code: "UNKNOWN_OP",
+            error: "unknown_op",
+        }
+        return (400, "Bad Request", std.json.encode(err_res))
+    }
+    (200, "OK", std.json.encode(res))
+}
+
+// Public HTTP request handler matching autoskill_server HttpRequest -> str (HTTP response wire text).
+pub fn handle_telemetry_eval(req: HttpRequest) -> str {
+    let (status, reason, payload) = tp_dispatch_eval(req.body)
+    http_json_response(status, reason, payload)
+}
+
+// Route adapter matching R83 PersistedState/RouteResult conventions.
+pub fn route_telemetry_eval(state: PersistedState, body: str) -> RouteResult {
+    let (status, reason, payload) = tp_dispatch_eval(body)
+    RouteResult {
+        response: http_json_response(status, reason, payload),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+// ---------- Tests ----------
+
+test "autoskill_server.r84 telemetry_protocol redaction, normalization, bounds, jsonl, summary, and error classification" {
+    // Redaction & scrubbing
+    assert(tp_is_sensitive_key("Authorization"))
+    assert(tp_is_sensitive_key("api_key"))
+    assert(!tp_is_sensitive_key("operation"))
+    let scrubbed_auth = tp_scrub_text("Authorization: Bearer sk-secret-12345", 0)
+    assert(tp_contains_str(scrubbed_auth, "[REDACTED]"))
+    assert(!tp_contains_str(scrubbed_auth, "sk-secret-12345"))
+    let scrubbed_trunc = tp_scrub_text("abcdefghij", 5)
+    assert(scrubbed_trunc == "abcde...")
+    let (ok_red, red_json) = tp_redact_json("{\"token\":\"secret123\",\"msg\":\"ok\"}")
+    assert(ok_red && tp_contains_str(red_json, "[REDACTED]") && !tp_contains_str(red_json, "secret123"))
+
+    // Stem & segment naming
+    assert(tp_sanitize_file_stem("  Run / 01:Alpha!!  ") == "Run_01_Alpha")
+    assert(tp_sanitize_file_stem("...") == "default")
+    assert(tp_format_part_name("run.jsonl", 0) == "run.jsonl")
+    assert(tp_format_part_name("run.jsonl", 12) == "run.part-0012.jsonl")
+    assert(tp_parse_part_index("run.jsonl", "run.part-0012.jsonl") == 12)
+    assert(tp_parse_part_index("run.jsonl", "other.part-0001.jsonl") == 0)
+    assert(tp_clamp_segment_limit(10) == 128)
+    assert(tp_normalize_hop("HTTP") == "http")
+    assert(tp_normalize_hop("unknown_hop") == "cli")
+
+    // Token estimation
+    assert(tp_estimate_tokens("") == 0)
+    assert(tp_estimate_tokens("abcd") == 1)
+    assert(tp_estimate_tokens("abcde") == 2)
+    assert(tp_estimate_tokens("你好世界") == 3)
+    let pair = tp_estimate_token_pair("abcd", "12345678")
+    assert(pair.est_input_tokens == 1 && pair.est_output_tokens == 2)
+
+    // Payload bounds & statistical helpers
+    let sample: Vec<f64> = [10.0, 20.0, 30.0, 40.0]
+    assert(tp_median(sample.clone()) == 25.0)
+    assert(tp_t_critical_95(1) == 12.7062)
+    assert(tp_t_critical_95(99) == TP_WILSON_Z_95)
+    let w = tp_wilson_interval(9, 10, 0.0)
+    assert(w.observed == 0.9 && w.lower > 0.5 && w.upper < 1.0)
+    let b_empty = tp_derive_upper_bound([])
+    assert(b_empty.basis == "insufficient_baseline")
+    let b_pair = tp_derive_upper_bound([100.0, 150.0])
+    assert(b_pair.basis == "observed_max_single_or_pair_baseline" && b_pair.upper == 150.0)
+    let b_flat = tp_derive_upper_bound([50.0, 50.0, 50.0])
+    assert(b_flat.basis == "zero_spread_baseline_max" && b_flat.upper == 50.0)
+    let b_pred = tp_derive_upper_bound([10.0, 20.0, 30.0, 40.0])
+    assert(b_pred.basis == "median_plus_t95_mad_pred" && b_pred.upper > 40.0)
+
+    // Error classification
+    assert(tp_classify_error("VALIDATION_ERROR", "") == "validation_error")
+    assert(tp_classify_error("", "未声明的参数 foo") == "validation_error")
+    assert(tp_classify_error("stale_ref", "") == "stale_ref")
+    assert(tp_classify_error("", "Unknown ref e12") == "stale_ref")
+    assert(tp_classify_error("boom", "network failed") == "other_error")
+    assert(tp_classify_error("", "") == "none")
+
+    // Event normalization & JSONL framing
+    let (ok_raw, raw_ev) = parse_json_val("{\"tool\":\"autoskill_task\",\"operation\":\"click\",\"ok\":false,\"error_code\":\"stale_ref\",\"failure_reason\":\"Unknown ref Bearer abc123\",\"input_text\":\"abcd\",\"output_text\":\"12345678\",\"duration_ms\":12.345,\"request_id\":\"req-1\"}")
+    assert(ok_raw)
+    let (ok_norm, ev1, _) = tp_normalize_event(raw_ev, 1)
+    assert(ok_norm && ev1.seq == 1 && ev1.schema_v == 1 && ev1.est_input_tokens == 1 && ev1.est_output_tokens == 2)
+    assert(tp_contains_str(ev1.failure_reason.clone(), "[REDACTED]"))
+    let line1 = tp_frame_jsonl(ev1)
+    assert(line1.ends_with("\n"))
+    let jsonl = "${line1}not-json\n{\"schema_v\":2}\n{\"schema_v\":1,\"seq\":2,\"tool\":\"autoskill_task\",\"operation\":\"click\",\"ok\":true,\"request_id\":\"req-1\",\"input_bytes\":4,\"output_bytes\":8,\"duration_ms\":20}\n"
+    let (parsed, skipped) = tp_parse_jsonl(jsonl)
+    assert(parsed.len() == 2 && skipped == 2)
+
+    // Summary aggregation
+    let sum = tp_summarize_events(parsed)
+    assert(sum.total_calls == 2 && sum.ok_calls == 1 && sum.failed_calls == 1)
+    assert(sum.retried_calls == 1 && sum.first_try_calls == 1 && sum.first_try_success_calls == 0)
+    assert(sum.stale_ref_count == 1 && sum.validation_error_count == 0)
+    assert(sum.peak_source == "cumulative_est" && sum.total_duration_ms == 32.35)
+
+    // HTTP dispatch smoke check
+    let (st_bad, _, body_bad) = tp_dispatch_eval("{\"op\":\"no_such_op\"}")
+    assert(st_bad == 400 && tp_contains_str(body_bad, "unknown_op"))
+    let (st_ok, _, body_ok) = tp_dispatch_eval("{\"op\":\"metadata\"}")
+    assert(st_ok == 200 && tp_contains_str(body_ok, "autoskill.tool_telemetry.v1"))
+}
