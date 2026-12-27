@@ -18,7 +18,8 @@ export async function readView() {
   const query = scopeQuery();
   const emptyProject = scope().projects.length > 0;
   const requestedNew = route().params.has('new');
-  const [tasks, projects] = await Promise.all([api('/tasks' + query), projectIndex()]);
+  const [taskPayload, projects] = await Promise.all([api('/tasks' + query), projectIndex()]);
+  const tasks = Array.isArray(taskPayload) ? taskPayload : (Array.isArray(taskPayload?.items) ? taskPayload.items : []);
   return { tasks, projects, emptyProject, requestedNew };
 }
 

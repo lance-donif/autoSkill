@@ -44,7 +44,7 @@
   },
   "engines": {
     "node": ">=24",
-    "dsh": "^0.2.2-rc.1 || ^0.3.0-alpha.1"
+    "dsh": "^0.2.2-rc.1 || ^0.3.0-alpha.1 || ^0.4.0-alpha.1"
   },
   "dependencies": {
     "@playwright/cli": "0.1.27",

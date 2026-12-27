@@ -262,26 +262,6 @@ priv fn resolve_ui_asset_path(ui_dir: str, req_path: str) -> str {
     if is_inside(root, full) { full } else { "" }
 }
 
-priv fn wants_keep_alive(raw: str) -> bool {
-    let sep = raw.find("\r\n\r\n") ?? raw.len()
-    let head = raw[0..sep].clone()
-    let lines = head.split("\n")
-    if lines.len() == 0 { return false }
-    let is_11 = trim_cr(lines[0]).ends_with("HTTP/1.1")
-    let i: u64 = 1
-    while i < lines.len() {
-        let line = trim_cr(lines[i])
-        let col = line.find(":") ?? line.len()
-        if col < line.len() && std.text.ascii_lower_str(line[0..col].trim()) == "connection" {
-            let v = std.text.ascii_lower_str(line[col + 1..line.len()].trim())
-            if v.contains("close") { return false }
-            if v.contains("keep-alive") { return true }
-        }
-        i += 1
-    }
-    is_11
-}
-
 priv fn inspect_head(raw_head: str) -> (bool, bool, u64) {
     let lines = raw_head.split("\n")
     let seen_cl = false
@@ -391,13 +371,76 @@ priv fn route_request(req: HttpRequest, state: PersistedState, required_token: s
     }
     if m == "GET" && p == "/api/dashboard" {
         let (pass_n, fail_n, other_n) = run_counts(state)
+        let ui_n: u64 = 0
+        let api_n: u64 = 0
+        for c in state.cases {
+            if c.kind == "api" { api_n += 1 } else { ui_n += 1 }
+        }
         let rate_json = match pass_rate_bps(pass_n, fail_n) { .Some(v) => "$v", .None => "null" }
-        return rr(200, "OK", "{\"ok\":true,\"projects\":${state.projects.len()},\"cases\":${state.cases.len()},\"runs\":${state.runs.len()},\"recordings\":${state.recordings.len()},\"passed\":$pass_n,\"failed\":$fail_n,\"other\":$other_n,\"pass_rate_bps\":$rate_json}", state, false)
+        let pr_dec = match pass_rate_bps(pass_n, fail_n) {
+            .Some(bps) => {
+                let whole = bps / 10000
+                let frac = bps % 10000
+                let fpad = if frac < 10 { "000$frac" } else if frac < 100 { "00$frac" } else if frac < 1000 { "0$frac" } else { "$frac" }
+                "$whole.$fpad"
+            }
+            .None => "null"
+        }
+        let fail_items = ""
+        let fail_cnt: u64 = 0
+        for r in state.runs {
+            if r.status == "failed" {
+                let pname = r.project_id.clone()
+                for pr in state.projects { if pr.id == r.project_id { pname = pr.name.clone(); break } }
+                let ctitle = r.case_id.clone()
+                for c in state.cases { if c.project_id == r.project_id && c.id == r.case_id { ctitle = c.title.clone(); break } }
+                if fail_cnt > 0 { fail_items.push(",") }
+                fail_items.push("{\"run_id\":${std.json.encode(r.id)},\"case_id\":${std.json.encode(r.case_id)},\"case_title\":${std.json.encode(ctitle)},\"project_id\":${std.json.encode(r.project_id)},\"project_name\":${std.json.encode(pname)},\"category\":\"functional\",\"reason\":${std.json.encode(r.reason)},\"actual\":${std.json.encode(r.reason)},\"status\":\"Fail\",\"state\":{\"passed\":0,\"failed\":1,\"blocked\":0,\"unexecuted\":0}}")
+                fail_cnt += 1
+                if fail_cnt >= 6 { break }
+            }
+        }
+        let rec_items = ""
+        let rec_cnt: u64 = 0
+        let ri = state.runs.len()
+        while ri > 0 && rec_cnt < 6 {
+            ri -= 1
+            let r = state.runs[ri].clone()
+            let pname = r.project_id.clone()
+            for pr in state.projects { if pr.id == r.project_id { pname = pr.name.clone(); break } }
+            let rp: u64 = if r.status == "passed" { 1 } else { 0 }
+            let rf: u64 = if r.status == "failed" { 1 } else { 0 }
+            let st_label = if r.status == "passed" { "Pass" } else if r.status == "failed" { "Fail" } else { r.status.clone() }
+            if rec_cnt > 0 { rec_items.push(",") }
+            rec_items.push("{\"id\":${std.json.encode(r.id)},\"project_id\":${std.json.encode(r.project_id)},\"project_name\":${std.json.encode(pname)},\"status\":${std.json.encode(st_label)},\"trigger\":\"manual\",\"engine\":\"playwright\",\"total\":1,\"done\":1,\"passed\":$rp,\"failed\":$rf,\"state\":{\"passed\":$rp,\"failed\":$rf,\"blocked\":0,\"unexecuted\":0}}")
+            rec_cnt += 1
+        }
+        let exec_n = pass_n + fail_n + other_n
+        let body = "{\"ok\":true,\"projects\":${state.projects.len()},\"cases\":${state.cases.len()},\"runs\":${state.runs.len()},\"recordings\":${state.recordings.len()},\"passed\":$pass_n,\"failed\":$fail_n,\"other\":$other_n,\"pass_rate_bps\":$rate_json,\"summary\":{\"results\":{\"executions\":$exec_n,\"passed\":$pass_n,\"failed\":$fail_n,\"blocked\":0},\"cases\":{\"total\":${state.cases.len()},\"ui\":$ui_n,\"api\":$api_n,\"added\":0},\"runs\":{\"total\":${state.runs.len()},\"latest_batch\":{\"pass_rate\":$pr_dec,\"passed\":$pass_n,\"failed\":$fail_n,\"blocked\":0,\"total\":$exec_n}},\"trend\":{\"unit\":\"day\",\"points\":[]},\"tasks\":{\"total\":${state.tasks.len()},\"enabled\":0,\"paused\":${state.tasks.len()},\"tasks\":[]}},\"failures\":{\"items\":[$fail_items],\"total\":$fail_n},\"recent\":{\"items\":[$rec_items],\"total\":${state.runs.len()}}}"
+        return rr(200, "OK", body, state, false)
     }
     if m == "GET" && p == "/api/state-revision" { return rr(200, "OK", "{\"revision\":${state.revision}}", state, false) }
     if m == "GET" && p == "/api/events" { return RouteResult { response: http_sse_snapshot(state), state: state.clone(), dirty: false } }
-    if m == "GET" && p == "/api/system/patch-status" { return rr(200, "OK", "{\"ok\":true,\"update_available\":false}", state, false) }
-    if m == "GET" && p == "/api/projects" { return rr(200, "OK", "{\"items\":${std.json.encode(state.projects)},\"total\":${state.projects.len()}}", state, false) }
+    if m == "GET" && p == "/api/system/patch-status" { return rr(200, "OK", "{\"ok\":true,\"current_version\":\"0.3.0\",\"update_available\":false}", state, false) }
+    if m == "GET" && p == "/api/projects" {
+        let pitems = ""
+        let pi: u64 = 0
+        for pr in state.projects {
+            let ct: u64 = 0
+            let cu: u64 = 0
+            let ca: u64 = 0
+            for c in state.cases {
+                if c.project_id == pr.id {
+                    ct += 1
+                    if c.kind == "api" { ca += 1 } else { cu += 1 }
+                }
+            }
+            if pi > 0 { pitems.push(",") }
+            pitems.push("{\"id\":${std.json.encode(pr.id)},\"name\":${std.json.encode(pr.name)},\"base_url\":${std.json.encode(pr.base_url)},\"environments\":${std.json.encode(pr.environments)},\"active_environment_id\":${std.json.encode(pr.active_environment_id)},\"active_account_id\":${std.json.encode(pr.active_account_id)},\"accounts\":${std.json.encode(pr.accounts)},\"cases\":{\"total\":$ct,\"ui\":$cu,\"api\":$ca}}")
+            pi += 1
+        }
+        return rr(200, "OK", "{\"items\":[$pitems],\"total\":${state.projects.len()}}", state, false)
+    }
     if m == "POST" && p == "/api/projects" {
         let item = std.json.decode<ProjectItem>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
         let next = state.clone()
@@ -412,9 +455,16 @@ priv fn route_request(req: HttpRequest, state: PersistedState, required_token: s
     }
     if m == "GET" && p == "/api/cases" {
         let pid = query_param(req.query, "project_id")
-        let items: Vec<CaseItem> = []
-        for c in state.cases { if pid == "" || c.project_id == pid { items.push(c.clone()) } }
-        return rr(200, "OK", "{\"items\":${std.json.encode(items)},\"total\":${items.len()}}", state, false)
+        let citems = ""
+        let ccnt: u64 = 0
+        for c in state.cases {
+            if pid != "" && c.project_id != pid { continue }
+            if ccnt > 0 { citems.push(",") }
+            let api_json = std.json.encode(c.api)
+            citems.push("{\"id\":${std.json.encode(c.id)},\"case_id\":${std.json.encode(c.id)},\"project_id\":${std.json.encode(c.project_id)},\"title\":${std.json.encode(c.title)},\"kind\":${std.json.encode(c.kind)},\"oracle_status\":${c.oracle_status},\"json_checks\":${c.json_checks},\"side_effects\":${c.side_effects},\"folder_id\":${std.json.encode(c.folder_id)},\"replayable\":true,\"api\":$api_json}")
+            ccnt += 1
+        }
+        return rr(200, "OK", "{\"items\":[$citems],\"total\":$ccnt,\"candidates\":[],\"workspace_identity\":\"bsqlite-local\"}", state, false)
     }
     if m == "POST" && p == "/api/cases" {
         let item = std.json.decode<CaseItem>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
@@ -436,9 +486,22 @@ priv fn route_request(req: HttpRequest, state: PersistedState, required_token: s
     }
     if m == "GET" && p == "/api/runs" {
         let pid = query_param(req.query, "project_id")
-        let items: Vec<RunItem> = []
-        for r in state.runs { if pid == "" || r.project_id == pid { items.push(r.clone()) } }
-        return rr(200, "OK", "{\"items\":${std.json.encode(items)},\"total\":${items.len()}}", state, false)
+        let ritems = ""
+        let rcnt: u64 = 0
+        for r in state.runs {
+            if pid != "" && r.project_id != pid { continue }
+            let pname = r.project_id.clone()
+            for pr in state.projects { if pr.id == r.project_id { pname = pr.name.clone(); break } }
+            let rp: u64 = if r.status == "passed" { 1 } else { 0 }
+            let rf: u64 = if r.status == "failed" { 1 } else { 0 }
+            let ru: u64 = if rp == 0 && rf == 0 { 1 } else { 0 }
+            let rex = rp + rf
+            let st_label = if rp == 1 { "Pass" } else if rf == 1 { "Fail" } else { r.status.clone() }
+            if rcnt > 0 { ritems.push(",") }
+            ritems.push("{\"id\":${std.json.encode(r.id)},\"project_id\":${std.json.encode(r.project_id)},\"project_name\":${std.json.encode(pname)},\"case_id\":${std.json.encode(r.case_id)},\"status\":${std.json.encode(st_label)},\"raw_status\":${std.json.encode(r.status)},\"reason\":${std.json.encode(r.reason)},\"kind\":${std.json.encode(r.kind)},\"total\":1,\"done\":$rex,\"executed\":$rex,\"passed\":$rp,\"failed\":$rf,\"state\":{\"passed\":$rp,\"failed\":$rf,\"blocked\":0,\"unexecuted\":$ru}}")
+            rcnt += 1
+        }
+        return rr(200, "OK", "{\"items\":[$ritems],\"total\":$rcnt}", state, false)
     }
     if m == "GET" && p == "/api/results" {
         let items: Vec<RunItem> = []
@@ -637,8 +700,31 @@ priv fn route_request(req: HttpRequest, state: PersistedState, required_token: s
         }
         return rr(200, "OK", "{\"ok\":true,\"cleared\":{\"cases\":$cleared_cases,\"runs\":$cleared_runs,\"cache_entries\":$cleared_cache,\"deliveries\":0,\"projects\":$cleared_projects,\"maintenance_locks\":0}}", next, true)
     }
-    if m == "GET" && (p == "/api/platform-accounts" || p == "/api/project-materials" || p == "/api/sync/conflicts") {
+    if m == "GET" && (p == "/api/platform-accounts" || p == "/api/sync/conflicts") {
         return rr(200, "OK", "{\"items\":[],\"total\":0}", state, false)
+    }
+    if m == "GET" && p == "/api/load-tests" {
+        return rr(200, "OK", "{\"items\":[],\"total\":0,\"limit\":50,\"offset\":0}", state, false)
+    }
+    if m == "GET" && p == "/api/project-materials" {
+        return rr(200, "OK", "{\"projects\":${std.json.encode(state.projects)},\"items\":[],\"total\":0}", state, false)
+    }
+    if m == "GET" && p.starts_with("/api/project-materials/") && p.len() > 23 {
+        let pm_pid = p[23..p.len()]
+        let .Some(pidx) = find_project_index(state.projects, pm_pid) else { return rr_err(404, "Not Found", "project_not_found", state) }
+        let kitems = ""
+        let kcnt: u64 = 0
+        for k in state.knowledge {
+            if k.project_id != pm_pid { continue }
+            if kcnt > 0 { kitems.push(",") }
+            let kname = "${k.id}.md"
+            kitems.push("{\"id\":${std.json.encode(k.id)},\"name\":${std.json.encode(kname)},\"title\":${std.json.encode(k.title)},\"category\":\"knowledge\",\"content\":${std.json.encode(k.content)},\"sha256\":\"\"}")
+            kcnt += 1
+        }
+        return rr(200, "OK", "{\"project\":${std.json.encode(state.projects[pidx])},\"items\":[$kitems],\"total\":$kcnt}", state, false)
+    }
+    if m == "GET" && p == "/favicon.ico" {
+        return RouteResult { response: "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n", state: state.clone(), dirty: false }
     }
     if m == "GET" && p == "/api/sync" {
         return rr(200, "OK", "{\"ok\":true,\"sync_dir\":${std.json.encode(state.settings.sync_dir)},\"error_dir\":${std.json.encode(state.settings.error_dir)},\"conflicts\":[],\"files\":[],\"exports\":[],\"last_scan\":null}", state, false)
@@ -710,7 +796,8 @@ priv fn route_request(req: HttpRequest, state: PersistedState, required_token: s
         if m == "GET" {
             let items: Vec<FolderItem> = []
             for f in state.folders { if f.project_id == fl_pid { items.push(f.clone()) } }
-            return rr(200, "OK", "{\"items\":${std.json.encode(items)},\"total\":${items.len()}}", state, false)
+            let fjson = std.json.encode(items)
+            return rr(200, "OK", "{\"items\":$fjson,\"folders\":$fjson,\"assignments\":{},\"revision\":${state.revision},\"total\":${items.len()}}", state, false)
         }
         if m == "POST" {
             let f = std.json.decode<FolderItem>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
@@ -768,7 +855,6 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                 .TooLarge => { resp_out = http_json_response(413, "Payload Too Large", "{\"error\":\"payload_too_large\"}"); should_close = true }
                 .BadRequest => { resp_out = http_json_response(400, "Bad Request", "{\"error\":\"malformed_http_request\"}"); should_close = true }
                 .Ok(raw) => {
-                    keep_alive = wants_keep_alive(raw)
                     let req = parse_http_request(raw)
                     if req.method == "GET" && is_static_ui_path(req.path) {
                         if !validate_request_boundary(req.host, req.origin) {
@@ -843,9 +929,9 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             resp_out = res.response
                         }
                     }
-                    if keep_alive && resp_out.contains("Connection: close\r\n") {
-                        resp_out = resp_out.replace("Connection: close\r\n", "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=64\r\n")
-                    }
+                    // Single-threaded loopback server: always close after one request so concurrent browser sockets never deadlock.
+                    keep_alive = false
+                    should_close = true
                 }
             }
             let _ = std.sys.Net.send(client, std.bytes.of_str(resp_out).view_of()) catch { std.sys.IoError { .. } => { should_close = true } }
