@@ -64,7 +64,7 @@ fn parse_phase(raw: str) -> Option<autoskill_lifecycle.Phase> {
 }
 
 pub fn help_text() -> str {
-    "autoskill-blood commands: version | serve [port] [max_reqs] [data_dir] | context <project_id> [data_dir] | run-pw <cmd> [args...] | doctor | scrub | validate | lock-key | xlsx-cell | evidence | grade | gate | emit-mjs | emit-e2e-py | preserve-reason | ipc-encode | dom-classify | gateway-check | secret-check | sec-audit | lifecycle-check <from> <to> | help\n"
+    "autoskill-blood commands: version | serve [port] [max_reqs] [data_dir] | context <project_id> [data_dir] | run-pw <cmd> [args...] | doctor | scrub | validate | lock-key | xlsx-cell | evidence | grade | gate | emit-mjs | emit-e2e-py | preserve-reason | ipc-encode | dom-classify | gateway-check | secret-check | sec-audit | lifecycle-check <from> <to> | normalize-route <url> | prioritize <json> | case-graph <json> | help\n"
 }
 
 fn grade_name(g: autoskill_stability.StabilityGrade) -> str {
@@ -387,6 +387,33 @@ pub fn main() -> u8 {
                     return 2
                 }
             }
+        }
+        if (verb == "normalize-route") {
+            if (args.len() < 2) {
+                std.sys.Stdio.write_out("usage: autoskill-blood normalize-route <url>\n") catch { std.sys.IoError { .. } => return 1 }
+                return 2
+            }
+            let pat = autoskill_server.normalize_route_pattern(args[1].clone())
+            std.sys.Stdio.write_out("route_pattern=$pat\n") catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        if (verb == "prioritize") {
+            if (args.len() < 2) {
+                std.sys.Stdio.write_out("usage: autoskill-blood prioritize <json>\n") catch { std.sys.IoError { .. } => return 1 }
+                return 2
+            }
+            let (code, out_json) = autoskill_server.cli_prioritize_json(args[1].clone())
+            std.sys.Stdio.write_out("$out_json\n") catch { std.sys.IoError { .. } => return 1 }
+            return code.to_u8()
+        }
+        if (verb == "case-graph") {
+            if (args.len() < 2) {
+                std.sys.Stdio.write_out("usage: autoskill-blood case-graph <json>\n") catch { std.sys.IoError { .. } => return 1 }
+                return 2
+            }
+            let (code, out_json) = autoskill_server.cli_case_graph_json(args[1].clone())
+            std.sys.Stdio.write_out("$out_json\n") catch { std.sys.IoError { .. } => return 1 }
+            return code.to_u8()
         }
         if (verb == "help" || verb == "--help") {
             std.sys.Stdio.write_out(help_text()) catch { std.sys.IoError { .. } => return 1 }

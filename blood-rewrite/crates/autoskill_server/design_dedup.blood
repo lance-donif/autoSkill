@@ -1,0 +1,588 @@
+namespace autoskill_server
+
+// Track 3 (design/deduplicate.mts + inventory/constraints.mts):
+// - normalize_feature_id, build_scenario_signature, deduplicate_scenarios + POST /api/design/deduplicate
+// - unwrap_constraints_json + POST /api/inventory/unwrap-constraints
+
+fn clean_collapse_ws(raw: str) -> str {
+    let t = raw.trim()
+    let out = ""
+    let in_ws = false
+    let i: u64 = 0
+    while (i < t.len()) {
+        let b = t.byte(i)
+        if (b == 32 || b == 9 || b == 10 || b == 13) {
+            if (!in_ws) {
+                out.push(" ")
+                in_ws = true
+            }
+        } else {
+            in_ws = false
+            out.push(t[i..(i + 1)].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+fn ascii_upper_str(raw: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while (i < raw.len()) {
+        let b = raw.byte(i)
+        if (b >= 97 && b <= 122) {
+            let ub = b - 32
+            let buf: Vec<u8> = [ub]
+            out.push(std.text.from_utf8(buf) ?? "")
+        } else {
+            out.push(raw[i..(i + 1)].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn normalize_feature_id(raw: str) -> str {
+    let u = ascii_upper_str(raw.trim())
+    let out = ""
+    let prev_us = false
+    let i: u64 = 0
+    while (i < u.len()) {
+        let b = u.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 46 || b >= 128
+        if (ok) {
+            out.push(u[i..(i + 1)].clone())
+            prev_us = false
+        } else if (!prev_us && out.len() > 0) {
+            out.push("_")
+            prev_us = true
+        }
+        i += 1
+    }
+    // trim trailing '_'
+    let end = out.len()
+    while (end > 0 && out.byte(end - 1) == 95) { end -= 1 }
+    let trimmed = out[0..end].clone()
+    if (trimmed == "") { "CONTROL" } else { trimmed }
+}
+
+@derive(std.Json)
+pub struct DedupScenarioItem {
+    pub scenario_id: str = ""
+    pub feature_id: str = ""
+    pub method: str = ""
+    pub partition_key: str = ""
+    pub input_json: str = "null"
+}
+
+@derive(std.Json)
+pub struct DedupExistingCase {
+    pub id: str = ""
+    pub scenario_id: str = ""
+    pub feature_id: str = ""
+    pub method: str = ""
+    pub partition_key: str = ""
+    pub input_json: str = ""
+}
+
+@derive(std.Json)
+pub struct DedupDuplicateRecord {
+    pub scenario_id: str
+    pub matched: bool
+    pub matched_case_id: str
+    pub signature: str
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct DedupStats {
+    pub input_count: u64
+    pub kept_count: u64
+    pub duplicate_count: u64
+    pub existing_match_count: u64
+}
+
+pub struct DeduplicateScenariosResult {
+    pub kept: Vec<DedupScenarioItem>
+    pub matched_existing: Vec<DedupDuplicateRecord>
+    pub duplicates: Vec<DedupDuplicateRecord>
+    pub stats: DedupStats
+}
+
+pub fn build_scenario_signature(item: DedupScenarioItem) -> str {
+    let fid = if (item.feature_id.trim() != "") { normalize_feature_id(item.feature_id.clone()) } else { "" }
+    let m = ascii_lower(clean_collapse_ws(item.method.clone()))
+    let pk = ascii_lower(clean_collapse_ws(item.partition_key.clone()))
+    let inp_sig = "null"
+    if (item.input_json.trim() != "") {
+        let (ok, jv) = parse_json_val(item.input_json.clone())
+        if (ok) { inp_sig = canonicalize_json_val(jv) }
+    }
+    "$fid|$m|$pk|$inp_sig"
+}
+
+fn kv_lookup(pairs: Vec<(str, str)>, key: str) -> str {
+    let i: u64 = 0
+    while (i < pairs.len()) {
+        let (k, v) = pairs[i]
+        if (k == key) { return v.clone() }
+        i += 1
+    }
+    ""
+}
+
+fn kv_put_if_absent(pairs: Vec<(str, str)>, key: str, val: str) -> Vec<(str, str)> {
+    if (key == "" || kv_lookup(pairs.clone(), key.clone()) != "") {
+        return pairs.clone()
+    }
+    let out = pairs.clone()
+    out.push((key.clone(), val.clone()))
+    out
+}
+
+pub fn deduplicate_scenarios(scenarios: Vec<DedupScenarioItem>, existing: Vec<DedupExistingCase>) -> DeduplicateScenariosResult {
+    let by_sid: Vec<(str, str)> = []
+    let by_sig: Vec<(str, str)> = []
+    let by_part: Vec<(str, str)> = []
+    let by_finp: Vec<(str, str)> = []
+
+    let ei: u64 = 0
+    while (ei < existing.len()) {
+        let ex = existing[ei].clone()
+        let cid = if (ex.id.trim() != "") { ex.id.trim() }
+                  else if (ex.scenario_id.trim() != "") { ex.scenario_id.trim() }
+                  else { let n = ei + 1; "EXISTING_$n" }
+        let esid = ascii_upper_str(clean_collapse_ws(ex.scenario_id.clone()))
+        if (esid != "") {
+            by_sid = kv_put_if_absent(by_sid, esid, cid.clone())
+        }
+        if (ex.feature_id.trim() != "") {
+            let fid = normalize_feature_id(ex.feature_id.clone())
+            if (ex.method.trim() != "") {
+                let sig = build_scenario_signature(DedupScenarioItem {
+                    scenario_id: ex.scenario_id.clone()
+                    feature_id: fid.clone()
+                    method: ex.method.clone()
+                    partition_key: ex.partition_key.clone()
+                    input_json: if (ex.input_json.trim() != "") { ex.input_json.clone() } else { "null" }
+                })
+                by_sig = kv_put_if_absent(by_sig, sig, cid.clone())
+            }
+            let pk = ascii_lower(clean_collapse_ws(ex.partition_key.clone()))
+            if (pk != "") {
+                by_part = kv_put_if_absent(by_part, "$fid|$pk", cid.clone())
+            }
+            if (ex.input_json.trim() != "") {
+                let (ok, jv) = parse_json_val(ex.input_json.clone())
+                if (ok) {
+                    let cs = canonicalize_json_val(jv)
+                    by_finp = kv_put_if_absent(by_finp, "$fid|$cs", cid.clone())
+                }
+            }
+        }
+        ei += 1
+    }
+
+    let kept: Vec<DedupScenarioItem> = []
+    let matched_existing: Vec<DedupDuplicateRecord> = []
+    let duplicates: Vec<DedupDuplicateRecord> = []
+    let seen_sigs: Vec<str> = []
+    let seen_sids: Vec<str> = []
+
+    let i: u64 = 0
+    while (i < scenarios.len()) {
+        let sc = scenarios[i].clone()
+        let sig = build_scenario_signature(sc.clone())
+        let sid_u = ascii_upper_str(clean_collapse_ws(sc.scenario_id.clone()))
+        let fid = if (sc.feature_id.trim() != "") { normalize_feature_id(sc.feature_id.clone()) } else { "" }
+        let pk = ascii_lower(clean_collapse_ws(sc.partition_key.clone()))
+
+        let hit_cid = if (sid_u != "") { kv_lookup(by_sid.clone(), sid_u.clone()) } else { "" }
+        if (hit_cid == "") { hit_cid = kv_lookup(by_sig.clone(), sig.clone()) }
+        if (hit_cid == "" && fid != "" && pk != "") { hit_cid = kv_lookup(by_part.clone(), "$fid|$pk") }
+        if (hit_cid == "" && fid != "" && sc.input_json.trim() != "") {
+            let (ok, jv) = parse_json_val(sc.input_json.clone())
+            if (ok) {
+                let cs = canonicalize_json_val(jv)
+                hit_cid = kv_lookup(by_finp.clone(), "$fid|$cs")
+            }
+        }
+        if (hit_cid != "") {
+            let rec = DedupDuplicateRecord {
+                scenario_id: sc.scenario_id.clone()
+                matched: true
+                matched_case_id: hit_cid
+                signature: sig
+                reason: "matches_existing_case"
+            }
+            matched_existing.push(rec.clone())
+            duplicates.push(rec)
+            i += 1
+            continue
+        }
+        let dup_sig = sig != "" && vec_contains_str(seen_sigs.clone(), sig.clone())
+        let dup_sid = sid_u != "" && vec_contains_str(seen_sids.clone(), sid_u.clone())
+        if (dup_sig || dup_sid) {
+            duplicates.push(DedupDuplicateRecord {
+                scenario_id: sc.scenario_id.clone()
+                matched: false
+                matched_case_id: ""
+                signature: sig
+                reason: "duplicate_generated_scenario"
+            })
+            i += 1
+            continue
+        }
+        if (sig != "") { seen_sigs.push(sig) }
+        if (sid_u != "") { seen_sids.push(sid_u) }
+        kept.push(sc)
+        i += 1
+    }
+
+    DeduplicateScenariosResult {
+        kept: kept.clone()
+        matched_existing: matched_existing.clone()
+        duplicates: duplicates.clone()
+        stats: DedupStats {
+            input_count: scenarios.len()
+            kept_count: kept.len()
+            duplicate_count: duplicates.len()
+            existing_match_count: matched_existing.len()
+        }
+    }
+}
+
+@derive(std.Json)
+struct DedupReq {
+    scenarios: Vec<DedupScenarioItem>
+    existing_cases: Vec<DedupExistingCase> = []
+}
+
+pub fn route_design_deduplicate(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<DedupReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_dedup_json\"}")
+                state: clone_state(state)
+                dirty: false
+            }
+        }
+    }
+    let res = deduplicate_scenarios(req.scenarios, req.existing_cases)
+    let k_json = std.json.encode(res.kept)
+    let m_json = std.json.encode(res.matched_existing)
+    let d_json = std.json.encode(res.duplicates)
+    let s_json = std.json.encode(res.stats)
+    RouteResult {
+        response: http_json_response(200, "OK", "{\"ok\":true,\"scenarios\":$k_json,\"matched_existing\":$m_json,\"duplicates\":$d_json,\"stats\":$s_json,\"backend\":\"blood\"}")
+        state: clone_state(state)
+        dirty: false
+    }
+}
+
+// Track 3: inventory/constraints.mts::unwrapConstraints
+fn obj_get(entries: Vec<JsonKv>, key: str) -> (bool, JsonVal) {
+    let i: u64 = 0
+    while (i < entries.len()) {
+        if (entries[i].key == key) {
+            return (true, clone_json_val(entries[i].val))
+        }
+        i += 1
+    }
+    (false, .Null)
+}
+
+fn unwrap_value_layers(v: JsonVal) -> (bool, JsonVal) {
+    let cur = clone_json_val(v)
+    let guard: u64 = 0
+    while (guard < 8) {
+        guard += 1
+        match (cur) {
+            .Obj { entries: ents } => {
+                let (has_v, inner) = obj_get(ents, "value")
+                let (has_s, _) = obj_get(ents, "source")
+                if (has_v && (has_s || ents.len() == 1)) {
+                    cur = inner
+                    continue
+                }
+                break
+            }
+            _ => break
+        }
+    }
+    match (cur) {
+        .Null => (false, .Null)
+        .Str { v: s } => {
+            let tl = ascii_lower(s.trim())
+            if (tl == "" || tl == "unknown") { return (false, .Null) }
+            (true, .Str { v: s.trim() })
+        }
+        _ => (true, cur)
+    }
+}
+
+fn normalize_type_token(v: JsonVal) -> str {
+    match (v) {
+        .Str { v: s } => {
+            let tl = ascii_lower(s.trim())
+            if (tl == "" || tl == "unknown" || tl == "button" || tl == "submit" || tl == "reset"
+                || tl == "a" || tl == "div" || tl == "span" || tl == "li" || tl == "ul" || tl == "nav" || tl == "form") {
+                return ""
+            }
+            tl
+        }
+        _ => ""
+    }
+}
+
+fn pick_constraint_field(entries: Vec<JsonKv>, canonical: str) -> (bool, JsonVal) {
+    let (ok0, v0) = obj_get(entries, canonical.clone())
+    if (ok0) { return (true, v0) }
+    if (canonical == "minlength") {
+        let (ok1, v1) = obj_get(entries, "minLength"); if (ok1) { return (true, v1) }
+        return obj_get(entries, "min_length")
+    }
+    if (canonical == "maxlength") {
+        let (ok1, v1) = obj_get(entries, "maxLength"); if (ok1) { return (true, v1) }
+        return obj_get(entries, "max_length")
+    }
+    if (canonical == "readonly") {
+        let (ok1, v1) = obj_get(entries, "readOnly"); if (ok1) { return (true, v1) }
+        return obj_get(entries, "read_only")
+    }
+    if (canonical == "type") {
+        let (ok1, v1) = obj_get(entries, "input_type"); if (ok1) { return (true, v1) }
+        let (ok2, v2) = obj_get(entries, "inputType"); if (ok2) { return (true, v2) }
+        return obj_get(entries, "dataType")
+    }
+    if (canonical == "minSize") {
+        let (ok1, v1) = obj_get(entries, "min_size"); if (ok1) { return (true, v1) }
+        return obj_get(entries, "min_size_bytes")
+    }
+    if (canonical == "maxSize") {
+        let (ok1, v1) = obj_get(entries, "max_size"); if (ok1) { return (true, v1) }
+        return obj_get(entries, "max_size_bytes")
+    }
+    if (canonical == "maxFiles") { return obj_get(entries, "max_files") }
+    if (canonical == "minDate") { return obj_get(entries, "min_date") }
+    if (canonical == "maxDate") { return obj_get(entries, "max_date") }
+    if (canonical == "exclusiveMin") { return obj_get(entries, "exclusive_min") }
+    if (canonical == "exclusiveMax") { return obj_get(entries, "exclusive_max") }
+    if (canonical == "isDateRange") {
+        let (ok1, v1) = obj_get(entries, "is_date_range"); if (ok1) { return (true, v1) }
+        let (ok2, v2) = obj_get(entries, "date_range"); if (ok2) { return (true, v2) }
+        return obj_get(entries, "is_range")
+    }
+    if (canonical == "defaultValue") {
+        let (ok1, v1) = obj_get(entries, "default_value"); if (ok1) { return (true, v1) }
+        return obj_get(entries, "default")
+    }
+    if (canonical == "valid_sample") { return obj_get(entries, "validSample") }
+    if (canonical == "pageSize") { return obj_get(entries, "page_size") }
+    if (canonical == "totalItems") { return obj_get(entries, "total_items") }
+    if (canonical == "totalPages") {
+        let (ok1, v1) = obj_get(entries, "total_pages"); if (ok1) { return (true, v1) }
+        return obj_get(entries, "maxPage")
+    }
+    (false, .Null)
+}
+
+fn is_signed_number_str(s: str) -> bool {
+    if (s.len() == 0) { return false }
+    let i: u64 = if (s.byte(0) == 45) { 1 } else { 0 }
+    if (i >= s.len()) { return false }
+    let dots: u64 = 0
+    let digits: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b >= 48 && b <= 57) { digits += 1 }
+        else if (b == 46 && dots == 0) { dots += 1 }
+        else { return false }
+        i += 1
+    }
+    digits > 0
+}
+
+fn normalize_constraint_val(key: str, v: JsonVal) -> (bool, JsonVal) {
+    if (key == "type") {
+        let nt = normalize_type_token(v)
+        if (nt == "") { return (false, .Null) }
+        return (true, .Str { v: nt })
+    }
+    if (key == "required" || key == "multiple" || key == "disabled" || key == "readonly"
+        || key == "exclusiveMin" || key == "exclusiveMax" || key == "clearable" || key == "isDateRange" || key == "sortable") {
+        match (v) {
+            .Bool { v: b } => return (true, .Bool { v: b })
+            .Str { v: s } => {
+                let tl = ascii_lower(s.trim())
+                if (tl == "true") { return (true, .Bool { v: true }) }
+                if (tl == "false") { return (true, .Bool { v: false }) }
+                return (false, .Null)
+            }
+            _ => return (false, .Null)
+        }
+    }
+    if (key == "minlength" || key == "maxlength" || key == "maxFiles" || key == "totalItems" || key == "pageSize" || key == "totalPages") {
+        let min_v: u64 = if (key == "pageSize" || key == "totalPages") { 1 } else { 0 }
+        match (v) {
+            .Num { raw: r } => {
+                if (r.starts_with("-") || !is_all_digits(r.clone())) { return (false, .Null) }
+                if (traffic_parse_u64(r.clone()) < min_v) { return (false, .Null) }
+                return (true, .Num { raw: r.clone() })
+            }
+            .Str { v: s } => {
+                let t = s.trim()
+                if (!is_all_digits(t.clone())) { return (false, .Null) }
+                if (traffic_parse_u64(t.clone()) < min_v) { return (false, .Null) }
+                return (true, .Num { raw: t })
+            }
+            _ => return (false, .Null)
+        }
+    }
+    if (key == "min" || key == "max" || key == "step" || key == "minDate" || key == "maxDate") {
+        match (v) {
+            .Num { raw: r } => return (true, .Num { raw: r.clone() })
+            .Str { v: s } => {
+                let t = s.trim()
+                if (is_signed_number_str(t.clone())) { return (true, .Num { raw: t }) }
+                return (true, .Str { v: t })
+            }
+            _ => return (false, .Null)
+        }
+    }
+    if (key == "minSize" || key == "maxSize") {
+        match (v) {
+            .Num { raw: r } => {
+                if (r.starts_with("-")) { return (false, .Null) }
+                return (true, .Num { raw: r.clone() })
+            }
+            .Str { v: s } => {
+                let t = s.trim()
+                if (is_all_digits(t.clone())) { return (true, .Num { raw: t }) }
+                return (true, .Str { v: t })
+            }
+            _ => return (false, .Null)
+        }
+    }
+    match (v) {
+        .Bool { v: b } => (true, .Bool { v: b })
+        .Num { raw: r } => (true, .Num { raw: r.clone() })
+        .Str { v: s } => (true, .Str { v: s.trim() })
+        .Arr { items: arr } => if (arr.len() > 0) { (true, clone_json_val(v)) } else { (false, .Null) }
+        .Obj { entries: ents } => if (ents.len() > 0) { (true, clone_json_val(v)) } else { (false, .Null) }
+        .Null => (false, .Null)
+    }
+}
+
+pub fn unwrap_constraints_json(raw_json: str, input_type_opt: str) -> str {
+    let (ok, val) = parse_json_val(raw_json)
+    if (!ok) { return "{}" }
+    let entries: Vec<JsonKv> = match (val) {
+        .Obj { entries: e } => e
+        _ => return "{}"
+    }
+    let raw_type_str = ""
+    let (has_rt, rt_v) = pick_constraint_field(entries, "type")
+    if (has_rt) {
+        let (uok, uv) = unwrap_value_layers(rt_v)
+        if (uok) { raw_type_str = normalize_type_token(uv) }
+    }
+    let eff_type = if (input_type_opt.trim() != "") {
+        normalize_type_token(.Str { v: input_type_opt.trim() })
+    } else {
+        raw_type_str
+    }
+
+    let keys: Vec<str> = [
+        "required", "min", "max", "step", "minlength", "maxlength", "pattern",
+        "type", "options", "accept", "multiple", "disabled", "readonly",
+        "minSize", "maxSize", "maxFiles", "minDate", "maxDate", "isDateRange",
+        "startDateField", "endDateField", "exclusiveMin", "exclusiveMax",
+        "clearable", "defaultValue", "valid_sample", "sortable", "sortField",
+        "pageSizeOptions", "pageSize", "totalItems", "totalPages", "filters",
+        "parameters", "criticalRules", "states", "transitions", "initial_state",
+        "invalid_transitions", "permissions", "roles", "allowed_roles",
+        "readonly_roles", "denied_roles"
+    ]
+    let out_entries: Vec<JsonKv> = []
+    let i: u64 = 0
+    while (i < keys.len()) {
+        let k = keys[i].clone()
+        let (found, raw_v) = pick_constraint_field(entries, k.clone())
+        if (found) {
+            let (uok, uv) = unwrap_value_layers(raw_v)
+            if (uok) {
+                let (nok, nv) = normalize_constraint_val(k.clone(), uv)
+                if (nok) {
+                    let drop = false
+                    if (k == "accept" && eff_type != "" && eff_type != "file") {
+                        drop = true
+                    }
+                    if (k == "multiple" && eff_type != "" && eff_type != "file" && eff_type != "select" && eff_type != "email") {
+                        let is_true = match (nv) {
+                            .Bool { v: b } => b
+                            _ => false
+                        }
+                        if (!is_true) { drop = true }
+                    }
+                    if (!drop) {
+                        out_entries.push(JsonKv { key: k, val: nv })
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    encode_json_val(.Obj { entries: out_entries })
+}
+
+@derive(std.Json)
+struct UnwrapConstraintsReq {
+    constraints_json: str
+    input_type: str = ""
+}
+
+pub fn route_inventory_unwrap_constraints(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<UnwrapConstraintsReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_constraints_json\"}")
+                state: clone_state(state)
+                dirty: false
+            }
+        }
+    }
+    let unwrapped = unwrap_constraints_json(req.constraints_json, req.input_type)
+    RouteResult {
+        response: http_json_response(200, "OK", "{\"ok\":true,\"constraints\":$unwrapped,\"backend\":\"blood\"}")
+        state: clone_state(state)
+        dirty: false
+    }
+}
+
+test "R70 design deduplicate and inventory unwrapConstraints" {
+    let d1 = deduplicate_scenarios([
+        DedupScenarioItem { scenario_id: "S1", feature_id: "f1", method: "boundary", partition_key: "min", input_json: "{\"x\":0}" },
+        DedupScenarioItem { scenario_id: "S2", feature_id: "f1", method: "boundary", partition_key: "min", input_json: "{\"x\":0}" },
+    ], [])
+    assert d1.stats.kept_count == 1 && d1.stats.duplicate_count == 1 && d1.duplicates[0].reason == "duplicate_generated_scenario"
+
+    let d2 = deduplicate_scenarios([
+        DedupScenarioItem { scenario_id: "S1", feature_id: "f1", method: "boundary", partition_key: "min", input_json: "null" },
+    ], [
+        DedupExistingCase { id: "C1", scenario_id: "s1" },
+    ])
+    assert d2.stats.kept_count == 0 && d2.stats.existing_match_count == 1 && d2.matched_existing[0].matched_case_id == "C1"
+
+    let c1 = unwrap_constraints_json("{\"min\":{\"value\":0,\"source\":\"dom\"},\"required\":{\"value\":false,\"source\":\"requirement\"},\"max\":\"unknown\",\"minlength\":{\"value\":{\"value\":\"3\",\"source\":\"source\"},\"source\":\"dom\"}}", "")
+    assert c1 == "{\"required\":false,\"min\":0,\"minlength\":3}"
+
+    let c2 = unwrap_constraints_json("{\"type\":\"text\",\"accept\":\".pdf\",\"multiple\":false}", "")
+    assert c2 == "{\"type\":\"text\"}"
+
+    let c3 = unwrap_constraints_json("{\"minLength\":\"5\",\"max_length\":20,\"readOnly\":\"true\"}", "")
+    assert c3 == "{\"minlength\":5,\"maxlength\":20,\"readonly\":true}"
+
+    let c4 = unwrap_constraints_json("{\"type\":\"file\",\"maxSize\":\"2MB\",\"disabled\":false,\"min\":0}", "number")
+    assert c4 == "{\"min\":0,\"type\":\"file\",\"disabled\":false,\"maxSize\":\"2MB\"}"
+}

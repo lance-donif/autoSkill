@@ -285,6 +285,31 @@ struct DesignPrioritizeReq {
     priority: str
 }
 
+pub fn cli_prioritize_json(body: str) -> (u64, str) {
+    let req = std.json.decode<DesignPrioritizeReq>(body) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"error\":\"invalid_prioritize_json\"}")
+        }
+    }
+    let res = score_scenario_priority(
+        req.scenario_id,
+        req.feature_id,
+        req.partition_key,
+        req.title,
+        req.expected,
+        req.domain,
+        req.module_name,
+        req.method,
+        req.expect_outcome,
+        req.critical_rule,
+        req.priority,
+    )
+    let r_json = std.json.encode(res.reasons)
+    let ep = json_escape(res.priority)
+    let sc = res.score
+    (0, "{\"ok\":true,\"priority\":\"$ep\",\"score\":$sc,\"reasons\":$r_json,\"backend\":\"blood\"}")
+}
+
 pub fn route_design_prioritize(state: PersistedState, body: str) -> RouteResult {
     let req = std.json.decode<DesignPrioritizeReq>(body) catch {
         std.json.Bad { .. } => {

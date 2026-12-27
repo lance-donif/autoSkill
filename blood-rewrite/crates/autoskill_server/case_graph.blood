@@ -1,0 +1,246 @@
+namespace autoskill_server
+
+// Track 5 (root case-graph.mts):
+// - visit_dependency_closure, is_valid_postcondition_list, validate_postcondition_closure
+// - POST /api/cases/validate-graph + CLI case-graph helper
+
+@derive(std.Json)
+pub struct CaseGraphNode {
+    pub id: str
+    pub kind: str = ""
+    pub lifecycle: str = "active"
+    pub depends_on: Vec<str> = []
+    pub has_postconditions: bool = false
+    pub postconditions: Vec<str> = []
+    pub oracle_source: str = ""
+}
+
+pub struct CaseGraphOutcome {
+    pub ok: bool
+    pub order: Vec<str>
+    pub error_code: str
+    pub message: str
+}
+
+fn find_graph_node(cases: Vec<CaseGraphNode>, id: str) -> (bool, CaseGraphNode) {
+    let i: u64 = 0
+    while (i < cases.len()) {
+        if (cases[i].id == id) {
+            return (true, cases[i].clone())
+        }
+        i += 1
+    }
+    (false, CaseGraphNode { id: "" })
+}
+
+fn format_cycle_trail(trail: Vec<str>, target: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while (i < trail.len()) {
+        if (i > 0) { out.push(" → ") }
+        out.push(trail[i].clone())
+        i += 1
+    }
+    if (trail.len() > 0) { out.push(" → ") }
+    out.push(target)
+    out
+}
+
+fn dfs_visit_closure(
+    case_id: str,
+    cases: Vec<CaseGraphNode>,
+    visited: Vec<str>,
+    visiting: Vec<str>,
+    trail: Vec<str>,
+    order: Vec<str>,
+) -> (bool, str, str, Vec<str>, Vec<str>) {
+    if (vec_contains_str(visited.clone(), case_id.clone())) {
+        return (true, "", "", visited.clone(), order.clone())
+    }
+    if (vec_contains_str(visiting.clone(), case_id.clone())) {
+        let cyc = format_cycle_trail(trail, case_id)
+        return (false, "cycle", "前置用例形成了循环：$cyc", visited.clone(), order.clone())
+    }
+    let (found, node) = find_graph_node(cases.clone(), case_id.clone())
+    if (!found) {
+        return (false, "missing_dependency", "前置用例 $case_id 不存在或已归档", visited.clone(), order.clone())
+    }
+    let next_visiting = visiting.clone()
+    next_visiting.push(case_id.clone())
+    let next_trail = trail.clone()
+    next_trail.push(case_id.clone())
+
+    let cur_visited = visited.clone()
+    let cur_order = order.clone()
+    let i: u64 = 0
+    while (i < node.depends_on.len()) {
+        let dep = node.depends_on[i].clone()
+        let (ok, ec, msg, nv, no) = dfs_visit_closure(dep, cases.clone(), cur_visited, next_visiting.clone(), next_trail.clone(), cur_order)
+        if (!ok) {
+            return (false, ec, msg, nv.clone(), no.clone())
+        }
+        cur_visited = nv
+        cur_order = no
+        i += 1
+    }
+    cur_visited.push(case_id.clone())
+    cur_order.push(case_id.clone())
+    (true, "", "", cur_visited.clone(), cur_order.clone())
+}
+
+pub fn is_valid_postcondition_list(node: CaseGraphNode) -> bool {
+    if (node.kind != "api") { return false }
+    if (node.postconditions.len() == 0) { return false }
+    let seen: Vec<str> = []
+    let i: u64 = 0
+    while (i < node.postconditions.len()) {
+        let t = node.postconditions[i].clone()
+        if (t == "") { return false }
+        if (vec_contains_str(seen.clone(), t.clone())) { return false }
+        seen.push(t)
+        i += 1
+    }
+    true
+}
+
+pub fn validate_postcondition_closure(chosen: Vec<str>, cases: Vec<CaseGraphNode>) -> CaseGraphOutcome {
+    let visited: Vec<str> = []
+    let order: Vec<str> = []
+    let ci: u64 = 0
+    while (ci < chosen.len()) {
+        let cid = chosen[ci].clone()
+        let (ok, ec, msg, nv, no) = dfs_visit_closure(cid, cases.clone(), visited, [], [], order)
+        if (!ok) {
+            return CaseGraphOutcome { ok: false, order: [], error_code: ec, message: msg }
+        }
+        visited = nv
+        order = no
+        ci += 1
+    }
+    let oi: u64 = 0
+    while (oi < order.len()) {
+        let id = order[oi].clone()
+        let (found, c) = find_graph_node(cases.clone(), id.clone())
+        if (found && c.has_postconditions) {
+            if (!is_valid_postcondition_list(c.clone())) {
+                return CaseGraphOutcome {
+                    ok: false
+                    order: []
+                    error_code: "invalid_postconditions"
+                    message: "$id.extensions.postconditions 必须是非空且不重复的 API 用例编号列表"
+                }
+            }
+            let ti: u64 = 0
+            while (ti < c.postconditions.len()) {
+                let target_id = c.postconditions[ti].clone()
+                let (tfound, target) = find_graph_node(cases.clone(), target_id.clone())
+                if (target_id == id || !tfound || target.lifecycle != "active" || target.kind != "api") {
+                    return CaseGraphOutcome {
+                        ok: false
+                        order: []
+                        error_code: "invalid_postcondition_target"
+                        message: "$id 的后置验证 $target_id 必须指向另一个存在且启用的 API 用例"
+                    }
+                }
+                if (target.oracle_source == "observation") {
+                    return CaseGraphOutcome {
+                        ok: false
+                        order: []
+                        error_code: "observation_only_oracle"
+                        message: "$id 的后置验证 $target_id 必须包含独立接口预期"
+                    }
+                }
+                ti += 1
+            }
+        }
+        oi += 1
+    }
+    CaseGraphOutcome { ok: true, order: order, error_code: "", message: "" }
+}
+
+@derive(std.Json)
+struct CaseGraphReq {
+    chosen: Vec<str>
+    cases: Vec<CaseGraphNode>
+}
+
+pub fn cli_case_graph_json(body: str) -> (u64, str) {
+    let req = std.json.decode<CaseGraphReq>(body) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"error\":\"invalid_case_graph_json\"}")
+        }
+    }
+    let res = validate_postcondition_closure(req.chosen, req.cases)
+    if (res.ok) {
+        let ord = std.json.encode(res.order)
+        return (0, "{\"ok\":true,\"order\":$ord,\"backend\":\"blood\"}")
+    }
+    let ec = json_escape(res.error_code)
+    let em = json_escape(res.message)
+    (1, "{\"ok\":false,\"error\":\"$ec\",\"message\":\"$em\",\"backend\":\"blood\"}")
+}
+
+pub fn route_case_graph_validate(state: PersistedState, body: str) -> RouteResult {
+    let (code, payload) = cli_case_graph_json(body)
+    if (code == 2) {
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", payload)
+            state: clone_state(state)
+            dirty: false
+        }
+    }
+    if (code == 1) {
+        return RouteResult {
+            response: http_json_response(422, "Unprocessable Entity", payload)
+            state: clone_state(state)
+            dirty: false
+        }
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", payload)
+        state: clone_state(state)
+        dirty: false
+    }
+}
+
+test "R70 case-graph.mts dependency closure and postcondition validation" {
+    // 1. Diamond DAG post-order dedup
+    let r1 = validate_postcondition_closure(["C"], [
+        CaseGraphNode { id: "A", kind: "api" },
+        CaseGraphNode { id: "B", kind: "api", depends_on: ["A"] },
+        CaseGraphNode { id: "C", kind: "api", depends_on: ["B", "A"] },
+    ])
+    assert r1.ok && r1.order.len() == 3 && r1.order[0] == "A" && r1.order[1] == "B" && r1.order[2] == "C"
+
+    // 2. Cycle detection with exact trail
+    let r2 = validate_postcondition_closure(["A"], [
+        CaseGraphNode { id: "A", kind: "api", depends_on: ["B"] },
+        CaseGraphNode { id: "B", kind: "api", depends_on: ["A"] },
+    ])
+    assert !r2.ok && r2.error_code == "cycle" && r2.message.contains("A → B → A")
+
+    // 3. Missing dependency
+    let r3 = validate_postcondition_closure(["A"], [
+        CaseGraphNode { id: "A", kind: "api", depends_on: ["MISSING"] },
+    ])
+    assert !r3.ok && r3.error_code == "missing_dependency"
+
+    // 4. UI kind rejected for postconditions
+    let r4 = validate_postcondition_closure(["UI1"], [
+        CaseGraphNode { id: "UI1", kind: "ui", has_postconditions: true, postconditions: ["API2"] },
+        CaseGraphNode { id: "API2", kind: "api" },
+    ])
+    assert !r4.ok && r4.error_code == "invalid_postconditions"
+
+    // 5. Observation-only oracle rejected + self-reference rejected
+    let r5 = validate_postcondition_closure(["API1"], [
+        CaseGraphNode { id: "API1", kind: "api", has_postconditions: true, postconditions: ["API2"] },
+        CaseGraphNode { id: "API2", kind: "api", oracle_source: "observation" },
+    ])
+    assert !r5.ok && r5.error_code == "observation_only_oracle"
+
+    let r6 = validate_postcondition_closure(["API1"], [
+        CaseGraphNode { id: "API1", kind: "api", has_postconditions: true, postconditions: ["API1"] },
+    ])
+    assert !r6.ok && r6.error_code == "invalid_postcondition_target"
+}

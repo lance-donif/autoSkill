@@ -1,0 +1,800 @@
+namespace autoskill_server
+
+// Shared dynamic JSON AST + Track 1 (har.mts inferSchema/mergeSchemas)
+// + Track 2 (replay/api.mts redact) + Track 3 (design/deduplicate.mts canonicalizeInput)
+
+pub struct JsonKv {
+    pub key: str
+    pub val: JsonVal
+}
+
+pub enum JsonVal {
+    Null
+    Bool { v: bool }
+    Num { raw: str }
+    Str { v: str }
+    Arr { items: Vec<JsonVal> }
+    Obj { entries: Vec<JsonKv> }
+}
+
+pub fn clone_json_val(v: JsonVal) -> JsonVal {
+    match (v) {
+        .Null => .Null
+        .Bool { v: b } => .Bool { v: b }
+        .Num { raw: r } => .Num { raw: r.clone() }
+        .Str { v: s } => .Str { v: s.clone() }
+        .Arr { items: arr } => {
+            let out: Vec<JsonVal> = []
+            let i: u64 = 0
+            while (i < arr.len()) {
+                out.push(clone_json_val(arr[i]))
+                i += 1
+            }
+            .Arr { items: out }
+        }
+        .Obj { entries: ents } => {
+            let out: Vec<JsonKv> = []
+            let i: u64 = 0
+            while (i < ents.len()) {
+                out.push(JsonKv { key: ents[i].key.clone(), val: clone_json_val(ents[i].val) })
+                i += 1
+            }
+            .Obj { entries: out }
+        }
+    }
+}
+
+fn skip_ws(s: str, pos: u64) -> u64 {
+    let i = pos
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b == 32 || b == 9 || b == 10 || b == 13) {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+fn parse_json_string(s: str, pos: u64) -> (bool, str, u64) {
+    if (pos >= s.len() || s.byte(pos) != 34) {
+        return (false, "", pos)
+    }
+    let out = ""
+    let i = pos + 1
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b == 34) {
+            return (true, out, i + 1)
+        }
+        if (b == 92) {
+            if (i + 1 >= s.len()) { return (false, "", i) }
+            let esc = s.byte(i + 1)
+            if (esc == 34) { out.push("\"") }
+            else if (esc == 92) { out.push("\\") }
+            else if (esc == 47) { out.push("/") }
+            else if (esc == 110) { out.push("\n") }
+            else if (esc == 114) { out.push("\r") }
+            else if (esc == 116) { out.push("\t") }
+            else if (esc == 117 && i + 5 < s.len()) {
+                // keep literal \uXXXX escape sequence for simplicity if non-ASCII
+                out.push(s[i..(i + 6)].clone())
+                i += 6
+                continue
+            } else {
+                out.push(s[(i + 1)..(i + 2)].clone())
+            }
+            i += 2
+            continue
+        }
+        // copy non-escape run up to next quote or backslash (UTF-8 safe)
+        let start = i
+        while (i < s.len() && s.byte(i) != 34 && s.byte(i) != 92) {
+            i += 1
+        }
+        out.push(s[start..i].clone())
+    }
+    (false, "", pos)
+}
+
+fn parse_json_at(s: str, pos: u64, depth: u64) -> (bool, JsonVal, u64) {
+    if (depth > 32) { return (false, .Null, pos) }
+    let i = skip_ws(s.clone(), pos)
+    if (i >= s.len()) { return (false, .Null, i) }
+    let b = s.byte(i)
+    if (b == 34) { // '"'
+        let (ok, sv, next_i) = parse_json_string(s, i)
+        if (!ok) { return (false, .Null, i) }
+        return (true, .Str { v: sv }, next_i)
+    }
+    if (b == 123) { // '{'
+        let entries: Vec<JsonKv> = []
+        let cur = skip_ws(s.clone(), i + 1)
+        if (cur < s.len() && s.byte(cur) == 125) {
+            return (true, .Obj { entries: entries }, cur + 1)
+        }
+        while (cur < s.len()) {
+            let (kok, key, after_k) = parse_json_string(s.clone(), cur)
+            if (!kok) { return (false, .Null, cur) }
+            let colon = skip_ws(s.clone(), after_k)
+            if (colon >= s.len() || s.byte(colon) != 58) { return (false, .Null, colon) }
+            let (vok, val, after_v) = parse_json_at(s.clone(), colon + 1, depth + 1)
+            if (!vok) { return (false, .Null, colon + 1) }
+            entries.push(JsonKv { key: key, val: val })
+            let sep = skip_ws(s.clone(), after_v)
+            if (sep >= s.len()) { return (false, .Null, sep) }
+            if (s.byte(sep) == 125) {
+                return (true, .Obj { entries: entries }, sep + 1)
+            }
+            if (s.byte(sep) != 44) { return (false, .Null, sep) }
+            cur = skip_ws(s.clone(), sep + 1)
+        }
+        return (false, .Null, i)
+    }
+    if (b == 91) { // '['
+        let items: Vec<JsonVal> = []
+        let cur = skip_ws(s.clone(), i + 1)
+        if (cur < s.len() && s.byte(cur) == 93) {
+            return (true, .Arr { items: items }, cur + 1)
+        }
+        while (cur < s.len()) {
+            let (vok, val, after_v) = parse_json_at(s.clone(), cur, depth + 1)
+            if (!vok) { return (false, .Null, cur) }
+            items.push(val)
+            let sep = skip_ws(s.clone(), after_v)
+            if (sep >= s.len()) { return (false, .Null, sep) }
+            if (s.byte(sep) == 93) {
+                return (true, .Arr { items: items }, sep + 1)
+            }
+            if (s.byte(sep) != 44) { return (false, .Null, sep) }
+            cur = skip_ws(s.clone(), sep + 1)
+        }
+        return (false, .Null, i)
+    }
+    if (i + 4 <= s.len() && s[i..(i + 4)] == "true") {
+        return (true, .Bool { v: true }, i + 4)
+    }
+    if (i + 5 <= s.len() && s[i..(i + 5)] == "false") {
+        return (true, .Bool { v: false }, i + 5)
+    }
+    if (i + 4 <= s.len() && s[i..(i + 4)] == "null") {
+        return (true, .Null, i + 4)
+    }
+    // number
+    let start = i
+    if (s.byte(i) == 45) { i += 1 }
+    let digits: u64 = 0
+    while (i < s.len()) {
+        let nb = s.byte(i)
+        if ((nb >= 48 && nb <= 57) || nb == 46 || nb == 101 || nb == 69 || nb == 43 || nb == 45) {
+            if (nb >= 48 && nb <= 57) { digits += 1 }
+            i += 1
+        } else {
+            break
+        }
+    }
+    if (digits == 0) { return (false, .Null, start) }
+    (true, .Num { raw: s[start..i].clone() }, i)
+}
+
+pub fn parse_json_val(raw: str) -> (bool, JsonVal) {
+    let (ok, v, end) = parse_json_at(raw.clone(), 0, 0)
+    if (!ok) { return (false, .Null) }
+    let tail = skip_ws(raw.clone(), end)
+    if (tail != raw.len()) { return (false, .Null) }
+    (true, v)
+}
+
+pub fn encode_json_val(v: JsonVal) -> str {
+    match (v) {
+        .Null => "null"
+        .Bool { v: b } => if (b) { "true" } else { "false" }
+        .Num { raw: r } => r.clone()
+        .Str { v: s } => {
+            let es = json_escape(s.clone())
+            "\"$es\""
+        }
+        .Arr { items: arr } => {
+            let out = "["
+            let i: u64 = 0
+            while (i < arr.len()) {
+                if (i > 0) { out.push(",") }
+                out.push(encode_json_val(arr[i]))
+                i += 1
+            }
+            out.push("]")
+            out
+        }
+        .Obj { entries: ents } => {
+            let out = "{"
+            let i: u64 = 0
+            while (i < ents.len()) {
+                if (i > 0) { out.push(",") }
+                let ek = json_escape(ents[i].key.clone())
+                out.push("\"$ek\":")
+                out.push(encode_json_val(ents[i].val))
+                i += 1
+            }
+            out.push("}")
+            out
+        }
+    }
+}
+
+pub fn str_lt(a: str, b: str) -> bool {
+    let min_len = if (a.len() < b.len()) { a.len() } else { b.len() }
+    let i: u64 = 0
+    while (i < min_len) {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if (ab != bb) { return ab < bb }
+        i += 1
+    }
+    a.len() < b.len()
+}
+
+pub fn sort_str_vec(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < items.len()) {
+        out.push(items[i].clone())
+        i += 1
+    }
+    let a: u64 = 0
+    while (a < out.len()) {
+        let b = a + 1
+        while (b < out.len()) {
+            if (str_lt(out[b].clone(), out[a].clone())) {
+                let tmp = out[a].clone()
+                out[a] = out[b].clone()
+                out[b] = tmp
+            }
+            b += 1
+        }
+        a += 1
+    }
+    out
+}
+
+pub fn canonicalize_json_val(v: JsonVal) -> str {
+    match (v) {
+        .Null => "null"
+        .Bool { v: b } => if (b) { "true" } else { "false" }
+        .Num { raw: r } => r.clone()
+        .Str { v: s } => {
+            let es = json_escape(s.clone())
+            "\"$es\""
+        }
+        .Arr { items: arr } => {
+            let out = "["
+            let i: u64 = 0
+            while (i < arr.len()) {
+                if (i > 0) { out.push(",") }
+                out.push(canonicalize_json_val(arr[i]))
+                i += 1
+            }
+            out.push("]")
+            out
+        }
+        .Obj { entries: ents } => {
+            // copy & sort by key ascending
+            let idx: Vec<u64> = []
+            let i: u64 = 0
+            while (i < ents.len()) { idx.push(i); i += 1 }
+            let a: u64 = 0
+            while (a < idx.len()) {
+                let b = a + 1
+                while (b < idx.len()) {
+                    if (str_lt(ents[idx[b]].key.clone(), ents[idx[a]].key.clone())) {
+                        let tmp = idx[a]
+                        idx[a] = idx[b]
+                        idx[b] = tmp
+                    }
+                    b += 1
+                }
+                a += 1
+            }
+            let out = "{"
+            let k: u64 = 0
+            while (k < idx.len()) {
+                if (k > 0) { out.push(",") }
+                let e = ents[idx[k]]
+                let ek = json_escape(e.key.clone())
+                out.push("\"$ek\":")
+                out.push(canonicalize_json_val(e.val))
+                k += 1
+            }
+            out.push("}")
+            out
+        }
+    }
+}
+
+// Track 2: replay/api.mts::redact
+fn is_api_sensitive_key(key: str) -> bool {
+    let k = ascii_lower(key)
+    k.contains("authorization")
+        || k.contains("cookie")
+        || k.contains("token")
+        || k.contains("secret")
+        || k.contains("password")
+        || k.contains("passwd")
+        || k.contains("apikey")
+        || k.contains("api_key")
+        || k.contains("api-key")
+        || k.contains("credential")
+        || k.contains("session")
+}
+
+pub fn redact_json_val(v: JsonVal, key: str) -> JsonVal {
+    match (v) {
+        .Obj { entries: ents } => {
+            let out: Vec<JsonKv> = []
+            let i: u64 = 0
+            while (i < ents.len()) {
+                let k = ents[i].key.clone()
+                out.push(JsonKv { key: k.clone(), val: redact_json_val(ents[i].val, k) })
+                i += 1
+            }
+            .Obj { entries: out }
+        }
+        .Arr { items: arr } => {
+            let out: Vec<JsonVal> = []
+            let i: u64 = 0
+            while (i < arr.len()) {
+                out.push(redact_json_val(arr[i], key.clone()))
+                i += 1
+            }
+            .Arr { items: out }
+        }
+        .Null => .Null
+        .Str { v: s } => {
+            if (key != "" && is_api_sensitive_key(key) && s != "") {
+                .Str { v: "<已隐藏>" }
+            } else {
+                .Str { v: s.clone() }
+            }
+        }
+        .Bool { v: b } => {
+            if (key != "" && is_api_sensitive_key(key)) {
+                .Str { v: "<已隐藏>" }
+            } else {
+                .Bool { v: b }
+            }
+        }
+        .Num { raw: r } => {
+            if (key != "" && is_api_sensitive_key(key)) {
+                .Str { v: "<已隐藏>" }
+            } else {
+                .Num { raw: r.clone() }
+            }
+        }
+    }
+}
+
+pub fn route_replay_redact(state: PersistedState, body: str) -> RouteResult {
+    let (ok, val) = parse_json_val(body)
+    if (!ok) {
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
+            state: clone_state(state)
+            dirty: false
+        }
+    }
+    let redacted = redact_json_val(val, "")
+    let enc = encode_json_val(redacted)
+    RouteResult {
+        response: http_json_response(200, "OK", "{\"ok\":true,\"redacted\":$enc,\"backend\":\"blood\"}")
+        state: clone_state(state)
+        dirty: false
+    }
+}
+
+// Track 1: recorder/har.mts::inferSchema & mergeSchemas
+pub struct SchemaProp {
+    pub key: str
+    pub schema: SchemaNode
+}
+
+pub struct SchemaNode {
+    pub kind: str // "" (empty) | "boolean" | "number" | "string" | "array" | "object"
+    pub has_items: bool
+    pub items: Vec<SchemaNode> // 0 or 1 element
+    pub required: Vec<str>
+    pub properties: Vec<SchemaProp>
+    pub has_additional: bool
+    pub additional: Vec<SchemaNode> // 0 or 1 element
+    pub has_min_props: bool
+    pub min_props: u64
+}
+
+pub fn empty_schema() -> SchemaNode {
+    SchemaNode {
+        kind: ""
+        has_items: false
+        items: []
+        required: []
+        properties: []
+        has_additional: false
+        additional: []
+        has_min_props: false
+        min_props: 0
+    }
+}
+
+pub fn clone_schema(s: SchemaNode) -> SchemaNode {
+    let items_c: Vec<SchemaNode> = []
+    let i: u64 = 0
+    while (i < s.items.len()) { items_c.push(clone_schema(s.items[i])); i += 1 }
+    let req_c: Vec<str> = []
+    let r: u64 = 0
+    while (r < s.required.len()) { req_c.push(s.required[r].clone()); r += 1 }
+    let props_c: Vec<SchemaProp> = []
+    let p: u64 = 0
+    while (p < s.properties.len()) {
+        props_c.push(SchemaProp { key: s.properties[p].key.clone(), schema: clone_schema(s.properties[p].schema) })
+        p += 1
+    }
+    let add_c: Vec<SchemaNode> = []
+    let a: u64 = 0
+    while (a < s.additional.len()) { add_c.push(clone_schema(s.additional[a])); a += 1 }
+    SchemaNode {
+        kind: s.kind.clone()
+        has_items: s.has_items
+        items: items_c
+        required: req_c
+        properties: props_c
+        has_additional: s.has_additional
+        additional: add_c
+        has_min_props: s.has_min_props
+        min_props: s.min_props
+    }
+}
+
+fn schema_is_empty(s: SchemaNode) -> bool {
+    s.kind == "" && !s.has_items && s.required.len() == 0 && s.properties.len() == 0 && !s.has_additional && !s.has_min_props
+}
+
+fn find_schema_prop(props: Vec<SchemaProp>, key: str) -> (bool, SchemaNode) {
+    let i: u64 = 0
+    while (i < props.len()) {
+        if (props[i].key == key) {
+            return (true, clone_schema(props[i].schema))
+        }
+        i += 1
+    }
+    (false, empty_schema())
+}
+
+pub fn merge_schemas(schemas: Vec<SchemaNode>) -> SchemaNode {
+    if (schemas.len() == 0) { return empty_schema() }
+    let kind = schemas[0].kind.clone()
+    if (kind == "") { return empty_schema() }
+    let i: u64 = 1
+    while (i < schemas.len()) {
+        if (schemas[i].kind != kind) { return empty_schema() }
+        i += 1
+    }
+    if (kind == "array") {
+        let sub_items: Vec<SchemaNode> = []
+        let ai: u64 = 0
+        while (ai < schemas.len()) {
+            if (schemas[ai].has_items && schemas[ai].items.len() > 0) {
+                sub_items.push(clone_schema(schemas[ai].items[0]))
+            }
+            ai += 1
+        }
+        let out = empty_schema()
+        out.kind = "array"
+        if (sub_items.len() > 0) {
+            let merged_item = merge_schemas(sub_items)
+            if (!schema_is_empty(clone_schema(merged_item))) {
+                out.has_items = true
+                out.items.push(merged_item)
+            }
+        }
+        return out
+    }
+    if (kind != "object") {
+        let out = empty_schema()
+        out.kind = kind
+        return out
+    }
+    // object merge: intersect required
+    let common_req: Vec<str> = []
+    let ri: u64 = 0
+    while (ri < schemas[0].required.len()) {
+        let k = schemas[0].required[ri].clone()
+        let in_all = true
+        let si: u64 = 1
+        while (si < schemas.len()) {
+            if (!vec_contains_str(schemas[si].required.clone(), k.clone())) {
+                in_all = false
+                break
+            }
+            si += 1
+        }
+        if (in_all && !vec_contains_str(common_req.clone(), k.clone())) {
+            common_req.push(k)
+        }
+        ri += 1
+    }
+    let sorted_req = sort_str_vec(common_req)
+    let merged_props: Vec<SchemaProp> = []
+    let pi: u64 = 0
+    while (pi < sorted_req.len()) {
+        let k = sorted_req[pi].clone()
+        let prop_schemas: Vec<SchemaNode> = []
+        let all_have = true
+        let si: u64 = 0
+        while (si < schemas.len()) {
+            let (found, ps) = find_schema_prop(schemas[si].properties, k.clone())
+            if (!found) {
+                all_have = false
+                break
+            }
+            prop_schemas.push(ps)
+            si += 1
+        }
+        if (all_have && prop_schemas.len() == schemas.len()) {
+            let ms = merge_schemas(prop_schemas)
+            if (!schema_is_empty(clone_schema(ms))) {
+                merged_props.push(SchemaProp { key: k, schema: ms })
+            }
+        }
+        pi += 1
+    }
+
+    let add_list: Vec<SchemaNode> = []
+    let all_have_add = true
+    let all_have_min = true
+    let si: u64 = 0
+    while (si < schemas.len()) {
+        if (schemas[si].has_additional && schemas[si].additional.len() > 0) {
+            add_list.push(clone_schema(schemas[si].additional[0]))
+        } else {
+            all_have_add = false
+        }
+        if (!schemas[si].has_min_props) {
+            all_have_min = false
+        }
+        si += 1
+    }
+    let out = empty_schema()
+    out.kind = "object"
+    out.required = sorted_req
+    out.properties = merged_props
+    if (all_have_add && add_list.len() > 0) {
+        let ma = merge_schemas(add_list)
+        if (!schema_is_empty(clone_schema(ma))) {
+            out.has_additional = true
+            out.additional.push(ma)
+        }
+    }
+    if (all_have_min) {
+        out.has_min_props = true
+        out.min_props = 1
+    }
+    out
+}
+
+fn is_json_obj(v: JsonVal) -> bool {
+    match (v) {
+        .Obj { .. } => true
+        _ => false
+    }
+}
+
+fn is_json_null(v: JsonVal) -> bool {
+    match (v) {
+        .Null => true
+        _ => false
+    }
+}
+
+pub fn infer_schema_val(v: JsonVal, depth: u64) -> SchemaNode {
+    match (v) {
+        .Null => empty_schema()
+        .Bool { .. } => {
+            let s = empty_schema()
+            s.kind = "boolean"
+            s
+        }
+        .Num { .. } => {
+            let s = empty_schema()
+            s.kind = "number"
+            s
+        }
+        .Str { .. } => {
+            let s = empty_schema()
+            s.kind = "string"
+            s
+        }
+        .Arr { items: arr } => {
+            let out = empty_schema()
+            out.kind = "array"
+            if (arr.len() > 0 && depth < 2) {
+                let lim = if (arr.len() < 50) { arr.len() } else { 50 }
+                let subs: Vec<SchemaNode> = []
+                let i: u64 = 0
+                while (i < lim) {
+                    subs.push(infer_schema_val(arr[i], depth + 1))
+                    i += 1
+                }
+                let merged = merge_schemas(subs)
+                if (!schema_is_empty(clone_schema(merged))) {
+                    out.has_items = true
+                    out.items.push(merged)
+                }
+            }
+            out
+        }
+        .Obj { entries: ents } => {
+            // Check wide-map (> 12 keys and every value is plain object)
+            let all_obj = ents.len() > 12
+            if (all_obj) {
+                let wi: u64 = 0
+                while (wi < ents.len()) {
+                    if (!is_json_obj(ents[wi].val)) {
+                        all_obj = false
+                        break
+                    }
+                    wi += 1
+                }
+            }
+            if (all_obj) {
+                let out = empty_schema()
+                out.kind = "object"
+                out.has_min_props = true
+                out.min_props = 1
+                if (depth < 2) {
+                    let lim = if (ents.len() < 50) { ents.len() } else { 50 }
+                    let subs: Vec<SchemaNode> = []
+                    let i: u64 = 0
+                    while (i < lim) {
+                        subs.push(infer_schema_val(ents[i].val, depth + 1))
+                        i += 1
+                    }
+                    let merged = merge_schemas(subs)
+                    if (!schema_is_empty(clone_schema(merged))) {
+                        out.has_additional = true
+                        out.additional.push(merged)
+                    }
+                }
+                return out
+            }
+            let keys: Vec<str> = []
+            let ki: u64 = 0
+            while (ki < ents.len()) {
+                keys.push(ents[ki].key.clone())
+                ki += 1
+            }
+            let sorted_keys = sort_str_vec(keys)
+            let props: Vec<SchemaProp> = []
+            if (depth < 2) {
+                let pi: u64 = 0
+                while (pi < ents.len()) {
+                    let k = ents[pi].key.clone()
+                    if (!is_json_null(ents[pi].val) && !is_sensitive_key(k.clone())) {
+                        let sub = infer_schema_val(ents[pi].val, depth + 1)
+                        if (!schema_is_empty(clone_schema(sub))) {
+                            props.push(SchemaProp { key: k, schema: sub })
+                        }
+                    }
+                    pi += 1
+                }
+            }
+            let out = empty_schema()
+            out.kind = "object"
+            out.required = sorted_keys
+            out.properties = props
+            out
+        }
+    }
+}
+
+pub fn encode_schema_node(s: SchemaNode) -> str {
+    if (schema_is_empty(clone_schema(s))) { return "{}" }
+    let out = "{"
+    let first = true
+    if (s.kind != "") {
+        let ek = json_escape(s.kind.clone())
+        out.push("\"type\":\"$ek\"")
+        first = false
+    }
+    if (s.has_items && s.items.len() > 0) {
+        if (!first) { out.push(",") }
+        out.push("\"items\":")
+        out.push(encode_schema_node(s.items[0]))
+        first = false
+    }
+    if (s.has_min_props) {
+        if (!first) { out.push(",") }
+        let mp = s.min_props
+        out.push("\"minProperties\":$mp")
+        first = false
+    }
+    if (s.has_additional && s.additional.len() > 0) {
+        if (!first) { out.push(",") }
+        out.push("\"additionalProperties\":")
+        out.push(encode_schema_node(s.additional[0]))
+        first = false
+    }
+    if (s.required.len() > 0) {
+        if (!first) { out.push(",") }
+        out.push("\"required\":")
+        out.push(std.json.encode(s.required))
+        first = false
+    }
+    if (s.properties.len() > 0) {
+        if (!first) { out.push(",") }
+        out.push("\"properties\":{")
+        let i: u64 = 0
+        while (i < s.properties.len()) {
+            if (i > 0) { out.push(",") }
+            let pk = json_escape(s.properties[i].key.clone())
+            out.push("\"$pk\":")
+            out.push(encode_schema_node(s.properties[i].schema))
+            i += 1
+        }
+        out.push("}")
+    }
+    out.push("}")
+    out
+}
+
+pub fn route_har_infer_schema(state: PersistedState, body: str) -> RouteResult {
+    let (ok, val) = parse_json_val(body)
+    if (!ok) {
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
+            state: clone_state(state)
+            dirty: false
+        }
+    }
+    let schema = infer_schema_val(val, 0)
+    let enc = encode_schema_node(schema)
+    RouteResult {
+        response: http_json_response(200, "OK", "{\"ok\":true,\"schema\":$enc,\"backend\":\"blood\"}")
+        state: clone_state(state)
+        dirty: false
+    }
+}
+
+test "R70 json_ast redact, canonicalize, and har inferSchema/mergeSchemas" {
+    let (ok1, v1) = parse_json_val("{\"Authorization\":\"Bearer abc\",\"user\":\"alice\",\"password\":\"\",\"token\":null,\"api-key\":0,\"session\":false}")
+    assert ok1
+    let r1 = encode_json_val(redact_json_val(v1, ""))
+    assert r1.contains("\"Authorization\":\"<已隐藏>\"")
+    assert r1.contains("\"user\":\"alice\"")
+    assert r1.contains("\"password\":\"\"")
+    assert r1.contains("\"token\":null")
+    assert r1.contains("\"api-key\":\"<已隐藏>\"")
+    assert r1.contains("\"session\":\"<已隐藏>\"")
+
+    let (ok2, v2) = parse_json_val("{\"tokens\":[\"a\",\"\",null,42],\"session\":{\"id\":\"s1\",\"cookie\":\"c1\"}}")
+    assert ok2
+    let r2 = encode_json_val(redact_json_val(v2, ""))
+    assert r2.contains("\"tokens\":[\"<已隐藏>\",\"\",null,\"<已隐藏>\"]")
+    assert r2.contains("\"id\":\"s1\"") && r2.contains("\"cookie\":\"<已隐藏>\"")
+
+    let (ok3, v3) = parse_json_val("{\"b\":1,\"a\":[null,2]}")
+    assert ok3 && canonicalize_json_val(v3) == "{\"a\":[null,2],\"b\":1}"
+
+    let (ok4, v4) = parse_json_val("{\"id\":101,\"name\":\"Alice\",\"access_token\":\"abc\",\"empty\":null,\"meta\":{\"role\":\"admin\"}}")
+    assert ok4
+    let sc4 = encode_schema_node(infer_schema_val(v4, 0))
+    assert sc4.contains("\"required\":[\"access_token\",\"empty\",\"id\",\"meta\",\"name\"]")
+    assert !sc4.contains("\"access_token\":{") && sc4.contains("\"role\":{\"type\":\"string\"}")
+
+    let (ok5, v5) = parse_json_val("[{\"id\":1,\"name\":\"a\",\"extra\":true},{\"id\":2,\"name\":\"b\",\"count\":3}]")
+    assert ok5
+    let sc5 = encode_schema_node(infer_schema_val(v5, 0))
+    assert sc5 == "{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"id\",\"name\"],\"properties\":{\"id\":{\"type\":\"number\"},\"name\":{\"type\":\"string\"}}}}"
+
+    let (ok6, v6) = parse_json_val("{\"a\":{\"b\":{\"c\":\"deep\"}}}")
+    assert ok6
+    let sc6 = encode_schema_node(infer_schema_val(v6, 0))
+    assert sc6 == "{\"type\":\"object\",\"required\":[\"a\"],\"properties\":{\"a\":{\"type\":\"object\",\"required\":[\"b\"],\"properties\":{\"b\":{\"type\":\"object\",\"required\":[\"c\"]}}}}}"
+}
