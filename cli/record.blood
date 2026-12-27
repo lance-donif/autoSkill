@@ -54,38 +54,53 @@ priv fn validate_recorded_step(step: RecordedStep) -> bool {
     true
 }
 
+// Quote exported sh commands. Native replay passes argv directly on all platforms.
+priv fn command_arg(value: str) -> str {
+    let encoded = std.json.encode(value)
+    if !encoded.contains(r"$") && !encoded.contains("`") && !encoded.contains("\\") && !encoded.contains("!") {
+        return encoded
+    }
+    let escaped = value.replace("'", "'\"'\"'")
+    "'$escaped'"
+}
+
 priv fn compile_recording_script(title: str, steps: Vec<RecordedStep>) -> str {
-    let out = "# playwright-cli replay script: $title\n"
+    let safe_title = title.replace("\n", " ").replace("\r", " ")
+    let out = "# playwright-cli replay script: $safe_title\n"
     let i: u64 = 0
     while i < steps.len() {
         let st = steps[i]
         let act = std.text.ascii_lower_str(st.action.trim())
         if act == "goto" {
             let cmd = if i == 0 { "open" } else { "goto" }
-            out.push("playwright-cli $cmd ${std.json.encode(st.value)}\n")
+            out.push("playwright-cli $cmd ${command_arg(st.value)}\n")
         } else if act == "reload" {
             out.push("playwright-cli reload\n")
         } else if act == "dialog" {
-            let mode = std.text.ascii_lower_str(st.value.trim())
-            if mode == "dismiss" {
+            if std.text.ascii_lower_str(st.value.trim()) == "dismiss" {
                 out.push("playwright-cli dialog-dismiss\n")
             } else if st.target.trim() != "" {
-                out.push("playwright-cli dialog-accept ${std.json.encode(st.target)}\n")
+                out.push("playwright-cli dialog-accept ${command_arg(st.target)}\n")
             } else {
                 out.push("playwright-cli dialog-accept\n")
             }
         } else if act == "press" {
-            out.push("playwright-cli press ${std.json.encode(st.value)}\n")
-        } else if act == "dismiss_modal" {
-            out.push("playwright-cli --raw eval --format=json # dismiss_modal ${std.json.encode(st.by)} ${std.json.encode(st.target)}\n")
-        } else if act == "click" {
-            let tgt = pw_target_arg(st.by, st.target) ?? st.target
-            out.push("playwright-cli click ${std.json.encode(tgt)}\n")
-        } else if act == "fill" || act == "select" {
-            let tgt = pw_target_arg(st.by, st.target) ?? st.target
-            out.push("playwright-cli $act ${std.json.encode(tgt)} ${std.json.encode(st.value)}\n")
-        } else if act == "assert_visible" || act == "assert_text" {
-            out.push("playwright-cli --raw eval --format=json # $act ${std.json.encode(st.by)} ${std.json.encode(st.target)} ${std.json.encode(st.value)}\n")
+            out.push("playwright-cli press ${command_arg(st.value)}\n")
+        } else {
+            let direct = act == "click" || act == "fill" || act == "select"
+            let arg: Option<str> = if direct { pw_target_arg(st.by, st.target) } else { .None }
+            if arg is .Some(tgt) {
+                out.push("playwright-cli $act ${command_arg(tgt)}")
+                if act != "click" { out.push(" ${command_arg(st.value)}") }
+                out.push("\n")
+            } else {
+                let expr = if act == "dismiss_modal" { dismiss_modal_js(st) }
+                    else if act == "assert_visible" { visible_js(st) }
+                    else if act == "assert_text" { text_js(st) }
+                    else { interaction_js(st, st.value) }
+                let js = "async () => { const result = await ($expr)(); if (!['ok','dismissed','noop','autoskill:verified'].includes(result)) throw Error('$act: ' + result); return result; }"
+                out.push("playwright-cli --raw eval --format=json ${command_arg(js)}\n")
+            }
         }
         i += 1
     }

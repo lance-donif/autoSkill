@@ -59,7 +59,7 @@ metadata:
 2. **分层批量执行（遇到问题先记录，不中断其余模块）**：
    - **UI 长链路用例**：`record start r1 <id> c_e2e "<业务闭环>"` → `record steps r1 steps.json`（或逐条 `record step`）→ `record stop r1`
      - 多层同源 `iframe`（如 Layui 后台弹层）用 `frame>>` 作用域定位（例：`#content-frame >> #layui-layer-iframe1 >> input[name="name"]`），回放自带 4s 轮询等待；避免依赖带动态图标字符的整段页签 XPath。
-     - 遇到提示/公告弹窗使用 `dismiss_modal`（仅安全关闭「知道了/跳过/关闭」等非破坏性遮罩，不会误点业务「确定/删除」）；原生浏览器弹窗使用 `dialog accept|dismiss`；登录后的弹窗规则归档至 `kb`（分类 `modal_dismiss`）。
+     - 遇到提示/公告弹窗使用 `dismiss_modal`（只处理可见对话框内明确的关闭控件。不要用它确认、提交或跳过业务步骤）；原生浏览器弹窗使用 `dialog accept|dismiss`；登录后的弹窗规则归档至 `kb`（分类 `modal_dismiss`）。
    - **API 正/反例用例**：`case add-api <id> api_health "<标题>" GET <url> 200 <needle>`（仅断言状态码的弱断言会被拒绝）
    - **全量回放**：`replay <id> <case_id> <run_id>`（UI + API 均跑完；失败项自动归档 `kb` 并继续跑下一条）
 3. **硬停止门禁（Stop Gate — 任一项不达标不得宣告完成）**：

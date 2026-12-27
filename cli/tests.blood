@@ -107,6 +107,7 @@ test "recording state machine is idempotent, emits playwright-cli script, and gu
         RecordedStep { action: "dismiss_modal", by: "", target: "", value: "" }
     ])
     assert modal_scr.contains("dialog-dismiss") && modal_scr.contains("press \"Escape\"") && modal_scr.contains("dismiss_modal")
+    assert !modal_scr.contains("--format=json #") && modal_scr.contains("closest(dialog)")
 }
 
 test "API replay rejects status-only oracles, passes strong checks, and archives failures to KB" {

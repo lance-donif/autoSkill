@@ -33,6 +33,72 @@ priv fn format_ui_failure(step_idx: u64, step: RecordedStep, code: str, raw_err:
     if detail != "" { "$code: $where_str: $detail" } else { "$code: $where_str" }
 }
 
+priv fn dismiss_modal_js(st: RecordedStep) -> str {
+    let target = if st.target.trim() == "" { "null" } else { pw_locator_js(st.by, st.target) }
+    // Even explicit selectors must resolve to a dismiss control inside a visible dialog.
+    """
+    () => {
+        const target = $target;
+        const dialog = 'dialog[open],[role=dialog],[role=alertdialog],[aria-modal=true],.layui-layer,.el-dialog,.ant-modal,.modal.show';
+        const visible = el => {
+            const style = el.ownerDocument.defaultView.getComputedStyle(el);
+            const box = el.getBoundingClientRect();
+            return box.width > 0 && box.height > 0 && style.visibility === 'visible' &&
+                style.pointerEvents !== 'none' && !el.closest('[hidden],[inert],[aria-hidden=true]');
+        };
+        const dismiss = el => {
+            const panel = el?.closest(dialog);
+            if (!panel || !visible(panel) || !visible(el) || el.matches(':disabled,[aria-disabled=true]')) return false;
+            if (el.form && el.type === 'submit' || el.matches('a[href]:not([href="#"])')) return false;
+            const label = (el.innerText || el.getAttribute('aria-label') || el.title || '').trim();
+            if (label ? !/^(知道了|我知道了|明白了|稍后再说|关闭|×|✕|got it|dismiss|close)$/i.test(label)
+                      : !el.matches('.layui-layer-close,.el-dialog__close,.ant-modal-close,[data-dismiss=modal]')) return false;
+            el.click();
+            return true;
+        };
+        function scan(doc, depth) {
+            if (!doc || depth > 4) return false;
+            for (const panel of doc.querySelectorAll(dialog)) {
+                for (const el of panel.querySelectorAll('button,a,[role=button],.layui-layer-close,.el-dialog__close,.ant-modal-close')) {
+                    if (dismiss(el)) return true;
+                }
+            }
+            for (const frame of doc.querySelectorAll('iframe,frame')) {
+                if (visible(frame) && scan(frame.contentDocument, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (target) return dismiss(target.el) ? 'dismissed' : 'unsafe_or_missing_control';
+        return scan(document, 0) ? 'dismissed' : 'noop';
+    }
+    """
+}
+
+priv fn interaction_js(st: RecordedStep, step_val: str) -> str {
+    let act = st.action
+    let loc = pw_locator_js(st.by, st.target)
+    let val = std.json.encode(step_val)
+    let act_js = if act == "click" {
+        "el.click(); return 'ok';"
+    } else if act == "fill" {
+        "el.value = $val; el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true})); return 'ok';"
+    } else {
+        "el.value = $val; el.dispatchEvent(new Event('change',{bubbles:true})); return 'ok';"
+    }
+    "async () => { const deadline = Date.now() + 4000; let last = 'element_not_found'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (res && res.el) { const el = res.el; $act_js } else { last = 'element_not_found'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
+}
+
+priv fn visible_js(st: RecordedStep) -> str {
+    let loc = pw_locator_js(st.by, st.target)
+    "async () => { const deadline = Date.now() + 4000; let last = 'assert_visible_failed'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (res && res.el) { const el = res.el; const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); if (r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none') return 'autoskill:verified'; last = 'assert_visible_failed'; } else { last = 'element_not_found'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
+}
+
+priv fn text_js(st: RecordedStep) -> str {
+    let loc = pw_locator_js(st.by, st.target)
+    let expected = std.json.encode(st.value)
+    "async () => { const deadline = Date.now() + 4000; let last = 'element_not_found'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (res && res.el) { const el = res.el; const t = (el.innerText || el.textContent || ''); if (t.includes($expected)) return 'autoskill:verified'; last = 'text_mismatch'; } else { last = 'element_not_found'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
+}
+
 priv fn run_ui_replay(session: str, steps: Vec<RecordedStep>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let cfg = pw_write_config(session)
     let i: u64 = 0
@@ -64,12 +130,7 @@ priv fn run_ui_replay(session: str, steps: Vec<RecordedStep>) -> str needs { std
             let (r_ok, r_out, r_err) = pw_exec(session, ["press", st.value.clone()], true, 15_000_000_000)
             ok = r_ok; out_msg = r_out; err = r_err
         } else if act == "dismiss_modal" {
-            let js = if st.target.trim() != "" {
-                let loc = pw_locator_js(st.by, st.target)
-                "() => { const res = $loc; const el = res && res.el; if (!el) return 'noop'; const r = el.getBoundingClientRect(); if (r.width > 0 && r.height > 0) { el.click(); return 'dismissed'; } return 'noop'; }"
-            } else {
-                "() => { const selRe = /layui-layer-close\\d*|el-dialog__close|el-message-box__headerbtn|ant-modal-close|modal-(?:close|dismiss)|dialog-(?:close|dismiss)|notice-close|popup-close/i; const lblRe = /^(?:知道了|我知道了|好的|明白了|跳过|稍后再说|暂不处理|不再提示|×|✕|got it|dismiss|skip)$/i; const vis = el => { if (!el) return false; const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none'; }; function scan(doc, depth) { if (!doc || depth > 4) return false; let nodes = []; try { nodes = Array.from(doc.querySelectorAll('button,a,[role=button],.layui-layer-close,.el-dialog__close,.ant-modal-close,.notice-close,.popup-close')); } catch {} for (const el of nodes) { if (!vis(el)) continue; const idCls = (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : ''); const txt = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim(); if (selRe.test(idCls) || lblRe.test(txt)) { el.click(); return true; } } let frames = []; try { frames = Array.from(doc.querySelectorAll('iframe,frame')); } catch {} for (const fr of frames) { try { if (fr.contentDocument && scan(fr.contentDocument, depth + 1)) return true; } catch {} } return false; } return scan(document, 0) ? 'dismissed' : 'noop'; }"
-            }
+            let js = dismiss_modal_js(st)
             let (r_ok, r_out, r_err) = pw_exec(session, ["eval", "--format=json", js], true, 15_000_000_000)
             ok = r_ok && (r_out == "\"dismissed\"" || r_out == "\"noop\""); out_msg = r_out; err = r_err
         } else if act == "click" || act == "fill" || act == "select" {
@@ -79,22 +140,12 @@ priv fn run_ui_replay(session: str, steps: Vec<RecordedStep>) -> str needs { std
                 let (r_ok, r_out, r_err) = pw_exec(session, args, true, 15_000_000_000)
                 ok = r_ok; out_msg = r_out; err = r_err
             } else {
-                let loc = pw_locator_js(st.by, st.target)
-                let val = std.json.encode(step_val)
-                let act_js = if act == "click" {
-                    "el.click(); return 'ok';"
-                } else if act == "fill" {
-                    "el.value = $val; el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true})); return 'ok';"
-                } else {
-                    "el.value = $val; el.dispatchEvent(new Event('change',{bubbles:true})); return 'ok';"
-                }
-                let js = "async () => { const deadline = Date.now() + 4000; let last = 'element_not_found'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (res && res.el) { const el = res.el; $act_js } else { last = 'element_not_found'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
+                let js = interaction_js(st, step_val)
                 let (r_ok, r_out, r_err) = pw_exec(session, ["eval", "--format=json", js], true, 15_000_000_000)
                 ok = r_ok && r_out == "\"ok\""; out_msg = r_out; err = r_err
             }
         } else if act == "assert_visible" {
-            let loc = pw_locator_js(st.by, st.target)
-            let js = "async () => { const deadline = Date.now() + 4000; let last = 'assert_visible_failed'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (res && res.el) { const el = res.el; const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); if (r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none') return 'autoskill:verified'; last = 'assert_visible_failed'; } else { last = 'element_not_found'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
+            let js = visible_js(st)
             let (r_ok, r_out, r_err) = pw_exec(session, ["eval", "--format=json", js], true, 15_000_000_000)
             if !r_ok || r_out != "\"autoskill:verified\"" {
                 pw_close(session, cfg)
@@ -104,9 +155,7 @@ priv fn run_ui_replay(session: str, steps: Vec<RecordedStep>) -> str needs { std
             }
             ok = true
         } else if act == "assert_text" {
-            let loc = pw_locator_js(st.by, st.target)
-            let expected = std.json.encode(st.value)
-            let js = "async () => { const deadline = Date.now() + 4000; let last = 'element_not_found'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (res && res.el) { const el = res.el; const t = (el.innerText || el.textContent || ''); if (t.includes($expected)) return 'autoskill:verified'; last = 'text_mismatch'; } else { last = 'element_not_found'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
+            let js = text_js(st)
             let (r_ok, r_out, r_err) = pw_exec(session, ["eval", "--format=json", js], true, 15_000_000_000)
             if !r_ok || r_out != "\"autoskill:verified\"" {
                 pw_close(session, cfg)
