@@ -1,0 +1,1832 @@
+namespace autoskill_server
+
+// R88: Pure deterministic protocol/validation/state/formatting logic migrated from:
+// - skills/autoskill/app/autoskill/recorder/agent.mts
+// - skills/autoskill/app/autoskill/recorder/controller.mts
+// - skills/autoskill/app/autoskill/recorder/page-actions.mts
+// - skills/autoskill/app/autoskill/recorder/session-actions.mts
+// - skills/autoskill/app/autoskill/recorder/session-commands.mts
+// - skills/autoskill/app/autoskill/recorder/session-discovery.mts
+// - skills/autoskill/app/autoskill/recorder/session-lifecycle.mts
+// Zero fs/SQLite/http/subprocess I/O (Windows-native compatible).
+
+@derive(std.Json)
+pub struct rap_DialogSummary {
+    pub dialog_type: str = ""
+    pub message: str = ""
+}
+
+@derive(std.Json)
+pub struct rap_AriaRef {
+    pub ref_id: str = ""
+    pub role: str = ""
+    pub name: str = ""
+}
+
+@derive(std.Json)
+pub struct rap_EvalReq {
+    pub op: str = ""
+    pub kind: str = ""
+    pub session: str = ""
+    pub endpoint: str = ""
+    pub ipc_mode: str = ""
+    pub is_windows: bool = false
+    pub unix_socket_ok: bool = true
+    pub name: str = ""
+    pub text: str = ""
+    pub reason: str = ""
+    pub token: str = ""
+    pub command: str = ""
+    pub sub: str = ""
+    pub message: str = ""
+    pub error_name: str = ""
+    pub dialog_type: str = ""
+    pub key: str = ""
+    pub value: str = ""
+    pub max_chars: i64 = 16000
+    pub items: Vec<str> = []
+    pub item: str = ""
+    pub limit: i64 = 100
+    pub status: i64 = 0
+    pub content_type: str = ""
+    pub content_length: str = ""
+    pub resource_type: str = ""
+    pub deadline_ms: i64 = 0
+    pub now_ms: i64 = 0
+    pub explicit_seconds: i64 = 0
+    pub state_timeout_ms: i64 = 0
+    pub provided: str = ""
+    pub expected: str = ""
+    pub flag_short: str = ""
+    pub flag_long: str = ""
+    pub args: Vec<str> = []
+    pub grep: str = ""
+    pub context: i64 = 0
+    pub offset: i64 = 0
+    pub has_offset: bool = false
+    pub has_limit: bool = false
+    pub interactive: bool = false
+    pub tag: str = ""
+    pub width: i64 = 0
+    pub height: i64 = 0
+    pub viewport_h: i64 = 1080
+    pub prev_sha: str = ""
+    pub next_sha: str = ""
+    pub action: str = ""
+    pub target: str = ""
+    pub has_target: bool = false
+    pub has_value: bool = false
+    pub extra_args: Vec<str> = []
+    pub has_plan_case: bool = false
+    pub as_login: bool = false
+    pub is_explore: bool = false
+    pub has_active_plan: bool = false
+    pub direct_misses: Vec<str> = []
+    pub prior_misses: Vec<str> = []
+    pub same_url: bool = true
+    pub unvisited_count: i64 = 0
+    pub total_count: i64 = 0
+    pub has_search_input: bool = false
+    pub search_input: str = ""
+    pub backtrack_url: str = ""
+    pub entry_url: str = ""
+    pub cur_url: str = ""
+    pub matched: bool = false
+    pub had_prior_same_count: bool = false
+    pub has_rec: bool = false
+    pub has_setup_cases: bool = false
+    pub has_state_file: bool = false
+    pub has_password_field: bool = false
+    pub is_stale_unready: bool = false
+    pub prev_as_login: bool = false
+    pub prev_has_plan: bool = false
+    pub prev_project: str = ""
+    pub project_id: str = ""
+    pub prebound: str = ""
+    pub plan_case: str = ""
+    pub title: str = ""
+    pub step_count: i64 = 0
+    pub has_assertion: bool = false
+    pub has_post_hoc_design: bool = false
+    pub has_live_page: bool = false
+    pub setup_status: str = ""
+}
+
+@derive(std.Json)
+pub struct rap_EvalRes {
+    pub ok: bool = true
+    pub op: str = ""
+    pub code: str = "OK"
+    pub error: str = ""
+    pub valid: bool = false
+    pub matched: bool = false
+    pub truncated: bool = false
+    pub partial: bool = false
+    pub has_more: bool = false
+    pub use_tcp: bool = false
+    pub value: str = ""
+    pub kind: str = ""
+    pub hint: str = ""
+    pub number: i64 = 0
+    pub total_lines: i64 = 0
+    pub matched_count: i64 = 0
+    pub next_offset: i64 = -1
+    pub dropped: i64 = 0
+    pub items: Vec<str> = []
+    pub refs: Vec<rap_AriaRef> = []
+    pub backend: str = "blood"
+}
+
+// --- Safe ASCII & byte helpers ---
+
+fn rap_to_lower_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b >= 65 && b <= 90) {
+            out.push(b + 32)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn rap_is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn rap_is_ascii_word(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn rap_is_all_digits(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    if (bytes.len() == 0) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (!rap_is_ascii_digit(bytes[i])) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn rap_parse_nonneg_i64(s: str) -> (bool, i64) {
+    let t = s.trim()
+    let bytes = std.bytes.of_str(t)
+    if (bytes.len() == 0) {
+        return (false, 0)
+    }
+    let acc: i64 = 0
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (!rap_is_ascii_digit(b)) {
+            return (false, 0)
+        }
+        let d = (b - 48).to_i64()
+        if (acc > 922337203685477580) {
+            return (false, 0)
+        }
+        acc = acc * 10 + d
+        i += 1
+    }
+    (true, acc)
+}
+
+fn rap_parse_signed_i64(s: str) -> (bool, i64) {
+    let t = s.trim()
+    let bytes = std.bytes.of_str(t)
+    if (bytes.len() == 0) {
+        return (false, 0)
+    }
+    let neg = false
+    let i: u64 = 0
+    if (bytes[0] == 45) {
+        neg = true
+        i = 1
+    } else if (bytes[0] == 43) {
+        i = 1
+    }
+    if (i >= bytes.len()) {
+        return (false, 0)
+    }
+    let acc: i64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (!rap_is_ascii_digit(b)) {
+            return (false, 0)
+        }
+        let d = (b - 48).to_i64()
+        if (acc > 922337203685477580) {
+            return (false, 0)
+        }
+        acc = acc * 10 + d
+        i += 1
+    }
+    if (neg) {
+        (true, 0 - acc)
+    } else {
+        (true, acc)
+    }
+}
+
+fn rap_contains_sub(haystack: str, needle: str) -> bool {
+    let h = std.bytes.of_str(haystack)
+    let n = std.bytes.of_str(needle)
+    if (n.len() == 0) {
+        return true
+    }
+    if (n.len() > h.len()) {
+        return false
+    }
+    let max_start = h.len() - n.len()
+    let i: u64 = 0
+    while (i <= max_start) {
+        let ok = true
+        let j: u64 = 0
+        while (j < n.len()) {
+            if (h[i + j] != n[j]) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if (ok) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn rap_contains_ci(haystack: str, needle: str) -> bool {
+    rap_contains_sub(rap_to_lower_ascii(haystack), rap_to_lower_ascii(needle))
+}
+
+fn rap_find_byte(s: str, target: u8) -> (bool, u64) {
+    let bytes = std.bytes.of_str(s)
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (bytes[i] == target) {
+            return (true, i)
+        }
+        i += 1
+    }
+    (false, 0)
+}
+
+fn rap_split_byte(s: str, sep: u8) -> Vec<str> {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (bytes[i] == sep) {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(s[start..bytes.len()].clone())
+    out
+}
+
+fn rap_split_ws(s: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = bytes.len()
+    while (i < n) {
+        while (i < n && (bytes[i] == 32 || bytes[i] == 9 || bytes[i] == 10 || bytes[i] == 13)) {
+            i += 1
+        }
+        if (i >= n) {
+            break
+        }
+        let start = i
+        while (i < n && bytes[i] != 32 && bytes[i] != 9 && bytes[i] != 10 && bytes[i] != 13) {
+            i += 1
+        }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+fn rap_vec_contains_str(items: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (items[i] == target) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn rap_vec_contains_ci(items: Vec<str>, target: str) -> bool {
+    let t = rap_to_lower_ascii(target)
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (rap_to_lower_ascii(items[i].clone()) == t) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn rap_join_str(items: Vec<str>, sep: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while (i < items.len()) {
+        let cur = items[i].clone()
+        if (i == 0) {
+            out = cur
+        } else {
+            out = "${out}${sep}${cur}"
+        }
+        i += 1
+    }
+    out
+}
+
+fn rap_truncate_bytes_safe(s: str, max_bytes: u64) -> (str, bool) {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    if (n <= max_bytes) {
+        return (s.clone(), false)
+    }
+    let end = max_bytes
+    while (end > 0 && (bytes[end] & 192) == 128) {
+        end = end - 1
+    }
+    (s[0..end].clone(), true)
+}
+
+fn rap_indent_width(line: str) -> u64 {
+    let bytes = std.bytes.of_str(line)
+    let i: u64 = 0
+    while (i < bytes.len() && (bytes[i] == 32 || bytes[i] == 9)) {
+        i += 1
+    }
+    i
+}
+
+fn rap_has_non_ascii(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (bytes[i] > 127) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn rap_is_aria_ref_core(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    if (n < 2) {
+        return false
+    }
+    let i: u64 = 0
+    if (bytes[0] == 102) {
+        i = 1
+        let f_start = i
+        while (i < n && rap_is_ascii_digit(bytes[i])) {
+            i += 1
+        }
+        if (i == f_start || i >= n) {
+            return false
+        }
+    }
+    if (bytes[i] != 101) {
+        return false
+    }
+    i += 1
+    let e_start = i
+    while (i < n && rap_is_ascii_digit(bytes[i])) {
+        i += 1
+    }
+    i > e_start && i == n
+}
+
+fn rap_is_at_ref(token: str) -> bool {
+    if (!token.starts_with("@")) {
+        return false
+    }
+    let n = std.bytes.of_str(token).len()
+    if (n <= 1) {
+        return false
+    }
+    rap_is_aria_ref_core(token[1..n].clone())
+}
+
+// --- 1. agent.mts pure helpers ---
+
+fn rap_is_valid_session_name(session: str) -> bool {
+    let bytes = std.bytes.of_str(session)
+    if (bytes.len() == 0) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b == 92 || b == 47 || b == 0) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn rap_is_tcp_endpoint_ready(endpoint: str) -> bool {
+    let prefix = "tcp://127.0.0.1:"
+    if (!endpoint.starts_with(prefix)) {
+        return false
+    }
+    let pn = std.bytes.of_str(prefix).len()
+    let en = std.bytes.of_str(endpoint).len()
+    if (en <= pn) {
+        return false
+    }
+    let port_str = endpoint[pn..en].clone()
+    let pbytes = std.bytes.of_str(port_str)
+    if (pbytes[0] < 49 || pbytes[0] > 57) {
+        return false
+    }
+    rap_is_all_digits(port_str)
+}
+
+fn rap_resolve_ipc_endpoint(session_key: str, is_windows: bool, ipc_mode: str, unix_socket_ok: bool) -> (str, bool) {
+    if (is_windows) {
+        return ("\\\\.\\pipe\\${session_key}", false)
+    }
+    let use_tcp = ipc_mode == "tcp" || !unix_socket_ok
+    if (use_tcp) {
+        return ("tcp://127.0.0.1:0", true)
+    }
+    ("/tmp/${session_key}.sock", false)
+}
+
+fn rap_is_launch_sign(text: str) -> bool {
+    let lowered = rap_to_lower_ascii(text)
+    let signs: Vec<str> = [
+        "crashpad", "openprocess", "failed to launch", "chrome exited", "browser process",
+        "os error 5", "access is denied", "拒绝访问", "socket", "daemon",
+    ]
+    let i: u64 = 0
+    while (i < signs.len()) {
+        if (rap_contains_sub(lowered.clone(), signs[i].clone())) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn rap_format_launch_problem(error_text: str, restricted_reason: str) -> str {
+    let reason = restricted_reason.trim()
+    if (reason.len() > 0 || rap_is_launch_sign(error_text.clone())) {
+        let (snippet, _) = rap_truncate_bytes_safe(error_text, 240)
+        if (reason.len() > 0) {
+            return "当前进程受限（${reason}），浏览器在这里起不来；让 autoSkill 后台服务保持运行后重试，或给当前会话完全访问权限。原始信息：${snippet}"
+        }
+        return "浏览器没有启动成功。最常见的原因是命令运行在受限沙箱里（启动进程、证书或用户目录被拦）：让 autoSkill 后台服务保持运行（DeepSeek Harness 里启用插件，或用户在自己的终端运行 autoskill.cmd dashboard），把环境变量 AUTOSKILL_BRIDGE 设为 on 后重试，命令就会交给后台服务执行；或者给当前会话完全访问权限。如果不在沙箱里，运行 autoskill doctor --launch 检查随包文件。原始信息：${snippet}"
+    }
+    error_text.clone()
+}
+
+fn rap_is_pid_file(name: str) -> (bool, str) {
+    let bytes = std.bytes.of_str(name)
+    let n = bytes.len()
+    if (n <= 4) {
+        return (false, "")
+    }
+    if (bytes[n - 4] == 46 && bytes[n - 3] == 112 && bytes[n - 2] == 105 && bytes[n - 1] == 100) {
+        let stem = name[0..(n - 4)].clone()
+        if (stem.len() > 0) {
+            return (true, stem)
+        }
+    }
+    (false, "")
+}
+
+// --- 2. controller.mts pure helpers ---
+
+fn rap_strip_ansi(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < n) {
+        if (bytes[i] == 27 && i + 1 < n) {
+            let next = bytes[i + 1]
+            if (next == 91) {
+                i += 2
+                while (i < n && bytes[i] >= 48 && bytes[i] <= 63) {
+                    i += 1
+                }
+                while (i < n && bytes[i] >= 32 && bytes[i] <= 47) {
+                    i += 1
+                }
+                if (i < n && bytes[i] >= 64 && bytes[i] <= 126) {
+                    i += 1
+                }
+            } else if (next >= 64 && next <= 95) {
+                i += 2
+            } else {
+                out.push(bytes[i])
+                i += 1
+            }
+        } else {
+            out.push(bytes[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8(out) ?? text.clone()
+}
+
+fn rap_classify_locator_token(raw_token: str) -> (str, str) {
+    let token = raw_token.trim()
+    let n = std.bytes.of_str(token).len()
+    if (n == 0) {
+        return ("empty", "")
+    }
+    if (rap_is_at_ref(token.clone())) {
+        return ("aria-ref", token[1..n].clone())
+    }
+    if (token.starts_with("testid=")) {
+        return ("testid", if (n > 7) { token[7..n].clone() } else { "" })
+    }
+    if (token.starts_with("label=")) {
+        return ("label", if (n > 6) { token[6..n].clone() } else { "" })
+    }
+    if (token.starts_with("placeholder=")) {
+        return ("placeholder", if (n > 12) { token[12..n].clone() } else { "" })
+    }
+    ("css", token)
+}
+
+fn rap_is_disabled_check_op(op: str) -> bool {
+    op == "click" || op == "dblclick" || op == "check" || op == "uncheck" || op == "select" || op == "fill" || op == "type"
+}
+
+fn rap_is_readonly_check_op(op: str) -> bool {
+    op == "fill" || op == "type"
+}
+
+fn rap_is_mutating_controller_op(op: str) -> bool {
+    op == "upload" || op == "fill" || op == "type" || op == "select" || op == "check" || op == "uncheck" || op == "drag"
+}
+
+fn rap_describe_dialog(dtype: str, message: str) -> rap_DialogSummary {
+    let t = if (dtype.trim().len() > 0) { dtype.trim() } else { "dialog" }
+    let (msg, _) = rap_truncate_bytes_safe(message, 500)
+    rap_DialogSummary { dialog_type: t, message: msg }
+}
+
+fn rap_push_ring(items: Vec<str>, item: str, limit: i64) -> (Vec<str>, i64) {
+    let eff_limit: u64 = if (limit > 0) { limit.to_u64() } else { 100 }
+    let combined: Vec<str> = []
+    let i: u64 = 0
+    while (i < items.len()) {
+        combined.push(items[i].clone())
+        i += 1
+    }
+    combined.push(item.clone())
+    if (combined.len() <= eff_limit) {
+        return (combined, 0)
+    }
+    let drop_u64 = combined.len() - eff_limit
+    let out: Vec<str> = []
+    let j = drop_u64
+    while (j < combined.len()) {
+        out.push(combined[j].clone())
+        j += 1
+    }
+    (out, drop_u64.to_i64())
+}
+
+fn rap_classify_response_anomaly(status: i64, content_type: str, content_length: str, resource_type: str) -> str {
+    if (status >= 400) {
+        return "http_error"
+    }
+    let is_redirect_or_204 = status == 204 || (status >= 300 && status < 400)
+    if (is_redirect_or_204) {
+        return ""
+    }
+    let is_doc_or_frame = resource_type == "document" || resource_type == "iframe"
+    if (!is_doc_or_frame) {
+        return ""
+    }
+    let mime_raw = content_type.clone()
+    let (has_semi, semi_pos) = rap_find_byte(mime_raw.clone(), 59)
+    let mime = rap_to_lower_ascii(if (has_semi) { mime_raw[0..semi_pos].trim() } else { mime_raw.trim() })
+    let allowed: Vec<str> = [
+        "text/html", "application/xhtml+xml", "text/plain",
+        "image/svg+xml", "application/pdf", "application/xml", "text/xml",
+    ]
+    if (mime.len() > 0 && !rap_vec_contains_str(allowed, mime)) {
+        return "non_html_document"
+    }
+    if (content_length.trim() == "0") {
+        return "zero_byte_document"
+    }
+    ""
+}
+
+fn rap_resolve_action_timeout_ms(deadline_ms: i64, now_ms: i64, explicit_seconds: i64, state_timeout_ms: i64) -> i64 {
+    let base_deadline = if (deadline_ms > 0) { deadline_ms } else { now_ms }
+    let diff = base_deadline - now_ms - 200
+    let remaining = if (diff > 1) { diff } else { 1 }
+    let configured_ms: i64 = if (explicit_seconds > 0) {
+        explicit_seconds * 1000
+    } else if (state_timeout_ms > 0) {
+        state_timeout_ms
+    } else {
+        0
+    }
+    if (configured_ms > 0 && configured_ms < remaining) {
+        configured_ms
+    } else {
+        remaining
+    }
+}
+
+fn rap_verify_auth_token(provided: str, expected: str) -> bool {
+    if (expected.len() == 0) {
+        return true
+    }
+    let a = std.bytes.of_str(provided)
+    let b = std.bytes.of_str(expected)
+    if (a.len() == 0 || a.len() != b.len()) {
+        return false
+    }
+    let diff: u8 = 0
+    let i: u64 = 0
+    while (i < a.len()) {
+        diff = diff | (a[i] ^ b[i])
+        i += 1
+    }
+    diff == 0
+}
+
+fn rap_is_browser_crashed_error(message: str, error_name: str) -> bool {
+    if (error_name == "TargetClosedError") {
+        return true
+    }
+    let lowered = rap_to_lower_ascii(message)
+    rap_contains_sub(lowered.clone(), "browser closed") ||
+        rap_contains_sub(lowered.clone(), "browser has been closed") ||
+        rap_contains_sub(lowered.clone(), "connection closed") ||
+        rap_contains_sub(lowered.clone(), "econnreset") ||
+        rap_contains_sub(lowered, "target page, context or browser has been closed")
+}
+
+fn rap_dialog_action_allowed(op: str, sub: str) -> bool {
+    if (op == "dialog") {
+        return sub == "status" || sub == "accept" || sub == "dismiss"
+    }
+    if (op == "tab") {
+        return sub.len() == 0 || sub == "list"
+    }
+    if (op == "get") {
+        return sub == "url"
+    }
+    false
+}
+
+// --- 3. page-actions.mts pure helpers ---
+
+fn rap_cap_string_result(value: str, max_chars: i64) -> (str, bool, i64) {
+    let total = std.bytes.of_str(value).len().to_i64()
+    let cap_u64: u64 = if (max_chars > 0) { max_chars.to_u64() } else { 16000 }
+    let (capped, truncated) = rap_truncate_bytes_safe(value, cap_u64)
+    (capped, truncated, total)
+}
+
+fn rap_is_value_taking_flag(flag: str) -> bool {
+    flag == "-s" || flag == "--selector" || flag == "-d" || flag == "--depth" ||
+        flag == "--grep" || flag == "--context" || flag == "-C" ||
+        flag == "--offset" || flag == "--limit" ||
+        flag == "--screenshot-dir" || flag == "--screenshot-format" || flag == "--screenshot-quality"
+}
+
+fn rap_option_value(args: Vec<str>, flag_short: str, flag_long: str) -> (bool, str) {
+    let i: u64 = 0
+    while (i < args.len()) {
+        let tok = args[i].clone()
+        if ((flag_short.len() > 0 && tok == flag_short) || (flag_long.len() > 0 && tok == flag_long)) {
+            if (i + 1 < args.len()) {
+                return (true, args[i + 1].clone())
+            }
+            return (false, "")
+        }
+        if (flag_short.len() > 0 && tok.starts_with("${flag_short}=")) {
+            let pn = std.bytes.of_str(flag_short).len() + 1
+            let tn = std.bytes.of_str(tok).len()
+            return (true, if (tn > pn) { tok[pn..tn].clone() } else { "" })
+        }
+        if (flag_long.len() > 0 && tok.starts_with("${flag_long}=")) {
+            let pn = std.bytes.of_str(flag_long).len() + 1
+            let tn = std.bytes.of_str(tok).len()
+            return (true, if (tn > pn) { tok[pn..tn].clone() } else { "" })
+        }
+        if (rap_is_value_taking_flag(tok)) {
+            i += 1
+        }
+        i += 1
+    }
+    (false, "")
+}
+
+fn rap_parse_grep_branches(raw_grep: str) -> Vec<Vec<str>> {
+    let lower = rap_to_lower_ascii(raw_grep.trim())
+    let raw_branches = rap_split_byte(lower, 124)
+    let out: Vec<Vec<str>> = []
+    let i: u64 = 0
+    while (i < raw_branches.len()) {
+        let terms = rap_split_ws(raw_branches[i].clone())
+        if (terms.len() > 0) {
+            out.push(terms)
+        }
+        i += 1
+    }
+    out
+}
+
+fn rap_branch_all_in(branch: Vec<str>, hay: str) -> bool {
+    let i: u64 = 0
+    while (i < branch.len()) {
+        if (!rap_contains_sub(hay.clone(), branch[i].clone())) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn rap_branch_any_in(branch: Vec<str>, hay: str) -> bool {
+    let i: u64 = 0
+    while (i < branch.len()) {
+        if (rap_contains_sub(hay.clone(), branch[i].clone())) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn rap_filter_snapshot_lines(
+    full_text: str,
+    grep: str,
+    context: i64,
+    offset: i64,
+    has_offset: bool,
+    limit: i64,
+    has_limit: bool,
+) -> (str, bool, i64, i64, bool, i64) {
+    let all_lines: Vec<str> = if (full_text.len() > 0) { rap_split_byte(full_text, 10) } else { [] }
+    let total_lines = all_lines.len().to_i64()
+    let raw_grep = grep.trim()
+    let has_grep = raw_grep.len() > 0
+    let has_slice = has_offset || has_limit
+    if (!has_grep && !has_slice) {
+        return (full_text.clone(), false, total_lines, 0, false, -1)
+    }
+
+    let working = all_lines.clone()
+    let matched_count: i64 = 0
+
+    if (has_grep) {
+        let branches = rap_parse_grep_branches(raw_grep)
+        let hit_indices: Vec<u64> = []
+        if (branches.len() > 0) {
+            let stack_indent: Vec<u64> = []
+            let stack_text: Vec<str> = []
+            let i: u64 = 0
+            while (i < all_lines.len()) {
+                let line = all_lines[i].clone()
+                if (line.trim().len() > 0) {
+                    let indent = rap_indent_width(line.clone())
+                    while (stack_indent.len() > 0) {
+                        let top_idx = stack_indent.len() - 1
+                        if (stack_indent[top_idx] < indent) {
+                            break
+                        }
+                        let _ = stack_indent.pop() ?? 0
+                        let _ = stack_text.pop() ?? ""
+                    }
+                    let line_lower = rap_to_lower_ascii(line)
+                    let direct_hit = false
+                    let bi: u64 = 0
+                    while (bi < branches.len()) {
+                        if (rap_branch_all_in(branches[bi].clone(), line_lower.clone())) {
+                            direct_hit = true
+                            break
+                        }
+                        bi += 1
+                    }
+                    let context_hit = false
+                    if (!direct_hit && stack_text.len() > 0) {
+                        let chain = rap_join_str(stack_text.clone(), " ")
+                        let chain_lower = "${chain} ${line_lower}"
+                        let cj: u64 = 0
+                        while (cj < branches.len()) {
+                            let br = branches[cj].clone()
+                            if (br.len() > 1 && rap_branch_any_in(br.clone(), line_lower.clone()) && rap_branch_all_in(br, chain_lower.clone())) {
+                                context_hit = true
+                                break
+                            }
+                            cj += 1
+                        }
+                    }
+                    if (direct_hit || context_hit) {
+                        hit_indices.push(i)
+                    }
+                    stack_indent.push(indent)
+                    stack_text.push(line_lower)
+                }
+                i += 1
+            }
+        }
+        matched_count = hit_indices.len().to_i64()
+        let ctx_u64: u64 = if (context > 0) { context.to_u64() } else { 0 }
+        let kept: Vec<str> = []
+        if (hit_indices.len() > 0) {
+            let keep_mask: Vec<bool> = []
+            let mi: u64 = 0
+            while (mi < all_lines.len()) {
+                keep_mask.push(false)
+                mi += 1
+            }
+            let hi_idx: u64 = 0
+            while (hi_idx < hit_indices.len()) {
+                let hit = hit_indices[hi_idx]
+                let lo: u64 = if (hit > ctx_u64) { hit - ctx_u64 } else { 0 }
+                let hi_cand = hit + ctx_u64
+                let hi = if (hi_cand < all_lines.len()) { hi_cand } else { all_lines.len() - 1 }
+                let k = lo
+                while (k <= hi) {
+                    keep_mask[k] = true
+                    k += 1
+                }
+                hi_idx += 1
+            }
+            let zi: u64 = 0
+            while (zi < all_lines.len()) {
+                if (keep_mask[zi]) {
+                    kept.push(all_lines[zi].clone())
+                }
+                zi += 1
+            }
+        }
+        working = kept
+    }
+
+    let has_more = false
+    let next_offset: i64 = -1
+    if (has_slice) {
+        let basis_total = working.len()
+        let start_u64: u64 = if (offset > 0) { offset.to_u64() } else { 0 }
+        let count_u64: u64 = if (limit > 0) { limit.to_u64() } else { 50 }
+        let end_u64 = start_u64 + count_u64
+        let sliced: Vec<str> = []
+        let si = start_u64
+        while (si < basis_total && si < end_u64) {
+            sliced.push(working[si].clone())
+            si += 1
+        }
+        has_more = end_u64 < basis_total
+        if (has_more) {
+            next_offset = end_u64.to_i64()
+        }
+        working = sliced
+    }
+
+    (rap_join_str(working, "\n"), true, total_lines, matched_count, has_more, next_offset)
+}
+
+fn rap_is_interactive_role(role: str) -> bool {
+    if (role == "button" || role == "link" || role == "textbox" || role == "searchbox" ||
+        role == "combobox" || role == "checkbox" || role == "radio" || role == "option" ||
+        role == "tab" || role == "switch" || role == "slider" || role == "spinbutton" ||
+        role == "treeitem" || role == "listbox" || role == "iframe" || role == "dialog" ||
+        role == "alert" || role == "alertdialog" || role == "status" || role == "log") {
+        return true
+    }
+    role.starts_with("menuitem")
+}
+
+fn rap_parse_aria_line(line: str) -> (bool, str, str, str) {
+    let trimmed = line.trim()
+    if (!trimmed.starts_with("- ")) {
+        return (false, "", "", "")
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let n = bytes.len()
+    let i: u64 = 2
+    if (i < n && bytes[i] == 39) {
+        i += 1
+    }
+    let role_start = i
+    while (i < n && (rap_is_ascii_word(bytes[i]) || bytes[i] == 45)) {
+        i += 1
+    }
+    if (i == role_start) {
+        return (false, "", "", "")
+    }
+    let role = trimmed[role_start..i].clone()
+    let name = ""
+    if (i + 1 < n && bytes[i] == 32 && bytes[i + 1] == 34) {
+        i += 2
+        let name_bytes: Vec<u8> = []
+        while (i < n) {
+            let b = bytes[i]
+            if (b == 92 && i + 1 < n) {
+                name_bytes.push(bytes[i + 1])
+                i += 2
+            } else if (b == 34) {
+                i += 1
+                break
+            } else {
+                name_bytes.push(b)
+                i += 1
+            }
+        }
+        name = std.text.from_utf8(name_bytes) ?? ""
+    }
+    let ref_id = ""
+    let marker = "[ref="
+    let mn = std.bytes.of_str(marker).len()
+    if (n > mn) {
+        let pos: u64 = 0
+        while (pos + mn <= n) {
+            if (bytes[pos] == 91 && bytes[pos + 1] == 114 && bytes[pos + 2] == 101 && bytes[pos + 3] == 102 && bytes[pos + 4] == 61) {
+                let r_start = pos + mn
+                let r_end = r_start
+                while (r_end < n && bytes[r_end] != 93) {
+                    r_end += 1
+                }
+                if (r_end > r_start) {
+                    let cand = trimmed[r_start..r_end].clone()
+                    if (rap_is_aria_ref_core(cand.clone())) {
+                        ref_id = cand
+                        break
+                    }
+                }
+            }
+            pos += 1
+        }
+    }
+    (ref_id.len() > 0, role, name, ref_id)
+}
+
+fn rap_parse_aria_snapshot_refs(tree: str, interactive: bool) -> (str, Vec<rap_AriaRef>) {
+    let lines = if (tree.len() > 0) { rap_split_byte(tree, 10) } else { [] }
+    let refs: Vec<rap_AriaRef> = []
+    let fallback_refs: Vec<rap_AriaRef> = []
+    let kept: Vec<str> = []
+    let in_dialog = false
+    let dialog_indent: u64 = 0
+    let i: u64 = 0
+    while (i < lines.len()) {
+        let line = lines[i].clone()
+        let (has_ref, role, name, ref_id) = rap_parse_aria_line(line.clone())
+        if (has_ref) {
+            fallback_refs.push(rap_AriaRef { ref_id: ref_id.clone(), role: role.clone(), name: name.clone() })
+        }
+        let keep = true
+        if (interactive) {
+            let trimmed = line.trim()
+            let indent = rap_indent_width(line.clone())
+            let in_dialog_sub = false
+            if (trimmed.len() > 0) {
+                if (in_dialog && indent <= dialog_indent) {
+                    in_dialog = false
+                }
+                if (in_dialog && indent > dialog_indent) {
+                    in_dialog_sub = true
+                } else if (role == "dialog" || role == "alertdialog") {
+                    in_dialog = true
+                    dialog_indent = indent
+                    in_dialog_sub = true
+                }
+            }
+            let is_inter = rap_is_interactive_role(role.clone()) || rap_contains_sub(line.clone(), "[cursor=pointer]")
+            if (!in_dialog_sub && !is_inter) {
+                keep = false
+            }
+        }
+        if (keep) {
+            if (has_ref) {
+                refs.push(rap_AriaRef { ref_id, role, name })
+            }
+            kept.push(line)
+        }
+        i += 1
+    }
+    if (kept.len() == 0) {
+        return (tree.clone(), fallback_refs)
+    }
+    (rap_join_str(kept, "\n"), refs)
+}
+
+fn rap_is_navigation_fallback_error(msg: str) -> bool {
+    rap_contains_sub(msg, "waiting for scheduled navigations to finish")
+}
+
+// --- 4. session-actions.mts pure helpers ---
+
+fn rap_is_rich_target(token: str) -> bool {
+    let (has_eq, eq_pos) = rap_find_byte(token.clone(), 61)
+    let prefix = if (has_eq) { token[0..eq_pos].clone() } else { token.clone() }
+    prefix == "xpath" || prefix == "css" || prefix == "testid" || prefix == "text" ||
+        prefix == "label" || prefix == "placeholder" || prefix == "role"
+}
+
+fn rap_is_tab_id(tab: str) -> bool {
+    let bytes = std.bytes.of_str(tab)
+    if (bytes.len() < 2 || bytes[0] != 116) {
+        return false
+    }
+    if (bytes[1] < 49 || bytes[1] > 57) {
+        return false
+    }
+    let i: u64 = 2
+    while (i < bytes.len()) {
+        if (!rap_is_ascii_digit(bytes[i])) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn rap_validate_press_key(args: Vec<str>) -> (bool, str) {
+    if (args.len() != 1) {
+        return (false, "press 只接受一个按键名，例如 browser press Enter；先点击或填入目标以设置焦点")
+    }
+    let key = args[0].clone()
+    if (key.len() == 0 || key.starts_with("@")) {
+        return (false, "press 只接受一个按键名，例如 browser press Enter；先点击或填入目标以设置焦点")
+    }
+    (true, "")
+}
+
+fn rap_validate_dialog_response(args: Vec<str>) -> (bool, str, str) {
+    if (args.len() == 0) {
+        return (false, "", "")
+    }
+    let resp = rap_to_lower_ascii(args[0].clone())
+    if (resp != "accept" && resp != "dismiss") {
+        return (false, "", "")
+    }
+    let prompt_text = ""
+    if (resp == "accept" && args.len() > 1) {
+        let rest: Vec<str> = []
+        let i: u64 = 1
+        while (i < args.len()) {
+            rest.push(args[i].clone())
+            i += 1
+        }
+        prompt_text = rap_join_str(rest, " ")
+    }
+    (true, resp, prompt_text)
+}
+
+fn rap_is_occluded_error(msg: str) -> bool {
+    let lowered = rap_to_lower_ascii(msg)
+    rap_contains_sub(lowered.clone(), "intercepts pointer events") ||
+        rap_contains_sub(lowered, "subtree intercepts")
+}
+
+fn rap_is_not_input_error(msg: str) -> bool {
+    let lowered = rap_to_lower_ascii(msg)
+    rap_contains_sub(lowered.clone(), "not an htmlinputelement") ||
+        rap_contains_sub(lowered, "not an <input>")
+}
+
+fn rap_is_media_or_structured_tag(tag: str) -> bool {
+    tag == "svg" || tag == "img" || tag == "canvas" || tag == "video" ||
+        tag == "picture" || tag == "table" || tag == "pre" || tag == "code" || tag == "iframe"
+}
+
+fn rap_check_screenshot_box_guard(tag: str, width: i64, height: i64, viewport_h: i64) -> (bool, str, str) {
+    let t = rap_to_lower_ascii(tag.trim())
+    if (t == "body" || t == "html") {
+        return (false, "screenshot_whole_page_selector", "元素截图目标不能是 body 或 html；请传入具体图表或区域选择器（可参考 probe 返回的 diagram_selectors），截取当前视口请省略选择器，整页长图请传 --full")
+    }
+    let eff_vh = if (viewport_h > 0) { viewport_h } else { 1080 }
+    let max_h = if (eff_vh * 3 > 3240) { eff_vh * 3 } else { 3240 }
+    if (!rap_is_media_or_structured_tag(t.clone()) && height > max_h) {
+        let ws = std.text.show(width)
+        let hs = std.text.show(height)
+        return (false, "screenshot_container_oversized", "元素截图目标 <${t}> 高度过大（${ws}x${hs}），疑似误截整篇文章容器；请改用具体图表或局部区块选择器（可参考 probe 返回的 diagram_selectors）")
+    }
+    (true, "", "")
+}
+
+fn rap_is_duplicate_screenshot(prev_sha: str, next_sha: str) -> bool {
+    prev_sha.len() > 0 && next_sha.len() > 0 && prev_sha == next_sha
+}
+
+// --- 5. session-commands.mts pure helpers ---
+
+fn rap_is_positive_int_str(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    if (bytes.len() == 0 || bytes[0] < 49 || bytes[0] > 57) {
+        return false
+    }
+    rap_is_all_digits(s)
+}
+
+fn rap_parse_diag_recent(rest: Vec<str>) -> (bool, i64, str) {
+    let recent: i64 = 20
+    let i: u64 = 0
+    while (i < rest.len()) {
+        let tok = rest[i].clone()
+        if (tok == "--recent") {
+            if (i + 1 >= rest.len() || !rap_is_positive_int_str(rest[i + 1].clone())) {
+                return (false, 0, "browser diag --recent 需要正整数，例如 browser diag --recent 20")
+            }
+            let (ok, val) = rap_parse_nonneg_i64(rest[i + 1].clone())
+            if (!ok || val <= 0) {
+                return (false, 0, "browser diag --recent 需要正整数，例如 browser diag --recent 20")
+            }
+            recent = val
+            i += 1
+        } else if (tok.starts_with("--recent=")) {
+            let tn = std.bytes.of_str(tok).len()
+            let val_s = if (tn > 9) { tok[9..tn].clone() } else { "" }
+            if (!rap_is_positive_int_str(val_s.clone())) {
+                return (false, 0, "browser diag --recent 需要正整数")
+            }
+            let (ok, val) = rap_parse_nonneg_i64(val_s)
+            if (!ok || val <= 0) {
+                return (false, 0, "browser diag --recent 需要正整数")
+            }
+            recent = val
+        } else if (rap_is_positive_int_str(tok.clone())) {
+            let (ok, val) = rap_parse_nonneg_i64(tok)
+            if (ok && val > 0) {
+                recent = val
+            }
+        } else {
+            return (false, 0, "未知 diag 参数 ${tok}；用法：autoskill browser diag [--recent <N>]")
+        }
+        i += 1
+    }
+    (true, recent, "")
+}
+
+fn rap_is_assertion_kind_valid(kind: str) -> bool {
+    kind == "visible" || kind == "hidden" || kind == "contains" || kind == "not_contains" ||
+        kind == "equals" || kind == "not_equals" || kind == "value" || kind == "attribute" ||
+        kind == "checked" || kind == "enabled" || kind == "disabled" || kind == "url" ||
+        kind == "title" || kind == "count" || kind == "min_count" || kind == "delta" ||
+        kind == "changed" || kind == "persisted" || kind == "appears" || kind == "disappears" ||
+        kind == "transition" || kind == "table_sum_equals" || kind == "formula_equals" ||
+        kind == "reply_completed" || kind == "task_completed"
+}
+
+fn rap_check_assertion_target(actual_target: str) -> (bool, str) {
+    if (actual_target.len() == 0) {
+        return (false, "断言需要目标，例如 @e5、testid=toast 或 CSS 选择器")
+    }
+    if (!actual_target.starts_with("@") && !rap_contains_sub(actual_target.clone(), "=")) {
+        let has_sel_char = rap_contains_sub(actual_target.clone(), "#") ||
+            rap_contains_sub(actual_target.clone(), ".") ||
+            rap_contains_sub(actual_target.clone(), ">") ||
+            rap_contains_sub(actual_target.clone(), "[") ||
+            rap_contains_sub(actual_target.clone(), "]") ||
+            rap_contains_sub(actual_target.clone(), ":")
+        if (rap_has_non_ascii(actual_target.clone()) || (rap_contains_sub(actual_target.clone(), " ") && !has_sel_char)) {
+            return (false, "目标 '${actual_target}' 不是有效元素选择器；核对页面正文请用 autoskill check contains body ${actual_target}")
+        }
+    }
+    (true, "")
+}
+
+fn rap_parse_checked_expected(raw: str) -> bool {
+    let l = rap_to_lower_ascii(raw.trim())
+    !(l == "false" || l == "0" || l == "no")
+}
+
+fn rap_is_valid_delta_expected(raw: str) -> (bool, i64) {
+    rap_parse_signed_i64(raw)
+}
+
+fn rap_build_batch_argv(
+    action: str,
+    target: str,
+    has_target: bool,
+    value: str,
+    has_value: bool,
+    extra_args: Vec<str>,
+) -> (bool, Vec<str>, str) {
+    let act = action.trim()
+    if (act.len() == 0) {
+        let empty: Vec<str> = []
+        return (false, empty, "batch 每项必须包含 action、browser 或 check")
+    }
+    let argv: Vec<str> = [act]
+    if (has_target) {
+        argv.push(target.clone())
+    }
+    if (has_value) {
+        argv.push(value.clone())
+    }
+    let i: u64 = 0
+    while (i < extra_args.len()) {
+        argv.push(extra_args[i].clone())
+        i += 1
+    }
+    (true, argv, "")
+}
+
+fn rap_requires_design_binding(
+    command: str,
+    has_plan_case: bool,
+    as_login: bool,
+    is_explore: bool,
+    has_active_plan: bool,
+) -> bool {
+    let is_form_write = command == "fill" || command == "type" || command == "select" ||
+        command == "check" || command == "uncheck" || command == "upload"
+    is_form_write && !has_plan_case && !as_login && !is_explore && has_active_plan
+}
+
+// --- 6. session-discovery.mts pure helpers ---
+
+fn rap_validate_inventory_offset(args: Vec<str>) -> (bool, i64, str) {
+    if (args.len() == 0) {
+        return (true, 0, "")
+    }
+    if (args.len() > 1) {
+        return (false, -1, "用法：browser links --inventory [非负偏移量]")
+    }
+    let (ok, val) = rap_parse_nonneg_i64(args[0].clone())
+    if (!ok || val < 0 || val > 2147483647) {
+        return (false, -1, "用法：browser links --inventory [非负偏移量]")
+    }
+    (true, val, "")
+}
+
+fn rap_merge_probe_misses(direct_misses: Vec<str>, prior_misses: Vec<str>, same_url: bool) -> (Vec<str>, bool) {
+    let effective: Vec<str> = []
+    let i: u64 = 0
+    while (i < direct_misses.len()) {
+        effective.push(direct_misses[i].clone())
+        i += 1
+    }
+    if (same_url) {
+        let j: u64 = 0
+        while (j < prior_misses.len()) {
+            let m = prior_misses[j].clone()
+            if (!rap_vec_contains_ci(effective.clone(), m.clone())) {
+                effective.push(m)
+            }
+            j += 1
+        }
+    }
+    let matched = effective.len() == 0
+    (effective, matched)
+}
+
+fn rap_links_hint(
+    unvisited_count: i64,
+    total_count: i64,
+    has_search_input: bool,
+    search_input: str,
+    backtrack_url: str,
+    entry_url: str,
+    cur_url: str,
+) -> str {
+    if (unvisited_count > 0) {
+        return ""
+    }
+    if (total_count == 0) {
+        if (has_search_input && search_input.len() > 0) {
+            let base = "当前页未找到匹配链接；检测到站内搜索框（${search_input}），请优先执行 qa act --fill '${search_input}' --value '<核心词>' 再 qa act --press Enter 搜索"
+            if (backtrack_url.len() > 0) {
+                return "${base}，或执行 qa act --open ${backtrack_url} 返回上一候选页"
+            }
+            return base
+        }
+        if (backtrack_url.len() > 0) {
+            return "当前页未找到匹配链接；可执行 qa act --open ${backtrack_url} 返回上一候选页尝试未访问入口，或精简核心词重试"
+        }
+        if (entry_url.len() > 0 && cur_url != entry_url) {
+            return "当前页未找到匹配链接；请用精简核心词重试或运行 browser snapshot 查找站内搜索框，或执行 browser open ${entry_url} 返回授权入口"
+        }
+        return "当前页未找到匹配链接；请用精简核心词重试或运行 browser snapshot 查找站内搜索框"
+    }
+    if (backtrack_url.len() > 0) {
+        return "当前页匹配链接均已访问，可执行 qa act --open ${backtrack_url} 返回上一候选页继续尝试未访问入口"
+    }
+    if (has_search_input && search_input.len() > 0) {
+        if (entry_url.len() > 0) {
+            return "当前页匹配链接均已访问；可使用站内搜索框（${search_input}）搜索核心词，或执行 browser open ${entry_url} 返回授权入口尝试其他栏目"
+        }
+        return "当前页匹配链接均已访问；可使用站内搜索框（${search_input}）搜索核心词"
+    }
+    if (entry_url.len() > 0) {
+        return "当前页匹配链接均已访问，建议执行 browser open ${entry_url} 返回授权入口尝试其他栏目"
+    }
+    ""
+}
+
+fn rap_probe_hint(matched: bool, misses: Vec<str>, had_prior_same_count: bool, backtrack_url: str, entry_url: str) -> str {
+    if (matched) {
+        return "已命中全部目标短语，可执行 check contains body <短语> 与 browser screenshot <图表选择器> 完成正式校验"
+    }
+    let joined = rap_join_str(misses, "、")
+    let recovery = if (backtrack_url.len() > 0) {
+        "请执行 qa act --open ${backtrack_url} 返回上一候选页继续尝试未访问入口"
+    } else if (entry_url.len() > 0) {
+        "请换候选链接或 browser open ${entry_url} 返回入口"
+    } else {
+        "请换候选链接"
+    }
+    if (had_prior_same_count) {
+        "本页仍未命中此前核对的原目标短语 [${joined}]，已拦截在本页直接 check；禁止改写原验收词在近似页通过，${recovery}"
+    } else {
+        "本页未命中 [${joined}]，已拦截在本页直接 check；禁止改写原验收预期，${recovery}"
+    }
+}
+
+// --- 7. session-lifecycle.mts pure helpers ---
+
+fn rap_should_reuse_live_browser(
+    has_rec: bool,
+    as_login: bool,
+    has_setup_cases: bool,
+    has_state_file: bool,
+    has_password_field: bool,
+) -> bool {
+    if (!has_rec || as_login || has_setup_cases) {
+        return false
+    }
+    if (has_state_file) {
+        return false
+    }
+    !has_password_field
+}
+
+fn rap_can_auto_transition_on_start(
+    is_stale_unready: bool,
+    prev_as_login: bool,
+    prev_has_plan: bool,
+    prev_project: str,
+    project_id: str,
+    has_plan_case: bool,
+    as_login: bool,
+    is_explore: bool,
+) -> bool {
+    let prev_unbound = !prev_as_login && !prev_has_plan
+    !is_stale_unready && prev_unbound && prev_project == project_id && (has_plan_case || as_login || is_explore)
+}
+
+fn rap_resolve_stop_plan_binding(as_login: bool, prebound: str, plan_case: str) -> (bool, str, str) {
+    let pb = prebound.trim()
+    let pc = plan_case.trim()
+    if (!as_login && pc.len() > 0 && pb.len() == 0) {
+        return (false, "", "禁止在录制结束时才首次选择用例编号，请在 record start 时通过 --plan <用例编号> 绑定已冻结的设计")
+    }
+    if (pb.len() > 0) {
+        if (pc.len() > 0 && pc != pb) {
+            return (false, "", "结束录制时的用例编号与开始录制时不同")
+        }
+        return (true, pb, "")
+    }
+    (true, pc, "")
+}
+
+fn rap_check_stop_preconditions(
+    title: str,
+    step_count: i64,
+    has_assertion: bool,
+    has_post_hoc_design: bool,
+) -> (bool, str, str) {
+    if (has_post_hoc_design) {
+        return (false, "POST_HOC_DESIGN", "禁止在结束录制时通过 --design 事后补写用例设计，请先冻结设计并在 record start --plan <编号> 绑定")
+    }
+    if (title.trim().len() == 0) {
+        return (false, "MISSING_TITLE", "请用 --title 给这条用例起一个说明业务含义的名字")
+    }
+    if (step_count <= 0) {
+        return (false, "NO_STEPS", "还没有记录任何步骤；先用 autoskill browser 操作页面，或运行 autoskill record cancel 放弃")
+    }
+    if (!has_assertion) {
+        return (false, "NO_ASSERTION", "请先用 check 核对业务预期，纯导航不能入库。录制仍在进行")
+    }
+    (true, "OK", "")
+}
+
+fn rap_is_stale_unready_setup(has_live_page: bool, setup_status: str) -> bool {
+    !has_live_page && (setup_status == "running" || setup_status == "interrupted")
+}
+
+// --- HTTP Route Handler ---
+
+pub fn route_recorder_agent_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<rap_EvalReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let op = req.op.trim()
+    let res = rap_EvalRes { op: op.clone() }
+    if (op == "is_valid_session_name") {
+        res.valid = rap_is_valid_session_name(req.session.clone())
+    } else if (op == "is_tcp_endpoint_ready") {
+        res.valid = rap_is_tcp_endpoint_ready(req.endpoint.clone())
+    } else if (op == "resolve_ipc_endpoint") {
+        let (ep, use_tcp) = rap_resolve_ipc_endpoint(req.session.clone(), req.is_windows, req.ipc_mode.clone(), req.unix_socket_ok)
+        res.value = ep
+        res.use_tcp = use_tcp
+        res.valid = true
+    } else if (op == "is_launch_sign") {
+        res.matched = rap_is_launch_sign(req.text.clone())
+        res.valid = true
+    } else if (op == "format_launch_problem") {
+        res.value = rap_format_launch_problem(req.text.clone(), req.reason.clone())
+        res.valid = true
+    } else if (op == "is_pid_file") {
+        let (ok, stem) = rap_is_pid_file(req.name.clone())
+        res.valid = ok
+        res.value = stem
+    } else if (op == "strip_ansi") {
+        res.value = rap_strip_ansi(req.text.clone())
+        res.valid = true
+    } else if (op == "classify_locator_token") {
+        let (kind, val) = rap_classify_locator_token(req.token.clone())
+        res.kind = kind
+        res.value = val.clone()
+        res.valid = val.len() > 0
+    } else if (op == "is_disabled_check_op") {
+        res.matched = rap_is_disabled_check_op(req.command.clone())
+        res.valid = true
+    } else if (op == "is_readonly_check_op") {
+        res.matched = rap_is_readonly_check_op(req.command.clone())
+        res.valid = true
+    } else if (op == "is_mutating_controller_op") {
+        res.matched = rap_is_mutating_controller_op(req.command.clone())
+        res.valid = true
+    } else if (op == "describe_dialog") {
+        let d = rap_describe_dialog(req.dialog_type.clone(), req.message.clone())
+        res.kind = d.dialog_type
+        res.value = d.message
+        res.valid = true
+    } else if (op == "push_ring") {
+        let (next_items, dropped) = rap_push_ring(req.items.clone(), req.item.clone(), req.limit)
+        res.items = next_items
+        res.dropped = dropped
+        res.valid = true
+    } else if (op == "classify_response_anomaly") {
+        res.kind = rap_classify_response_anomaly(req.status, req.content_type.clone(), req.content_length.clone(), req.resource_type.clone())
+        res.matched = res.kind.len() > 0
+        res.valid = true
+    } else if (op == "resolve_action_timeout_ms") {
+        res.number = rap_resolve_action_timeout_ms(req.deadline_ms, req.now_ms, req.explicit_seconds, req.state_timeout_ms)
+        res.valid = true
+    } else if (op == "verify_auth_token") {
+        res.valid = rap_verify_auth_token(req.provided.clone(), req.expected.clone())
+        res.matched = res.valid
+    } else if (op == "is_browser_crashed_error") {
+        res.matched = rap_is_browser_crashed_error(req.message.clone(), req.error_name.clone())
+        res.valid = true
+    } else if (op == "dialog_action_allowed") {
+        res.valid = rap_dialog_action_allowed(req.command.clone(), req.sub.clone())
+    } else if (op == "cap_string_result") {
+        let (val, truncated, total) = rap_cap_string_result(req.value.clone(), req.max_chars)
+        res.value = val
+        res.truncated = truncated
+        res.number = total
+        res.valid = true
+    } else if (op == "option_value") {
+        let (found, val) = rap_option_value(req.args.clone(), req.flag_short.clone(), req.flag_long.clone())
+        res.valid = found
+        res.value = val
+    } else if (op == "filter_snapshot_lines") {
+        let (snap, partial, total_lines, matched_count, has_more, next_offset) = rap_filter_snapshot_lines(
+            req.text.clone(),
+            req.grep.clone(),
+            req.context,
+            req.offset,
+            req.has_offset,
+            req.limit,
+            req.has_limit,
+        )
+        res.value = snap
+        res.partial = partial
+        res.total_lines = total_lines
+        res.matched_count = matched_count
+        res.has_more = has_more
+        res.next_offset = next_offset
+        res.valid = true
+    } else if (op == "parse_aria_snapshot_refs") {
+        let (full_text, parsed_refs) = rap_parse_aria_snapshot_refs(req.text.clone(), req.interactive)
+        res.value = full_text
+        res.refs = parsed_refs
+        res.valid = true
+    } else if (op == "is_navigation_fallback_error") {
+        res.matched = rap_is_navigation_fallback_error(req.message.clone())
+        res.valid = true
+    } else if (op == "is_rich_target") {
+        res.matched = rap_is_rich_target(req.token.clone())
+        res.valid = true
+    } else if (op == "is_tab_id") {
+        res.valid = rap_is_tab_id(req.token.clone())
+    } else if (op == "validate_press_key") {
+        let (ok, err) = rap_validate_press_key(req.args.clone())
+        res.valid = ok
+        if (!ok) {
+            res.error = err
+        }
+    } else if (op == "validate_dialog_response") {
+        let (ok, resp, prompt) = rap_validate_dialog_response(req.args.clone())
+        res.valid = ok
+        res.kind = resp
+        res.value = prompt
+    } else if (op == "is_occluded_error") {
+        res.matched = rap_is_occluded_error(req.message.clone())
+        res.valid = true
+    } else if (op == "is_not_input_error") {
+        res.matched = rap_is_not_input_error(req.message.clone())
+        res.valid = true
+    } else if (op == "check_screenshot_box_guard") {
+        let (ok, code, err) = rap_check_screenshot_box_guard(req.tag.clone(), req.width, req.height, req.viewport_h)
+        res.valid = ok
+        res.code = if (ok) { "OK" } else { code }
+        res.error = err
+    } else if (op == "is_duplicate_screenshot") {
+        res.matched = rap_is_duplicate_screenshot(req.prev_sha.clone(), req.next_sha.clone())
+        res.valid = true
+    } else if (op == "parse_diag_recent") {
+        let (ok, val, err) = rap_parse_diag_recent(req.args.clone())
+        res.valid = ok
+        res.number = val
+        res.error = err
+    } else if (op == "is_assertion_kind_valid") {
+        res.valid = rap_is_assertion_kind_valid(req.kind.clone())
+    } else if (op == "check_assertion_target") {
+        let (ok, err) = rap_check_assertion_target(req.target.clone())
+        res.valid = ok
+        res.error = err
+    } else if (op == "parse_checked_expected") {
+        res.matched = rap_parse_checked_expected(req.expected.clone())
+        res.valid = true
+    } else if (op == "is_valid_delta_expected") {
+        let (ok, val) = rap_is_valid_delta_expected(req.expected.clone())
+        res.valid = ok
+        res.number = val
+    } else if (op == "build_batch_argv") {
+        let (ok, argv, err) = rap_build_batch_argv(
+            req.action.clone(),
+            req.target.clone(),
+            req.has_target,
+            req.value.clone(),
+            req.has_value,
+            req.extra_args.clone(),
+        )
+        res.valid = ok
+        res.items = argv
+        res.error = err
+    } else if (op == "requires_design_binding") {
+        res.matched = rap_requires_design_binding(
+            req.command.clone(),
+            req.has_plan_case,
+            req.as_login,
+            req.is_explore,
+            req.has_active_plan,
+        )
+        res.valid = true
+    } else if (op == "validate_inventory_offset") {
+        let (ok, val, err) = rap_validate_inventory_offset(req.args.clone())
+        res.valid = ok
+        res.number = val
+        res.error = err
+    } else if (op == "merge_probe_misses") {
+        let (misses, matched) = rap_merge_probe_misses(req.direct_misses.clone(), req.prior_misses.clone(), req.same_url)
+        res.items = misses
+        res.matched = matched
+        res.valid = true
+    } else if (op == "links_hint") {
+        res.hint = rap_links_hint(
+            req.unvisited_count,
+            req.total_count,
+            req.has_search_input,
+            req.search_input.clone(),
+            req.backtrack_url.clone(),
+            req.entry_url.clone(),
+            req.cur_url.clone(),
+        )
+        res.valid = true
+    } else if (op == "probe_hint") {
+        res.hint = rap_probe_hint(
+            req.matched,
+            req.direct_misses.clone(),
+            req.had_prior_same_count,
+            req.backtrack_url.clone(),
+            req.entry_url.clone(),
+        )
+        res.valid = true
+    } else if (op == "should_reuse_live_browser") {
+        res.matched = rap_should_reuse_live_browser(
+            req.has_rec,
+            req.as_login,
+            req.has_setup_cases,
+            req.has_state_file,
+            req.has_password_field,
+        )
+        res.valid = true
+    } else if (op == "can_auto_transition_on_start") {
+        res.matched = rap_can_auto_transition_on_start(
+            req.is_stale_unready,
+            req.prev_as_login,
+            req.prev_has_plan,
+            req.prev_project.clone(),
+            req.project_id.clone(),
+            req.has_plan_case,
+            req.as_login,
+            req.is_explore,
+        )
+        res.valid = true
+    } else if (op == "resolve_stop_plan_binding") {
+        let (ok, bound, err) = rap_resolve_stop_plan_binding(req.as_login, req.prebound.clone(), req.plan_case.clone())
+        res.valid = ok
+        res.value = bound
+        res.error = err
+    } else if (op == "check_stop_preconditions") {
+        let (ok, code, err) = rap_check_stop_preconditions(
+            req.title.clone(),
+            req.step_count,
+            req.has_assertion,
+            req.has_post_hoc_design,
+        )
+        res.valid = ok
+        res.code = code
+        res.error = err
+    } else if (op == "is_stale_unready_setup") {
+        res.matched = rap_is_stale_unready_setup(req.has_live_page, req.setup_status.clone())
+        res.valid = true
+    } else {
+        let err_res = rap_EvalRes {
+            ok: false,
+            op: op.clone(),
+            code: "UNKNOWN_OP",
+            error: "unknown_op:${op}",
+        }
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", std.json.encode(err_res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "autoskill_server.r88 recorder_agent_protocol pure helpers" {
+    // agent.mts
+    assert(rap_is_valid_session_name("sess-1"))
+    assert(!rap_is_valid_session_name(""))
+    assert(!rap_is_valid_session_name("a/b"))
+    assert(!rap_is_valid_session_name("a\\b"))
+    assert(rap_is_tcp_endpoint_ready("tcp://127.0.0.1:9222"))
+    assert(!rap_is_tcp_endpoint_ready("tcp://127.0.0.1:0"))
+    let (win_ep, win_tcp) = rap_resolve_ipc_endpoint("k1", true, "", true)
+    assert(win_ep == "\\\\.\\pipe\\k1" && !win_tcp)
+    let (tcp_ep, is_tcp) = rap_resolve_ipc_endpoint("k2", false, "tcp", true)
+    assert(tcp_ep == "tcp://127.0.0.1:0" && is_tcp)
+    let (sock_ep, sock_tcp) = rap_resolve_ipc_endpoint("k3", false, "", true)
+    assert(sock_ep == "/tmp/k3.sock" && !sock_tcp)
+    assert(rap_is_launch_sign("OS error 5: Access is denied"))
+    assert(!rap_is_launch_sign("timeout waiting for selector"))
+    assert(rap_contains_sub(rap_format_launch_problem("boom", "readonly"), "当前进程受限"))
+    let (is_pid, stem) = rap_is_pid_file("demo.pid")
+    assert(is_pid && stem == "demo")
+
+    // controller.mts
+    assert(rap_strip_ansi("\u{1b}[31merr\u{1b}[0m") == "err")
+    let (lk, lv) = rap_classify_locator_token("@f1e12")
+    assert(lk == "aria-ref" && lv == "f1e12")
+    let (tk, tv) = rap_classify_locator_token("testid=save-btn")
+    assert(tk == "testid" && tv == "save-btn")
+    assert(rap_is_disabled_check_op("click") && !rap_is_disabled_check_op("snapshot"))
+    assert(rap_is_readonly_check_op("fill") && !rap_is_readonly_check_op("click"))
+    assert(rap_is_mutating_controller_op("upload") && !rap_is_mutating_controller_op("get"))
+    let dlg = rap_describe_dialog("", "hello")
+    assert(dlg.dialog_type == "dialog" && dlg.message == "hello")
+    let ring_in: Vec<str> = ["a", "b"]
+    let (ring_out, dropped) = rap_push_ring(ring_in, "c", 2)
+    assert(dropped == 1 && ring_out.len() == 2 && ring_out[0] == "b" && ring_out[1] == "c")
+    assert(rap_classify_response_anomaly(500, "text/html", "10", "document") == "http_error")
+    assert(rap_classify_response_anomaly(200, "application/json", "10", "document") == "non_html_document")
+    assert(rap_classify_response_anomaly(200, "text/html", "0", "document") == "zero_byte_document")
+    assert(rap_classify_response_anomaly(302, "text/html", "0", "document") == "")
+    assert(rap_resolve_action_timeout_ms(10000, 1000, 5, 0) == 5000)
+    assert(rap_verify_auth_token("abc", "abc"))
+    assert(!rap_verify_auth_token("abc", "abd"))
+    assert(rap_is_browser_crashed_error("Connection closed", ""))
+    assert(rap_dialog_action_allowed("tab", "list"))
+    assert(!rap_dialog_action_allowed("click", "@e1"))
+
+    // page-actions.mts
+    let (cap_s, cap_trunc, cap_total) = rap_cap_string_result("abcdef", 4)
+    assert(cap_s == "abcd" && cap_trunc && cap_total == 6)
+    let opt_args: Vec<str> = ["--grep", "order", "--limit=10"]
+    let (ok_g, val_g) = rap_option_value(opt_args.clone(), "", "--grep")
+    assert(ok_g && val_g == "order")
+    let (ok_l, val_l) = rap_option_value(opt_args, "", "--limit")
+    assert(ok_l && val_l == "10")
+    let snap = "- main\n  - button \"Save\"\n  - button \"Cancel\""
+    let (filtered, partial, total_l, hit_n, has_more, next_off) = rap_filter_snapshot_lines(snap, "main cancel", 0, 0, true, 1, true)
+    assert(partial && total_l == 3 && hit_n == 1 && !has_more && next_off == -1)
+    assert(rap_contains_sub(filtered, "Cancel"))
+    let (aria_txt, aria_refs) = rap_parse_aria_snapshot_refs("- heading \"Hi\"\n- button \"Go\" [ref=e3]", true)
+    assert(rap_contains_sub(aria_txt, "Go") && aria_refs.len() == 1 && aria_refs[0].ref_id == "e3")
+    assert(rap_is_navigation_fallback_error("waiting for scheduled navigations to finish"))
+
+    // session-actions.mts
+    assert(rap_is_rich_target("css=#submit") && !rap_is_rich_target("@e1"))
+    assert(rap_is_tab_id("t1") && !rap_is_tab_id("t0"))
+    let press_ok_args: Vec<str> = ["Enter"]
+    let (p_ok, _) = rap_validate_press_key(press_ok_args)
+    assert(p_ok)
+    let press_bad_args: Vec<str> = ["@e1"]
+    let (p_bad, _) = rap_validate_press_key(press_bad_args)
+    assert(!p_bad)
+    let dlg_args: Vec<str> = ["accept", "ok", "now"]
+    let (d_ok, d_resp, d_prompt) = rap_validate_dialog_response(dlg_args)
+    assert(d_ok && d_resp == "accept" && d_prompt == "ok now")
+    assert(rap_is_occluded_error("div intercepts pointer events"))
+    assert(rap_is_not_input_error("Node is not an HTMLInputElement"))
+    let (bg_ok, bg_code, _) = rap_check_screenshot_box_guard("body", 800, 600, 1080)
+    assert(!bg_ok && bg_code == "screenshot_whole_page_selector")
+    let (ov_ok, ov_code, _) = rap_check_screenshot_box_guard("div", 800, 5000, 1080)
+    assert(!ov_ok && ov_code == "screenshot_container_oversized")
+    assert(rap_is_duplicate_screenshot("sha1", "sha1"))
+
+    // session-commands.mts
+    let diag_args: Vec<str> = ["--recent=30"]
+    let (dg_ok, dg_n, _) = rap_parse_diag_recent(diag_args)
+    assert(dg_ok && dg_n == 30)
+    assert(rap_is_assertion_kind_valid("visible") && !rap_is_assertion_kind_valid("bogus"))
+    let (ct_bad, _) = rap_check_assertion_target("提交订单")
+    assert(!ct_bad)
+    let (ct_ok, _) = rap_check_assertion_target("@e5")
+    assert(ct_ok)
+    assert(!rap_parse_checked_expected("false") && rap_parse_checked_expected("true"))
+    let (dl_ok, dl_val) = rap_is_valid_delta_expected("-3")
+    assert(dl_ok && dl_val == -3)
+    let extra: Vec<str> = ["--force"]
+    let (ba_ok, ba_v, _) = rap_build_batch_argv("click", "@e2", true, "", false, extra)
+    assert(ba_ok && ba_v.len() == 3)
+    assert(rap_requires_design_binding("fill", false, false, false, true))
+
+    // session-discovery.mts
+    let inv_args: Vec<str> = ["40"]
+    let (iv_ok, iv_n, _) = rap_validate_inventory_offset(inv_args)
+    assert(iv_ok && iv_n == 40)
+    let dm: Vec<str> = ["Foo"]
+    let pm: Vec<str> = ["foo", "bar"]
+    let (mm, mm_ok) = rap_merge_probe_misses(dm, pm, true)
+    assert(!mm_ok && mm.len() == 2)
+    assert(rap_contains_sub(rap_links_hint(0, 0, true, "css=#q", "", "", ""), "#q"))
+    let empty_misses: Vec<str> = []
+    assert(rap_contains_sub(rap_probe_hint(true, empty_misses, false, "", ""), "已命中"))
+
+    // session-lifecycle.mts
+    assert(rap_should_reuse_live_browser(true, false, false, false, false))
+    assert(!rap_should_reuse_live_browser(true, false, false, true, false))
+    assert(rap_can_auto_transition_on_start(false, false, false, "p1", "p1", true, false, false))
+    let (sp_ok, sp_b, _) = rap_resolve_stop_plan_binding(false, "TC-1", "TC-1")
+    assert(sp_ok && sp_b == "TC-1")
+    let (sp_bad, _, _) = rap_resolve_stop_plan_binding(false, "TC-1", "TC-2")
+    assert(!sp_bad)
+    let (sc_ok, sc_code, _) = rap_check_stop_preconditions("login", 2, true, false)
+    assert(sc_ok && sc_code == "OK")
+    let (sc_bad, sc_bc, _) = rap_check_stop_preconditions("login", 2, false, false)
+    assert(!sc_bad && sc_bc == "NO_ASSERTION")
+    assert(rap_is_stale_unready_setup(false, "running"))
+}

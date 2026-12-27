@@ -1,0 +1,1269 @@
+namespace autoskill_server
+
+// R88: Pure deterministic protocol/validation/state/formatting logic migrated from:
+// - skills/autoskill/app/autoskill/coverage.mts
+// - skills/autoskill/app/autoskill/coverage/gaps.mts
+// - skills/autoskill/app/autoskill/coverage/obligations.mts
+// - skills/autoskill/app/autoskill/design/branch-quota.mts
+// - skills/autoskill/app/autoskill/exploration/transition.mts
+// - skills/autoskill/app/autoskill/inventory/batch-scanner.mts
+// - skills/autoskill/app/autoskill/inventory/shared.mts
+// Zero fs/SQLite/http/subprocess I/O (Windows-native compatible).
+
+@derive(std.Json)
+pub struct rsp_EvalReq {
+    pub op: str = ""
+    pub value: str = ""
+    pub fallback: str = ""
+    pub key: str = ""
+    pub kind: str = ""
+    pub declared_kind: str = ""
+    pub raw_type: str = ""
+    pub fallback_method: str = ""
+    pub expect_outcome: str = ""
+    pub reason: str = ""
+    pub has_structured_evidence: bool = false
+    pub has_rules: bool = false
+    pub options: Vec<str> = []
+    pub items: Vec<str> = []
+    pub targets: Vec<str> = []
+    pub candidates: Vec<str> = []
+    pub num: i64 = 0
+    pub den: i64 = 0
+    pub feature_id: str = ""
+    pub control_id: str = ""
+    pub slot_kind: str = ""
+    pub sample: str = ""
+    pub priority: str = ""
+    pub category: str = ""
+    pub status: str = ""
+    pub meta_profile: str = ""
+    pub has_interactive_form: bool = false
+    pub interactive_control_count: i64 = 0
+    pub has_form_like: bool = false
+    pub has_onload_dialogs: bool = false
+    pub special_count: i64 = 0
+    pub has_native_dialog: bool = false
+    pub has_constrained_input: bool = false
+    pub has_dynamic_state: bool = false
+    pub has_disabled_or_constrained: bool = false
+    pub active_control_count: i64 = 0
+    pub max_recommended: i64 = 0
+    pub strict: bool = false
+    pub has_mutation_action: bool = false
+    pub has_mutation_verb: bool = false
+    pub has_functional_assert: bool = false
+    pub has_only_style_assert: bool = false
+    pub has_style_prose: bool = false
+    pub is_negative: bool = false
+    pub role: str = ""
+    pub dialog_changed: bool = false
+    pub drawer_changed: bool = false
+    pub tab_changed: bool = false
+    pub from_url: str = ""
+    pub to_url: str = ""
+    pub from_key: str = ""
+    pub to_key: str = ""
+    pub trigger_role: str = ""
+    pub trigger_name: str = ""
+    pub trigger_label: str = ""
+    pub blocked: bool = false
+    pub project_id: str = ""
+    pub limit: i64 = 0
+    pub collapse_ws: bool = true
+}
+
+@derive(std.Json)
+pub struct rsp_EvalRes {
+    pub ok: bool = true
+    pub op: str = ""
+    pub code: str = "OK"
+    pub error: str = ""
+    pub value: str = ""
+    pub flag: bool = false
+    pub rank: i64 = 0
+    pub min_cases: i64 = 0
+    pub max_recommended: i64 = 0
+    pub min_negative: i64 = 0
+    pub score: i64 = 0
+    pub is_style_only: bool = false
+    pub list: Vec<str> = []
+    pub backend: str = "blood"
+}
+
+// --- Safe ASCII, byte & digest helpers (no from_byte, no as casts) ---
+
+fn rsp_is_ascii_upper(b: u8) -> bool {
+    b >= 65 && b <= 90
+}
+
+fn rsp_is_ascii_lower(b: u8) -> bool {
+    b >= 97 && b <= 122
+}
+
+fn rsp_is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn rsp_is_ascii_alnum(b: u8) -> bool {
+    rsp_is_ascii_upper(b) || rsp_is_ascii_lower(b) || rsp_is_ascii_digit(b)
+}
+
+fn rsp_is_ascii_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn rsp_to_lower_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (rsp_is_ascii_upper(b)) {
+            out.push(b + 32)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn rsp_to_upper_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (rsp_is_ascii_lower(b)) {
+            out.push(b - 32)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn rsp_collapse_ws(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let in_ws = false
+    let started = false
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (rsp_is_ascii_ws(b)) {
+            if (started) {
+                in_ws = true
+            }
+        } else {
+            if (in_ws) {
+                out.push(32)
+                in_ws = false
+            }
+            out.push(b)
+            started = true
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn rsp_strip_ws(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (!rsp_is_ascii_ws(b)) {
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn rsp_contains_bytes(haystack: str, needle: str) -> bool {
+    let h = std.bytes.of_str(haystack)
+    let n = std.bytes.of_str(needle)
+    if (n.len() == 0) {
+        return true
+    }
+    if (n.len() > h.len()) {
+        return false
+    }
+    let max_start = h.len() - n.len()
+    let i: u64 = 0
+    while (i <= max_start) {
+        let matched = true
+        let j: u64 = 0
+        while (j < n.len()) {
+            if (h[i + j] != n[j]) {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if (matched) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn rsp_split_byte(s: str, sep: u8) -> Vec<str> {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (bytes[i] == sep) {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(s[start..bytes.len()].clone())
+    out
+}
+
+fn rsp_vec_contains(items: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (items[i] == target) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn rsp_parse_nonneg_i64(s: str) -> (bool, i64) {
+    let t = s.trim()
+    let bytes = std.bytes.of_str(t)
+    if (bytes.len() == 0) {
+        return (false, 0)
+    }
+    let acc: i64 = 0
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (!rsp_is_ascii_digit(b)) {
+            return (false, 0)
+        }
+        if (acc > 922337203685477580) {
+            return (false, 0)
+        }
+        acc = acc * 10 + (b - 48).to_i64()
+        i += 1
+    }
+    (true, acc)
+}
+
+fn rsp_hex_digit(v: u64) -> u8 {
+    let d = v & 15
+    if (d < 10) {
+        (48 + d).to_u8()
+    } else {
+        (87 + d).to_u8()
+    }
+}
+
+fn rsp_u32_hex(v: u64) -> str {
+    let out: Vec<u8> = []
+    let shift: u64 = 28
+    let step: u64 = 0
+    while (step < 8) {
+        out.push(rsp_hex_digit((v >> shift) & 15))
+        if (shift >= 4) {
+            shift = shift - 4
+        }
+        step += 1
+    }
+    std.text.from_utf8(out) ?? "00000000"
+}
+
+// Overflow-free deterministic 48-bit digest encoded as 12 lowercase hex chars.
+// Uses masked 32-bit lanes so every multiply is < 2^48 << 2^64.
+fn rsp_digest_hex12(input: str) -> str {
+    let bytes = std.bytes.of_str(input)
+    let h1: u64 = 2166136261
+    let h2: u64 = 5381
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i].to_u64()
+        h1 = (((h1 ^ b) & 4294967295) * 131 + 17) & 4294967295
+        h2 = (((h2 + b) & 4294967295) * 65599 + (i & 255)) & 4294967295
+        i += 1
+    }
+    let a = rsp_u32_hex(h1)
+    let b = rsp_u32_hex(h2)
+    let combined = "${a}${b}"
+    combined[0..12].clone()
+}
+
+fn rsp_sort_strings(input: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < input.len()) {
+        out.push(input[i].clone())
+        i += 1
+    }
+    let n = out.len()
+    let a: u64 = 0
+    while (a < n) {
+        let b = a + 1
+        while (b < n) {
+            if (out[b] < out[a]) {
+                let tmp = out[a].clone()
+                out[a] = out[b].clone()
+                out[b] = tmp
+            }
+            b += 1
+        }
+        a += 1
+    }
+    out
+}
+
+// --- coverage.mts & coverage/obligations.mts pure helpers ---
+
+pub fn rsp_normalize_feature_kind(raw: str) -> (bool, str) {
+    let clean = raw.trim()
+    if (clean.len() == 0) {
+        return (true, "action")
+    }
+    let k = rsp_to_lower_ascii(clean.clone())
+    if (k == "input" || k == "number" || k == "spinbutton" || k == "textbox" || k == "searchbox" || k == "form" || clean == "表单" || clean == "输入") {
+        return (true, "input")
+    }
+    if (k == "enum" || k == "select" || k == "combobox" || clean == "枚举" || clean == "下拉" || clean == "单选") {
+        return (true, "enum")
+    }
+    if (k == "toggle" || k == "checkbox" || k == "switch" || clean == "开关" || clean == "勾选") {
+        return (true, "toggle")
+    }
+    if (k == "link") {
+        return (true, "link")
+    }
+    if (k == "action" || k == "button" || k == "interaction" || k == "ui" || clean == "交互" || clean == "操作" || clean == "提交" || clean == "按钮") {
+        return (true, "action")
+    }
+    if (k == "flow" || k == "navigation" || clean == "导航" || clean == "流程") {
+        return (true, "flow")
+    }
+    if (k == "display" || k == "heading" || k == "img" || k == "paragraph" || clean == "展示") {
+        return (true, "display")
+    }
+    if (k == "api" || clean == "接口") {
+        return (true, "api")
+    }
+    if (k == "permission" || clean == "权限") {
+        return (true, "permission")
+    }
+    (false, "不支持的功能点类型 kind=\"${clean}\"")
+}
+
+pub fn rsp_normalize_scenario_type(raw: str, fallback_method: str, expect_outcome: str) -> (bool, str) {
+    let clean = raw.trim()
+    if (clean.len() == 0) {
+        let method = rsp_to_lower_ascii(fallback_method.trim())
+        if (method == "boundary" || method == "bva") {
+            return (true, "边界")
+        }
+        let outcome = rsp_to_lower_ascii(expect_outcome.trim())
+        if (outcome == "reject") {
+            return (true, "无效")
+        }
+        return (true, "正常")
+    }
+    let k = rsp_to_lower_ascii(clean.clone())
+    if (clean == "正常" || clean == "正向" || clean == "正例" || clean == "主流程" || clean == "有效等价类" ||
+        k == "normal" || k == "positive" || k == "happy" || k == "happy_path" || k == "happy-path" ||
+        k == "main" || k == "main_flow" || k == "valid" || k == "accept" || k == "valid_equivalence") {
+        return (true, "正常")
+    }
+    if (clean == "负例" || clean == "负向" || clean == "无效" || clean == "无效等价类" ||
+        k == "invalid" || k == "negative" || k == "reject" || k == "invalid_equivalence") {
+        return (true, "无效")
+    }
+    if (clean == "边界" || clean == "边界值" || k == "boundary" || k == "bva" || k == "edge" || k == "edge_case") {
+        return (true, "边界")
+    }
+    if (clean == "选项" || clean == "枚举" || k == "option" || k == "enum") {
+        return (true, "选项")
+    }
+    if (clean == "开启" || clean == "选中" || clean == "启用" || k == "on" || k == "enable") {
+        return (true, "开启")
+    }
+    if (clean == "关闭" || clean == "取消" || clean == "禁用" || k == "off" || k == "disable") {
+        return (true, "关闭")
+    }
+    if (clean == "成功" || k == "success") {
+        return (true, "成功")
+    }
+    if (clean == "失败" || clean == "错误" || k == "fail" || k == "error") {
+        return (true, "失败")
+    }
+    if (clean == "异常" || clean == "中断" || k == "exception") {
+        return (true, "异常")
+    }
+    if (clean == "无权限" || clean == "越权" || clean == "未登录" || k == "unauthorized" || k == "forbidden") {
+        return (true, "无权限")
+    }
+    (false, "不支持的场景类型 type=\"${clean}\"")
+}
+
+pub fn rsp_has_mixed_polarity(types: Vec<str>) -> bool {
+    let has_pos = false
+    let has_neg = false
+    let i: u64 = 0
+    while (i < types.len()) {
+        let t = types[i].trim()
+        let tl = rsp_to_lower_ascii(t.clone())
+        if (t == "无效" || t == "失败" || t == "异常" || t == "无权限" ||
+            tl == "invalid" || tl == "fail" || tl == "failed" || tl == "error" ||
+            tl == "exception" || tl == "reject" || tl == "forbidden" || tl == "unauthorized") {
+            has_neg = true
+        } else if (t == "正常" || t == "成功" || tl == "normal" || tl == "success" ||
+            tl == "valid" || tl == "happy" || tl == "accept") {
+            has_pos = true
+        }
+        if (has_pos && has_neg) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn rsp_has_scenario_type(present: Vec<str>, wanted: str) -> bool {
+    let i: u64 = 0
+    while (i < present.len()) {
+        let p = present[i].clone()
+        if (wanted == "失败" || wanted == "异常" || wanted == "无效") {
+            if (p == "失败" || p == "异常" || p == "无效") {
+                return true
+            }
+        } else if (wanted == "正常" || wanted == "成功") {
+            if (p == "正常" || p == "成功") {
+                return true
+            }
+        } else if (p == wanted) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn rsp_required_scenarios(
+    feature_id: str,
+    kind: str,
+    has_rules: bool,
+    options: Vec<str>,
+    present_types: Vec<str>,
+) -> Vec<str> {
+    let (ok_kind, norm_kind) = rsp_normalize_feature_kind(kind)
+    let eff_kind = if (ok_kind) { norm_kind } else { "action" }
+    let missing: Vec<str> = []
+    if (eff_kind == "input") {
+        if (!rsp_has_scenario_type(present_types.clone(), "正常")) {
+            missing.push("${feature_id}:正常(缺失)")
+        }
+        if (!rsp_has_scenario_type(present_types.clone(), "无效")) {
+            missing.push("${feature_id}:无效(缺失)")
+        }
+        if (has_rules && !rsp_has_scenario_type(present_types.clone(), "边界")) {
+            missing.push("${feature_id}:边界(缺失)")
+        }
+        return missing
+    }
+    if (eff_kind == "enum") {
+        if (options.len() == 0) {
+            if (!rsp_has_scenario_type(present_types.clone(), "选项") &&
+                !rsp_has_scenario_type(present_types.clone(), "正常") &&
+                !rsp_has_scenario_type(present_types.clone(), "成功")) {
+                missing.push("${feature_id}:选项(缺失)")
+            }
+            return missing
+        }
+        let i: u64 = 0
+        while (i < options.len()) {
+            let opt = options[i].trim()
+            if (opt.len() > 0) {
+                missing.push("${feature_id}:选项:${opt}(缺失)")
+            }
+            i += 1
+        }
+        return missing
+    }
+    if (eff_kind == "toggle") {
+        if (!rsp_has_scenario_type(present_types.clone(), "开启")) {
+            missing.push("${feature_id}:开启(缺失)")
+        }
+        if (!rsp_has_scenario_type(present_types.clone(), "关闭")) {
+            missing.push("${feature_id}:关闭(缺失)")
+        }
+        return missing
+    }
+    let needed: Vec<str> = if (eff_kind == "link" || eff_kind == "display") {
+        if (eff_kind == "link") { ["成功"] } else { ["正常"] }
+    } else if (eff_kind == "action") {
+        ["成功", "失败"]
+    } else if (eff_kind == "flow" || eff_kind == "api") {
+        ["正常", "异常"]
+    } else if (eff_kind == "permission") {
+        ["正常", "无权限"]
+    } else {
+        ["正常"]
+    }
+    let j: u64 = 0
+    while (j < needed.len()) {
+        let req_t = needed[j].clone()
+        if (!rsp_has_scenario_type(present_types.clone(), req_t.clone())) {
+            missing.push("${feature_id}:${req_t}(缺失)")
+        }
+        j += 1
+    }
+    missing
+}
+
+pub fn rsp_format_pct(num: i64, den: i64) -> str {
+    if (den <= 0) {
+        return "未知"
+    }
+    let pct = (num * 100 + (den / 2)) / den
+    let pct_s = std.text.show(pct)
+    "${pct_s}%"
+}
+
+pub fn rsp_matches_out_of_scope(targets: Vec<str>, candidates: Vec<str>) -> bool {
+    if (targets.len() == 0 || candidates.len() == 0) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < targets.len()) {
+        let t = rsp_to_lower_ascii(targets[i].trim())
+        let is_prefix = t.starts_with("prefix:")
+        let tn = std.bytes.of_str(t).len()
+        let prefix = if (is_prefix && tn > 7) { t[7..tn].trim() } else { "" }
+        let j: u64 = 0
+        while (j < candidates.len()) {
+            let c = rsp_to_lower_ascii(candidates[j].trim())
+            if (c.len() > 0) {
+                if (is_prefix) {
+                    if (prefix.len() > 0 && c.starts_with(prefix.clone())) {
+                        return true
+                    }
+                } else if (c == t) {
+                    return true
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn rsp_canon_feature_key(raw: str) -> str {
+    let up = rsp_to_upper_ascii(raw.trim())
+    let bytes = std.bytes.of_str(up)
+    let out: Vec<u8> = []
+    let prev_us = false
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        // Keep ASCII A-Z, 0-9, '.', and non-ASCII UTF-8 bytes (>= 128).
+        let keep = rsp_is_ascii_alnum(b) || b == 46 || b >= 128
+        if (keep) {
+            out.push(b)
+            prev_us = false
+        } else {
+            if (out.len() > 0 && !prev_us) {
+                out.push(95)
+                prev_us = true
+            }
+        }
+        i += 1
+    }
+    while (out.len() > 0 && out[out.len() - 1] == 95) {
+        let _ = out.pop() ?? 0
+    }
+    std.text.from_utf8(out) ?? up
+}
+
+pub fn rsp_has_structured_exclusion_status(status: str) -> bool {
+    let norm = rsp_to_lower_ascii(status.trim())
+    if (norm == "unreachable" || norm == "external" || norm == "error" || norm == "blocked" ||
+        norm == "not_found" || norm == "forbidden" || norm == "unauthorized" || norm == "timeout" ||
+        norm == "offline" || norm == "deprecated" || norm == "retired" || norm == "unsupported" ||
+        norm == "out_of_scope" || norm == "closed_shadow" || norm == "non_html") {
+        return true
+    }
+    let bytes = std.bytes.of_str(norm)
+    if (bytes.len() == 3) {
+        let (ok, code) = rsp_parse_nonneg_i64(norm)
+        if (ok && code >= 400) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn rsp_is_valid_out_of_scope_reason(reason: str, has_structured_evidence: bool) -> bool {
+    let text = reason.trim()
+    let compact = rsp_strip_ws(text.clone())
+    if (compact.len() == 0) {
+        return false
+    }
+    let tl = rsp_to_lower_ascii(text.clone())
+    if (text == "未说明原因" || text == "无" || text == "暂无" || text == "待定" || text == "待确认" ||
+        text == "未知" || text == "跳过" || text == "不测" || text == "不测试" || text == "暂不测试" ||
+        text == "先不测试" || text == "以后再测" || text == "无需测试" || text == "不用测试" ||
+        text == "不想测" || text == "测试" || text == "测试一下" || text == "忽略" || text == "略过" ||
+        tl == "none" || tl == "n/a" || tl == "na" || tl == "tbd" || tl == "todo" || tl == "unknown" ||
+        tl == "skip" || tl == "skipped" || tl == "ignore" || tl == "ignored" || tl == "later" ||
+        tl == "defer" || tl == "deferred" || tl == "placeholder" || tl == "reason" || tl == "test" ||
+        tl == "testing" || tl == "not applicable" || tl == "not_applicable" || tl == "out_of_scope") {
+        return false
+    }
+    if (has_structured_evidence) {
+        return true
+    }
+    let bytes = std.bytes.of_str(rsp_to_lower_ascii(compact))
+    if (bytes.len() < 6) {
+        return false
+    }
+    // Require at least 4 distinct bytes as a lightweight diversity guard.
+    let seen: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        let found = false
+        let j: u64 = 0
+        while (j < seen.len()) {
+            if (seen[j] == b) {
+                found = true
+                break
+            }
+            j += 1
+        }
+        if (!found) {
+            seen.push(b)
+        }
+        i += 1
+    }
+    seen.len() >= 4
+}
+
+pub fn rsp_is_kind_downgrade_conflict(inventory_kind: str, declared_kind: str) -> bool {
+    let (ok_inv, inv) = rsp_normalize_feature_kind(inventory_kind)
+    let (ok_dec, dec) = rsp_normalize_feature_kind(declared_kind)
+    if (!ok_inv || !ok_dec) {
+        return false
+    }
+    if (inv != "display" && dec == "display") {
+        return true
+    }
+    let is_rich = inv == "input" || inv == "enum" || inv == "toggle"
+    let is_weak = dec == "action" || dec == "link" || dec == "display"
+    is_rich && is_weak
+}
+
+// --- coverage/gaps.mts pure helpers ---
+
+pub fn rsp_is_permission_blocked(reason: str) -> bool {
+    let rl = rsp_to_lower_ascii(reason.clone())
+    rsp_contains_bytes(reason.clone(), "无权限") ||
+        rsp_contains_bytes(reason.clone(), "权限不足") ||
+        rsp_contains_bytes(reason.clone(), "越权") ||
+        rsp_contains_bytes(reason.clone(), "未授权") ||
+        rsp_contains_bytes(reason.clone(), "未登录") ||
+        rsp_contains_bytes(rl.clone(), "401") ||
+        rsp_contains_bytes(rl.clone(), "403") ||
+        rsp_contains_bytes(rl.clone(), "forbidden") ||
+        rsp_contains_bytes(rl.clone(), "unauthorized") ||
+        rsp_contains_bytes(rl.clone(), "permission denied") ||
+        rsp_contains_bytes(rl.clone(), "permission_denied") ||
+        rsp_contains_bytes(rl.clone(), "access denied") ||
+        rsp_contains_bytes(rl, "access_denied")
+}
+
+pub fn rsp_normalize_slot_kind(raw: str) -> str {
+    let k = rsp_to_lower_ascii(raw.trim())
+    if (k == "below_min") {
+        "min_minus_step"
+    } else if (k == "above_max") {
+        "max_plus_step"
+    } else if (k == "min_len") {
+        "minlength"
+    } else if (k == "below_min_len") {
+        "minlength_minus_1"
+    } else if (k == "max_len") {
+        "maxlength"
+    } else if (k == "above_max_len") {
+        "maxlength_plus_1"
+    } else {
+        k
+    }
+}
+
+pub fn rsp_is_bva_slot_kind(raw: str) -> bool {
+    let k = rsp_normalize_slot_kind(raw)
+    k == "min_minus_step" || k == "min" || k == "max" || k == "max_plus_step" ||
+        k == "minlength_minus_1" || k == "minlength" || k == "maxlength" || k == "maxlength_plus_1" ||
+        k == "date_before_min" || k == "date_min" || k == "date_max" || k == "date_after_max" ||
+        k == "file_empty" || k == "file_oversize"
+}
+
+pub fn rsp_ep_bva_gap_dedup_key(feature_id: str, control_id: str, slot_kind: str, sample: str) -> str {
+    "${feature_id}|${control_id}|${slot_kind}|${sample}"
+}
+
+pub fn rsp_gap_priority_rank(priority: str) -> i64 {
+    if (priority == "P0") {
+        0
+    } else if (priority == "P1") {
+        1
+    } else if (priority == "P2") {
+        2
+    } else {
+        9
+    }
+}
+
+pub fn rsp_gap_category_rank(category: str) -> i64 {
+    if (category == "uncovered_feature") {
+        0
+    } else if (category == "missing_scenario") {
+        1
+    } else if (category == "missing_boundary") {
+        2
+    } else if (category == "unexecuted_case") {
+        3
+    } else if (category == "assertionless_case") {
+        4
+    } else if (category == "unverified_item") {
+        5
+    } else if (category == "unreplayed_case") {
+        6
+    } else {
+        99
+    }
+}
+
+// --- design/branch-quota.mts pure helpers ---
+
+pub fn rsp_classify_page_profile(
+    meta_profile: str,
+    has_interactive_form: bool,
+    interactive_control_count: i64,
+    has_form_like: bool,
+    has_onload_dialogs: bool,
+) -> str {
+    let mp = rsp_to_lower_ascii(meta_profile.trim())
+    if (mp == "form_workflow") {
+        return "form_workflow"
+    }
+    if (mp == "stateful_widget") {
+        return "stateful_widget"
+    }
+    if (mp == "static_or_blank" || mp == "static_display") {
+        return "static_display"
+    }
+    if (has_interactive_form) {
+        return "form_workflow"
+    }
+    if (interactive_control_count > 0 || has_onload_dialogs) {
+        if (has_form_like && interactive_control_count >= 3) {
+            return "form_workflow"
+        }
+        return "stateful_widget"
+    }
+    "static_display"
+}
+
+pub fn rsp_compute_page_quota(
+    profile: str,
+    special_count: i64,
+    has_native_dialog: bool,
+    has_constrained_input: bool,
+    has_dynamic_state: bool,
+    active_control_count: i64,
+    strict: bool,
+) -> (i64, i64, i64) {
+    if (profile == "static_display") {
+        return (1, 2, 0)
+    }
+    if (profile == "form_workflow") {
+        if (strict || active_control_count >= 3 || special_count >= 1) {
+            let min_neg: i64 = if (special_count >= 2) { 2 } else { 1 }
+            return (3, 6, min_neg)
+        }
+        let min_c: i64 = if (active_control_count > 1) { active_control_count } else { 1 }
+        let min_n: i64 = if (has_constrained_input) { 1 } else { 0 }
+        return (min_c, 4, min_n)
+    }
+    if (active_control_count > 0 && active_control_count <= 1 && special_count == 0) {
+        return (1, 2, 0)
+    }
+    if (strict || active_control_count >= 2 || has_native_dialog || has_dynamic_state) {
+        let min_neg: i64 = if (has_native_dialog) { 2 } else { 1 }
+        return (3, 6, min_neg)
+    }
+    (1, 3, 0)
+}
+
+pub fn rsp_classify_case_priority(
+    has_mutation_action: bool,
+    has_mutation_verb: bool,
+    has_functional_assert: bool,
+    has_only_style_assert: bool,
+    has_style_prose: bool,
+    is_negative: bool,
+) -> (str, i64, bool) {
+    if (!has_mutation_action && !is_negative && (has_only_style_assert || has_style_prose)) {
+        return ("style_only", 10, true)
+    }
+    if ((has_mutation_action || has_mutation_verb) && (has_functional_assert || !has_only_style_assert)) {
+        return ("functional_mutation", 100, false)
+    }
+    if (is_negative) {
+        return ("functional_negative_boundary", 80, false)
+    }
+    ("functional_read", 50, false)
+}
+
+pub fn rsp_check_explosion_limit(
+    max_recommended: i64,
+    active_control_count: i64,
+    has_disabled_or_constrained: bool,
+) -> i64 {
+    let bonus: i64 = if (has_disabled_or_constrained) { 2 } else { 0 }
+    let base = max_recommended * 2 + bonus
+    let ctrl_limit = active_control_count * 2
+    if (ctrl_limit > base) { ctrl_limit } else { base }
+}
+
+// --- exploration/transition.mts pure helpers ---
+
+pub fn rsp_is_transition_kind(kind: str) -> bool {
+    kind == "navigation" || kind == "menu" || kind == "tab" ||
+        kind == "modal" || kind == "drawer" || kind == "form" || kind == "action"
+}
+
+pub fn rsp_infer_transition_kind(
+    explicit_kind: str,
+    role: str,
+    dialog_changed: bool,
+    drawer_changed: bool,
+    tab_changed: bool,
+    from_url: str,
+    to_url: str,
+) -> str {
+    let ek = explicit_kind.trim()
+    if (ek.len() > 0 && rsp_is_transition_kind(ek.clone())) {
+        return ek
+    }
+    let rl = rsp_to_lower_ascii(role.trim())
+    if (rl == "tab") {
+        return "tab"
+    }
+    if (rl == "menuitem" || rl == "menuitemcheckbox" || rl == "menuitemradio") {
+        return "menu"
+    }
+    if (dialog_changed) {
+        return "modal"
+    }
+    if (drawer_changed) {
+        return "drawer"
+    }
+    if (tab_changed) {
+        return "tab"
+    }
+    if (from_url.len() > 0 && to_url.len() > 0 && from_url != to_url) {
+        return "navigation"
+    }
+    "action"
+}
+
+pub fn rsp_transition_id(
+    from_key: str,
+    to_key: str,
+    kind: str,
+    trigger_role: str,
+    trigger_name: str,
+    blocked: bool,
+) -> str {
+    let b_s = if (blocked) { "true" } else { "false" }
+    let seed = "${from_key}|${to_key}|${kind}|${trigger_role}|${trigger_name}|${b_s}"
+    let h = rsp_digest_hex12(seed)
+    "tr_${h}"
+}
+
+pub fn rsp_transition_edge_key(
+    from_key: str,
+    to_key: str,
+    kind: str,
+    trigger_label: str,
+    blocked: bool,
+) -> str {
+    let b_s = if (blocked) { "true" } else { "false" }
+    "${from_key}=>${to_key}::${kind}::${trigger_label}::${b_s}"
+}
+
+// --- inventory/batch-scanner.mts pure helpers ---
+
+pub fn rsp_is_tracking_query_key(key: str) -> bool {
+    let k = rsp_to_lower_ascii(key.trim())
+    k.starts_with("utm_") || k == "fbclid" || k == "gclid" || k == "msclkid" ||
+        k == "mc_cid" || k == "mc_eid" || k == "_ga" || k == "_gl"
+}
+
+pub fn rsp_is_ignored_scheme(url: str) -> bool {
+    let u = rsp_to_lower_ascii(url.trim())
+    u.starts_with("javascript:") || u.starts_with("mailto:") || u.starts_with("tel:") ||
+        u.starts_with("data:") || u.starts_with("blob:") || u.starts_with("about:")
+}
+
+pub fn rsp_looks_like_script_text(raw: str) -> bool {
+    let s = raw.trim()
+    if (s.len() == 0) {
+        return false
+    }
+    let has_delim = rsp_contains_bytes(s.clone(), ";") ||
+        rsp_contains_bytes(s.clone(), "{") ||
+        rsp_contains_bytes(s.clone(), "}") ||
+        rsp_contains_bytes(s.clone(), "(") ||
+        rsp_contains_bytes(s.clone(), ")")
+    if (!has_delim) {
+        return false
+    }
+    rsp_contains_bytes(s.clone(), "function ") ||
+        rsp_contains_bytes(s.clone(), "document.getElementById") ||
+        rsp_contains_bytes(s.clone(), "document.querySelector") ||
+        rsp_contains_bytes(s.clone(), "window.location") ||
+        rsp_contains_bytes(s.clone(), "window.addEventListener") ||
+        rsp_contains_bytes(s.clone(), "console.") ||
+        rsp_contains_bytes(s, "=> {")
+}
+
+pub fn rsp_canonicalize_query_string(raw_query: str) -> str {
+    let q = raw_query.trim()
+    let qn = std.bytes.of_str(q).len()
+    if (qn == 0) {
+        return ""
+    }
+    let body = if (q.starts_with("?")) {
+        if (qn > 1) { q[1..qn].clone() } else { "" }
+    } else {
+        q
+    }
+    if (body.len() == 0) {
+        return ""
+    }
+    let pairs = rsp_split_byte(body, 38)
+    let kept: Vec<str> = []
+    let i: u64 = 0
+    while (i < pairs.len()) {
+        let pair = pairs[i].trim()
+        if (pair.len() > 0) {
+            let pbytes = std.bytes.of_str(pair)
+            let eq_pos: u64 = pbytes.len()
+            let j: u64 = 0
+            while (j < pbytes.len()) {
+                if (pbytes[j] == 61) {
+                    eq_pos = j
+                    break
+                }
+                j += 1
+            }
+            let k = pair[0..eq_pos].clone()
+            if (k.len() > 0 && !rsp_is_tracking_query_key(k)) {
+                kept.push(pair)
+            }
+        }
+        i += 1
+    }
+    if (kept.len() == 0) {
+        return ""
+    }
+    let sorted = rsp_sort_strings(kept)
+    let out = ""
+    let m: u64 = 0
+    while (m < sorted.len()) {
+        let item = sorted[m].clone()
+        if (m == 0) {
+            out = "?${item}"
+        } else {
+            out = "${out}&${item}"
+        }
+        m += 1
+    }
+    out
+}
+
+// --- inventory/shared.mts pure helpers ---
+
+pub fn rsp_require_project_id(project_id: str) -> (bool, str) {
+    let clean = project_id.trim()
+    if (clean.len() == 0) {
+        return (false, "projectId must be a non-empty string")
+    }
+    (true, clean)
+}
+
+pub fn rsp_pick_text(preferred: str, fallback: str) -> str {
+    if (preferred.len() > 0) {
+        preferred.clone()
+    } else {
+        fallback.clone()
+    }
+}
+
+pub fn rsp_unique_strings(values: Vec<str>, limit: i64, collapse_ws: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let has_limit = limit > 0
+    let i: u64 = 0
+    while (i < values.len()) {
+        let base = if (collapse_ws) { rsp_collapse_ws(values[i].clone()) } else { values[i].trim() }
+        if (base.len() > 0 && !rsp_vec_contains(out.clone(), base.clone())) {
+            out.push(base)
+            if (has_limit && out.len().to_i64() >= limit) {
+                break
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn rsp_inventory_transition_id(key: str) -> str {
+    let h = rsp_digest_hex12(key)
+    "trn-${h}"
+}
+
+// --- HTTP Route Handler ---
+
+pub fn route_remaining_subsystems_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<rsp_EvalReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let op = req.op.trim()
+    let res = rsp_EvalRes { op: op.clone() }
+    if (op == "normalize_feature_kind") {
+        let (ok, val) = rsp_normalize_feature_kind(req.kind.clone())
+        res.flag = ok
+        if (ok) {
+            res.value = val
+        } else {
+            res.error = val
+            res.code = "INVALID_FEATURE_KIND"
+        }
+    } else if (op == "normalize_scenario_type") {
+        let (ok, val) = rsp_normalize_scenario_type(req.raw_type.clone(), req.fallback_method.clone(), req.expect_outcome.clone())
+        res.flag = ok
+        if (ok) {
+            res.value = val
+        } else {
+            res.error = val
+            res.code = "INVALID_SCENARIO_TYPE"
+        }
+    } else if (op == "has_mixed_polarity") {
+        res.flag = rsp_has_mixed_polarity(req.items.clone())
+    } else if (op == "required_scenarios") {
+        res.list = rsp_required_scenarios(req.feature_id.clone(), req.kind.clone(), req.has_rules, req.options.clone(), req.items.clone())
+        res.flag = res.list.len() == 0
+    } else if (op == "format_pct") {
+        res.value = rsp_format_pct(req.num, req.den)
+        res.flag = req.den > 0
+    } else if (op == "matches_out_of_scope") {
+        res.flag = rsp_matches_out_of_scope(req.targets.clone(), req.candidates.clone())
+    } else if (op == "canon_feature_key") {
+        res.value = rsp_canon_feature_key(req.key.clone())
+        res.flag = res.value.len() > 0
+    } else if (op == "has_structured_exclusion_status") {
+        res.flag = rsp_has_structured_exclusion_status(req.status.clone())
+    } else if (op == "is_valid_out_of_scope_reason") {
+        res.flag = rsp_is_valid_out_of_scope_reason(req.reason.clone(), req.has_structured_evidence)
+    } else if (op == "is_kind_downgrade_conflict") {
+        res.flag = rsp_is_kind_downgrade_conflict(req.kind.clone(), req.declared_kind.clone())
+    } else if (op == "is_permission_blocked") {
+        res.flag = rsp_is_permission_blocked(req.reason.clone())
+    } else if (op == "normalize_slot_kind") {
+        res.value = rsp_normalize_slot_kind(req.slot_kind.clone())
+        res.flag = rsp_is_bva_slot_kind(req.slot_kind.clone())
+    } else if (op == "ep_bva_gap_dedup_key") {
+        res.value = rsp_ep_bva_gap_dedup_key(req.feature_id.clone(), req.control_id.clone(), req.slot_kind.clone(), req.sample.clone())
+        res.flag = true
+    } else if (op == "gap_priority_rank") {
+        res.rank = rsp_gap_priority_rank(req.priority.clone())
+        res.flag = true
+    } else if (op == "gap_category_rank") {
+        res.rank = rsp_gap_category_rank(req.category.clone())
+        res.flag = true
+    } else if (op == "classify_page_profile") {
+        res.value = rsp_classify_page_profile(req.meta_profile.clone(), req.has_interactive_form, req.interactive_control_count, req.has_form_like, req.has_onload_dialogs)
+        res.flag = true
+    } else if (op == "compute_page_quota") {
+        let (min_c, max_r, min_n) = rsp_compute_page_quota(req.meta_profile.clone(), req.special_count, req.has_native_dialog, req.has_constrained_input, req.has_dynamic_state, req.active_control_count, req.strict)
+        res.min_cases = min_c
+        res.max_recommended = max_r
+        res.min_negative = min_n
+        res.flag = true
+    } else if (op == "classify_case_priority") {
+        let (tier, score, style_only) = rsp_classify_case_priority(req.has_mutation_action, req.has_mutation_verb, req.has_functional_assert, req.has_only_style_assert, req.has_style_prose, req.is_negative)
+        res.value = tier
+        res.score = score
+        res.is_style_only = style_only
+        res.flag = !style_only
+    } else if (op == "check_explosion_limit") {
+        res.rank = rsp_check_explosion_limit(req.max_recommended, req.active_control_count, req.has_disabled_or_constrained)
+        res.flag = true
+    } else if (op == "is_transition_kind") {
+        res.flag = rsp_is_transition_kind(req.kind.clone())
+    } else if (op == "infer_transition_kind") {
+        res.value = rsp_infer_transition_kind(req.kind.clone(), req.role.clone(), req.dialog_changed, req.drawer_changed, req.tab_changed, req.from_url.clone(), req.to_url.clone())
+        res.flag = true
+    } else if (op == "transition_id") {
+        res.value = rsp_transition_id(req.from_key.clone(), req.to_key.clone(), req.kind.clone(), req.trigger_role.clone(), req.trigger_name.clone(), req.blocked)
+        res.flag = true
+    } else if (op == "transition_edge_key") {
+        res.value = rsp_transition_edge_key(req.from_key.clone(), req.to_key.clone(), req.kind.clone(), req.trigger_label.clone(), req.blocked)
+        res.flag = true
+    } else if (op == "is_tracking_query_key") {
+        res.flag = rsp_is_tracking_query_key(req.key.clone())
+    } else if (op == "is_ignored_scheme") {
+        res.flag = rsp_is_ignored_scheme(req.value.clone())
+    } else if (op == "looks_like_script_text") {
+        res.flag = rsp_looks_like_script_text(req.value.clone())
+    } else if (op == "canonicalize_query_string") {
+        res.value = rsp_canonicalize_query_string(req.value.clone())
+        res.flag = true
+    } else if (op == "require_project_id") {
+        let (ok, val) = rsp_require_project_id(req.project_id.clone())
+        res.flag = ok
+        if (ok) {
+            res.value = val
+        } else {
+            res.error = val
+            res.code = "INVALID_PROJECT_ID"
+        }
+    } else if (op == "pick_text") {
+        res.value = rsp_pick_text(req.value.clone(), req.fallback.clone())
+        res.flag = res.value.len() > 0
+    } else if (op == "unique_strings") {
+        res.list = rsp_unique_strings(req.items.clone(), req.limit, req.collapse_ws)
+        res.flag = true
+    } else if (op == "inventory_transition_id") {
+        res.value = rsp_inventory_transition_id(req.key.clone())
+        res.flag = true
+    } else {
+        let err_res = rsp_EvalRes {
+            ok: false,
+            op: op.clone(),
+            code: "UNKNOWN_OP",
+            error: "unknown_op:${op}",
+        }
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", std.json.encode(err_res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "autoskill_server.r88 remaining_subsystems_protocol coverage, quota, transition, and inventory helpers" {
+    // coverage.mts
+    let (ok_fk, fk) = rsp_normalize_feature_kind("textbox")
+    assert(ok_fk && fk == "input")
+    let (bad_fk, _) = rsp_normalize_feature_kind("bogus_kind")
+    assert(!bad_fk)
+    let (ok_st, st) = rsp_normalize_scenario_type("", "bva", "")
+    assert(ok_st && st == "边界")
+    let (ok_st2, st2) = rsp_normalize_scenario_type("happy_path", "", "")
+    assert(ok_st2 && st2 == "正常")
+    let pol: Vec<str> = ["正常", "无效"]
+    assert(rsp_has_mixed_polarity(pol))
+    let no_opts: Vec<str> = []
+    let only_norm: Vec<str> = ["正常"]
+    let req_sc = rsp_required_scenarios("F01", "input", true, no_opts, only_norm)
+    assert(req_sc.len() == 2)
+    assert(rsp_format_pct(0, 0) == "未知")
+    assert(rsp_format_pct(3, 4) == "75%")
+    let oos: Vec<str> = ["prefix:/admin"]
+    let cands: Vec<str> = ["/admin/users"]
+    assert(rsp_matches_out_of_scope(oos, cands))
+
+    // coverage/obligations.mts
+    assert(rsp_canon_feature_key("feat-01 / login!") == "FEAT_01_LOGIN")
+    assert(rsp_has_structured_exclusion_status("404"))
+    assert(rsp_has_structured_exclusion_status("unreachable"))
+    assert(!rsp_has_structured_exclusion_status("200"))
+    assert(!rsp_is_valid_out_of_scope_reason("tbd", false))
+    assert(rsp_is_valid_out_of_scope_reason("external payment gateway", false))
+    assert(rsp_is_valid_out_of_scope_reason("short", true))
+    assert(rsp_is_kind_downgrade_conflict("input", "display"))
+    assert(!rsp_is_kind_downgrade_conflict("action", "input"))
+
+    // coverage/gaps.mts
+    assert(rsp_is_permission_blocked("HTTP 403 Forbidden"))
+    assert(!rsp_is_permission_blocked("timeout"))
+    assert(rsp_normalize_slot_kind("below_min") == "min_minus_step")
+    assert(rsp_is_bva_slot_kind("above_max"))
+    assert(!rsp_is_bva_slot_kind("valid_class"))
+    assert(rsp_ep_bva_gap_dedup_key("F1", "C1", "min", "0") == "F1|C1|min|0")
+    assert(rsp_gap_priority_rank("P0") == 0)
+    assert(rsp_gap_category_rank("missing_boundary") == 2)
+
+    // design/branch-quota.mts
+    assert(rsp_classify_page_profile("", false, 4, true, false) == "form_workflow")
+    assert(rsp_classify_page_profile("", false, 0, false, false) == "static_display")
+    let (mc, mr, mn) = rsp_compute_page_quota("form_workflow", 2, false, true, false, 4, true)
+    assert(mc == 3 && mr == 6 && mn == 2)
+    let (tier, score, style_only) = rsp_classify_case_priority(false, false, false, true, false, false)
+    assert(tier == "style_only" && score == 10 && style_only)
+    assert(rsp_check_explosion_limit(6, 4, true) == 14)
+
+    // exploration/transition.mts
+    assert(rsp_is_transition_kind("modal"))
+    assert(!rsp_is_transition_kind("unknown"))
+    assert(rsp_infer_transition_kind("", "menuitem", false, false, false, "", "") == "menu")
+    assert(rsp_infer_transition_kind("", "", false, false, false, "/a", "/b") == "navigation")
+    let tid = rsp_transition_id("fp1", "fp2", "navigation", "link", "Home", false)
+    assert(tid.starts_with("tr_"))
+    assert(rsp_transition_edge_key("a", "b", "tab", "Details", false) == "a=>b::tab::Details::false")
+
+    // inventory/batch-scanner.mts
+    assert(rsp_is_tracking_query_key("utm_source"))
+    assert(!rsp_is_tracking_query_key("page"))
+    assert(rsp_is_ignored_scheme("javascript:void(0)"))
+    assert(rsp_looks_like_script_text("function foo() { return 1; }"))
+    assert(rsp_canonicalize_query_string("?utm_source=x&b=2&a=1") == "?a=1&b=2")
+
+    // inventory/shared.mts
+    let (ok_pid, pid) = rsp_require_project_id("  proj-1  ")
+    assert(ok_pid && pid == "proj-1")
+    let (bad_pid, _) = rsp_require_project_id("   ")
+    assert(!bad_pid)
+    assert(rsp_pick_text("", "fb") == "fb")
+    let raw_items: Vec<str> = [" a  b ", "a b", "c"]
+    let uniq = rsp_unique_strings(raw_items, 10, true)
+    assert(uniq.len() == 2 && uniq[0] == "a b" && uniq[1] == "c")
+    assert(rsp_inventory_transition_id("edge-1").starts_with("trn-"))
+}

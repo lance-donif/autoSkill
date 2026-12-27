@@ -1,0 +1,2205 @@
+namespace autoskill_server
+
+// R88: Pure deterministic protocol/validation/state/formatting logic migrated from:
+// - skills/autoskill/app/autoskill/catalog.mts
+// - skills/autoskill/app/autoskill/cli-arguments.mts
+// - skills/autoskill/app/autoskill/cli.mts
+// - skills/autoskill/app/autoskill/failure-context.mts
+// - skills/autoskill/app/autoskill/file-changes.mts
+// - skills/autoskill/app/autoskill/main.mts
+// - skills/autoskill/app/autoskill/observed-testids.mts
+// - skills/autoskill/app/autoskill/testing/execution-policy.mts
+// - skills/autoskill/app/autoskill/testing/qa-depth-audit.mts
+// - skills/autoskill/app/autoskill/regression/invalidation.mts
+// - skills/autoskill/app/autoskill/regression/shared.mts
+// - skills/autoskill/app/autoskill/xlsx.mts
+// - skills/autoskill/app/autoskill/zip.mts
+// Zero fs/SQLite/http/subprocess I/O (Windows-native compatible).
+
+@derive(std.Json)
+pub struct rrp_Req {
+    pub op: str = ""
+    // catalog.mts
+    pub project_id: str = ""
+    pub doc_kind: str = ""
+    pub case_key: str = ""
+    pub existing_case_id: str = ""
+    pub conflicting_case_id: str = ""
+    pub case_ids: Vec<str> = []
+    pub case_keys: Vec<str> = []
+    pub case_lifecycles: Vec<str> = []
+    // cli-arguments.mts / cli.mts / main.mts
+    pub value: str = ""
+    pub argv: Vec<str> = []
+    pub root_value_flags: Vec<str> = []
+    pub root_bool_flags: Vec<str> = []
+    pub msys_root: str = ""
+    pub command: str = ""
+    pub action: str = ""
+    pub has_wait: bool = false
+    pub elapsed_ms: i64 = 0
+    pub status: str = ""
+    pub error_name: str = ""
+    pub error_code: str = ""
+    pub error_message: str = ""
+    pub is_data_err: bool = false
+    pub restricted_reason: str = ""
+    pub passed: bool = false
+    pub measured: bool = true
+    pub entry_path: str = ""
+    pub module_path: str = ""
+    pub is_windows: bool = false
+    pub no_snapshot: bool = false
+    pub delta: bool = false
+    // failure-context.mts / file-changes.mts
+    pub disposition: str = ""
+    pub receipt_type: str = ""
+    pub http_method: str = ""
+    pub has_response: bool = false
+    pub category: str = ""
+    pub rel_path: str = ""
+    pub step_status: str = ""
+    pub stamp_len: i64 = 0
+    pub has_change_token: bool = false
+    // observed-testids.mts
+    pub role: str = ""
+    pub hint: str = ""
+    pub url: str = ""
+    pub missing: str = ""
+    pub candidates: Vec<str> = []
+    pub limit: i64 = 8
+    // execution-policy.mts
+    pub phase: str = ""
+    pub mode: str = ""
+    pub is_login: bool = false
+    pub case_id: str = ""
+    pub design_id: str = ""
+    pub scenario_id: str = ""
+    pub design_hash: str = ""
+    pub frozen_design_hash: str = ""
+    pub design_version: str = ""
+    pub frozen_design_version: str = ""
+    pub create_design_on_stop: bool = false
+    pub has_pre_design: bool = false
+    // qa-depth-audit.mts
+    pub assertion_kind: str = ""
+    pub case_count: i64 = 0
+    pub has_main: bool = false
+    pub has_negative: bool = false
+    pub has_boundary: bool = false
+    pub has_dialog_cancel: bool = false
+    pub has_iframe_branch: bool = false
+    pub has_positive_asrt: bool = false
+    pub has_negative_asrt: bool = false
+    pub requires_boundary: bool = false
+    pub avg_ops_x10: i64 = 0
+    // regression/shared.mts & regression/invalidation.mts
+    pub index: i64 = 0
+    pub explicit_obsolete: bool = false
+    pub explicit_needs_repair: bool = false
+    pub removed_features: Vec<str> = []
+    pub changed_features: Vec<str> = []
+    pub removed_routes: Vec<str> = []
+    pub changed_routes: Vec<str> = []
+    pub removed_controls: Vec<str> = []
+    pub changed_controls: Vec<str> = []
+    pub removed_contracts: Vec<str> = []
+    pub changed_contracts: Vec<str> = []
+    pub case_features: Vec<str> = []
+    pub case_routes: Vec<str> = []
+    pub case_controls: Vec<str> = []
+    pub case_contracts: Vec<str> = []
+    // xlsx.mts
+    pub col_index: i64 = 0
+    pub col_letters: str = ""
+    pub cell_ref: str = ""
+    pub color: str = ""
+    pub is_null: bool = false
+    pub is_bool: bool = false
+    pub is_number: bool = false
+    // zip.mts
+    pub zip_path: str = ""
+    pub year: i64 = 0
+    pub month: i64 = 0
+    pub day: i64 = 0
+    pub hour: i64 = 0
+    pub minute: i64 = 0
+    pub second: i64 = 0
+    pub dos_time: i64 = 0
+    pub dos_date: i64 = 0
+    pub zip_flags: i64 = 0
+    pub zip_method: i64 = 0
+    pub file_size: i64 = 0
+    pub compressed_size: i64 = 0
+    pub max_entry_bytes: i64 = 268435456
+    pub magic_u32: u64 = 0
+}
+
+@derive(std.Json)
+pub struct rrp_Res {
+    pub ok: bool = true
+    pub op: str = ""
+    pub code: str = "OK"
+    pub error: str = ""
+    pub value: str = ""
+    pub valid: bool = false
+    pub allowed: bool = false
+    pub matched: bool = false
+    pub mode: str = ""
+    pub status: str = ""
+    pub score: i64 = 0
+    pub col: i64 = 0
+    pub row: i64 = 0
+    pub dos_time: i64 = 0
+    pub dos_date: i64 = 0
+    pub items: Vec<str> = []
+    pub backend: str = "blood"
+}
+
+// --- Safe ASCII & byte helpers (no from_byte, no as casts, no utf8_boundary traps) ---
+
+fn rrp_is_ascii_lower(b: u8) -> bool {
+    b >= 97 && b <= 122
+}
+
+fn rrp_is_ascii_upper(b: u8) -> bool {
+    b >= 65 && b <= 90
+}
+
+fn rrp_is_ascii_alpha(b: u8) -> bool {
+    rrp_is_ascii_lower(b) || rrp_is_ascii_upper(b)
+}
+
+fn rrp_is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn rrp_is_ascii_alnum(b: u8) -> bool {
+    rrp_is_ascii_alpha(b) || rrp_is_ascii_digit(b)
+}
+
+fn rrp_to_lower_byte(b: u8) -> u8 {
+    if (b >= 65 && b <= 90) {
+        b + 32
+    } else {
+        b
+    }
+}
+
+fn rrp_to_upper_byte(b: u8) -> u8 {
+    if (b >= 97 && b <= 122) {
+        b - 32
+    } else {
+        b
+    }
+}
+
+fn rrp_to_lower_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        out.push(rrp_to_lower_byte(bytes[i]))
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn rrp_to_upper_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        out.push(rrp_to_upper_byte(bytes[i]))
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn rrp_vec_contains(items: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (items[i] == target) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn rrp_contains_sub(haystack: str, needle: str) -> bool {
+    let h = std.bytes.of_str(haystack)
+    let n = std.bytes.of_str(needle)
+    if (n.len() == 0) {
+        return true
+    }
+    if (n.len() > h.len()) {
+        return false
+    }
+    let max_start = h.len() - n.len()
+    let i: u64 = 0
+    while (i <= max_start) {
+        let matched = true
+        let j: u64 = 0
+        while (j < n.len()) {
+            if (h[i + j] != n[j]) {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if (matched) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn rrp_contains_sub_ci(haystack: str, needle: str) -> bool {
+    let h = std.bytes.of_str(haystack)
+    let n = std.bytes.of_str(needle)
+    if (n.len() == 0) {
+        return true
+    }
+    if (n.len() > h.len()) {
+        return false
+    }
+    let max_start = h.len() - n.len()
+    let i: u64 = 0
+    while (i <= max_start) {
+        let matched = true
+        let j: u64 = 0
+        while (j < n.len()) {
+            if (rrp_to_lower_byte(h[i + j]) != rrp_to_lower_byte(n[j])) {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if (matched) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn rrp_match_bytes_at(h: Vec<u8>, pos: u64, n: Vec<u8>) -> bool {
+    if (pos + n.len() > h.len()) {
+        return false
+    }
+    let j: u64 = 0
+    while (j < n.len()) {
+        if (h[pos + j] != n[j]) {
+            return false
+        }
+        j += 1
+    }
+    true
+}
+
+fn rrp_match_bytes_ci_at(h: Vec<u8>, pos: u64, n: Vec<u8>) -> bool {
+    if (pos + n.len() > h.len()) {
+        return false
+    }
+    let j: u64 = 0
+    while (j < n.len()) {
+        if (rrp_to_lower_byte(h[pos + j]) != rrp_to_lower_byte(n[j])) {
+            return false
+        }
+        j += 1
+    }
+    true
+}
+
+fn rrp_split_byte(s: str, sep: u8) -> Vec<str> {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<str> = []
+    let cur: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (bytes[i] == sep) {
+            out.push(std.text.from_utf8(cur.clone()) ?? "")
+            cur = []
+        } else {
+            cur.push(bytes[i])
+        }
+        i += 1
+    }
+    out.push(std.text.from_utf8(cur) ?? "")
+    out
+}
+
+fn rrp_replace_byte(s: str, from_b: u8, to_b: u8) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (bytes[i] == from_b) {
+            out.push(to_b)
+        } else {
+            out.push(bytes[i])
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn rrp_trim_trailing_byte(s: str, target: u8) -> str {
+    let bytes = std.bytes.of_str(s)
+    let end = bytes.len()
+    while (end > 0 && bytes[end - 1] == target) {
+        end = end - 1
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < end) {
+        out.push(bytes[i])
+        i += 1
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+fn rrp_strip_url_origin(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let start: u64 = 0
+    let http_b = std.bytes.of_str("http://")
+    let https_b = std.bytes.of_str("https://")
+    if (rrp_match_bytes_ci_at(bytes.clone(), 0, https_b)) {
+        start = 8
+    } else if (rrp_match_bytes_ci_at(bytes.clone(), 0, http_b)) {
+        start = 7
+    } else {
+        return s.clone()
+    }
+    let i = start
+    while (i < n && bytes[i] != 47 && bytes[i] != 63 && bytes[i] != 35) {
+        i += 1
+    }
+    let out: Vec<u8> = []
+    while (i < n) {
+        out.push(bytes[i])
+        i += 1
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+fn rrp_truncate_utf8_bytes(s: str, max_bytes: u64) -> str {
+    let bytes = std.bytes.of_str(s)
+    if (bytes.len() <= max_bytes) {
+        return s.clone()
+    }
+    let end = max_bytes
+    while (end > 0 && (bytes[end] & 192) == 128) {
+        end = end - 1
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < end) {
+        out.push(bytes[i])
+        i += 1
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+fn rrp_parse_i64_dec(s: str) -> (bool, i64) {
+    let bytes = std.bytes.of_str(s)
+    if (bytes.len() == 0) {
+        return (false, 0)
+    }
+    let acc: i64 = 0
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (!rrp_is_ascii_digit(b)) {
+            return (false, 0)
+        }
+        if (acc > 92233720368547758) {
+            return (false, 0)
+        }
+        acc = acc * 10 + (b - 48).to_i64()
+        i += 1
+    }
+    (true, acc)
+}
+
+fn rrp_hex_val(b: u8) -> (bool, i64) {
+    if (b >= 48 && b <= 57) {
+        (true, (b - 48).to_i64())
+    } else if (b >= 65 && b <= 70) {
+        (true, (b - 55).to_i64())
+    } else if (b >= 97 && b <= 102) {
+        (true, (b - 87).to_i64())
+    } else {
+        (false, 0)
+    }
+}
+
+fn rrp_parse_hex_i64(s: str) -> (bool, i64) {
+    let bytes = std.bytes.of_str(s)
+    if (bytes.len() == 0) {
+        return (false, 0)
+    }
+    let acc: i64 = 0
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let (ok, d) = rrp_hex_val(bytes[i])
+        if (!ok) {
+            return (false, 0)
+        }
+        if (acc > 288230376151711743) {
+            return (false, 0)
+        }
+        acc = acc * 16 + d
+        i += 1
+    }
+    (true, acc)
+}
+
+fn rrp_push_str(out: Vec<u8>, s: str) -> Vec<u8> {
+    let res = out.clone()
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while (i < b.len()) {
+        res.push(b[i])
+        i += 1
+    }
+    res
+}
+
+fn rrp_push_utf8_cp(out: Vec<u8>, cp: i64) -> Vec<u8> {
+    let res = out.clone()
+    if (cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343)) {
+        return res
+    }
+    if (cp < 128) {
+        res.push(cp.to_u8())
+    } else if (cp < 2048) {
+        res.push((192 | (cp >> 6)).to_u8())
+        res.push((128 | (cp & 63)).to_u8())
+    } else if (cp < 65536) {
+        res.push((224 | (cp >> 12)).to_u8())
+        res.push((128 | ((cp >> 6) & 63)).to_u8())
+        res.push((128 | (cp & 63)).to_u8())
+    } else {
+        res.push((240 | (cp >> 18)).to_u8())
+        res.push((128 | ((cp >> 12) & 63)).to_u8())
+        res.push((128 | ((cp >> 6) & 63)).to_u8())
+        res.push((128 | (cp & 63)).to_u8())
+    }
+    res
+}
+
+// --- 1. catalog.mts ---
+
+fn rrp_check_project_id(id: str) -> (bool, str) {
+    let bytes = std.bytes.of_str(id)
+    let n = bytes.len()
+    if (n == 0 || n > 48) {
+        return (false, "项目标识只能使用小写字母、数字和短横线")
+    }
+    let first = bytes[0]
+    if (!(rrp_is_ascii_lower(first) || rrp_is_ascii_digit(first))) {
+        return (false, "项目标识只能使用小写字母、数字和短横线")
+    }
+    let i: u64 = 1
+    while (i < n) {
+        let b = bytes[i]
+        if (!(rrp_is_ascii_lower(b) || rrp_is_ascii_digit(b) || b == 45)) {
+            return (false, "项目标识只能使用小写字母、数字和短横线")
+        }
+        i += 1
+    }
+    (true, "")
+}
+
+fn rrp_duplicate_case_key_error(case_key: str, existing_id: str, conflict_id: str) -> str {
+    "重复业务用例键（${case_key}）：项目内已存在用例 ${existing_id}，不能重复新建 ${conflict_id}；请复用或通过 update:${existing_id} 原地升级"
+}
+
+fn rrp_case_document_path(kind: str) -> str {
+    if (kind == "ui") {
+        "testcases/functional-cases.json"
+    } else if (kind == "api") {
+        "testcases/api-cases.json"
+    } else if (kind == "reserved") {
+        "deleted-case-ids.json"
+    } else {
+        ""
+    }
+}
+
+fn rrp_check_duplicate_case_keys(
+    case_ids: Vec<str>,
+    case_keys: Vec<str>,
+    case_lifecycles: Vec<str>,
+) -> (bool, str, str) {
+    let seen_keys: Vec<str> = []
+    let seen_owners: Vec<str> = []
+    let i: u64 = 0
+    while (i < case_ids.len() && i < case_keys.len()) {
+        let lc = if (i < case_lifecycles.len()) { case_lifecycles[i].clone() } else { "active" }
+        if (lc == "active") {
+            let key = case_keys[i].trim()
+            if (key.len() > 0) {
+                let cid = case_ids[i].clone()
+                let found = false
+                let owner = ""
+                let j: u64 = 0
+                while (j < seen_keys.len()) {
+                    if (seen_keys[j] == key) {
+                        found = true
+                        owner = seen_owners[j].clone()
+                        break
+                    }
+                    j += 1
+                }
+                if (found && owner != cid) {
+                    return (false, "DUPLICATE_CASE_KEY", rrp_duplicate_case_key_error(key, owner, cid))
+                }
+                if (!found) {
+                    seen_keys.push(key)
+                    seen_owners.push(cid)
+                }
+            }
+        }
+        i += 1
+    }
+    (true, "OK", "")
+}
+
+// --- 2. cli-arguments.mts ---
+
+fn rrp_is_cli_integer(value: str) -> bool {
+    let bytes = std.bytes.of_str(value)
+    let n = bytes.len()
+    if (n == 0) {
+        return false
+    }
+    let i: u64 = 0
+    if (bytes[0] == 43 || bytes[0] == 45) {
+        i = 1
+        if (i >= n) {
+            return false
+        }
+    }
+    while (i < n) {
+        if (!rrp_is_ascii_digit(bytes[i])) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn rrp_is_cli_float(value: str) -> bool {
+    let bytes = std.bytes.of_str(value)
+    let n = bytes.len()
+    if (n == 0) {
+        return false
+    }
+    let i: u64 = 0
+    if (bytes[0] == 43 || bytes[0] == 45) {
+        i = 1
+    }
+    let int_digits: u64 = 0
+    while (i < n && rrp_is_ascii_digit(bytes[i])) {
+        int_digits += 1
+        i += 1
+    }
+    let frac_digits: u64 = 0
+    if (i < n && bytes[i] == 46) {
+        i += 1
+        while (i < n && rrp_is_ascii_digit(bytes[i])) {
+            frac_digits += 1
+            i += 1
+        }
+    }
+    if (int_digits == 0 && frac_digits == 0) {
+        return false
+    }
+    if (i < n && (bytes[i] == 101 || bytes[i] == 69)) {
+        i += 1
+        if (i < n && (bytes[i] == 43 || bytes[i] == 45)) {
+            i += 1
+        }
+        let exp_digits: u64 = 0
+        while (i < n && rrp_is_ascii_digit(bytes[i])) {
+            exp_digits += 1
+            i += 1
+        }
+        if (exp_digits == 0) {
+            return false
+        }
+    }
+    i == n
+}
+
+fn rrp_is_eq_flag_in(arg: str, flags: Vec<str>) -> bool {
+    let i: u64 = 0
+    while (i < flags.len()) {
+        let f = flags[i].clone()
+        if (arg.starts_with("${f}=")) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn rrp_detect_top_command(argv: Vec<str>, val_flags: Vec<str>, bool_flags: Vec<str>) -> str {
+    let i: u64 = 0
+    while (i < argv.len()) {
+        let arg = argv[i].clone()
+        if (arg == "--") {
+            return ""
+        }
+        if (rrp_vec_contains(val_flags.clone(), arg.clone())) {
+            i += 2
+            continue
+        }
+        if (rrp_is_eq_flag_in(arg.clone(), val_flags.clone())) {
+            i += 1
+            continue
+        }
+        if (rrp_vec_contains(bool_flags.clone(), arg.clone())) {
+            i += 1
+            continue
+        }
+        if (arg.starts_with("-")) {
+            i += 1
+            continue
+        }
+        return arg
+    }
+    ""
+}
+
+fn rrp_hoist_root_flags(argv: Vec<str>, val_flags: Vec<str>, bool_flags: Vec<str>) -> Vec<str> {
+    let top = rrp_detect_top_command(argv.clone(), val_flags.clone(), bool_flags.clone())
+    let hoisted: Vec<str> = []
+    let rest: Vec<str> = []
+    let seen_browser = false
+    let i: u64 = 0
+    while (i < argv.len()) {
+        let arg = argv[i].clone()
+        if (arg == "--") {
+            while (i < argv.len()) {
+                rest.push(argv[i].clone())
+                i += 1
+            }
+            break
+        }
+        if (top == "browser" && !seen_browser && arg == "browser") {
+            seen_browser = true
+            rest.push(arg)
+            i += 1
+            continue
+        }
+        let skip_session = seen_browser && (arg == "--session" || arg.starts_with("--session="))
+        let is_val = rrp_vec_contains(val_flags.clone(), arg.clone()) && !skip_session
+        let is_eq = rrp_is_eq_flag_in(arg.clone(), val_flags.clone()) && !skip_session
+        let is_bool = rrp_vec_contains(bool_flags.clone(), arg.clone()) && !skip_session
+        if (is_val && i + 1 < argv.len()) {
+            hoisted.push(arg)
+            hoisted.push(argv[i + 1].clone())
+            i += 2
+        } else if (is_eq || is_bool) {
+            hoisted.push(arg)
+            i += 1
+        } else {
+            rest.push(arg)
+            i += 1
+        }
+    }
+    let j: u64 = 0
+    while (j < rest.len()) {
+        hoisted.push(rest[j].clone())
+        j += 1
+    }
+    hoisted
+}
+
+fn rrp_undo_msys_value(value: str, msys_root: str) -> str {
+    let cleaned = rrp_trim_trailing_byte(msys_root, 47)
+    if (cleaned.len() == 0) {
+        return value.clone()
+    }
+    let v_bytes = std.bytes.of_str(value)
+    let c_bytes = std.bytes.of_str(cleaned)
+    if (c_bytes.len() >= v_bytes.len()) {
+        return value.clone()
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < v_bytes.len()) {
+        if (rrp_match_bytes_ci_at(v_bytes.clone(), i, c_bytes.clone())) {
+            let after = i + c_bytes.len()
+            if (after < v_bytes.len() && v_bytes[after] == 47) {
+                i = after
+                continue
+            }
+        }
+        out.push(v_bytes[i])
+        i += 1
+    }
+    std.text.from_utf8(out) ?? value.clone()
+}
+
+fn rrp_normalize_browser_flags(args: Vec<str>, no_snapshot: bool, delta: bool) -> Vec<str> {
+    let flags: Vec<str> = []
+    if (no_snapshot) {
+        flags.push("--no-snapshot")
+    }
+    if (delta) {
+        flags.push("--delta")
+    }
+    if (flags.len() == 0) {
+        let copy: Vec<str> = []
+        let i: u64 = 0
+        while (i < args.len()) {
+            copy.push(args[i].clone())
+            i += 1
+        }
+        return copy
+    }
+    let out: Vec<str> = []
+    if (args.len() > 0 && args[0] == "batch") {
+        out.push("batch")
+        let j: u64 = 0
+        while (j < flags.len()) {
+            out.push(flags[j].clone())
+            j += 1
+        }
+        let k: u64 = 1
+        while (k < args.len()) {
+            out.push(args[k].clone())
+            k += 1
+        }
+    } else {
+        let j: u64 = 0
+        while (j < flags.len()) {
+            out.push(flags[j].clone())
+            j += 1
+        }
+        let k: u64 = 0
+        while (k < args.len()) {
+            out.push(args[k].clone())
+            k += 1
+        }
+    }
+    out
+}
+
+// --- 3. cli.mts & 4. main.mts ---
+
+fn rrp_status_text(status: str) -> str {
+    if (status == "Pass") {
+        "通过"
+    } else if (status == "Fail") {
+        "失败"
+    } else if (status == "Blocked") {
+        "阻塞"
+    } else if (status == "Cancelled") {
+        "已取消"
+    } else {
+        status.clone()
+    }
+}
+
+fn rrp_is_task_command(command: str) -> bool {
+    command == "project" || command == "plan" || command == "case" || command == "record" ||
+        command == "browser" || command == "check" || command == "qa" || command == "login" ||
+        command == "run" || command == "task-report" || command == "import" || command == "pack" ||
+        command == "sync" || command == "schedule"
+}
+
+fn rrp_project_field_map(arg_key: str) -> str {
+    if (arg_key == "name") {
+        "name"
+    } else if (arg_key == "category") {
+        "category"
+    } else if (arg_key == "url") {
+        "base_url"
+    } else if (arg_key == "active_environment") {
+        "active_environment_id"
+    } else if (arg_key == "allow_origin") {
+        "allowed_origins"
+    } else if (arg_key == "timeout") {
+        "timeout_seconds"
+    } else if (arg_key == "page_load") {
+        "page_load_seconds"
+    } else {
+        ""
+    }
+}
+
+fn rrp_cli_done_level(command: str, action: str, has_wait: bool, ms: i64) -> str {
+    if (command == "run" || command == "login" || command == "dashboard") {
+        return "info"
+    }
+    if (command == "record" && action == "stop" && has_wait) {
+        return "info"
+    }
+    if (command == "qa" && action == "finish" && has_wait) {
+        return "info"
+    }
+    if (command == "case" && has_wait) {
+        return "info"
+    }
+    let threshold: i64 = if (command == "record" || command == "browser" || command == "check" || command == "qa") {
+        15000
+    } else {
+        2000
+    }
+    if (ms >= threshold) { "warn" } else { "info" }
+}
+
+fn rrp_is_data_error(error_code: str, error_msg: str, error_name: str) -> bool {
+    error_code.starts_with("E") || rrp_contains_sub(error_msg, "SQLITE") || error_name == "DataError"
+}
+
+fn rrp_format_internal_error(is_data_err: bool, reason: str, name: str, msg: str) -> str {
+    let raw = if (is_data_err) {
+        if (reason.len() > 0) {
+            "读写 autoSkill 数据失败（${reason}）：${name}: ${msg}"
+        } else {
+            "读写 autoSkill 数据失败：${name}: ${msg}"
+        }
+    } else {
+        "autoSkill 内部错误：${name}: ${msg}（详细信息在标准错误输出里）"
+    }
+    rrp_truncate_utf8_bytes(raw, 600)
+}
+
+fn rrp_coverage_verdict(passed: bool, measured: bool) -> str {
+    if (passed) {
+        "pass"
+    } else if (!measured) {
+        "unmeasured"
+    } else {
+        "incomplete"
+    }
+}
+
+fn rrp_is_main_module(entry_path: str, module_path: str, is_windows: bool) -> bool {
+    let e = rrp_replace_byte(entry_path.trim(), 92, 47)
+    let m = rrp_replace_byte(module_path.trim(), 92, 47)
+    if (e.len() == 0 || m.len() == 0) {
+        return false
+    }
+    if (is_windows) {
+        rrp_to_lower_ascii(e) == rrp_to_lower_ascii(m)
+    } else {
+        e == m
+    }
+}
+
+// --- 5. failure-context.mts & 6. file-changes.mts ---
+
+fn rrp_is_valid_disposition(d: str) -> bool {
+    d == "incomplete" || d == "business_defect" || d == "repair" || d == "retry"
+}
+
+fn rrp_is_valid_receipt_type(t: str) -> bool {
+    t == "assertion" || t == "execution_error" || t == "incomplete_attempt"
+}
+
+fn rrp_effects_unknown(method: str, has_response: bool, category: str) -> bool {
+    let m = rrp_to_upper_ascii(method.trim())
+    if (m.len() == 0 || m == "GET" || m == "HEAD" || m == "OPTIONS") {
+        return false
+    }
+    if (has_response) {
+        return false
+    }
+    category == "timeout" || category == "environment"
+}
+
+fn rrp_validate_artifact_rel_path(rel: str) -> bool {
+    if (rel.len() == 0 || rel.starts_with("/")) {
+        return false
+    }
+    let parts = rrp_split_byte(rel, 47)
+    let i: u64 = 0
+    while (i < parts.len()) {
+        let p = parts[i].clone()
+        if (p.len() == 0 || p == "..") {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn rrp_is_failed_step_status(status: str) -> bool {
+    status == "failed" || status == "running" || status == "blocked"
+}
+
+fn rrp_is_stamp_reusable(stamp_len: i64, has_change_token: bool) -> bool {
+    stamp_len == 6 && has_change_token
+}
+
+// --- 7. observed-testids.mts ---
+
+fn rrp_is_interactive_role(role: str) -> bool {
+    let r = rrp_to_lower_ascii(role.trim())
+    r == "button" || r == "link" || r == "textbox" || r == "searchbox" || r == "combobox" ||
+        r == "listbox" || r == "checkbox" || r == "radio" || r == "switch" || r == "slider" ||
+        r == "spinbutton" || r == "tab" || r == "menuitem" || r == "option"
+}
+
+fn rrp_is_nav_boundary(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 62 || b == 35 || b == 46 || b == 95 || b == 47 || b == 45
+}
+
+fn rrp_is_global_nav_container(hint: str) -> bool {
+    let h = std.bytes.of_str(rrp_to_lower_ascii(hint))
+    let tokens: Vec<str> = [
+        "aside", "nav", "navigation", "menubar",
+        "global-nav", "global_nav", "globalnav",
+        "global-menu", "global_menu", "globalmenu",
+        "global-sidebar", "global_sidebar", "globalsidebar",
+        "global-header", "global_header", "globalheader",
+        "app-sidebar", "app_sidebar", "appsidebar",
+        "app-sider", "app_sider", "appsider",
+        "layout-sider", "layout_sider", "layoutsider",
+        "ant-layout-sider", "el-aside",
+        "side-nav", "side_nav", "sidenav",
+        "top-nav", "top_nav", "topnav",
+    ]
+    let ti: u64 = 0
+    while (ti < tokens.len()) {
+        let tb = std.bytes.of_str(tokens[ti].clone())
+        if (tb.len() <= h.len()) {
+            let max_pos = h.len() - tb.len()
+            let pos: u64 = 0
+            while (pos <= max_pos) {
+                if (rrp_match_bytes_at(h.clone(), pos, tb.clone())) {
+                    let left_ok = pos == 0 || rrp_is_nav_boundary(h[pos - 1])
+                    let end = pos + tb.len()
+                    let right_ok = end == h.len() || rrp_is_nav_boundary(h[end]) || h[end] == 91
+                    if (left_ok && right_ok) {
+                        return true
+                    }
+                }
+                pos += 1
+            }
+        }
+        ti += 1
+    }
+    false
+}
+
+fn rrp_route_key(raw_url: str) -> str {
+    let text = raw_url.trim()
+    if (text.len() == 0) {
+        return "/"
+    }
+    let no_origin = rrp_strip_url_origin(text.clone())
+    let has_origin = no_origin != text
+    let bytes = std.bytes.of_str(no_origin)
+    if (has_origin) {
+        let path_out: Vec<u8> = []
+        let hash_out: Vec<u8> = []
+        let in_hash = false
+        let in_query = false
+        let i: u64 = 0
+        while (i < bytes.len()) {
+            let b = bytes[i]
+            if (!in_hash && b == 35) {
+                in_hash = true
+                in_query = false
+                hash_out.push(b)
+            } else if (!in_hash && b == 63) {
+                in_query = true
+            } else if (in_hash && b == 63) {
+                break
+            } else if (in_hash) {
+                hash_out.push(b)
+            } else if (!in_query) {
+                path_out.push(b)
+            }
+            i += 1
+        }
+        let path_s = std.text.from_utf8(path_out) ?? "/"
+        let path_final = if (path_s.len() == 0) { "/" } else { path_s }
+        let hash_s = std.text.from_utf8(hash_out) ?? ""
+        if (hash_s == "#") {
+            return path_final
+        }
+        return "${path_final}${hash_s}"
+    }
+    let q_parts = rrp_split_byte(text, 63)
+    let stripped = q_parts[0].trim()
+    if (stripped.len() == 0) { "/" } else { stripped }
+}
+
+fn rrp_safe_registry_filename(project_id: str) -> str {
+    let bytes = std.bytes.of_str(project_id)
+    if (bytes.len() == 0) {
+        return "default.json"
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (rrp_is_ascii_alnum(b) || b == 46 || b == 95 || b == 45) {
+            out.push(b)
+        } else {
+            out.push(95)
+        }
+        i += 1
+    }
+    let safe = std.text.from_utf8(out) ?? "default"
+    "${safe}.json"
+}
+
+fn rrp_tokenize_alnum_lower(s: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(rrp_to_lower_ascii(s))
+    let out: Vec<str> = []
+    let cur: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (rrp_is_ascii_lower(b) || rrp_is_ascii_digit(b)) {
+            cur.push(b)
+        } else if (cur.len() > 0) {
+            out.push(std.text.from_utf8(cur.clone()) ?? "")
+            cur = []
+        }
+        i += 1
+    }
+    if (cur.len() > 0) {
+        out.push(std.text.from_utf8(cur) ?? "")
+    }
+    out
+}
+
+fn rrp_suggest_testids(missing: str, candidates: Vec<str>, limit: i64) -> Vec<str> {
+    let max_out: u64 = if (limit <= 0) { 0 } else { limit.to_u64() }
+    if (candidates.len() == 0 || max_out == 0) {
+        let empty: Vec<str> = []
+        return empty
+    }
+    let target = rrp_to_lower_ascii(missing)
+    let tokens = rrp_tokenize_alnum_lower(target.clone())
+    let scored_names: Vec<str> = []
+    let scored_vals: Vec<i64> = []
+    let i: u64 = 0
+    while (i < candidates.len()) {
+        let cand = candidates[i].clone()
+        let lower = rrp_to_lower_ascii(cand.clone())
+        let score: i64 = 0
+        if (lower == target) {
+            score = score + 100
+        }
+        if (target.len() > 0 && (rrp_contains_sub(lower.clone(), target.clone()) || rrp_contains_sub(target.clone(), lower.clone()))) {
+            score = score + 40
+        }
+        let cand_tokens = rrp_tokenize_alnum_lower(lower.clone())
+        let ti: u64 = 0
+        while (ti < tokens.len()) {
+            let tok = tokens[ti].clone()
+            if (rrp_vec_contains(cand_tokens.clone(), tok.clone())) {
+                score = score + 20
+            } else if (rrp_contains_sub(lower.clone(), tok)) {
+                score = score + 10
+            }
+            ti += 1
+        }
+        scored_names.push(cand)
+        scored_vals.push(score)
+        i += 1
+    }
+    // Simple deterministic insertion-style selection sort (desc score, asc name).
+    let n = scored_names.len()
+    let used: Vec<bool> = []
+    let u: u64 = 0
+    while (u < n) {
+        used.push(false)
+        u += 1
+    }
+    let out: Vec<str> = []
+    let taken: u64 = 0
+    while (taken < n && taken < max_out) {
+        let best_idx: u64 = 0
+        let has_best = false
+        let k: u64 = 0
+        while (k < n) {
+            if (!used[k]) {
+                if (!has_best) {
+                    best_idx = k
+                    has_best = true
+                } else if (scored_vals[k] > scored_vals[best_idx]) {
+                    best_idx = k
+                } else if (scored_vals[k] == scored_vals[best_idx] && scored_names[k] < scored_names[best_idx]) {
+                    best_idx = k
+                }
+            }
+            k += 1
+        }
+        if (!has_best) {
+            break
+        }
+        used[best_idx] = true
+        out.push(scored_names[best_idx].clone())
+        taken += 1
+    }
+    out
+}
+
+// --- 8. testing/execution-policy.mts ---
+
+fn rrp_is_exploration_action(action: str) -> bool {
+    let a = rrp_to_lower_ascii(action.trim())
+    a == "open" || a == "navigate" || a == "goto" || a == "reload" || a == "back" || a == "forward" ||
+        a == "login" || a == "inspect" || a == "inspect_menu" || a == "inspect_menus" ||
+        a == "inspect_tab" || a == "inspect_tabs" || a == "inspect_dialog" || a == "inspect_dialogs" ||
+        a == "snapshot" || a == "discover" || a == "diag" || a == "describe" || a == "links" ||
+        a == "probe" || a == "screenshot" || a == "scroll" || a == "scrollintoview" || a == "hover" ||
+        a == "wait" || a == "get" || a == "is" || a == "tab" || a == "frame" || a == "shadow" ||
+        a == "context" || a == "status" || a == "read"
+}
+
+fn rrp_is_post_hoc_action(action: str) -> bool {
+    let a = rrp_to_lower_ascii(action.trim())
+    a == "post_hoc_design" || a == "create_design_at_stop" || a == "backfill_design_on_stop"
+}
+
+fn rrp_classify_execution_action(action: str, mode: str, is_login: bool) -> str {
+    if (is_login) {
+        return "explore"
+    }
+    let a = rrp_to_lower_ascii(action.trim())
+    let m = rrp_to_lower_ascii(mode.trim())
+    if (rrp_is_post_hoc_action(a.clone())) {
+        return "execute"
+    }
+    if (m == "execute") {
+        return "execute"
+    }
+    if (m == "explore" && rrp_is_exploration_action(a.clone())) {
+        return "explore"
+    }
+    if (rrp_is_exploration_action(a)) {
+        return "explore"
+    }
+    "execute"
+}
+
+fn rrp_is_exploration_phase(phase: str) -> bool {
+    phase == "INITIALIZED" || phase == "DISCOVERING" || phase == "DESIGNING" ||
+        phase == "REVIEWING" || phase == "READY" || phase == "EXECUTING" ||
+        phase == "VERIFYING" || phase == "AUDITING"
+}
+
+fn rrp_is_execution_phase(phase: str) -> bool {
+    phase == "READY" || phase == "EXECUTING"
+}
+
+fn rrp_evaluate_execution_policy(
+    phase: str,
+    action: str,
+    mode: str,
+    is_login: bool,
+    case_id: str,
+    design_id: str,
+    scenario_id: str,
+    design_hash: str,
+    frozen_design_hash: str,
+    design_version: str,
+    frozen_design_version: str,
+    create_design_on_stop: bool,
+) -> (bool, str, str, str) {
+    let a = rrp_to_lower_ascii(action.trim())
+    if (create_design_on_stop || rrp_is_post_hoc_action(a.clone())) {
+        return (false, "execute", "POST_HOC_DESIGN_FORBIDDEN", "禁止在结束录制时通过 --design 事后补写测试设计；必须在正式业务执行前先冻结测试设计。")
+    }
+    let eff = rrp_classify_execution_action(a.clone(), mode, is_login)
+    if (eff == "explore") {
+        if (!rrp_is_exploration_phase(phase)) {
+            let label = if (action.len() > 0) { action.clone() } else { "explore" }
+            return (false, eff, "EXPLORATION_PHASE_CLOSED", "Exploration action \"${label}\" is not allowed in phase ${phase}.")
+        }
+        return (true, eff, "ALLOWED", "")
+    }
+    if (!rrp_is_execution_phase(phase)) {
+        let label = if (action.len() > 0) { action.clone() } else { "execute" }
+        return (false, eff, "PHASE_NOT_EXECUTABLE", "Formal execution action \"${label}\" is only allowed in READY or EXECUTING phase (current: ${phase}).")
+    }
+    if (case_id.trim().len() == 0 && design_id.trim().len() == 0 && scenario_id.trim().len() == 0) {
+        return (false, eff, "MISSING_DESIGN_BINDING", "Formal business execution requires a bound case_id, design_id, or scenario_id.")
+    }
+    let ah = design_hash.trim()
+    let fh = frozen_design_hash.trim()
+    if (ah.len() == 0 && fh.len() == 0) {
+        return (false, eff, "MISSING_FROZEN_DESIGN_HASH", "Formal business execution requires a frozen design_hash.")
+    }
+    if (ah.len() > 0 && fh.len() > 0 && ah != fh) {
+        return (false, eff, "DESIGN_HASH_MISMATCH", "Execution design_hash does not match the frozen design_hash.")
+    }
+    let dv = design_version.trim()
+    let fv = frozen_design_version.trim()
+    if (dv.len() > 0 && fv.len() > 0 && dv != fv) {
+        return (false, eff, "DESIGN_VERSION_MISMATCH", "Execution design_version (${dv}) does not match frozen design_version (${fv}).")
+    }
+    (true, eff, "ALLOWED", "")
+}
+
+fn rrp_check_no_post_hoc_design(create_on_stop: bool, has_pre_design: bool, design_hash: str) -> (bool, str) {
+    if (create_on_stop || !has_pre_design || design_hash.trim().len() == 0) {
+        return (false, "POST_HOC_DESIGN_FORBIDDEN")
+    }
+    (true, "OK")
+}
+
+// --- 9. testing/qa-depth-audit.mts ---
+
+fn rrp_is_interactive_qa_action(action: str) -> bool {
+    let a = rrp_to_lower_ascii(action.trim())
+    a == "fill" || a == "type" || a == "select" || a == "check" || a == "uncheck" ||
+        a == "click" || a == "dblclick" || a == "drag" || a == "press" || a == "upload" ||
+        a == "dialog" || a == "hover" || a == "captcha"
+}
+
+fn rrp_is_positive_assertion(kind: str) -> bool {
+    let k = rrp_to_lower_ascii(kind.trim())
+    k == "contains" || k == "equals" || k == "visible" || k == "value" || k == "checked" ||
+        k == "enabled" || k == "url_contains" || k == "url_equals" || k == "count" ||
+        k == "min_count" || k == "appears" || k == "changed" || k == "transition" ||
+        k == "persisted" || k == "delta"
+}
+
+fn rrp_is_negative_assertion(kind: str) -> bool {
+    let k = rrp_to_lower_ascii(kind.trim())
+    k == "not_contains" || k == "hidden" || k == "disabled" || k == "disappears" ||
+        k == "not_visible" || k == "attribute"
+}
+
+fn rrp_score_static_page_depth(
+    case_count: i64,
+    has_main: bool,
+    has_boundary_or_hidden: bool,
+    has_positive: bool,
+    has_negative: bool,
+    requires_boundary: bool,
+) -> (i64, bool) {
+    let main_ok = case_count >= 1 && has_main
+    let boundary_ok = if (!requires_boundary) { main_ok } else { has_boundary_or_hidden }
+    let dual_ok = if (!requires_boundary) { main_ok } else { has_positive && has_negative }
+    let s1: i64 = if (main_ok) { 40 } else { 0 }
+    let s2: i64 = if (boundary_ok) { 35 } else { 0 }
+    let s3: i64 = if (dual_ok) { 25 } else if (main_ok) { 10 } else { 0 }
+    let total = s1 + s2 + s3
+    (total, total >= 80 && case_count >= 1)
+}
+
+fn rrp_score_interactive_page_depth(
+    case_count: i64,
+    has_main: bool,
+    has_negative: bool,
+    has_boundary: bool,
+    has_dialog_cancel: bool,
+    has_iframe_branch: bool,
+    has_positive_asrt: bool,
+    has_negative_asrt: bool,
+    avg_ops_x10: i64,
+) -> (i64, bool) {
+    let dual_ok = has_positive_asrt && has_negative_asrt && avg_ops_x10 >= 35
+    let s1: i64 = if (has_main) { 25 } else { 0 }
+    let s2: i64 = if (has_negative) { 25 } else { 0 }
+    let s3: i64 = if (has_boundary) { 20 } else { 0 }
+    let s4: i64 = if (has_dialog_cancel) { 15 } else { 0 }
+    let s5: i64 = if (dual_ok) { 15 } else if (has_positive_asrt && avg_ops_x10 >= 30) { 8 } else { 0 }
+    let total = s1 + s2 + s3 + s4 + s5
+    let passed = total >= 80 && case_count >= 3 && has_negative && has_boundary && has_dialog_cancel && has_iframe_branch
+    (total, passed)
+}
+
+// --- 10. regression/shared.mts & 11. regression/invalidation.mts ---
+
+fn rrp_normalize_regression_path(value: str) -> str {
+    let raw = rrp_replace_byte(value.trim(), 92, 47)
+    if (raw.len() == 0) {
+        return ""
+    }
+    let no_origin = rrp_strip_url_origin(raw)
+    let bytes = std.bytes.of_str(no_origin)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (bytes[i] == 63 || bytes[i] == 35) {
+            break
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    let trimmed = rrp_trim_trailing_byte(std.text.from_utf8(out) ?? "", 47)
+    if (trimmed.len() == 0) { "/" } else { trimmed }
+}
+
+fn rrp_case_id_or_default(case_id: str, id: str, index: i64) -> str {
+    let c = case_id.trim()
+    if (c.len() > 0) {
+        return c
+    }
+    let d = id.trim()
+    if (d.len() > 0) {
+        return d
+    }
+    let n = std.text.show(index + 1)
+    "case_${n}"
+}
+
+fn rrp_vec_lower(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < items.len()) {
+        let t = rrp_to_lower_ascii(items[i].trim())
+        if (t.len() > 0) {
+            out.push(t)
+        }
+        i += 1
+    }
+    out
+}
+
+fn rrp_vec_path_lower(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < items.len()) {
+        let t = rrp_to_lower_ascii(rrp_normalize_regression_path(items[i].clone()))
+        if (t.len() > 0) {
+            out.push(t)
+        }
+        i += 1
+    }
+    out
+}
+
+fn rrp_classify_case_invalidation(
+    explicit_obsolete: bool,
+    explicit_needs_repair: bool,
+    case_features: Vec<str>,
+    case_routes: Vec<str>,
+    case_controls: Vec<str>,
+    case_contracts: Vec<str>,
+    removed_features: Vec<str>,
+    changed_features: Vec<str>,
+    removed_routes: Vec<str>,
+    changed_routes: Vec<str>,
+    removed_controls: Vec<str>,
+    changed_controls: Vec<str>,
+    removed_contracts: Vec<str>,
+    changed_contracts: Vec<str>,
+) -> (str, Vec<str>) {
+    let cf = rrp_vec_lower(case_features)
+    let cr = rrp_vec_path_lower(case_routes)
+    let cc = rrp_vec_lower(case_controls)
+    let ck = rrp_vec_path_lower(case_contracts)
+    let rf = rrp_vec_lower(removed_features)
+    let chf = rrp_vec_lower(changed_features)
+    let rr = rrp_vec_path_lower(removed_routes)
+    let chr = rrp_vec_path_lower(changed_routes)
+    let rc = rrp_vec_lower(removed_controls)
+    let chc = rrp_vec_lower(changed_controls)
+    let rk = rrp_vec_path_lower(removed_contracts)
+    let chk = rrp_vec_path_lower(changed_contracts)
+
+    let obs: Vec<str> = []
+    let i: u64 = 0
+    while (i < cf.len()) {
+        if (rrp_vec_contains(rf.clone(), cf[i].clone())) {
+            let tok = cf[i].clone()
+            obs.push("removed_feature:${tok}")
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while (j < cr.len()) {
+        if (rrp_vec_contains(rr.clone(), cr[j].clone())) {
+            let tok = cr[j].clone()
+            obs.push("removed_route:${tok}")
+        }
+        j += 1
+    }
+    if (ck.len() > 0) {
+        let removed_hits: Vec<str> = []
+        let k: u64 = 0
+        while (k < ck.len()) {
+            if (rrp_vec_contains(rk.clone(), ck[k].clone())) {
+                removed_hits.push(ck[k].clone())
+            }
+            k += 1
+        }
+        if (removed_hits.len() == ck.len()) {
+            let h: u64 = 0
+            while (h < removed_hits.len()) {
+                let tok = removed_hits[h].clone()
+                obs.push("removed_contract:${tok}")
+                h += 1
+            }
+        }
+    }
+    if (obs.len() > 0 || explicit_obsolete) {
+        if (obs.len() == 0) {
+            obs.push("marked_obsolete")
+        }
+        return ("obsolete", obs)
+    }
+
+    let rep: Vec<str> = []
+    let a: u64 = 0
+    while (a < cc.len()) {
+        let tok = cc[a].clone()
+        if (rrp_vec_contains(rc.clone(), tok.clone())) {
+            rep.push("removed_control:${tok}")
+        } else if (rrp_vec_contains(chc.clone(), tok.clone())) {
+            rep.push("changed_control:${tok}")
+        }
+        a += 1
+    }
+    let b: u64 = 0
+    while (b < ck.len()) {
+        let tok = ck[b].clone()
+        if (rrp_vec_contains(rk.clone(), tok.clone())) {
+            rep.push("partial_removed_contract:${tok}")
+        } else if (rrp_vec_contains(chk.clone(), tok.clone())) {
+            rep.push("changed_contract:${tok}")
+        }
+        b += 1
+    }
+    let c: u64 = 0
+    while (c < cf.len()) {
+        let tok = cf[c].clone()
+        if (rrp_vec_contains(chf.clone(), tok.clone())) {
+            rep.push("changed_feature:${tok}")
+        }
+        c += 1
+    }
+    let d: u64 = 0
+    while (d < cr.len()) {
+        let tok = cr[d].clone()
+        if (rrp_vec_contains(chr.clone(), tok.clone())) {
+            rep.push("changed_route:${tok}")
+        }
+        d += 1
+    }
+    if (rep.len() > 0 || explicit_needs_repair) {
+        if (rep.len() == 0) {
+            rep.push("marked_needs_repair")
+        }
+        return ("needs_repair", rep)
+    }
+    let empty: Vec<str> = []
+    ("valid_for_replay", empty)
+}
+
+// --- 12. xlsx.mts ---
+
+fn rrp_escape_xml(value: str) -> str {
+    let bytes = std.bytes.of_str(value)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b < 32 && b != 9 && b != 10 && b != 13) {
+            i += 1
+            continue
+        }
+        if (b == 38) {
+            out = rrp_push_str(out, "&amp;")
+        } else if (b == 60) {
+            out = rrp_push_str(out, "&lt;")
+        } else if (b == 62) {
+            out = rrp_push_str(out, "&gt;")
+        } else if (b == 34) {
+            out = rrp_push_str(out, "&quot;")
+        } else if (b == 13) {
+            out = rrp_push_str(out, "&#13;")
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+fn rrp_decode_xml_entities(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < n) {
+        if (bytes[i] == 38) {
+            let semi = i + 1
+            while (semi < n && bytes[semi] != 59 && semi - i <= 12) {
+                semi += 1
+            }
+            if (semi < n && bytes[semi] == 59) {
+                let ent_bytes: Vec<u8> = []
+                let k = i + 1
+                while (k < semi) {
+                    ent_bytes.push(bytes[k])
+                    k += 1
+                }
+                let ent = std.text.from_utf8(ent_bytes) ?? ""
+                if (ent == "amp") {
+                    out.push(38)
+                    i = semi + 1
+                    continue
+                } else if (ent == "lt") {
+                    out.push(60)
+                    i = semi + 1
+                    continue
+                } else if (ent == "gt") {
+                    out.push(62)
+                    i = semi + 1
+                    continue
+                } else if (ent == "quot") {
+                    out.push(34)
+                    i = semi + 1
+                    continue
+                } else if (ent == "apos") {
+                    out.push(39)
+                    i = semi + 1
+                    continue
+                } else if (ent.starts_with("#x") || ent.starts_with("#X")) {
+                    let eb = std.bytes.of_str(ent)
+                    let num_b: Vec<u8> = []
+                    let p: u64 = 2
+                    while (p < eb.len()) {
+                        num_b.push(eb[p])
+                        p += 1
+                    }
+                    let (ok, cp) = rrp_parse_hex_i64(std.text.from_utf8(num_b) ?? "")
+                    if (ok) {
+                        out = rrp_push_utf8_cp(out, cp)
+                        i = semi + 1
+                        continue
+                    }
+                } else if (ent.starts_with("#")) {
+                    let eb = std.bytes.of_str(ent)
+                    let num_b: Vec<u8> = []
+                    let p: u64 = 1
+                    while (p < eb.len()) {
+                        num_b.push(eb[p])
+                        p += 1
+                    }
+                    let (ok, cp) = rrp_parse_i64_dec(std.text.from_utf8(num_b) ?? "")
+                    if (ok) {
+                        out = rrp_push_utf8_cp(out, cp)
+                        i = semi + 1
+                        continue
+                    }
+                }
+            }
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    std.text.from_utf8(out) ?? text.clone()
+}
+
+fn rrp_get_column_letter(col_index: i64) -> (bool, str) {
+    if (col_index < 1) {
+        return (false, "")
+    }
+    let rev: Vec<u8> = []
+    let n = col_index
+    while (n > 0) {
+        let rem = (n - 1) % 26
+        rev.push((65 + rem).to_u8())
+        n = (n - 1) / 26
+    }
+    let out: Vec<u8> = []
+    let idx: u64 = 0
+    while (idx < rev.len()) {
+        out.push(rev[rev.len() - idx - 1])
+        idx += 1
+    }
+    (true, std.text.from_utf8(out) ?? "")
+}
+
+fn rrp_column_index_from_string(letters: str) -> (bool, i64) {
+    let clean = rrp_to_upper_ascii(letters.trim())
+    let bytes = std.bytes.of_str(clean)
+    if (bytes.len() == 0) {
+        return (false, 0)
+    }
+    let col: i64 = 0
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b < 65 || b > 90) {
+            return (false, 0)
+        }
+        col = col * 26 + (b - 64).to_i64()
+        i += 1
+    }
+    (true, col)
+}
+
+fn rrp_parse_cell_ref(cell_ref: str) -> (bool, i64, i64) {
+    let bytes = std.bytes.of_str(cell_ref.trim())
+    let n = bytes.len()
+    let i: u64 = 0
+    if (i < n && bytes[i] == 36) {
+        i += 1
+    }
+    let col_bytes: Vec<u8> = []
+    while (i < n && rrp_is_ascii_alpha(bytes[i])) {
+        col_bytes.push(bytes[i])
+        i += 1
+    }
+    if (col_bytes.len() == 0) {
+        return (false, 0, 0)
+    }
+    if (i < n && bytes[i] == 36) {
+        i += 1
+    }
+    let row_bytes: Vec<u8> = []
+    while (i < n && rrp_is_ascii_digit(bytes[i])) {
+        row_bytes.push(bytes[i])
+        i += 1
+    }
+    if (row_bytes.len() == 0 || i != n) {
+        return (false, 0, 0)
+    }
+    let (ok_c, col) = rrp_column_index_from_string(std.text.from_utf8(col_bytes) ?? "")
+    let (ok_r, row) = rrp_parse_i64_dec(std.text.from_utf8(row_bytes) ?? "")
+    if (!ok_c || !ok_r || row < 1) {
+        return (false, 0, 0)
+    }
+    (true, col, row)
+}
+
+fn rrp_normalize_rgb(color: str) -> str {
+    let t = color.trim()
+    let bytes = std.bytes.of_str(t)
+    let start: u64 = if (bytes.len() > 0 && bytes[0] == 35) { 1 } else { 0 }
+    let hex_b: Vec<u8> = []
+    let i = start
+    while (i < bytes.len()) {
+        hex_b.push(rrp_to_upper_byte(bytes[i]))
+        i += 1
+    }
+    let hex = std.text.from_utf8(hex_b) ?? ""
+    if (hex.len() == 6) {
+        "FF${hex}"
+    } else if (hex.len() == 8) {
+        hex
+    } else {
+        ""
+    }
+}
+
+fn rrp_infer_cell_data_type(value: str, is_null: bool, is_bool: bool, is_number: bool) -> str {
+    if (is_null) {
+        "n"
+    } else if (is_bool) {
+        "b"
+    } else if (is_number) {
+        "n"
+    } else if (value.starts_with("=")) {
+        "f"
+    } else {
+        "s"
+    }
+}
+
+// --- 13. zip.mts ---
+
+fn rrp_normalize_zip_path(name: str) -> (bool, str) {
+    let bytes = std.bytes.of_str(name)
+    if (bytes.len() == 0) {
+        return (false, "")
+    }
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (bytes[i] == 0) {
+            return (false, "")
+        }
+        i += 1
+    }
+    let slash = rrp_replace_byte(name, 92, 47)
+    let sb = std.bytes.of_str(slash)
+    if (slash.starts_with("/")) {
+        return (false, "")
+    }
+    if (sb.len() >= 2 && rrp_is_ascii_alpha(sb[0]) && sb[1] == 58) {
+        return (false, "")
+    }
+    let had_trailing = sb.len() > 0 && sb[sb.len() - 1] == 47
+    let parts = rrp_split_byte(slash, 47)
+    let kept: Vec<str> = []
+    let p: u64 = 0
+    while (p < parts.len()) {
+        let seg = parts[p].clone()
+        if (seg == "..") {
+            return (false, "")
+        }
+        if (seg.len() > 0 && seg != ".") {
+            kept.push(seg)
+        }
+        p += 1
+    }
+    if (kept.len() == 0) {
+        return (false, "")
+    }
+    let out = ""
+    let k: u64 = 0
+    while (k < kept.len()) {
+        let item = kept[k].clone()
+        if (k == 0) {
+            out = item
+        } else {
+            out = "${out}/${item}"
+        }
+        k += 1
+    }
+    if (had_trailing) {
+        out = "${out}/"
+    }
+    (true, out)
+}
+
+fn rrp_to_dos_date_time(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> (i64, i64) {
+    if (year < 1980) {
+        return (0, 33)
+    }
+    let dos_time = ((hour & 31) << 11) | ((minute & 63) << 5) | ((second >> 1) & 31)
+    let dos_date = (((year - 1980) & 127) << 9) | ((month & 15) << 5) | (day & 31)
+    (dos_time, dos_date)
+}
+
+fn rrp_from_dos_date_time(dos_time: i64, dos_date: i64) -> str {
+    let year = ((dos_date >> 9) & 127) + 1980
+    let month_raw = (dos_date >> 5) & 15
+    let month = if (month_raw < 1) { 1 } else { month_raw }
+    let day_raw = dos_date & 31
+    let day = if (day_raw < 1) { 1 } else { day_raw }
+    let hour = (dos_time >> 11) & 31
+    let minute = (dos_time >> 5) & 63
+    let second = (dos_time & 31) * 2
+    let ys = std.text.show(year)
+    let ms = std.text.show(month)
+    let ds = std.text.show(day)
+    let hs = std.text.show(hour)
+    let mins = std.text.show(minute)
+    let secs = std.text.show(second)
+    "${ys}-${ms}-${ds}T${hs}:${mins}:${secs}"
+}
+
+fn rrp_validate_zip_entry_bounds(
+    flags: i64,
+    method: i64,
+    file_size: i64,
+    compressed_size: i64,
+    max_entry_bytes: i64,
+) -> (bool, str) {
+    if ((flags & 1) != 0) {
+        return (false, "ENCRYPTED_ENTRY_UNSUPPORTED")
+    }
+    if (file_size < 0 || file_size > max_entry_bytes) {
+        return (false, "FILE_SIZE_EXCEEDED")
+    }
+    if (compressed_size < 0 || compressed_size > max_entry_bytes) {
+        return (false, "COMPRESSED_SIZE_EXCEEDED")
+    }
+    if (method != 0 && method != 8) {
+        return (false, "UNSUPPORTED_COMPRESSION_METHOD")
+    }
+    if (method == 0 && compressed_size != file_size) {
+        return (false, "STORED_SIZE_MISMATCH")
+    }
+    (true, "OK")
+}
+
+fn rrp_check_zip_magic(sig: u64) -> str {
+    if (sig == 67324752) {
+        "local_file_header"
+    } else if (sig == 33639248) {
+        "central_dir"
+    } else if (sig == 101010256) {
+        "eocd"
+    } else if (sig == 101075792) {
+        "zip64_eocd"
+    } else if (sig == 117853008) {
+        "zip64_locator"
+    } else {
+        "unknown"
+    }
+}
+
+// --- HTTP Route Handler ---
+
+pub fn route_remaining_root_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<rrp_Req>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let op = req.op.trim()
+    let res = rrp_Res { op: op.clone() }
+
+    if (op == "check_project_id") {
+        let (ok, err) = rrp_check_project_id(req.project_id.clone())
+        res.valid = ok
+        if (!ok) {
+            res.code = "INVALID_PROJECT_ID"
+            res.error = err
+        }
+    } else if (op == "duplicate_case_key_error") {
+        res.value = rrp_duplicate_case_key_error(req.case_key.clone(), req.existing_case_id.clone(), req.conflicting_case_id.clone())
+        res.valid = true
+    } else if (op == "case_document_path") {
+        let p = rrp_case_document_path(req.doc_kind.clone())
+        res.value = p.clone()
+        res.valid = p.len() > 0
+    } else if (op == "check_duplicate_case_keys") {
+        let (ok, code, err) = rrp_check_duplicate_case_keys(req.case_ids.clone(), req.case_keys.clone(), req.case_lifecycles.clone())
+        res.valid = ok
+        res.code = code
+        res.error = err
+    } else if (op == "is_cli_integer") {
+        res.valid = rrp_is_cli_integer(req.value.clone())
+    } else if (op == "is_cli_float") {
+        res.valid = rrp_is_cli_float(req.value.clone())
+    } else if (op == "detect_top_command") {
+        let cmd = rrp_detect_top_command(req.argv.clone(), req.root_value_flags.clone(), req.root_bool_flags.clone())
+        res.value = cmd.clone()
+        res.valid = cmd.len() > 0
+    } else if (op == "hoist_root_flags") {
+        res.items = rrp_hoist_root_flags(req.argv.clone(), req.root_value_flags.clone(), req.root_bool_flags.clone())
+        res.valid = true
+    } else if (op == "undo_msys_value") {
+        res.value = rrp_undo_msys_value(req.value.clone(), req.msys_root.clone())
+        res.valid = true
+    } else if (op == "normalize_browser_flags") {
+        res.items = rrp_normalize_browser_flags(req.argv.clone(), req.no_snapshot, req.delta)
+        res.valid = true
+    } else if (op == "status_text") {
+        res.value = rrp_status_text(req.status.clone())
+        res.valid = true
+    } else if (op == "is_task_command") {
+        res.matched = rrp_is_task_command(req.command.clone())
+        res.valid = true
+    } else if (op == "project_field_map") {
+        let mapped = rrp_project_field_map(req.value.clone())
+        res.value = mapped.clone()
+        res.valid = mapped.len() > 0
+    } else if (op == "cli_done_level") {
+        res.value = rrp_cli_done_level(req.command.clone(), req.action.clone(), req.has_wait, req.elapsed_ms)
+        res.valid = true
+    } else if (op == "is_data_error") {
+        res.matched = rrp_is_data_error(req.error_code.clone(), req.error_message.clone(), req.error_name.clone())
+        res.valid = true
+    } else if (op == "format_internal_error") {
+        res.value = rrp_format_internal_error(req.is_data_err, req.restricted_reason.clone(), req.error_name.clone(), req.error_message.clone())
+        res.valid = true
+    } else if (op == "coverage_verdict") {
+        res.value = rrp_coverage_verdict(req.passed, req.measured)
+        res.valid = true
+    } else if (op == "is_main_module") {
+        res.matched = rrp_is_main_module(req.entry_path.clone(), req.module_path.clone(), req.is_windows)
+        res.valid = true
+    } else if (op == "is_valid_disposition") {
+        res.valid = rrp_is_valid_disposition(req.disposition.clone())
+    } else if (op == "is_valid_receipt_type") {
+        res.valid = rrp_is_valid_receipt_type(req.receipt_type.clone())
+    } else if (op == "effects_unknown") {
+        res.matched = rrp_effects_unknown(req.http_method.clone(), req.has_response, req.category.clone())
+        res.valid = true
+    } else if (op == "validate_artifact_rel_path") {
+        res.valid = rrp_validate_artifact_rel_path(req.rel_path.clone())
+    } else if (op == "is_failed_step_status") {
+        res.matched = rrp_is_failed_step_status(req.step_status.clone())
+        res.valid = true
+    } else if (op == "is_stamp_reusable") {
+        res.valid = rrp_is_stamp_reusable(req.stamp_len, req.has_change_token)
+    } else if (op == "is_interactive_role") {
+        res.valid = rrp_is_interactive_role(req.role.clone())
+    } else if (op == "is_global_nav_container") {
+        res.matched = rrp_is_global_nav_container(req.hint.clone())
+        res.valid = true
+    } else if (op == "route_key") {
+        res.value = rrp_route_key(req.url.clone())
+        res.valid = true
+    } else if (op == "safe_registry_filename") {
+        res.value = rrp_safe_registry_filename(req.project_id.clone())
+        res.valid = true
+    } else if (op == "suggest_testids") {
+        res.items = rrp_suggest_testids(req.missing.clone(), req.candidates.clone(), req.limit)
+        res.valid = true
+    } else if (op == "classify_execution_action") {
+        res.mode = rrp_classify_execution_action(req.action.clone(), req.mode.clone(), req.is_login)
+        res.valid = true
+    } else if (op == "evaluate_execution_policy") {
+        let (allowed, mode, code, reason) = rrp_evaluate_execution_policy(
+            req.phase.clone(),
+            req.action.clone(),
+            req.mode.clone(),
+            req.is_login,
+            req.case_id.clone(),
+            req.design_id.clone(),
+            req.scenario_id.clone(),
+            req.design_hash.clone(),
+            req.frozen_design_hash.clone(),
+            req.design_version.clone(),
+            req.frozen_design_version.clone(),
+            req.create_design_on_stop,
+        )
+        res.allowed = allowed
+        res.mode = mode
+        res.code = code
+        res.error = reason
+        res.valid = true
+    } else if (op == "check_no_post_hoc_design") {
+        let (allowed, code) = rrp_check_no_post_hoc_design(req.create_design_on_stop, req.has_pre_design, req.design_hash.clone())
+        res.allowed = allowed
+        res.code = code
+        res.valid = true
+    } else if (op == "is_interactive_qa_action") {
+        res.valid = rrp_is_interactive_qa_action(req.action.clone())
+    } else if (op == "is_positive_assertion") {
+        res.valid = rrp_is_positive_assertion(req.assertion_kind.clone())
+    } else if (op == "is_negative_assertion") {
+        res.valid = rrp_is_negative_assertion(req.assertion_kind.clone())
+    } else if (op == "score_static_page_depth") {
+        let (score, passed) = rrp_score_static_page_depth(
+            req.case_count,
+            req.has_main,
+            req.has_boundary,
+            req.has_positive_asrt,
+            req.has_negative_asrt,
+            req.requires_boundary,
+        )
+        res.score = score
+        res.valid = passed
+    } else if (op == "score_interactive_page_depth") {
+        let (score, passed) = rrp_score_interactive_page_depth(
+            req.case_count,
+            req.has_main,
+            req.has_negative,
+            req.has_boundary,
+            req.has_dialog_cancel,
+            req.has_iframe_branch,
+            req.has_positive_asrt,
+            req.has_negative_asrt,
+            req.avg_ops_x10,
+        )
+        res.score = score
+        res.valid = passed
+    } else if (op == "normalize_regression_path") {
+        res.value = rrp_normalize_regression_path(req.url.clone())
+        res.valid = true
+    } else if (op == "case_id_or_default") {
+        res.value = rrp_case_id_or_default(req.case_id.clone(), req.design_id.clone(), req.index)
+        res.valid = true
+    } else if (op == "classify_case_invalidation") {
+        let (status, reasons) = rrp_classify_case_invalidation(
+            req.explicit_obsolete,
+            req.explicit_needs_repair,
+            req.case_features.clone(),
+            req.case_routes.clone(),
+            req.case_controls.clone(),
+            req.case_contracts.clone(),
+            req.removed_features.clone(),
+            req.changed_features.clone(),
+            req.removed_routes.clone(),
+            req.changed_routes.clone(),
+            req.removed_controls.clone(),
+            req.changed_controls.clone(),
+            req.removed_contracts.clone(),
+            req.changed_contracts.clone(),
+        )
+        res.status = status
+        res.items = reasons
+        res.valid = true
+    } else if (op == "escape_xml") {
+        res.value = rrp_escape_xml(req.value.clone())
+        res.valid = true
+    } else if (op == "decode_xml_entities") {
+        res.value = rrp_decode_xml_entities(req.value.clone())
+        res.valid = true
+    } else if (op == "get_column_letter") {
+        let (ok, letters) = rrp_get_column_letter(req.col_index)
+        res.valid = ok
+        res.value = letters
+    } else if (op == "column_index_from_string") {
+        let (ok, col) = rrp_column_index_from_string(req.col_letters.clone())
+        res.valid = ok
+        res.col = col
+    } else if (op == "parse_cell_ref") {
+        let (ok, col, row) = rrp_parse_cell_ref(req.cell_ref.clone())
+        res.valid = ok
+        res.col = col
+        res.row = row
+    } else if (op == "normalize_rgb") {
+        let rgb = rrp_normalize_rgb(req.color.clone())
+        res.value = rgb.clone()
+        res.valid = rgb.len() > 0
+    } else if (op == "infer_cell_data_type") {
+        res.value = rrp_infer_cell_data_type(req.value.clone(), req.is_null, req.is_bool, req.is_number)
+        res.valid = true
+    } else if (op == "normalize_zip_path") {
+        let (ok, zp) = rrp_normalize_zip_path(req.zip_path.clone())
+        res.valid = ok
+        res.value = zp
+        if (!ok) {
+            res.code = "BAD_ZIP_PATH"
+        }
+    } else if (op == "to_dos_date_time") {
+        let (dt, dd) = rrp_to_dos_date_time(req.year, req.month, req.day, req.hour, req.minute, req.second)
+        res.dos_time = dt
+        res.dos_date = dd
+        res.valid = true
+    } else if (op == "from_dos_date_time") {
+        res.value = rrp_from_dos_date_time(req.dos_time, req.dos_date)
+        res.valid = true
+    } else if (op == "validate_zip_entry_bounds") {
+        let (ok, code) = rrp_validate_zip_entry_bounds(req.zip_flags, req.zip_method, req.file_size, req.compressed_size, req.max_entry_bytes)
+        res.valid = ok
+        res.code = code
+    } else if (op == "check_zip_magic") {
+        let kind = rrp_check_zip_magic(req.magic_u32)
+        res.value = kind.clone()
+        res.valid = kind != "unknown"
+    } else {
+        let err_res = rrp_Res {
+            ok: false,
+            op: op.clone(),
+            code: "UNKNOWN_OP",
+            error: "unknown_op:${op}",
+        }
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", std.json.encode(err_res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "autoskill_server.r88 remaining_root_protocol pure helpers across all 13 modules" {
+    // catalog.mts
+    let (pid_ok, _) = rrp_check_project_id("demo-app-1")
+    assert(pid_ok)
+    let (pid_bad, _) = rrp_check_project_id("Demo_App")
+    assert(!pid_bad)
+    assert(rrp_case_document_path("ui") == "testcases/functional-cases.json")
+    assert(rrp_case_document_path("reserved") == "deleted-case-ids.json")
+    let cids: Vec<str> = ["TC-1", "TC-2"]
+    let ckeys: Vec<str> = ["login.ok", "login.ok"]
+    let clcs: Vec<str> = ["active", "active"]
+    let (dup_ok, dup_code, _) = rrp_check_duplicate_case_keys(cids, ckeys, clcs)
+    assert(!dup_ok && dup_code == "DUPLICATE_CASE_KEY")
+
+    // cli-arguments.mts
+    assert(rrp_is_cli_integer("-42"))
+    assert(!rrp_is_cli_integer("3.14"))
+    assert(rrp_is_cli_float("1.5e-3"))
+    assert(!rrp_is_cli_float("abc"))
+    let vf: Vec<str> = ["--session"]
+    let bf: Vec<str> = ["--brief"]
+    let argv: Vec<str> = ["browser", "--session", "s1", "--brief", "snapshot"]
+    assert(rrp_detect_top_command(argv.clone(), vf.clone(), bf.clone()) == "browser")
+    let hoisted = rrp_hoist_root_flags(argv, vf, bf)
+    assert(hoisted[0] == "--brief")
+    assert(hoisted[1] == "browser")
+    assert(rrp_undo_msys_value("C:/Program Files/Git/api/v1", "C:/Program Files/Git/") == "/api/v1")
+
+    // cli.mts & main.mts
+    assert(rrp_status_text("Pass") == "通过")
+    assert(rrp_is_task_command("project"))
+    assert(!rrp_is_task_command("unknown"))
+    assert(rrp_project_field_map("url") == "base_url")
+    assert(rrp_cli_done_level("project", "list", false, 2500) == "warn")
+    assert(rrp_cli_done_level("run", "", false, 25000) == "info")
+    assert(rrp_coverage_verdict(true, true) == "pass")
+    assert(rrp_coverage_verdict(false, false) == "unmeasured")
+    assert(rrp_is_main_module("C:\\app\\main.mts", "c:/app/main.mts", true))
+
+    // failure-context.mts & file-changes.mts
+    assert(rrp_is_valid_disposition("business_defect"))
+    assert(rrp_is_valid_receipt_type("assertion"))
+    assert(rrp_effects_unknown("POST", false, "timeout"))
+    assert(!rrp_effects_unknown("GET", false, "timeout"))
+    assert(rrp_validate_artifact_rel_path("shots/a.png"))
+    assert(!rrp_validate_artifact_rel_path("../secret.txt"))
+    assert(rrp_is_stamp_reusable(6, true))
+    assert(!rrp_is_stamp_reusable(2, false))
+
+    // observed-testids.mts
+    assert(rrp_is_interactive_role("button"))
+    assert(rrp_is_global_nav_container(".ant-layout-sider"))
+    assert(!rrp_is_global_nav_container(".main-content"))
+    assert(rrp_route_key("https://example.com/app?x=1#/orders?page=2") == "/app#/orders")
+    assert(rrp_safe_registry_filename("my/proj:1") == "my_proj_1.json")
+    let cands: Vec<str> = ["order-cancel", "order-submit", "user-profile"]
+    let sugg = rrp_suggest_testids("order_submit", cands, 2)
+    assert(sugg[0] == "order-submit")
+
+    // execution-policy.mts
+    assert(rrp_classify_execution_action("snapshot", "", false) == "explore")
+    assert(rrp_classify_execution_action("click", "", false) == "execute")
+    let (pol_ok, _, pol_code, _) = rrp_evaluate_execution_policy("READY", "click", "", false, "TC-1", "", "", "h1", "h1", "1", "1", false)
+    assert(pol_ok && pol_code == "ALLOWED")
+    let (pol_bad, _, bad_code, _) = rrp_evaluate_execution_policy("DISCOVERING", "click", "", false, "TC-1", "", "", "h1", "h1", "1", "1", false)
+    assert(!pol_bad && bad_code == "PHASE_NOT_EXECUTABLE")
+
+    // qa-depth-audit.mts
+    assert(rrp_is_interactive_qa_action("fill"))
+    assert(rrp_is_positive_assertion("visible"))
+    assert(rrp_is_negative_assertion("hidden"))
+    let (st_score, st_pass) = rrp_score_static_page_depth(1, true, true, true, true, true)
+    assert(st_score == 100 && st_pass)
+    let (in_score, in_pass) = rrp_score_interactive_page_depth(3, true, true, true, true, true, true, true, 40)
+    assert(in_score == 100 && in_pass)
+
+    // regression/shared.mts & regression/invalidation.mts
+    assert(rrp_normalize_regression_path("https://a.test/orders/?x=1#top") == "/orders")
+    assert(rrp_case_id_or_default("", "", 0) == "case_1")
+    let empty: Vec<str> = []
+    let rf: Vec<str> = ["feat-old"]
+    let cf: Vec<str> = ["feat-old"]
+    let (inv_st, _) = rrp_classify_case_invalidation(false, false, cf, empty.clone(), empty.clone(), empty.clone(), rf, empty.clone(), empty.clone(), empty.clone(), empty.clone(), empty.clone(), empty.clone(), empty.clone())
+    assert(inv_st == "obsolete")
+
+    // xlsx.mts
+    assert(rrp_escape_xml("a<b>&\"c") == "a&lt;b&gt;&amp;&quot;c")
+    assert(rrp_decode_xml_entities("a&lt;b&gt;&#65;&#x42;") == "a<b>AB")
+    let (gl_ok, gl) = rrp_get_column_letter(27)
+    assert(gl_ok && gl == "AA")
+    let (ci_ok, ci) = rrp_column_index_from_string("AA")
+    assert(ci_ok && ci == 27)
+    let (cr_ok, cc, rr) = rrp_parse_cell_ref("$$B$$12")
+    assert(cr_ok && cc == 2 && rr == 12)
+    assert(rrp_normalize_rgb("#1a2b3c") == "FF1A2B3C")
+    assert(rrp_infer_cell_data_type("=SUM(A1:A2)", false, false, false) == "f")
+
+    // zip.mts
+    let (zp_ok, zp) = rrp_normalize_zip_path("xl\\worksheets\\sheet1.xml")
+    assert(zp_ok && zp == "xl/worksheets/sheet1.xml")
+    let (zp_bad, _) = rrp_normalize_zip_path("../evil.txt")
+    assert(!zp_bad)
+    let (dt, dd) = rrp_to_dos_date_time(1970, 1, 1, 0, 0, 0)
+    assert(dt == 0 && dd == 33)
+    assert(rrp_from_dos_date_time(dt, dd) == "1980-1-1T0:0:0")
+    let (zb_ok, _) = rrp_validate_zip_entry_bounds(0, 8, 100, 50, 1024)
+    assert(zb_ok)
+    assert(rrp_check_zip_magic(67324752) == "local_file_header")
+}

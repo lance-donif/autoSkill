@@ -2873,6 +2873,21 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
     if (req.method == "POST" && req.path == "/api/reports/sync-misc/eval") {
         return route_report_sync_misc_eval(state, req.body)
     }
+    if (req.method == "POST" && req.path == "/api/recorder/agent/eval") {
+        return route_recorder_agent_eval(state, req.body)
+    }
+    if (req.method == "POST" && req.path == "/api/recorder/transport/eval") {
+        return route_recorder_transport_eval(state, req.body)
+    }
+    if (req.method == "POST" && req.path == "/api/replay/ui/eval") {
+        return route_replay_ui_eval(state, req.body)
+    }
+    if (req.method == "POST" && req.path == "/api/subsystems/eval") {
+        return route_remaining_subsystems_eval(state, req.body)
+    }
+    if (req.method == "POST" && req.path == "/api/runtime/root-misc/eval") {
+        return route_remaining_root_eval(state, req.body)
+    }
     if (req.method == "POST" && req.path == "/api/traffic/classify") {
         return route_traffic_classify(state, req.body)
     }
@@ -3277,7 +3292,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         let rc = state.runs.len()
         let dc = state.deliveries.len()
         let kc = state.knowledge.len()
-        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":215,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":220,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
     }
     let esc_path = json_escape(req.path)
     RouteResult {
