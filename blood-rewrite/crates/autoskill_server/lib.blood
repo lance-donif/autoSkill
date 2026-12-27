@@ -3029,6 +3029,26 @@ fn read_http_request_strict(client: std.os.Fd) -> ReadOutcome needs { std.sys.Ne
     .Ok(final_s)
 }
 
+fn format_server_log_jsonl(level: std.log.Level, target: str, msg: str, move fields: Vec<log.OwnedField>) -> str {
+    let rec = log.OwnedRecord {
+        kind: .Event,
+        level: level,
+        target: target.clone(),
+        ts_ns: 0i64,
+        ctx: .None,
+        parent_id: .None,
+        msg: msg.clone(),
+        fields: fields,
+        duration_ns: 0u64,
+        status: .Ok,
+    }
+    log.format_jsonl(rec)
+}
+
+fn is_http_error_response(resp: str) -> bool {
+    resp.starts_with("HTTP/1.1 4") || resp.starts_with("HTTP/1.1 5")
+}
+
 pub fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random } {
     let addr = std.sys.SocketAddr.V4 {
         ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]),
@@ -3048,7 +3068,25 @@ pub fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs {
     let store_mode = "bsqlite_native"
     let bound_port = std.sys.Net.local_port(listener) catch { _ => port }
     let auth_mode = if (token == "") { "loopback-open" } else { "bearer-required" }
-    let _ = std.sys.Stdio.write_out("autoskill-blood listening on http://127.0.0.1:$bound_port data_dir=$data_dir store=$store_mode ui_dir=$ui_dir auth=$auth_mode\n") catch { _ => () }
+    let crypto_mode = if (secret_key == "") { "metadata-only" } else { "aes-256-gcm" }
+    let log_filter = log.Filter.Spec.from_env("AUTOSKILL_LOG")
+    let reg = metrics.Registry.with_prefix("autoskill") catch { _ => metrics.Registry.new() }
+    let m_requests = metrics.Counter.new()
+    let m_errors = metrics.Counter.new()
+    let m_keepalive = metrics.Counter.new()
+    let _ = reg.register_counter("requests_total", "Total HTTP requests handled by autoskill-blood", m_requests) catch { _ => () }
+    let _ = reg.register_counter("errors_total", "Total 4xx/5xx HTTP responses emitted by autoskill-blood", m_errors) catch { _ => () }
+    let _ = reg.register_counter("keepalive_reused_total", "Total requests served over reused keep-alive connections", m_keepalive) catch { _ => () }
+    if (log.Filter.Spec.matches(log_filter, .Info, "autoskill.server")) {
+        let fields: Vec<log.OwnedField> = [
+            log.OwnedField.uint("port", bound_port.to_u64()),
+            log.OwnedField.str("store", store_mode),
+            log.OwnedField.str("auth", auth_mode),
+            log.OwnedField.str("crypto", crypto_mode),
+        ]
+        let line = format_server_log_jsonl(.Info, "autoskill.server", "listening", move fields)
+        let _ = std.sys.Stdio.write_out("$line\n") catch { _ => () }
+    }
     let served: u64 = 0
     while (max_requests == 0 || served < max_requests) {
         let client = std.sys.Net.accept(listener) catch { _ => break }
@@ -3073,7 +3111,15 @@ pub fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs {
                 .Ok(raw) => {
                     keep_alive = wants_keep_alive(raw)
                     let req = parse_http_request(raw)
-                    if (req.method == "GET" && is_static_ui_path(req.path)) {
+                    if (req.method == "GET" && req.path == "/metrics") {
+                        let ok_boundary = autoskill_http_core.validate_request_boundary(req.host, req.origin) catch { _ => false }
+                        if (!ok_boundary) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else {
+                            let body = reg.export_prometheus()
+                            resp_out = http_typed_response(200, "OK", "text/plain; version=0.0.4; charset=utf-8", body)
+                        }
+                    } else if (req.method == "GET" && is_static_ui_path(req.path)) {
                         let ok_boundary = autoskill_http_core.validate_request_boundary(req.host, req.origin) catch { _ => false }
                         if (!ok_boundary) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
@@ -3127,6 +3173,9 @@ pub fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs {
                     resp_out = apply_keep_alive(resp_out, keep_alive)
                 }
             }
+            m_requests.inc()
+            if (conn_reqs > 0) { m_keepalive.inc() }
+            if (is_http_error_response(resp_out)) { m_errors.inc() }
             let _ = std.sys.Net.send(client, std.bytes.of_str(resp_out).view_of()) catch { _ => { should_close = true } }
             served += 1
             conn_reqs += 1
@@ -3137,6 +3186,10 @@ pub fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs {
         let _ = std.sys.Net.shutdown_write(client) catch { _ => () }
         std.sys.Net.close_quiet(move client)
     }
+    metrics.Counter.close(move m_requests)
+    metrics.Counter.close(move m_errors)
+    metrics.Counter.close(move m_keepalive)
+    metrics.Registry.close(move reg)
     std.sys.Net.close_quiet(move listener)
     0
 }
@@ -3443,4 +3496,28 @@ test "R48 integrates std.crypto AES-256-GCM sealing, config dotenv import, and t
         env_imp.state, ""
     )
     assert toml_imp.response.starts_with("HTTP/1.1 200 OK") && toml_imp.dirty && toml_imp.response.contains("\"theme\":\"light\"")
+}
+
+test "R49 integrates official log JSONL filter and metrics Prometheus export" {
+    let spec = log.Filter.Spec.parse("warn,autoskill.server=info")
+    assert(log.Filter.Spec.matches(spec, .Info, "autoskill.server"))
+    assert(!log.Filter.Spec.matches(spec, .Info, "other.module"))
+    let fields: Vec<log.OwnedField> = [
+        log.OwnedField.str("store", "bsqlite_native"),
+        log.OwnedField.uint("port", 8787u64),
+    ]
+    let line = format_server_log_jsonl(.Info, "autoskill.server", "listening", move fields)
+    assert(line.contains("\"msg\":\"listening\""))
+    assert(line.contains("bsqlite_native"))
+
+    let reg = metrics.Registry.with_prefix("autoskill") catch { _ => metrics.Registry.new() }
+    let c = metrics.Counter.new()
+    let _ = reg.register_counter("requests_total", "Total HTTP requests", c) catch { _ => () }
+    c.inc()
+    c.inc()
+    assert(c.get() == 2)
+    let prom = reg.export_prometheus()
+    assert(prom.contains("autoskill_requests_total 2"))
+    metrics.Counter.close(move c)
+    metrics.Registry.close(move reg)
 }

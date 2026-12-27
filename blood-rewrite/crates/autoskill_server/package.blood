@@ -25,5 +25,7 @@ Package {
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
         Dep { name: "toml", source: .Blood }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "metrics", source: .Blood }
     ]
 }
