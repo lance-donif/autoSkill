@@ -11,6 +11,7 @@ priv fn help_text() -> str {
     s.push("  project list | add <id> <name> <base_url> | delete <id>\n")
     s.push("  case list [project] | show <project> <case_id> | add-api <project> <case_id> <title> <method> <url> <expect_status> <expect_contains> [body_json] | delete <project> <case_id>\n")
     s.push("  record start|step|undo|cancel|stop|finish|status|help\n")
+    s.push("  load <project> <case> [requests] [concurrency]\n")
     s.push("  replay <project> <case> <run_id>\n")
     s.push("  inventory list <project> | scan <project> <page_id> <url>\n")
     s.push("  kb list [project] | upsert <project> <category> <title> <content> | search <project> <query> | delete <id> | scrub <text>\n")
@@ -68,7 +69,7 @@ priv fn node_bin() -> str needs { std.sys.Env } {
 
 pub fn main() -> u8 {
     let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(fetch_cfg) } {
         let args = std.os.args()
         if args.len() == 0 {
             std.sys.Stdio.write_out(banner()) catch { std.sys.IoError { .. } => return 1 }
@@ -96,6 +97,15 @@ pub fn main() -> u8 {
         if verb == "project" { return project_cli(args, default_dir) }
         if verb == "case" { return case_cli(args, default_dir) }
         if verb == "record" { return record_cli(args, default_dir) }
+        if verb == "load" {
+            if args.len() < 3 || args.len() > 5 { let _ = write_json_line("{\"error\":\"invalid_load_arguments\"}"); return 2 }
+            let n = if args.len() > 3 { std.num.parse_u64(args[3]) ?? 0 } else { 10 }
+            let k = if args.len() > 4 { std.num.parse_u64(args[4]) ?? 0 } else { 1 }
+            let (code, result) = execute_load(default_dir, LoadPlan { project_id: args[1].clone(), case_id: args[2].clone(), requests: n, concurrency: k })
+            if write_json_line(result) != 0 || code != 200 { return 2 }
+            let report = std.json.decode<LoadResult>(result) ?? return 2
+            return if report.failed > 0 { 1 } else { 0 }
+        }
         if verb == "replay" { return replay_cli(args, default_dir) }
         if verb == "inventory" { return inventory_cli(args, default_dir) }
         if verb == "kb" { return kb_cli(args, default_dir) }

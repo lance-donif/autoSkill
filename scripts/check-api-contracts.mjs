@@ -65,6 +65,7 @@ const BLOOD_ROUTES = [
   ['GET', '/api/data/export', '"/api/data/export"'],
   ['POST', '/api/data/import', '"/api/data/import"'],
   ['POST', '/api/data/clear', '"/api/data/clear"'],
+  ['POST', '/api/load-tests', 'req.path == "/api/load-tests"'],
   ['GET', '/api/load-tests', '"/api/load-tests"'],
   ['GET', '/api/platform-accounts', '"/api/platform-accounts"'],
   ['GET', '/api/project-materials', '"/api/project-materials"'],

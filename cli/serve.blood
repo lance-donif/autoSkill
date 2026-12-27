@@ -440,14 +440,36 @@ priv fn settings_response_json(s: SettingsItem, data_id: str) -> str {
     "{\"data_id\":${std.json.encode(data_id)},\"theme\":${std.json.encode(s.theme)},\"browser\":${std.json.encode(s.browser)},\"loopback_only\":${s.loopback_only},\"default_timeout_ms\":${s.default_timeout_ms},\"runner\":${std.json.encode(s.runner)},\"headed\":${s.headed},\"sync_dir\":${std.json.encode(s.sync_dir)},\"error_dir\":${std.json.encode(s.error_dir)},\"dashboard\":{\"theme\":${std.json.encode(dash_theme)},\"headed\":${s.headed},\"engine\":\"playwright\"},\"dashboard_defaults\":{\"theme\":\"light\",\"headed\":true,\"engine\":\"playwright\"},\"dsh_compaction\":$dsh_json,\"jev\":$jev_json}"
 }
 
-priv fn route_request(req: HttpRequest, state: PersistedState, required_token: str, data_dir: str) -> RouteResult {
+priv fn scope_projects(state: PersistedState, ids: str) -> PersistedState {
+    let selected = ids.replace("%2C", ",").replace("%2c", ",").split(",")
+    let out = PersistedState {}
+    for row in state.projects { if selected.contains(row.id) { out.projects.push(row.clone()) } }
+    for row in state.cases { if selected.contains(row.project_id) { out.cases.push(row.clone()) } }
+    for row in state.runs { if selected.contains(row.project_id) { out.runs.push(row.clone()) } }
+    for row in state.recordings { if selected.contains(row.project_id) { out.recordings.push(row.clone()) } }
+    for row in state.tasks { if selected.contains(row.project_id) { out.tasks.push(row.clone()) } }
+    for row in state.loads { if selected.contains(row.plan.project_id) { out.loads.push(row.clone()) } }
+    out
+}
+
+priv fn route_request(req: HttpRequest, stored: PersistedState, required_token: str, data_dir: str) -> RouteResult {
     if !validate_request_boundary(req.host, req.origin) {
-        return rr_err(403, "Forbidden", "untrusted_host_or_origin", state)
+        return rr_err(403, "Forbidden", "untrusted_host_or_origin", stored)
     }
     let is_write = req.method == "POST" || req.method == "PUT" || req.method == "PATCH" || req.method == "DELETE"
     if is_write && required_token != "" && !verify_host_bearer(required_token, req.auth) {
-        return rr_err(401, "Unauthorized", "invalid_or_missing_bearer_token", state)
+        return rr_err(401, "Unauthorized", "invalid_or_missing_bearer_token", stored)
     }
+    let m = req.method
+    let p = req.path
+    let ids = query_param(req.query, "projects")
+    if m == "GET" && ids != "" && (p == "/api/dashboard" || p == "/api/cases" || p == "/api/runs" || p == "/api/tasks" || p == "/api/load-tests") {
+        return route_data(req, scope_projects(stored, ids), data_dir)
+    }
+    route_data(req, stored, data_dir)
+}
+
+priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> RouteResult {
     let m = req.method
     let p = req.path
     let data_id = std.path.normalize(data_dir)
@@ -785,6 +807,7 @@ priv fn route_request(req: HttpRequest, state: PersistedState, required_token: s
         let next = state.clone()
         next.cases = []
         next.runs = []
+        next.loads = []
         next.recordings = []
         let ti: u64 = 0
         while ti < next.tasks.len() { next.tasks[ti].enabled = false; ti += 1 }
@@ -804,7 +827,7 @@ priv fn route_request(req: HttpRequest, state: PersistedState, required_token: s
         return rr(200, "OK", "{\"items\":[],\"total\":0}", state, false)
     }
     if m == "GET" && p == "/api/load-tests" {
-        return rr(200, "OK", "{\"items\":[],\"total\":0,\"limit\":50,\"offset\":0}", state, false)
+        return rr(200, "OK", "{\"items\":${std.json.encode(state.loads)},\"total\":${state.loads.len()}}", state, false)
     }
     if m == "GET" && p == "/api/project-materials" {
         return rr(200, "OK", "{\"projects\":${std.json.encode(state.projects)},\"items\":[],\"total\":0}", state, false)
@@ -1124,7 +1147,7 @@ priv fn route_request(req: HttpRequest, state: PersistedState, required_token: s
     rr_err(404, "Not Found", "not_found", state)
 }
 
-priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, http.Client } {
+priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client } {
     let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port: port }
     let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 }) catch {
         std.sys.IoError { .. } => { let _ = write_json_line("{\"error\":\"bind_failed\",\"port\":$port}"); return 3 }
@@ -1208,6 +1231,15 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                 resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_run_payload\"}")
                             }
                         }
+                    } else if req.method == "POST" && req.path == "/api/load-tests" {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else if token != "" && !verify_host_bearer(token, req.auth) {
+                            resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
+                        } else if decode_load(req.body) is .Some(plan) {
+                            let (code, body) = execute_load(data_dir, plan)
+                            resp_out = http_json_response(code, if code == 200 { "OK" } else { "Error" }, body)
+                        } else { resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_load_plan\"}") }
                     } else if req.method == "POST" && req.path == "/api/diagnostics" {
                         if !validate_request_boundary(req.host, req.origin) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")

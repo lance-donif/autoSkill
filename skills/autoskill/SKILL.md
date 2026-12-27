@@ -79,3 +79,7 @@ metadata:
 - **脱敏与防注入**：知识库写入、失败归档与 `pw` 输出均经过 `scrub_text`（脱敏 `{{SECRET:...}}`、`${ENV:...}`、`${TOTP:...}`、`Bearer` 与注释/脚本逃逸）；`${ENV:NAME}` 在 API 回放（请求头/请求体）和 UI 回放（`fill`/`select`）执行时临时展开，严禁将明文凭据写入用例、知识库或 Excel 报告。
 - **回环保护**：`serve` 仅绑定 `127.0.0.1`，校验 Host/Origin 与静态路径穿越；设置 `AUTOSKILL_HOST_TOKEN` 后所有写接口强制 Bearer 鉴权。
 - **`pw` 命令白名单**：拒绝 `install`/`auth`/`state`/`cookies`/`storage`/`network` 等危险子命令、`--insecure`/`-k`/`--proxy`/`--config` 等参数与 shell 元字符。
+
+## 接口压测
+
+仅在用户明确授权压测目标和流量后，检查已保存 GET 用例的地址及正文或 JSON 断言。执行 `load <project> <case> [requests] [concurrency]`，请求数 1–100（默认 10），并发 1–4（默认 1，不能超过请求数）。单请求超时 3 秒，总预算 30 秒。返回通过、失败、首个错误、总耗时（ms）和平均/P95/最大延迟（µs）。退出码 1 表示有请求失败，2 表示参数、执行或保存异常。未完成的批次不可计入通过。服务端保留最近 100 次完整结果。

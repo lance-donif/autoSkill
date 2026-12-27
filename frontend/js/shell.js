@@ -239,7 +239,7 @@ function mountSettings(host) {
   if (host) host.append(runSettings());
 }
 
-const SCOPE_PAGES = new Set(['dashboard', 'cases', 'runs', 'schedules']);
+const SCOPE_PAGES = new Set(['dashboard', 'cases', 'runs', 'load-tests', 'schedules']);
 
 function projectMenu(menu, close, selection, projects) {
   const choose = (ids) => { close(); setScope({ projects: ids }); };
@@ -282,7 +282,7 @@ function ResetScope({ timeless }) {
 function ScopeBar({ page, selection, projects }) {
   const spacer = v('span', { key: 'spacer', class: 'grow' });
   const settings = v('div', { key: 'settings', class: 'scope-control', ref: mountSettings });
-  const timeless = page === 'schedules';
+  const timeless = page === 'schedules' || page === 'load-tests';
   const reset = timeless ? selection.projects.length > 0 : !isDefaultScope(selection);
   return [
     v(ScopeMenu, {

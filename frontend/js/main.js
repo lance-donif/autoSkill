@@ -13,6 +13,7 @@ const PAGES = {
   cases: () => import('./pages/cases.js'),
   'project-materials': () => import('./pages/project-materials.js'),
   diagnostics: () => import('./pages/diagnostics.js'),
+  'load-tests': () => import('./pages/load-tests.js'),
   runs: () => import('./pages/runs.js'),
   schedules: () => import('./pages/schedules.js'),
   data: () => import('./pages/data.js'),

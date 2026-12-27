@@ -197,6 +197,7 @@ priv struct SettingsItem {
 
 @derive(std.Json)
 priv struct PersistedState {
+    loads: Vec<LoadResult> = []
     revision: u64 = 0
     projects: Vec<ProjectItem> = []
     cases: Vec<CaseItem> = []

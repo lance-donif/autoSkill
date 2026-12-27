@@ -1,0 +1,104 @@
+namespace autoskill_bin
+
+@derive(std.Json)
+priv struct LoadPlan {
+    project_id: str
+    case_id: str
+    requests: u64 = 10
+    concurrency: u64 = 1
+}
+
+@derive(std.Json)
+priv struct LoadResult {
+    id: str
+    plan: LoadPlan
+    passed: u64
+    failed: u64
+    elapsed_ms: u64
+    mean_us: u64
+    p95_us: u64
+    max_us: u64
+    first_error: str
+}
+
+priv struct Sample {
+    micros: u64
+    error: str
+}
+
+priv fn load_lane(base: str, spec: ApiSpec, plan: LoadPlan, lane: u64, started: u64) -> Vec<Sample> needs { std.sys.Clock, http.Client } {
+    let samples: Vec<Sample> = []
+    if lane >= plan.concurrency { return samples }
+    let i = lane
+    while i < plan.requests {
+        let start = std.sys.Clock.now()
+        let used = (start - started) / 1000000
+        if used >= 30000 { break }
+        let error = request_checked(base, spec, if used > 27000 { 30000 - used } else { 3000 })
+        samples.push(Sample { micros: (std.sys.Clock.now() - start) / 1000, error: error })
+        i += plan.concurrency
+    }
+    samples
+}
+
+priv fn execute_load(data_dir: str, plan: LoadPlan) -> (u64, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client, std.tasks.Tasks } {
+    if plan.requests == 0 || plan.requests > 100 || plan.concurrency == 0 || plan.concurrency > 4 || plan.concurrency > plan.requests {
+        return (400, "{\"error\":\"invalid_load_limits\"}")
+    }
+    let .Some(state) = load_state(data_dir) else { return (500, "{\"error\":\"db_read_failed\"}") }
+    let .Some(pi) = find_project_index(state.projects, plan.project_id) else { return (404, "{\"error\":\"project_not_found\"}") }
+    let .Some(ci) = find_case_index(state.cases, plan.project_id, plan.case_id) else { return (404, "{\"error\":\"case_not_found\"}") }
+    let item = state.cases[ci]
+    let .Some(spec) = item.api else { return (400, "{\"error\":\"api_case_required\"}") }
+    if item.kind != "api" || std.text.ascii_upper_str(spec.method) != "GET" || !validate_api_case_oracle(item) {
+        return (400, "{\"error\":\"asserted_get_case_required\"}")
+    }
+    let strong = spec.expect_json_key.trim() != ""
+    for value in spec.expect_contains { if value.trim() != "" { strong = true } }
+    if !strong { return (400, "{\"error\":\"missing_body_assertion\"}") }
+    let base = state.projects[pi].base_url.clone()
+    let ready = expanded_spec(spec)
+    let started = std.sys.Clock.now()
+    let samples: Vec<Sample> = []
+    scope(max_concurrency = 4) {
+        let a = fork { load_lane(base, ready, plan, 0, started) }
+        let b = fork { load_lane(base, ready, plan, 1, started) }
+        let c = fork { load_lane(base, ready, plan, 2, started) }
+        let d = fork { load_lane(base, ready, plan, 3, started) }
+        for batch in [std.tasks.Task.join(move a), std.tasks.Task.join(move b), std.tasks.Task.join(move c), std.tasks.Task.join(move d)] {
+            if batch is .Ok { value } {
+                for sample in value { samples.push(sample.clone()) }
+            }
+        }
+    }
+    if samples.len() != plan.requests { return (500, "{\"error\":\"incomplete_load\"}") }
+    let elapsed = (std.sys.Clock.now() - started) / 1000000
+    let times: Vec<u64> = []
+    let total: u64 = 0
+    let failed: u64 = 0
+    let first = ""
+    for sample in samples {
+        total += sample.micros
+        times.push(sample.micros)
+        if sample.error != "" {
+            failed += 1
+            if first == "" { first = sample.error.clone() }
+        }
+    }
+    times.sort()
+    let .Some(next) = load_state(data_dir) else { return (500, "{\"error\":\"db_read_failed\"}") }
+    if next.revision != state.revision { return (409, "{\"error\":\"workspace_changed\"}") }
+    let result = LoadResult {
+        id: "load_$started", plan: plan.clone(), passed: times.len() - failed, failed: failed,
+        elapsed_ms: elapsed, mean_us: total / times.len(), p95_us: times[(times.len() * 95 - 1) / 100],
+        max_us: times[times.len() - 1], first_error: first
+    }
+    next.loads.push(result.clone())
+    if next.loads.len() > 100 { let _ = next.loads.remove(0) ?? return (500, "{\"error\":\"history_error\"}") }
+    if !save_state(data_dir, mut next) { return (500, "{\"error\":\"db_write_failed\"}") }
+    (200, std.json.encode(result))
+}
+
+priv fn decode_load(raw: str) -> Option<LoadPlan> {
+    .Some(std.json.decode<LoadPlan>(raw) ?? return .None)
+}

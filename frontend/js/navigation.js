@@ -8,13 +8,14 @@ const SHARED = [
   ['inventory', '功能清单', 'table'],
   ['coverage', '覆盖矩阵', 'spark'],
   ['cases', '用例库', 'cases'],
+  ['load-tests', '接口压测', 'runs'],
   ['project-materials', '知识库', 'folder'],
 ];
 const DATA = ['data', '数据与同步', 'folder'];
 const DEV = [...SHARED, ['runs', '执行记录', 'runs'], DATA];
 const CENTER = [
   ...SHARED,
-  ['runs', '执行与压测', 'runs'],
+  ['runs', '执行记录', 'runs'],
   ['schedules', '定时巡检', 'clock'],
   ['data', '同步与数据', 'folder'],
 ];

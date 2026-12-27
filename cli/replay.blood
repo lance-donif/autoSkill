@@ -202,6 +202,20 @@ priv fn check_api_json_assertion(body: str, key: str, expected_val: str) -> bool
 }
 
 priv fn run_api_replay(project_base: str, spec: ApiSpec) -> str needs { std.sys.Env, http.Client } {
+    request_checked(project_base, expanded_spec(spec), 15_000)
+}
+
+priv fn expanded_spec(spec: ApiSpec) -> ApiSpec needs { std.sys.Env } {
+    let result = spec.clone()
+    result.headers = []
+    for h in spec.headers {
+        result.headers.push(ApiHeader { name: h.name.clone(), value: expand_env_placeholders(h.value) })
+    }
+    result.body = expand_env_placeholders(spec.body)
+    result
+}
+
+priv fn request_checked(project_base: str, spec: ApiSpec, timeout: u64) -> str needs { http.Client } {
     let full_url = resolve_api_url(project_base, spec)
     if !is_http_url(full_url) { return "invalid_api_url" }
     let m = std.text.ascii_upper_str(spec.method.trim())
@@ -212,7 +226,7 @@ priv fn run_api_replay(project_base: str, spec: ApiSpec) -> str needs { std.sys.
         else if m == "DELETE" { http.ClientRequest.delete(full_url) }
         else { return "invalid_api_method" }
     for h in spec.headers {
-        let hval = expand_env_placeholders(h.value)
+        let hval = h.value.clone()
         req = req.with_header(h.name, hval) catch {
             http.InvalidHeader.EmptyName => return "invalid_api_header"
             http.InvalidHeader.BadNameByte { .. } => return "invalid_api_header"
@@ -221,7 +235,7 @@ priv fn run_api_replay(project_base: str, spec: ApiSpec) -> str needs { std.sys.
         }
     }
     if spec.body != "" {
-        let body = expand_env_placeholders(spec.body)
+        let body = spec.body.clone()
         let bt = body.trim()
         req = if bt.starts_with("{") || bt.starts_with("[") {
             req.with_json_body(body)
@@ -229,7 +243,7 @@ priv fn run_api_replay(project_base: str, spec: ApiSpec) -> str needs { std.sys.
             req.with_text_body(body)
         }
     }
-    let bounded = req.with_timeout(http.ClientTimeout { total_ms: 15_000 }).with_max_response_bytes(4 * 1024 * 1024)
+    let bounded = req.with_timeout(http.ClientTimeout { total_ms: timeout }).with_max_response_bytes(4 * 1024 * 1024)
     let resp = http.Client.execute(bounded) catch {
         http.ClientError.Request { .. } => return "api_request_failed"
         http.ClientError.Response { status, .. } => return "api_response_error: status $status"
