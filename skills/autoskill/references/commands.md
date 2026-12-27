@@ -16,5 +16,5 @@
 - **录制壳**：`GET /api/recordings`、`POST /api/recordings/start`、`POST /api/recordings/step`、`POST /api/recordings/finish`
 - **浏览器安全壳**：`POST /api/browser/run-pw`
 - **投递 / 知识库 / 导入导出**：`GET|POST /api/host/deliveries`、`POST /api/host/deliveries/ack`、`POST /api/host/deliveries/resolve`、`GET|DELETE /api/knowledge`、`POST /api/knowledge/upsert`、`GET /api/data/export`、`GET /api/data/status`、`POST /api/data/import`、`POST /api/data/clear`
-- **规则校验工具**：`POST /api/secrets/validate`、`POST /api/dom/classify`、`POST /api/gateway/check`、`POST /api/stability/grade`、`POST /api/failure/preserve`、`POST /api/xlsx/cell`
-- **Dashboard 静态资源与兼容页签**：`GET /`、`/index.html`、`/css/*`、`/js/*`、`/vendor/*`、`/api/settings`、`/api/system/patch-status`、`/api/tasks`、`/api/secrets`、`/api/load-tests`、`/api/load-tests/options`、`/api/platform-accounts`、`/api/project-materials`、`/api/sync`、`/api/sync/conflicts`
+- **规则校验工具**：`POST /api/secrets/validate`
+- **Dashboard 静态资源与兼容页签**：`GET /`、`/index.html`、`/css/*`、`/js/*`、`/vendor/*`、`/api/settings`、`/api/system/patch-status`、`/api/tasks`、`/api/secrets`、`/api/platform-accounts`、`/api/project-materials`、`/api/sync`、`/api/sync/conflicts`

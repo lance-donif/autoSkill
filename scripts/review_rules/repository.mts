@@ -10,10 +10,7 @@ const IMPORT_RE = /(?:\bfrom\s*|\bimport\s*\(?\s*)['"](\.{1,2}\/[^'"]+)['"]/g;
 const WORKFLOW_SCRIPT_RE = /(?<![\w./-])((?:scripts|tests)\/[\w./*-]+\.(?:mts|mjs|js|py))/g;
 const EXACT_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const SKIP_DIRS = new Set(['.git', '.local', '.venv', 'node_modules', 'vendor', 'workspace', '__pycache__', 'reports']);
-const ALLOWED_PYTHON_SCRIPTS = new Set([
-  'scripts/test_skills_blind.py',
-  'scripts/prove_consistency_cross_check.py',
-]);
+const ALLOWED_PYTHON_SCRIPTS = new Set<string>([]);
 
 interface RepoFinding {
   rule: string;
