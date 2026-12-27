@@ -201,12 +201,12 @@ export function runSettings() {
       }
       const ok = await confirm({
         title: '确认清空用例与缓存',
-        text: '将清空全部用例、运行与缓存记录、交付物、全部项目及知识库（projects/*）、全局锁缓存（~/.autoskill/maintenance）与 credentials.json；保留 settings.json。',
+        text: '清除用例、运行和录制记录，暂停任务。项目、知识库、设置和凭据将保留。',
         action: '确认清空',
         danger: true,
       });
       if (!ok) return;
-      const body = { include_projects: true, include_credentials: true, include_maintenance_locks: true };
+      const body = { include_projects: false, include_credentials: false };
       const dataId = preferenceDataId();
       if (dataId) body.expected_data_id = dataId;
       await attempt(async () => {

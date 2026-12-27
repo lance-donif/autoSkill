@@ -214,7 +214,7 @@ priv fn record_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Fs, std.
         return if args.len() == 1 { 2 } else { 0 }
     }
     let op = args[1]
-    let state = load_state(data_dir)
+    let .Some(state) = load_state(data_dir) else { let _ = write_json_line("{\"error\":\"db_read_failed\"}"); return 3 }
     if op == "status" {
         let pid = if args.len() == 3 { args[2] } else { "" }
         let items: Vec<RecordingSession> = []

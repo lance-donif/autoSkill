@@ -80,7 +80,7 @@ priv fn is_loopback_host(host: str) -> bool {
 priv fn validate_request_boundary(host: str, origin: str) -> bool {
     if !is_loopback_host(host) { return false }
     if origin != "" {
-        return origin.starts_with("http://127.0.0.1") || origin.starts_with("http://localhost") || origin.starts_with("http://[::1]")
+        return origin == "http://$host"
     }
     true
 }

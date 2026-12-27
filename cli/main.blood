@@ -104,7 +104,7 @@ pub fn main() -> u8 {
                 let _ = write_json_line("usage: autoskill-blood context <project_id> [data_dir]")
                 return 2
             }
-            let state = load_state(data_directory(args, 2))
+            let .Some(state) = load_state(data_directory(args, 2)) else { let _ = write_json_line("{\"error\":\"db_read_failed\"}"); return 3 }
             let .Some(body) = read_project_context(state, args[1]) else {
                 let _ = write_json_line("{\"error\":\"project_not_found\"}")
                 return 3

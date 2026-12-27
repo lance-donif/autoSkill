@@ -140,28 +140,28 @@ export async function refreshView() {
 
 function clearSummaryParts(withProjects, withExtras) {
   const scopeParts = [
-    '全部用例、候选用例、运行与缓存记录、浏览器草稿/会话、证据缓存与交付物',
-    withProjects && '全部项目及知识库（projects/*）',
-    withExtras && '全局锁缓存（~/.autoskill/maintenance）与 credentials.json',
+    '全部用例、运行和录制记录',
+    withProjects && '全部项目、知识库和任务',
+    withExtras && '凭据记录',
   ].filter(Boolean);
   const keepParts = [
-    'settings.json',
-    !withProjects && '项目配置与知识库',
-    !withExtras && 'credentials.json',
+    '设置',
+    !withProjects && '项目配置、知识库和任务（暂停）',
+    !withExtras && '凭据记录',
   ].filter(Boolean);
   return { scopeParts, keepParts };
 }
 
 function clearReceiptText(receipt, withProjects, withExtras) {
   const c = receipt?.cleared || {};
-  return `已清空：用例 ${c.cases ?? 0} 条、运行 ${c.runs ?? 0} 条、缓存 ${c.cache_entries ?? 0} 项、交付 ${c.deliveries ?? 0} 项`
+  return `已清空：用例 ${c.cases ?? 0} 条、运行 ${c.runs ?? 0} 条、缓存 ${c.cache_entries ?? 0} 项`
     + (withProjects ? `、项目 ${c.projects ?? 0} 个` : '')
-    + (withExtras ? `、锁缓存 ${c.maintenance_locks ?? 0} 个` : '');
+    + (withExtras ? `、凭据记录已清除` : '');
 }
 
 function clearPanel(status, { actions, setBusy }) {
-  const includeProjects = h('input', { id: 'clear-include-projects', class: 'check', type: 'checkbox', checked: true });
-  const includeExtras = h('input', { id: 'clear-include-extras', class: 'check', type: 'checkbox', checked: true });
+  const includeProjects = h('input', { id: 'clear-include-projects', class: 'check', type: 'checkbox', checked: false });
+  const includeExtras = h('input', { id: 'clear-include-extras', class: 'check', type: 'checkbox', checked: false });
   const error = h('p', { class: 'error', role: 'alert', hidden: true });
   const result = h('div', { class: 'stack', 'aria-live': 'polite' });
   const clearBtn = h('button', {
@@ -206,9 +206,9 @@ function clearPanel(status, { actions, setBusy }) {
     }
   });
   return card('清空用例与缓存', [
-    h('p', { class: 'sub' }, '清理全部用例、候选用例、运行与缓存记录、浏览器草稿/会话、证据缓存及交付物；保留 settings.json。'),
-    h('label', { class: 'row', htmlFor: 'clear-include-projects' }, includeProjects, '同时删除全部项目目录与知识库（projects/*）'),
-    h('label', { class: 'row', htmlFor: 'clear-include-extras' }, includeExtras, '同时清除 credentials.json 与全局锁缓存（~/.autoskill/maintenance）'),
+    h('p', { class: 'sub' }, '清除用例、运行和录制记录。保留设置，暂停关联任务。'),
+    h('label', { class: 'row', htmlFor: 'clear-include-projects' }, includeProjects, '同时删除全部项目、知识库和任务'),
+    h('label', { class: 'row', htmlFor: 'clear-include-extras' }, includeExtras, '同时清除凭据记录'),
     error,
     h('div', { class: 'row wrap' }, clearBtn),
     result,

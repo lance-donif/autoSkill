@@ -128,6 +128,7 @@ priv struct JevPatchBody {
 
 @derive(std.Json)
 priv struct SettingsPatchBody {
+    expected_data_id: str = ""
     theme: Option<str> = .None
     browser: Option<str> = .None
     loopback_only: Option<bool> = .None
@@ -141,8 +142,9 @@ priv struct SettingsPatchBody {
     jev: Option<JevPatchBody> = .None
 }
 
-@derive(Copy, std.Json)
+@derive(std.Json)
 priv struct ClearDataBody {
+    expected_data_id: str = ""
     include_projects: bool = false
     include_credentials: bool = false
     include_maintenance_locks: bool = false
@@ -150,6 +152,7 @@ priv struct ClearDataBody {
 
 @derive(std.Json)
 priv struct ImportMetaProbe {
+    expected_data_id: str = ""
     source: str = ""
     target: str = ""
     confirm_replace: bool = false
@@ -327,7 +330,7 @@ priv fn inspect_head(raw_head: str) -> (bool, bool, u64) {
             if k == "content-length" {
                 if seen_cl { return (false, false, 0) }
                 let parsed = std.num.parse_u64(line[col + 1..line.len()].trim()) ?? return (false, false, 0)
-                if parsed > 65536 { return (false, true, parsed) }
+                if parsed > 16 * 1024 * 1024 { return (false, true, parsed) }
                 seen_cl = true
                 cl_val = parsed
             }
@@ -340,22 +343,37 @@ priv fn inspect_head(raw_head: str) -> (bool, bool, u64) {
 priv fn read_http_request_strict(client: std.os.Fd) -> ReadOutcome needs { std.sys.Net } {
     let buf = std.bytes.Bytes.with_capacity(8192)
     let total: u64 = 0
-    while total < 65536 {
-        let n = std.sys.Net.recv_upto(client, mut buf, 65536 - total) ?? 0
-        if n == 0 { break }
+    let expected: u64 = 0
+    loop {
+        let remaining = if expected == 0 { 65536 - total } else { expected - total }
+        let n = std.sys.Net.recv_upto(client, mut buf, remaining) ?? 0
+        if n == 0 { return if total == 0 { .Closed } else { .BadRequest } }
+        let previous = total
         total += n
-        let cur = buf.to_str() ?? return .BadRequest
-        let sep = cur.find("\r\n\r\n") ?? cur.len()
-        if sep < cur.len() {
-            let (ok, too_large, need) = inspect_head(cur[0..sep])
-            if too_large { return .TooLarge }
-            if !ok { return .BadRequest }
-            if sep + 4 + need > 65536 { return .TooLarge }
-            if cur.len() - (sep + 4) >= need { return .Ok(cur) }
+        if expected == 0 {
+            // Find CRLF on bytes. A split UTF-8 code point in a JSON body is normal.
+            let bytes = buf.view_of()
+            let i = if previous > 3 { previous - 3 } else { 0 }
+            while i + 4 <= total {
+                if bytes[i] == 13 && bytes[i + 1] == 10 && bytes[i + 2] == 13 && bytes[i + 3] == 10 {
+                    let head = std.text.from_utf8_slice(bytes[0..i]) ?? return .BadRequest
+                    let (ok, too_large, need) = inspect_head(head)
+                    if too_large { return .TooLarge }
+                    if !ok { return .BadRequest }
+                    expected = i + 4 + need
+                    if expected > 65536 && !head.starts_with("POST /api/data/import ") { return .TooLarge }
+                    break
+                }
+                i += 1
+            }
+            if expected == 0 && total >= 65536 { return .TooLarge }
+        }
+        if expected != 0 && total >= expected {
+            if total != expected { return .BadRequest }
+            let raw = buf.to_str() ?? return .BadRequest
+            return .Ok(raw)
         }
     }
-    let final_s = buf.to_str() ?? return .BadRequest
-    if final_s == "" { .Closed } else { .Ok(final_s) }
 }
 
 priv fn build_coverage_matrix_json(state: PersistedState, pid: str) -> str {
@@ -432,6 +450,7 @@ priv fn route_request(req: HttpRequest, state: PersistedState, required_token: s
     }
     let m = req.method
     let p = req.path
+    let data_id = std.path.normalize(data_dir)
     if m == "GET" && (p == "/api/status" || p == "/api/diagnostics") {
         return rr(200, "OK", "{\"ok\":true,\"version\":\"0.3.0\",\"store\":\"bsqlite\",\"runner\":\"playwright-cli\",\"api_replay\":true,\"revision\":${state.revision},\"projects\":${state.projects.len()},\"cases\":${state.cases.len()},\"runs\":${state.runs.len()},\"knowledge\":${state.knowledge.len()}}", state, false)
     }
@@ -530,7 +549,7 @@ priv fn route_request(req: HttpRequest, state: PersistedState, required_token: s
             citems.push("{\"id\":${std.json.encode(c.id)},\"case_id\":${std.json.encode(c.id)},\"project_id\":${std.json.encode(c.project_id)},\"title\":${std.json.encode(c.title)},\"kind\":${std.json.encode(c.kind)},\"oracle_status\":${c.oracle_status},\"json_checks\":${c.json_checks},\"side_effects\":${c.side_effects},\"folder_id\":${std.json.encode(c.folder_id)},\"replayable\":true,\"api\":$api_json}")
             ccnt += 1
         }
-        return rr(200, "OK", "{\"items\":[$citems],\"total\":$ccnt,\"candidates\":[],\"workspace_identity\":\"bsqlite-local\"}", state, false)
+        return rr(200, "OK", "{\"items\":[$citems],\"total\":$ccnt,\"candidates\":[],\"workspace_identity\":${std.json.encode(data_id)}}", state, false)
     }
     if m == "POST" && p == "/api/cases" {
         let item = std.json.decode<CaseItem>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
@@ -653,11 +672,14 @@ priv fn route_request(req: HttpRequest, state: PersistedState, required_token: s
         return rr(st, if st == 200 { "OK" } else { "Error" }, body, next, dirty)
     }
     if m == "GET" && p == "/api/settings" {
-        return rr(200, "OK", settings_response_json(state.settings, "bsqlite-local"), state, false)
+        return rr(200, "OK", settings_response_json(state.settings, data_id), state, false)
     }
     if m == "PUT" && p == "/api/settings" {
         let patch = std.json.decode<SettingsPatchBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
         let next = state.clone()
+        if patch.expected_data_id != "" && patch.expected_data_id != data_id {
+            return rr_err(409, "Conflict", "data_id_mismatch", state)
+        }
         if patch.theme is .Some(v) { next.settings.theme = v.clone() }
         if patch.browser is .Some(v) { next.settings.browser = v.clone() }
         if patch.loopback_only is .Some(v) { next.settings.loopback_only = v }
@@ -683,7 +705,7 @@ priv fn route_request(req: HttpRequest, state: PersistedState, required_token: s
                 if k.trim() != "" { next.settings.jev.configured = true }
             }
         }
-        return rr(200, "OK", settings_response_json(next.settings, "bsqlite-local"), next, true)
+        return rr(200, "OK", settings_response_json(next.settings, data_id), next, true)
     }
     if m == "GET" && p == "/api/secrets" { return rr(200, "OK", "{\"items\":${std.json.encode(state.secrets)},\"total\":${state.secrets.len()}}", state, false) }
     if m == "POST" && p == "/api/secrets" {
@@ -726,7 +748,7 @@ priv fn route_request(req: HttpRequest, state: PersistedState, required_token: s
     }
     if m == "GET" && p == "/api/data/status" {
         let suggested = "$data_dir-imported"
-        return rr(200, "OK", "{\"ok\":true,\"root\":${std.json.encode(data_dir)},\"suggested_import_target\":${std.json.encode(suggested)},\"data_id\":\"bsqlite-local\",\"store\":\"bsqlite\",\"revision\":${state.revision},\"projects\":${state.projects.len()},\"cases\":${state.cases.len()},\"runs\":${state.runs.len()}}", state, false)
+        return rr(200, "OK", "{\"ok\":true,\"root\":${std.json.encode(data_dir)},\"suggested_import_target\":${std.json.encode(suggested)},\"data_id\":${std.json.encode(data_id)},\"store\":\"bsqlite\",\"revision\":${state.revision},\"projects\":${state.projects.len()},\"cases\":${state.cases.len()},\"runs\":${state.runs.len()}}", state, false)
     }
     if m == "GET" && p == "/api/data/export" {
         return rr(200, "OK", std.json.encode(state), state, false)
@@ -739,33 +761,35 @@ priv fn route_request(req: HttpRequest, state: PersistedState, required_token: s
         if probe.source != "" || probe.target != "" {
             return rr_err(501, "Not Implemented", "legacy_dir_import_unsupported", state)
         }
-        let has_state_key = req.body.contains("\"projects\"")
-            || req.body.contains("\"cases\"")
-            || req.body.contains("\"runs\"")
-            || req.body.contains("\"knowledge\"")
-            || req.body.contains("\"revision\"")
-        if !has_state_key {
-            return rr_err(400, "Bad Request", "invalid_import_payload", state)
-        }
-        let imported = std.json.decode<PersistedState>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
-        let has_existing = state.projects.len() > 0 || state.cases.len() > 0 || state.runs.len() > 0 || state.knowledge.len() > 0
-        if has_existing && !probe.confirm_replace {
+        let doc = std.json.Cursor.new(req.body)
+        let _ = doc.field("projects") ?? return rr_err(400, "Bad Request", "invalid_import_payload", state)
+        if !probe.confirm_replace && (state.revision != 0 || std.json.encode(state) != std.json.encode(empty_state())) {
             return rr_err(409, "Conflict", "import_requires_confirm_replace", state)
         }
+        if probe.expected_data_id != data_id {
+            return rr_err(409, "Conflict", "data_id_mismatch", state)
+        }
+        let .Some(imported) = decode_snapshot(req.body) else {
+            return rr_err(400, "Bad Request", "invalid_import_payload", state)
+        }
+        imported.revision = state.revision
         return rr(200, "OK", "{\"ok\":true,\"status\":\"imported\",\"projects\":${imported.projects.len()},\"cases\":${imported.cases.len()},\"knowledge\":${imported.knowledge.len()}}", imported, true)
     }
     if m == "POST" && p == "/api/data/clear" {
         let opts = std.json.decode<ClearDataBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        if opts.expected_data_id != data_id { return rr_err(409, "Conflict", "data_id_mismatch", state) }
         let cleared_cases = state.cases.len()
         let cleared_runs = state.runs.len()
-        let cleared_cache = state.recordings.len() + state.tasks.len()
+        let cleared_cache = state.recordings.len()
         let cleared_projects: u64 = if opts.include_projects { state.projects.len() } else { 0 }
         let next = state.clone()
         next.cases = []
         next.runs = []
         next.recordings = []
-        next.tasks = []
+        let ti: u64 = 0
+        while ti < next.tasks.len() { next.tasks[ti].enabled = false; ti += 1 }
         if opts.include_projects {
+            next.tasks = []
             next.projects = []
             next.knowledge = []
             next.folders = []
@@ -1174,11 +1198,12 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                 })
                                 resp_out = http_json_response(if rc == 0 || rc == 1 { 200 } else { 400 }, "OK", rb)
                             } else if b.id != "" {
-                                let fresh = load_state(data_dir)
-                                let (ok, err) = start_run_record(mut fresh, RunItem { id: b.id, project_id: b.project_id, case_id: b.case_id, status: "running", reason: "", kind: b.kind })
-                                if !ok { resp_out = http_json_response(400, "Bad Request", "{\"error\":${std.json.encode(err)}}") }
-                                else if !save_state(data_dir, mut fresh) { resp_out = http_json_response(500, "Internal Server Error", "{\"error\":\"db_write_failed\"}") }
-                                else { resp_out = http_json_response(200, "OK", "{\"ok\":true,\"status\":\"running\"}") }
+                                if load_state(data_dir) is .Some(fresh) {
+                                    let (ok, err) = start_run_record(mut fresh, RunItem { id: b.id, project_id: b.project_id, case_id: b.case_id, status: "running", reason: "", kind: b.kind })
+                                    if !ok { resp_out = http_json_response(400, "Bad Request", "{\"error\":${std.json.encode(err)}}") }
+                                    else if !save_state(data_dir, mut fresh) { resp_out = http_json_response(500, "Internal Server Error", "{\"error\":\"db_write_failed\"}") }
+                                    else { resp_out = http_json_response(200, "OK", "{\"ok\":true,\"status\":\"running\"}") }
+                                } else { resp_out = http_json_response(500, "Internal Server Error", "{\"error\":\"db_read_failed\"}") }
                             } else {
                                 resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_run_payload\"}")
                             }
@@ -1223,48 +1248,50 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
                         } else {
                             let tid = req.path[11..req.path.len() - 4].clone()
-                            let fresh = load_state(data_dir)
-                            if fresh.tasks.find_index({ t => t.id == tid }) is .Some(tidx) {
-                                let task = fresh.tasks[tidx].clone()
-                                let run_cids: Vec<str> = if task.case_ids.len() > 0 {
-                                    task.case_ids.clone()
-                                } else {
-                                    let all_ids: Vec<str> = []
-                                    for c in fresh.cases {
-                                        if c.project_id == task.project_id { all_ids.push(c.id.clone()) }
+                            if load_state(data_dir) is .Some(fresh) {
+                                if fresh.tasks.find_index({ t => t.id == tid }) is .Some(tidx) {
+                                    let task = fresh.tasks[tidx].clone()
+                                    let run_cids: Vec<str> = if task.case_ids.len() > 0 {
+                                        task.case_ids.clone()
+                                    } else {
+                                        let all_ids: Vec<str> = []
+                                        for c in fresh.cases {
+                                            if c.project_id == task.project_id { all_ids.push(c.id.clone()) }
+                                        }
+                                        all_ids
                                     }
-                                    all_ids
+                                    let results = ""
+                                    let ri: u64 = 0
+                                    let first_rid = "task_${tid}_${served}_0"
+                                    for cid in run_cids {
+                                        let rid = "task_${tid}_${served}_${ri}"
+                                        let (_, rb) = execute_case_replay(data_dir, ReplayTarget {
+                                            project_id: task.project_id.clone(), case_id: cid.clone(), run_id: rid
+                                        })
+                                        if ri > 0 { results.push(",") }
+                                        results.push(rb)
+                                        ri += 1
+                                    }
+                                    resp_out = http_json_response(200, "OK", "{\"ok\":true,\"id\":${std.json.encode(first_rid)},\"task_id\":${std.json.encode(tid)},\"items\":[$results]}")
+                                } else {
+                                    resp_out = http_json_response(404, "Not Found", "{\"error\":\"task_not_found\"}")
                                 }
-                                let results = ""
-                                let ri: u64 = 0
-                                let first_rid = "task_${tid}_${served}_0"
-                                for cid in run_cids {
-                                    let rid = "task_${tid}_${served}_${ri}"
-                                    let (_, rb) = execute_case_replay(data_dir, ReplayTarget {
-                                        project_id: task.project_id.clone(), case_id: cid.clone(), run_id: rid
-                                    })
-                                    if ri > 0 { results.push(",") }
-                                    results.push(rb)
-                                    ri += 1
-                                }
-                                resp_out = http_json_response(200, "OK", "{\"ok\":true,\"id\":${std.json.encode(first_rid)},\"task_id\":${std.json.encode(tid)},\"items\":[$results]}")
-                            } else {
-                                resp_out = http_json_response(404, "Not Found", "{\"error\":\"task_not_found\"}")
-                            }
+                            } else { resp_out = http_json_response(500, "Internal Server Error", "{\"error\":\"db_read_failed\"}") }
                         }
                     } else {
-                        let fresh = load_state(data_dir)
-                        let res = route_request(req, fresh, token, data_dir)
-                        if res.dirty {
-                            let next_st = res.state.clone()
-                            if !save_state(data_dir, mut next_st) {
-                                resp_out = http_json_response(500, "Internal Server Error", "{\"error\":\"persistence_write_failed\"}")
+                        if load_state(data_dir) is .Some(fresh) {
+                            let res = route_request(req, fresh, token, data_dir)
+                            if res.dirty {
+                                let next_st = res.state.clone()
+                                if !save_state(data_dir, mut next_st) {
+                                    resp_out = http_json_response(500, "Internal Server Error", "{\"error\":\"persistence_write_failed\"}")
+                                } else {
+                                    resp_out = res.response
+                                }
                             } else {
                                 resp_out = res.response
                             }
-                        } else {
-                            resp_out = res.response
-                        }
+                        } else { resp_out = http_json_response(500, "Internal Server Error", "{\"error\":\"db_read_failed\"}") }
                     }
                     // Single-threaded loopback server: always close after one request so concurrent browser sockets never deadlock.
                     keep_alive = false

@@ -40,8 +40,10 @@ test "bsqlite persistence round-trip increments revision and preserves data" {
         assert upsert_project(mut st, ProjectItem { id: "demo", name: "Demo", base_url: "http://127.0.0.1:8787" })
         let _ = kb_upsert(mut st, KnowledgeItem { id: "", project_id: "demo", category: "auth", title: "Login rule", content: "Use {{SECRET:PASS}}" })
         assert save_state(root, mut st)
-        let loaded = load_state(root)
+        let .Some(loaded) = load_state(root) else { assert false; return }
         assert loaded.revision == 1
+        let stale = empty_state()
+        assert !save_state(root, mut stale)
         assert loaded.projects.len() == 1 && loaded.projects[0].id == "demo"
         assert loaded.knowledge.len() == 1 && !loaded.knowledge[0].content.contains("SECRET:PASS")
         assert kb_search(loaded, "demo", "login").len() == 1
@@ -149,7 +151,7 @@ test "API replay rejects status-only oracles, passes strong checks, and archives
             let (code_f, body_f) = execute_case_replay(root, ReplayTarget { project_id: "demo", case_id: "api_fail", run_id: "run_f" })
             assert code_f == 1 && body_f.contains("\"status\":\"failed\"")
         }
-        let after = load_state(root)
+        let .Some(after) = load_state(root) else { assert false; return }
         assert after.runs.len() == 2
         assert after.knowledge.len() == 1 && after.knowledge[0].category == "failure"
     }
@@ -180,19 +182,23 @@ test "serve router enforces loopback, bearer auth, static traversal guard, and C
     assert !r_imp_dir.dirty && r_imp_dir.response.starts_with("HTTP/1.1 501") && r_imp_dir.state.projects.len() == 1
     let r_imp_noconf = route_request(parse_http_request("POST /api/data/import HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"projects\":[]}"), r_case.state, "", "/tmp/as-test")
     assert !r_imp_noconf.dirty && r_imp_noconf.response.starts_with("HTTP/1.1 409") && r_imp_noconf.state.projects.len() == 1
+    let mismatch = route_request(parse_http_request("POST /api/data/clear HTTP/1.1\r\nHost: localhost\r\n\r\n{\"expected_data_id\":\"other\"}"), r_case.state, "", "demo")
+    assert !mismatch.dirty && mismatch.response.starts_with("HTTP/1.1 409")
+    let invalid = route_request(parse_http_request("POST /api/data/import HTTP/1.1\r\nHost: localhost\r\n\r\n{\"note\":\"projects\",\"confirm_replace\":true,\"expected_data_id\":\"demo\"}"), r_case.state, "", "demo")
+    assert !invalid.dirty && invalid.response.starts_with("HTTP/1.1 400")
     // P1: settings merge must persist DSH compaction, Jev (without plaintext api_key), sync_dir, and preserve unrelated fields
     let r_set1 = route_request(parse_http_request("PUT /api/settings HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"dsh_compaction\":{\"enabled\":true,\"tier\":\"256k\"},\"jev\":{\"enabled\":true,\"url\":\"https://jev.test\",\"model\":\"m1\",\"api_key\":\"sk-never-store\"}}"), r_case.state, "", "/tmp/as-test")
     assert r_set1.dirty && r_set1.response.contains("\"tier\":\"256k\"") && r_set1.response.contains("\"configured\":true") && !r_set1.response.contains("sk-never-store")
     let r_set2 = route_request(parse_http_request("PUT /api/settings HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"sync_dir\":\"/sync\",\"dashboard\":{\"theme\":\"dark\"}}"), r_set1.state, "", "/tmp/as-test")
     assert r_set2.dirty && r_set2.state.settings.dsh_compaction.enabled && r_set2.state.settings.jev.configured && r_set2.state.settings.sync_dir == "/sync" && r_set2.state.settings.theme == "dark"
     // P0: data/clear defaults must preserve projects, knowledge, and settings
-    let r_clr_keep = route_request(parse_http_request("POST /api/data/clear HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"include_projects\":false,\"include_credentials\":false}"), r_set2.state, "", "/tmp/as-test")
+    let r_clr_keep = route_request(parse_http_request("POST /api/data/clear HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"expected_data_id\":\"/tmp/as-test\",\"include_projects\":false,\"include_credentials\":false}"), r_set2.state, "", "/tmp/as-test")
     assert r_clr_keep.dirty && r_clr_keep.state.cases.len() == 0 && r_clr_keep.state.projects.len() == 1 && r_clr_keep.state.knowledge.len() == 1 && r_clr_keep.state.settings.sync_dir == "/sync"
-    let r_clr_all = route_request(parse_http_request("POST /api/data/clear HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"include_projects\":true,\"include_credentials\":true}"), r_set2.state, "", "/tmp/as-test")
+    let r_clr_all = route_request(parse_http_request("POST /api/data/clear HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"expected_data_id\":\"/tmp/as-test\",\"include_projects\":true,\"include_credentials\":true}"), r_set2.state, "", "/tmp/as-test")
     assert r_clr_all.dirty && r_clr_all.state.projects.len() == 0 && r_clr_all.state.knowledge.len() == 0 && r_clr_all.state.settings.dsh_compaction.enabled
     // P1: data/status must return root and data_id
     let r_dstat = route_request(parse_http_request("GET /api/data/status HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r_case.state, "", "/tmp/as-test")
-    assert r_dstat.response.contains("\"root\":\"/tmp/as-test\"") && r_dstat.response.contains("\"data_id\":\"bsqlite-local\"")
+    assert r_dstat.response.contains("\"root\":\"/tmp/as-test\"") && r_dstat.response.contains("\"data_id\":\"/tmp/as-test\"")
     // Batch A: project patch, case definition get/put, task CRUD, coverage gaps, design generate, session clear, diagnostics get
     let r_ppatch = route_request(parse_http_request("PATCH /api/projects/p1 HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"name\":\"Demo Renamed\",\"active_environment_id\":\"e1\"}"), r_case.state, "", "/tmp/as-test")
     assert r_ppatch.dirty && r_ppatch.state.projects[0].name == "Demo Renamed" && r_ppatch.state.projects[0].active_environment_id == "e1"

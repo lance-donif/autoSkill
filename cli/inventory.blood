@@ -68,7 +68,7 @@ priv fn inventory_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Env, 
         let _ = write_json_line("usage: autoskill-blood inventory list <project> | inventory scan <project> <page_id> <url>")
         return 2
     }
-    let state = load_state(data_dir)
+    let .Some(state) = load_state(data_dir) else { let _ = write_json_line("{\"error\":\"db_read_failed\"}"); return 3 }
     if args[1] == "list" && args.len() == 3 {
         let (code, body) = get_project_inventory_json(state, args[2])
         let _ = write_json_line(body)
@@ -107,7 +107,7 @@ priv fn inventory_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Env, 
         let _ = write_json_line("{\"error\":\"wrong_inventory_page\"}")
         return 1
     }
-    let latest = load_state(data_dir)
+    let .Some(latest) = load_state(data_dir) else { let _ = write_json_line("{\"error\":\"db_read_failed\"}"); return 3 }
     let (status, body, dirty) = put_inventory_snapshot(mut latest, args[2], data)
     if dirty && !save_state(data_dir, mut latest) {
         let _ = write_json_line("{\"error\":\"db_write_failed\"}")

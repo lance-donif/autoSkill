@@ -214,7 +214,7 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
     if !is_valid_id(project_id) || !is_valid_id(case_id) || !is_valid_id(run_id) {
         return (2, "{\"error\":\"invalid_replay_args\"}")
     }
-    let state = load_state(data_dir)
+    let .Some(state) = load_state(data_dir) else { return (3, "{\"error\":\"db_read_failed\"}") }
     for r in state.runs {
         if r.id == run_id { return (2, "{\"error\":\"duplicate_run_id\"}") }
     }
@@ -266,7 +266,7 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
         run_ui_replay("replay-$run_id", ui_steps)
     }
     let status = if reason == "" { "passed" } else { "failed" }
-    let latest = load_state(data_dir)
+    let .Some(latest) = load_state(data_dir) else { return (3, "{\"error\":\"db_read_failed\"}") }
     let _ = finish_run_record(mut latest, run_id, status, reason)
     if status == "failed" {
         let _ = kb_upsert(mut latest, KnowledgeItem {
