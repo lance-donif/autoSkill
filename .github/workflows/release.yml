@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Release tag to build and upload (e.g. v0.3.0-blood.1)
+        description: Release tag to build and upload (e.g. v0.3.0-blood.2)
         type: string
         required: true
       prerelease:
@@ -119,6 +119,16 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$bundle\vendor\win-x64\chrome" | Out-Null
 
           Copy-Item autoskill-blood.exe, marrow_run.exe, package.json, README.md $bundle -Force
+          # App-Local deploy vcruntime140.dll so fresh offline Win10/11 machines without VC++ Redist work out of the box
+          $vcSrc = Get-ChildItem -Path "$env:ProgramFiles\Microsoft Visual Studio" -Recurse -Filter 'vcruntime140.dll' -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'x64\\Microsoft\.VC\d+\.CRT\\vcruntime140\.dll$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $vcSrc) { $vcSrc = Join-Path $env:SystemRoot 'System32\vcruntime140.dll' }
+          if (-not (Test-Path -PathType Leaf -LiteralPath $vcSrc)) { throw "vcruntime140.dll not found on runner" }
+          Copy-Item -LiteralPath $vcSrc -Destination "$bundle\vcruntime140.dll" -Force
+          Write-Host "BUNDLED_VCRUNTIME: $vcSrc"
+
           Copy-Item frontend $bundle -Recurse -Force
           Copy-Item skills $bundle -Recurse -Force
           Copy-Item node_modules $bundle -Recurse -Force
@@ -134,6 +144,9 @@ jobs:
           $verifyDir = Join-Path $env:RUNNER_TEMP 'verify-win'
           Expand-Archive -Path $zipOut -DestinationPath $verifyDir -Force
           $extracted = Join-Path $verifyDir 'autoSkill-Windows-x64-Offline'
+          if (-not (Test-Path -PathType Leaf -LiteralPath "$extracted\vcruntime140.dll")) {
+            throw 'vcruntime140.dll missing from extracted bundle'
+          }
           $env:AUTOSKILL_DATA_DIR = Join-Path $env:RUNNER_TEMP 'smoke-data-win'
           # Run from a neutral directory to prove the bundle works from any CWD
           Push-Location $env:RUNNER_TEMP
@@ -172,7 +185,7 @@ jobs:
           retention-days: 7
 
   linux:
-    name: Linux ${{ matrix.arch }} offline bundle
+    name: Linux ${{ matrix.arch }} offline bundle (glibc 2.28)
     strategy:
       fail-fast: false
       matrix:
@@ -202,10 +215,10 @@ jobs:
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
 
-      - name: Install build tools (clang, lld, zip)
+      - name: Install host helper tools (clang, lld, zip, binutils)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends clang lld zip unzip xz-utils curl
+          sudo apt-get install -y --no-install-recommends clang lld zip unzip xz-utils curl binutils
 
       - name: Install locked npm dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts --config.node-linker=hoisted
@@ -226,31 +239,66 @@ jobs:
             blood_root="$blood_dir"
           fi
           echo "BLOOD_HOME=$blood_root" >> "$GITHUB_ENV"
+          echo "BLOOD_DIR=$blood_dir" >> "$GITHUB_ENV"
           echo "BLOOD_CC=clang" >> "$GITHUB_ENV"
           echo "$blood_dir" >> "$GITHUB_PATH"
           BLOOD_HOME="$blood_root" "$blood_bin" --version
 
-      - name: Build autoskill-blood (release)
+      - name: Prefetch Blood deps and marrow source on host
         run: |
           set -euo pipefail
           blood pkg fetch
           blood check
-          blood build autoskill_bin.main --release -o autoskill-blood
-          ls -lh autoskill-blood
-
-      - name: Build marrow_run (captcha OCR runtime)
-        run: |
-          set -euo pipefail
           marrow_dir="$RUNNER_TEMP/marrow-src"
           git clone --filter=blob:none --no-checkout https://github.com/codepawl/marrow.git "$marrow_dir"
           git -C "$marrow_dir" checkout "$MARROW_COMMIT"
           (
             cd "$marrow_dir"
             blood pkg update
-            blood build marrow_run.main --release -o marrow_run
+            blood pkg fetch
           )
-          cp "$marrow_dir/marrow_run" ./marrow_run
-          ls -lh marrow_run
+
+      - name: Build autoskill-blood and marrow_run inside AlmaLinux 8 (glibc 2.28)
+        run: |
+          set -euo pipefail
+          host_uid="$(id -u)"
+          host_gid="$(id -g)"
+          marrow_dir="$RUNNER_TEMP/marrow-src"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/src" \
+            -v "$marrow_dir:/marrow" \
+            -v "$BLOOD_HOME:$BLOOD_HOME:ro" \
+            -v "$HOME/.cache/blood:/opt/blood-cache:ro" \
+            -e BLOOD_HOME="$BLOOD_HOME" \
+            -e BLOOD_CC=clang \
+            -e PATH="$BLOOD_DIR:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+            almalinux:8 bash -c "
+              set -euo pipefail
+              dnf install -y -q clang lld >/dev/null
+              mkdir -p /root/.cache
+              cp -a /opt/blood-cache /root/.cache/blood
+              chown -R 0:0 /root/.cache/blood
+              echo 'Container glibc:' \$(ldd --version | head -n1)
+              cd /src
+              blood build autoskill_bin.main --release -o /src/autoskill-blood
+              cd /marrow
+              blood build marrow_run.main --release -o /src/marrow_run
+              chown ${host_uid}:${host_gid} /src/autoskill-blood /src/marrow_run
+              ls -lh /src/autoskill-blood /src/marrow_run
+            "
+
+      - name: Verify ELF glibc <= 2.28 and no DT_RELR
+        run: |
+          set -euo pipefail
+          for bin in autoskill-blood marrow_run; do
+            echo "--- $bin ---"
+            syms="$(readelf -V "$bin" | grep -oE 'GLIBC_[0-9.]+|GLIBC_ABI_DT_RELR' | sort -Vu || true)"
+            echo "$syms" | tr '\n' ' '; echo
+            if echo "$syms" | grep -qE '^GLIBC_(2\.(29|3[0-9]|4[0-9])|ABI_DT_RELR)'; then
+              echo "ERROR: $bin requires glibc > 2.28 or DT_RELR!" >&2
+              exit 1
+            fi
+          done
 
       - name: Fetch offline Node.js and Chrome for Testing
         run: |
@@ -282,7 +330,7 @@ jobs:
           (cd "$RUNNER_TEMP/stage-linux" && zip -qr "$zip_out" "$bundle_name")
           ls -lh "$zip_out"
 
-          # Verify extracted bundle offline from a neutral directory
+          # Verify extracted bundle offline from a neutral directory (host + Debian 10 glibc 2.28 + Ubuntu 20.04 glibc 2.31)
           verify="$RUNNER_TEMP/verify-linux"
           mkdir -p "$verify"
           unzip -q "$zip_out" -d "$verify"
@@ -292,9 +340,9 @@ jobs:
             cd "$RUNNER_TEMP"
             sh "$ext/setup-linux.sh"
             ver="$("$ext/skills/autoskill/autoskill" version)"
-            echo "VERSION: $ver"
+            echo "HOST VERSION: $ver"
             doc="$("$ext/skills/autoskill/autoskill" doctor)"
-            echo "DOCTOR: $doc"
+            echo "HOST DOCTOR: $doc"
             "$ext/vendor/linux-${{ matrix.arch }}/node/bin/node" -e "
               const d = JSON.parse(process.argv[1]);
               if (!d.ok || !d.has_browser || !d.has_playwright_cli || !d.has_captcha_runtime) {
@@ -308,14 +356,41 @@ jobs:
               fs.writeFileSync('$sample_png', renderCaptchaPng('AB23'));
             "
             cap="$("$ext/skills/autoskill/autoskill" captcha "$sample_png")"
-            echo "CAPTCHA: $cap"
+            echo "HOST CAPTCHA: $cap"
             "$ext/vendor/linux-${{ matrix.arch }}/node/bin/node" -e "
               const c = JSON.parse(process.argv[1]);
               if (!c.ok || !c.text) throw new Error('captcha invalid: ' + process.argv[1]);
             " "$cap"
             "$ext/skills/autoskill/autoskill" pw --help >/dev/null
-            echo "PW_HELP_OK"
+            echo "HOST PW_HELP_OK"
           )
+
+          for img in debian:10 ubuntu:20.04; do
+            echo "=== CONTAINER SMOKE: $img ==="
+            docker run --rm \
+              -v "$ext:/bundle:ro" \
+              -v "$RUNNER_TEMP/smoke-cap.png:/tmp/smoke-cap.png:ro" \
+              -e AUTOSKILL_DATA_DIR=/tmp/as-data \
+              "$img" sh -c '
+                set -eu
+                echo "GLIBC: $(ldd --version | head -n1)"
+                echo "VERSION: $(/bundle/skills/autoskill/autoskill version)"
+                doc=$(/bundle/skills/autoskill/autoskill doctor)
+                echo "DOCTOR: $doc"
+                /bundle/vendor/linux-${{ matrix.arch }}/node/bin/node -e "
+                  const d = JSON.parse(process.argv[1]);
+                  if (!d.ok || !d.has_browser || !d.has_playwright_cli || !d.has_captcha_runtime) process.exit(1);
+                " "$doc"
+                cap=$(/bundle/skills/autoskill/autoskill captcha /tmp/smoke-cap.png)
+                echo "CAPTCHA: $cap"
+                /bundle/vendor/linux-${{ matrix.arch }}/node/bin/node -e "
+                  const c = JSON.parse(process.argv[1]);
+                  if (!c.ok || !c.text) process.exit(1);
+                " "$cap"
+                /bundle/skills/autoskill/autoskill pw --help >/dev/null
+                echo "PW_HELP_OK"
+              '
+          done
 
       - name: Upload Linux ${{ matrix.arch }} offline artifact
         uses: actions/upload-artifact@v4
@@ -355,19 +430,24 @@ jobs:
           开箱即用离线包，已内置全部运行时依赖（无需联网安装 Node / Playwright / 浏览器 / OCR）：
           - **\`autoskill-blood\`**（Blood \`${BLOOD_VERSION}\` 原生 \`--release\` 单二进制）
           - **\`marrow_run\`**（\`codepawl/marrow\` 纯 Blood CPU 验证码推理引擎）+ \`captcha-ctc.pt2\` 模型
-          - **Node.js \`v${NODE_VERSION}\`**
-          - **Chrome for Testing \`${CHROME_VERSION}\`**
-          - **\`node_modules/\`**（精简后仅 \`@playwright/cli\` + \`argparse\`，~20 MB）
+          - **Node.js \`v${NODE_VERSION}\`**（\`glibc >= 2.28\`）
+          - **Chrome for Testing \`${CHROME_VERSION}\`**（\`glibc >= 2.25\`）
+          - **\`node_modules/\`**（扁平无软链接，仅 \`@playwright/cli\` + \`argparse\`，~20 MB）
           - **\`frontend/\`** 纯 HTML/CSS/JS 前端界面
           - **\`skills/autoskill/\`** 技能文档、脚本与启动器
+          - **Windows 包附带 \`vcruntime140.dll\`**（App-Local 部署，兼容未装 VC++ 运行库的 Win10/11 裸机）
 
-          ### 包说明
-          | 文件 | 适用平台 |
-          | --- | --- |
-          | \`autoSkill-Windows-x64-Offline.zip\` | Windows 10/11 x64 |
-          | \`autoSkill-Linux-x64-Offline.zip\` | Linux x86_64（含统信 UOS / 银河麒麟 x86_64） |
-          | \`autoSkill-Linux-arm64-Offline.zip\` | Linux ARM64（银河麒麟 Kylin / 统信 UOS ARM64） |
-          | \`SHA256SUMS.txt\` | SHA-256 校验文件 |
+          ### 兼容性基线与包说明
+          | 文件 | 适用平台 | 二进制 ABI 基线 |
+          | --- | --- | --- |
+          | \`autoSkill-Windows-x64-Offline.zip\` | Windows 10/11 x64 | 自带 \`vcruntime140.dll\`，免装 VC++ Redist |
+          | \`autoSkill-Linux-x64-Offline.zip\` | Linux x86_64（统信 UOS V20 / 银河麒麟 V10 x86_64） | \`glibc >= 2.28\`（AlmaLinux 8 构建，已过 \`debian:10\` 与 \`ubuntu:20.04\` 容器实测） |
+          | \`autoSkill-Linux-arm64-Offline.zip\` | Linux ARM64（银河麒麟 Kylin V10 / 统信 UOS V20 ARM64） | \`glibc >= 2.28\`（AlmaLinux 8 构建，已过 \`debian:10\` 与 \`ubuntu:20.04\` 容器实测） |
+          | \`SHA256SUMS.txt\` | SHA-256 校验文件 | — |
+
+          ### 本版相比 \`v0.3.0-blood.1\` 的修复
+          1. **Linux 兼容老版麒麟/统信**：修复 \`autoskill-blood\`（原 \`GLIBC_2.38\`）与 \`marrow_run\`（原 \`GLIBC_2.34\` + \`DT_RELR\`）无法在 UOS V20（\`glibc 2.28\`）/ 麒麟 V10（\`glibc 2.31\`）/ Ubuntu 22.04（\`glibc 2.35\`）启动的问题，现统一在 \`almalinux:8\`（\`glibc 2.28\`）编译并在 CI 强制校验。
+          2. **Windows 裸机开箱即用**：在包根目录 App-Local 附带 \`vcruntime140.dll\`。
 
           ### 快速验证
           - **Linux / 麒麟 / 统信**：解压后执行 \`sh setup-linux.sh\`（自动修复权限并运行 \`doctor\` 自检）。
