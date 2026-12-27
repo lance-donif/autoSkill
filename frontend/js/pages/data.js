@@ -1,12 +1,6 @@
-// Move complete data roots through the kernel; a copied root is not an activated runtime.
 import { h, icon, replace, api, copyText, toast, refresh } from '../core.js';
 import { errorState, confirm } from '../ui.js';
-import { projectIndex, refreshShell } from '../shell.js';
-
-function field(id, label, value, placeholder) {
-  const input = h('input', { id, class: 'input mono', value, placeholder, autocomplete: 'off', spellcheck: false });
-  return { input, node: h('div', { class: 'field' }, h('label', { htmlFor: id }, label), input) };
-}
+import { refreshShell } from '../shell.js';
 
 function card(title, body) {
   return h('section', { class: 'card' },
@@ -37,32 +31,37 @@ function operation({ label, fields, run, receipt, setBusy, actions }) {
 }
 
 function importPanel(status, shared) {
-  const source = field('data-import-source', '旧数据位置', '', '');
-  const target = field('data-import-target', '新的空数据目录', status.suggested_import_target || status.root + '-imported', '');
-  return card('导入旧数据', operation({
-    ...shared, label: '导入到新目录', fields: [source.node, target.node],
+  const input = h('input', {type:'file', accept:'.json,application/json', required:true, 'aria-label':'选择备份文件'});
+  return card('恢复 JSON 备份', operation({
+    ...shared, label:'恢复备份', fields:[input, h('p', {class:'sub'}, '仅使用可信备份。恢复会替换当前数据，导入的定时任务将暂停。')],
     run: async () => {
-      if (!source.input.value.trim()) throw new Error('请填写旧数据目录或 ZIP 的完整路径');
-      if (!target.input.value.trim()) throw new Error('请填写新的空数据目录');
-      if (target.input.value.trim() === status.root) throw new Error('请选择另一个空目录，当前目录正在使用');
-      return await api('/data/import', { method: 'POST', body: { source: source.input.value.trim(), target: target.input.value.trim() } });
+      const file = input.files[0];
+      if (!file) throw new Error('请选择备份文件');
+      const snapshot = JSON.parse(await file.text());
+      if (!Array.isArray(snapshot?.projects) || !Array.isArray(snapshot.cases)) throw new Error('请选择完整的 autoSkill JSON 备份');
+      const current = await api('/data/status');
+      if (!status.data_id || current.data_id !== status.data_id) throw new Error('数据目录已变更，请刷新页面');
+      const body = {...snapshot, expected_data_id:current.data_id, expected_revision:current.revision, confirm_replace:true};
+      if (new Blob([JSON.stringify(body)]).size > 16 * 1024 * 1024) throw new Error('恢复请求超过 16 MiB，已取消');
+      const confirmed = await confirm({title:'替换当前数据？', text:'将用 ' + file.name + ' 中的 ' + snapshot.projects.length +
+        ' 个项目、' + snapshot.cases.length + ' 条用例覆盖 ' + current.root + '。建议先导出当前备份。', action:'确认替换', danger:true});
+      if (!confirmed) return null;
+      const value = await api('/data/import', {method:'POST', body});
+      if (value.status !== 'imported') throw new Error('未收到恢复成功回执');
+      input.value = '';
+      await refreshShell();
+      return value;
     },
-    receipt: (value) => {
-      if (value?.status !== 'imported' || typeof value.root !== 'string') throw new Error('服务未返回完成的导入回执，请查看数据目录后重试');
-      return h('div', { class: 'stack', role: 'status' }, h('h3', {}, '已导入，尚未启用'),
-        h('pre', { class: 'code', 'data-testid': 'imported-data-root' }, value.root),
-        h('button', { class: 'btn', type: 'button', onClick: () => copyText(value.root) }, icon('copy'), '复制新目录'));
-    },
+    receipt: value => value && h('p', {role:'status'}, '已恢复 ' + value.projects + ' 个项目、' + value.cases + ' 条用例。定时任务已暂停。'),
   }));
 }
 
-
 function exportPanel(shared) {
   return card('导出全部数据', operation({
-    ...shared, label: '导出全部数据（JSON）', fields: h('p', { class: 'sub' }, '直接从本地 bsqlite 数据库导出完整 JSON 备份文件。'),
+    ...shared, label: '导出全部数据（JSON）', fields: h('p', { class: 'sub' }, '包含全部项目、设置和凭据记录，请妥善保存。恢复请求上限为 16 MiB。'),
     run: async () => {
       const data = await api('/data/export');
-      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' });
+      const blob = new Blob([JSON.stringify(data)], { type: 'application/json;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -82,65 +81,9 @@ function exportPanel(shared) {
   }));
 }
 
-function syncFolderField(id, label, value, locked, placeholder) {
-  const input = h('input', {
-    id, class: 'input mono', value: value || '', placeholder,
-    readOnly: locked, autocomplete: 'off', spellcheck: false,
-  });
-  return {
-    input,
-    node: h('div', { class: 'field' },
-      h('label', { htmlFor: id, class: 'row' }, label, locked && h('span', { class: 'tag' }, '环境变量')),
-      input),
-  };
-}
-
-function syncCard(sync, _projects, status) {
-  const syncLocked = sync.sync_dir_source === 'env';
-  const errorLocked = sync.error_dir_source === 'env';
-  const syncInput = syncFolderField('sync-dir-input', '同步目录', sync.sync_dir, syncLocked, '未配置');
-  const errorInput = syncFolderField('error-dir-input', '错误目录', sync.error_dir, errorLocked, '未配置');
-  const saveDirs = h('button', { class: 'btn', type: 'submit', disabled: syncLocked && errorLocked }, '保存目录');
-  const error = h('p', { class: 'error', role: 'alert', hidden: true });
-  const dirForm = h('form', { class: 'stack sync-paths' },
-    syncInput.node,
-    errorInput.node,
-    h('div', { class: 'row wrap' }, saveDirs));
-  dirForm.addEventListener('submit', async (event) => {
-    event.preventDefault();
-    saveDirs.disabled = true;
-    error.hidden = true;
-    try {
-      const body = {};
-      if (status?.data_id) body.expected_data_id = status.data_id;
-      if (!syncLocked) body.sync_dir = syncInput.input.value.trim();
-      if (!errorLocked) body.error_dir = errorInput.input.value.trim();
-      await api('/settings', { method: 'PUT', body });
-      const next = await api('/sync');
-      if (!syncLocked) syncInput.input.value = next.sync_dir || '';
-      if (!errorLocked) errorInput.input.value = next.error_dir || '';
-      toast('目录设置已保存');
-    } catch (problem) {
-      error.textContent = problem.message || '保存目录失败';
-      error.hidden = false;
-    } finally {
-      saveDirs.disabled = syncLocked && errorLocked;
-    }
-  });
-  return card('同步与错误目录', [
-    dirForm,
-    error,
-    h('p', { class: 'sub' }, '数据备份与恢复请使用右侧的 JSON 导出/导入功能。'),
-  ]);
-}
-
-export async function refreshView() {
-  return false;
-}
-
 function clearSummaryParts(withProjects, withExtras) {
   const scopeParts = [
-    '全部用例、运行和录制记录',
+    '全部用例、运行、压测和录制记录',
     withProjects && '全部项目、知识库和任务',
     withExtras && '凭据记录',
   ].filter(Boolean);
@@ -188,7 +131,6 @@ function clearPanel(status, { actions, setBusy }) {
       const body = {
         include_projects: withProjects,
         include_credentials: withExtras,
-        include_maintenance_locks: withExtras,
       };
       if (status?.data_id) body.expected_data_id = status.data_id;
       const receipt = await api('/data/clear', { method: 'POST', body });
@@ -206,7 +148,7 @@ function clearPanel(status, { actions, setBusy }) {
     }
   });
   return card('清空用例与缓存', [
-    h('p', { class: 'sub' }, '清除用例、运行和录制记录。保留设置，暂停关联任务。'),
+    h('p', { class: 'sub' }, '清除用例、运行、压测和录制记录。保留设置，暂停关联任务。'),
     h('label', { class: 'row', htmlFor: 'clear-include-projects' }, includeProjects, '同时删除全部项目、知识库和任务'),
     h('label', { class: 'row', htmlFor: 'clear-include-extras' }, includeExtras, '同时清除凭据记录'),
     error,
@@ -220,29 +162,16 @@ export async function render(view) {
   try { status = await api('/data/status'); }
   catch (error) { replace(view, h('div', { class: 'card' }, errorState(error, () => render(view)))); return; }
   if (typeof status?.root !== 'string' || !status.root) throw new Error('服务没有返回当前数据目录');
-  let sync;
-  let patchStatus = null;
-  let projects = [];
-  try { sync = await api('/sync'); } catch { sync = { files: [], conflicts: [], sync_dir: null, error_dir: null, last_scan: null }; }
-  try { patchStatus = await api('/system/patch-status'); } catch { patchStatus = null; }
-  try {
-    const all = await projectIndex();
-    projects = (all || []).filter((item) => !item.broken);
-  } catch { projects = []; }
   const reload = h('button', { class: 'btn', onClick: () => refresh() }, icon('reset'), '刷新目录状态');
   const actions = [reload];
   const setBusy = (busy) => { for (const action of actions) action.disabled = busy; };
   const shared = { actions, setBusy };
-  const caseSkill = typeof status.external_case_skill === 'string' ? status.external_case_skill : status.external_case_skill?.resolved;
   replace(view,
     h('div', { class: 'page-head' }, h('div', { class: 'grow' }, h('h1', {}, '数据管理')), reload),
     card('当前数据目录', [
       h('pre', { class: 'code', 'data-testid': 'current-data-root' }, status.root),
       h('div', { class: 'row wrap' }, h('button', { class: 'btn', onClick: () => copyText(status.root) }, icon('copy'), '复制当前目录'),
-        h('span', { class: 'sub' }, '数据集标识：'), h('code', { class: 'mono', 'data-testid': 'current-data-id' }, status.data_id || '尚未初始化'),
-        patchStatus?.current_version && h('span', { class: 'tag' }, 'v' + patchStatus.current_version)),
-      typeof caseSkill === 'string' && h('p', { class: 'sub' }, '用例设计表：' + caseSkill),
+        h('span', { class: 'sub' }, '数据集标识：'), h('code', { class: 'mono', 'data-testid': 'current-data-id' }, status.data_id || '尚未初始化')),
     ]),
-    h('div', { class: 'data-grid' }, syncCard(sync, projects, status),
-      h('div', { class: 'stack' }, exportPanel(shared), importPanel(status, shared), clearPanel(status, shared))));
+    h('div', { class: 'data-grid' }, exportPanel(shared), importPanel(status, shared), clearPanel(status, shared)));
 }

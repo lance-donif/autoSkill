@@ -156,6 +156,7 @@ priv struct ClearDataBody {
 
 @derive(std.Json)
 priv struct ImportMetaProbe {
+    expected_revision: Option<u64> = .None
     expected_data_id: str = ""
     source: str = ""
     target: str = ""
@@ -803,6 +804,7 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
         if !probe.confirm_replace && (state.revision != 0 || std.json.encode(state) != std.json.encode(empty_state())) {
             return rr_err(409, "Conflict", "import_requires_confirm_replace", state)
         }
+        if probe.expected_revision is .Some(v) && v != state.revision { return rr_err(409, "Conflict", "workspace_changed", state) }
         if probe.expected_data_id != data_id {
             return rr_err(409, "Conflict", "data_id_mismatch", state)
         }
@@ -1184,6 +1186,20 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
     rr_err(404, "Not Found", "not_found", state)
 }
 
+priv fn workbook_response(data_dir: str, pid: str) -> str needs { std.sys.Process, std.sys.Env } {
+    if !is_valid_id(pid) { return http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}") }
+    let cmd = report_command(data_dir, pid)
+    cmd.args.push("--stdout-xlsx")
+    let out = std.sys.Process.run_status(cmd) ?? return http_json_response(500, "Error", "{\"error\":\"report_spawn_failed\"}")
+    if out.status is .Code { code } && !out.timed_out {
+        if code == 3 { return http_json_response(404, "Not Found", "{\"error\":\"project_not_found\"}") }
+        if code == 0 && out.stdout.starts_with("UEsDB") {
+            return http_json_response(200, "OK", "{\"xlsx\":${std.json.encode(out.stdout)}}")
+        }
+    }
+    http_json_response(500, "Error", "{\"error\":\"report_export_failed\"}")
+}
+
 priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client } {
     let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port: port }
     let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 }) catch {
@@ -1272,6 +1288,15 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             } else {
                                 resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_run_payload\"}")
                             }
+                        }
+                    } else if req.method == "POST" && extract_project_subpath(req.path, "/report/xlsx") != "" {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else if token != "" && !verify_host_bearer(token, req.auth) {
+                            resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
+                        } else {
+                            let pid = extract_project_subpath(req.path, "/report/xlsx")
+                            resp_out = workbook_response(data_dir, pid)
                         }
                     } else if req.method == "POST" && req.path == "/api/load-tests" {
                         if !validate_request_boundary(req.host, req.origin) {

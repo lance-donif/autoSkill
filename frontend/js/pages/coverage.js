@@ -1,9 +1,19 @@
 // Coverage Matrix: 8 authentic coverage dimensions, structured evidence completeness table, independent status tags, and gaps.
 import { Component, h } from '../../vendor/preact-10.29.1.js';
-import { api, fmtNumber, fmtPercent, go, href, route, scope } from '../core.js';
+import { api, attempt, fmtNumber, fmtPercent, go, href, route, scope } from '../core.js';
 import { projectIndex } from '../shell.js';
 import { Glyph } from '../ui-components.js';
 import { readMetricDetail } from '../coverage-metrics.js';
+
+async function downloadCases(projectId) {
+  const {xlsx} = await api(`/projects/${encodeURIComponent(projectId)}/report/xlsx`, {method:'POST', body:{}});
+  const bytes = Uint8Array.from(atob(xlsx), ch => ch.charCodeAt(0));
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([bytes], {type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
+  link.download = '测试用例.xlsx';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
 
 const COVERAGE_METRICS = [
   { key: 'feature_design_coverage', aliases: ['feature_design_coverage'], label: '功能设计覆盖率', def: '已设计场景的功能点数 ÷ 范围内功能点总数。' },
@@ -279,7 +289,7 @@ export class View extends Component {
             onChange: (event) => go('coverage', { project: event.currentTarget.value }) },
           projects.map((item) => h('option', { key: item.id, value: item.id }, item.name))),
           h('a', { class: 'btn', href: href('inventory', { project: project.id }) }, h(Glyph, { name: 'table' }), '功能清单'),
-          h('a', { class: 'btn', download: '', href: `/api/projects/${encodeURIComponent(project.id)}/report` }, h(Glyph, { name: 'folder' }), '导出 Excel'))),
+          h('button', {class:'btn', onClick:event => attempt(() => downloadCases(project.id), event.currentTarget)}, h(Glyph, { name: 'folder' }), '导出 Excel'))),
       hasData ? [
         h(OutcomeBadges, { badges }),
         h('section', { class: 'kpis', style: 'grid-template-columns:repeat(auto-fit,minmax(210px,1fr));margin-top:16px', 'aria-label': '8 项覆盖率指标' },

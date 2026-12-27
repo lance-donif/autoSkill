@@ -12,12 +12,12 @@ const SHARED = [
   ['load-tests', '接口压测', 'runs'],
   ['project-materials', '知识库', 'folder'],
 ];
-const DATA = ['data', '数据与同步', 'folder'];
+const DATA = ['data', '数据管理', 'folder'];
 const DEV = [...SHARED, ['runs', '执行记录', 'runs'], DATA];
 const CENTER = [
   ...SHARED,
   ['runs', '执行记录', 'runs'],
-  ['data', '同步与数据', 'folder'],
+  DATA,
 ];
 const EXECUTION = [['runs', '功能回归记录']];
 const GROUPS = {};

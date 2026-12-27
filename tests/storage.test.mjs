@@ -40,3 +40,17 @@ test('invalid stored state cannot be overwritten by settings', async t=>{
     assert.equal(read(),bad);
   } finally {db.close()}
 });
+
+test('restore refuses stale confirmation and does not arm imported tasks', async t=>{
+  const {api}=await start(t);
+  await api('projects',{id:'p1',name:'demo',base_url:'http://localhost'});
+  await api('tasks',{title:'daily',project_id:'p1',rule:{kind:'daily',time:'10:00'}});
+  const {data_id,revision}=await api('data/status');
+  const body={...await api('data/export'),confirm_replace:true,expected_data_id:data_id,expected_revision:revision};
+  await api('settings',{theme:'light'},200,'PUT');
+  await api('data/import',body,409);
+  await api('data/import',{...body,expected_revision:(await api('data/status')).revision});
+  const [task]=(await api('tasks')).items;
+  assert.equal(task.enabled,false);
+  assert.equal(task.next_due,'');
+});

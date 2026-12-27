@@ -62,6 +62,7 @@ const BLOOD_ROUTES = [
   ['GET', '/api/secrets', '"/api/secrets"'],
   ['GET', '/api/settings', '"/api/settings"'],
   ['PUT', '/api/settings', '"/api/settings"'],
+  ['POST', '/api/projects/:id/report/xlsx', '"/report/xlsx"'],
   ['GET', '/api/data/status', '"/api/data/status"'],
   ['GET', '/api/data/export', '"/api/data/export"'],
   ['POST', '/api/data/import', '"/api/data/import"'],

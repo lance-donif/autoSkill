@@ -173,13 +173,9 @@ pub fn main() -> u8 {
                 let _ = write_json_line("{\"ok\":false,\"error\":\"usage: autoskill-blood report <project> [out_dir] [meta.json]\"}")
                 return 2
             }
-            let cmd = std.sys.command(node_bin())
-            cmd.args.push(bundle_path("skills/autoskill/scripts/export-report.mjs"))
-            cmd.args.push(default_dir.clone())
-            cmd.args.push(args[1].clone())
+            let cmd = report_command(default_dir, args[1])
             if args.len() >= 3 { cmd.args.push(args[2].clone()) }
             if args.len() == 4 { cmd.args.push(args[3].clone()) }
-            cmd.timeout_ns = 30_000_000_000
             let out = std.sys.Process.run_status(cmd) catch {
                 std.sys.IoError { .. } => {
                     let _ = write_json_line("{\"ok\":false,\"error\":\"report_spawn_failed\"}")
@@ -218,4 +214,13 @@ pub fn main() -> u8 {
         let _ = write_json_line("{\"error\":\"unknown_command\",\"command\":${std.json.encode(verb)}}")
         2
     }
+}
+
+priv fn report_command(data_dir: str, pid: str) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command(node_bin())
+    cmd.args.push(bundle_path("skills/autoskill/scripts/export-report.mjs"))
+    cmd.args.push(data_dir.clone())
+    cmd.args.push(pid.clone())
+    cmd.timeout_ns = 30_000_000_000
+    cmd
 }

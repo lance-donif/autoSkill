@@ -406,13 +406,13 @@ if (!dataDir || !projectId) {
 }
 
 const outDir = outDirArg || join(dataDir, 'reports', projectId);
-mkdirSync(outDir, { recursive: true });
+const streamXlsx = outDirArg === '--stdout-xlsx';
 
 const dbPath = join(dataDir, 'autoskill.db');
 const db = new DatabaseSync(dbPath, { readOnly: true });
 let state;
 try {
-  const row = db.prepare('SELECT value FROM autoskill_kv LIMIT 1').get();
+  const row = db.prepare("SELECT value FROM autoskill_kv WHERE key='state'").get();
   if (!row) throw new Error('empty_database');
   state = JSON.parse(String(row.value));
 } finally {
@@ -544,7 +544,13 @@ const xlsxPath = join(outDir, '测试用例.xlsx');
 const summaryPath = join(outDir, '测试简报.md');
 const bugPath = join(outDir, 'Bug清单.md');
 
-writeFileSync(xlsxPath, buildXlsx('测试用例', HEADERS, xlsxRows));
+const workbook = buildXlsx('测试用例', HEADERS, xlsxRows);
+if (streamXlsx) {
+  await new Promise((resolve, reject) => process.stdout.write(workbook.toString('base64'), err => err ? reject(err) : resolve()));
+  process.exit(0);
+}
+mkdirSync(outDir, {recursive:true});
+writeFileSync(xlsxPath, workbook);
 
 const summaryMd = `# ${project.name} 测试简报
 
