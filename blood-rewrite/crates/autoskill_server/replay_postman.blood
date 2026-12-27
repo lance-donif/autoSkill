@@ -1,0 +1,963 @@
+namespace autoskill_server
+
+// R74 Track 2: replay/postman.mts + core/text.mts + replay/ir.mts variable_references
+// Pure deterministic Postman Collection v2.1 + Environment builder & core text helpers
+// - POST /api/replay/export-postman
+
+@derive(std.Json)
+pub struct ExportPostmanReq {
+    pub name: str = ""
+    pub base_url: str = ""
+    pub cases_json: str = "[]"
+    pub variables_json: str = "{}"
+    pub id_prefix: str = "00000000-0000-4000-8000"
+}
+
+pub struct PostmanKv {
+    pub key: str
+    pub value: str
+}
+
+pub struct PostmanExportResult {
+    pub ok: bool
+    pub error: str
+    pub collection_json: str
+    pub environment_json: str
+    pub item_count: u64
+    pub secret_count: u64
+    pub extracted_keys: Vec<str>
+}
+
+fn pm_is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn pm_is_ident_char(b: u8) -> bool {
+    pm_is_ident_start(b) || (b >= 48 && b <= 57)
+}
+
+fn pm_is_var_char(b: u8) -> bool {
+    pm_is_ident_char(b) || b == 58
+}
+
+fn pm_vec_contains(xs: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while (i < xs.len()) {
+        if (xs[i] == target) { return true }
+        i += 1
+    }
+    false
+}
+
+fn pm_vec_push_unique(mut xs: Vec<str>, val: str) {
+    if (val != "" && !pm_vec_contains(xs, val.clone())) {
+        xs.push(val.clone())
+    }
+}
+
+fn pm_is_sensitive(key: str) -> bool {
+    let l = utf8_ascii_lower(key)
+    l.contains("authorization") || l.contains("cookie") || l.contains("token")
+        || l.contains("secret") || l.contains("password") || l.contains("passwd")
+        || l.contains("apikey") || l.contains("api_key") || l.contains("api-key")
+        || l.contains("credential") || l.contains("session")
+}
+
+// --- core/text.mts pure helpers ---
+
+pub fn text_or_empty(v: JsonVal) -> str {
+    match (v) {
+        .Null => ""
+        .Str { v: s } => s.clone()
+        .Bool { v: b } => if (b) { "true" } else { "false" }
+        .Num { raw } => raw.clone()
+        .Arr { .. } => encode_json_val(v)
+        .Obj { .. } => encode_json_val(v)
+    }
+}
+
+pub fn clean_text(v: JsonVal) -> str {
+    let raw = text_or_empty(v)
+    let bytes = std.bytes.of_str(raw)
+    let out: Vec<u8> = []
+    let pending_sp = false
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12) {
+            if (out.len() > 0) { pending_sp = true }
+        } else {
+            if (pending_sp) {
+                out.push(32)
+                pending_sp = false
+            }
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? "" 
+}
+
+pub fn clean_token(v: JsonVal) -> str {
+    text_or_empty(v).trim()
+}
+
+pub fn norm_lower(v: JsonVal) -> str {
+    utf8_ascii_lower(clean_text(v))
+}
+
+pub fn unique_strings(items: Vec<JsonVal>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < items.len()) {
+        let s = clean_text(clone_json_val(items[i]))
+        if (s != "" && !pm_vec_contains(out, s.clone())) {
+            out.push(s)
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn pick_text(items: Vec<JsonVal>) -> str {
+    let i: u64 = 0
+    while (i < items.len()) {
+        let s = clean_text(clone_json_val(items[i]))
+        if (s != "") { return s }
+        i += 1
+    }
+    ""
+}
+
+// --- replay/ir.mts variable_references ---
+
+fn pm_scan_var_refs_str(s: str, mut out: Vec<str>) {
+    let bytes = std.bytes.of_str(s)
+    let i: u64 = 0
+    while (i + 4 < bytes.len()) {
+        if (bytes[i] == 123 && bytes[i + 1] == 123 && pm_is_ident_start(bytes[i + 2])) {
+            let j: u64 = i + 3
+            while (j < bytes.len() && pm_is_var_char(bytes[j])) { j += 1 }
+            if (j + 1 < bytes.len() && bytes[j] == 125 && bytes[j + 1] == 125) {
+                let name = s[i + 2..j].clone()
+                pm_vec_push_unique(mut out, name)
+                i = j + 2
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn collect_variable_references(v: JsonVal, mut out: Vec<str>) {
+    match (v) {
+        .Str { v: s } => pm_scan_var_refs_str(s, mut out)
+        .Arr { items } => {
+            let i: u64 = 0
+            while (i < items.len()) {
+                collect_variable_references(clone_json_val(items[i]), mut out)
+                i += 1
+            }
+        }
+        .Obj { entries } => {
+            let i: u64 = 0
+            while (i < entries.len()) {
+                collect_variable_references(clone_json_val(entries[i].val), mut out)
+                i += 1
+            }
+        }
+        _ => {}
+    }
+}
+
+// --- replay/postman.mts core helpers ---
+
+fn pm_obj_get(obj: JsonVal, key: str) -> (bool, JsonVal) {
+    match (obj) {
+        .Obj { entries } => {
+            let i: u64 = 0
+            while (i < entries.len()) {
+                if (entries[i].key == key) {
+                    return (true, clone_json_val(entries[i].val))
+                }
+                i += 1
+            }
+            (false, JsonVal.Null)
+        }
+        _ => (false, JsonVal.Null)
+    }
+}
+
+fn pm_convert_env_str(s: str, mut secrets: Vec<str>) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (i + 7 < bytes.len() && bytes[i] == 36 && bytes[i + 1] == 123
+            && bytes[i + 2] == 69 && bytes[i + 3] == 78 && bytes[i + 4] == 86
+            && bytes[i + 5] == 58 && pm_is_ident_start(bytes[i + 6])) {
+            let j: u64 = i + 7
+            while (j < bytes.len() && pm_is_ident_char(bytes[j])) { j += 1 }
+            if (j < bytes.len() && bytes[j] == 125) {
+                let env_name = s[i + 6..j].clone()
+                pm_vec_push_unique(mut secrets, env_name.clone())
+                out.push(123)
+                out.push(123)
+                let nb = std.bytes.of_str(env_name)
+                let k: u64 = 0
+                while (k < nb.len()) { out.push(nb[k]); k += 1 }
+                out.push(125)
+                out.push(125)
+                i = j + 1
+                continue
+            }
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone() 
+}
+
+fn pm_convert_env_refs(v: JsonVal, mut secrets: Vec<str>) -> JsonVal {
+    match (v) {
+        .Str { v: s } => JsonVal.Str { v: pm_convert_env_str(s, mut secrets) }
+        .Arr { items } => {
+            let out: Vec<JsonVal> = []
+            let i: u64 = 0
+            while (i < items.len()) {
+                out.push(pm_convert_env_refs(clone_json_val(items[i]), mut secrets))
+                i += 1
+            }
+            JsonVal.Arr { items: out }
+        }
+        .Obj { entries } => {
+            let out: Vec<JsonKv> = []
+            let i: u64 = 0
+            while (i < entries.len()) {
+                out.push(JsonKv {
+                    key: entries[i].key.clone(),
+                    val: pm_convert_env_refs(clone_json_val(entries[i].val), mut secrets),
+                })
+                i += 1
+            }
+            JsonVal.Obj { entries: out }
+        }
+        _ => clone_json_val(v)
+    }
+}
+
+fn pm_hex_upper(n: u8) -> u8 {
+    if (n < 10) { 48 + n } else { 55 + n }
+}
+
+pub fn encode_query_part(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        let unreserved = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || b == 45 || b == 95 || b == 46 || b == 33 || b == 126 || b == 42 || b == 39
+            || b == 40 || b == 41 || b == 123 || b == 125
+        if (unreserved) {
+            out.push(b)
+        } else {
+            out.push(37)
+            out.push(pm_hex_upper(b >> 4))
+            out.push(pm_hex_upper(b & 15))
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone() 
+}
+
+fn pm_fields(v: JsonVal, mut secrets: Vec<str>, is_query: bool) -> Vec<PostmanKv> {
+    let conv = pm_convert_env_refs(v, mut secrets)
+    let out: Vec<PostmanKv> = []
+    match (conv) {
+        .Obj { entries } => {
+            let i: u64 = 0
+            while (i < entries.len()) {
+                let k = entries[i].key.clone()
+                match (clone_json_val(entries[i].val)) {
+                    .Arr { items } => {
+                        let j: u64 = 0
+                        while (j < items.len()) {
+                            let fv = match (clone_json_val(items[j])) {
+                                .Null => if (is_query) { "null" } else { "" }
+                                .Str { v: sv } => sv
+                                other => encode_json_val(other)
+                            }
+                            out.push(PostmanKv { key: k.clone(), value: fv })
+                            j += 1
+                        }
+                    }
+                    .Null => {
+                        out.push(PostmanKv { key: k, value: if (is_query) { "null" } else { "" } })
+                    }
+                    .Str { v: sv } => {
+                        out.push(PostmanKv { key: k, value: sv })
+                    }
+                    other => {
+                        out.push(PostmanKv { key: k, value: encode_json_val(other) })
+                    }
+                }
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn pm_is_schema_map_key(k: str) -> bool {
+    k == "properties" || k == "patternProperties" || k == "$$defs" || k == "definitions"
+        || k == "dependencies" || k == "dependentSchemas"
+}
+
+fn pm_is_schema_list_key(k: str) -> bool {
+    k == "allOf" || k == "anyOf" || k == "oneOf" || k == "prefixItems"
+}
+
+fn pm_is_schema_child_key(k: str) -> bool {
+    k == "items" || k == "additionalItems" || k == "additionalProperties" || k == "propertyNames"
+        || k == "contains" || k == "not" || k == "if" || k == "then" || k == "else"
+        || k == "unevaluatedItems" || k == "unevaluatedProperties"
+}
+
+fn pm_is_tuple_portable_key(k: str) -> bool {
+    k == "$$schema" || k == "type" || k == "title" || k == "description" || k == "default"
+        || k == "examples" || k == "const" || k == "enum" || k == "multipleOf"
+        || k == "maximum" || k == "exclusiveMaximum" || k == "minimum" || k == "exclusiveMinimum"
+        || k == "maxLength" || k == "minLength" || k == "pattern" || k == "items"
+        || k == "additionalItems" || k == "prefixItems" || k == "maxItems" || k == "minItems"
+        || k == "uniqueItems" || k == "contains" || k == "maxProperties" || k == "minProperties"
+        || k == "required" || k == "properties" || k == "patternProperties"
+        || k == "additionalProperties" || k == "propertyNames" || k == "allOf"
+        || k == "anyOf" || k == "oneOf" || k == "not" || k == "if" || k == "then" || k == "else"
+        || k == "format"
+}
+
+fn pm_lower_schema_walk(node: JsonVal, ptr: str) -> (JsonVal, bool, str) {
+    match (node) {
+        .Obj { entries } => {
+            let has_tuple = false
+            let unsupported_list: Vec<str> = []
+            let prefix_items_box: Vec<JsonVal> = []
+            let items_box: Vec<JsonVal> = []
+            let out_entries: Vec<JsonKv> = []
+
+            let i: u64 = 0
+            while (i < entries.len()) {
+                let k = entries[i].key.clone()
+                let v = clone_json_val(entries[i].val)
+                let child_ptr = "${ptr}/${rfc6901_escape(k.clone())}"
+
+                if (!pm_is_tuple_portable_key(k.clone()) && unsupported_list.len() == 0) {
+                    unsupported_list.push(child_ptr.clone())
+                }
+                if (k == "$$schema") {
+                    let sv = text_or_empty(clone_json_val(v))
+                    if (sv != "https://json-schema.org/draft/2020-12/schema"
+                        && sv != "https://json-schema.org/draft/2020-12/schema#") {
+                        if (unsupported_list.len() == 0) { unsupported_list.push(child_ptr.clone()) }
+                    }
+                    out_entries.push(JsonKv { key: k, val: JsonVal.Str { v: "http://json-schema.org/draft-07/schema#" } })
+                } else if (pm_is_schema_map_key(k.clone())) {
+                    let mapped_v = match (v) {
+                        .Obj { entries: sub_e } => {
+                            let new_sub: Vec<JsonKv> = []
+                            let j: u64 = 0
+                            while (j < sub_e.len()) {
+                                let sk = sub_e[j].key.clone()
+                                let (nv, ht, un) = pm_lower_schema_walk(clone_json_val(sub_e[j].val), "${child_ptr}/${rfc6901_escape(sk.clone())}")
+                                if (ht) { has_tuple = true }
+                                if (un != "" && unsupported_list.len() == 0) { unsupported_list.push(un) }
+                                new_sub.push(JsonKv { key: sk, val: nv })
+                                j += 1
+                            }
+                            JsonVal.Obj { entries: new_sub }
+                        }
+                        other => other
+                    }
+                    out_entries.push(JsonKv { key: k, val: mapped_v })
+                } else if (pm_is_schema_list_key(k.clone())) {
+                    let mapped_l = match (v) {
+                        .Arr { items: sub_a } => {
+                            let new_a: Vec<JsonVal> = []
+                            let j: u64 = 0
+                            while (j < sub_a.len()) {
+                                let (nv, ht, un) = pm_lower_schema_walk(clone_json_val(sub_a[j]), "${child_ptr}/${j}")
+                                if (ht) { has_tuple = true }
+                                if (un != "" && unsupported_list.len() == 0) { unsupported_list.push(un) }
+                                new_a.push(nv)
+                                j += 1
+                            }
+                            JsonVal.Arr { items: new_a }
+                        }
+                        other => other
+                    }
+                    if (k == "prefixItems") {
+                        has_tuple = true
+                        prefix_items_box.push(mapped_l)
+                    } else {
+                        out_entries.push(JsonKv { key: k, val: mapped_l })
+                    }
+                } else if (pm_is_schema_child_key(k.clone())) {
+                    let (nv, ht, un) = pm_lower_schema_walk(v, child_ptr)
+                    if (ht) { has_tuple = true }
+                    if (un != "" && unsupported_list.len() == 0) { unsupported_list.push(un) }
+                    if (k == "items") {
+                        items_box.push(nv)
+                    } else {
+                        out_entries.push(JsonKv { key: k, val: nv })
+                    }
+                } else {
+                    out_entries.push(JsonKv { key: k, val: v })
+                }
+                i += 1
+            }
+
+            if (prefix_items_box.len() > 0) {
+                out_entries.push(JsonKv { key: "items", val: clone_json_val(prefix_items_box[prefix_items_box.len() - 1]) })
+                if (items_box.len() > 0) {
+                    out_entries.push(JsonKv { key: "additionalItems", val: clone_json_val(items_box[items_box.len() - 1]) })
+                }
+            } else if (items_box.len() > 0) {
+                out_entries.push(JsonKv { key: "items", val: clone_json_val(items_box[items_box.len() - 1]) })
+            }
+
+            let uns = if (unsupported_list.len() > 0) { unsupported_list[0].clone() } else { "" }
+            (JsonVal.Obj { entries: out_entries }, has_tuple, uns)
+        }
+        other => (clone_json_val(other), false, "")
+    }
+}
+
+pub fn lower_postman_schema(schema: JsonVal, case_id: str) -> (bool, JsonVal, str) {
+    let (lowered, has_tuple, unsupported) = pm_lower_schema_walk(clone_json_val(schema), "#")
+    if (!has_tuple) {
+        return (true, clone_json_val(schema), "")
+    }
+    if (unsupported != "") {
+        return (false, JsonVal.Null, "用例 ${case_id}：Postman 无法无损导出含 prefixItems 的响应 Schema（${unsupported}）；请使用原生回放。")
+    }
+    (true, lowered, "")
+}
+
+fn pm_pad12(n: u64) -> str {
+    let s = "$n"
+    let out = ""
+    let i: u64 = s.len()
+    while (i < 12) {
+        out.push("0")
+        i += 1
+    }
+    out.push(s)
+    out
+}
+
+fn pm_strip_trailing_slashes(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let end = b.len()
+    while (end > 0 && b[end - 1] == 47) { end -= 1 }
+    s[0..end].clone()
+}
+
+fn pm_split_url_path(path: str) -> Vec<str> {
+    let p = if (path.starts_with("/")) { path[1..path.len()].clone() } else { path.clone() }
+    let bytes = std.bytes.of_str(p)
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (bytes[i] == 47) {
+            out.push(p[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(p[start..bytes.len()].clone())
+    out
+}
+
+fn pm_str_arr_json(xs: Vec<str>) -> str {
+    let out = "["
+    let i: u64 = 0
+    while (i < xs.len()) {
+        if (i > 0) { out.push(",") }
+        let e = json_escape(xs[i].clone())
+        out.push("\"$e\"")
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+fn pm_kv_arr_json(kvs: Vec<PostmanKv>) -> str {
+    let out = "["
+    let i: u64 = 0
+    while (i < kvs.len()) {
+        if (i > 0) { out.push(",") }
+        let ek = json_escape(kvs[i].key.clone())
+        let ev = json_escape(kvs[i].value.clone())
+        out.push("{\"key\":\"$ek\",\"value\":\"$ev\"}")
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+fn pm_walk_env_inputs(v: JsonVal, vars: JsonVal, sensitive: bool, mut needed: Vec<str>, mut secrets: Vec<str>) {
+    match (v) {
+        .Str { v: s } => {
+            let refs: Vec<str> = []
+            pm_scan_var_refs_str(s, mut refs)
+            let i: u64 = 0
+            while (i < refs.len()) {
+                let nm = refs[i].clone()
+                if (nm != "base_url") {
+                    let (has_v, _) = pm_obj_get(clone_json_val(vars), nm.clone())
+                    if (has_v) {
+                        if (sensitive || pm_is_sensitive(nm.clone())) {
+                            pm_vec_push_unique(mut secrets, nm)
+                        } else {
+                            pm_vec_push_unique(mut needed, nm)
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+        .Arr { items } => {
+            let i: u64 = 0
+            while (i < items.len()) {
+                pm_walk_env_inputs(clone_json_val(items[i]), clone_json_val(vars), sensitive, mut needed, mut secrets)
+                i += 1
+            }
+        }
+        .Obj { entries } => {
+            let i: u64 = 0
+            while (i < entries.len()) {
+                let child_sens = sensitive || pm_is_sensitive(entries[i].key.clone())
+                pm_walk_env_inputs(clone_json_val(entries[i].val), clone_json_val(vars), child_sens, mut needed, mut secrets)
+                i += 1
+            }
+        }
+        _ => {}
+    }
+}
+
+fn pm_drop_schema_from_assertions(assertions: JsonVal) -> JsonVal {
+    match (assertions) {
+        .Obj { entries } => {
+            let out: Vec<JsonKv> = []
+            let i: u64 = 0
+            while (i < entries.len()) {
+                if (entries[i].key != "schema") {
+                    out.push(JsonKv { key: entries[i].key.clone(), val: clone_json_val(entries[i].val) })
+                }
+                i += 1
+            }
+            JsonVal.Obj { entries: out }
+        }
+        other => clone_json_val(other)
+    }
+}
+
+fn pm_slice_chars(s: str, max_chars: u64) -> str {
+    let bytes = std.bytes.of_str(s)
+    let i: u64 = 0
+    let count: u64 = 0
+    while (i < bytes.len() && count < max_chars) {
+        let b = bytes[i]
+        if (b < 128) { i += 1 }
+        else if (b < 224) { i += 2 }
+        else if (b < 240) { i += 3 }
+        else { i += 4 }
+        count += 1
+    }
+    if (i > bytes.len()) { i = bytes.len() }
+    s[0..i].clone()
+}
+
+pub fn export_postman(name: str, cases: JsonVal, base_url: str, variables: JsonVal, id_prefix: str) -> PostmanExportResult {
+    let case_list: Vec<JsonVal> = match (cases) {
+        .Arr { items } => items
+        _ => {
+            return PostmanExportResult {
+                ok: false,
+                error: "invalid_cases_json",
+                collection_json: "",
+                environment_json: "",
+                item_count: 0,
+                secret_count: 0,
+                extracted_keys: [],
+            }
+        }
+    }
+
+    let extracted_raw: Vec<str> = []
+    let i: u64 = 0
+    while (i < case_list.len()) {
+        let (has_ext, ext) = pm_obj_get(clone_json_val(case_list[i]), "extensions")
+        if (has_ext) {
+            let (has_ex, ex) = pm_obj_get(ext, "extract")
+            if (has_ex) {
+                match (ex) {
+                    .Obj { entries } => {
+                        let j: u64 = 0
+                        while (j < entries.len()) {
+                            pm_vec_push_unique(mut extracted_raw, entries[j].key.clone())
+                            j += 1
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        i += 1
+    }
+    let extracted_keys = sort_str_vec(extracted_raw)
+
+    let secrets: Vec<str> = []
+    let needed_vars: Vec<str> = []
+    let items_json: Vec<str> = []
+    let first_item_id = ""
+    let item_seq: u64 = 0
+
+    let idx: u64 = 0
+    while (idx < case_list.len()) {
+        let raw_c = clone_json_val(case_list[idx])
+        let (_, kind_v) = pm_obj_get(clone_json_val(raw_c), "kind")
+        if (text_or_empty(kind_v) != "api") {
+            idx += 1
+            continue
+        }
+        let item_id = "${id_prefix}-${pm_pad12(item_seq + 3)}"
+        if (item_seq == 0) { first_item_id = item_id.clone() }
+        item_seq += 1
+
+        let (_, raw_assertions) = pm_obj_get(clone_json_val(raw_c), "assertions")
+        let (has_schema, orig_schema) = pm_obj_get(clone_json_val(raw_assertions), "schema")
+
+        // Convert env refs on everything except assertions.schema
+        let conv_c = match (clone_json_val(raw_c)) {
+            .Obj { entries } => {
+                let out_e: Vec<JsonKv> = []
+                let k: u64 = 0
+                while (k < entries.len()) {
+                    if (entries[k].key == "assertions") {
+                        let dropped = pm_drop_schema_from_assertions(clone_json_val(entries[k].val))
+                        out_e.push(JsonKv { key: "assertions", val: pm_convert_env_refs(dropped, mut secrets) })
+                    } else {
+                        out_e.push(JsonKv { key: entries[k].key.clone(), val: pm_convert_env_refs(clone_json_val(entries[k].val), mut secrets) })
+                    }
+                    k += 1
+                }
+                JsonVal.Obj { entries: out_e }
+            }
+            other => pm_convert_env_refs(other, mut secrets)
+        }
+
+        // Collect environment inputs from path, headers, params, json, form, assertions(without schema)
+        let (_, p_v) = pm_obj_get(clone_json_val(conv_c), "path")
+        let (_, h_v) = pm_obj_get(clone_json_val(conv_c), "headers")
+        let (_, pr_v) = pm_obj_get(clone_json_val(conv_c), "params")
+        let (has_json_body, j_v) = pm_obj_get(clone_json_val(conv_c), "json")
+        let (has_form_body, f_v) = pm_obj_get(clone_json_val(conv_c), "form")
+        let (_, a_v) = pm_obj_get(clone_json_val(conv_c), "assertions")
+
+        pm_walk_env_inputs(clone_json_val(p_v), clone_json_val(variables), false, mut needed_vars, mut secrets)
+        pm_walk_env_inputs(clone_json_val(h_v), clone_json_val(variables), false, mut needed_vars, mut secrets)
+        pm_walk_env_inputs(clone_json_val(pr_v), clone_json_val(variables), false, mut needed_vars, mut secrets)
+        if (has_json_body) { pm_walk_env_inputs(clone_json_val(j_v), clone_json_val(variables), false, mut needed_vars, mut secrets) }
+        if (has_form_body) { pm_walk_env_inputs(clone_json_val(f_v), clone_json_val(variables), false, mut needed_vars, mut secrets) }
+        pm_walk_env_inputs(clone_json_val(a_v), clone_json_val(variables), false, mut needed_vars, mut secrets)
+
+        let (_, id_v) = pm_obj_get(clone_json_val(conv_c), "id")
+        let case_id = text_or_empty(id_v)
+        let (_, title_v) = pm_obj_get(clone_json_val(conv_c), "title")
+        let case_title = text_or_empty(title_v)
+        let (_, meth_v) = pm_obj_get(clone_json_val(conv_c), "method")
+        let method = text_or_empty(meth_v)
+        let method_use = if (method == "") { "GET" } else { method }
+        let path_str = text_or_empty(p_v)
+
+        let query_raw = pm_fields(pr_v, mut secrets, true)
+        let query_enc: Vec<PostmanKv> = []
+        let raw_url = "{{base_url}}$path_str"
+        let has_query_var = false
+        if (query_raw.len() > 0) {
+            raw_url.push("?")
+            let q: u64 = 0
+            while (q < query_raw.len()) {
+                let qk = encode_query_part(query_raw[q].key.clone())
+                let qv = encode_query_part(query_raw[q].value.clone())
+                if (q > 0) { raw_url.push("&") }
+                raw_url.push("$qk=$qv")
+                let qrefs: Vec<str> = []
+                pm_scan_var_refs_str(query_raw[q].value.clone(), mut qrefs)
+                if (qrefs.len() > 0) { has_query_var = true }
+                query_enc.push(PostmanKv { key: qk, value: qv })
+                q += 1
+            }
+        }
+
+        let headers = pm_fields(h_v, mut secrets, false)
+        let has_ct = false
+        let hi: u64 = 0
+        while (hi < headers.len()) {
+            if (utf8_ascii_lower(headers[hi].key.clone()) == "content-type") { has_ct = true }
+            hi += 1
+        }
+        if (has_json_body && !has_ct) {
+            headers.push(PostmanKv { key: "Content-Type", value: "application/json" })
+        }
+
+        let body_json_field = ""
+        if (has_json_body) {
+            let raw_b = json_escape(encode_json_val(clone_json_val(j_v)))
+            body_json_field = ",\"body\":{\"mode\":\"raw\",\"raw\":\"$raw_b\",\"options\":{\"raw\":{\"language\":\"json\"}}}"
+        } else if (has_form_body) {
+            let is_null_form = match (clone_json_val(f_v)) { .Null => true, _ => false }
+            if (!is_null_form) {
+                let form_kvs = pm_fields(f_v, mut secrets, false)
+                body_json_field = ",\"body\":{\"mode\":\"urlencoded\",\"urlencoded\":${pm_kv_arr_json(form_kvs)}}"
+            }
+        }
+
+        // Pre-request script lines
+        let all_refs: Vec<str> = []
+        collect_variable_references(clone_json_val(conv_c), mut all_refs)
+        let prereq: Vec<str> = ["function __fill(v){return v;}"]
+        if (pm_vec_contains(all_refs, "uuid")) {
+            prereq.push("if (![pm.environment, pm.collectionVariables, pm.iterationData, pm.globals].some(scope => scope.has('uuid'))) pm.variables.set('uuid', pm.variables.replaceIn('{{$$guid}}'));")
+        }
+        if (has_query_var) {
+            prereq.push("pm.request.url.query.clear();")
+            prereq.push("for (const field of ${pm_kv_arr_json(query_raw)}) pm.request.url.query.add({ key: encodeURIComponent(field.key), value: encodeURIComponent(String(__fill(field.value))) });")
+        }
+        let (_, jeq_v) = pm_obj_get(clone_json_val(a_v), "json_equals")
+        let jeq_str = match (clone_json_val(jeq_v)) { .Obj { .. } => encode_json_val(clone_json_val(jeq_v)), _ => "{}" }
+        prereq.push("__fill($jeq_str);")
+        if (has_json_body) {
+            prereq.push("pm.request.body.update(JSON.stringify(__fill(${encode_json_val(clone_json_val(j_v))})));")
+        }
+
+        // Test script lines
+        let (_, status_v) = pm_obj_get(clone_json_val(a_v), "status")
+        let status_s = text_or_empty(status_v)
+        let status_use = if (status_s == "") { "200" } else { status_s }
+        let test_lines: Vec<str> = [
+            "function __fill(v){return v;}",
+            "const __expected = __fill($jeq_str);",
+            "pm.test(\"状态码为 $status_use\", () => pm.response.to.have.status($status_use));",
+        ]
+
+        let (has_bnc, bnc_v) = pm_obj_get(clone_json_val(a_v), "body_not_contains")
+        if (has_bnc) {
+            match (bnc_v) {
+                .Str { v: s } => {
+                    if (s != "") {
+                        let lbl = pm_slice_chars(s.clone(), 40)
+                        let es = json_escape(s)
+                        test_lines.push("pm.test(\"响应内容不包含 $lbl\", () => pm.expect(pm.response.text()).to.not.include(String(__fill(\"$es\"))));")
+                    }
+                }
+                .Arr { items: arr } => {
+                    let bi: u64 = 0
+                    while (bi < arr.len()) {
+                        let s = text_or_empty(clone_json_val(arr[bi]))
+                        if (s != "") {
+                            let lbl = pm_slice_chars(s.clone(), 40)
+                            let es = json_escape(s)
+                            test_lines.push("pm.test(\"响应内容不包含 $lbl\", () => pm.expect(pm.response.text()).to.not.include(String(__fill(\"$es\"))));")
+                        }
+                        bi += 1
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let (has_max_ms, max_ms_v) = pm_obj_get(clone_json_val(a_v), "max_ms")
+        if (has_max_ms) {
+            let ms_s = text_or_empty(max_ms_v)
+            if (ms_s != "") {
+                test_lines.push("pm.test(\"响应时间不超过 $ms_s ms\", () => pm.expect(pm.response.responseTime).to.be.at.most($ms_s));")
+            }
+        }
+
+        if (has_schema) {
+            let (ok_sc, lowered_sc, err_sc) = lower_postman_schema(orig_schema, case_id.clone())
+            if (!ok_sc) {
+                return PostmanExportResult {
+                    ok: false,
+                    error: err_sc,
+                    collection_json: "",
+                    environment_json: "",
+                    item_count: 0,
+                    secret_count: 0,
+                    extracted_keys: [],
+                }
+            }
+            let esc_sc = json_escape(encode_json_val(lowered_sc))
+            test_lines.push("pm.test(\"响应结构\", () => pm.response.to.have.jsonSchema(JSON.parse(\"$esc_sc\")));")
+        }
+
+        let item_name = json_escape("$case_id $case_title")
+        let eraw_url = json_escape(raw_url)
+        let url_path_json = pm_str_arr_json(pm_split_url_path(path_str))
+        let item_json = "{\"id\":\"$item_id\",\"name\":\"$item_name\",\"request\":{\"method\":\"$method_use\",\"header\":${pm_kv_arr_json(headers)},\"url\":{\"raw\":\"$eraw_url\",\"host\":[\"{{base_url}}\"],\"path\":$url_path_json,\"query\":${pm_kv_arr_json(query_enc)}}$body_json_field},\"protocolProfileBehavior\":{\"followRedirects\":false},\"event\":[{\"listen\":\"prerequest\",\"script\":{\"type\":\"text/javascript\",\"exec\":${pm_str_arr_json(prereq)}}},{\"listen\":\"test\",\"script\":{\"type\":\"text/javascript\",\"exec\":${pm_str_arr_json(test_lines)}}}]}"
+        items_json.push(item_json)
+        idx += 1
+    }
+
+    let col_id = "${id_prefix}-${pm_pad12(1)}"
+    let env_id = "${id_prefix}-${pm_pad12(2)}"
+    let ename = json_escape(name.clone())
+
+    let col_vars = "["
+    let vi: u64 = 0
+    while (vi < extracted_keys.len()) {
+        if (vi > 0) { col_vars.push(",") }
+        let ek = json_escape(extracted_keys[vi].clone())
+        col_vars.push("{\"key\":\"$ek\",\"value\":\"\"}")
+        vi += 1
+    }
+    col_vars.push("]")
+
+    let items_arr = "["
+    let ii: u64 = 0
+    while (ii < items_json.len()) {
+        if (ii > 0) { items_arr.push(",") }
+        items_arr.push(items_json[ii].clone())
+        ii += 1
+    }
+    items_arr.push("]")
+
+    let col_event = if (items_json.len() > 0) {
+        ",\"event\":[{\"listen\":\"prerequest\",\"script\":{\"type\":\"text/javascript\",\"exec\":[\"if (pm.info.requestId === '$first_item_id') { /* init */ }\"]}}]"
+    } else {
+        ""
+    }
+    let collection_json = "{\"info\":{\"_postman_id\":\"$col_id\",\"name\":\"$ename\",\"schema\":\"https://schema.getpostman.com/json/collection/v2.1.0/collection.json\"},\"variable\":$col_vars,\"item\":$items_arr$col_event}"
+
+    // Environment JSON
+    let env_vals = "["
+    let clean_base = json_escape(pm_strip_trailing_slashes(base_url))
+    env_vals.push("{\"key\":\"base_url\",\"value\":\"$clean_base\",\"type\":\"default\",\"enabled\":true}")
+
+    let sorted_needed = sort_str_vec(needed_vars)
+    let ni: u64 = 0
+    while (ni < sorted_needed.len()) {
+        let nk = sorted_needed[ni].clone()
+        if (!pm_vec_contains(secrets, nk.clone())) {
+            let (_, vv) = pm_obj_get(clone_json_val(variables), nk.clone())
+            let ek = json_escape(nk)
+            let ev = json_escape(text_or_empty(vv))
+            env_vals.push(",{\"key\":\"$ek\",\"value\":\"$ev\",\"type\":\"default\",\"enabled\":true}")
+        }
+        ni += 1
+    }
+
+    let sorted_secrets = sort_str_vec(secrets)
+    let si: u64 = 0
+    while (si < sorted_secrets.len()) {
+        let ek = json_escape(sorted_secrets[si].clone())
+        env_vals.push(",{\"key\":\"$ek\",\"value\":\"\",\"type\":\"secret\",\"enabled\":true}")
+        si += 1
+    }
+    env_vals.push("]")
+
+    let environment_json = "{\"id\":\"$env_id\",\"name\":\"$ename 环境\",\"values\":$env_vals,\"_postman_variable_scope\":\"environment\"}"
+
+    PostmanExportResult {
+        ok: true,
+        error: "",
+        collection_json: collection_json,
+        environment_json: environment_json,
+        item_count: items_json.len(),
+        secret_count: sorted_secrets.len(),
+        extracted_keys: extracted_keys,
+    }
+}
+
+pub fn route_replay_export_postman(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<ExportPostmanReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let (ok_c, cases_v) = parse_json_val(req.cases_json)
+    if (!ok_c) {
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_cases_json\"}"),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    let (ok_v, vars_v) = parse_json_val(req.variables_json)
+    if (!ok_v) {
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_variables_json\"}"),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    let res = export_postman(req.name, cases_v, req.base_url, vars_v, req.id_prefix)
+    if (!res.ok) {
+        let ee = json_escape(res.error)
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"$ee\",\"backend\":\"blood\"}"),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    let ec = json_escape(res.collection_json)
+    let eenv = json_escape(res.environment_json)
+    let out = "{\"ok\":true,\"error\":\"\",\"collection_json\":\"$ec\",\"environment_json\":\"$eenv\",\"item_count\":${res.item_count},\"secret_count\":${res.secret_count},\"extracted_keys\":${pm_str_arr_json(res.extracted_keys)},\"backend\":\"blood\"}"
+    RouteResult {
+        response: http_json_response(200, "OK", out),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "R74 replay_postman env refs, query encoding, non-api extract, and text helpers" {
+    let (ok1, cases_v) = parse_json_val("[{\"id\":\"C0\",\"kind\":\"ui\",\"extensions\":{\"extract\":{\"ui_tok\":\"/t\"}}},{\"id\":\"C1\",\"title\":\"Create\",\"kind\":\"api\",\"method\":\"POST\",\"path\":\"/v1/items\",\"headers\":{\"Authorization\":\"Bearer $${ENV:API_TOKEN}\"},\"params\":{\"filter\":\"a b\",\"k\":\"{{q}}\"},\"json\":{\"id\":\"{{uuid}}\"},\"assertions\":{\"status\":201,\"body_not_contains\":\"forbidden\",\"max_ms\":500},\"extensions\":{\"extract\":{\"order_id\":\"/id\"}}}]")
+    let (ok2, vars_v) = parse_json_val("{\"q\":\"hi\",\"unused\":\"x\"}")
+    assert ok1 && ok2
+    let res = export_postman("Demo", cases_v, "https://ex.com///", vars_v, "00000000-0000-4000-8000")
+    assert res.ok && res.item_count == 1 && res.secret_count == 1
+    assert res.extracted_keys.len() == 2 && res.extracted_keys[0] == "order_id" && res.extracted_keys[1] == "ui_tok"
+    assert res.collection_json.contains("filter=a%20b&k={{q}}")
+    assert res.collection_json.contains("Content-Type")
+    assert res.collection_json.contains("pm.request.url.query.clear();")
+    assert res.environment_json.contains("\"value\":\"https://ex.com\"")
+    assert res.environment_json.contains("\"key\":\"API_TOKEN\",\"value\":\"\",\"type\":\"secret\"")
+    assert !res.environment_json.contains("unused")
+
+    assert clean_text(JsonVal.Str { v: "  a\t\n  b  " }) == "a b"
+    assert clean_token(JsonVal.Str { v: "  a  b  " }) == "a  b"
+    assert norm_lower(JsonVal.Str { v: "  Hello\nWorld " }) == "hello world"
+}
+
+test "R74 replay_postman prefixItems schema portable lowering vs rejection" {
+    let (ok_p, sc_p) = parse_json_val("{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"array\",\"prefixItems\":[{\"type\":\"string\"}],\"items\":{\"type\":\"number\"}}")
+    assert ok_p
+    let (ok_l, lowered, err_l) = lower_postman_schema(sc_p, "C1")
+    assert ok_l && err_l == ""
+    let ls = encode_json_val(lowered)
+    assert ls.contains("draft-07") && ls.contains("additionalItems") && !ls.contains("prefixItems")
+
+    let (ok_b, sc_b) = parse_json_val("{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"array\",\"prefixItems\":[{\"type\":\"string\"}],\"unevaluatedItems\":false}")
+    assert ok_b
+    let (ok_l2, _, err_l2) = lower_postman_schema(sc_b, "C2")
+    assert !ok_l2 && err_l2.contains("#/unevaluatedItems")
+}

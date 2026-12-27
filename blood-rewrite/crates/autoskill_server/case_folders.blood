@@ -139,6 +139,19 @@ pub fn validate_and_select_folders(req: FolderTreeReq) -> FolderTreeResult {
     }
 }
 
+pub fn cli_folders_validate_json(body: str) -> (u64, str) {
+    let parsed = std.json.decode<FolderTreeReq>(body) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"error\":\"invalid_json\"}")
+        }
+    }
+    let res = validate_and_select_folders(parsed)
+    let ef = json_escape(res.folder_id)
+    let en = json_escape(res.folder_name)
+    let out = "{\"ok\":${res.ok},\"error\":\"${res.error_code}\",\"node_count\":${res.node_count},\"folder_id\":\"$ef\",\"folder_name\":\"$en\",\"case_ids\":${encode_str_arr_json(res.case_ids)},\"backend\":\"blood\"}"
+    if (res.ok) { (0, out) } else { (1, out) }
+}
+
 pub fn route_cases_folders_validate(state: PersistedState, body: str) -> RouteResult {
     let parsed = std.json.decode<FolderTreeReq>(body) catch {
         std.json.Bad { .. } => {

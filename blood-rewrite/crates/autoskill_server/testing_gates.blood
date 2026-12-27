@@ -328,6 +328,17 @@ pub fn evaluate_execution_policy(req: ExecPolicyReq) -> ExecPolicyResult {
     ExecPolicyResult { allowed: true, mode: "execute", code: "ALLOWED" }
 }
 
+pub fn cli_effective_gate_json(body: str) -> (u64, str) {
+    let parsed = std.json.decode<EffectiveGateReq>(body) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"error\":\"invalid_json\"}")
+        }
+    }
+    let res = evaluate_effective_test_gate(parsed)
+    let out = "{\"ok\":${res.ok},\"code\":\"${res.code}\",\"backend\":\"blood\"}"
+    if (res.ok) { (0, out) } else { (1, out) }
+}
+
 pub fn route_testing_effective_gate(state: PersistedState, body: str) -> RouteResult {
     let parsed = std.json.decode<EffectiveGateReq>(body) catch {
         std.json.Bad { .. } => {

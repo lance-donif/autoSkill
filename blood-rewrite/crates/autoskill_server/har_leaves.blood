@@ -124,6 +124,43 @@ pub fn extract_har_leaves_json(raw_json: str, base_ptr: str, start_depth: u64) -
     (true, out)
 }
 
+pub fn cli_har_leaves_json(body: str) -> (u64, str) {
+    let (ok, root) = parse_json_val(body)
+    if (!ok) {
+        return (2, "{\"error\":\"invalid_json\"}")
+    }
+    let target = match (root) {
+        .Obj { entries } => {
+            let found_val = JsonVal.Null
+            let has_val = false
+            let i: u64 = 0
+            while (i < entries.len()) {
+                if (entries[i].key == "value") {
+                    found_val = clone_json_val(entries[i].val)
+                    has_val = true
+                    break
+                }
+                i += 1
+            }
+            if (has_val) { found_val } else { JsonVal.Obj { entries: entries } }
+        }
+        other => other
+    }
+    let leaves: Vec<HarLeaf> = []
+    collect_har_leaves(target, "", 0, mut leaves)
+    let arr = "["
+    let j: u64 = 0
+    while (j < leaves.len()) {
+        if (j > 0) { arr.push(",") }
+        let ep = json_escape(leaves[j].ptr.clone())
+        let ek = json_escape(leaves[j].key.clone())
+        arr.push("{\"ptr\":\"$ep\",\"key\":\"$ek\",\"value\":${leaves[j].val_json}}")
+        j += 1
+    }
+    arr.push("]")
+    (0, "{\"ok\":true,\"count\":${leaves.len()},\"leaves\":$arr,\"backend\":\"blood\"}")
+}
+
 pub fn route_har_leaves(state: PersistedState, body: str) -> RouteResult {
     let (ok, root) = parse_json_val(body)
     if (!ok) {

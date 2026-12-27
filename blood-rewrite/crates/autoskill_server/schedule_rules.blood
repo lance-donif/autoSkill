@@ -1,0 +1,424 @@
+namespace autoskill_server
+
+// R74 Track 5: root schedule-rules.mts pure deterministic schedule evaluator
+// Pure integer Gregorian calendar & fixed-offset epoch math (100% Windows-safe, zero tzdata/IO)
+// - POST /api/schedule/evaluate
+
+@derive(std.Json)
+pub struct ScheduleRuleInput {
+    pub kind: str = ""
+    pub timezone: str = ""
+    pub offset_minutes: i64 = 0
+    pub has_offset_minutes: bool = false
+    pub time: str = ""
+    pub days: Vec<i64> = []
+    pub minutes: i64 = 0
+    pub at: str = ""
+}
+
+@derive(std.Json)
+pub struct ScheduleEvalReq {
+    pub rule: ScheduleRuleInput = ScheduleRuleInput {}
+    pub now_ms: i64 = 0
+    pub previous_ms: i64 = 0
+    pub has_previous: bool = false
+}
+
+pub struct ScheduleEvalResult {
+    pub ok: bool
+    pub error: str
+    pub next_due_ms: i64
+    pub next_due_iso: str
+    pub description: str
+}
+
+fn sc_floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if (r < 0) { q - 1 } else { q }
+}
+
+fn sc_rem_euclid(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if (r < 0) { r + b } else { r }
+}
+
+fn sc_days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y = if (m <= 2) { y_in - 1 } else { y_in }
+    let era = sc_floor_div(y, 400)
+    let yoe = y - era * 400
+    let mp = if (m > 2) { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+fn sc_civil_from_days(z_in: i64) -> (i64, i64, i64) {
+    let z = z_in + 719468
+    let era = sc_floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if (mp < 10) { mp + 3 } else { mp - 9 }
+    let y_out = if (m <= 2) { y + 1 } else { y }
+    (y_out, m, d)
+}
+
+fn sc_weekday_mon0(days_since_epoch: i64) -> i64 {
+    sc_rem_euclid(days_since_epoch + 3, 7)
+}
+
+fn sc_pad2(n: i64) -> str {
+    if (n < 10) { "0$n" } else { "$n" }
+}
+
+fn sc_pad3(n: i64) -> str {
+    if (n < 10) { "00$n" } else if (n < 100) { "0$n" } else { "$n" }
+}
+
+fn sc_pad4(n: i64) -> str {
+    if (n < 10) { "000$n" } else if (n < 100) { "00$n" } else if (n < 1000) { "0$n" } else { "$n" }
+}
+
+pub fn stamp_ms(ms: i64) -> str {
+    let day_ms: i64 = 86400000
+    let days = sc_floor_div(ms, day_ms)
+    let rem = sc_rem_euclid(ms, day_ms)
+    let (y, m, d) = sc_civil_from_days(days)
+    let hh = rem / 3600000
+    let mm = (rem % 3600000) / 60000
+    let ss = (rem % 60000) / 1000
+    let frac = rem % 1000
+    "${sc_pad4(y)}-${sc_pad2(m)}-${sc_pad2(d)}T${sc_pad2(hh)}:${sc_pad2(mm)}:${sc_pad2(ss)}.${sc_pad3(frac)}+00:00"
+}
+
+fn sc_parse_digits(bytes: Vec<u8>, start: u64, len: u64) -> Option<i64> {
+    if (start + len > bytes.len()) { return .None }
+    let v: i64 = 0
+    let i: u64 = 0
+    while (i < len) {
+        let b = bytes[start + i]
+        if (b < 48 || b > 57) { return .None }
+        v = v * 10 + (b - 48).to_i64()
+        i += 1
+    }
+    .Some(v)
+}
+
+pub fn parse_clock_hhmm(raw: str) -> Option<(i64, i64)> {
+    let b = std.bytes.of_str(raw.trim())
+    if (b.len() != 5 || b[2] != 58) { return .None }
+    let hh = sc_parse_digits(b, 0, 2) ?? -1
+    let mm = sc_parse_digits(b, 3, 2) ?? -1
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59) { return .None }
+    .Some((hh, mm))
+}
+
+pub fn parse_tz_offset_minutes(tz: str, explicit: i64, has_explicit: bool) -> Option<i64> {
+    if (has_explicit) {
+        if (explicit >= -1439 && explicit <= 1439) { return .Some(explicit) }
+        return .None
+    }
+    let t = tz.trim()
+    if (t == "" || t == "Asia/Shanghai" || t == "Asia/Chongqing" || t == "CST+8") {
+        return .Some(480)
+    }
+    if (t == "UTC" || t == "Z" || t == "GMT" || t == "Etc/UTC") {
+        return .Some(0)
+    }
+    let b = std.bytes.of_str(t)
+    if (b.len() == 6 && (b[0] == 43 || b[0] == 45) && b[3] == 58) {
+        let sign: i64 = if (b[0] == 45) { -1 } else { 1 }
+        let hh = sc_parse_digits(b, 1, 2) ?? -1
+        let mm = sc_parse_digits(b, 4, 2) ?? -1
+        if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+            return .Some(sign * (hh * 60 + mm))
+        }
+    }
+    if (b.len() == 5 && (b[0] == 43 || b[0] == 45)) {
+        let sign: i64 = if (b[0] == 45) { -1 } else { 1 }
+        let hh = sc_parse_digits(b, 1, 2) ?? -1
+        let mm = sc_parse_digits(b, 3, 2) ?? -1
+        if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+            return .Some(sign * (hh * 60 + mm))
+        }
+    }
+    .None
+}
+
+pub fn parse_iso_instant_ms(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    let b = std.bytes.of_str(s)
+    if (b.len() < 14) { return .None }
+    let y = sc_parse_digits(b, 0, 4) ?? -1
+    if (y < 1) { return .None }
+    let pos: u64 = 4
+    if (pos < b.len() && b[pos] == 45) { pos += 1 }
+    let m = sc_parse_digits(b, pos, 2) ?? -1
+    pos += 2
+    if (pos < b.len() && b[pos] == 45) { pos += 1 }
+    let d = sc_parse_digits(b, pos, 2) ?? -1
+    pos += 2
+    if (m < 1 || m > 12 || d < 1 || d > 31) { return .None }
+    let days = sc_days_from_civil(y, m, d)
+    let (ry, rm, rd) = sc_civil_from_days(days)
+    if (ry != y || rm != m || rd != d) { return .None }
+
+    if (pos >= b.len() || (b[pos] != 84 && b[pos] != 116 && b[pos] != 32)) { return .None }
+    pos += 1
+    let hh = sc_parse_digits(b, pos, 2) ?? -1
+    if (hh < 0 || hh > 23) { return .None }
+    pos += 2
+
+    let mm: i64 = 0
+    let ss: i64 = 0
+    let ms: i64 = 0
+    if (pos < b.len() && b[pos] == 58) {
+        pos += 1
+        mm = sc_parse_digits(b, pos, 2) ?? -1
+        if (mm < 0 || mm > 59) { return .None }
+        pos += 2
+        if (pos < b.len() && b[pos] == 58) {
+            pos += 1
+            ss = sc_parse_digits(b, pos, 2) ?? -1
+            if (ss < 0 || ss > 59) { return .None }
+            pos += 2
+        }
+    }
+    if (pos < b.len() && (b[pos] == 46 || b[pos] == 44)) {
+        pos += 1
+        let f_start = pos
+        while (pos < b.len() && b[pos] >= 48 && b[pos] <= 57) { pos += 1 }
+        if (pos == f_start) { return .None }
+        let d0: i64 = (b[f_start] - 48).to_i64()
+        let d1: i64 = if (f_start + 1 < pos) { (b[f_start + 1] - 48).to_i64() } else { 0 }
+        let d2: i64 = if (f_start + 2 < pos) { (b[f_start + 2] - 48).to_i64() } else { 0 }
+        ms = d0 * 100 + d1 * 10 + d2
+    }
+    if (pos >= b.len()) { return .None }
+
+    let tz_off_min: i64 = 0
+    if (b[pos] == 90 || b[pos] == 122) {
+        if (pos + 1 != b.len()) { return .None }
+        tz_off_min = 0
+    } else if (b[pos] == 43 || b[pos] == 45) {
+        let sign: i64 = if (b[pos] == 45) { -1 } else { 1 }
+        pos += 1
+        let oh = sc_parse_digits(b, pos, 2) ?? -1
+        if (oh < 0 || oh > 23) { return .None }
+        pos += 2
+        if (pos < b.len() && b[pos] == 58) { pos += 1 }
+        let om = sc_parse_digits(b, pos, 2) ?? -1
+        if (om < 0 || om > 59 || pos + 2 != b.len()) { return .None }
+        tz_off_min = sign * (oh * 60 + om)
+    } else {
+        return .None
+    }
+
+    let utc_ms = days * 86400000 + hh * 3600000 + mm * 60000 + ss * 1000 + ms - tz_off_min * 60000
+    .Some(utc_ms)
+}
+
+fn sc_weekday_label(d: i64) -> str {
+    if (d == 0) { "周一" }
+    else if (d == 1) { "周二" }
+    else if (d == 2) { "周三" }
+    else if (d == 3) { "周四" }
+    else if (d == 4) { "周五" }
+    else if (d == 5) { "周六" }
+    else { "周日" }
+}
+
+pub fn describe_rule(rule: ScheduleRuleInput) -> str {
+    if (rule.kind == "interval") {
+        return "每 ${rule.minutes} 分钟"
+    }
+    if (rule.kind == "daily") {
+        return "每天 ${rule.time}"
+    }
+    if (rule.kind != "weekly") {
+        return "仅一次"
+    }
+    let ds: Vec<i64> = []
+    let i: u64 = 0
+    while (i < rule.days.len()) { ds.push(rule.days[i]); i += 1 }
+    // Insertion sort ascending
+    let a: u64 = 1
+    while (a < ds.len()) {
+        let v = ds[a]
+        let b = a
+        while (b > 0 && v < ds[b - 1]) {
+            ds[b] = ds[b - 1]
+            b -= 1
+        }
+        ds[b] = v
+        a += 1
+    }
+    if (ds.len() == 5 && ds[0] == 0 && ds[1] == 1 && ds[2] == 2 && ds[3] == 3 && ds[4] == 4) {
+        return "每周工作日 ${rule.time}"
+    }
+    let joined = ""
+    let j: u64 = 0
+    while (j < ds.len()) {
+        if (j > 0) { joined.push("、") }
+        joined.push(sc_weekday_label(ds[j]))
+        j += 1
+    }
+    "每周 $joined ${rule.time}"
+}
+
+pub fn evaluate_schedule_rule(req: ScheduleEvalReq) -> ScheduleEvalResult {
+    let rule = req.rule
+    let desc = describe_rule(rule)
+    if (rule.kind == "interval") {
+        if (rule.minutes < 1) {
+            return ScheduleEvalResult { ok: false, error: "间隔需要是正整数分钟", next_due_ms: 0, next_due_iso: "", description: desc }
+        }
+        let step: i64 = rule.minutes * 60000
+        let anchor: i64 = if (req.has_previous) { req.previous_ms } else { req.now_ms }
+        let raw_jumps = sc_floor_div(req.now_ms - anchor, step) + 1
+        let jumps = if (raw_jumps < 1) { 1 } else { raw_jumps }
+        let next = anchor + jumps * step
+        return ScheduleEvalResult { ok: true, error: "", next_due_ms: next, next_due_iso: stamp_ms(next), description: desc }
+    }
+    if (rule.kind == "at") {
+        let inst = match (parse_iso_instant_ms(rule.at)) {
+            .Some(v) => v
+            .None => return ScheduleEvalResult { ok: false, error: "执行时间格式不正确", next_due_ms: 0, next_due_iso: "", description: desc }
+        }
+        if (inst <= req.now_ms) {
+            return ScheduleEvalResult { ok: false, error: "一次性任务需要一个将来的时间", next_due_ms: 0, next_due_iso: "", description: desc }
+        }
+        return ScheduleEvalResult { ok: true, error: "", next_due_ms: inst, next_due_iso: stamp_ms(inst), description: desc }
+    }
+    if (rule.kind == "daily" || rule.kind == "weekly") {
+        let off_min = match (parse_tz_offset_minutes(rule.timezone, rule.offset_minutes, rule.has_offset_minutes)) {
+            .Some(v) => v
+            .None => return ScheduleEvalResult { ok: false, error: "时区不正确", next_due_ms: 0, next_due_iso: "", description: desc }
+        }
+        let (hh, mm) = match (parse_clock_hhmm(rule.time)) {
+            .Some(hm) => hm
+            .None => return ScheduleEvalResult { ok: false, error: "时间需要写成 HH:mm", next_due_ms: 0, next_due_iso: "", description: desc }
+        }
+        let allowed_days: Vec<i64> = if (rule.kind == "weekly") {
+            if (rule.days.len() == 0) {
+                return ScheduleEvalResult { ok: false, error: "每周任务至少选择一天", next_due_ms: 0, next_due_iso: "", description: desc }
+            }
+            let di: u64 = 0
+            while (di < rule.days.len()) {
+                if (rule.days[di] < 0 || rule.days[di] > 6) {
+                    return ScheduleEvalResult { ok: false, error: "每周任务至少选择一天", next_due_ms: 0, next_due_iso: "", description: desc }
+                }
+                di += 1
+            }
+            rule.days
+        } else {
+            [0, 1, 2, 3, 4, 5, 6]
+        }
+
+        let day_ms: i64 = 86400000
+        let local_now = req.now_ms + off_min * 60000
+        let today_day = sc_floor_div(local_now, day_ms)
+        let step_d: i64 = 0
+        while (step_d < 14) {
+            let cur_day = today_day + step_d
+            let wd = sc_weekday_mon0(cur_day)
+            let ok_wd = false
+            let wi: u64 = 0
+            while (wi < allowed_days.len()) {
+                if (allowed_days[wi] == wd) { ok_wd = true; break }
+                wi += 1
+            }
+            if (ok_wd) {
+                let cand_utc = cur_day * day_ms + (hh * 60 + mm) * 60000 - off_min * 60000
+                if (cand_utc > req.now_ms) {
+                    return ScheduleEvalResult { ok: true, error: "", next_due_ms: cand_utc, next_due_iso: stamp_ms(cand_utc), description: desc }
+                }
+            }
+            step_d += 1
+        }
+        return ScheduleEvalResult { ok: false, error: "无法计算下一次执行时间", next_due_ms: 0, next_due_iso: "", description: desc }
+    }
+    ScheduleEvalResult { ok: false, error: "不支持的执行规则", next_due_ms: 0, next_due_iso: "", description: desc }
+}
+
+pub fn cli_schedule_evaluate_json(body: str) -> (u64, str) {
+    let req = std.json.decode<ScheduleEvalReq>(body) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"error\":\"invalid_schedule_json\"}")
+        }
+    }
+    let res = evaluate_schedule_rule(req)
+    if (res.ok) {
+        let ei = json_escape(res.next_due_iso)
+        let ed = json_escape(res.description)
+        return (0, "{\"ok\":true,\"next_due_ms\":${res.next_due_ms},\"next_due_iso\":\"$ei\",\"description\":\"$ed\",\"backend\":\"blood\"}")
+    }
+    let ee = json_escape(res.error)
+    (1, "{\"ok\":false,\"error\":\"$ee\",\"backend\":\"blood\"}")
+}
+
+pub fn route_schedule_evaluate(state: PersistedState, body: str) -> RouteResult {
+    let (code, payload) = cli_schedule_evaluate_json(body)
+    let (http_code, status) = if (code == 2) {
+        (400u64, "Bad Request")
+    } else if (code == 1) {
+        (422u64, "Unprocessable Entity")
+    } else {
+        (200u64, "OK")
+    }
+    RouteResult {
+        response: http_json_response(http_code, status, payload),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "R74 schedule_rules interval, at, daily, weekly, and validation errors" {
+    // 1. Interval catch-up
+    let r1 = evaluate_schedule_rule(ScheduleEvalReq {
+        rule: ScheduleRuleInput { kind: "interval", minutes: 5 },
+        now_ms: 1700000000000,
+        previous_ms: 1699999000000,
+        has_previous: true,
+    })
+    assert r1.ok && r1.next_due_ms == 1700000200000 && r1.description == "每 5 分钟"
+
+    // 2. At with +08:00 offset & invalid calendar day
+    let base_ms = parse_iso_instant_ms("2026-12-27T02:20:00Z") ?? 0
+    let r2 = evaluate_schedule_rule(ScheduleEvalReq {
+        rule: ScheduleRuleInput { kind: "at", at: "2026-12-27T10:30:00.5+08:00" },
+        now_ms: base_ms,
+    })
+    assert r2.ok && r2.next_due_iso == "2026-12-27T02:30:00.500+00:00" && r2.description == "仅一次"
+    let r2_bad = evaluate_schedule_rule(ScheduleEvalReq {
+        rule: ScheduleRuleInput { kind: "at", at: "2026-02-30T10:00:00Z" },
+        now_ms: base_ms,
+    })
+    assert !r2_bad.ok && r2_bad.error == "执行时间格式不正确"
+
+    // 3. Daily wrap to next day in Asia/Shanghai
+    let sun_ms = parse_iso_instant_ms("2026-12-27T02:00:00Z") ?? 0
+    let r3 = evaluate_schedule_rule(ScheduleEvalReq {
+        rule: ScheduleRuleInput { kind: "daily", time: "09:30", timezone: "Asia/Shanghai" },
+        now_ms: sun_ms,
+    })
+    assert r3.ok && r3.next_due_iso == "2026-12-28T01:30:00.000+00:00" && r3.description == "每天 09:30"
+
+    // 4. Weekly workdays & unsorted days description
+    let r4 = evaluate_schedule_rule(ScheduleEvalReq {
+        rule: ScheduleRuleInput { kind: "weekly", days: [0, 1, 2, 3, 4], time: "09:30", timezone: "Asia/Shanghai" },
+        now_ms: sun_ms,
+    })
+    assert r4.ok && r4.next_due_iso == "2026-12-28T01:30:00.000+00:00" && r4.description == "每周工作日 09:30"
+    assert describe_rule(ScheduleRuleInput { kind: "weekly", days: [4, 0, 2], time: "09:30" }) == "每周 周一、周三、周五 09:30"
+
+    // 5. Validation errors
+    assert !evaluate_schedule_rule(ScheduleEvalReq { rule: ScheduleRuleInput { kind: "interval", minutes: 0 } }).ok
+    assert !evaluate_schedule_rule(ScheduleEvalReq { rule: ScheduleRuleInput { kind: "weekly", days: [], time: "09:30" } }).ok
+    assert !evaluate_schedule_rule(ScheduleEvalReq { rule: ScheduleRuleInput { kind: "daily", time: "24:00" } }).ok
+    assert !evaluate_schedule_rule(ScheduleEvalReq { rule: ScheduleRuleInput { kind: "cron" } }).ok
+}
