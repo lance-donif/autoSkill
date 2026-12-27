@@ -1,0 +1,4 @@
+Package {
+    name: "autoskill_lifecycle"
+    version: "0.1.0"
+}

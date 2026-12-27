@@ -1,23 +1,25 @@
 @echo off
-rem autoSkill entry point. Everything it needs is inside this folder; nothing is downloaded.
+rem autoSkill Blood single-CLI entry point (Windows cmd.exe).
 setlocal
-set "AUTOSKILL_HOME=%~dp0"
-set "AUTOSKILL_NODE=%AUTOSKILL_HOME%vendor\windows-x64\node\node.exe"
-if exist "%AUTOSKILL_NODE%" goto :run
-if defined AUTOSKILL_DEV_NODE (
-  set "AUTOSKILL_NODE=%AUTOSKILL_DEV_NODE%"
-  goto :run
+
+if defined AUTOSKILL_BLOOD_BIN (
+  if exist "%AUTOSKILL_BLOOD_BIN%" (
+    "%AUTOSKILL_BLOOD_BIN%" %*
+    exit /b %ERRORLEVEL%
+  )
 )
-if not exist "%AUTOSKILL_HOME%..\..\pnpm-lock.yaml" goto :missing
-set "AUTOSKILL_FOUND_NODE="
-for /f "delims=" %%I in ('where node 2^>nul') do (
-  if not defined AUTOSKILL_FOUND_NODE set "AUTOSKILL_FOUND_NODE=%%I"
+
+set "HERE=%~dp0"
+if exist "%HERE%autoskill-blood.exe" (
+  "%HERE%autoskill-blood.exe" %*
+  exit /b %ERRORLEVEL%
 )
-if not defined AUTOSKILL_FOUND_NODE goto :missing
-set "AUTOSKILL_NODE=%AUTOSKILL_FOUND_NODE%"
-:run
-"%AUTOSKILL_NODE%" "%AUTOSKILL_HOME%app\autoskill\main.mts" %*
-exit /b %errorlevel%
-:missing
-echo {"error": "bundled runtime not found under vendor\\windows-x64. Use the complete Windows offline package; nothing is downloaded."}
+
+where autoskill-blood >nul 2>nul
+if %ERRORLEVEL%==0 (
+  autoskill-blood %*
+  exit /b %ERRORLEVEL%
+)
+
+echo {"error":"autoskill-blood.exe not found. Set AUTOSKILL_BLOOD_BIN or build with Blood on Windows (--target windows-x64)."} 1>&2
 exit /b 3

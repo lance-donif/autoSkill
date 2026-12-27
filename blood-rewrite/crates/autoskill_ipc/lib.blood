@@ -1,0 +1,68 @@
+namespace autoskill_ipc
+
+pub enum IpcError {
+    EmptyFrame
+    FrameTooLarge
+    MissingAuthToken
+    InvalidFrameChar
+}
+
+pub struct IpcFrame {
+    pub request_id: u64
+    pub auth_token: str
+    pub payload: str
+}
+
+// Versioned line-delimited IPC frame: "AS1|<id>|<len>|<payload>\n"
+pub fn encode_frame(frame: IpcFrame, max_bytes: u64) -> str fails { IpcError } {
+    if (frame.auth_token.len() < 8 || frame.auth_token.contains("\n") || frame.auth_token.contains("\r")) {
+        fail .MissingAuthToken
+    }
+    if (frame.payload == "") {
+        fail .EmptyFrame
+    }
+    if (frame.payload.contains("\n") || frame.payload.contains("\r")) {
+        fail .InvalidFrameChar
+    }
+    let id = frame.request_id
+    let len = frame.payload.len()
+    let wire = "AS1|$id|$len|${frame.payload}\n"
+    if (wire.len() > max_bytes) {
+        fail .FrameTooLarge
+    }
+    wire
+}
+
+pub fn is_complete_line(buf: str) -> bool {
+    buf.len() > 1 && buf.ends_with("\n") && !buf.ends_with("\r\n")
+}
+
+test "encode_frame rejects CRLF injection, checks wire max_bytes, and validates token" {
+    let f = IpcFrame { request_id: 7, auth_token: "tok-12345678", payload: "{\"op\":\"ping\"}" }
+    let wire = encode_frame(f, 1024) catch { _ => "" }
+    assert wire == "AS1|7|13|{\"op\":\"ping\"}\n"
+    assert is_complete_line(wire)
+    assert !is_complete_line("\n")
+    assert !is_complete_line("abc\r\n")
+
+    let inj = false
+    let _ = encode_frame(IpcFrame { request_id: 1, auth_token: "tok-12345678", payload: "ok\nAS1|9|1|x" }, 1024) catch {
+        IpcError.InvalidFrameChar => { inj = true; "" }
+        _ => ""
+    }
+    assert inj
+
+    let too_big = false
+    let _ = encode_frame(IpcFrame { request_id: 1, auth_token: "tok-12345678", payload: "123456" }, 8) catch {
+        IpcError.FrameTooLarge => { too_big = true; "" }
+        _ => ""
+    }
+    assert too_big
+
+    let no_tok = false
+    let _ = encode_frame(IpcFrame { request_id: 1, auth_token: "short", payload: "ok" }, 64) catch {
+        IpcError.MissingAuthToken => { no_tok = true; "" }
+        _ => ""
+    }
+    assert no_tok
+}

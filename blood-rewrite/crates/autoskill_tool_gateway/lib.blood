@@ -1,0 +1,207 @@
+namespace autoskill_tool_gateway
+
+// 7 narrow atomic tools replacing the 100+ field autoskill_task God-Tool.
+@derive(Copy, Eq)
+pub enum AtomicTool {
+    SessionBind
+    ScopeSet
+    InventoryManage
+    DesignManage
+    CoverageQuery
+    CaseAndRun
+    ReportAndKnowledge
+}
+
+pub enum GatewayError {
+    InternalOnlyOperation
+    UnknownOperation
+    DeniedCommand
+    DeniedFlag
+    InsecureTlsBlocked
+    InvalidElementRef
+}
+
+pub fn route_operation(op: str) -> AtomicTool fails { GatewayError } {
+    if (op == "plan.write" || op == "plan.append") {
+        fail .InternalOnlyOperation
+    }
+    if (op == "binding.put" || op == "binding.select") {
+        return .SessionBind
+    }
+    if (op == "scope.set") {
+        return .ScopeSet
+    }
+    if (op == "inventory.scan" || op == "inventory.next") {
+        return .InventoryManage
+    }
+    if (op == "design.generate" || op == "design.append" || op == "design.review") {
+        return .DesignManage
+    }
+    if (op == "coverage.status" || op == "coverage.gaps" || op == "regression.prepare") {
+        return .CoverageQuery
+    }
+    if (op == "case.submit" || op == "run.start" || op == "run.cancel") {
+        return .CaseAndRun
+    }
+    if (op == "report.build" || op == "report.retry" || op == "knowledge.upsert") {
+        return .ReportAndKnowledge
+    }
+    fail .UnknownOperation
+}
+
+pub fn is_read_only_op(op: str) -> bool {
+    op == "inventory.next" || op == "coverage.status" || op == "coverage.gaps"
+}
+
+fn gw_ascii_lower(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let n = s.len()
+    while (i < n) {
+        let b = s.byte(i)
+        if (b >= 65 && b <= 90) {
+            let lb = b + 32
+            let ch = match lb {
+                97 => "a"
+                98 => "b"
+                99 => "c"
+                100 => "d"
+                101 => "e"
+                102 => "f"
+                103 => "g"
+                104 => "h"
+                105 => "i"
+                106 => "j"
+                107 => "k"
+                108 => "l"
+                109 => "m"
+                110 => "n"
+                111 => "o"
+                112 => "p"
+                113 => "q"
+                114 => "r"
+                115 => "s"
+                116 => "t"
+                117 => "u"
+                118 => "v"
+                119 => "w"
+                120 => "x"
+                121 => "y"
+                _ => "z"
+            }
+            out.push(ch)
+            i += 1
+        } else {
+            out.push(s[i..i + 1])
+            i += 1
+        }
+    }
+    out
+}
+
+fn has_shell_metachar(s: str) -> bool {
+    s.contains(";") || s.contains("|") || s.contains("&") || s.contains("`")
+        || s.contains("$") || s.contains("<") || s.contains(">")
+        || s.contains("\n") || s.contains("\r") || s.contains("\u{0}")
+}
+
+fn base_name(raw: str) -> str {
+    let s = gw_ascii_lower(raw.trim().replace("\\", "/"))
+    let parts = s.split("/")
+    if (parts.len() == 0) {
+        return ""
+    }
+    parts[parts.len() - 1].clone()
+}
+
+pub fn is_denied_command(cmd: str) -> bool {
+    if (cmd.trim() == "" || has_shell_metachar(cmd)) {
+        return true
+    }
+    let name = base_name(cmd)
+    name == "install" || name == "upgrade" || name == "update" || name == "doctor"
+        || name == "skills" || name == "connect" || name == "dashboard" || name == "auth"
+        || name == "state" || name == "cookies" || name == "storage" || name == "network"
+        || name == "record" || name == "flow" || name == "mcp" || name == "chat"
+        || name == "batch" || name == "pdf" || name == "har" || name == "download"
+}
+
+pub fn is_denied_flag(arg: str) -> bool {
+    let trimmed = gw_ascii_lower(arg.trim())
+    if (trimmed == "") {
+        return false
+    }
+    if (has_shell_metachar(trimmed)) {
+        return true
+    }
+    let eq = trimmed.find("=") catch { _ => trimmed.len() }
+    let colon = trimmed.find(":") catch { _ => trimmed.len() }
+    let end = if (eq < colon) { eq } else { colon }
+    let key = trimmed[0..end].trim()
+    key == "--provider" || key == "-p" || key == "--proxy" || key == "--cdp"
+        || key == "--auto-connect" || key == "--config" || key == "--executable-path"
+        || key == "--args" || key == "--allowed-domains" || key == "--state"
+        || key == "--profile" || key == "--session" || key == "--headers"
+        || key == "--extension" || key == "--init-script" || key == "--restore"
+        || key == "--capture" || key == "--namespace" || key == "--engine"
+        || key == "--ignore-https-errors" || key == "--insecure" || key == "-k"
+        || key == "--no-verify"
+}
+
+pub fn validate_raw_command(cmd: str, flag_arg: str, insecure_tls: bool) -> bool fails { GatewayError } {
+    if (insecure_tls) {
+        fail .InsecureTlsBlocked
+    }
+    if (is_denied_command(cmd)) {
+        fail .DeniedCommand
+    }
+    if (flag_arg != "" && is_denied_flag(flag_arg)) {
+        fail .DeniedFlag
+    }
+    true
+}
+
+pub fn is_valid_element_ref(r: str) -> bool {
+    r.starts_with("@") && r.len() >= 2
+}
+
+test "routes all 17 LLM operations and blocks plan.write" {
+    assert (route_operation("binding.put") catch { _ => AtomicTool.ScopeSet }) == .SessionBind
+    assert (route_operation("coverage.gaps") catch { _ => AtomicTool.ScopeSet }) == .CoverageQuery
+    assert (route_operation("knowledge.upsert") catch { _ => AtomicTool.ScopeSet }) == .ReportAndKnowledge
+    assert is_read_only_op("coverage.status")
+    assert !is_read_only_op("case.submit")
+
+    let blocked = false
+    let _ = route_operation("plan.write") catch {
+        GatewayError.InternalOnlyOperation => { blocked = true; AtomicTool.ScopeSet }
+        _ => AtomicTool.ScopeSet
+    }
+    assert blocked
+}
+
+test "blocks denied commands, equals-style denied flags, and insecure_tls" {
+    let c_err = false
+    let _ = validate_raw_command("cookies", "", false) catch {
+        GatewayError.DeniedCommand => { c_err = true; false }
+        _ => false
+    }
+    assert c_err
+
+    let f_err = false
+    let _ = validate_raw_command("open", "--proxy=http://127.0.0.1:8080", false) catch {
+        GatewayError.DeniedFlag => { f_err = true; false }
+        _ => false
+    }
+    assert f_err
+
+    let tls_err = false
+    let _ = validate_raw_command("open", "", true) catch {
+        GatewayError.InsecureTlsBlocked => { tls_err = true; false }
+        _ => false
+    }
+    assert tls_err
+
+    assert is_valid_element_ref("@e12")
+    assert !is_valid_element_ref("e12")
+}

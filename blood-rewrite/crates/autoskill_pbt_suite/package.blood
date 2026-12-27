@@ -1,0 +1,15 @@
+Package {
+    name: "autoskill_pbt_suite"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "autoskill_lifecycle", source: .Path { path: "../autoskill_lifecycle" } }
+        Dep { name: "autoskill_stability", source: .Path { path: "../autoskill_stability" } }
+        Dep { name: "autoskill_locks", source: .Path { path: "../autoskill_locks" } }
+        Dep { name: "autoskill_store", source: .Path { path: "../autoskill_store" } }
+        Dep { name: "autoskill_outbox", source: .Path { path: "../autoskill_outbox" } }
+        Dep { name: "autoskill_knowledge", source: .Path { path: "../autoskill_knowledge" } }
+        Dep { name: "autoskill_xlsx", source: .Path { path: "../autoskill_xlsx" } }
+        Dep { name: "autoskill_server", source: .Path { path: "../autoskill_server" } }
+        Dep { name: "autoskill_evidence", source: .Path { path: "../autoskill_evidence" } }
+    ]
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "autoskill_codegen"
+    version: "0.1.0"
+}

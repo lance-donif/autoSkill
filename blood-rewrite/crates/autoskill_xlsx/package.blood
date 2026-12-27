@@ -1,0 +1,4 @@
+Package {
+    name: "autoskill_xlsx"
+    version: "0.1.0"
+}

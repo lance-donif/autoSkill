@@ -1,0 +1,166 @@
+namespace autoskill_store
+
+@derive(Copy, Eq)
+pub enum RunStatus {
+    Queued
+    Running
+    Passed
+    Failed
+    Cancelled
+}
+
+pub enum StoreError {
+    FencingMismatch
+    NotRunning
+    AlreadyClaimed
+    InvalidTerminalStatus
+}
+
+pub struct RunRow {
+    pub id: str
+    pub project_id: str
+    pub family: str
+    pub batch_id: str
+    pub account_id: str
+    pub account_lock_key: str
+    pub status: RunStatus
+    pub cancel: bool
+    pub delete_requested: bool
+    pub pid: u64
+    pub claim_token: str
+    pub fencing_epoch: u64
+    pub reason: str
+}
+
+pub fn is_terminal_status(st: RunStatus) -> bool {
+    st == .Passed || st == .Failed || st == .Cancelled
+}
+
+pub fn is_valid_flow_batch_id(batch_id: str) -> bool {
+    batch_id.starts_with("flow-") && batch_id.len() == 17
+}
+
+pub fn conflicts_with_active(candidate: RunRow, active: RunRow) -> bool {
+    if (active.status != .Running) {
+        return false
+    }
+    if (active.family != "replay" || candidate.family != "replay") {
+        return false
+    }
+    if (candidate.account_lock_key != "" && active.account_lock_key == candidate.account_lock_key) {
+        return true
+    }
+    if (active.project_id == candidate.project_id) {
+        let parallel_ok = is_valid_flow_batch_id(candidate.batch_id)
+            && active.batch_id == candidate.batch_id
+            && active.account_id != ""
+            && candidate.account_id != ""
+            && active.account_id != candidate.account_id
+        if (!parallel_ok) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn can_claim(candidate: RunRow, running_count: u64, max_concurrency: u64, has_conflict: bool) -> bool {
+    if (candidate.status != .Queued || candidate.cancel || candidate.delete_requested) {
+        return false
+    }
+    if (running_count >= max_concurrency) {
+        return false
+    }
+    !has_conflict
+}
+
+// Explicit finish_run with fencing check, terminal-status guard, and cancel override.
+pub fn finish_run(
+    row: RunRow,
+    pid: u64,
+    epoch: u64,
+    next_status: RunStatus,
+    next_reason: str,
+) -> RunRow fails { StoreError } {
+    if (row.status != .Running) {
+        fail .NotRunning
+    }
+    if (row.claim_token != "" || row.pid != pid || row.fencing_epoch != epoch) {
+        fail .FencingMismatch
+    }
+    if (!row.cancel && !is_terminal_status(next_status)) {
+        fail .InvalidTerminalStatus
+    }
+    let final_status = if (row.cancel) { RunStatus.Cancelled } else { next_status }
+    let final_reason = if (row.cancel) { "" } else { next_reason.clone() }
+    RunRow {
+        id: row.id.clone(),
+        project_id: row.project_id.clone(),
+        family: row.family.clone(),
+        batch_id: row.batch_id.clone(),
+        account_id: row.account_id.clone(),
+        account_lock_key: row.account_lock_key.clone(),
+        status: final_status,
+        cancel: row.cancel,
+        delete_requested: row.delete_requested,
+        pid: row.pid,
+        claim_token: "",
+        fencing_epoch: row.fencing_epoch,
+        reason: final_reason,
+    }
+}
+
+test "same project parallel allowed only for valid flow batch and distinct accounts" {
+    let active = RunRow {
+        id: "r1", project_id: "p1", family: "replay", batch_id: "flow-0123456789ab",
+        account_id: "a1", account_lock_key: "k1", status: .Running, cancel: false,
+        delete_requested: false, pid: 100, claim_token: "", fencing_epoch: 1, reason: "",
+    }
+    let same_flow_diff_acct = RunRow {
+        id: "r2", project_id: "p1", family: "replay", batch_id: "flow-0123456789ab",
+        account_id: "a2", account_lock_key: "k2", status: .Queued, cancel: false,
+        delete_requested: false, pid: 0, claim_token: "", fencing_epoch: 0, reason: "",
+    }
+    assert !conflicts_with_active(same_flow_diff_acct, active)
+    assert can_claim(same_flow_diff_acct, 1, 2, false)
+
+    let same_lock = RunRow {
+        id: "r3", project_id: "p2", family: "replay", batch_id: "flow-0123456789ab",
+        account_id: "a2", account_lock_key: "k1", status: .Queued, cancel: false,
+        delete_requested: false, pid: 0, claim_token: "", fencing_epoch: 0, reason: "",
+    }
+    assert conflicts_with_active(same_lock, active)
+}
+
+test "finish_run enforces fencing epoch, terminal status, and cancel override" {
+    let unactivated = RunRow {
+        id: "r1", project_id: "p1", family: "replay", batch_id: "",
+        account_id: "a1", account_lock_key: "k1", status: .Running, cancel: false,
+        delete_requested: false, pid: 100, claim_token: "tok-pending", fencing_epoch: 1, reason: "",
+    }
+    let fence_err = false
+    let _ = finish_run(unactivated, 100, 1, .Passed, "") catch {
+        StoreError.FencingMismatch => { fence_err = true; unactivated }
+        _ => unactivated
+    }
+    assert fence_err
+
+    let running = RunRow {
+        id: "r3", project_id: "p1", family: "replay", batch_id: "",
+        account_id: "a1", account_lock_key: "k1", status: .Running, cancel: false,
+        delete_requested: false, pid: 100, claim_token: "", fencing_epoch: 1, reason: "",
+    }
+    let regress_err = false
+    let _ = finish_run(running, 100, 1, .Queued, "") catch {
+        StoreError.InvalidTerminalStatus => { regress_err = true; running }
+        _ => running
+    }
+    assert regress_err
+
+    let cancelled = RunRow {
+        id: "r2", project_id: "p1", family: "replay", batch_id: "",
+        account_id: "a1", account_lock_key: "k1", status: .Running, cancel: true,
+        delete_requested: false, pid: 100, claim_token: "", fencing_epoch: 2, reason: "",
+    }
+    let res = finish_run(cancelled, 100, 2, .Passed, "ignored") catch { _ => cancelled }
+    assert res.status == .Cancelled && res.reason == ""
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "autoskill_http_core"
+    version: "0.1.0"
+}

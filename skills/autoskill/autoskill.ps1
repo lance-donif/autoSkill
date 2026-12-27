@@ -1,24 +1,26 @@
-# autoSkill entry point for Windows PowerShell. Everything it needs is inside this folder; nothing is downloaded.
-$node = $null
-$bundled = Join-Path $PSScriptRoot 'vendor\windows-x64\node\node.exe'
-if (Test-Path $bundled) {
-    $node = $bundled
-} elseif ($env:AUTOSKILL_DEV_NODE) {
-    $node = $env:AUTOSKILL_DEV_NODE
-} elseif (Test-Path (Join-Path $PSScriptRoot '..\..\pnpm-lock.yaml')) {
-    $found = Get-Command node -ErrorAction SilentlyContinue
-    if ($found) {
-        $node = $found.Source
-    }
+# autoSkill Blood single-CLI entry point (Windows PowerShell).
+param(
+  [Parameter(ValueFromRemainingArguments = $true)]
+  [string[]]$PassArgs
+)
+
+if ($env:AUTOSKILL_BLOOD_BIN -and (Test-Path -LiteralPath $env:AUTOSKILL_BLOOD_BIN)) {
+  & $env:AUTOSKILL_BLOOD_BIN @PassArgs
+  exit $LASTEXITCODE
 }
-if (-not $node) {
-    Write-Output '{"error": "bundled runtime not found under vendor\\windows-x64. Use the complete Windows offline package; nothing is downloaded."}'
-    exit 3
+
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$localExe = Join-Path $here 'autoskill-blood.exe'
+if (Test-Path -LiteralPath $localExe) {
+  & $localExe @PassArgs
+  exit $LASTEXITCODE
 }
-if ($MyInvocation.ExpectingInput) {
-    $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-    [string]::Join("`n", @($input)) | & $node (Join-Path $PSScriptRoot 'app\autoskill\main.mts') @args
-} else {
-    & $node (Join-Path $PSScriptRoot 'app\autoskill\main.mts') @args
+
+$cmd = Get-Command autoskill-blood -ErrorAction SilentlyContinue
+if ($cmd) {
+  & $cmd.Source @PassArgs
+  exit $LASTEXITCODE
 }
-exit $LASTEXITCODE
+
+[Console]::Error.WriteLine('{"error":"autoskill-blood.exe not found. Set AUTOSKILL_BLOOD_BIN or build with Blood on Windows (--target windows-x64)."}')
+exit 3

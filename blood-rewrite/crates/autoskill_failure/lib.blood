@@ -1,0 +1,72 @@
+namespace autoskill_failure
+
+pub struct ArchiveEntry {
+    pub path: str
+    pub ok: bool
+    pub warning: str
+}
+
+pub struct ArchiveSummary {
+    pub total: u64
+    pub ok_count: u64
+    pub warning_count: u64
+    pub complete: bool
+}
+
+pub fn summarize_entries(entries: Vec<ArchiveEntry>) -> ArchiveSummary {
+    let total = entries.len()
+    let ok_count: u64 = 0
+    let warn_count: u64 = 0
+    for i in 0..total {
+        let e = entries.get_view(i)
+        if (e is .Some(item)) {
+            if (item.ok && item.warning.trim() == "") {
+                ok_count += 1
+            } else {
+                warn_count += 1
+            }
+        }
+    }
+    ArchiveSummary {
+        total: total,
+        ok_count: ok_count,
+        warning_count: warn_count,
+        complete: warn_count == 0 && ok_count == total,
+    }
+}
+
+pub fn preserve_reason(raw: str, max_bytes: u64) -> str {
+    let s = raw.trim()
+    if (s == "") {
+        return "[empty_reason]"
+    }
+    if (s.len() <= max_bytes) {
+        return s
+    }
+    let suffix = "...[truncated]"
+    if (max_bytes <= suffix.len()) {
+        return s[0..s.floor_char_boundary(max_bytes)].clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes - suffix.len())
+    let out = s[0..cut].clone()
+    out.push(suffix)
+    out
+}
+
+test "summarize_entries counts warnings even when ok is true" {
+    let entries: Vec<ArchiveEntry> = [
+        ArchiveEntry { path: "a.png", ok: true, warning: "" },
+        ArchiveEntry { path: "b.png", ok: true, warning: "partial" },
+        ArchiveEntry { path: "c.png", ok: false, warning: "timeout" },
+    ]
+    let sum = summarize_entries(entries)
+    assert sum.total == 3 && sum.ok_count == 1 && sum.warning_count == 2 && !sum.complete
+}
+
+test "preserve_reason stays within max_bytes and handles blank and UTF-8" {
+    assert preserve_reason("   ", 20) == "[empty_reason]"
+    let trimmed = preserve_reason("abcdefghijabcdefghijabcdefghij", 20)
+    assert trimmed.len() <= 20 && trimmed.ends_with("...[truncated]")
+    let short_cap = preserve_reason("中文测试内容", 5)
+    assert short_cap.len() <= 5
+}

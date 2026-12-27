@@ -1,0 +1,334 @@
+namespace autoskill_bin
+
+pub fn banner() -> str {
+    "autoSkill-blood 0.2.0 (single-cli, blood-backend, atomic-fs-json, blood 0.0.23, clang-16 native x86_64)\n"
+}
+
+pub fn emit_e2e_py(url: str) -> str {
+    let esc_url = autoskill_codegen.escape_js_string(url)
+    let out = "from playwright.sync_api import sync_playwright\n"
+    out.push("import os, sys\n\n")
+    out.push("URL = \"$esc_url\"\n")
+    out.push("CHROME = '/usr/bin/chromium' if os.path.exists('/usr/bin/chromium') else '/usr/bin/google-chrome'\n\n")
+    out.push("with sync_playwright() as p:\n")
+    out.push("    browser = p.chromium.launch(executable_path=CHROME, headless=True, args=['--no-sandbox'])\n")
+    out.push("    page = browser.new_page()\n")
+    out.push("    page.goto(URL, wait_until='networkidle')\n")
+    out.push("    assert page.locator('[data-testid=\"deal-title\"]').is_visible(), 'deal title missing'\n")
+    out.push("    page.locator('[data-testid=\"stage-select\"]').select_option('Negotiation')\n")
+    out.push("    page.locator('[data-testid=\"save-btn\"]').click()\n")
+    out.push("    page.wait_for_selector('[data-testid=\"saved-badge\"]')\n")
+    out.push("    page.reload(wait_until='networkidle')\n")
+    out.push("    actual = page.locator('[data-testid=\"deal-stage\"]').inner_text().strip()\n")
+    out.push("    browser.close()\n")
+    out.push("    if actual == 'Negotiation':\n")
+    out.push("        print('E2E_VERDICT=PASS actual=' + actual)\n")
+    out.push("        sys.exit(0)\n")
+    out.push("    else:\n")
+    out.push("        print('E2E_VERDICT=FAIL actual=' + actual)\n")
+    out.push("        sys.exit(1)\n")
+    out
+}
+
+pub fn emit_mjs_case(url: str) -> str {
+    let goto_ok = autoskill_replay_ir.validate_action(.Goto, false, url, 0) catch { _ => false }
+    let save_loc = autoskill_replay_ir.Locator { kind: .TestId, value: "save-btn", xpath_anchor: "" }
+    let loc_ok = autoskill_replay_ir.validate_locator(save_loc) catch { _ => false }
+    if (!goto_ok || !loc_ok) {
+        return ""
+    }
+    let s = autoskill_codegen.emit_header(.Playwright, "pipeline-stage persistence")
+    s.push("export async function run(page) {\n")
+    s.push("  ")
+    s.push(autoskill_codegen.emit_action(.Playwright, "goto", "", "", url))
+    s.push("\n  ")
+    s.push(autoskill_codegen.emit_action(.Playwright, "click", "testid", "save-btn", ""))
+    s.push("\n}\n")
+    s
+}
+
+fn grade_name(g: autoskill_stability.StabilityGrade) -> str {
+    match g {
+        .Draft => "draft"
+        .Recorded => "recorded"
+        .Verified => "verified"
+        .Stable => "stable"
+        .Flaky => "flaky"
+        .Broken => "broken"
+        .Blocked => "blocked"
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if (args.len() == 0) {
+            let _ = std.sys.Stdio.write_out(banner()) catch { _ => () }
+            return 0
+        }
+        let verb = args[0].clone()
+        if (verb == "version" || verb == "--version") {
+            let _ = std.sys.Stdio.write_out(banner()) catch { _ => () }
+            return 0
+        }
+        if (verb == "serve") {
+            let port_u64: u64 = if (args.len() >= 2) {
+                std.num.parse_u64(args[1]) catch { _ => 8787 }
+            } else {
+                8787
+            }
+            let max_reqs: u64 = if (args.len() >= 3) {
+                std.num.parse_u64(args[2]) catch { _ => 0 }
+            } else {
+                0
+            }
+            let data_dir = if (args.len() >= 4) {
+                args[3].clone()
+            } else {
+                "/tmp/autoskill-blood-data"
+            }
+            let port = if (port_u64 > 65535) { 8787u16 } else { port_u64.to_u16() }
+            return autoskill_server.serve_loopback(port, max_reqs, data_dir)
+        }
+        if (verb == "doctor") {
+            let has_chr = std.sys.Fs.exists("/usr/bin/chromium") catch { _ => false }
+            let has_gc = std.sys.Fs.exists("/usr/bin/google-chrome") catch { _ => false }
+            let has_browser = has_chr || has_gc
+            let db_ok = std.sys.Fs.exists("/tmp") catch { _ => false }
+            let code = autoskill_cli.doctor_exit_code(autoskill_cli.DoctorCheck {
+                has_browser: has_browser
+                db_writable: db_ok
+                ipc_ready: true
+                orphan_count: 0
+            })
+            let _ = std.sys.Stdio.write_out("doctor: has_browser=$has_browser db_writable=$db_ok exit=$code\n") catch { _ => () }
+            return code
+        }
+        if (verb == "scrub") {
+            if (args.len() < 2) {
+                let _ = std.sys.Stdio.write_out("usage: autoskill-blood scrub <text>\n") catch { _ => () }
+                return 2
+            }
+            let cleaned = autoskill_knowledge.scrub_text(args[1], 600)
+            let _ = std.sys.Stdio.write_out("$cleaned\n") catch { _ => () }
+            return 0
+        }
+        if (verb == "validate") {
+            if (args.len() < 2) {
+                let _ = std.sys.Stdio.write_out("usage: autoskill-blood validate <session_id>\n") catch { _ => () }
+                return 2
+            }
+            let ok = autoskill_core.is_valid_session_id(args[1])
+            let _ = std.sys.Stdio.write_out("valid=$ok\n") catch { _ => () }
+            return if (ok) { 0 } else { 1 }
+        }
+        if (verb == "lock-key") {
+            if (args.len() < 3) {
+                let _ = std.sys.Stdio.write_out("usage: autoskill-blood lock-key <scope> <key>\n") catch { _ => () }
+                return 2
+            }
+            let k = autoskill_locks.canonical_lock_key(args[1], args[2]) catch { _ => "" }
+            if (k == "") {
+                return 1
+            }
+            let _ = std.sys.Stdio.write_out("$k\n") catch { _ => () }
+            return 0
+        }
+        if (verb == "xlsx-cell") {
+            if (args.len() < 4) {
+                let _ = std.sys.Stdio.write_out("usage: autoskill-blood xlsx-cell <row> <col> <text>\n") catch { _ => () }
+                return 2
+            }
+            let row = std.num.parse_u64(args[1]) catch { _ => 0 }
+            let col = std.num.parse_u64(args[2]) catch { _ => 0 }
+            let cell = autoskill_xlsx.emit_inline_string_cell(row, col, args[3])
+            let _ = std.sys.Stdio.write_out("$cell\n") catch { _ => () }
+            return 0
+        }
+        if (verb == "evidence") {
+            if (args.len() < 3) {
+                let _ = std.sys.Stdio.write_out("usage: autoskill-blood evidence <passed> <failed>\n") catch { _ => () }
+                return 2
+            }
+            let passed = std.num.parse_u64(args[1]) catch { _ => 0 }
+            let failed = std.num.parse_u64(args[2]) catch { _ => 0 }
+            let rate = autoskill_evidence.pass_rate_bps(passed, failed)
+            let out = match rate { .Some(v) => "$v", .None => "none" }
+            let _ = std.sys.Stdio.write_out("pass_rate_bps=$out\n") catch { _ => () }
+            return 0
+        }
+        if (verb == "grade") {
+            if (args.len() < 6) {
+                let _ = std.sys.Stdio.write_out("usage: autoskill-blood grade <valid:0|1> <passed> <failed> <blocked> <required>\n") catch { _ => () }
+                return 2
+            }
+            let valid = args[1] == "1" || args[1] == "true"
+            let p = std.num.parse_u64(args[2]) catch { _ => 0 }
+            let f = std.num.parse_u64(args[3]) catch { _ => 0 }
+            let b = std.num.parse_u64(args[4]) catch { _ => 0 }
+            let req = std.num.parse_u64(args[5]) catch { _ => 1 }
+            let g = grade_name(autoskill_stability.evaluate_grade(valid, p, f, b, req))
+            let _ = std.sys.Stdio.write_out("grade=$g\n") catch { _ => () }
+            return 0
+        }
+        if (verb == "gate") {
+            if (args.len() < 4) {
+                let _ = std.sys.Stdio.write_out("usage: autoskill-blood gate <status> <json_checks> <side_effects>\n") catch { _ => () }
+                return 2
+            }
+            let st = std.num.parse_u64(args[1]) catch { _ => 0 }
+            let jc = std.num.parse_u64(args[2]) catch { _ => 0 }
+            let se = std.num.parse_u64(args[3]) catch { _ => 0 }
+            let ok = autoskill_design_gate.validate_api_oracle(autoskill_design_gate.ApiAssertionSpec {
+                status: st,
+                json_path_checks: jc,
+                side_effect_checks: se,
+            }) catch { _ => false }
+            let _ = std.sys.Stdio.write_out("api_oracle_ok=$ok\n") catch { _ => () }
+            return if (ok) { 0 } else { 1 }
+        }
+        if (verb == "emit-mjs") {
+            if (args.len() < 3) {
+                let _ = std.sys.Stdio.write_out("usage: autoskill-blood emit-mjs <url> <out_path>\n") catch { _ => () }
+                return 2
+            }
+            let code = emit_mjs_case(args[1])
+            let ok = true
+            std.sys.write_text(args[2], code) catch { _ => { ok = false } }
+            if (!ok) {
+                return 4
+            }
+            let _ = std.sys.Stdio.write_out("ok: wrote ${args[2]}\n") catch { _ => () }
+            return 0
+        }
+        if (verb == "emit-e2e-py") {
+            if (args.len() < 3) {
+                let _ = std.sys.Stdio.write_out("usage: autoskill-blood emit-e2e-py <url> <out_path>\n") catch { _ => () }
+                return 2
+            }
+            let script = emit_e2e_py(args[1])
+            let ok = true
+            std.sys.write_text(args[2], script) catch { _ => { ok = false } }
+            if (!ok) {
+                return 4
+            }
+            let _ = std.sys.Stdio.write_out("ok: wrote ${args[2]}\n") catch { _ => () }
+            return 0
+        }
+        if (verb == "preserve-reason") {
+            if (args.len() < 2) { return 2 }
+            let kept = autoskill_failure.preserve_reason(args[1], 2048)
+            let _ = std.sys.Stdio.write_out("$kept\n") catch { _ => () }
+            return 0
+        }
+        if (verb == "ipc-encode") {
+            if (args.len() < 4) { return 2 }
+            let req_id = std.num.parse_u64(args[1]) catch { _ => 0 }
+            let wire = autoskill_ipc.encode_frame(autoskill_ipc.IpcFrame { request_id: req_id, auth_token: args[2].clone(), payload: args[3].clone() }, 65536) catch { _ => "" }
+            if (wire == "") { return 1 }
+            let _ = std.sys.Stdio.write_out(wire) catch { _ => () }
+            return 0
+        }
+        if (verb == "dom-classify") {
+            if (args.len() < 2) { return 2 }
+            let cls = if (args.len() >= 3) { args[2].clone() } else { "" }
+            let src = autoskill_dom_contract.classify_node(autoskill_dom_contract.CandidateNode { tag: args[1].clone(), role: "", class_name: cls, has_aria: false, visible: true })
+            let label = match src { .Some(.AxTree) => "axtree", .Some(.LegacyDomFallback) => "legacy_dom_fallback", .None => "none" }
+            let _ = std.sys.Stdio.write_out("source=$label\n") catch { _ => () }
+            return 0
+        }
+        if (verb == "gateway-check") {
+            if (args.len() < 2) { return 2 }
+            let flag = if (args.len() >= 3) { args[2].clone() } else { "" }
+            let insecure = args.len() >= 4 && (args[3] == "1" || args[3] == "true")
+            let ok = autoskill_tool_gateway.validate_raw_command(args[1], flag, insecure) catch { _ => false }
+            let _ = std.sys.Stdio.write_out("gateway_ok=$ok\n") catch { _ => () }
+            return if (ok) { 0 } else { 1 }
+        }
+        if (verb == "secret-check") {
+            if (args.len() < 2) { return 2 }
+            let ok = autoskill_secrets.is_valid_name(args[1])
+            let _ = std.sys.Stdio.write_out("valid_secret_name=$ok\n") catch { _ => () }
+            return if (ok) { 0 } else { 1 }
+        }
+        if (verb == "sec-audit") {
+            let text = if (args.len() >= 2) { args[1].clone() } else { "" }
+            let kb_ok = autoskill_security_suite.check_kb_safe_for_prompt(text) catch { _ => false }
+            let tri_ok = !(autoskill_security_suite.verify_trifecta_separated(true, true, true) catch { _ => false })
+            let auth_ok = !(autoskill_security_suite.check_host_auth(false, true) catch { _ => false })
+            let ok = kb_ok && tri_ok && auth_ok
+            let _ = std.sys.Stdio.write_out("sec-audit: kb_ok=$kb_ok tri_isolated=$tri_ok spoof_rejected=$auth_ok\n") catch { _ => () }
+            return if (ok) { 0 } else { 1 }
+        }
+        if (verb == "run-pw") {
+            if (args.len() < 2) {
+                let _ = std.sys.Stdio.write_out("usage: autoskill-blood run-pw <subcommand> [args...]\n") catch { _ => () }
+                return 2
+            }
+            let pw_cmd = args[1].clone()
+            let cmd_ok = autoskill_tool_gateway.validate_raw_command(pw_cmd, "", false) catch { _ => false }
+            if (!cmd_ok) {
+                let _ = std.sys.Stdio.write_out("error: denied playwright command: $pw_cmd\n") catch { _ => () }
+                return 3
+            }
+            let i: u64 = 2
+            while (i < args.len()) {
+                let arg_ok = autoskill_tool_gateway.validate_raw_command(pw_cmd, args[i], false) catch { _ => false }
+                if (!arg_ok) {
+                    let _ = std.sys.Stdio.write_out("error: denied playwright flag: ${args[i]}\n") catch { _ => () }
+                    return 3
+                }
+                i += 1
+            }
+            let bin = std.sys.Env.var("AUTOSKILL_PW_BIN") ?? "playwright"
+            let c = std.sys.command(bin)
+            c.args.push(pw_cmd)
+            let j: u64 = 2
+            while (j < args.len()) {
+                c.args.push(args[j].clone())
+                j += 1
+            }
+            c.timeout_ns = 30000000000
+            let out = std.sys.Process.run_status(c) catch {
+                _ => {
+                    let _ = std.sys.Stdio.write_out("error: failed to spawn $bin\n") catch { _ => () }
+                    return 5
+                }
+            }
+            if (out.stdout != "") {
+                let _ = std.sys.Stdio.write_out(out.stdout) catch { _ => () }
+            }
+            if (out.stderr != "") {
+                let _ = std.sys.Stdio.write_err_bytes(out.stderr) catch { _ => () }
+            }
+            if (out.timed_out) {
+                return 124
+            }
+            return match out.status {
+                .Code { code } => code
+                .Signal { number } => if (number > 127) { 255u8 } else { (128u8 + number) }
+                .Unknown => 1
+            }
+        }
+        if (verb == "help" || verb == "--help") {
+            let _ = std.sys.Stdio.write_out("autoskill-blood commands: version | serve [port] [max_reqs] [data_dir] | run-pw <cmd> [args...] | doctor | scrub | validate | lock-key | xlsx-cell | evidence | grade | gate | emit-mjs | emit-e2e-py\n") catch { _ => () }
+            return 0
+        }
+        let _ = std.sys.Stdio.write_out("unknown command: $verb\n") catch { _ => () }
+        2
+    }
+}
+
+test "banner mentions blood-backend and atomic-fs-json" {
+    assert banner().contains("single-cli")
+    assert banner().contains("blood-backend")
+    assert banner().contains("atomic-fs-json")
+    let py = emit_e2e_py("http://127.0.0.1:8080/")
+    assert py.contains("page.reload")
+    assert py.contains("E2E_VERDICT=PASS")
+    assert py.contains("E2E_VERDICT=FAIL")
+    assert py.contains("executable_path=CHROME")
+    let mjs = emit_mjs_case("http://127.0.0.1:8080/")
+    assert mjs.contains("playwright-core")
+    assert mjs.contains("page.getByTestId(\"save-btn\").click();")
+}

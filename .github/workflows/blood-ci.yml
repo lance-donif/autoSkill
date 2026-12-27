@@ -1,0 +1,120 @@
+name: blood-ci
+
+on:
+  push:
+    branches: [feat/blood-rewrite]
+  pull_request:
+    branches: [main, feat/blood-rewrite]
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang-16 and lld-16 (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-16 lld-16
+
+      - name: Install Blood 0.0.23 (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz -o /tmp/blood.tgz
+          mkdir -p /tmp/blood-home/toolchains/v0.0.23 /tmp/blood-home/bin
+          tar -xzf /tmp/blood.tgz -C /tmp/blood-home/toolchains/v0.0.23 --strip-components=1
+          ln -sf /tmp/blood-home/toolchains/v0.0.23/blood /tmp/blood-home/bin/blood
+          echo "BLOOD_HOME=/tmp/blood-home" >> "$GITHUB_ENV"
+          echo "/tmp/blood-home/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=clang-16" >> "$GITHUB_ENV"
+
+      - name: Check workspace (Linux)
+        if: runner.os == 'Linux'
+        working-directory: blood-rewrite
+        run: |
+          blood --version
+          blood check
+
+      - name: Run native unit tests (Linux)
+        if: runner.os == 'Linux'
+        working-directory: blood-rewrite
+        run: blood test --engine native
+
+      - name: Run VM PBT suite (Linux)
+        if: runner.os == 'Linux'
+        working-directory: blood-rewrite
+        run: blood test --engine vm --seeds 0:50 -k "pbt:"
+
+      - name: Build single-CLI release binary (Linux)
+        if: runner.os == 'Linux'
+        working-directory: blood-rewrite/crates/autoskill_bin
+        run: blood build --release -o /tmp/autoskill-blood
+
+      - name: Upload Linux binary artifact
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: autoskill-blood-linux-x64
+          path: /tmp/autoskill-blood
+
+      - name: Install Blood 0.0.23 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bloodZip = "$env:RUNNER_TEMP\blood-win.zip"
+          $bloodDir = "$env:RUNNER_TEMP\blood-home\toolchains\v0.0.23"
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-windows-x86_64.zip" -OutFile $bloodZip
+          New-Item -ItemType Directory -Force -Path $bloodDir | Out-Null
+          Expand-Archive -Path $bloodZip -DestinationPath $bloodDir -Force
+          $bloodExe = Get-ChildItem -Path $bloodDir -Recurse -Filter "blood.exe" | Select-Object -First 1
+          if (-not $bloodExe) { throw "blood.exe not found in extracted archive" }
+          echo "BLOOD_HOME=$env:RUNNER_TEMP\blood-home" >> $env:GITHUB_ENV
+          echo "$($bloodExe.DirectoryName)" >> $env:GITHUB_PATH
+
+      - name: Check and test workspace (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: blood-rewrite
+        run: |
+          blood --version
+          blood check
+          blood test --engine native
+          blood test --engine vm --seeds 0:50 -k "pbt:"
+
+      - name: Build and package Windows x64 bundle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Push-Location blood-rewrite/crates/autoskill_bin
+          blood build --release --target windows-x64 -o "$env:RUNNER_TEMP\autoskill-blood.exe"
+          Pop-Location
+          & "$env:RUNNER_TEMP\autoskill-blood.exe" version
+          $stage = "$env:RUNNER_TEMP\autoskill-bundle"
+          New-Item -ItemType Directory -Force -Path "$stage\plugin", "$stage\skills\autoskill", "$stage\blood-rewrite\scripts", "$stage\blood-rewrite\schema" | Out-Null
+          Copy-Item cordis.patch.yml "$stage\cordis.patch.yml"
+          Copy-Item plugin/index.mts "$stage\plugin\index.mts"
+          Copy-Item plugin/client.js "$stage\plugin\client.js"
+          Copy-Item "$env:RUNNER_TEMP\autoskill-blood.exe" "$stage\skills\autoskill\autoskill-blood.exe"
+          Copy-Item blood-rewrite/scripts/sqlite_bridge.py "$stage\blood-rewrite\scripts\sqlite_bridge.py"
+          Copy-Item blood-rewrite/schema/database-schema.sql "$stage\blood-rewrite\schema\database-schema.sql"
+          Get-ChildItem -Path skills/autoskill -Recurse -File | Where-Object {
+            $_.FullName -notmatch "\\(node_modules|\.git|__pycache__|examples)\\" -and $_.Extension -notin @(".mts", ".pyc")
+          } | ForEach-Object {
+            $rel = [System.IO.Path]::GetRelativePath((Resolve-Path .).Path, $_.FullName)
+            $dest = Join-Path $stage $rel
+            New-Item -ItemType Directory -Force -Path (Split-Path $dest -Parent) | Out-Null
+            Copy-Item $_.FullName $dest -Force
+          }
+          Compress-Archive -Path "$stage\*" -DestinationPath "$env:RUNNER_TEMP\autoskill-blood-windows-x64-bundle.zip" -Force
+
+      - name: Upload Windows x64 bundle artifact
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: autoskill-blood-windows-x64-bundle
+          path: ${{ runner.temp }}/autoskill-blood-windows-x64-bundle.zip

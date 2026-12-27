@@ -1,0 +1,4 @@
+Package {
+    name: "autoskill_secrets"
+    version: "0.1.0"
+}

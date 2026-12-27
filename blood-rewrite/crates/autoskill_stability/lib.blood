@@ -1,0 +1,152 @@
+namespace autoskill_stability
+
+@derive(Copy, Eq)
+pub enum StabilityGrade {
+    Draft
+    Recorded
+    Verified
+    Stable
+    Flaky
+    Broken
+    Blocked
+}
+
+@derive(Copy, Eq)
+pub enum AdmissionType {
+    Readonly
+    Core
+    CiBlocking
+    SideEffect
+}
+
+pub enum StabilityError {
+    InvalidTransition
+    SideEffectRepetitionBlocked
+    InvalidTotal
+}
+
+pub struct AdmissionPolicy {
+    pub kind: AdmissionType
+    pub required_repetitions: u64
+    pub target_grade: StabilityGrade
+    pub isolated_resettable: bool
+    pub dirty_repetition_blocked: bool
+}
+
+// Tightened transition matrix:
+// Recorded / Flaky / Blocked MUST pass through Verified before reaching Stable.
+// Stable cannot regress directly to Draft or Recorded.
+pub fn can_transition(from: StabilityGrade, to: StabilityGrade) -> bool {
+    match from {
+        .Draft => to == .Draft || to == .Recorded || to == .Broken || to == .Blocked
+        .Recorded => to == .Recorded || to == .Verified || to == .Flaky || to == .Broken || to == .Blocked
+        .Verified => to == .Verified || to == .Stable || to == .Flaky || to == .Broken || to == .Blocked
+        .Stable => to == .Stable || to == .Flaky || to == .Broken || to == .Blocked
+        .Flaky => to == .Recorded || to == .Verified || to == .Flaky || to == .Broken || to == .Blocked
+        .Broken => to == .Draft || to == .Recorded || to == .Verified || to == .Broken || to == .Blocked
+        .Blocked => to == .Recorded || to == .Verified || to == .Flaky || to == .Broken || to == .Blocked
+    }
+}
+
+pub fn transition_grade(from: StabilityGrade, to: StabilityGrade) -> StabilityGrade fails { StabilityError } {
+    if (!can_transition(from, to)) {
+        fail .InvalidTransition
+    }
+    to
+}
+
+pub fn resolve_policy(
+    kind: AdmissionType,
+    requested_reps: u64,
+    isolated_resettable: bool,
+    has_reset_hook: bool,
+) -> AdmissionPolicy fails { StabilityError } {
+    let safe_isolated = isolated_resettable && has_reset_hook
+    match kind {
+        .Readonly => {
+            let reps = if (requested_reps == 0) { 1 } else { requested_reps }
+            let target = if (reps >= 20) { StabilityGrade.Stable } else { StabilityGrade.Verified }
+            AdmissionPolicy { kind: .Readonly, required_repetitions: reps, target_grade: target, isolated_resettable: safe_isolated, dirty_repetition_blocked: false }
+        }
+        .Core => {
+            let reps = if (requested_reps == 0) { 3 } else { requested_reps }
+            let target = if (reps >= 20) { StabilityGrade.Stable } else { StabilityGrade.Verified }
+            AdmissionPolicy { kind: .Core, required_repetitions: reps, target_grade: target, isolated_resettable: safe_isolated, dirty_repetition_blocked: false }
+        }
+        .CiBlocking => {
+            let reps = if (requested_reps == 0) { 5 } else { requested_reps }
+            AdmissionPolicy { kind: .CiBlocking, required_repetitions: reps, target_grade: .Stable, isolated_resettable: safe_isolated, dirty_repetition_blocked: false }
+        }
+        .SideEffect => {
+            if (!safe_isolated && requested_reps > 1) {
+                fail .SideEffectRepetitionBlocked
+            }
+            if (!safe_isolated) {
+                return AdmissionPolicy { kind: .SideEffect, required_repetitions: 1, target_grade: .Verified, isolated_resettable: false, dirty_repetition_blocked: true }
+            }
+            let reps = if (requested_reps == 0) { 3 } else { requested_reps }
+            let target = if (reps >= 5) { StabilityGrade.Stable } else { StabilityGrade.Verified }
+            AdmissionPolicy { kind: .SideEffect, required_repetitions: reps, target_grade: target, isolated_resettable: true, dirty_repetition_blocked: false }
+        }
+    }
+}
+
+pub fn evaluate_grade(valid_design: bool, passed: u64, failed: u64, blocked: u64, required_runs: u64) -> StabilityGrade {
+    let total = passed + failed + blocked
+    if (!valid_design) {
+        if (total == 0) {
+            return .Draft
+        }
+        return .Broken
+    }
+    if (total == 0) {
+        return .Recorded
+    }
+    if (blocked > 0 && failed == 0) {
+        return .Blocked
+    }
+    if (passed == total && total >= required_runs && required_runs >= 5) {
+        return .Stable
+    }
+    if (passed == total && total >= required_runs) {
+        return .Verified
+    }
+    if (passed == total) {
+        return .Recorded
+    }
+    if (passed > 0 && failed > 0) {
+        return .Flaky
+    }
+    .Broken
+}
+
+test "tightened stability graph blocks skipping Verified" {
+    assert !can_transition(.Draft, .Stable)
+    assert !can_transition(.Recorded, .Stable)
+    assert !can_transition(.Flaky, .Stable)
+    assert !can_transition(.Blocked, .Stable)
+    assert !can_transition(.Stable, .Draft)
+    assert !can_transition(.Stable, .Recorded)
+    assert can_transition(.Recorded, .Verified)
+    assert can_transition(.Verified, .Stable)
+}
+
+test "side_effect requires reset hook for repetitions > 1" {
+    let blocked = false
+    let _ = resolve_policy(.SideEffect, 2, true, false) catch { StabilityError.SideEffectRepetitionBlocked => { blocked = true; AdmissionPolicy { kind: .SideEffect, required_repetitions: 1, target_grade: .Verified, isolated_resettable: false, dirty_repetition_blocked: true } }, _ => AdmissionPolicy { kind: .SideEffect, required_repetitions: 1, target_grade: .Verified, isolated_resettable: false, dirty_repetition_blocked: true } }
+    assert blocked
+    let def_p = resolve_policy(.SideEffect, 0, false, false) catch { _ => AdmissionPolicy { kind: .Readonly, required_repetitions: 0, target_grade: .Draft, isolated_resettable: false, dirty_repetition_blocked: false } }
+    assert def_p.required_repetitions == 1 && def_p.dirty_repetition_blocked
+    let ok_p = resolve_policy(.SideEffect, 5, true, true) catch { _ => AdmissionPolicy { kind: .Readonly, required_repetitions: 0, target_grade: .Draft, isolated_resettable: false, dirty_repetition_blocked: false } }
+    assert ok_p.target_grade == .Stable && !ok_p.dirty_repetition_blocked
+}
+
+test "evaluate_grade handles invalid design, flaky, partial blocked, and insufficient runs" {
+    assert evaluate_grade(false, 0, 0, 0, 1) == .Draft
+    assert evaluate_grade(false, 1, 0, 0, 1) == .Broken
+    assert evaluate_grade(true, 3, 2, 0, 5) == .Flaky
+    assert evaluate_grade(true, 5, 0, 0, 5) == .Stable
+    assert evaluate_grade(true, 3, 0, 0, 3) == .Verified
+    assert evaluate_grade(true, 2, 0, 1, 3) == .Blocked
+    assert evaluate_grade(true, 2, 0, 0, 5) == .Recorded
+}
