@@ -55,11 +55,6 @@
       "size": 849
     },
     {
-      "path": "scripts/validate-test-cases.mjs",
-      "sha256": "a453b3aebfdb05e08eba738675fd081839d3084c3bb79d02f5b3f381a8256ab1",
-      "size": 17808
-    },
-    {
       "path": "ADAPTATION.md",
       "sha256": "de7f8741d1aba3d0609a13c5e9b13b426d1cd5d752889f24a6df66b651a0d2f3",
       "size": 600

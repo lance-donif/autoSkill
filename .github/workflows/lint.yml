@@ -65,9 +65,24 @@ jobs:
           blood pkg fetch
           ./scripts/check.sh gate
 
-      - name: Syntax-check shell and Node entry scripts
+      - name: Syntax-check shell, plugin, and Node entry scripts
         run: |
           set -euo pipefail
           sh -n scripts/setup-linux.sh skills/autoskill/autoskill
+          node --check plugin/index.js
+          node --check plugin/client.js
           node --check skills/autoskill/scripts/captcha-marrow.mjs
           node --check skills/autoskill/scripts/export-report.mjs
+          node --input-type=module -e "
+            import assert from 'node:assert/strict';
+            import { readFileSync } from 'node:fs';
+            import * as plugin from './plugin/index.js';
+            const pkg = JSON.parse(readFileSync('./package.json', 'utf8'));
+            assert.equal(pkg.name, 'dsh-plugin-autoskill');
+            assert.equal(pkg.exports['./client'], './plugin/client.js');
+            assert.ok(pkg.dsh?.bundle?.patch && pkg.dsh?.client && pkg.engines?.dsh);
+            assert.equal(plugin.name, 'dsh-plugin-autoskill');
+            assert.equal(plugin.Config({ port: 9123 }).port, 9123);
+            assert.throws(() => plugin.Config({ port: 1 }));
+            console.log('DSH_CONTRACT_OK');
+          "

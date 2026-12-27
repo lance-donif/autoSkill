@@ -27,4 +27,4 @@
 
 ## 三、无浏览器流程（详见 [SKILL.md](../SKILL.md)）
 
-拆解与 `kind→type` 映射见 [SKILL.md](../SKILL.md)，工作簿列格式见 [workbook-rules.md](workbook-rules.md)。示例网址/邮箱统一用 `.example.test` 或 `127.0.0.1`；导出后执行 `node scripts/validate-test-cases.mjs <工作簿.xlsx> --expected-items <叶组数> --expected-cases <用例数>`。
+拆解与 `kind→type` 映射见 [SKILL.md](../SKILL.md)，工作簿列格式见 [workbook-rules.md](workbook-rules.md)。示例网址/邮箱统一用 `.example.test` 或 `127.0.0.1`；导出 14 列工作簿请执行 `autoskill-blood report <project> [out_dir] [meta.json]`（旧版 `scripts/validate-test-cases.mjs` 已移除）。

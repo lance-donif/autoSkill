@@ -11,4 +11,4 @@
 
 在 test-cases 校验主表，项数即叶组数。仅空范围单根表可用 `--expected-cases 0`，警告非通过。
 
-`node scripts/validate-test-cases.mjs <表.xlsx> --expected-items <项数> --expected-cases <例数>`
+旧版 `scripts/validate-test-cases.mjs` 已在 Blood 重写中移除；导出 14 列标准工作簿与基础校验请使用 `autoskill-blood report <project> [out_dir] [meta.json]`。

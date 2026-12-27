@@ -1,11 +1,50 @@
 {
-  "name": "autoskill",
+  "name": "dsh-plugin-autoskill",
   "version": "0.3.0",
   "private": true,
   "type": "module",
-  "description": "autoSkill: single Blood CLI (bsqlite + http + playwright-cli) with pure HTML/CSS/JS frontend and AI skills.",
+  "description": "autoSkill: single Blood CLI (bsqlite + http + playwright-cli) with pure HTML/CSS/JS frontend, AI skills, and DSH plugin shell.",
+  "main": "./plugin/index.js",
+  "exports": {
+    ".": "./plugin/index.js",
+    "./client": "./plugin/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "plugin",
+    "frontend",
+    "skills",
+    "locale",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml",
+      "platforms": [
+        "win32",
+        "linux"
+      ]
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-tool"
+      ]
+    }
+  },
   "engines": {
-    "node": ">=24"
+    "node": ">=24",
+    "dsh": "^0.2.2-rc.1 || ^0.3.0-alpha.1"
   },
   "dependencies": {
     "@playwright/cli": "0.1.27",
