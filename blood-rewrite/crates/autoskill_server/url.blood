@@ -1,0 +1,221 @@
+namespace autoskill_server
+
+priv struct ParsedUrl {
+    scheme: str
+    host: str
+    port: str
+    path: str
+    hash: str
+    origin: str
+}
+
+priv fn find_byte(s: str, target: u8, start: u64) -> Option<u64> {
+    let i = start
+    while (i < s.len()) {
+        if (s.byte(i) == target) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn strip_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while (end > 0 && s.byte(end - 1) == 47) {
+        end -= 1
+    }
+    if (end == 0) { "" } else { s[0..end].clone() }
+}
+
+priv fn parse_http_url(raw: str) -> Option<ParsedUrl> {
+    let text = raw.trim()
+    let scheme = ""
+    let rest = ""
+    if (text.len() >= 8 && ascii_lower(text[0..8].clone()) == "https://") {
+        scheme = "https"
+        rest = text[8..text.len()].clone()
+    } else if (text.len() >= 7 && ascii_lower(text[0..7].clone()) == "http://") {
+        scheme = "http"
+        rest = text[7..text.len()].clone()
+    } else {
+        return .None
+    }
+
+    let auth_end = rest.len()
+    match find_byte(rest, 47, 0) { .Some(i) => { if (i < auth_end) { auth_end = i } }, .None => () }
+    match find_byte(rest, 63, 0) { .Some(i) => { if (i < auth_end) { auth_end = i } }, .None => () }
+    match find_byte(rest, 35, 0) { .Some(i) => { if (i < auth_end) { auth_end = i } }, .None => () }
+    let authority = rest[0..auth_end].clone()
+    if (authority == "") {
+        return .None
+    }
+    // Reject userinfo in authority check edge case by stripping up to '@'
+    let host_port = authority.clone()
+    match find_byte(authority, 64, 0) {
+        .Some(at) => { host_port = authority[(at + 1)..authority.len()].clone() }
+        .None => ()
+    }
+    if (host_port == "") {
+        return .None
+    }
+    let host = host_port.clone()
+    let port = ""
+    match find_byte(host_port, 58, 0) {
+        .Some(col) => {
+            host = ascii_lower(host_port[0..col].clone())
+            port = host_port[(col + 1)..host_port.len()].clone()
+        }
+        .None => {
+            host = ascii_lower(host_port)
+        }
+    }
+    if (host == "") {
+        return .None
+    }
+    // Normalize default ports per URL spec
+    if ((scheme == "http" && port == "80") || (scheme == "https" && port == "443")) {
+        port = ""
+    }
+    let tail = if (auth_end < rest.len()) { rest[auth_end..rest.len()].clone() } else { "/" }
+    let path_end = tail.len()
+    match find_byte(tail, 63, 0) { .Some(i) => { if (i < path_end) { path_end = i } }, .None => () }
+    match find_byte(tail, 35, 0) { .Some(i) => { if (i < path_end) { path_end = i } }, .None => () }
+    let path = if (path_end == 0) { "/" } else { tail[0..path_end].clone() }
+    if (!path.starts_with("/")) { path = "/" }
+    let hash = match find_byte(tail, 35, 0) {
+        .Some(hi) => tail[hi..tail.len()].clone()
+        .None => ""
+    }
+    let origin = if (port == "") { "${scheme}://${host}" } else { "${scheme}://${host}:${port}" }
+    .Some(ParsedUrl { scheme: scheme, host: host.clone(), port: port.clone(), path: path, hash: hash, origin: origin })
+}
+
+pub fn same_origin_or_https_upgrade(actual: str, expected: str, allow_downgrade: bool) -> bool {
+    match (parse_http_url(actual), parse_http_url(expected)) {
+        (.Some(a), .Some(e)) => {
+            if (a.origin == e.origin) { return true }
+            if (a.host != e.host || a.port != "" || e.port != "") { return false }
+            if (e.scheme == "http" && a.scheme == "https") { return true }
+            if (allow_downgrade && e.scheme == "https" && a.scheme == "http") { return true }
+            false
+        }
+        _ => false
+    }
+}
+
+pub fn url_origin_path(raw_url: str) -> str {
+    match parse_http_url(raw_url) {
+        .Some(p) => "${p.origin}${p.path}"
+        .None => ""
+    }
+}
+
+pub fn normalize_route_path(raw_path: str) -> str {
+    let text = raw_path.trim()
+    if (text == "" || text == "about:blank" || text.starts_with("chrome-error:")) {
+        return ""
+    }
+    match parse_http_url(text) {
+        .Some(p) => {
+            let base = strip_trailing_slashes(p.path)
+            let base_path = if (base == "") { "/" } else { base }
+            let hash_part = ""
+            if (p.hash.starts_with("#/") || p.hash.starts_with("#!/")) {
+                let h_end = match find_byte(p.hash, 63, 0) { .Some(q) => q, .None => p.hash.len() }
+                hash_part = strip_trailing_slashes(p.hash[0..h_end].clone())
+            }
+            if (hash_part != "") { "${base_path}${hash_part}" } else { base_path }
+        }
+        .None => {
+            if (!text.starts_with("/")) {
+                return ""
+            }
+            let q_idx = find_byte(text, 63, 0)
+            let h_idx = find_byte(text, 35, 0)
+            match h_idx {
+                .Some(hi) => {
+                    let h = text[hi..text.len()].clone()
+                    if (h.starts_with("#/") || h.starts_with("#!/")) {
+                        let base_end = match q_idx {
+                            .Some(qi) => if (qi < hi) { qi } else { hi }
+                            .None => hi
+                        }
+                        let base = strip_trailing_slashes(text[0..base_end].clone())
+                        let base_path = if (base == "") { "/" } else { base }
+                        let h_end = match find_byte(h, 63, 0) { .Some(q) => q, .None => h.len() }
+                        let hp = strip_trailing_slashes(h[0..h_end].clone())
+                        return "${base_path}${hp}"
+                    }
+                    let clean_end = match q_idx {
+                        .Some(qi) => if (qi < hi) { qi } else { hi }
+                        .None => hi
+                    }
+                    let clean = strip_trailing_slashes(text[0..clean_end].clone())
+                    if (clean == "") { "/" } else { clean }
+                }
+                .None => {
+                    let clean_end = match q_idx { .Some(qi) => qi, .None => text.len() }
+                    let clean = strip_trailing_slashes(text[0..clean_end].clone())
+                    if (clean == "") { "/" } else { clean }
+                }
+            }
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct CheckOriginReq {
+    actual: str
+    expected: str
+    allow_downgrade: bool = false
+}
+
+@derive(std.Json)
+priv struct CheckOriginResp {
+    ok: bool
+    allowed: bool
+    origin_path: str
+    route_path: str
+    backend: str
+}
+
+pub fn route_url_check_origin(state: PersistedState, body: str) -> RouteResult {
+    let parsed = std.json.decode<CheckOriginReq>(body) catch {
+        _ => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
+                state: clone_state(state)
+                dirty: false
+            }
+        }
+    }
+    let resp = CheckOriginResp {
+        ok: true
+        allowed: same_origin_or_https_upgrade(parsed.actual, parsed.expected, parsed.allow_downgrade)
+        origin_path: url_origin_path(parsed.actual)
+        route_path: normalize_route_path(parsed.actual)
+        backend: "blood"
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(resp))
+        state: clone_state(state)
+        dirty: false
+    }
+}
+
+test "R64 url origin, https upgrade, and route normalization match core/url.mts" {
+    assert same_origin_or_https_upgrade("https://shop.test/orders", "http://shop.test/", false)
+    assert !same_origin_or_https_upgrade("http://shop.test/orders", "https://shop.test/", false)
+    assert same_origin_or_https_upgrade("http://shop.test/orders", "https://shop.test/", true)
+    assert !same_origin_or_https_upgrade("https://shop.test:8443/a", "http://shop.test/a", false)
+    assert !same_origin_or_https_upgrade("https://evil.test/a", "https://shop.test/a", false)
+    assert same_origin_or_https_upgrade("http://shop.test:80/a", "http://shop.test/b", false)
+    assert url_origin_path("https://shop.test/orders?id=1#top") == "https://shop.test/orders"
+    assert normalize_route_path("about:blank") == ""
+    assert normalize_route_path("chrome-error://chromewebdata/") == ""
+    assert normalize_route_path("https://shop.test/app/#/orders/?tab=1") == "/app#/orders"
+    assert normalize_route_path("/goods/?sort=asc") == "/goods"
+    let r = route_url_check_origin(empty_state(), "{\"actual\":\"https://shop.test/orders?id=1\",\"expected\":\"http://shop.test\"}")
+    assert r.response.starts_with("HTTP/1.1 200 OK") && r.response.contains("\"allowed\":true") && r.response.contains("\"route_path\":\"/orders\"")
+}
