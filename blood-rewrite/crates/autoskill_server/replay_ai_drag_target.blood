@@ -631,14 +631,10 @@ pub fn route_replay_ai_turn_eval(state: PersistedState, body: str) -> RouteResul
     }
 }
 
-pub fn route_core_target_semantics_eval(state: PersistedState, body: str) -> RouteResult {
-    let req = std.json.decode<RtsTargetSemReq>(body) catch {
+pub fn cli_target_semantics_json(raw_json: str) -> (i64, str) {
+    let req = std.json.decode<RtsTargetSemReq>(raw_json) catch {
         std.json.Bad { .. } => {
-            return RouteResult {
-                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
-                state: clone_state(state),
-                dirty: false,
-            }
+            return (2, "{\"ok\":false,\"error\":\"invalid_json\"}")
         }
     }
     let resp = RtsTargetSemResp { ok: true, backend: "blood" }
@@ -666,14 +662,22 @@ pub fn route_core_target_semantics_eval(state: PersistedState, body: str) -> Rou
     } else if (req.op == "read_safe_input") {
         resp.text = rts_read_safe_input_ts(req.tag_name.clone(), req.input_type.clone(), req.autocomplete.clone(), req.value.clone())
     } else {
+        return (1, "{\"ok\":false,\"error\":\"unknown_op\"}")
+    }
+    (0, std.json.encode(resp))
+}
+
+pub fn route_core_target_semantics_eval(state: PersistedState, body: str) -> RouteResult {
+    let (code, out_json) = cli_target_semantics_json(body)
+    if (code != 0) {
         return RouteResult {
-            response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"unknown_op\"}"),
+            response: http_json_response(400, "Bad Request", out_json),
             state: clone_state(state),
             dirty: false,
         }
     }
     RouteResult {
-        response: http_json_response(200, "OK", std.json.encode(resp)),
+        response: http_json_response(200, "OK", out_json),
         state: clone_state(state),
         dirty: false,
     }

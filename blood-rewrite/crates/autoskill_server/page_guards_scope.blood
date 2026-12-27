@@ -1,0 +1,1935 @@
+namespace autoskill_server
+
+// R80: Pure deterministic logic migrated from:
+// - skills/autoskill/app/autoskill/page-guards.mts
+// - skills/autoskill/app/autoskill/page-scope.mts
+// Windows-native compatible, zero fs/http/DB I/O, zero async.
+
+priv const PGS_MAX_PAGE_GUARD_RULES: u64 = 32
+priv const PGS_MAX_FIELD_LENGTH: u64 = 300
+
+priv const PGS_SCOPE_MODE: str = "single_page_deep_dive"
+priv const PGS_FULL_COVERAGE_SCOPE_MODE: str = "full_coverage"
+
+priv const PGS_SCOPE_FENCE_RULE: str = "仅深挖本次新增/修改的目标功能页面及其纵向子流程（弹窗/配置页/详情页/发布流转），复用项目共享登录态，严禁横向点击全局导航栏漫游其他无关功能页面"
+priv const PGS_FULL_COVERAGE_FENCE_RULE: str = "全量覆盖模式：须按 entry_ledger 逐批巡航所有未扫同源路由与导航入口，并只读展开弹窗/抽屉/Tab 抓取深层控件；严禁仅测首页或单一模块后提前收工"
+
+// ---------------------------------------------------------------------------
+// Data structs (all prefixed with Pgs / pgs_)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct PgsGuardRuleInput {
+    pub id: str = ""
+    pub name: str = ""
+    pub kind: str = ""
+    pub has_enabled: bool = false
+    pub enabled: bool = true
+    pub trigger: str = ""
+    pub url_pattern: str = ""
+    pub overlay_selector: str = ""
+    pub text_match: str = ""
+    pub dismiss_selector: str = ""
+    pub dismiss_text: str = ""
+}
+
+@derive(std.Json)
+pub struct PgsGuardRule {
+    pub id: str = ""
+    pub name: str = ""
+    pub kind: str = ""
+    pub enabled: bool = true
+    pub trigger: str = ""
+    pub url_pattern: str = ""
+    pub overlay_selector: str = ""
+    pub text_match: str = ""
+    pub dismiss_selector: str = ""
+    pub dismiss_text: str = ""
+}
+
+@derive(std.Json)
+pub struct PgsGuardsReq {
+    pub op: str = ""
+    pub text: str = ""
+    pub haystack: str = ""
+    pub url: str = ""
+    pub pattern: str = ""
+    pub where: str = "页面守卫"
+    pub rules: Vec<PgsGuardRuleInput> = []
+    pub env_rules: Vec<PgsGuardRuleInput> = []
+}
+
+@derive(std.Json)
+pub struct PgsGuardsResp {
+    pub ok: bool = true
+    pub op: str = ""
+    pub error: str = ""
+    pub matched: bool = false
+    pub rules: Vec<PgsGuardRule> = []
+    pub rule_count: u64 = 0
+    pub backend: str = "blood"
+}
+
+@derive(std.Json)
+pub struct PgsQueryParam {
+    pub key: str = ""
+    pub value: str = ""
+}
+
+@derive(std.Json)
+pub struct PgsScopedCase {
+    pub id: str = ""
+    pub module: str = ""
+    pub title: str = ""
+    pub start_url: str = ""
+    pub auto_start_url: str = ""
+    pub auto_request_path: str = ""
+    pub requirement_ids: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct PgsScopeReq {
+    pub op: str = ""
+    pub coverage_mode: str = ""
+    pub url: str = ""
+    pub entry_url: str = ""
+    pub candidate_url: str = ""
+    pub prompt: str = ""
+    pub target_url: str = ""
+    pub segment: str = ""
+    pub include_query_keys: bool = false
+    pub auth_ui_case: str = ""
+    pub auth_api_case: str = ""
+    pub cases: Vec<PgsScopedCase> = []
+}
+
+@derive(std.Json)
+pub struct PgsScopeResp {
+    pub ok: bool = true
+    pub op: str = ""
+    pub error: str = ""
+    pub matched: bool = false
+    pub mode: str = ""
+    pub target_route: str = ""
+    pub module_hint: str = ""
+    pub scope_fence_rule: str = ""
+    pub origin: str = ""
+    pub route: str = ""
+    pub base_route: str = ""
+    pub feature_segment: str = ""
+    pub pattern: str = ""
+    pub placeholder: str = ""
+    pub is_dynamic: bool = false
+    pub dynamic_count: u64 = 0
+    pub segments: Vec<str> = []
+    pub query_keys: Vec<str> = []
+    pub params: Vec<PgsQueryParam> = []
+    pub login_cases: Vec<PgsScopedCase> = []
+    pub matched_page_cases: Vec<PgsScopedCase> = []
+    pub total_project_cases: u64 = 0
+    pub omitted_unrelated_cases: u64 = 0
+    pub backend: str = "blood"
+}
+
+priv struct PgsParsedScopeUrl {
+    origin: str
+    route: str
+    base_route: str
+    segments: Vec<str>
+    feature_segment: str
+    params: Vec<PgsQueryParam>
+}
+
+// ---------------------------------------------------------------------------
+// Basic string / byte / vec helpers (all using std.bytes.of_str / std.text.show)
+// ---------------------------------------------------------------------------
+
+priv fn pgs_trim(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    let lo: u64 = 0
+    while (lo < n && (b[lo] == 32 || b[lo] == 9 || b[lo] == 10 || b[lo] == 13)) {
+        lo += 1
+    }
+    let hi = n
+    while (hi > lo && (b[hi - 1] == 32 || b[hi - 1] == 9 || b[hi - 1] == 10 || b[hi - 1] == 13)) {
+        hi -= 1
+    }
+    if (lo == 0 && hi == n) {
+        return s.clone()
+    }
+    s[lo..hi].clone()
+}
+
+priv fn pgs_ascii_lower(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < b.len()) {
+        let c = b[i]
+        if (c >= 65 && c <= 90) {
+            out.push(c + 32)
+        } else {
+            out.push(c)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) catch { _ => s.clone() }
+}
+
+priv fn pgs_is_ascii_alpha(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+priv fn pgs_is_ascii_lower(c: u8) -> bool {
+    c >= 97 && c <= 122
+}
+
+priv fn pgs_is_ascii_digit(c: u8) -> bool {
+    c >= 48 && c <= 57
+}
+
+priv fn pgs_is_ascii_alnum(c: u8) -> bool {
+    pgs_is_ascii_alpha(c) || pgs_is_ascii_digit(c)
+}
+
+priv fn pgs_is_hex_char(c: u8) -> bool {
+    pgs_is_ascii_digit(c) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+}
+
+priv fn pgs_is_word_byte(c: u8) -> bool {
+    pgs_is_ascii_alnum(c) || c == 95 || c == 45
+}
+
+priv fn pgs_clone_str_vec(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < xs.len()) {
+        out.push(xs[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn pgs_clone_param_vec(xs: Vec<PgsQueryParam>) -> Vec<PgsQueryParam> {
+    let out: Vec<PgsQueryParam> = []
+    let i: u64 = 0
+    while (i < xs.len()) {
+        out.push(PgsQueryParam {
+            key: xs[i].key.clone(),
+            value: xs[i].value.clone(),
+        })
+        i += 1
+    }
+    out
+}
+
+priv fn pgs_clone_rule(r: PgsGuardRule) -> PgsGuardRule {
+    PgsGuardRule {
+        id: r.id.clone(),
+        name: r.name.clone(),
+        kind: r.kind.clone(),
+        enabled: r.enabled,
+        trigger: r.trigger.clone(),
+        url_pattern: r.url_pattern.clone(),
+        overlay_selector: r.overlay_selector.clone(),
+        text_match: r.text_match.clone(),
+        dismiss_selector: r.dismiss_selector.clone(),
+        dismiss_text: r.dismiss_text.clone(),
+    }
+}
+
+priv fn pgs_clone_case(c: PgsScopedCase) -> PgsScopedCase {
+    PgsScopedCase {
+        id: c.id.clone(),
+        module: c.module.clone(),
+        title: c.title.clone(),
+        start_url: c.start_url.clone(),
+        auto_start_url: c.auto_start_url.clone(),
+        auto_request_path: c.auto_request_path.clone(),
+        requirement_ids: pgs_clone_str_vec(c.requirement_ids.clone()),
+    }
+}
+
+priv fn pgs_str_vec_contains(xs: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0
+    while (i < xs.len()) {
+        if (xs[i] == needle) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn pgs_split_char(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while (i < n) {
+        if (b[i] == sep) {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(s[start..n].clone())
+    out
+}
+
+priv fn pgs_join_str(xs: Vec<str>, sep: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while (i < xs.len()) {
+        if (i > 0) {
+            out.push(sep.clone())
+        }
+        out.push(xs[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn pgs_sort_str_vec(xs: Vec<str>) -> Vec<str> {
+    let out = pgs_clone_str_vec(xs)
+    let n = out.len()
+    let i: u64 = 0
+    while (i < n) {
+        let j = i + 1
+        while (j < n) {
+            if (out[j] < out[i]) {
+                let tmp = out[i].clone()
+                out[i] = out[j].clone()
+                out[j] = tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn pgs_extract_url_origin_path_hash(raw: str) -> (str, str, str, str) {
+    // Returns (origin_lower, pathname, search_without_q, hash_with_hash)
+    let lower = pgs_ascii_lower(raw.clone())
+    let scheme_len: u64 = 0
+    if (lower.starts_with("https://")) {
+        scheme_len = 8
+    } else if (lower.starts_with("http://")) {
+        scheme_len = 7
+    } else {
+        return ("", "", "", "")
+    }
+    let b = std.bytes.of_str(raw)
+    let n = b.len()
+    let host_end = n
+    let i = scheme_len
+    while (i < n) {
+        let c = b[i]
+        if (c == 47 || c == 63 || c == 35) {
+            host_end = i
+            break
+        }
+        i += 1
+    }
+    let origin = pgs_ascii_lower(raw[0..host_end].clone())
+    let rest = raw[host_end..n].clone()
+    let hash_idx = rest.find("#") ?? rest.len()
+    let before_hash = rest[0..hash_idx].clone()
+    let hash_part = ""
+    if (hash_idx < rest.len()) {
+        hash_part = rest[hash_idx..rest.len()].clone()
+    }
+    let q_idx = before_hash.find("?") ?? before_hash.len()
+    let pathname = before_hash[0..q_idx].clone()
+    if (pathname == "") {
+        pathname = "/"
+    }
+    let search_part = ""
+    if (q_idx < before_hash.len()) {
+        search_part = before_hash[(q_idx + 1)..before_hash.len()].clone()
+    }
+    (origin, pathname, search_part, hash_part)
+}
+
+priv fn pgs_extract_url_pathname(url: str) -> str {
+    let (_, pathname, _, _) = pgs_extract_url_origin_path_hash(pgs_trim(url))
+    pgs_ascii_lower(pathname)
+}
+
+priv fn pgs_bad_request_with_state(state: PersistedState, msg: str) -> RouteResult {
+    RouteResult {
+        response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"${msg}\"}"),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// page-guards.mts pure deterministic logic
+// ---------------------------------------------------------------------------
+
+priv fn pgs_is_forbidden_auto_dismiss_text(text: str) -> bool {
+    let lower = pgs_ascii_lower(text)
+    lower.contains("删除") || lower.contains("移除") || lower.contains("注销") ||
+    lower.contains("清空") || lower.contains("撤销") || lower.contains("卸载") ||
+    lower.contains("作废") || lower.contains("解绑") || lower.contains("停用") ||
+    lower.contains("禁用账号") || lower.contains("确认支付") || lower.contains("确认下单") ||
+    lower.contains("delete") || lower.contains("remove") || lower.contains("destroy") ||
+    lower.contains("uninstall") || lower.contains("revoke") ||
+    lower.contains("操作失败") || lower.contains("保存失败") || lower.contains("提交失败") ||
+    lower.contains("请求失败") || lower.contains("系统异常") || lower.contains("服务器错误") ||
+    lower.contains("权限不足") || lower.contains("无权访问") || lower.contains("余额不足") ||
+    lower.contains("校验不通过") || lower.contains("不能为空") || lower.contains("请填写") ||
+    lower.contains("请输入") ||
+    lower.contains("operation failed") || lower.contains("permission denied") ||
+    lower.contains("access denied") || lower.contains("forbidden") ||
+    lower.contains("validation failed")
+}
+
+priv fn pgs_is_valid_guard_id(id: str) -> bool {
+    // /^[a-z0-9][a-z0-9_-]{0,47}$/
+    let b = std.bytes.of_str(id)
+    let n = b.len()
+    if (n == 0 || n > 48) {
+        return false
+    }
+    let first = b[0]
+    if (!pgs_is_ascii_lower(first) && !pgs_is_ascii_digit(first)) {
+        return false
+    }
+    let i: u64 = 1
+    while (i < n) {
+        let c = b[i]
+        if (!pgs_is_ascii_lower(c) && !pgs_is_ascii_digit(c) && c != 45 && c != 95) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn pgs_is_guard_kind(kind: str) -> bool {
+    kind == "dismiss_modal" || kind == "relogin"
+}
+
+priv fn pgs_is_guard_trigger(trigger: str) -> bool {
+    trigger == "on_open" || trigger == "on_occluded" || trigger == "both"
+}
+
+priv fn pgs_clean_guard_field(raw: str, label: str, where_ctx: str) -> (bool, str, str) {
+    let trimmed = pgs_trim(raw)
+    if (std.bytes.of_str(trimmed).len() > PGS_MAX_FIELD_LENGTH) {
+        return (false, "", "${where_ctx}的${label}长度不能超过 ${PGS_MAX_FIELD_LENGTH}")
+    }
+    (true, trimmed, "")
+}
+
+priv fn pgs_normalize_single_rule(item: PgsGuardRuleInput, index: u64, where_ctx: str) -> (bool, PgsGuardRule, str) {
+    let raw_id = pgs_trim(item.id.clone())
+    if (raw_id == "") {
+        let _idx1 = index + 1; raw_id = "guard-${_idx1}"
+    }
+    if (!pgs_is_valid_guard_id(raw_id.clone())) {
+        let _n = index + 1; return (false, PgsGuardRule {}, "${where_ctx}第 ${_n} 条规则的标识只能使用小写字母、数字、短横线和下划线")
+    }
+    let rule_where = "${where_ctx}规则「${raw_id}」"
+    if (!pgs_is_guard_kind(item.kind.clone())) {
+        return (false, PgsGuardRule {}, "${rule_where}的类型只能是 dismiss_modal 或 relogin")
+    }
+    let enabled = true
+    if (item.has_enabled) {
+        enabled = item.enabled
+    }
+    let raw_trigger = pgs_trim(item.trigger.clone())
+    if (raw_trigger == "") {
+        if (item.kind == "dismiss_modal") {
+            raw_trigger = "both"
+        } else {
+            raw_trigger = "on_open"
+        }
+    }
+    if (!pgs_is_guard_trigger(raw_trigger.clone())) {
+        return (false, PgsGuardRule {}, "${rule_where}的 trigger 只能是 on_open、on_occluded 或 both")
+    }
+    let (ok_name, name_clean, err_name) = pgs_clean_guard_field(item.name.clone(), "名称", rule_where.clone())
+    if (!ok_name) { return (false, PgsGuardRule {}, err_name) }
+    let name = name_clean
+    if (name == "") { name = raw_id.clone() }
+
+    let (ok_url, url_pattern, err_url) = pgs_clean_guard_field(item.url_pattern.clone(), "网址匹配", rule_where.clone())
+    if (!ok_url) { return (false, PgsGuardRule {}, err_url) }
+
+    let (ok_ov, overlay_selector, err_ov) = pgs_clean_guard_field(item.overlay_selector.clone(), "遮罩选择器", rule_where.clone())
+    if (!ok_ov) { return (false, PgsGuardRule {}, err_ov) }
+
+    let (ok_tm, text_match, err_tm) = pgs_clean_guard_field(item.text_match.clone(), "文本匹配", rule_where.clone())
+    if (!ok_tm) { return (false, PgsGuardRule {}, err_tm) }
+
+    let (ok_ds, dismiss_selector, err_ds) = pgs_clean_guard_field(item.dismiss_selector.clone(), "关闭按钮选择器", rule_where.clone())
+    if (!ok_ds) { return (false, PgsGuardRule {}, err_ds) }
+
+    let (ok_dt, dismiss_text, err_dt) = pgs_clean_guard_field(item.dismiss_text.clone(), "关闭按钮文本", rule_where.clone())
+    if (!ok_dt) { return (false, PgsGuardRule {}, err_dt) }
+
+    if (item.kind == "dismiss_modal") {
+        if (overlay_selector == "" && text_match == "") {
+            return (false, PgsGuardRule {}, "${rule_where}至少需要指定 overlay_selector 或 text_match")
+        }
+        if (dismiss_selector == "" && dismiss_text == "") {
+            return (false, PgsGuardRule {}, "${rule_where}至少需要指定 dismiss_selector 或 dismiss_text")
+        }
+    } else if (url_pattern == "" && overlay_selector == "" && text_match == "") {
+        return (false, PgsGuardRule {}, "${rule_where}至少需要指定 url_pattern、overlay_selector 或 text_match")
+    }
+
+    (true, PgsGuardRule {
+        id: raw_id,
+        name: name,
+        kind: item.kind.clone(),
+        enabled: enabled,
+        trigger: raw_trigger,
+        url_pattern: url_pattern,
+        overlay_selector: overlay_selector,
+        text_match: text_match,
+        dismiss_selector: dismiss_selector,
+        dismiss_text: dismiss_text,
+    }, "")
+}
+
+priv fn pgs_normalize_page_guards(raw_rules: Vec<PgsGuardRuleInput>, where_ctx: str) -> (bool, Vec<PgsGuardRule>, str) {
+    let eff_where = pgs_trim(where_ctx)
+    if (eff_where == "") {
+        eff_where = "页面守卫"
+    }
+    if (raw_rules.len() > PGS_MAX_PAGE_GUARD_RULES) {
+        return (false, [], "${eff_where}最多允许 ${PGS_MAX_PAGE_GUARD_RULES} 条规则")
+    }
+    let out: Vec<PgsGuardRule> = []
+    let seen: Vec<str> = []
+    let i: u64 = 0
+    while (i < raw_rules.len()) {
+        let (ok, rule, err) = pgs_normalize_single_rule(raw_rules[i].clone(), i, eff_where.clone())
+        if (!ok) {
+            return (false, [], err)
+        }
+        if (pgs_str_vec_contains(seen.clone(), rule.id.clone())) {
+            return (false, [], "${eff_where}的规则标识 ${rule.id} 重复")
+        }
+        seen.push(rule.id.clone())
+        out.push(rule)
+        i += 1
+    }
+    (true, out, "")
+}
+
+priv fn pgs_safe_normalize_stored_guards(raw_rules: Vec<PgsGuardRuleInput>) -> Vec<PgsGuardRule> {
+    let (ok, norm, _) = pgs_normalize_page_guards(raw_rules.clone(), "页面守卫")
+    if (ok) {
+        return norm
+    }
+    let out: Vec<PgsGuardRule> = []
+    let seen: Vec<str> = []
+    let i: u64 = 0
+    while (i < raw_rules.len() && out.len() < PGS_MAX_PAGE_GUARD_RULES) {
+        let (ok_one, rule, _) = pgs_normalize_single_rule(raw_rules[i].clone(), i, "页面守卫")
+        if (ok_one && !pgs_str_vec_contains(seen.clone(), rule.id.clone())) {
+            seen.push(rule.id.clone())
+            out.push(rule)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn pgs_upsert_guard_rule(mut merged: Vec<PgsGuardRule>, rule: PgsGuardRule) {
+    let i: u64 = 0
+    while (i < merged.len()) {
+        if (merged[i].id == rule.id) {
+            merged[i] = rule.clone()
+            return
+        }
+        i += 1
+    }
+    merged.push(rule.clone())
+}
+
+priv fn pgs_resolve_effective_page_guards(base_rules: Vec<PgsGuardRuleInput>, env_rules: Vec<PgsGuardRuleInput>) -> Vec<PgsGuardRule> {
+    let merged: Vec<PgsGuardRule> = []
+    let base_norm = pgs_safe_normalize_stored_guards(base_rules)
+    let i: u64 = 0
+    while (i < base_norm.len()) {
+        pgs_upsert_guard_rule(mut merged, pgs_clone_rule(base_norm[i].clone()))
+        i += 1
+    }
+    let env_norm = pgs_safe_normalize_stored_guards(env_rules)
+    let j: u64 = 0
+    while (j < env_norm.len()) {
+        pgs_upsert_guard_rule(mut merged, pgs_clone_rule(env_norm[j].clone()))
+        j += 1
+    }
+    let out: Vec<PgsGuardRule> = []
+    let k: u64 = 0
+    while (k < merged.len()) {
+        if (merged[k].enabled) {
+            out.push(pgs_clone_rule(merged[k].clone()))
+        }
+        k += 1
+    }
+    out
+}
+
+priv fn pgs_matches_text_pattern(haystack: str, pattern: str) -> bool {
+    let trimmed = pgs_trim(pattern)
+    if (trimmed == "") {
+        return true
+    }
+    let parts = pgs_split_char(trimmed, 124)
+    let lower = pgs_ascii_lower(haystack)
+    let saw_term = false
+    let i: u64 = 0
+    while (i < parts.len()) {
+        let term = pgs_trim(parts[i].clone())
+        if (term != "") {
+            saw_term = true
+            if (lower.contains(pgs_ascii_lower(term))) {
+                return true
+            }
+        }
+        i += 1
+    }
+    !saw_term
+}
+
+priv fn pgs_matches_url_pattern(url: str, pattern: str) -> bool {
+    let trimmed = pgs_trim(pattern)
+    if (trimmed == "") {
+        return true
+    }
+    let parts = pgs_split_char(trimmed, 124)
+    let full = pgs_ascii_lower(url.clone())
+    let pathname = pgs_extract_url_pathname(url)
+    let saw_term = false
+    let i: u64 = 0
+    while (i < parts.len()) {
+        let term = pgs_trim(parts[i].clone())
+        if (term != "") {
+            saw_term = true
+            let tl = pgs_ascii_lower(term)
+            if (full.contains(tl.clone()) || (pathname != "" && pathname.contains(tl))) {
+                return true
+            }
+        }
+        i += 1
+    }
+    !saw_term
+}
+
+// ---------------------------------------------------------------------------
+// page-scope.mts pure deterministic logic
+// ---------------------------------------------------------------------------
+
+priv fn pgs_is_container_segment(seg_lower: str) -> bool {
+    seg_lower == "app" || seg_lower == "apps" || seg_lower == "console" ||
+    seg_lower == "portal" || seg_lower == "admin" || seg_lower == "manage" ||
+    seg_lower == "web" || seg_lower == "ui" || seg_lower == "v1" ||
+    seg_lower == "v2" || seg_lower == "v3" || seg_lower == "page" ||
+    seg_lower == "pages" || seg_lower == "view" || seg_lower == "views"
+}
+
+priv fn pgs_is_collection_leaf(seg_lower: str) -> bool {
+    seg_lower == "index" || seg_lower == "list" || seg_lower == "overview" ||
+    seg_lower == "home" || seg_lower == "main"
+}
+
+priv fn pgs_is_downstream_action_word(w: str) -> bool {
+    w == "config" || w == "configure" || w == "configuration" || w == "edit" ||
+    w == "editor" || w == "detail" || w == "details" || w == "publish" ||
+    w == "release" || w == "preview" || w == "wizard" || w == "step" ||
+    w == "steps" || w == "create" || w == "new" || w == "add" ||
+    w == "setup" || w == "debug" || w == "version" || w == "versions"
+}
+
+priv fn pgs_is_downstream_step_re(lower: str) -> bool {
+    // /^(?:step|wizard)[-_]?\d+$/i
+    let rest = ""
+    if (lower.starts_with("step")) {
+        rest = lower[4..lower.len()].clone()
+    } else if (lower.starts_with("wizard")) {
+        rest = lower[6..lower.len()].clone()
+    } else {
+        return false
+    }
+    let b = std.bytes.of_str(rest)
+    if (b.len() == 0) {
+        return false
+    }
+    let i: u64 = 0
+    if (b[0] == 45 || b[0] == 95) {
+        i = 1
+    }
+    if (i >= b.len()) {
+        return false
+    }
+    while (i < b.len()) {
+        if (!pgs_is_ascii_digit(b[i])) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn pgs_strip_page_ext(lower: str) -> str {
+    if (lower.ends_with(".html")) { return lower[0..(lower.len() - 5)].clone() }
+    if (lower.ends_with(".htm")) { return lower[0..(lower.len() - 4)].clone() }
+    if (lower.ends_with(".jsp")) { return lower[0..(lower.len() - 4)].clone() }
+    if (lower.ends_with(".php")) { return lower[0..(lower.len() - 4)].clone() }
+    if (lower.ends_with(".aspx")) { return lower[0..(lower.len() - 5)].clone() }
+    if (lower.ends_with(".asp")) { return lower[0..(lower.len() - 4)].clone() }
+    lower.clone()
+}
+
+priv fn pgs_is_downstream_action_token(token: str) -> bool {
+    let lower = pgs_strip_page_ext(pgs_ascii_lower(pgs_trim(token)))
+    if (lower == "") {
+        return false
+    }
+    pgs_is_downstream_action_word(lower.clone()) || pgs_is_downstream_step_re(lower)
+}
+
+priv fn pgs_is_all_digits(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if (b.len() == 0) { return false }
+    let i: u64 = 0
+    while (i < b.len()) {
+        if (!pgs_is_ascii_digit(b[i])) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn pgs_is_dynamic_date_segment(s: str) -> bool {
+    // /^\d{4}-\d{2}-\d{2}$/
+    let b = std.bytes.of_str(s)
+    if (b.len() != 10) { return false }
+    if (b[4] != 45 || b[7] != 45) { return false }
+    let i: u64 = 0
+    while (i < 10) {
+        if (i != 4 && i != 7 && !pgs_is_ascii_digit(b[i])) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn pgs_is_entity_id_segment(s: str) -> bool {
+    // /^(?:\d+|[0-9a-f]{8}-[0-9a-f-]{27}|[a-z]{1,6}_[a-z0-9]{4,})$/i
+    if (pgs_is_all_digits(s.clone())) {
+        return true
+    }
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    // UUID-like: 8 hex + '-' + 27 of [0-9a-f-]
+    if (n == 36 && b[8] == 45) {
+        let ok = true
+        let i: u64 = 0
+        while (i < 8) {
+            if (!pgs_is_hex_char(b[i])) { ok = false; break }
+            i += 1
+        }
+        if (ok) {
+            let j: u64 = 9
+            while (j < 36) {
+                if (!pgs_is_hex_char(b[j]) && b[j] != 45) { ok = false; break }
+                j += 1
+            }
+        }
+        if (ok) { return true }
+    }
+    // Prefixed ID: [a-z]{1,6}_[a-z0-9]{4,}
+    let us = s.find("_") ?? n
+    if (us >= 1 && us <= 6 && us < n && (n - us - 1) >= 4) {
+        let ok = true
+        let i: u64 = 0
+        while (i < us) {
+            if (!pgs_is_ascii_alpha(b[i])) { ok = false; break }
+            i += 1
+        }
+        if (ok) {
+            let j = us + 1
+            while (j < n) {
+                if (!pgs_is_ascii_alnum(b[j])) { ok = false; break }
+                j += 1
+            }
+        }
+        if (ok) { return true }
+    }
+    false
+}
+
+priv fn pgs_is_dynamic_hex_segment(s: str) -> bool {
+    // /^(?:[0-9a-f]{24,}|(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{16,})$/i
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    if (n < 16) { return false }
+    let has_digit = false
+    let has_alpha = false
+    let i: u64 = 0
+    while (i < n) {
+        let c = b[i]
+        if (!pgs_is_hex_char(c)) {
+            return false
+        }
+        if (pgs_is_ascii_digit(c)) { has_digit = true }
+        else { has_alpha = true }
+        i += 1
+    }
+    n >= 24 || (has_digit && has_alpha)
+}
+
+priv fn pgs_is_dynamic_dash_id(s: str) -> bool {
+    // /^(?!step-|wizard-)[a-z]{2,8}-\d{3,}$/i
+    let lower = pgs_ascii_lower(s.clone())
+    if (lower.starts_with("step-") || lower.starts_with("wizard-")) {
+        return false
+    }
+    let b = std.bytes.of_str(lower)
+    let n = b.len()
+    let dash = lower.find("-") ?? n
+    if (dash < 2 || dash > 8 || dash >= n || (n - dash - 1) < 3) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < dash) {
+        if (!pgs_is_ascii_lower(b[i])) { return false }
+        i += 1
+    }
+    let j = dash + 1
+    while (j < n) {
+        if (!pgs_is_ascii_digit(b[j])) { return false }
+        j += 1
+    }
+    true
+}
+
+priv fn pgs_is_dynamic_route_segment(segment: str) -> bool {
+    let token = pgs_trim(segment)
+    if (token == "") { return false }
+    if (pgs_is_dynamic_date_segment(token.clone())) { return true }
+    if (pgs_is_entity_id_segment(token.clone())) { return true }
+    if (pgs_is_dynamic_hex_segment(token.clone())) { return true }
+    pgs_is_dynamic_dash_id(token)
+}
+
+priv fn pgs_dynamic_segment_placeholder(segment: str) -> str {
+    let token = pgs_trim(segment)
+    if (pgs_is_dynamic_date_segment(token)) {
+        return ":date"
+    }
+    ":id"
+}
+
+priv fn pgs_is_entity_param_key(key: str) -> bool {
+    // /^(?:id|[a-z0-9_]*?(?:_id|Id))$/
+    if (key == "id") { return true }
+    if (key.ends_with("_id") || key.ends_with("Id")) {
+        let prefix_len = key.len() - (if (key.ends_with("_id")) { 3 } else { 2 })
+        let b = std.bytes.of_str(key)
+        let i: u64 = 0
+        while (i < prefix_len) {
+            let c = b[i]
+            if (!pgs_is_ascii_lower(c) && !pgs_is_ascii_digit(c) && c != 95) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    false
+}
+
+priv fn pgs_is_generic_keyword(lower: str) -> bool {
+    lower == "测试" || lower == "用例" || lower == "页面" || lower == "功能" ||
+    lower == "模块" || lower == "系统" || lower == "管理" || lower == "列表" ||
+    lower == "新建" || lower == "新增" || lower == "修改" || lower == "编辑" ||
+    lower == "删除" || lower == "详情" || lower == "配置" || lower == "设置" ||
+    lower == "查看" || lower == "查询" || lower == "搜索" || lower == "保存" ||
+    lower == "提交" || lower == "发布" || lower == "验证" || lower == "校验" ||
+    lower == "正常" || lower == "异常" || lower == "回归" || lower == "本次" ||
+    lower == "迭代" || lower == "深挖" || lower == "开发" || lower == "优化" ||
+    lower == "重构" || lower == "平台" || lower == "中心" ||
+    lower == "test" || lower == "tests" || lower == "testing" || lower == "case" ||
+    lower == "cases" || lower == "page" || lower == "pages" || lower == "module" ||
+    lower == "modules" || lower == "feature" || lower == "features" || lower == "system" ||
+    lower == "manage" || lower == "management" || lower == "list" || lower == "create" ||
+    lower == "new" || lower == "add" || lower == "update" || lower == "edit" ||
+    lower == "delete" || lower == "detail" || lower == "details" || lower == "config" ||
+    lower == "settings" || lower == "view" || lower == "search" || lower == "save" ||
+    lower == "submit" || lower == "publish" || lower == "verify" || lower == "check"
+}
+
+priv fn pgs_clean_route_path(raw_path: str) -> str {
+    let trimmed = pgs_trim(raw_path)
+    if (trimmed == "") { return "" }
+    let with_slash = if (trimmed.starts_with("/")) { trimmed } else { "/${trimmed}" }
+    // Collapse consecutive '/'
+    let b = std.bytes.of_str(with_slash)
+    let out: Vec<u8> = []
+    let prev_slash = false
+    let i: u64 = 0
+    while (i < b.len()) {
+        let c = b[i]
+        if (c == 47) {
+            if (!prev_slash) {
+                out.push(c)
+            }
+            prev_slash = true
+        } else {
+            out.push(c)
+            prev_slash = false
+        }
+        i += 1
+    }
+    let collapsed = std.text.from_utf8(out) catch { _ => with_slash }
+    while (collapsed.len() > 1 && collapsed.ends_with("/")) {
+        collapsed = collapsed[0..(collapsed.len() - 1)].clone()
+    }
+    collapsed
+}
+
+priv fn pgs_upsert_param(mut params: Vec<PgsQueryParam>, key: str, value: str) {
+    let i: u64 = 0
+    while (i < params.len()) {
+        if (params[i].key == key) {
+            params[i].value = value.clone()
+            return
+        }
+        i += 1
+    }
+    params.push(PgsQueryParam { key: key.clone(), value: value.clone() })
+}
+
+priv fn pgs_append_query_params(mut params: Vec<PgsQueryParam>, query_text: str) {
+    if (query_text == "") { return }
+    let pairs = pgs_split_char(query_text, 38)
+    let i: u64 = 0
+    while (i < pairs.len()) {
+        let pair = pairs[i].clone()
+        if (pair != "") {
+            let eq = pair.find("=") ?? pair.len()
+            let key = pgs_trim(pair[0..eq].clone())
+            let val = if (eq < pair.len()) { pgs_trim(pair[(eq + 1)..pair.len()].clone()) } else { "" }
+            if (key != "" && val != "") {
+                pgs_upsert_param(mut params, key, val)
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn pgs_pick_feature_segment(segments: Vec<str>) -> str {
+    let n = segments.len()
+    if (n == 0) { return "" }
+    let i = n
+    while (i > 0) {
+        i -= 1
+        let seg = segments[i].clone()
+        if (seg == "") { continue }
+        let lower = pgs_ascii_lower(seg.clone())
+        if (pgs_is_entity_id_segment(seg.clone())) { continue }
+        if (pgs_is_downstream_action_token(lower.clone())) { continue }
+        if (pgs_is_collection_leaf(lower.clone())) { continue }
+        if (i == 0 && n > 1 && pgs_is_container_segment(lower.clone())) { continue }
+        return seg
+    }
+    segments[n - 1].clone()
+}
+
+priv fn pgs_parse_scope_url(raw_url_or_route: str) -> PgsParsedScopeUrl {
+    let raw = pgs_trim(raw_url_or_route)
+    let params: Vec<PgsQueryParam> = []
+    if (raw == "") {
+        return PgsParsedScopeUrl {
+            origin: "",
+            route: "",
+            base_route: "",
+            segments: [],
+            feature_segment: "",
+            params: params,
+        }
+    }
+    let origin = ""
+    let route_part = ""
+    let raw_lower = pgs_ascii_lower(raw.clone())
+    if (raw_lower.starts_with("http://") || raw_lower.starts_with("https://")) {
+        let (orig, pathname, search_part, hash_part) = pgs_extract_url_origin_path_hash(raw.clone())
+        origin = orig
+        pgs_append_query_params(mut params, search_part)
+        if (hash_part.starts_with("#/")) {
+            let hash_body = hash_part[1..hash_part.len()].clone()
+            let q_idx = hash_body.find("?") ?? hash_body.len()
+            route_part = hash_body[0..q_idx].clone()
+            if (q_idx < hash_body.len()) {
+                pgs_append_query_params(mut params, hash_body[(q_idx + 1)..hash_body.len()].clone())
+            }
+        } else {
+            route_part = pathname
+        }
+    } else {
+        let body = raw
+        if (body.starts_with("/#/")) {
+            body = body[2..body.len()].clone()
+        } else if (body.starts_with("#/")) {
+            body = body[1..body.len()].clone()
+        } else if (body.starts_with("#")) {
+            body = body[1..body.len()].clone()
+        }
+        let hash_idx = body.find("#/") ?? body.len()
+        if (hash_idx < body.len()) {
+            let before_hash = body[0..hash_idx].clone()
+            let q_before = before_hash.find("?") ?? before_hash.len()
+            if (q_before < before_hash.len()) {
+                pgs_append_query_params(mut params, before_hash[(q_before + 1)..before_hash.len()].clone())
+            }
+            body = body[(hash_idx + 1)..body.len()].clone()
+        }
+        let q_idx = body.find("?") ?? body.len()
+        route_part = body[0..q_idx].clone()
+        if (q_idx < body.len()) {
+            pgs_append_query_params(mut params, body[(q_idx + 1)..body.len()].clone())
+        }
+    }
+    let route = pgs_clean_route_path(route_part)
+    let raw_segs = if (route != "") { pgs_split_char(route.clone(), 47) } else { [] }
+    let segments: Vec<str> = []
+    let i: u64 = 0
+    while (i < raw_segs.len()) {
+        if (raw_segs[i] != "") {
+            segments.push(raw_segs[i].clone())
+        }
+        i += 1
+    }
+    let base_segments = pgs_clone_str_vec(segments.clone())
+    if (base_segments.len() >= 2) {
+        let last_lower = pgs_ascii_lower(base_segments[base_segments.len() - 1].clone())
+        if (pgs_is_collection_leaf(last_lower)) {
+            let trimmed_base: Vec<str> = []
+            let j: u64 = 0
+            while (j < base_segments.len() - 1) {
+                trimmed_base.push(base_segments[j].clone())
+                j += 1
+            }
+            base_segments = trimmed_base
+        }
+    }
+    let base_route = if (base_segments.len() > 0) {
+        let _bs = pgs_join_str(base_segments.clone(), "/"); "/${_bs}"
+    } else {
+        route.clone()
+    }
+    let feature_segment = pgs_pick_feature_segment(base_segments)
+    PgsParsedScopeUrl {
+        origin: origin,
+        route: route,
+        base_route: base_route,
+        segments: segments,
+        feature_segment: feature_segment,
+        params: params,
+    }
+}
+
+priv fn pgs_extract_route_pattern_info(raw: str, include_query_keys: bool) -> (str, str, str, bool, u64, Vec<str>, Vec<str>) {
+    let parsed = pgs_parse_scope_url(raw)
+    let dynamic_count: u64 = 0
+    let pattern_segments: Vec<str> = []
+    let i: u64 = 0
+    while (i < parsed.segments.len()) {
+        let seg = parsed.segments[i].clone()
+        if (pgs_is_dynamic_route_segment(seg.clone())) {
+            dynamic_count += 1
+            pattern_segments.push(pgs_dynamic_segment_placeholder(seg))
+        } else {
+            pattern_segments.push(pgs_ascii_lower(seg))
+        }
+        i += 1
+    }
+    let base_pattern = if (pattern_segments.len() > 0) {
+        let _ps = pgs_join_str(pattern_segments.clone(), "/"); "/${_ps}"
+    } else {
+        parsed.route.clone()
+    }
+    let raw_keys: Vec<str> = []
+    let k: u64 = 0
+    while (k < parsed.params.len()) {
+        let key = parsed.params[k].key.clone()
+        if (!pgs_str_vec_contains(raw_keys.clone(), key.clone())) {
+            raw_keys.push(key)
+        }
+        k += 1
+    }
+    let query_keys = pgs_sort_str_vec(raw_keys)
+    let pattern = if (include_query_keys && query_keys.len() > 0 && base_pattern != "") {
+        let _qk = pgs_join_str(query_keys.clone(), "&"); "${base_pattern}?${_qk}"
+    } else {
+        base_pattern
+    }
+    (parsed.origin, parsed.route, pattern, dynamic_count > 0, dynamic_count, pattern_segments, query_keys)
+}
+
+priv fn pgs_singularize(word: str) -> str {
+    let lower = pgs_ascii_lower(word)
+    let n = lower.len()
+    if (n <= 3) { return lower }
+    if (lower.ends_with("ies") && n > 4) {
+        let _stem = lower[0..(n - 3)].clone(); return "${_stem}y"
+    }
+    if (lower.ends_with("ses") || lower.ends_with("xes") || lower.ends_with("zes")) {
+        return lower[0..(n - 2)].clone()
+    }
+    if (lower.ends_with("s") && !lower.ends_with("ss") && !lower.ends_with("us") && !lower.ends_with("is")) {
+        return lower[0..(n - 1)].clone()
+    }
+    lower
+}
+
+priv fn pgs_detect_coverage_mode(text: str) -> str {
+    let input = pgs_trim(text)
+    if (input == "") { return "targeted" }
+    let lower = pgs_ascii_lower(input.clone())
+    // EXPLICIT_FULL_COVERAGE_RE
+    if (lower.contains("完整测试") || lower.contains("全站测试") || lower.contains("全面测试") ||
+        lower.contains("全量测试") || lower.contains("全面验收") || lower.contains("全系统验收") ||
+        lower.contains("full coverage") || lower.contains("full_coverage") ||
+        lower.contains("full-coverage") || lower.contains("fullcoverage") ||
+        lower.contains("entire site") || lower.contains("all pages")) {
+        return "full_coverage"
+    }
+    // EXPLICIT_TARGETED_RE
+    if (lower.contains("只测") || lower.contains("只测试") || lower.contains("只验证") ||
+        lower.contains("只检查") || lower.contains("只回归") || lower.contains("只看") ||
+        lower.contains("只针对") || lower.contains("只排查") ||
+        lower.contains("仅测") || lower.contains("仅测试") || lower.contains("仅验证") ||
+        lower.contains("仅检查") || lower.contains("仅回归") || lower.contains("仅看") ||
+        lower.contains("仅针对") || lower.contains("仅排查") ||
+        lower.contains("单独测") || lower.contains("单独测试") || lower.contains("单独验证") ||
+        lower.contains("targeted") || lower.contains("single page") ||
+        lower.contains("single_page") || lower.contains("single-page") ||
+        lower.contains("smoke only") || lower.contains("smoke_only") || lower.contains("smoke-only")) {
+        return "targeted"
+    }
+    // PROJECT_LEVEL_FULL_RE (simplified exact substring checks)
+    if (lower.contains("测试整个项目") || lower.contains("测试整个系统") || lower.contains("测试整个站点") ||
+        lower.contains("测试这个项目") || lower.contains("测试这个系统") || lower.contains("测试这个站点") ||
+        lower.contains("验收整个项目") || lower.contains("验收整个系统") || lower.contains("所有模块") ||
+        lower.contains("全部模块") || lower.contains("所有页面") || lower.contains("全部页面") ||
+        lower.contains("all modules") || lower.contains("all features") ||
+        lower.contains("test this whole") || lower.contains("test the whole") ||
+        lower.contains("test this entire") || lower.contains("test the entire")) {
+        return "full_coverage"
+    }
+    "targeted"
+}
+
+priv fn pgs_normalize_coverage_mode(value: str) -> str {
+    if (pgs_trim(value) == PGS_FULL_COVERAGE_SCOPE_MODE) {
+        PGS_FULL_COVERAGE_SCOPE_MODE
+    } else {
+        "targeted"
+    }
+}
+
+priv fn pgs_resolve_scope_fence_rule(coverage_mode: str) -> str {
+    if (pgs_trim(coverage_mode) == PGS_FULL_COVERAGE_SCOPE_MODE) {
+        PGS_FULL_COVERAGE_FENCE_RULE
+    } else {
+        PGS_SCOPE_FENCE_RULE
+    }
+}
+
+priv fn pgs_extract_route_from_prompt(prompt: str) -> str {
+    if (prompt == "") { return "" }
+    let lower = pgs_ascii_lower(prompt.clone())
+    // 1. Check http:// or https://
+    let http_idx = lower.find("https://") ?? lower.len()
+    if (http_idx == lower.len()) {
+        http_idx = lower.find("http://") ?? lower.len()
+    }
+    if (http_idx < lower.len()) {
+        let b = std.bytes.of_str(prompt)
+        let end = http_idx
+        while (end < b.len()) {
+            let c = b[end]
+            if (c == 32 || c == 9 || c == 10 || c == 13 || c == 41 || c == 96 || c == 34 || c == 39 || c == 62) {
+                break
+            }
+            end += 1
+        }
+        let parsed = pgs_parse_scope_url(prompt[http_idx..end].clone())
+        if (parsed.route != "" && parsed.route != "/") {
+            return parsed.route
+        }
+    }
+    // 2. Check #/...
+    let hash_idx = prompt.find("#/") ?? prompt.len()
+    if (hash_idx < prompt.len()) {
+        let b = std.bytes.of_str(prompt)
+        let end = hash_idx + 2
+        if (end < b.len() && pgs_is_ascii_alpha(b[end])) {
+            while (end < b.len()) {
+                let c = b[end]
+                if (pgs_is_word_byte(c) || c == 46 || c == 47 || c == 63) {
+                    end += 1
+                } else {
+                    break
+                }
+            }
+            let parsed = pgs_parse_scope_url(prompt[hash_idx..end].clone())
+            if (parsed.route != "" && parsed.route != "/") {
+                return parsed.route
+            }
+        }
+    }
+    // 3. Check standalone /path
+    let b = std.bytes.of_str(prompt)
+    let n = b.len()
+    let i: u64 = 0
+    while (i < n) {
+        if (b[i] == 47 && i + 1 < n && pgs_is_ascii_alpha(b[i + 1])) {
+            let prev_ok = i == 0 || b[i - 1] == 32 || b[i - 1] == 9 || b[i - 1] == 10 ||
+                b[i - 1] == 58 || b[i - 1] == 96 || b[i - 1] == 34 || b[i - 1] == 39 || b[i - 1] == 40
+            if (prev_ok) {
+                let end = i + 1
+                while (end < n) {
+                    let c = b[end]
+                    if (pgs_is_word_byte(c) || c == 47 || c == 46) {
+                        end += 1
+                    } else {
+                        break
+                    }
+                }
+                let parsed = pgs_parse_scope_url(prompt[i..end].clone())
+                if (parsed.route != "" && parsed.route != "/") {
+                    return parsed.route
+                }
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn pgs_extract_bracketed_hint(text: str) -> str {
+    let opens: Vec<str> = ["【", "「", "『", "\"", "'"]
+    let closes: Vec<str> = ["】", "」", "』", "\"", "'"]
+    let k: u64 = 0
+    while (k < opens.len()) {
+        let op = opens[k].clone()
+        let cl = closes[k].clone()
+        let s_idx = text.find(op.clone()) ?? text.len()
+        if (s_idx < text.len()) {
+            let after = s_idx + op.len()
+            let rest = text[after..text.len()].clone()
+            let e_idx = rest.find(cl) ?? rest.len()
+            if (e_idx > 0 && e_idx < rest.len()) {
+                let inner = pgs_trim(rest[0..e_idx].clone())
+                if (inner.len() >= 2 && inner.len() <= 72 && !pgs_is_generic_keyword(pgs_ascii_lower(inner.clone()))) {
+                    return inner
+                }
+            }
+        }
+        k += 1
+    }
+    ""
+}
+
+priv fn pgs_extract_ascii_keywords(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Vec<str> = []
+    let b = std.bytes.of_str(text)
+    let n = b.len()
+    let i: u64 = 0
+    while (i < n) {
+        if (pgs_is_ascii_alpha(b[i])) {
+            let end = i + 1
+            while (end < n && pgs_is_word_byte(b[end])) {
+                end += 1
+            }
+            let tok = text[i..end].clone()
+            let lower = pgs_ascii_lower(tok.clone())
+            if (tok.len() >= 2 && !pgs_is_generic_keyword(lower.clone()) && !pgs_str_vec_contains(seen.clone(), lower.clone())) {
+                seen.push(lower)
+                out.push(tok)
+            }
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn pgs_extract_module_hint_from_prompt(prompt: str) -> str {
+    let trimmed = pgs_trim(prompt)
+    if (trimmed == "") { return "" }
+    let bracketed = pgs_extract_bracketed_hint(trimmed.clone())
+    if (bracketed != "") {
+        return bracketed
+    }
+    let kws = pgs_extract_ascii_keywords(trimmed)
+    if (kws.len() > 0) {
+        return kws[0].clone()
+    }
+    ""
+}
+
+priv fn pgs_infer_target_scope(prompt: str, target_url: str, coverage_mode: str) -> (str, str, str, str) {
+    let from_url = pgs_parse_scope_url(target_url)
+    let prompt_route = pgs_extract_route_from_prompt(prompt.clone())
+    let target_route = if (from_url.route != "" && from_url.route != "/") {
+        from_url.route.clone()
+    } else if (prompt_route != "") {
+        prompt_route
+    } else {
+        from_url.route.clone()
+    }
+    let route_info = pgs_parse_scope_url(target_route.clone())
+    let prompt_hint = pgs_extract_module_hint_from_prompt(prompt.clone())
+    let module_hint = if (prompt_hint != "") {
+        prompt_hint
+    } else {
+        route_info.feature_segment
+    }
+    let resolved_mode = if (pgs_trim(coverage_mode.clone()) != "") {
+        pgs_normalize_coverage_mode(coverage_mode)
+    } else {
+        pgs_detect_coverage_mode(prompt)
+    }
+    let mode = if (resolved_mode == PGS_FULL_COVERAGE_SCOPE_MODE) {
+        PGS_FULL_COVERAGE_SCOPE_MODE
+    } else {
+        PGS_SCOPE_MODE
+    }
+    let fence = pgs_resolve_scope_fence_rule(resolved_mode)
+    (mode, target_route, module_hint, fence)
+}
+
+priv fn pgs_has_entity_drilldown_param(params: Vec<PgsQueryParam>) -> bool {
+    let i: u64 = 0
+    while (i < params.len()) {
+        if (pgs_is_entity_param_key(params[i].key.clone()) && pgs_trim(params[i].value.clone()) != "") {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn pgs_matches_stem_with_downstream_action(entry_feature: str, cand_segments: Vec<str>) -> bool {
+    if (entry_feature == "") { return false }
+    let feature_lower = pgs_ascii_lower(entry_feature)
+    let stem = pgs_singularize(feature_lower.clone())
+    if (stem == "" || stem.len() < 2) { return false }
+
+    let saw_stem = false
+    let saw_downstream = false
+    let i: u64 = 0
+    while (i < cand_segments.len()) {
+        let seg = cand_segments[i].clone()
+        let lower = pgs_ascii_lower(seg.clone())
+        if (lower == feature_lower || lower == stem) {
+            saw_stem = true
+            i += 1
+            continue
+        }
+        if (pgs_is_downstream_action_token(lower.clone()) || pgs_is_entity_id_segment(seg)) {
+            saw_downstream = true
+            i += 1
+            continue
+        }
+        let fp1 = "${feature_lower}-"
+        let fp2 = "${feature_lower}_"
+        let sp1 = "${stem}-"
+        let sp2 = "${stem}_"
+        if (lower.starts_with(fp1.clone()) && pgs_is_downstream_action_token(lower[fp1.len()..lower.len()].clone())) {
+            saw_stem = true
+            saw_downstream = true
+        } else if (lower.starts_with(fp2.clone()) && pgs_is_downstream_action_token(lower[fp2.len()..lower.len()].clone())) {
+            saw_stem = true
+            saw_downstream = true
+        } else if (lower.starts_with(sp1.clone()) && pgs_is_downstream_action_token(lower[sp1.len()..lower.len()].clone())) {
+            saw_stem = true
+            saw_downstream = true
+        } else if (lower.starts_with(sp2.clone()) && pgs_is_downstream_action_token(lower[sp2.len()..lower.len()].clone())) {
+            saw_stem = true
+            saw_downstream = true
+        }
+        i += 1
+    }
+    saw_stem && saw_downstream
+}
+
+priv fn pgs_matches_entity_feature_stem(entry_feature: str, cand_segments: Vec<str>) -> bool {
+    if (entry_feature == "") { return false }
+    let feature_lower = pgs_ascii_lower(entry_feature)
+    let stem = pgs_singularize(feature_lower.clone())
+    if (stem == "" || stem.len() < 2) { return false }
+    let i: u64 = 0
+    while (i < cand_segments.len()) {
+        let lower = pgs_ascii_lower(cand_segments[i].clone())
+        if (lower == feature_lower || lower == stem ||
+            lower.starts_with("${feature_lower}-") ||
+            lower.starts_with("${feature_lower}_") ||
+            lower.starts_with("${stem}-") ||
+            lower.starts_with("${stem}_")) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn pgs_shares_parent_namespace(entry_segments: Vec<str>, cand_segments: Vec<str>) -> bool {
+    if (entry_segments.len() < 2 || cand_segments.len() < 2) { return false }
+    let parent_len = entry_segments.len() - 1
+    if (cand_segments.len() < parent_len) { return false }
+    let i: u64 = 0
+    while (i < parent_len) {
+        if (pgs_ascii_lower(entry_segments[i].clone()) != pgs_ascii_lower(cand_segments[i].clone())) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn pgs_all_downstream_or_id(segments: Vec<str>, start_idx: u64) -> bool {
+    if (start_idx >= segments.len()) { return false }
+    let i = start_idx
+    while (i < segments.len()) {
+        let seg = segments[i].clone()
+        if (!pgs_is_downstream_action_token(seg.clone()) && !pgs_is_entity_id_segment(seg)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn pgs_is_vertical_sub_route(entry_url: str, candidate_url: str) -> bool {
+    let entry = pgs_parse_scope_url(entry_url)
+    let cand = pgs_parse_scope_url(candidate_url)
+    if (entry.route == "" || cand.route == "") { return false }
+    if (entry.origin != "" && cand.origin != "" && entry.origin != cand.origin) { return false }
+    if (entry.route == "/" || entry.route == "/index.html") {
+        if (cand.route == "/" || cand.route == "/index.html") { return true }
+        return pgs_all_downstream_or_id(cand.segments, 0)
+    }
+    // 1. Exact or nested sub-path under target route or its list-stripped base
+    if (cand.route == entry.route || cand.route.starts_with("${entry.route}/")) {
+        return true
+    }
+    if (entry.base_route != "" && entry.base_route != "/" &&
+        (cand.route == entry.base_route || cand.route.starts_with("${entry.base_route}/"))) {
+        return true
+    }
+    // 2. Entity drill-down query param gated on feature stem or parent namespace
+    if (pgs_has_entity_drilldown_param(cand.params) &&
+        (pgs_matches_entity_feature_stem(entry.feature_segment.clone(), cand.segments.clone()) ||
+         pgs_shares_parent_namespace(entry.segments.clone(), cand.segments.clone()))) {
+        return true
+    }
+    // 3. Downstream vertical action routes sharing feature stem or parent workspace namespace
+    if (pgs_matches_stem_with_downstream_action(entry.feature_segment.clone(), cand.segments.clone())) {
+        return true
+    }
+    if (pgs_shares_parent_namespace(entry.segments.clone(), cand.segments.clone())) {
+        if (pgs_all_downstream_or_id(cand.segments.clone(), entry.segments.len() - 1)) {
+            return true
+        }
+    }
+    if (pgs_all_downstream_or_id(cand.segments, 0)) {
+        return true
+    }
+    false
+}
+
+priv fn pgs_extract_case_start_url(c: PgsScopedCase) -> str {
+    let a = pgs_trim(c.auto_start_url.clone())
+    if (a != "") { return a }
+    let s = pgs_trim(c.start_url.clone())
+    if (s != "") { return s }
+    let p = pgs_trim(c.auto_request_path.clone())
+    if (p != "") { return p }
+    ""
+}
+
+priv fn pgs_matches_term_in_text(term_lower: str, text_lower: str) -> bool {
+    if (term_lower == "" || text_lower == "") { return false }
+    let tb = std.bytes.of_str(term_lower)
+    let hb = std.bytes.of_str(text_lower)
+    let tn = tb.len()
+    let hn = hb.len()
+    if (tn > hn) { return false }
+    let check_lead = pgs_is_ascii_alnum(tb[0])
+    let check_tail = pgs_is_ascii_alnum(tb[tn - 1])
+    if (!check_lead && !check_tail) {
+        return text_lower.contains(term_lower)
+    }
+    let pos: u64 = 0
+    while (pos + tn <= hn) {
+        let matched = true
+        let k: u64 = 0
+        while (k < tn) {
+            if (hb[pos + k] != tb[k]) {
+                matched = false
+                break
+            }
+            k += 1
+        }
+        if (matched) {
+            let lead_ok = !check_lead || pos == 0 || !pgs_is_ascii_alnum(hb[pos - 1])
+            let tail_ok = !check_tail || (pos + tn == hn) || !pgs_is_ascii_alnum(hb[pos + tn])
+            if (lead_ok && tail_ok) {
+                return true
+            }
+        }
+        pos += 1
+    }
+    false
+}
+
+priv fn pgs_add_search_term(mut terms: Vec<str>, mut seen: Vec<str>, raw: str) {
+    let val = pgs_trim(raw)
+    let lower = pgs_ascii_lower(val.clone())
+    if (val.len() < 2 || pgs_is_generic_keyword(lower.clone()) || pgs_is_container_segment(lower.clone()) ||
+        pgs_str_vec_contains(seen.clone(), lower.clone())) {
+        return
+    }
+    seen.push(lower.clone())
+    terms.push(lower)
+}
+
+priv fn pgs_select_scoped_existing_cases(
+    cases: Vec<PgsScopedCase>,
+    prompt: str,
+    target_url: str,
+    auth_ui_case: str,
+    auth_api_case: str,
+) -> (Vec<PgsScopedCase>, Vec<PgsScopedCase>, u64, u64) {
+    let total = cases.len()
+    let ui_id = pgs_trim(auth_ui_case)
+    let api_id = pgs_trim(auth_api_case)
+    let login_cases: Vec<PgsScopedCase> = []
+    let remaining: Vec<PgsScopedCase> = []
+    let i: u64 = 0
+    while (i < cases.len()) {
+        let item = pgs_clone_case(cases[i].clone())
+        let cid = pgs_trim(item.id.clone())
+        if ((ui_id != "" && cid == ui_id) || (api_id != "" && cid == api_id)) {
+            login_cases.push(item)
+        } else {
+            remaining.push(item)
+        }
+        i += 1
+    }
+    let (_, target_route, module_hint, _) = pgs_infer_target_scope(prompt.clone(), target_url, "")
+    let has_specific_route = target_route != "" && target_route != "/"
+    let terms: Vec<str> = []
+    let seen: Vec<str> = []
+    pgs_add_search_term(mut terms, mut seen, module_hint.clone())
+    let route_info = pgs_parse_scope_url(target_route.clone())
+    pgs_add_search_term(mut terms, mut seen, route_info.feature_segment.clone())
+    let singular = pgs_singularize(route_info.feature_segment)
+    if (singular.len() >= 3) {
+        pgs_add_search_term(mut terms, mut seen, singular)
+    }
+    let kws = pgs_extract_ascii_keywords(prompt)
+    let kw_i: u64 = 0
+    while (kw_i < kws.len()) {
+        pgs_add_search_term(mut terms, mut seen, kws[kw_i].clone())
+        kw_i += 1
+    }
+
+    let login_len = login_cases.len()
+    if (!has_specific_route && terms.len() == 0) {
+        let omitted = if (total > login_len) { total - login_len } else { 0 }
+        return (login_cases, [], total, omitted)
+    }
+
+    let hint_lower = pgs_ascii_lower(pgs_trim(module_hint))
+    let matched: Vec<PgsScopedCase> = []
+    let r_i: u64 = 0
+    while (r_i < remaining.len()) {
+        let rec = pgs_clone_case(remaining[r_i].clone())
+        let case_url = pgs_extract_case_start_url(rec.clone())
+        let case_route = pgs_parse_scope_url(case_url.clone()).route
+        if (has_specific_route && case_url != "") {
+            if (case_route == target_route || pgs_is_vertical_sub_route(target_route.clone(), case_url)) {
+                matched.push(rec)
+                r_i += 1
+                continue
+            }
+            if (case_route != "" && case_route != "/") {
+                let mod_lower = pgs_ascii_lower(pgs_trim(rec.module.clone()))
+                if (hint_lower != "" && mod_lower != "" && pgs_matches_term_in_text(hint_lower.clone(), mod_lower)) {
+                    matched.push(rec)
+                }
+                r_i += 1
+                continue
+            }
+        }
+        let _rj = pgs_join_str(rec.requirement_ids.clone(), " "); let _rm = rec.module.clone(); let _rt = rec.title.clone(); let hay = pgs_ascii_lower("${_rm} ${_rt} ${_rj}")
+        let t_i: u64 = 0
+        let hit = false
+        while (t_i < terms.len()) {
+            if (pgs_matches_term_in_text(terms[t_i].clone(), hay.clone())) {
+                hit = true
+                break
+            }
+            t_i += 1
+        }
+        if (hit) {
+            matched.push(rec)
+        }
+        r_i += 1
+    }
+    let matched_len = matched.len()
+    let omitted = if (total > login_len + matched_len) { total - login_len - matched_len } else { 0 }
+    (login_cases, matched, total, omitted)
+}
+
+// ---------------------------------------------------------------------------
+// Public route handlers
+// ---------------------------------------------------------------------------
+
+pub fn route_page_guards_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<PgsGuardsReq>(body) catch {
+        std.json.Bad { .. } => {
+            return pgs_bad_request_with_state(state, "invalid_json")
+        }
+    }
+    let op = pgs_trim(req.op.clone())
+    if (op == "is_forbidden_auto_dismiss_text") {
+        let res = PgsGuardsResp {
+            ok: true,
+            op: op,
+            matched: pgs_is_forbidden_auto_dismiss_text(req.text),
+            backend: "blood",
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "normalize_page_guards") {
+        let (ok, norm, err) = pgs_normalize_page_guards(req.rules, req.where)
+        let cnt = norm.len()
+        let res = PgsGuardsResp {
+            ok: ok,
+            op: op,
+            error: err,
+            rules: norm,
+            rule_count: cnt,
+            backend: "blood",
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "resolve_effective_page_guards") {
+        let eff = pgs_resolve_effective_page_guards(req.rules, req.env_rules)
+        let cnt = eff.len()
+        let res = PgsGuardsResp {
+            ok: true,
+            op: op,
+            rules: eff,
+            rule_count: cnt,
+            backend: "blood",
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "matches_text_pattern") {
+        let res = PgsGuardsResp {
+            ok: true,
+            op: op,
+            matched: pgs_matches_text_pattern(req.haystack, req.pattern),
+            backend: "blood",
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "matches_url_pattern") {
+        let res = PgsGuardsResp {
+            ok: true,
+            op: op,
+            matched: pgs_matches_url_pattern(req.url, req.pattern),
+            backend: "blood",
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    pgs_bad_request_with_state(state, "unknown_op")
+}
+
+pub fn route_page_scope_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<PgsScopeReq>(body) catch {
+        std.json.Bad { .. } => {
+            return pgs_bad_request_with_state(state, "invalid_json")
+        }
+    }
+    let op = pgs_trim(req.op.clone())
+    if (op == "resolve_scope_fence_rule") {
+        let res = PgsScopeResp {
+            ok: true,
+            op: op,
+            scope_fence_rule: pgs_resolve_scope_fence_rule(req.coverage_mode),
+            backend: "blood",
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "parse_scope_url") {
+        let parsed = pgs_parse_scope_url(req.url)
+        let qk: Vec<str> = []
+        let i: u64 = 0
+        while (i < parsed.params.len()) {
+            qk.push(parsed.params[i].key.clone())
+            i += 1
+        }
+        let res = PgsScopeResp {
+            ok: true,
+            op: op,
+            origin: parsed.origin,
+            route: parsed.route,
+            base_route: parsed.base_route,
+            feature_segment: parsed.feature_segment,
+            segments: parsed.segments,
+            query_keys: qk,
+            params: parsed.params,
+            backend: "blood",
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "normalize_route") {
+        let parsed = pgs_parse_scope_url(req.url)
+        let res = PgsScopeResp {
+            ok: true,
+            op: op,
+            route: parsed.route,
+            backend: "blood",
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "is_dynamic_route_segment") {
+        let matched = pgs_is_dynamic_route_segment(req.segment.clone())
+        let placeholder = if (matched) { pgs_dynamic_segment_placeholder(req.segment) } else { "" }
+        let res = PgsScopeResp {
+            ok: true,
+            op: op,
+            matched: matched,
+            placeholder: placeholder,
+            backend: "blood",
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "extract_route_pattern_info") {
+        let (orig, route, pattern, is_dyn, dyn_cnt, segs, qk) = pgs_extract_route_pattern_info(req.url, req.include_query_keys)
+        let res = PgsScopeResp {
+            ok: true,
+            op: op,
+            origin: orig,
+            route: route,
+            pattern: pattern,
+            is_dynamic: is_dyn,
+            dynamic_count: dyn_cnt,
+            segments: segs,
+            query_keys: qk,
+            backend: "blood",
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "normalize_dynamic_route") {
+        let (_, _, pattern, _, _, _, _) = pgs_extract_route_pattern_info(req.url, req.include_query_keys)
+        let res = PgsScopeResp {
+            ok: true,
+            op: op,
+            pattern: pattern,
+            backend: "blood",
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "infer_target_scope") {
+        let (mode, target_route, module_hint, fence) = pgs_infer_target_scope(req.prompt, req.target_url, req.coverage_mode)
+        let res = PgsScopeResp {
+            ok: true,
+            op: op,
+            mode: mode,
+            target_route: target_route,
+            module_hint: module_hint,
+            scope_fence_rule: fence,
+            backend: "blood",
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "is_vertical_sub_route") {
+        let res = PgsScopeResp {
+            ok: true,
+            op: op,
+            matched: pgs_is_vertical_sub_route(req.entry_url, req.candidate_url),
+            backend: "blood",
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    } else if (op == "select_scoped_existing_cases") {
+        let (login_c, matched_c, total_c, omitted_c) = pgs_select_scoped_existing_cases(
+            req.cases, req.prompt, req.target_url, req.auth_ui_case, req.auth_api_case,
+        )
+        let res = PgsScopeResp {
+            ok: true,
+            op: op,
+            login_cases: login_c,
+            matched_page_cases: matched_c,
+            total_project_cases: total_c,
+            omitted_unrelated_cases: omitted_c,
+            backend: "blood",
+        }
+        return RouteResult {
+            response: http_json_response(200, "OK", std.json.encode(res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    pgs_bad_request_with_state(state, "unknown_op")
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "r80 page_guards_scope core guards and scope behaviors" {
+    // 1. Forbidden auto-dismiss detection
+    assert(pgs_is_forbidden_auto_dismiss_text("确认删除此记录吗？"))
+    assert(pgs_is_forbidden_auto_dismiss_text("Permission Denied"))
+    assert(!pgs_is_forbidden_auto_dismiss_text("温馨提示：欢迎使用系统"))
+
+    // 2. Pattern matching
+    assert(pgs_matches_text_pattern("Session Expired Please Relogin", "登录失效|session expired"))
+    assert(!pgs_matches_text_pattern("Welcome home", "session expired|timeout"))
+    assert(pgs_matches_url_pattern("https://app.example.com/auth/login?next=/home", "/login|/signin"))
+    assert(!pgs_matches_url_pattern("https://app.example.com/dashboard", "/login|/signin"))
+
+    // 3. Guard normalization & effective override resolution
+    let base_rules: Vec<PgsGuardRuleInput> = [
+        PgsGuardRuleInput {
+            id: "notice-1",
+            name: "Notice",
+            kind: "dismiss_modal",
+            overlay_selector: ".el-dialog",
+            dismiss_text: "知道了",
+        },
+        PgsGuardRuleInput {
+            id: "BAD_ID",
+            kind: "relogin",
+            url_pattern: "/login",
+        },
+    ]
+    let (ok_norm, _, _) = pgs_normalize_page_guards(base_rules.clone(), "页面守卫")
+    assert(!ok_norm)
+    let env_rules: Vec<PgsGuardRuleInput> = [
+        PgsGuardRuleInput {
+            id: "notice-1",
+            name: "Notice",
+            kind: "dismiss_modal",
+            has_enabled: true,
+            enabled: false,
+            overlay_selector: ".el-dialog",
+            dismiss_text: "知道了",
+        },
+        PgsGuardRuleInput {
+            id: "relogin-1",
+            name: "Relogin",
+            kind: "relogin",
+            url_pattern: "/login",
+        },
+    ]
+    let eff = pgs_resolve_effective_page_guards(base_rules, env_rules)
+    assert(eff.len() == 1 && eff[0].id == "relogin-1" && eff[0].trigger == "on_open")
+
+    // 4. Scope URL parsing & dynamic route pattern normalization
+    let parsed = pgs_parse_scope_url("https://Console.Test/#/admin/orders/list?tab=all&orderId=42")
+    assert(parsed.origin == "https://console.test")
+    assert(parsed.route == "/admin/orders/list")
+    assert(parsed.base_route == "/admin/orders")
+    assert(parsed.feature_segment == "orders")
+
+    let (_, _, pat, is_dyn, dyn_cnt, _, qk) = pgs_extract_route_pattern_info(
+        "https://app.test/orders/2026-12-27/12345?b=2&a=1", true,
+    )
+    assert(is_dyn && dyn_cnt == 2 && pat == "/orders/:date/:id?a&b" && qk.len() == 2)
+
+    assert(pgs_is_dynamic_route_segment("ord_9a8b7c"))
+    assert(pgs_is_dynamic_route_segment("inv-2048"))
+    assert(!pgs_is_dynamic_route_segment("step-2"))
+
+    // 5. Vertical sub-route fencing
+    assert(pgs_is_vertical_sub_route("https://app.test/console/orders/list", "https://app.test/console/orders/detail?id=99"))
+    assert(pgs_is_vertical_sub_route("/console/orders", "/console/order-edit"))
+    assert(!pgs_is_vertical_sub_route("https://app.test/console/orders", "https://other.test/console/orders/detail"))
+    assert(!pgs_is_vertical_sub_route("/console/orders", "/console/billing/invoices"))
+
+    // 6. Target scope inference & coverage mode
+    let (mode1, tr1, hint1, fence1) = pgs_infer_target_scope("测试 【Orders】 模块 https://app.test/console/orders/list", "", "")
+    assert(mode1 == "single_page_deep_dive" && tr1 == "/console/orders/list" && hint1 == "Orders" && fence1 == PGS_SCOPE_FENCE_RULE)
+    let (mode2, _, _, fence2) = pgs_infer_target_scope("请做全量测试", "", "")
+    assert(mode2 == "full_coverage" && fence2 == PGS_FULL_COVERAGE_FENCE_RULE)
+
+    // 7. Scoped existing case selection
+    let cases: Vec<PgsScopedCase> = [
+        PgsScopedCase { id: "login-ui", module: "auth", title: "Login", start_url: "/login" },
+        PgsScopedCase { id: "ord-1", module: "orders", title: "Order list", start_url: "/console/orders/list" },
+        PgsScopedCase { id: "bill-1", module: "billing", title: "Invoices", start_url: "/console/billing" },
+    ]
+    let (login_c, matched_c, total_c, omitted_c) = pgs_select_scoped_existing_cases(
+        cases, "测试 orders", "https://app.test/console/orders/list", "login-ui", "",
+    )
+    assert(login_c.len() == 1 && matched_c.len() == 1 && total_c == 3 && omitted_c == 1)
+    assert(matched_c[0].id == "ord-1")
+}

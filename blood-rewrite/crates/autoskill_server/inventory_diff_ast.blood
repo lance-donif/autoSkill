@@ -802,6 +802,16 @@ pub fn route_inventory_html_ast_analyze(state: PersistedState, body: str) -> Rou
     }
 }
 
+pub fn cli_html_ast_analyze_json(raw_json: str) -> (i64, str) {
+    let req = std.json.decode<HtmlAstAnalyzeReq>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"ok\":false,\"error\":\"invalid_json\"}")
+        }
+    }
+    let res = ida_analyze_html_ast(req.html.clone(), req.url.clone())
+    (0, std.json.encode(res))
+}
+
 test "r79 inventory_diff_ast diff evaluation and html archetype scanner" {
     let d1 = ida_eval_diff(InvDiffEvalReq {
         before: InvDiffSnapshotInput {

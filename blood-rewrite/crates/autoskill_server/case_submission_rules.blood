@@ -556,6 +556,16 @@ pub fn route_cases_key_eval(state: PersistedState, body: str) -> RouteResult {
     }
 }
 
+pub fn cli_case_key_json(raw_json: str) -> (i64, str) {
+    let req = std.json.decode<CsrCaseKeyEvalReq>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return (2, "{\"ok\":false,\"error\":\"invalid_json\"}")
+        }
+    }
+    let res = csr_compute_case_key(req)
+    (0, std.json.encode(res))
+}
+
 test "r79 case_submission_rules target, api path, and case key" {
     let (ok1, t1, _) = csr_parse_target("button=提交")
     assert(ok1 && t1.by == "role" && t1.role == "button" && t1.name == "提交")

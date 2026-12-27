@@ -1,0 +1,467 @@
+namespace autoskill_server
+
+// R80: Pure deterministic logic migrated from:
+// - skills/autoskill/app/autoskill/inventory/catalog.mts
+// - skills/autoskill/app/autoskill/inventory/shared.mts
+// Zero fs/SQLite/http/async I/O (Windows-native compatible).
+
+@derive(std.Json)
+pub struct IcrSourceEntry {
+    pub key: str = ""
+    pub source: str = ""
+}
+
+@derive(std.Json)
+pub struct IcrEvalReq {
+    pub op: str = ""
+    pub project_id: str = ""
+    pub preferred: str = ""
+    pub fallback: str = ""
+    pub values: Vec<str> = []
+    pub limit: i64 = 0
+    pub has_limit: bool = false
+    pub offset: i64 = 0
+    pub has_offset: bool = false
+    pub collapse_whitespace: bool = true
+    pub key: str = ""
+    pub scope_value: str = ""
+    pub scope_parts: Vec<str> = []
+    pub label: str = ""
+    pub name: str = ""
+    pub field: str = ""
+    pub existing_tag: str = ""
+    pub incoming_tag: str = ""
+    pub fallback_role: str = ""
+    pub control_id: str = ""
+    pub selector: str = ""
+    pub click_target: str = ""
+    pub sources: Vec<IcrSourceEntry> = []
+    pub page_id: str = ""
+    pub feature_id: str = ""
+    pub role: str = ""
+    pub input_type: str = ""
+    pub control_kind: str = ""
+    pub has_in_dialog: bool = false
+    pub in_dialog: bool = false
+    pub has_in_global_nav: bool = false
+    pub in_global_nav: bool = false
+    pub has_include_global_nav: bool = false
+    pub include_global_nav: bool = true
+    pub statuses: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct IcrEvalRes {
+    pub ok: bool = true
+    pub op: str = ""
+    pub code: str = "OK"
+    pub error: str = ""
+    pub value: str = ""
+    pub values: Vec<str> = []
+    pub valid: bool = true
+    pub label: str = ""
+    pub name: str = ""
+    pub field: str = ""
+    pub tag: str = ""
+    pub best_source: str = ""
+    pub clauses: Vec<str> = []
+    pub args: Vec<str> = []
+    pub sql_suffix: str = ""
+    pub has_limit: bool = false
+    pub limit: i64 = 0
+    pub has_offset: bool = false
+    pub offset: i64 = 0
+    pub total: i64 = 0
+    pub pending_features: i64 = 0
+    pub covered_features: i64 = 0
+    pub verified_features: i64 = 0
+    pub backend: str = "blood"
+}
+
+fn icr_clone_str_vec(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < items.len()) {
+        out.push(items[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn icr_collapse_ws(raw: str) -> str {
+    let trimmed = raw.trim()
+    let b = std.bytes.of_str(trimmed.clone())
+    let out = ""
+    let in_ws = false
+    let i: u64 = 0
+    while (i < b.len()) {
+        let ch = b[i]
+        let is_ws = ch == 32 || ch == 9 || ch == 10 || ch == 13
+        if (is_ws) {
+            if (!in_ws && out.len() > 0) {
+                out.push(" ")
+                in_ws = true
+            }
+        } else {
+            let chunk = trimmed[i..(i + 1)]
+            out.push(chunk)
+            in_ws = false
+        }
+        i += 1
+    }
+    out.trim()
+}
+
+fn icr_contains_str(items: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (items[i] == needle) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn icr_is_html_tag(raw: str) -> bool {
+    let t = utf8_ascii_lower(raw.trim())
+    t == "input" || t == "select" || t == "textarea" || t == "button" || t == "a" || t == "form" || t == "dialog" || t == "summary" || t == "option" || t == "label" || t == "div" || t == "span" || t == "li"
+}
+
+fn icr_norm_constraint_source(raw: str, fallback: str) -> str {
+    let s = utf8_ascii_lower(raw.trim())
+    if (s == "requirement" || s == "source" || s == "dom" || s == "observed") {
+        return s
+    }
+    let fb = utf8_ascii_lower(fallback.trim())
+    if (fb == "requirement" || fb == "source" || fb == "dom" || fb == "observed") {
+        return fb
+    }
+    "dom"
+}
+
+fn icr_constraint_source_rank(raw: str) -> u64 {
+    let s = icr_norm_constraint_source(raw, "dom")
+    if (s == "requirement") { return 4 }
+    if (s == "source") { return 3 }
+    if (s == "dom") { return 2 }
+    if (s == "observed") { return 1 }
+    0
+}
+
+fn icr_pick_text(preferred: str, fallback: str) -> str {
+    if (preferred != "") { return preferred.clone() }
+    if (fallback != "") { return fallback.clone() }
+    ""
+}
+
+fn icr_unique_strings(values: Vec<str>, has_limit: bool, limit: i64, collapse_ws: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let max_active = has_limit && limit >= 0
+    let max_u: u64 = if (max_active) { limit.to_u64() } else { 0 }
+    if (max_active && max_u == 0) {
+        return out
+    }
+    let i: u64 = 0
+    while (i < values.len()) {
+        let item = values[i].clone()
+        let norm = if (collapse_ws) { icr_collapse_ws(item) } else { item.trim() }
+        if (norm != "" && !icr_contains_str(icr_clone_str_vec(out.clone()), norm.clone())) {
+            out.push(norm)
+            if (max_active && out.len() >= max_u) {
+                return out
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+fn icr_transition_id(key: str) -> str {
+    let h = sha256_hex_str(key)
+    let prefix = if (h.len() > 12) { h[0..12].clone() } else { h }
+    let out = "trn-"
+    out.push(prefix)
+    out
+}
+
+fn icr_normalize_scope_column(scope_value: str, scope_parts: Vec<str>) -> str {
+    if (scope_parts.len() > 0) {
+        let out = ""
+        let i: u64 = 0
+        while (i < scope_parts.len()) {
+            let part = scope_parts[i].trim()
+            if (part != "") {
+                if (out.len() > 0) {
+                    out.push(" >> ")
+                }
+                out.push(part)
+            }
+            i += 1
+        }
+        return out
+    }
+    scope_value.trim()
+}
+
+fn icr_resolve_control_names(raw_label: str, raw_name: str, raw_field: str) -> (str, str, str) {
+    let label = icr_pick_text(icr_pick_text(raw_label.clone(), raw_name.clone()), raw_field.clone()).trim()
+    let name = icr_pick_text(icr_pick_text(raw_name.clone(), label.clone()), raw_field.clone()).trim()
+    let field = icr_pick_text(icr_pick_text(raw_field.clone(), raw_name.clone()), label.clone()).trim()
+    (label, name, field)
+}
+
+fn icr_resolve_merged_tag(existing_tag: str, incoming_tag: str, fallback_role: str) -> str {
+    let prev = utf8_ascii_lower(existing_tag.trim())
+    let next = utf8_ascii_lower(incoming_tag.trim())
+    if (icr_is_html_tag(next.clone())) { return next }
+    if (icr_is_html_tag(prev.clone())) { return prev }
+    if (next != "") { return next }
+    if (prev != "") { return prev }
+    fallback_role.clone()
+}
+
+fn icr_validate_control_identity(
+    control_id: str,
+    selector: str,
+    click_target: str,
+    label: str,
+    name: str,
+    field: str,
+) -> bool {
+    control_id.trim() != ""
+        || selector.trim() != ""
+        || click_target.trim() != ""
+        || label.trim() != ""
+        || name.trim() != ""
+        || field.trim() != ""
+}
+
+fn icr_highest_source_from_entries(entries: Vec<IcrSourceEntry>, fallback: str) -> str {
+    let best = icr_norm_constraint_source(fallback, "dom")
+    let best_rank = icr_constraint_source_rank(best.clone())
+    let i: u64 = 0
+    while (i < entries.len()) {
+        let src = entries[i].source.clone()
+        let rank = icr_constraint_source_rank(src.clone())
+        if (rank > best_rank) {
+            best = icr_norm_constraint_source(src, best.clone())
+            best_rank = rank
+        }
+        i += 1
+    }
+    best
+}
+
+fn icr_build_pagination(has_limit: bool, limit: i64, has_offset: bool, offset: i64) -> (bool, i64, bool, i64, str) {
+    if (has_limit && limit > 0) {
+        let suffix = " LIMIT ?"
+        if (has_offset && offset > 0) {
+            suffix.push(" OFFSET ?")
+            return (true, limit, true, offset, suffix)
+        }
+        return (true, limit, false, 0, suffix)
+    }
+    (false, 0, false, 0, "")
+}
+
+fn icr_build_control_filter_clauses(req: IcrEvalReq) -> (Vec<str>, Vec<str>) {
+    let clauses: Vec<str> = []
+    let args: Vec<str> = []
+    clauses.push("project_id = ?")
+    args.push(req.project_id.trim())
+    if (req.page_id != "") {
+        clauses.push("page_id = ?")
+        args.push(req.page_id.clone())
+    }
+    if (req.feature_id != "") {
+        clauses.push("feature_id = ?")
+        args.push(req.feature_id.clone())
+    }
+    if (req.role != "") {
+        clauses.push("role = ?")
+        args.push(utf8_ascii_lower(req.role.clone()))
+    }
+    if (req.input_type != "") {
+        clauses.push("input_type = ?")
+        args.push(utf8_ascii_lower(req.input_type.clone()))
+    }
+    if (req.control_kind != "") {
+        clauses.push("control_kind = ?")
+        args.push(utf8_ascii_lower(req.control_kind.clone()))
+    }
+    if (req.has_in_dialog) {
+        clauses.push("in_dialog = ?")
+        args.push(if (req.in_dialog) { "1" } else { "0" })
+    }
+    if (req.has_in_global_nav) {
+        clauses.push("in_global_nav = ?")
+        args.push(if (req.in_global_nav) { "1" } else { "0" })
+    } else if (req.has_include_global_nav && !req.include_global_nav) {
+        clauses.push("in_global_nav = 0")
+    }
+    (clauses, args)
+}
+
+fn icr_summarize_statuses(statuses: Vec<str>) -> (i64, i64, i64, i64) {
+    let total: i64 = statuses.len().to_i64()
+    let pending: i64 = 0
+    let covered: i64 = 0
+    let verified: i64 = 0
+    let i: u64 = 0
+    while (i < statuses.len()) {
+        let s = statuses[i].trim()
+        if (s == "pending") {
+            pending += 1
+        } else if (s == "covered") {
+            covered += 1
+        } else if (s == "verified") {
+            verified += 1
+        }
+        i += 1
+    }
+    (total, pending, covered, verified)
+}
+
+pub fn route_inventory_catalog_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<IcrEvalReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let op = req.op.trim()
+    let res = IcrEvalRes { op: op.clone() }
+    if (op == "require_project_id") {
+        let clean = req.project_id.trim()
+        if (clean == "") {
+            res.ok = false
+            res.valid = false
+            res.code = "INVALID_PROJECT_ID"
+            res.error = "projectId must be a non-empty string"
+        } else {
+            res.value = clean
+        }
+    } else if (op == "pick_text") {
+        res.value = icr_pick_text(req.preferred.clone(), req.fallback.clone())
+    } else if (op == "unique_strings") {
+        let out_vals = icr_unique_strings(req.values, req.has_limit, req.limit, req.collapse_whitespace)
+        let out_len = out_vals.len().to_i64()
+        res.values = out_vals
+        res.total = out_len
+    } else if (op == "transition_id") {
+        res.value = icr_transition_id(req.key.clone())
+    } else if (op == "normalize_scope_column") {
+        res.value = icr_normalize_scope_column(req.scope_value.clone(), req.scope_parts)
+    } else if (op == "resolve_control_names") {
+        let (lbl, nm, fld) = icr_resolve_control_names(req.label.clone(), req.name.clone(), req.field.clone())
+        res.label = lbl
+        res.name = nm
+        res.field = fld
+    } else if (op == "resolve_merged_tag") {
+        res.tag = icr_resolve_merged_tag(req.existing_tag.clone(), req.incoming_tag.clone(), req.fallback_role.clone())
+        res.value = res.tag.clone()
+    } else if (op == "validate_control_identity") {
+        let ok_id = icr_validate_control_identity(
+            req.control_id.clone(),
+            req.selector.clone(),
+            req.click_target.clone(),
+            req.label.clone(),
+            req.name.clone(),
+            req.field.clone(),
+        )
+        res.valid = ok_id
+        if (!ok_id) {
+            res.ok = false
+            res.code = "INVALID_CONTROL_RECORD"
+            res.error = "control requires at least one of control_id, selector, click_target, label, name, or field"
+        }
+    } else if (op == "highest_source") {
+        let best = icr_highest_source_from_entries(req.sources, req.fallback.clone())
+        res.best_source = best.clone()
+        res.value = best
+    } else if (op == "pagination") {
+        let (hl, lv, ho, ov, sfx) = icr_build_pagination(req.has_limit, req.limit, req.has_offset, req.offset)
+        res.has_limit = hl
+        res.limit = lv
+        res.has_offset = ho
+        res.offset = ov
+        res.sql_suffix = sfx.clone()
+        res.value = sfx
+    } else if (op == "control_filter_clauses") {
+        let (clauses, args) = icr_build_control_filter_clauses(req)
+        let clause_count = clauses.len().to_i64()
+        res.clauses = clauses
+        res.args = args
+        res.total = clause_count
+    } else if (op == "summarize_statuses") {
+        let (tot, pend, cov, ver) = icr_summarize_statuses(req.statuses)
+        res.total = tot
+        res.pending_features = pend
+        res.covered_features = cov
+        res.verified_features = ver
+    } else {
+        let err_msg = "unknown_op:"
+        err_msg.push(op)
+        let err_res = IcrEvalRes {
+            ok: false,
+            op: op,
+            code: "UNKNOWN_OP",
+            error: err_msg,
+            valid: false,
+        }
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", std.json.encode(err_res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "r80 inventory_catalog_rules shared and catalog deterministic helpers" {
+    assert(icr_pick_text("", "fallback") == "fallback")
+    assert(icr_pick_text("pref", "fallback") == "pref")
+
+    let vals: Vec<str> = ["  Foo   Bar ", "Foo Bar", "", "Baz"]
+    let uniq = icr_unique_strings(vals, true, 2, true)
+    assert(uniq.len() == 2 && uniq[0] == "Foo Bar" && uniq[1] == "Baz")
+
+    let tid = icr_transition_id("page_a->page_b")
+    assert(tid.len() == 16 && tid[0..4] == "trn-")
+
+    let parts: Vec<str> = [" iframe#outer ", "", " iframe#inner "]
+    assert(icr_normalize_scope_column("", parts) == "iframe#outer >> iframe#inner")
+    assert(icr_normalize_scope_column("  shadow-root  ", []) == "shadow-root")
+
+    let (lbl, nm, fld) = icr_resolve_control_names("", "username", "")
+    assert(lbl == "username" && nm == "username" && fld == "username")
+
+    assert(icr_resolve_merged_tag("button", "INPUT", "textbox") == "input")
+    assert(icr_resolve_merged_tag("select", "custom-el", "combobox") == "select")
+    assert(icr_resolve_merged_tag("", "", "combobox") == "combobox")
+
+    assert(!icr_validate_control_identity(" ", "", "", "", "", ""))
+    assert(icr_validate_control_identity("", "#submit", "", "", "", ""))
+
+    let srcs: Vec<IcrSourceEntry> = [
+        IcrSourceEntry { key: "a", source: "observed" },
+        IcrSourceEntry { key: "b", source: "source" },
+    ]
+    assert(icr_highest_source_from_entries(srcs, "dom") == "source")
+
+    let (hl, lv, ho, ov, sfx) = icr_build_pagination(true, 10, true, 5)
+    assert(hl && lv == 10 && ho && ov == 5 && sfx == " LIMIT ? OFFSET ?")
+    let (hl2, _, ho2, _, sfx2) = icr_build_pagination(false, 0, true, 5)
+    assert(!hl2 && !ho2 && sfx2 == "")
+
+    let (tot, pend, cov, ver) = icr_summarize_statuses(["pending", "covered", "verified", "pending", "other"])
+    assert(tot == 5 && pend == 2 && cov == 1 && ver == 1)
+}
