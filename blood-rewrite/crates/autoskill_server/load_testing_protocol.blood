@@ -1,0 +1,1651 @@
+namespace autoskill_server
+
+// R87: Pure protocol/validation/state/formatting logic migrated from:
+// - skills/autoskill/app/autoskill/load-testing.mts
+// - skills/autoskill/app/autoskill/load-worker.mts
+// - skills/autoskill/app/autoskill/load-outcome.mts
+// - skills/autoskill/app/autoskill/maintenance.mts
+// - skills/autoskill/app/autoskill/native-locks.mts
+// - skills/autoskill/app/autoskill/patch-update.mts
+// - skills/autoskill/app/autoskill/pnpm-lock.mts
+// Zero fs/SQLite/http/subprocess/signal I/O (Windows-native compatible).
+
+@derive(std.Json)
+pub struct ltp_EvalReq {
+    pub op: str = ""
+    // load-testing.mts fields
+    pub mode: str = ""
+    pub driver: str = ""
+    pub driver_version: str = ""
+    pub current_version: str = ""
+    pub worker_sha256: str = ""
+    pub expected_worker_sha256: str = ""
+    pub engine: str = ""
+    pub has_case_ids: bool = false
+    pub case_ids: Vec<str> = []
+    pub initial_concurrency: i64 = 0
+    pub max_concurrency: i64 = 0
+    pub step_concurrency: i64 = 0
+    pub step_duration_seconds: f64 = 0.0
+    pub concurrency: i64 = 0
+    pub has_iterations: bool = false
+    pub iterations: i64 = 0
+    pub ramp_up_seconds: f64 = 0.0
+    pub has_duration_seconds: bool = false
+    pub duration_seconds: f64 = 0.0
+    pub has_target_requests: bool = false
+    pub target_requests: i64 = 0
+    pub cancelled: bool = false
+    pub failed: i64 = 0
+    pub blocked: i64 = 0
+    pub done: i64 = 0
+    pub total: i64 = 0
+    pub passed: i64 = 0
+    pub planned_cases: i64 = 0
+    pub request_count: i64 = 0
+    pub elapsed_seconds: f64 = 0.0
+    pub reason: str = ""
+    pub latencies_ms: Vec<f64> = []
+    pub jmeter: bool = false
+    // load-worker.mts fields
+    pub release_set: bool = false
+    pub closed: bool = false
+    pub ready_count: i64 = 0
+    pub startup_miss_count: i64 = 0
+    pub retired: i64 = 0
+    pub live: i64 = 0
+    pub miss_counts: Vec<i64> = []
+    pub has_deadline: bool = false
+    pub now_ms: f64 = 0.0
+    pub deadline_ms: f64 = 0.0
+    pub level: i64 = 0
+    pub verdict: str = ""
+    pub api_only: bool = false
+    pub non_api_count: i64 = 0
+    // load-outcome.mts fields
+    pub status: str = ""
+    pub evidence_valid: bool = true
+    pub business_status: str = ""
+    pub performance_status: str = ""
+    pub quality_status: str = ""
+    pub execution_only_pass: bool = false
+    pub target_started: bool = false
+    pub assertion_failed: bool = false
+    pub attempt_failed: bool = false
+    // maintenance.mts fields
+    pub home_dir: str = ""
+    pub root: str = ""
+    pub is_windows: bool = false
+    pub already_held: bool = false
+    pub held_exclusive: bool = false
+    // native-locks.mts fields
+    pub operation: str = ""
+    pub win32_code: i64 = 0
+    pub errno: i64 = 0
+    pub pointer_size: i64 = 8
+    pub exclusive: bool = false
+    pub created_filetime: u64 = 0
+    // patch-update.mts fields
+    pub member_name: str = ""
+    pub install_kind: str = ""
+    pub patch_format: i64 = 1
+    pub patch_kind: str = ""
+    pub version: str = ""
+    pub cur_pkg_lock: str = ""
+    pub patch_pkg_lock: str = ""
+    pub cur_deps_lock: str = ""
+    pub patch_deps_lock: str = ""
+    pub cur_runtime_deps: str = ""
+    pub patch_runtime_deps: str = ""
+    pub file_count: i64 = 0
+    pub entry_bytes: i64 = 0
+    pub total_bytes: i64 = 0
+    pub file_names: Vec<str> = []
+    pub deleted_files: Vec<str> = []
+    // pnpm-lock.mts fields
+    pub line: str = ""
+    pub raw_value: str = ""
+    pub snapshot_key: str = ""
+    pub top_level_key: str = ""
+    pub constraint_list: Vec<str> = []
+    pub has_value: bool = false
+    pub os_list: Vec<str> = []
+    pub cpu_list: Vec<str> = []
+    pub libc_list: Vec<str> = []
+    pub target_os: str = ""
+    pub target_cpu: str = ""
+    pub target_libc: str = ""
+    pub package_path: str = ""
+    pub parent_dir: str = ""
+    pub pkg_name: str = ""
+    pub pkg_version: str = ""
+    pub section: str = ""
+    pub pkg_dep_names: Vec<str> = []
+    pub pkg_dep_specs: Vec<str> = []
+    pub lock_dep_names: Vec<str> = []
+    pub lock_dep_specs: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct ltp_EvalRes {
+    pub ok: bool = true
+    pub op: str = ""
+    pub code: str = "OK"
+    pub error: str = ""
+    pub valid: bool = false
+    pub value: str = ""
+    pub secondary: str = ""
+    pub tertiary: str = ""
+    pub number: i64 = 0
+    pub delta: i64 = 0
+    pub handle_value: u64 = 0
+    pub float_value: f64 = 0.0
+    pub p50_ms: f64 = 0.0
+    pub p95_ms: f64 = 0.0
+    pub p99_ms: f64 = 0.0
+    pub has_percentiles: bool = false
+    pub planned_cases: i64 = 0
+    pub completed_cases: i64 = 0
+    pub unexecuted_cases: i64 = 0
+    pub request_count: i64 = 0
+    pub elapsed_seconds: f64 = 0.0
+    pub throughput_per_second: f64 = 0.0
+    pub has_error_rate: bool = false
+    pub error_rate: f64 = 0.0
+    pub latency_samples: i64 = 0
+    pub items: Vec<str> = []
+    pub backend: str = "blood"
+}
+
+// --- Safe byte/ASCII helpers (no from_byte, no as casts, UTF-8 safe) ---
+
+fn ltp_is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn ltp_to_lower_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b >= 65 && b <= 90) {
+            out.push(b + 32)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn ltp_starts_with_bytes_ci(haystack: str, prefix: str) -> bool {
+    let h = std.bytes.of_str(haystack)
+    let p = std.bytes.of_str(prefix)
+    if (p.len() > h.len()) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < p.len()) {
+        let hb = if (h[i] >= 65 && h[i] <= 90) { h[i] + 32 } else { h[i] }
+        let pb = if (p[i] >= 65 && p[i] <= 90) { p[i] + 32 } else { p[i] }
+        if (hb != pb) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn ltp_find_byte(s: str, target: u8) -> (bool, u64) {
+    let bytes = std.bytes.of_str(s)
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (bytes[i] == target) {
+            return (true, i)
+        }
+        i += 1
+    }
+    (false, 0)
+}
+
+fn ltp_last_find_byte(s: str, target: u8) -> (bool, u64) {
+    let bytes = std.bytes.of_str(s)
+    let found = false
+    let pos: u64 = 0
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (bytes[i] == target) {
+            found = true
+            pos = i
+        }
+        i += 1
+    }
+    (found, pos)
+}
+
+fn ltp_last_find_ascii_sub(haystack: str, needle: str) -> (bool, u64) {
+    let h = std.bytes.of_str(haystack)
+    let n = std.bytes.of_str(needle)
+    if (n.len() == 0 || n.len() > h.len()) {
+        return (false, 0)
+    }
+    let found = false
+    let pos: u64 = 0
+    let max_start = h.len() - n.len()
+    let i: u64 = 0
+    while (i <= max_start) {
+        let ok = true
+        let j: u64 = 0
+        while (j < n.len()) {
+            if (h[i + j] != n[j]) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if (ok) {
+            found = true
+            pos = i
+        }
+        i += 1
+    }
+    (found, pos)
+}
+
+fn ltp_contains_ascii_sub(haystack: str, needle: str) -> bool {
+    let (found, _) = ltp_last_find_ascii_sub(haystack, needle)
+    found
+}
+
+fn ltp_split_byte(s: str, sep: u8) -> Vec<str> {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (bytes[i] == sep) {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(s[start..bytes.len()].clone())
+    out
+}
+
+fn ltp_replace_byte_with_ascii(s: str, target: u8, replacement: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let rep = std.bytes.of_str(replacement)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (bytes[i] == target) {
+            let j: u64 = 0
+            while (j < rep.len()) {
+                out.push(rep[j])
+                j += 1
+            }
+        } else {
+            out.push(bytes[i])
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn ltp_vec_contains_str(items: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (items[i] == target) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn ltp_hex_digit(v: u64) -> u8 {
+    let d = v & 15
+    if (d < 10) {
+        (48 + d).to_u8()
+    } else {
+        (87 + d).to_u8()
+    }
+}
+
+fn ltp_u32_hex(v: u64) -> str {
+    let out: Vec<u8> = []
+    let shift: u64 = 28
+    let step: u64 = 0
+    while (step < 8) {
+        out.push(ltp_hex_digit((v >> shift) & 15))
+        if (shift >= 4) {
+            shift = shift - 4
+        }
+        step += 1
+    }
+    std.text.from_utf8(out) ?? "00000000"
+}
+
+// Overflow-free deterministic 64-bit digest (two masked 32-bit mixing lanes).
+fn ltp_key_digest_hex(input: str) -> str {
+    let bytes = std.bytes.of_str(input)
+    let h1: u64 = 2166136261
+    let h2: u64 = 5381
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i].to_u64()
+        h1 = (((h1 ^ b) & 4294967295) * 131 + 17) & 4294967295
+        h2 = (((h2 + b) & 4294967295) * 65599 + (i & 255)) & 4294967295
+        i += 1
+    }
+    let a = ltp_u32_hex(h1)
+    let b = ltp_u32_hex(h2)
+    "${a}${b}"
+}
+
+fn ltp_is_sep(b: u8) -> bool {
+    b == 47 || b == 92
+}
+
+fn ltp_is_drive_root(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    if (bytes.len() != 3) {
+        return false
+    }
+    let d = bytes[0]
+    let is_alpha = (d >= 65 && d <= 90) || (d >= 97 && d <= 122)
+    is_alpha && bytes[1] == 58 && ltp_is_sep(bytes[2])
+}
+
+fn ltp_trim_trailing_seps(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    if (n <= 1 || ltp_is_drive_root(s)) {
+        return s.clone()
+    }
+    let end = n
+    while (end > 1 && ltp_is_sep(bytes[end - 1])) {
+        if (end == 3 && ltp_is_drive_root(s[0..3].clone())) {
+            break
+        }
+        end = end - 1
+    }
+    s[0..end].clone()
+}
+
+fn ltp_trim_leading_seps(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let start: u64 = 0
+    while (start < n && ltp_is_sep(bytes[start])) {
+        start += 1
+    }
+    s[start..n].clone()
+}
+
+fn ltp_join_path(base: str, child: str, is_windows: bool) -> str {
+    let b = ltp_trim_trailing_seps(base.trim())
+    let c = ltp_trim_leading_seps(child.trim())
+    if (b.len() == 0) {
+        return c
+    }
+    if (c.len() == 0) {
+        return b
+    }
+    let sep = if (is_windows) { "\\" } else { "/" }
+    let b_bytes = std.bytes.of_str(b)
+    if (b_bytes.len() > 0 && ltp_is_sep(b_bytes[b_bytes.len() - 1])) {
+        return "${b}${c}"
+    }
+    "${b}${sep}${c}"
+}
+
+fn ltp_sort_f64(values: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    while (i < values.len()) {
+        out.push(values[i])
+        i += 1
+    }
+    let n = out.len()
+    let a: u64 = 1
+    while (a < n) {
+        let key = out[a]
+        let b = a
+        while (b > 0 && out[b - 1] > key) {
+            out[b] = out[b - 1]
+            b = b - 1
+        }
+        out[b] = key
+        a += 1
+    }
+    out
+}
+
+fn ltp_floor_nonneg(x: f64) -> u64 {
+    if (x <= 0.0) {
+        return 0
+    }
+    let i = x.to_i64()
+    if (i <= 0) {
+        return 0
+    }
+    i.to_u64()
+}
+
+fn ltp_ceil_nonneg(x: f64) -> u64 {
+    if (x <= 0.0) {
+        return 0
+    }
+    let f = ltp_floor_nonneg(x)
+    if (f.to_f64() < x) {
+        f + 1
+    } else {
+        f
+    }
+}
+
+// --- 1. load-testing.mts pure logic ---
+
+fn ltp_validate_config(req: ltp_EvalReq) -> (bool, str, str) {
+    let mode = if (req.mode.trim().len() == 0) { "performance" } else { req.mode.trim() }
+    if (mode != "performance" && mode != "stress") {
+        return (false, mode, "测试模式须为 performance 或 stress")
+    }
+    if (mode == "stress") {
+        if (req.initial_concurrency < 1) {
+            return (false, mode, "初始并发数需要是正整数")
+        }
+        if (req.max_concurrency < 1) {
+            return (false, mode, "最大并发数需要是正整数")
+        }
+        if (req.step_concurrency < 1) {
+            return (false, mode, "每级增加并发数需要是正整数")
+        }
+        if (req.step_duration_seconds <= 0.0) {
+            return (false, mode, "每级持续时间需要是正秒数")
+        }
+        if (req.max_concurrency < req.initial_concurrency) {
+            return (false, mode, "最大并发数不能小于初始并发数")
+        }
+        return (true, mode, "")
+    }
+    let effective_conc = if (req.concurrency == 0 && req.has_iterations) { 1 } else { req.concurrency }
+    if (effective_conc < 1) {
+        return (false, mode, "并发数需要是正整数")
+    }
+    if (req.has_iterations) {
+        if (req.iterations < 1) {
+            return (false, mode, "迭代次数需要是正整数")
+        }
+        if (req.ramp_up_seconds < 0.0) {
+            return (false, mode, "渐增时间需要是非负秒数")
+        }
+        return (true, mode, "")
+    }
+    if (req.has_duration_seconds && req.duration_seconds <= 0.0) {
+        return (false, mode, "持续时间需要是正秒数")
+    }
+    if (req.has_target_requests && req.target_requests < 1) {
+        return (false, mode, "目标请求数需要是正整数")
+    }
+    if (!req.has_target_requests && !req.has_duration_seconds) {
+        return (false, mode, "请填写持续时间或目标请求数")
+    }
+    (true, mode, "")
+}
+
+fn ltp_validate_engine(engine: str) -> (bool, str) {
+    let e = if (engine.trim().len() == 0) { "locust" } else { engine.trim() }
+    if (e == "locust" || e == "http" || e == "node24" || e == "playwright" || e == "api" || e == "hybrid") {
+        (true, "")
+    } else {
+        (false, "压测引擎为 Locust")
+    }
+}
+
+fn ltp_validate_case_ids(has_case_ids: bool, case_ids: Vec<str>) -> (bool, str) {
+    if (!has_case_ids) {
+        return (true, "")
+    }
+    if (case_ids.len() == 0) {
+        return (false, "请选择至少一条有效用例")
+    }
+    let i: u64 = 0
+    while (i < case_ids.len()) {
+        if (case_ids[i].len() == 0) {
+            return (false, "请选择至少一条有效用例")
+        }
+        i += 1
+    }
+    (true, "")
+}
+
+fn ltp_classify_run_status(cancelled: bool, failed: i64, blocked: i64, done: i64, total: i64, reason: str) -> str {
+    if (cancelled) {
+        return "Cancelled"
+    }
+    if (failed > 0) {
+        return "Fail"
+    }
+    if (reason.len() > 0 || blocked > 0 || done <= 0 || done < total) {
+        return "Blocked"
+    }
+    "Pass"
+}
+
+fn ltp_check_worker_compat(driver: str, worker_sha: str, expected_sha: str, driver_version: str, current_version: str) -> (bool, str) {
+    if (driver != "node24") {
+        return (false, "此排队记录使用旧压测引擎，请选择接口用例并创建新的 Locust 测试")
+    }
+    if (worker_sha != expected_sha) {
+        return (false, "Locust 执行器在排队期间已更新，请重新创建压测")
+    }
+    if (driver_version != current_version) {
+        return (false, "需要 Node.js ${driver_version}，请检查当前运行环境")
+    }
+    (true, "")
+}
+
+fn ltp_pct_value(ordered: Vec<f64>, fraction: f64, jmeter: bool) -> f64 {
+    let size = ordered.len()
+    if (size == 0) {
+        return 0.0
+    }
+    if (!jmeter) {
+        let rank = ltp_ceil_nonneg(size.to_f64() * fraction)
+        let idx = if (rank > 0) { rank - 1 } else { 0 }
+        let safe_idx = if (idx < size) { idx } else { size - 1 }
+        return ordered[safe_idx]
+    }
+    let position = (size + 1).to_f64() * fraction
+    if (position <= 1.0) {
+        return ordered[0]
+    }
+    if (position >= size.to_f64()) {
+        return ordered[size - 1]
+    }
+    let lower = ltp_floor_nonneg(position)
+    let low_idx = if (lower > 0) { lower - 1 } else { 0 }
+    let high_idx = if (lower < size) { lower } else { size - 1 }
+    let low_val = ordered[low_idx]
+    let high_val = ordered[high_idx]
+    low_val + (position - lower.to_f64()) * (high_val - low_val)
+}
+
+fn ltp_percentiles(values: Vec<f64>, jmeter: bool) -> (bool, f64, f64, f64) {
+    let n = values.len()
+    if (n == 0) {
+        return (false, 0.0, 0.0, 0.0)
+    }
+    let start: u64 = if (jmeter && n > 20000) { n - 20000 } else { 0 }
+    let sliced: Vec<f64> = []
+    let i = start
+    while (i < n) {
+        sliced.push(values[i])
+        i += 1
+    }
+    let ordered = ltp_sort_f64(sliced)
+    let p50 = ltp_pct_value(ordered.clone(), 0.5, jmeter)
+    let p95 = ltp_pct_value(ordered.clone(), 0.95, jmeter)
+    let p99 = ltp_pct_value(ordered, 0.99, jmeter)
+    (true, p50, p95, p99)
+}
+
+// --- 2. load-worker.mts pure logic ---
+
+fn ltp_campaign_initial_level(
+    concurrency: i64,
+    initial_concurrency: i64,
+    has_target_requests: bool,
+    target_requests: i64,
+    has_iterations: bool,
+    iterations: i64,
+) -> i64 {
+    let level: i64 = if (concurrency > 0) {
+        concurrency
+    } else if (initial_concurrency > 0) {
+        initial_concurrency
+    } else {
+        1
+    }
+    if (has_target_requests && target_requests > 0 && target_requests < level) {
+        level = target_requests
+    }
+    if (has_iterations && iterations > 0 && iterations < level) {
+        level = iterations
+    }
+    level
+}
+
+fn ltp_ramp_interval_ms(level: i64, ramp_up_seconds: f64) -> f64 {
+    if (ramp_up_seconds > 0.0 && level > 1) {
+        let rate = level.to_f64() / ramp_up_seconds
+        1000.0 / rate
+    } else {
+        0.0
+    }
+}
+
+fn ltp_open_when_ready_decision(
+    closed: bool,
+    release_set: bool,
+    has_iterations: bool,
+    level: i64,
+    ready_count: i64,
+    startup_miss_count: i64,
+    retired: i64,
+) -> str {
+    let count = if (has_iterations) { 1 } else { level }
+    if (closed || release_set || (ready_count + startup_miss_count + retired) < count) {
+        return "wait"
+    }
+    if (ready_count > 0) {
+        return "open"
+    }
+    if (!has_iterations) {
+        return "no_targets"
+    }
+    "wait"
+}
+
+fn ltp_should_stop_no_progress(live: i64, miss_counts: Vec<i64>) -> bool {
+    if (miss_counts.len() == 0 || miss_counts.len().to_i64() < live) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < miss_counts.len()) {
+        if (miss_counts[i] < 2) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn ltp_campaign_step_decision(
+    closed: bool,
+    has_deadline: bool,
+    now_ms: f64,
+    deadline_ms: f64,
+    level: i64,
+    maximum: i64,
+    step_concurrency: i64,
+) -> (str, i64, i64) {
+    if (closed || !has_deadline || now_ms < deadline_ms) {
+        return ("noop", level, 0)
+    }
+    if (level >= maximum) {
+        return ("stop", level, 0)
+    }
+    let next_raw = level + step_concurrency
+    let next_level = if (next_raw > maximum) { maximum } else { next_raw }
+    ("step", next_level, next_level - level)
+}
+
+fn ltp_verdict_bucket(verdict: str) -> str {
+    if (verdict == "pass") {
+        "passed"
+    } else if (verdict == "fail") {
+        "failed"
+    } else {
+        "blocked"
+    }
+}
+
+fn ltp_worker_validate_manifest(
+    driver_version: str,
+    current_version: str,
+    api_only: bool,
+    non_api_count: i64,
+) -> (bool, str) {
+    if (driver_version != current_version) {
+        return (false, "Node.js 版本与冻结运行不匹配")
+    }
+    if (!api_only || non_api_count > 0) {
+        return (false, "压测仅支持 HTTP 接口用例")
+    }
+    (true, "")
+}
+
+// --- 3. load-outcome.mts pure logic ---
+
+fn ltp_fallback_case_outcome(
+    status: str,
+    evidence_valid: bool,
+    business_status: str,
+    performance_status: str,
+    quality_status: str,
+    execution_only_pass: bool,
+    target_started: bool,
+    assertion_failed: bool,
+    attempt_failed: bool,
+) -> str {
+    let s = ltp_to_lower_ascii(status)
+    if (assertion_failed || attempt_failed || business_status == "Fail" || performance_status == "Fail" || quality_status == "Fail") {
+        return "fail"
+    }
+    if (s == "notrun" || s == "not_run" || s == "queued" || s == "pending") {
+        return "not_run"
+    }
+    if (s == "blocked" || s == "cancelled" || s == "canceled" || s == "skipped") {
+        return if (target_started) { "fail" } else { "not_run" }
+    }
+    if (s != "pass" || !evidence_valid || (business_status != "Pass" && !execution_only_pass)) {
+        return "fail"
+    }
+    "pass"
+}
+
+// --- 4. maintenance.mts pure logic ---
+
+fn ltp_normalize_path_key(file: str, is_windows: bool) -> str {
+    let trimmed = file.trim()
+    let bytes = std.bytes.of_str(trimmed)
+    let n = bytes.len()
+    if (n == 0) {
+        return ""
+    }
+    let sep_byte: u8 = if (is_windows) { 92 } else { 47 }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    if (is_windows && n >= 2 && ltp_is_sep(bytes[0]) && ltp_is_sep(bytes[1])) {
+        out.push(92)
+        out.push(92)
+        i = 2
+        while (i < n && ltp_is_sep(bytes[i])) {
+            i += 1
+        }
+    }
+    let prev_sep = false
+    while (i < n) {
+        let b = bytes[i]
+        if (ltp_is_sep(b)) {
+            if (!prev_sep) {
+                out.push(sep_byte)
+                prev_sep = true
+            }
+        } else {
+            out.push(b)
+            prev_sep = false
+        }
+        i += 1
+    }
+    let normalized = std.text.from_utf8(out) ?? trimmed.clone()
+    let no_trail = ltp_trim_trailing_seps(normalized)
+    if (is_windows) {
+        ltp_to_lower_ascii(no_trail)
+    } else {
+        no_trail
+    }
+}
+
+fn ltp_maintenance_gate_path(home_dir: str, root: str, is_windows: bool) -> (str, str) {
+    let key = ltp_normalize_path_key(root, is_windows)
+    let digest = ltp_key_digest_hex(key)
+    let base = ltp_join_path(ltp_join_path(home_dir, ".autoskill", is_windows), "maintenance", is_windows)
+    (ltp_join_path(base, "${digest}.lock", is_windows), digest)
+}
+
+fn ltp_check_maintenance_exclusive(already_held: bool, held_exclusive: bool) -> (bool, str) {
+    if (already_held && !held_exclusive) {
+        return (false, "当前操作仍在访问数据目录，不能同时进行整目录传输")
+    }
+    (true, "")
+}
+
+// --- 5. native-locks.mts pure logic ---
+
+fn ltp_win_failure_message(operation: str, code: i64) -> str {
+    let code_s = std.text.show(code)
+    "${operation} 失败（Windows ${code_s}）"
+}
+
+fn ltp_flock_errno_class(errno: i64) -> str {
+    if (errno == 4) {
+        "EINTR"
+    } else if (errno == 11 || errno == 35) {
+        "CONTENDED"
+    } else {
+        "ERROR"
+    }
+}
+
+fn ltp_win_lock_error_class(code: i64) -> str {
+    if (code == 33) {
+        "CONTENDED"
+    } else {
+        "ERROR"
+    }
+}
+
+fn ltp_win_overlapped_size(pointer_size: i64) -> i64 {
+    if (pointer_size == 8) { 32 } else { 20 }
+}
+
+fn ltp_win_invalid_handle(pointer_size: i64) -> u64 {
+    if (pointer_size <= 4) { 4294967295 } else { 18446744073709551615 }
+}
+
+fn ltp_win_lock_flags(exclusive: bool) -> i64 {
+    if (exclusive) { 3 } else { 1 }
+}
+
+fn ltp_format_windows_birth(created_filetime: u64) -> str {
+    let s = std.text.show(created_filetime)
+    "windows:${s}"
+}
+
+// --- 6. patch-update.mts pure logic ---
+
+fn ltp_v333_baseline_deps_lock_sha256() -> str {
+    "5d0da4fea18940f752fa136c8afa4b1a2bfd9a0c0e0a6cd038cc7504c5f7361d"
+}
+
+fn ltp_is_allowed_patch_member(name: str) -> bool {
+    if (name.len() == 0 || name.starts_with("/")) {
+        return false
+    }
+    if (ltp_contains_ascii_sub(name, "\\") || ltp_contains_ascii_sub(name, "..")) {
+        return false
+    }
+    let parts = ltp_split_byte(name, 47)
+    let i: u64 = 0
+    while (i < parts.len()) {
+        let p = parts[i].clone()
+        if (p.len() == 0 || p == "." || p == ".." || p == "workspace" || p == ".local") {
+            return false
+        }
+        i += 1
+    }
+    if (name.starts_with("autoskill/vendor/") || name.starts_with("autoskill/node_modules/")) {
+        return false
+    }
+    if (
+        name == "package.json" ||
+        name == "cordis.patch.yml" ||
+        name == "icon.svg" ||
+        name == "README.md" ||
+        name == "setup-linux.sh" ||
+        name == "autoskill/SKILL.md" ||
+        name == "autoskill/autoskill" ||
+        name == "autoskill/autoskill.cmd" ||
+        name == "autoskill/autoskill.ps1"
+    ) {
+        return true
+    }
+    name.starts_with("plugin/") ||
+        name.starts_with("locale/") ||
+        name.starts_with("autoskill/app/") ||
+        name.starts_with("autoskill/references/") ||
+        name.starts_with("autoskill/scripts/") ||
+        name.starts_with("autoskill/examples/") ||
+        name.starts_with("docs/")
+}
+
+fn ltp_validate_patch_version(version: str) -> bool {
+    let bytes = std.bytes.of_str(version)
+    let n = bytes.len()
+    let i: u64 = 0
+    let groups: i64 = 0
+    while (groups < 3) {
+        let start = i
+        while (i < n && ltp_is_ascii_digit(bytes[i])) {
+            i += 1
+        }
+        if (i == start) {
+            return false
+        }
+        if (groups < 2) {
+            if (i >= n || bytes[i] != 46) {
+                return false
+            }
+            i += 1
+        }
+        groups += 1
+    }
+    true
+}
+
+fn ltp_validate_patch_manifest_compat(
+    patch_format: i64,
+    patch_kind: str,
+    version: str,
+    cur_pkg_lock: str,
+    patch_pkg_lock: str,
+    cur_deps_lock: str,
+    patch_deps_lock: str,
+    cur_runtime_deps: str,
+    patch_runtime_deps: str,
+    file_count: i64,
+) -> (bool, str) {
+    if (patch_format != 1 || patch_kind != "autoskill-incremental") {
+        return (false, "增量包清单格式不受支持（需要 format=1 且 kind=autoskill-incremental）")
+    }
+    if (!ltp_validate_patch_version(version)) {
+        return (false, "增量包版本号无效")
+    }
+    if (cur_pkg_lock.len() > 0 && patch_pkg_lock.len() > 0 && cur_pkg_lock != patch_pkg_lock) {
+        return (false, "该增量包更新了底层原生依赖（pnpm-lock 不匹配），请下载对应平台的完整离线安装包进行升级")
+    }
+    if (patch_deps_lock.len() > 0) {
+        if (cur_deps_lock.len() > 0) {
+            if (cur_deps_lock != patch_deps_lock) {
+                return (false, "该增量包更新了底层原生依赖（deps-lock 不匹配），请下载对应平台的完整离线安装包进行升级")
+            }
+        } else if (patch_deps_lock != ltp_v333_baseline_deps_lock_sha256()) {
+            return (false, "当前旧版安装缺少依赖树指纹且增量包已更新底层原生依赖，请下载对应平台的完整离线安装包进行升级")
+        }
+    }
+    if (cur_runtime_deps.len() > 0 && patch_runtime_deps.len() > 0 && cur_runtime_deps != patch_runtime_deps) {
+        return (false, "该增量包更新了运行依赖声明（dependencies 不匹配），请下载对应平台的完整离线安装包进行升级")
+    }
+    if (file_count <= 0) {
+        return (false, "增量包内没有可更新的程序文件")
+    }
+    (true, "")
+}
+
+fn ltp_check_patch_size_limits(entry_bytes: i64, total_bytes: i64) -> (bool, str) {
+    let max_entry: i64 = 33554432
+    let max_total: i64 = 67108864
+    if (entry_bytes < 0 || entry_bytes > max_entry) {
+        return (false, "增量包单文件大小超过上限（33554432 字节）")
+    }
+    if (total_bytes < 0 || total_bytes > max_total) {
+        return (false, "增量包解压总大小超过上限（67108864 字节）")
+    }
+    (true, "")
+}
+
+fn ltp_map_patch_member_rel(install_kind: str, member_name: str) -> (bool, str) {
+    if (!ltp_is_allowed_patch_member(member_name)) {
+        return (false, "增量包包含受保护或越权路径，已拒绝覆盖：${member_name}")
+    }
+    if (install_kind == "source" && (member_name == "autoskill" || member_name.starts_with("autoskill/"))) {
+        let prefix_len: u64 = 10
+        let mn = std.bytes.of_str(member_name).len()
+        if (mn > prefix_len) {
+            let sub = member_name[prefix_len..mn].clone()
+            return (true, "skills/autoskill/${sub}")
+        }
+        return (true, "skills/autoskill")
+    }
+    (true, member_name.clone())
+}
+
+fn ltp_check_deleted_overlap(file_names: Vec<str>, deleted_files: Vec<str>) -> (bool, str) {
+    let i: u64 = 0
+    while (i < deleted_files.len()) {
+        let removed = deleted_files[i].clone()
+        if (!ltp_is_allowed_patch_member(removed.clone())) {
+            return (false, "增量包 deleted_files 包含受保护或越权路径，已拒绝删除：${removed}")
+        }
+        if (ltp_vec_contains_str(file_names.clone(), removed.clone())) {
+            return (false, "增量包 deleted_files 与 files 存在重叠路径：${removed}")
+        }
+        i += 1
+    }
+    (true, "")
+}
+
+// --- 7. pnpm-lock.mts pure logic ---
+
+fn ltp_strip_yaml_comment(line: str) -> str {
+    let bytes = std.bytes.of_str(line)
+    let n = bytes.len()
+    let in_single = false
+    let in_double = false
+    let i: u64 = 0
+    while (i < n) {
+        let b = bytes[i]
+        if (in_single) {
+            if (b == 39) {
+                if (i + 1 < n && bytes[i + 1] == 39) {
+                    i += 2
+                    continue
+                }
+                in_single = false
+            }
+            i += 1
+            continue
+        }
+        if (in_double) {
+            if (b == 92) {
+                i += 2
+                continue
+            }
+            if (b == 34) {
+                in_double = false
+            }
+            i += 1
+            continue
+        }
+        if (b == 39) {
+            in_single = true
+        } else if (b == 34) {
+            in_double = true
+        } else if (b == 35) {
+            if (i == 0 || bytes[i - 1] == 32 || bytes[i - 1] == 9) {
+                return line[0..i].clone()
+            }
+        }
+        i += 1
+    }
+    line.clone()
+}
+
+fn ltp_unquote_yaml_string(raw: str) -> str {
+    let value = raw.trim()
+    let bytes = std.bytes.of_str(value)
+    let n = bytes.len()
+    if (n >= 2 && bytes[0] == 39 && bytes[n - 1] == 39) {
+        let inner = value[1..(n - 1)].clone()
+        let ib = std.bytes.of_str(inner)
+        let out: Vec<u8> = []
+        let i: u64 = 0
+        while (i < ib.len()) {
+            if (ib[i] == 39 && i + 1 < ib.len() && ib[i + 1] == 39) {
+                out.push(39)
+                i += 2
+            } else {
+                out.push(ib[i])
+                i += 1
+            }
+        }
+        return std.text.from_utf8(out) ?? inner
+    }
+    if (n >= 2 && bytes[0] == 34 && bytes[n - 1] == 34) {
+        let inner = value[1..(n - 1)].clone()
+        let ib = std.bytes.of_str(inner)
+        let out: Vec<u8> = []
+        let i: u64 = 0
+        while (i < ib.len()) {
+            if (ib[i] == 92 && i + 1 < ib.len()) {
+                let next = ib[i + 1]
+                if (next == 110) {
+                    out.push(10)
+                } else if (next == 114) {
+                    out.push(13)
+                } else if (next == 116) {
+                    out.push(9)
+                } else {
+                    out.push(next)
+                }
+                i += 2
+            } else {
+                out.push(ib[i])
+                i += 1
+            }
+        }
+        return std.text.from_utf8(out) ?? inner
+    }
+    value
+}
+
+fn ltp_is_forbidden_protocol(value: str) -> bool {
+    ltp_starts_with_bytes_ci(value, "git+") ||
+        ltp_starts_with_bytes_ci(value, "github:") ||
+        ltp_starts_with_bytes_ci(value, "npm:") ||
+        ltp_starts_with_bytes_ci(value, "link:") ||
+        ltp_starts_with_bytes_ci(value, "file:") ||
+        ltp_starts_with_bytes_ci(value, "workspace:") ||
+        ltp_starts_with_bytes_ci(value, "http://") ||
+        ltp_starts_with_bytes_ci(value, "https://") ||
+        ltp_starts_with_bytes_ci(value, "tarball:")
+}
+
+fn ltp_is_forbidden_top_level_key(key: str) -> bool {
+    key == "overrides" || key == "patchedDependencies"
+}
+
+fn ltp_parse_snapshot_key(snapshot_key: str) -> (bool, str, str, str, str) {
+    let (has_paren, paren_idx) = ltp_find_byte(snapshot_key, 40)
+    let base = if (has_paren) { snapshot_key[0..paren_idx].clone() } else { snapshot_key.clone() }
+    let base_len = std.bytes.of_str(base).len()
+    let (has_at, at_idx) = ltp_last_find_byte(base, 64)
+    if (!has_at || at_idx == 0 || at_idx + 1 >= base_len) {
+        return (false, "", "", "", "Invalid package key in pnpm-lock.yaml: ${snapshot_key}")
+    }
+    let name = base[0..at_idx].clone()
+    let version = base[(at_idx + 1)..base_len].clone()
+    if (ltp_is_forbidden_protocol(version.clone())) {
+        return (false, "", "", "", "Unsupported dependency source in pnpm-lock.yaml (key ${name}): ${version}")
+    }
+    (true, name, version, base, "")
+}
+
+fn ltp_matches_constraint_list(list: Vec<str>, value: str, has_value: bool) -> bool {
+    if (list.len() == 0) {
+        return true
+    }
+    if (!has_value) {
+        return false
+    }
+    let negated: Vec<str> = []
+    let positive: Vec<str> = []
+    let i: u64 = 0
+    while (i < list.len()) {
+        let item = list[i].clone()
+        if (item.starts_with("!")) {
+            let item_len = std.bytes.of_str(item).len()
+            let sub = if (item_len > 1) { item[1..item_len].clone() } else { "" }
+            negated.push(sub)
+        } else {
+            positive.push(item)
+        }
+        i += 1
+    }
+    if (ltp_vec_contains_str(negated, value.clone())) {
+        return false
+    }
+    if (positive.len() > 0 && !ltp_vec_contains_str(positive, value)) {
+        return false
+    }
+    true
+}
+
+fn ltp_matches_platform(
+    os_list: Vec<str>,
+    cpu_list: Vec<str>,
+    libc_list: Vec<str>,
+    target_os: str,
+    target_cpu: str,
+    target_libc: str,
+) -> bool {
+    if (!ltp_matches_constraint_list(os_list, target_os.clone(), target_os.len() > 0)) {
+        return false
+    }
+    if (!ltp_matches_constraint_list(cpu_list, target_cpu, target_cpu.len() > 0)) {
+        return false
+    }
+    if (libc_list.len() > 0) {
+        let eff_libc = if (target_libc.len() > 0) {
+            target_libc.clone()
+        } else if (target_os == "linux") {
+            "glibc"
+        } else {
+            ""
+        }
+        if (!ltp_matches_constraint_list(libc_list, eff_libc.clone(), eff_libc.len() > 0)) {
+            return false
+        }
+    }
+    true
+}
+
+fn ltp_ancestor_package_dirs(package_path: str) -> Vec<str> {
+    let dirs: Vec<str> = []
+    let current = package_path.clone()
+    while (current.len() > 0) {
+        dirs.push(current.clone())
+        let (found, idx) = ltp_last_find_ascii_sub(current.clone(), "/node_modules/")
+        if (!found) {
+            break
+        }
+        current = current[0..idx].clone()
+    }
+    dirs.push("")
+    dirs
+}
+
+fn ltp_child_package_path(parent_dir: str, name: str) -> str {
+    if (parent_dir.len() > 0) {
+        "${parent_dir}/node_modules/${name}"
+    } else {
+        "node_modules/${name}"
+    }
+}
+
+fn ltp_package_tarball_url(name: str, version: str) -> str {
+    let (has_slash, slash_idx) = ltp_find_byte(name, 47)
+    let n_len = std.bytes.of_str(name).len()
+    let unscoped = if (has_slash && slash_idx + 1 < n_len) {
+        name[(slash_idx + 1)..n_len].clone()
+    } else {
+        name.clone()
+    }
+    "https://registry.npmjs.org/${name}/-/${unscoped}-${version}.tgz"
+}
+
+fn ltp_package_safe_file(name: str, version: str) -> str {
+    let safe_name = ltp_replace_byte_with_ascii(name, 47, "__")
+    "${safe_name}-${version}.tgz"
+}
+
+fn ltp_find_dep_spec(names: Vec<str>, specs: Vec<str>, target: str) -> (bool, str) {
+    let i: u64 = 0
+    while (i < names.len() && i < specs.len()) {
+        if (names[i] == target) {
+            return (true, specs[i].clone())
+        }
+        i += 1
+    }
+    (false, "")
+}
+
+fn ltp_diff_dep_maps(
+    section: str,
+    pkg_names: Vec<str>,
+    pkg_specs: Vec<str>,
+    lock_names: Vec<str>,
+    lock_specs: Vec<str>,
+) -> Vec<str> {
+    let all_names: Vec<str> = []
+    let i: u64 = 0
+    while (i < pkg_names.len()) {
+        let nm = pkg_names[i].clone()
+        if (!ltp_vec_contains_str(all_names.clone(), nm.clone())) {
+            all_names.push(nm)
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while (j < lock_names.len()) {
+        let nm = lock_names[j].clone()
+        if (!ltp_vec_contains_str(all_names.clone(), nm.clone())) {
+            all_names.push(nm)
+        }
+        j += 1
+    }
+    let mismatches: Vec<str> = []
+    let k: u64 = 0
+    while (k < all_names.len()) {
+        let nm = all_names[k].clone()
+        let (in_pkg, pkg_spec) = ltp_find_dep_spec(pkg_names.clone(), pkg_specs.clone(), nm.clone())
+        let (in_lock, lock_spec) = ltp_find_dep_spec(lock_names.clone(), lock_specs.clone(), nm.clone())
+        if (in_pkg && !in_lock) {
+            mismatches.push("${section}.${nm}: present in package.json (${pkg_spec}) but missing in pnpm-lock.yaml")
+        } else if (!in_pkg && in_lock) {
+            mismatches.push("${section}.${nm}: present in pnpm-lock.yaml (${lock_spec}) but missing in package.json")
+        } else if (in_pkg && in_lock && pkg_spec != lock_spec) {
+            mismatches.push("${section}.${nm}: package.json (${pkg_spec}) != pnpm-lock.yaml (${lock_spec})")
+        }
+        k += 1
+    }
+    mismatches
+}
+
+// --- HTTP Route Handler ---
+
+pub fn route_load_testing_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<ltp_EvalReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let op = req.op.trim()
+    let res = ltp_EvalRes { op: op.clone() }
+    if (op == "validate_config") {
+        let (ok, mode, err) = ltp_validate_config(req)
+        res.valid = ok
+        res.value = mode
+        if (!ok) {
+            res.error = err
+            res.code = "INVALID_CONFIG"
+        }
+    } else if (op == "validate_engine") {
+        let (ok, err) = ltp_validate_engine(req.engine.clone())
+        res.valid = ok
+        if (!ok) {
+            res.error = err
+            res.code = "INVALID_ENGINE"
+        }
+    } else if (op == "validate_case_ids") {
+        let (ok, err) = ltp_validate_case_ids(req.has_case_ids, req.case_ids.clone())
+        res.valid = ok
+        if (!ok) {
+            res.error = err
+            res.code = "INVALID_CASE_IDS"
+        }
+    } else if (op == "classify_run_status") {
+        res.value = ltp_classify_run_status(req.cancelled, req.failed, req.blocked, req.done, req.total, req.reason.clone())
+        res.valid = true
+    } else if (op == "check_worker_compat") {
+        let (ok, err) = ltp_check_worker_compat(
+            req.driver.clone(),
+            req.worker_sha256.clone(),
+            req.expected_worker_sha256.clone(),
+            req.driver_version.clone(),
+            req.current_version.clone(),
+        )
+        res.valid = ok
+        if (!ok) {
+            res.error = err
+            res.code = "WORKER_INCOMPATIBLE"
+        }
+    } else if (op == "percentiles") {
+        let (has_p, p50, p95, p99) = ltp_percentiles(req.latencies_ms.clone(), req.jmeter)
+        res.has_percentiles = has_p
+        res.p50_ms = p50
+        res.p95_ms = p95
+        res.p99_ms = p99
+        res.latency_samples = req.latencies_ms.len().to_i64()
+        res.valid = true
+    } else if (op == "compute_metrics") {
+        let completed = req.passed + req.failed
+        let unexec = if (req.planned_cases > req.done) { req.planned_cases - req.done } else { 0 }
+        let throughput = if (req.elapsed_seconds > 0.0) { completed.to_f64() / req.elapsed_seconds } else { 0.0 }
+        let (has_p, p50, p95, p99) = ltp_percentiles(req.latencies_ms.clone(), req.jmeter)
+        res.planned_cases = req.planned_cases
+        res.completed_cases = completed
+        res.unexecuted_cases = unexec
+        res.request_count = req.request_count
+        res.elapsed_seconds = req.elapsed_seconds
+        res.throughput_per_second = throughput
+        if (completed > 0) {
+            res.has_error_rate = true
+            res.error_rate = req.failed.to_f64() / completed.to_f64()
+        }
+        res.latency_samples = req.latencies_ms.len().to_i64()
+        res.has_percentiles = has_p
+        res.p50_ms = p50
+        res.p95_ms = p95
+        res.p99_ms = p99
+        res.valid = true
+    } else if (op == "campaign_initial_level") {
+        res.number = ltp_campaign_initial_level(
+            req.concurrency,
+            req.initial_concurrency,
+            req.has_target_requests,
+            req.target_requests,
+            req.has_iterations,
+            req.iterations,
+        )
+        res.valid = true
+    } else if (op == "ramp_interval_ms") {
+        res.float_value = ltp_ramp_interval_ms(req.level, req.ramp_up_seconds)
+        res.valid = true
+    } else if (op == "open_when_ready_decision") {
+        res.value = ltp_open_when_ready_decision(
+            req.closed,
+            req.release_set,
+            req.has_iterations,
+            req.level,
+            req.ready_count,
+            req.startup_miss_count,
+            req.retired,
+        )
+        res.valid = true
+    } else if (op == "should_stop_no_progress") {
+        res.valid = ltp_should_stop_no_progress(req.live, req.miss_counts.clone())
+    } else if (op == "campaign_step_decision") {
+        let (action, next_level, delta) = ltp_campaign_step_decision(
+            req.closed,
+            req.has_deadline,
+            req.now_ms,
+            req.deadline_ms,
+            req.level,
+            req.max_concurrency,
+            req.step_concurrency,
+        )
+        res.value = action
+        res.number = next_level
+        res.delta = delta
+        res.valid = true
+    } else if (op == "verdict_bucket") {
+        res.value = ltp_verdict_bucket(req.verdict.clone())
+        res.valid = true
+    } else if (op == "worker_validate_manifest") {
+        let (ok, err) = ltp_worker_validate_manifest(
+            req.driver_version.clone(),
+            req.current_version.clone(),
+            req.api_only,
+            req.non_api_count,
+        )
+        res.valid = ok
+        if (!ok) {
+            res.error = err
+            res.code = "INVALID_MANIFEST"
+        }
+    } else if (op == "fallback_case_outcome") {
+        res.value = ltp_fallback_case_outcome(
+            req.status.clone(),
+            req.evidence_valid,
+            req.business_status.clone(),
+            req.performance_status.clone(),
+            req.quality_status.clone(),
+            req.execution_only_pass,
+            req.target_started,
+            req.assertion_failed,
+            req.attempt_failed,
+        )
+        res.valid = true
+    } else if (op == "maintenance_gate_path") {
+        let (path, digest) = ltp_maintenance_gate_path(req.home_dir.clone(), req.root.clone(), req.is_windows)
+        res.value = path
+        res.secondary = digest
+        res.valid = true
+    } else if (op == "check_maintenance_exclusive") {
+        let (ok, err) = ltp_check_maintenance_exclusive(req.already_held, req.held_exclusive)
+        res.valid = ok
+        if (!ok) {
+            res.error = err
+            res.code = "MAINTENANCE_CONFLICT"
+        }
+    } else if (op == "win_failure_message") {
+        res.value = ltp_win_failure_message(req.operation.clone(), req.win32_code)
+        res.secondary = ltp_win_lock_error_class(req.win32_code)
+        res.valid = true
+    } else if (op == "flock_errno_class") {
+        res.value = ltp_flock_errno_class(req.errno)
+        res.valid = true
+    } else if (op == "win_lock_meta") {
+        res.number = ltp_win_overlapped_size(req.pointer_size)
+        res.delta = ltp_win_lock_flags(req.exclusive)
+        res.handle_value = ltp_win_invalid_handle(req.pointer_size)
+        res.valid = true
+    } else if (op == "format_windows_birth") {
+        res.value = ltp_format_windows_birth(req.created_filetime)
+        res.valid = true
+    } else if (op == "is_allowed_patch_member") {
+        res.valid = ltp_is_allowed_patch_member(req.member_name.clone())
+    } else if (op == "validate_patch_manifest_compat") {
+        let (ok, err) = ltp_validate_patch_manifest_compat(
+            req.patch_format,
+            req.patch_kind.clone(),
+            req.version.clone(),
+            req.cur_pkg_lock.clone(),
+            req.patch_pkg_lock.clone(),
+            req.cur_deps_lock.clone(),
+            req.patch_deps_lock.clone(),
+            req.cur_runtime_deps.clone(),
+            req.patch_runtime_deps.clone(),
+            req.file_count,
+        )
+        res.valid = ok
+        if (!ok) {
+            res.error = err
+            res.code = "INVALID_PATCH"
+        }
+    } else if (op == "check_patch_size_limits") {
+        let (ok, err) = ltp_check_patch_size_limits(req.entry_bytes, req.total_bytes)
+        res.valid = ok
+        if (!ok) {
+            res.error = err
+            res.code = "PATCH_TOO_LARGE"
+        }
+    } else if (op == "map_patch_member_rel") {
+        let (ok, rel) = ltp_map_patch_member_rel(req.install_kind.clone(), req.member_name.clone())
+        res.valid = ok
+        if (ok) {
+            res.value = rel
+        } else {
+            res.error = rel
+            res.code = "FORBIDDEN_MEMBER"
+        }
+    } else if (op == "check_deleted_overlap") {
+        let (ok, err) = ltp_check_deleted_overlap(req.file_names.clone(), req.deleted_files.clone())
+        res.valid = ok
+        if (!ok) {
+            res.error = err
+            res.code = "DELETED_OVERLAP"
+        }
+    } else if (op == "strip_yaml_comment") {
+        res.value = ltp_strip_yaml_comment(req.line.clone())
+        res.valid = true
+    } else if (op == "unquote_yaml_string") {
+        res.value = ltp_unquote_yaml_string(req.raw_value.clone())
+        res.valid = true
+    } else if (op == "parse_snapshot_key") {
+        let (ok, name, version, pkg_key, err) = ltp_parse_snapshot_key(req.snapshot_key.clone())
+        res.valid = ok
+        res.value = name
+        res.secondary = version
+        res.tertiary = pkg_key
+        if (!ok) {
+            res.error = err
+            res.code = "INVALID_SNAPSHOT_KEY"
+        }
+    } else if (op == "is_forbidden_top_level_key") {
+        res.valid = ltp_is_forbidden_top_level_key(req.top_level_key.clone())
+    } else if (op == "matches_platform") {
+        res.valid = ltp_matches_platform(
+            req.os_list.clone(),
+            req.cpu_list.clone(),
+            req.libc_list.clone(),
+            req.target_os.clone(),
+            req.target_cpu.clone(),
+            req.target_libc.clone(),
+        )
+    } else if (op == "ancestor_package_dirs") {
+        res.items = ltp_ancestor_package_dirs(req.package_path.clone())
+        res.valid = true
+    } else if (op == "child_package_path") {
+        res.value = ltp_child_package_path(req.parent_dir.clone(), req.pkg_name.clone())
+        res.valid = true
+    } else if (op == "package_tarball_info") {
+        res.value = ltp_package_tarball_url(req.pkg_name.clone(), req.pkg_version.clone())
+        res.secondary = ltp_package_safe_file(req.pkg_name.clone(), req.pkg_version.clone())
+        res.valid = true
+    } else if (op == "diff_dep_maps") {
+        res.items = ltp_diff_dep_maps(
+            req.section.clone(),
+            req.pkg_dep_names.clone(),
+            req.pkg_dep_specs.clone(),
+            req.lock_dep_names.clone(),
+            req.lock_dep_specs.clone(),
+        )
+        res.valid = res.items.len() == 0
+    } else {
+        let err_res = ltp_EvalRes {
+            ok: false,
+            op: op.clone(),
+            code: "UNKNOWN_OP",
+            error: "unknown_op:${op}",
+        }
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", std.json.encode(err_res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "autoskill_server.r87 load_testing_protocol pure helpers" {
+    // load-testing.mts
+    let cfg_req = ltp_EvalReq {
+        mode: "stress",
+        initial_concurrency: 2,
+        max_concurrency: 10,
+        step_concurrency: 2,
+        step_duration_seconds: 5.0,
+    }
+    let (ok_cfg, mode_cfg, _) = ltp_validate_config(cfg_req)
+    assert(ok_cfg && mode_cfg == "stress")
+    assert(ltp_classify_run_status(false, 0, 0, 5, 5, "") == "Pass")
+    assert(ltp_classify_run_status(false, 1, 0, 5, 5, "") == "Fail")
+    assert(ltp_classify_run_status(true, 1, 0, 5, 5, "") == "Cancelled")
+    assert(ltp_classify_run_status(false, 0, 0, 3, 5, "") == "Blocked")
+    let lats: Vec<f64> = [10.0, 20.0, 30.0, 40.0, 50.0]
+    let (has_p, p50, p95, p99) = ltp_percentiles(lats, false)
+    assert(has_p && p50 == 30.0 && p95 == 50.0 && p99 == 50.0)
+
+    // load-worker.mts
+    assert(ltp_campaign_initial_level(10, 0, true, 4, false, 0) == 4)
+    assert(ltp_open_when_ready_decision(false, false, false, 4, 2, 2, 0) == "open")
+    assert(ltp_open_when_ready_decision(false, false, false, 4, 0, 4, 0) == "no_targets")
+    let misses: Vec<i64> = [2, 3]
+    assert(ltp_should_stop_no_progress(2, misses))
+    let (step_act, next_lvl, delta) = ltp_campaign_step_decision(false, true, 5000.0, 5000.0, 4, 6, 4)
+    assert(step_act == "step" && next_lvl == 6 && delta == 2)
+    assert(ltp_verdict_bucket("pass") == "passed")
+    let (ok_man, _) = ltp_worker_validate_manifest("24.0.0", "24.0.0", true, 0)
+    assert(ok_man)
+
+    // load-outcome.mts
+    assert(ltp_fallback_case_outcome("Pass", true, "Pass", "Pass", "Pass", false, true, false, false) == "pass")
+    assert(ltp_fallback_case_outcome("Pass", true, "Pass", "Pass", "Pass", false, true, true, false) == "fail")
+    assert(ltp_fallback_case_outcome("Blocked", true, "", "", "", false, false, false, false) == "not_run")
+    assert(ltp_fallback_case_outcome("Blocked", true, "", "", "", false, true, false, false) == "fail")
+
+    // maintenance.mts
+    let (gate, digest) = ltp_maintenance_gate_path("/home/u", "/data//ws/", false)
+    assert(gate.starts_with("/home/u/.autoskill/maintenance/") && digest.len() == 16)
+    let (ok_ex, _) = ltp_check_maintenance_exclusive(true, false)
+    assert(!ok_ex)
+
+    // native-locks.mts
+    assert(ltp_win_failure_message("打开锁文件", 33) == "打开锁文件 失败（Windows 33）")
+    assert(ltp_flock_errno_class(4) == "EINTR")
+    assert(ltp_flock_errno_class(11) == "CONTENDED")
+    assert(ltp_win_lock_error_class(33) == "CONTENDED")
+    assert(ltp_win_overlapped_size(8) == 32)
+    assert(ltp_win_lock_flags(true) == 3)
+    assert(ltp_format_windows_birth(123456) == "windows:123456")
+
+    // patch-update.mts
+    assert(ltp_is_allowed_patch_member("autoskill/app/main.mts"))
+    assert(!ltp_is_allowed_patch_member("autoskill/vendor/node.exe"))
+    assert(!ltp_is_allowed_patch_member("../escape.txt"))
+    let (ok_map, mapped) = ltp_map_patch_member_rel("source", "autoskill/app/a.mts")
+    assert(ok_map && mapped == "skills/autoskill/app/a.mts")
+    let (ok_ver, _) = ltp_validate_patch_manifest_compat(
+        1,
+        "autoskill-incremental",
+        "3.3.7",
+        "a",
+        "a",
+        "",
+        ltp_v333_baseline_deps_lock_sha256(),
+        "b",
+        "b",
+        2,
+    )
+    assert(ok_ver)
+    let (ok_sz, _) = ltp_check_patch_size_limits(1024, 2048)
+    assert(ok_sz)
+
+    // pnpm-lock.mts
+    assert(ltp_strip_yaml_comment("foo: 'a # b' # trailing") == "foo: 'a # b' ")
+    assert(ltp_unquote_yaml_string("'it''s'") == "it's")
+    let (ok_key, pkg_n, pkg_v, pkg_k, _) = ltp_parse_snapshot_key("@scope/pkg@1.2.3(dep@1.0.0)")
+    assert(ok_key && pkg_n == "@scope/pkg" && pkg_v == "1.2.3" && pkg_k == "@scope/pkg@1.2.3")
+    let (bad_key, _, _, _, _) = ltp_parse_snapshot_key("evil@git+https://example.com/repo.git")
+    assert(!bad_key)
+    let os_l: Vec<str> = ["linux", "!win32"]
+    let cpu_l: Vec<str> = ["x64"]
+    let libc_l: Vec<str> = ["glibc"]
+    assert(ltp_matches_platform(os_l, cpu_l, libc_l, "linux", "x64", ""))
+    let dirs = ltp_ancestor_package_dirs("node_modules/a/node_modules/b")
+    assert(dirs.len() == 3 && dirs[0] == "node_modules/a/node_modules/b" && dirs[2] == "")
+    assert(ltp_package_tarball_url("@scope/pkg", "1.0.0") == "https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz")
+    assert(ltp_package_safe_file("@scope/pkg", "1.0.0") == "@scope__pkg-1.0.0.tgz")
+    let p_names: Vec<str> = ["a"]
+    let p_specs: Vec<str> = ["^1.0.0"]
+    let l_names: Vec<str> = ["a"]
+    let l_specs: Vec<str> = ["^2.0.0"]
+    let diffs = ltp_diff_dep_maps("dependencies", p_names, p_specs, l_names, l_specs)
+    assert(diffs.len() == 1)
+}

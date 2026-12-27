@@ -1,0 +1,2004 @@
+namespace autoskill_server
+
+// R87: Pure deterministic protocol/validation/state/formatting logic migrated from:
+// - skills/autoskill/app/autoskill/reporting.mts
+// - skills/autoskill/app/autoskill/report-locations.mts
+// - skills/autoskill/app/autoskill/request-receipts.mts
+// - skills/autoskill/app/autoskill/runtime-log.mts
+// - skills/autoskill/app/autoskill/share.mts
+// - skills/autoskill/app/autoskill/stamp-utils.mts
+// - skills/autoskill/app/autoskill/sync-import.mts
+// - skills/autoskill/app/autoskill/sync-project-target.mts
+// - skills/autoskill/app/autoskill/test-scope.mts
+// - skills/autoskill/app/autoskill/workspace-paths.mts
+// - skills/autoskill/app/autoskill/workspace-settings.mts
+// Zero fs/SQLite/http/subprocess I/O (Windows-native compatible).
+
+@derive(std.Json)
+pub struct rsm_EvalReq {
+    pub op: str = ""
+    pub status: str = ""
+    pub kind: str = ""
+    pub verdict: str = ""
+    pub complete: bool = false
+    pub blocked_count: i64 = 0
+    pub fail_count: i64 = 0
+    pub text: str = ""
+    pub max_chars: i64 = 0
+    pub defer_flag: bool = false
+    pub category: str = ""
+    pub note: str = ""
+    pub has_rate: bool = false
+    pub numerator: i64 = 0
+    pub denominator: i64 = 0
+    pub passed: i64 = 0
+    pub failed: i64 = 0
+    pub empty_label: str = ""
+    pub report_id: str = ""
+    pub project_id: str = ""
+    pub root: str = ""
+    pub local_root: str = ""
+    pub is_windows: bool = false
+    pub key: str = ""
+    pub seconds: i64 = 0
+    pub action: str = ""
+    pub payload_json: str = ""
+    pub existing_state: str = ""
+    pub existing_hash: str = ""
+    pub incoming_hash: str = ""
+    pub existing_token: str = ""
+    pub req_token: str = ""
+    pub level: str = ""
+    pub target_level: str = ""
+    pub flag: str = ""
+    pub tokens: Vec<str> = []
+    pub last_at_ms: i64 = 0
+    pub now_ms: i64 = 0
+    pub prev_count: i64 = 0
+    pub window_ms: i64 = 60000
+    pub max_files: i64 = 3
+    pub rel: str = ""
+    pub name: str = ""
+    pub has_manifest_obj: bool = true
+    pub has_projects_arr: bool = true
+    pub project_ids: Vec<str> = []
+    pub members: Vec<str> = []
+    pub missing_secrets: Vec<str> = []
+    pub failed_count: i64 = 0
+    pub skipped_count: i64 = 0
+    pub imported_count: i64 = 0
+    pub left_stamp: Vec<str> = []
+    pub right_stamp: Vec<str> = []
+    pub age_ms: i64 = 0
+    pub stable_ms: i64 = 3000
+    pub has_stamp: bool = true
+    pub is_duplicate: bool = false
+    pub force: bool = false
+    pub existing_keys: Vec<str> = []
+    pub existing_is_dir: Vec<bool> = []
+    pub is_dir: bool = false
+    pub ids: Vec<str> = []
+    pub scope_id: str = ""
+    pub host_id: str = ""
+    pub session_id: str = ""
+    pub prefix: str = ""
+    pub index_num: i64 = 1
+    pub offset: i64 = 0
+    pub page_chars: i64 = 6000
+    pub home_dir: str = ""
+    pub user_profile: str = ""
+    pub env_val: str = ""
+    pub setting_val: str = ""
+    pub caller_cwd: str = ""
+    pub host: str = ""
+    pub skill_dir: str = ""
+    pub session_key: str = ""
+}
+
+@derive(std.Json)
+pub struct rsm_EvalRes {
+    pub ok: bool = true
+    pub op: str = ""
+    pub code: str = "OK"
+    pub error: str = ""
+    pub value: str = ""
+    pub kind: str = ""
+    pub valid: bool = false
+    pub matched: bool = false
+    pub allowed: bool = false
+    pub emit: bool = false
+    pub defer: bool = false
+    pub hash: str = ""
+    pub rank: i64 = 0
+    pub count: i64 = 0
+    pub next_offset: i64 = 0
+    pub has_more: bool = false
+    pub bps: i64 = 0
+    pub items: Vec<str> = []
+    pub errors: Vec<str> = []
+    pub backend: str = "blood"
+}
+
+// --- Safe ASCII, byte, UTF-8, and digest helpers ---
+
+fn rsm_to_lower_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b >= 65 && b <= 90) {
+            out.push(b + 32)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn rsm_to_upper_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b >= 97 && b <= 122) {
+            out.push(b - 32)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn rsm_is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn rsm_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn rsm_is_ascii_alnum(b: u8) -> bool {
+    rsm_is_ascii_alpha(b) || rsm_is_ascii_digit(b)
+}
+
+fn rsm_is_ascii_lower_hex(b: u8) -> bool {
+    rsm_is_ascii_digit(b) || (b >= 97 && b <= 102)
+}
+
+fn rsm_is_all_digits(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    if (bytes.len() == 0) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (!rsm_is_ascii_digit(bytes[i])) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn rsm_is_all_lower_hex_len(s: str, expected_len: u64) -> bool {
+    let bytes = std.bytes.of_str(s)
+    if (bytes.len() != expected_len) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (!rsm_is_ascii_lower_hex(bytes[i])) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn rsm_is_ws_byte(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn rsm_utf8_floor_boundary(bytes: Vec<u8>, max_end: u64) -> u64 {
+    let n = bytes.len()
+    let end = if (max_end < n) { max_end } else { n }
+    while (end > 0 && end < n && (bytes[end] & 192) == 128) {
+        end = end - 1
+    }
+    end
+}
+
+fn rsm_slice_utf8_safe(s: str, max_bytes: u64) -> str {
+    let bytes = std.bytes.of_str(s)
+    if (bytes.len() <= max_bytes) {
+        return s.clone()
+    }
+    let end = rsm_utf8_floor_boundary(bytes, max_bytes)
+    s[0..end].clone()
+}
+
+fn rsm_match_bytes_at(h: Vec<u8>, pos: u64, needle: Vec<u8>) -> bool {
+    let nlen = needle.len()
+    if (pos + nlen > h.len()) {
+        return false
+    }
+    let j: u64 = 0
+    while (j < nlen) {
+        if (h[pos + j] != needle[j]) {
+            return false
+        }
+        j += 1
+    }
+    true
+}
+
+fn rsm_match_bytes_ci_at(h: Vec<u8>, pos: u64, needle_lower: Vec<u8>) -> bool {
+    let nlen = needle_lower.len()
+    if (pos + nlen > h.len()) {
+        return false
+    }
+    let j: u64 = 0
+    while (j < nlen) {
+        let b = h[pos + j]
+        let lb = if (b >= 65 && b <= 90) { b + 32 } else { b }
+        if (lb != needle_lower[j]) {
+            return false
+        }
+        j += 1
+    }
+    true
+}
+
+fn rsm_contains_sub(haystack: str, needle: str) -> bool {
+    let h = std.bytes.of_str(haystack)
+    let n = std.bytes.of_str(needle)
+    if (n.len() == 0) {
+        return true
+    }
+    if (n.len() > h.len()) {
+        return false
+    }
+    let max_start = h.len() - n.len()
+    let i: u64 = 0
+    while (i <= max_start) {
+        if (rsm_match_bytes_at(h.clone(), i, n.clone())) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn rsm_ends_with_ascii(s: str, suffix: str) -> bool {
+    let h = std.bytes.of_str(s)
+    let n = std.bytes.of_str(suffix)
+    if (n.len() > h.len()) {
+        return false
+    }
+    rsm_match_bytes_at(h, h.len() - n.len(), n)
+}
+
+fn rsm_find_byte(s: str, target: u8) -> (bool, u64) {
+    let bytes = std.bytes.of_str(s)
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (bytes[i] == target) {
+            return (true, i)
+        }
+        i += 1
+    }
+    (false, 0)
+}
+
+fn rsm_split_byte(s: str, sep: u8) -> Vec<str> {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (bytes[i] == sep) {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(s[start..bytes.len()].clone())
+    out
+}
+
+fn rsm_join_str(items: Vec<str>, sep: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while (i < items.len()) {
+        let item = items[i].clone()
+        if (i == 0) {
+            out = item
+        } else {
+            out = "${out}${sep}${item}"
+        }
+        i += 1
+    }
+    out
+}
+
+fn rsm_vec_contains(items: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (items[i] == target) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn rsm_replace_byte_with_ascii(s: str, target: u8, repl: u8) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b == target) {
+            out.push(repl)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn rsm_hex_digit(v: u64) -> u8 {
+    let d = v & 15
+    if (d < 10) {
+        (48 + d).to_u8()
+    } else {
+        (87 + d).to_u8()
+    }
+}
+
+fn rsm_u32_hex(v: u64) -> str {
+    let out: Vec<u8> = []
+    let shift: u64 = 28
+    let step: u64 = 0
+    while (step < 8) {
+        out.push(rsm_hex_digit((v >> shift) & 15))
+        if (shift >= 4) {
+            shift = shift - 4
+        }
+        step += 1
+    }
+    std.text.from_utf8(out) ?? "00000000"
+}
+
+// Overflow-free deterministic 64-bit digest (two masked 32-bit mixing lanes).
+fn rsm_key_digest_hex(input: str) -> str {
+    let bytes = std.bytes.of_str(input)
+    let h1: u64 = 2166136261
+    let h2: u64 = 5381
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i].to_u64()
+        h1 = (((h1 ^ b) & 4294967295) * 131 + 17) & 4294967295
+        h2 = (((h2 + b) & 4294967295) * 65599 + (i & 255)) & 4294967295
+        i += 1
+    }
+    let a = rsm_u32_hex(h1)
+    let b = rsm_u32_hex(h2)
+    "${a}${b}"
+}
+
+fn rsm_json_quote(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = [34]
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b == 34) {
+            out.push(92)
+            out.push(34)
+        } else if (b == 92) {
+            out.push(92)
+            out.push(92)
+        } else if (b == 10) {
+            out.push(92)
+            out.push(110)
+        } else if (b == 13) {
+            out.push(92)
+            out.push(114)
+        } else if (b == 9) {
+            out.push(92)
+            out.push(116)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    out.push(34)
+    std.text.from_utf8(out) ?? "\"\""
+}
+
+fn rsm_is_sep(b: u8) -> bool {
+    b == 47 || b == 92
+}
+
+fn rsm_is_drive_root(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    if (bytes.len() != 3) {
+        return false
+    }
+    rsm_is_ascii_alpha(bytes[0]) && bytes[1] == 58 && rsm_is_sep(bytes[2])
+}
+
+fn rsm_has_drive_prefix(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    bytes.len() >= 2 && rsm_is_ascii_alpha(bytes[0]) && bytes[1] == 58
+}
+
+fn rsm_trim_trailing_seps(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    if (n <= 1 || rsm_is_drive_root(s)) {
+        return s.clone()
+    }
+    let end = n
+    while (end > 1 && rsm_is_sep(bytes[end - 1])) {
+        if (end == 3 && rsm_is_drive_root(s[0..3].clone())) {
+            break
+        }
+        end = end - 1
+    }
+    s[0..end].clone()
+}
+
+fn rsm_trim_leading_seps(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let start: u64 = 0
+    while (start < n && rsm_is_sep(bytes[start])) {
+        start += 1
+    }
+    s[start..n].clone()
+}
+
+fn rsm_join_path(base: str, child: str, is_windows: bool) -> str {
+    let b = rsm_trim_trailing_seps(base.trim())
+    let c = rsm_trim_leading_seps(child.trim())
+    if (b.len() == 0) {
+        return c
+    }
+    if (c.len() == 0) {
+        return b
+    }
+    let sep = if (is_windows) { "\\" } else { "/" }
+    let b_bytes = std.bytes.of_str(b)
+    if (b_bytes.len() > 0 && rsm_is_sep(b_bytes[b_bytes.len() - 1])) {
+        return "${b}${c}"
+    }
+    "${b}${sep}${c}"
+}
+
+fn rsm_basename(path: str) -> str {
+    let trimmed = rsm_trim_trailing_seps(path.trim())
+    let bytes = std.bytes.of_str(trimmed)
+    let n = bytes.len()
+    if (n == 0) {
+        return ""
+    }
+    let found = false
+    let last_sep: u64 = 0
+    let i: u64 = 0
+    while (i < n) {
+        if (rsm_is_sep(bytes[i])) {
+            found = true
+            last_sep = i
+        }
+        i += 1
+    }
+    if (!found || last_sep + 1 >= n) {
+        return trimmed
+    }
+    trimmed[(last_sep + 1)..n].clone()
+}
+
+fn rsm_canonical_slash_path(path: str, is_windows: bool) -> str {
+    let trimmed = rsm_trim_trailing_seps(path.trim())
+    if (is_windows) {
+        let slashed = rsm_replace_byte_with_ascii(trimmed, 47, 92)
+        rsm_trim_trailing_seps(slashed)
+    } else {
+        let slashed = rsm_replace_byte_with_ascii(trimmed, 92, 47)
+        rsm_trim_trailing_seps(slashed)
+    }
+}
+
+fn rsm_is_inside_path(parent: str, child: str, is_windows: bool) -> bool {
+    let p = if (is_windows) { rsm_to_lower_ascii(rsm_canonical_slash_path(parent, true)) } else { rsm_canonical_slash_path(parent, false) }
+    let c = if (is_windows) { rsm_to_lower_ascii(rsm_canonical_slash_path(child, true)) } else { rsm_canonical_slash_path(child, false) }
+    if (p.len() == 0 || c.len() == 0) {
+        return false
+    }
+    if (c == p) {
+        return true
+    }
+    let sep = if (is_windows) { "\\" } else { "/" }
+    let prefix = if (rsm_ends_with_ascii(p.clone(), sep.clone())) { p } else { "${p}${sep}" }
+    c.starts_with(prefix)
+}
+
+fn rsm_sort_strings(items: Vec<str>) -> Vec<str> {
+    let out = items.clone()
+    let n = out.len()
+    let i: u64 = 0
+    while (i < n) {
+        let j = i + 1
+        while (j < n) {
+            if (out[j] < out[i]) {
+                let tmp = out[i].clone()
+                out[i] = out[j].clone()
+                out[j] = tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+    out
+}
+
+fn rsm_unique_sorted_ids(ids: Vec<str>) -> Vec<str> {
+    let uniq: Vec<str> = []
+    let i: u64 = 0
+    while (i < ids.len()) {
+        let v = ids[i].trim()
+        if (v.len() > 0 && !rsm_vec_contains(uniq.clone(), v.clone())) {
+            uniq.push(v)
+        }
+        i += 1
+    }
+    rsm_sort_strings(uniq)
+}
+
+fn rsm_pad_zero(num: i64, width: u64) -> str {
+    let s = std.text.show(num)
+    let out = s
+    while (std.bytes.of_str(out.clone()).len() < width) {
+        out = "0${out}"
+    }
+    out
+}
+
+fn rsm_format_fixed1_tenths(tenths: i64) -> str {
+    let neg = tenths < 0
+    let abs_t = if (neg) { 0 - tenths } else { tenths }
+    let whole = abs_t / 10
+    let frac = abs_t % 10
+    let ws = std.text.show(whole)
+    let fs = std.text.show(frac)
+    if (neg) {
+        "-${ws}.${fs}"
+    } else {
+        "${ws}.${fs}"
+    }
+}
+
+// --- 1. reporting.mts pure helpers ---
+
+fn rsm_status_text(status: str) -> str {
+    if (status == "NotRun") {
+        "未执行"
+    } else if (status == "Pass") {
+        "通过"
+    } else if (status == "Fail") {
+        "失败"
+    } else if (status == "Blocked") {
+        "受阻"
+    } else {
+        "未验证"
+    }
+}
+
+fn rsm_kind_label(kind: str) -> str {
+    if (kind == "ui") {
+        "页面"
+    } else if (kind == "api") {
+        "接口"
+    } else if (kind == "native") {
+        "原生/对话"
+    } else if (kind == "scenario") {
+        "设计场景"
+    } else {
+        "输入不可用"
+    }
+}
+
+fn rsm_honest_verdict_label(verdict: str) -> str {
+    if (verdict == "complete_pass") {
+        "完整覆盖且已执行用例全部通过"
+    } else if (verdict == "complete_with_failures") {
+        "已执行登记范围内的全部场景（存在失败缺陷，未全部通过）"
+    } else if (verdict == "blocked") {
+        "存在阻塞项，尚未完成完整覆盖"
+    } else {
+        "仅汇总已登记用例，尚未证明完整覆盖"
+    }
+}
+
+fn rsm_resolve_scope_verdict(complete: bool, blocked_count: i64, fail_count: i64) -> str {
+    if (complete) {
+        if (fail_count > 0) {
+            return "complete_with_failures"
+        }
+        return "complete_pass"
+    }
+    if (blocked_count > 0) {
+        return "blocked"
+    }
+    "incomplete"
+}
+
+fn rsm_clean_cell_text(text: str, max_chars: u64) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        let is_bad = b <= 8 || b == 11 || b == 12 || (b >= 14 && b <= 31)
+        if (!is_bad) {
+            out.push(b)
+        }
+        i += 1
+    }
+    let cleaned = std.text.from_utf8(out) ?? text.clone()
+    let cap = if (max_chars == 0) { 32000 } else { max_chars }
+    rsm_slice_utf8_safe(cleaned, cap)
+}
+
+fn rsm_md_escape_cell(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b == 124) {
+            out.push(92)
+            out.push(124)
+        } else if (b == 13) {
+            if (i + 1 < bytes.len() && bytes[i + 1] == 10) {
+                i += 1
+            }
+            out.push(60)
+            out.push(98)
+            out.push(114)
+            out.push(62)
+        } else if (b == 10) {
+            out.push(60)
+            out.push(98)
+            out.push(114)
+            out.push(62)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? text.clone()
+}
+
+fn rsm_is_deferred_verification_note(flag: bool, category: str, note: str) -> bool {
+    if (flag || category == "deferred") {
+        return true
+    }
+    rsm_contains_sub(note.clone(), "defer_verify") ||
+        rsm_contains_sub(note.clone(), "延后验真") ||
+        rsm_contains_sub(note, "暂缓回放")
+}
+
+fn rsm_format_metric_rate(has_rate: bool, numerator: i64, denominator: i64, empty_label: str) -> str {
+    let fallback = if (empty_label.len() > 0) { empty_label.clone() } else { "未知" }
+    if (!has_rate || denominator <= 0) {
+        return fallback
+    }
+    let tenths = (numerator * 1000 + denominator / 2) / denominator
+    let pct = rsm_format_fixed1_tenths(tenths)
+    let num_s = std.text.show(numerator)
+    let den_s = std.text.show(denominator)
+    "${pct}%（${num_s}/${den_s}）"
+}
+
+fn rsm_pass_rate_bps(passed: i64, failed: i64) -> (bool, i64) {
+    let judged = passed + failed
+    if (judged <= 0) {
+        return (false, 0)
+    }
+    let bps = (passed * 10000 + judged / 2) / judged
+    (true, bps)
+}
+
+// --- 2. report-locations.mts pure helpers ---
+
+fn rsm_is_valid_project_id(project_id: str) -> bool {
+    let bytes = std.bytes.of_str(project_id)
+    if (bytes.len() == 0 || bytes.len() > 80) {
+        return false
+    }
+    if (!rsm_is_ascii_alnum(bytes[0])) {
+        return false
+    }
+    let i: u64 = 1
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (!rsm_is_ascii_alnum(b) && b != 95 && b != 45) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn rsm_is_valid_report_id(report_id: str) -> (bool, str) {
+    let bytes = std.bytes.of_str(report_id)
+    if (report_id.starts_with("run_")) {
+        if (bytes.len() <= 4) {
+            return (false, "")
+        }
+        if (!rsm_is_ascii_alnum(bytes[4])) {
+            return (false, "")
+        }
+        let i: u64 = 5
+        while (i < bytes.len()) {
+            let b = bytes[i]
+            if (!rsm_is_ascii_alnum(b) && b != 95 && b != 45) {
+                return (false, "")
+            }
+            i += 1
+        }
+        return (true, "run")
+    }
+    let prefixes: Vec<str> = ["workflow_", "recording_", "design_", "project_"]
+    let p_idx: u64 = 0
+    while (p_idx < prefixes.len()) {
+        let p = prefixes[p_idx].clone()
+        if (report_id.starts_with(p.clone())) {
+            let pn = std.bytes.of_str(p).len()
+            if (bytes.len() == pn + 64) {
+                let tail = report_id[pn..bytes.len()].clone()
+                if (rsm_is_all_lower_hex_len(tail, 64)) {
+                    return (true, p[0..(pn - 1)].clone())
+                }
+            }
+            return (false, "")
+        }
+        p_idx += 1
+    }
+    (false, "")
+}
+
+fn rsm_legacy_report_folder(report_id: str, local_root: str, is_windows: bool) -> (bool, str, str) {
+    let (valid, kind) = rsm_is_valid_report_id(report_id.clone())
+    if (!valid) {
+        return (false, "", "测试报告标识无效")
+    }
+    if (kind == "run") {
+        let n = std.bytes.of_str(report_id).len()
+        let run_id = report_id[4..n].clone()
+        let runs_dir = rsm_join_path(local_root, "runs", is_windows)
+        let run_dir = rsm_join_path(runs_dir, run_id, is_windows)
+        return (true, rsm_join_path(run_dir, "test-report", is_windows), "")
+    }
+    let tr_dir = rsm_join_path(local_root, "task-reports", is_windows)
+    (true, rsm_join_path(tr_dir, report_id, is_windows), "")
+}
+
+fn rsm_report_index_path(report_id: str, local_root: str, is_windows: bool) -> (bool, str, str) {
+    let (valid, _) = rsm_is_valid_report_id(report_id.clone())
+    if (!valid) {
+        return (false, "", "测试报告标识无效")
+    }
+    let idx_dir = rsm_join_path(local_root, "task-report-locations", is_windows)
+    (true, rsm_join_path(idx_dir, "${report_id}.json", is_windows), "")
+}
+
+fn rsm_project_report_folder(project_id: str, report_id: str, root: str, is_windows: bool) -> (bool, str, str) {
+    if (!rsm_is_valid_project_id(project_id.clone())) {
+        return (false, "", "项目报告位置索引无效")
+    }
+    let (valid, _) = rsm_is_valid_report_id(report_id.clone())
+    if (!valid) {
+        return (false, "", "测试报告标识无效")
+    }
+    let projects_dir = rsm_join_path(root.clone(), "projects", is_windows)
+    let proj_dir = rsm_join_path(projects_dir, project_id, is_windows)
+    let reports_dir = rsm_join_path(proj_dir, "reports", is_windows)
+    let target = rsm_join_path(reports_dir, report_id, is_windows)
+    if (!rsm_is_inside_path(root, target.clone(), is_windows)) {
+        return (false, "", "项目报告路径不属于当前数据目录")
+    }
+    (true, target, "")
+}
+
+// --- 3. request-receipts.mts pure helpers ---
+
+fn rsm_validate_idempotency_key(key: str) -> (bool, str, str) {
+    if (key.trim().len() == 0) {
+        return (false, "validation_error", "请提供稳定的 idempotency_key，重试时使用同一值")
+    }
+    (true, "OK", "")
+}
+
+fn rsm_validate_lease_seconds(seconds: i64) -> (bool, str, str) {
+    if (seconds <= 0) {
+        return (false, "validation_error", "租约秒数必须是正整数")
+    }
+    (true, "OK", "")
+}
+
+fn rsm_request_fingerprint(action: str, payload_json: str) -> str {
+    let q_action = rsm_json_quote(action)
+    let raw = "{\"action\":${q_action},\"payload\":${payload_json}}"
+    rsm_key_digest_hex(raw)
+}
+
+fn rsm_check_idempotency(
+    existing_state: str,
+    existing_hash: str,
+    incoming_hash: str,
+) -> (bool, str, str) {
+    if (existing_state.len() == 0) {
+        return (true, "NEW", "")
+    }
+    if (existing_hash != incoming_hash) {
+        return (false, "idempotency_conflict", "同一幂等键已经用于不同请求")
+    }
+    if (existing_state == "completed") {
+        return (true, "REPLAY", "")
+    }
+    (true, "PENDING", "")
+}
+
+fn rsm_can_clear_pending(state: str, existing_token: str, req_token: str) -> bool {
+    if (state != "pending") {
+        return false
+    }
+    if (req_token.len() == 0) {
+        return true
+    }
+    existing_token.len() > 0 && existing_token == req_token
+}
+
+// --- 4. runtime-log.mts pure helpers ---
+
+fn rsm_log_level_rank(level: str) -> i64 {
+    let low = rsm_to_lower_ascii(level.trim())
+    if (low == "info") {
+        10
+    } else if (low == "warn") {
+        20
+    } else if (low == "error") {
+        30
+    } else if (low == "off") {
+        99
+    } else {
+        0
+    }
+}
+
+fn rsm_normalize_log_level(raw: str) -> str {
+    let low = rsm_to_lower_ascii(raw.trim())
+    if (low == "info" || low == "warn" || low == "error" || low == "off") {
+        low
+    } else {
+        "info"
+    }
+}
+
+fn rsm_should_log(configured_level: str, target_level: str) -> bool {
+    let cfg = rsm_log_level_rank(rsm_normalize_log_level(configured_level))
+    let tgt_raw = rsm_log_level_rank(target_level)
+    let tgt = if (tgt_raw == 0) { 10 } else { tgt_raw }
+    cfg < 99 && tgt >= cfg
+}
+
+fn rsm_is_sensitive_key(key: str) -> bool {
+    let low = rsm_to_lower_ascii(key.trim())
+    low == "password" || low == "passwd" || low == "passwords" ||
+        low == "secret" || low == "secrets" || low == "token" ||
+        low == "access_token" || low == "refresh_token" || low == "authorization" ||
+        low == "cookie" || low == "cookies" || low == "set-cookie" ||
+        low == "api_key" || low == "apikey" || low == "x-api-key" ||
+        low == "x-auth-token" || low == "x-access-token" || low == "session" ||
+        low == "sessionid" || low == "sid" || low == "credential" || low == "credentials"
+}
+
+fn rsm_is_sensitive_flag_name(flag: str) -> bool {
+    if (flag == "-p") {
+        return true
+    }
+    let bytes = std.bytes.of_str(flag)
+    let start: u64 = 0
+    while (start < bytes.len() && bytes[start] == 45) {
+        start += 1
+    }
+    let body = rsm_to_lower_ascii(flag[start..bytes.len()].clone())
+    if (body == "value" || rsm_is_sensitive_key(body.clone())) {
+        return true
+    }
+    rsm_is_sensitive_key(rsm_replace_byte_with_ascii(body, 45, 95))
+}
+
+fn rsm_is_token_char(b: u8) -> bool {
+    rsm_is_ascii_alnum(b) || b == 46 || b == 95 || b == 126 || b == 43 || b == 47 || b == 61 || b == 45
+}
+
+fn rsm_push_ascii_str(out: Vec<u8>, s: str) -> Vec<u8> {
+    let next = out.clone()
+    let bs = std.bytes.of_str(s)
+    let i: u64 = 0
+    while (i < bs.len()) {
+        next.push(bs[i])
+        i += 1
+    }
+    next
+}
+
+fn rsm_scrub_bearer_basic(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let bearer_lo = std.bytes.of_str("bearer")
+    let basic_lo = std.bytes.of_str("basic")
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < n) {
+        let matched_len: u64 = 0
+        let prev_ok = i == 0 || !rsm_is_ascii_alnum(bytes[i - 1])
+        if (prev_ok && rsm_match_bytes_ci_at(bytes.clone(), i, bearer_lo.clone())) {
+            matched_len = 6
+        } else if (prev_ok && rsm_match_bytes_ci_at(bytes.clone(), i, basic_lo.clone())) {
+            matched_len = 5
+        }
+        if (matched_len > 0 && i + matched_len < n && rsm_is_ws_byte(bytes[i + matched_len])) {
+            let k: u64 = 0
+            while (k < matched_len) {
+                out.push(bytes[i + k])
+                k += 1
+            }
+            let j = i + matched_len
+            while (j < n && rsm_is_ws_byte(bytes[j])) {
+                j += 1
+            }
+            if (j < n && rsm_is_token_char(bytes[j])) {
+                out.push(32)
+                out = rsm_push_ascii_str(out, "[REDACTED]")
+                while (j < n && rsm_is_token_char(bytes[j])) {
+                    j += 1
+                }
+                i = j
+                continue
+            }
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    std.text.from_utf8(out) ?? text.clone()
+}
+
+fn rsm_scrub_header_secret(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let headers: Vec<str> = ["set-cookie", "authorization", "x-access-token", "x-auth-token", "x-api-key", "cookie"]
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < n) {
+        let prev_ok = i == 0 || !rsm_is_ascii_alnum(bytes[i - 1])
+        let matched: u64 = 0
+        if (prev_ok) {
+            let hi: u64 = 0
+            while (hi < headers.len()) {
+                let hb = std.bytes.of_str(headers[hi].clone())
+                if (rsm_match_bytes_ci_at(bytes.clone(), i, hb.clone())) {
+                    matched = hb.len()
+                    break
+                }
+                hi += 1
+            }
+        }
+        if (matched > 0) {
+            let j = i + matched
+            while (j < n && (bytes[j] == 32 || bytes[j] == 9)) {
+                j += 1
+            }
+            if (j < n && bytes[j] == 58) {
+                let k: u64 = 0
+                while (k < matched) {
+                    out.push(bytes[i + k])
+                    k += 1
+                }
+                out = rsm_push_ascii_str(out, ": [REDACTED]")
+                j += 1
+                while (j < n && bytes[j] != 10 && bytes[j] != 13) {
+                    j += 1
+                }
+                i = j
+                continue
+            }
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    std.text.from_utf8(out) ?? text.clone()
+}
+
+fn rsm_scrub_text_limit(text: str, limit: u64) -> str {
+    let s1 = rsm_scrub_bearer_basic(text)
+    let s2 = rsm_scrub_header_secret(s1)
+    if (limit == 0) {
+        return s2
+    }
+    let bytes = std.bytes.of_str(s2)
+    if (bytes.len() <= limit) {
+        return s2
+    }
+    let head_max = if (limit > 3) { limit - 3 } else { 0 }
+    let head = rsm_slice_utf8_safe(s2, head_max)
+    "${head}..."
+}
+
+fn rsm_is_wrapper_flag(tok: str) -> bool {
+    tok == "--input-base" || tok == "--runtime-context" || tok == "--session" || tok == "--host-session"
+}
+
+fn rsm_is_global_valued_flag(tok: str) -> bool {
+    let low = rsm_to_lower_ascii(tok)
+    low == "--root" || low == "--workspace" || low == "--format" || low == "--output" ||
+        low == "--project" || low == "--env" || low == "--account" || low == "--profile" || low == "--config"
+}
+
+fn rsm_is_safe_browser_target(tok: str) -> bool {
+    if (tok.starts_with("@e")) {
+        let bytes = std.bytes.of_str(tok)
+        return bytes.len() > 2 && rsm_is_all_digits(tok[2..bytes.len()].clone())
+    }
+    tok.starts_with("css=") || tok.starts_with("xpath=") || tok.starts_with("testid=") ||
+        tok.starts_with("text=") || tok.starts_with("label=") || tok.starts_with("placeholder=") ||
+        tok.starts_with("role=") || tok.starts_with("#") || tok.starts_with(".")
+}
+
+fn rsm_safe_argv(argv: Vec<str>) -> str {
+    let stripped: Vec<str> = []
+    let skip_next = false
+    let i: u64 = 0
+    while (i < argv.len()) {
+        let tok = argv[i].clone()
+        if (skip_next) {
+            skip_next = false
+            i += 1
+            continue
+        }
+        if (rsm_is_wrapper_flag(tok.clone())) {
+            skip_next = true
+            i += 1
+            continue
+        }
+        if (tok.starts_with("--")) {
+            let (has_eq, eq_pos) = rsm_find_byte(tok.clone(), 61)
+            if (has_eq && rsm_is_wrapper_flag(tok[0..eq_pos].clone())) {
+                i += 1
+                continue
+            }
+        }
+        stripped.push(tok)
+        i += 1
+    }
+    let tokens = if (stripped.len() > 0) { stripped } else { argv }
+    let cmd_idx: i64 = -1
+    let ci: u64 = 0
+    while (ci < tokens.len()) {
+        let t = tokens[ci].clone()
+        if (!t.starts_with("-")) {
+            cmd_idx = ci.to_i64()
+            break
+        }
+        let (has_eq, _) = rsm_find_byte(t.clone(), 61)
+        if (has_eq) {
+            ci += 1
+            continue
+        }
+        if (rsm_is_global_valued_flag(t)) {
+            ci += 2
+            continue
+        }
+        ci += 1
+    }
+    let is_secret_set = cmd_idx >= 0 &&
+        (cmd_idx + 1).to_u64() < tokens.len() &&
+        tokens[cmd_idx.to_u64()] == "secret" &&
+        tokens[(cmd_idx + 1).to_u64()] == "set"
+    let browser_action_idx: i64 = -1
+    if (cmd_idx >= 0 && tokens[cmd_idx.to_u64()] == "browser") {
+        let bi = (cmd_idx + 1).to_u64()
+        while (bi < tokens.len()) {
+            if (!tokens[bi].starts_with("-")) {
+                browser_action_idx = bi.to_i64()
+                break
+            }
+            bi += 1
+        }
+    }
+    let is_browser_input = browser_action_idx > 0 &&
+        (tokens[browser_action_idx.to_u64()] == "fill" || tokens[browser_action_idx.to_u64()] == "type")
+    let out: Vec<str> = []
+    let redact_next = false
+    let idx: u64 = 0
+    while (idx < tokens.len()) {
+        let token = tokens[idx].clone()
+        if (redact_next) {
+            out.push("[REDACTED]")
+            redact_next = false
+            idx += 1
+            continue
+        }
+        if (is_secret_set && idx.to_i64() >= cmd_idx + 3) {
+            out.push("[REDACTED]")
+            idx += 1
+            continue
+        }
+        if (is_browser_input && idx.to_i64() >= browser_action_idx + 1 && !token.starts_with("-")) {
+            let safe_target = idx.to_i64() == browser_action_idx + 1 && rsm_is_safe_browser_target(token.clone())
+            if (safe_target) {
+                out.push(rsm_scrub_text_limit(token, 0))
+            } else {
+                out.push("[REDACTED]")
+            }
+            idx += 1
+            continue
+        }
+        let (has_eq, eq_pos) = rsm_find_byte(token.clone(), 61)
+        if (token.starts_with("-") && has_eq) {
+            let k = token[0..eq_pos].clone()
+            let tn = std.bytes.of_str(token).len()
+            let v = if (eq_pos + 1 < tn) { token[(eq_pos + 1)..tn].clone() } else { "" }
+            if (rsm_is_sensitive_flag_name(k.clone())) {
+                out.push("${k}=[REDACTED]")
+            } else {
+                let sv = rsm_scrub_text_limit(v, 0)
+                out.push("${k}=${sv}")
+            }
+            idx += 1
+            continue
+        }
+        if (token.starts_with("-") && rsm_is_sensitive_flag_name(token.clone())) {
+            out.push(token)
+            redact_next = true
+            idx += 1
+            continue
+        }
+        out.push(rsm_scrub_text_limit(token, 0))
+        idx += 1
+    }
+    let joined = rsm_join_str(out, " ")
+    rsm_scrub_text_limit(joined, 160)
+}
+
+fn rsm_log_dedup_check(last_at_ms: i64, now_ms: i64, prev_count: i64, window_ms: i64) -> (bool, i64, i64) {
+    let win = if (window_ms <= 0) { 60000 } else { window_ms }
+    if (last_at_ms > 0 && now_ms >= last_at_ms && (now_ms - last_at_ms) < win) {
+        return (false, 0, prev_count + 1)
+    }
+    (true, prev_count, 0)
+}
+
+fn rsm_rotated_log_names(folder: str, max_files: i64, is_windows: bool) -> Vec<str> {
+    let mf = if (max_files <= 1) { 1 } else { max_files }
+    let out: Vec<str> = []
+    let idx = mf - 1
+    while (idx > 0) {
+        let s_idx = std.text.show(idx)
+        out.push(rsm_join_path(folder.clone(), "runtime.${s_idx}.jsonl", is_windows))
+        idx = idx - 1
+    }
+    out.push(rsm_join_path(folder, "runtime.jsonl", is_windows))
+    out
+}
+
+// --- 5. share.mts pure helpers ---
+
+fn rsm_normalize_rel(rel: str) -> str {
+    let slashed = rsm_replace_byte_with_ascii(rel, 92, 47)
+    let bytes = std.bytes.of_str(slashed)
+    let start: u64 = 0
+    while (start < bytes.len() && bytes[start] == 47) {
+        start += 1
+    }
+    slashed[start..bytes.len()].clone()
+}
+
+fn rsm_is_safe_rel(rel: str) -> bool {
+    let norm = rsm_normalize_rel(rel)
+    if (norm.len() == 0) {
+        return false
+    }
+    let (has_nul, _) = rsm_find_byte(norm.clone(), 0)
+    if (has_nul || rsm_has_drive_prefix(norm.clone())) {
+        return false
+    }
+    let parts = rsm_split_byte(norm, 47)
+    let i: u64 = 0
+    while (i < parts.len()) {
+        let p = parts[i].clone()
+        if (p.len() == 0 || p == "." || p == "..") {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn rsm_is_pass_status(status: str) -> bool {
+    let low = rsm_to_lower_ascii(status.trim())
+    low == "pass" || low == "passed" || low == "ok" || low == "success"
+}
+
+fn rsm_is_skip_dir(name: str) -> bool {
+    name == "__pycache__" || name == ".git" || name == "node_modules" || name == ".venv"
+}
+
+fn rsm_is_derived_document(rel: str) -> bool {
+    rel == "cases.csv" || rel == "cases.xlsx"
+}
+
+fn rsm_is_project_skip_file(rel: str) -> bool {
+    rel == "project.json" || rel == "config.json" || rel == "qa-config.json" ||
+        rel == "auth.json" || rel == "cases.json" ||
+        rel == "testcases/functional-cases.json" || rel == "testcases/api-cases.json" ||
+        rel == "cases.csv" || rel == "cases.xlsx"
+}
+
+fn rsm_manifest_errors(
+    has_manifest_obj: bool,
+    has_projects_arr: bool,
+    project_ids: Vec<str>,
+    members: Vec<str>,
+) -> Vec<str> {
+    let errs: Vec<str> = []
+    if (!has_manifest_obj) {
+        errs.push("归档 manifest.json 必须是 JSON 对象")
+        return errs
+    }
+    if (!has_projects_arr) {
+        errs.push("归档 manifest.json 缺少 projects 数组")
+    }
+    let i: u64 = 0
+    while (i < project_ids.len()) {
+        let pid = project_ids[i].clone()
+        if (!rsm_is_valid_project_id(pid.clone())) {
+            errs.push("项目标识无效：${pid}")
+        } else {
+            let meta_path = "projects/${pid}/project.json"
+            if (!rsm_vec_contains(members.clone(), meta_path.clone())) {
+                errs.push("缺少项目元文件：${meta_path}")
+            }
+        }
+        i += 1
+    }
+    errs
+}
+
+fn rsm_share_next_hint(
+    missing_secrets: Vec<str>,
+    failed_count: i64,
+    skipped_count: i64,
+    imported_count: i64,
+) -> str {
+    let hint = ""
+    if (missing_secrets.len() > 0) {
+        let cmds: Vec<str> = []
+        let i: u64 = 0
+        while (i < missing_secrets.len()) {
+            let name = missing_secrets[i].clone()
+            cmds.push("autoskill secret set ${name}")
+            i += 1
+        }
+        let joined = rsm_join_str(cmds, "；")
+        hint = "还需要设置凭据：${joined}"
+    }
+    if (failed_count > 0) {
+        return "请处理失败项目的错误后重试。${hint}"
+    }
+    if (skipped_count > 0 && imported_count == 0) {
+        return "已保留本机同名项目。如需替换，请明确选择覆盖后重新导入。"
+    }
+    if (hint.len() > 0) {
+        hint
+    } else {
+        "可以直接运行：autoskill run <项目>"
+    }
+}
+
+// --- 6. stamp-utils.mts pure helpers ---
+
+fn rsm_stamps_equal(left: Vec<str>, right: Vec<str>) -> bool {
+    if (left.len() != right.len()) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < left.len()) {
+        if (left[i] != right[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// --- 7. sync-import.mts pure helpers ---
+
+fn rsm_is_temp_filename(name: str) -> bool {
+    let low = rsm_to_lower_ascii(name)
+    if (low.starts_with("~$") || low.starts_with(".")) {
+        return true
+    }
+    rsm_ends_with_ascii(low.clone(), ".tmp") ||
+        rsm_ends_with_ascii(low.clone(), ".part") ||
+        rsm_ends_with_ascii(low.clone(), ".crdownload") ||
+        rsm_ends_with_ascii(low.clone(), ".download") ||
+        rsm_ends_with_ascii(low, ".partial")
+}
+
+fn rsm_is_sync_zip_candidate(name: str) -> bool {
+    if (rsm_is_temp_filename(name.clone())) {
+        return false
+    }
+    rsm_ends_with_ascii(rsm_to_lower_ascii(name), ".zip")
+}
+
+fn rsm_should_defer_mtime(age_ms: i64, stable_ms: i64) -> bool {
+    stable_ms > 0 && age_ms < stable_ms
+}
+
+fn rsm_classify_sync_scan(
+    name: str,
+    age_ms: i64,
+    stable_ms: i64,
+    has_stamp: bool,
+    is_duplicate: bool,
+    force: bool,
+) -> (str, str) {
+    if (!rsm_is_sync_zip_candidate(name)) {
+        return ("ignored", "not_sync_zip")
+    }
+    if (rsm_should_defer_mtime(age_ms, stable_ms)) {
+        return ("deferred", "mtime_unstable")
+    }
+    if (!has_stamp) {
+        return ("deferred", "stamp_unavailable")
+    }
+    if (!force && is_duplicate) {
+        return ("skipped", "duplicate")
+    }
+    ("import", "")
+}
+
+// --- 8. sync-project-target.mts pure helpers ---
+
+fn rsm_validate_knowledge_rel(rel: str, is_windows: bool) -> (bool, str, str) {
+    if (!rsm_is_safe_rel(rel.clone())) {
+        return (false, "", "知识文件路径无效：${rel}")
+    }
+    let norm = rsm_normalize_rel(rel)
+    let key = if (is_windows) { rsm_to_lower_ascii(norm) } else { norm }
+    (true, key, "")
+}
+
+fn rsm_check_knowledge_collision(
+    existing_keys: Vec<str>,
+    existing_is_dir: Vec<bool>,
+    rel: str,
+    is_dir: bool,
+    is_windows: bool,
+) -> (bool, str, str) {
+    let (ok, key, err) = rsm_validate_knowledge_rel(rel.clone(), is_windows)
+    if (!ok) {
+        return (false, "", err)
+    }
+    let i: u64 = 0
+    while (i < existing_keys.len()) {
+        if (existing_keys[i] == key) {
+            if (i < existing_is_dir.len() && existing_is_dir[i] != is_dir) {
+                let need = if (is_dir) { "目录" } else { "文件" }
+                return (false, key, "知识文件与目录类型冲突：${rel}（需要${need}）")
+            }
+            return (true, key, "")
+        }
+        i += 1
+    }
+    (true, key, "")
+}
+
+// --- 9. test-scope.mts pure helpers ---
+
+fn rsm_sanitize_scope_id(scope_id: str) -> str {
+    let bytes = std.bytes.of_str(scope_id)
+    if (bytes.len() == 0) {
+        return "default"
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (rsm_is_ascii_alnum(b) || b == 46 || b == 95 || b == 45) {
+            out.push(b)
+        } else {
+            out.push(95)
+        }
+        i += 1
+    }
+    let res = std.text.from_utf8(out) ?? "default"
+    if (res.len() == 0) { "default" } else { res }
+}
+
+fn rsm_clean_ws(value: str) -> str {
+    let bytes = std.bytes.of_str(value)
+    let out: Vec<u8> = []
+    let in_ws = false
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (rsm_is_ws_byte(b)) {
+            if (out.len() > 0 && !in_ws) {
+                out.push(32)
+                in_ws = true
+            }
+        } else {
+            out.push(b)
+            in_ws = false
+        }
+        i += 1
+    }
+    let s = std.text.from_utf8(out) ?? value.clone()
+    s.trim()
+}
+
+fn rsm_is_title_punct_ascii(b: u8) -> bool {
+    rsm_is_ws_byte(b) || b == 44 || b == 46 || b == 59 || b == 58 ||
+        b == 33 || b == 63 || b == 40 || b == 41 || b == 91 || b == 93 ||
+        b == 34 || b == 39 || b == 45 || b == 95 || b == 47
+}
+
+fn rsm_title_punct_len(bytes: Vec<u8>, pos: u64) -> u64 {
+    if (pos >= bytes.len()) {
+        return 0
+    }
+    if (rsm_is_title_punct_ascii(bytes[pos])) {
+        return 1
+    }
+    let puncts: Vec<str> = ["，", "。", "、", "；", "：", "！", "？", "（", "）", "【", "】", "“", "”", "‘", "’"]
+    let i: u64 = 0
+    while (i < puncts.len()) {
+        let pb = std.bytes.of_str(puncts[i].clone())
+        if (rsm_match_bytes_at(bytes.clone(), pos, pb.clone())) {
+            return pb.len()
+        }
+        i += 1
+    }
+    0
+}
+
+fn rsm_title_key(value: str) -> str {
+    let cleaned = rsm_to_lower_ascii(rsm_clean_ws(value))
+    let stripped = cleaned.clone()
+    let prefixes: Vec<str> = ["验证", "测试", "检查", "校验"]
+    let pi: u64 = 0
+    while (pi < prefixes.len()) {
+        let p = prefixes[pi].clone()
+        if (cleaned.starts_with(p.clone())) {
+            let pn = std.bytes.of_str(p).len()
+            let cn = std.bytes.of_str(cleaned.clone()).len()
+            stripped = if (cn > pn) { cleaned[pn..cn].clone() } else { "" }
+            break
+        }
+        pi += 1
+    }
+    let bytes = std.bytes.of_str(stripped)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let plen = rsm_title_punct_len(bytes.clone(), i)
+        if (plen > 0) {
+            i += plen
+        } else {
+            out.push(bytes[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8(out) ?? stripped
+}
+
+fn rsm_scope_task_key(project_id: str, host_id: str, session_id: str) -> str {
+    let s = rsm_clean_ws(session_id)
+    let h = rsm_clean_ws(host_id)
+    let task = if (s.len() > 0) { s } else { h }
+    if (task.len() == 0) {
+        return project_id.clone()
+    }
+    let q_pid = rsm_json_quote(project_id)
+    let q_task = rsm_json_quote(task)
+    rsm_key_digest_hex("[${q_pid},${q_task}]")
+}
+
+fn rsm_scope_file_path(scope_id: str, local_root: str, is_windows: bool) -> str {
+    let safe = rsm_sanitize_scope_id(scope_id)
+    let dir = rsm_join_path(local_root, "test-scope", is_windows)
+    rsm_join_path(dir, "${safe}.json", is_windows)
+}
+
+fn rsm_format_det_id(prefix: str, index_1based: i64) -> str {
+    let idx = if (index_1based <= 0) { 1 } else { index_1based }
+    let num = rsm_pad_zero(idx, 3)
+    "${prefix}-${num}"
+}
+
+fn rsm_is_allowed_scope_ext(path: str) -> bool {
+    let low = rsm_to_lower_ascii(path.trim())
+    rsm_ends_with_ascii(low.clone(), ".xlsx") ||
+        rsm_ends_with_ascii(low.clone(), ".docx") ||
+        rsm_ends_with_ascii(low.clone(), ".md") ||
+        rsm_ends_with_ascii(low.clone(), ".txt") ||
+        rsm_ends_with_ascii(low.clone(), ".csv") ||
+        rsm_ends_with_ascii(low, ".json")
+}
+
+fn rsm_scope_page_slice(text: str, offset: i64, page_chars: i64) -> (str, i64, bool) {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let max_page = if (page_chars <= 0) { 6000 } else { page_chars.to_u64() }
+    let start_raw = if (offset <= 0) { 0 } else { offset.to_u64() }
+    let start = rsm_utf8_floor_boundary(bytes.clone(), if (start_raw < n) { start_raw } else { n })
+    let end_raw = start + max_page
+    let end = rsm_utf8_floor_boundary(bytes, if (end_raw < n) { end_raw } else { n })
+    let page = text[start..end].clone()
+    (page, end.to_i64(), end < n)
+}
+
+// --- 10. workspace-paths.mts pure helpers ---
+
+fn rsm_expand_home(value: str, home_dir: str, is_windows: bool) -> str {
+    if (value == "~") {
+        return home_dir.clone()
+    }
+    let bytes = std.bytes.of_str(value)
+    if (value.starts_with("~/") || (is_windows && value.starts_with("~\\"))) {
+        let tail = if (bytes.len() > 2) { value[2..bytes.len()].clone() } else { "" }
+        return rsm_join_path(home_dir, tail, is_windows)
+    }
+    value.clone()
+}
+
+fn rsm_default_workspace(home_dir: str, user_profile: str, is_windows: bool) -> str {
+    let home = if (is_windows && user_profile.trim().len() > 0) {
+        user_profile.trim()
+    } else {
+        home_dir.trim()
+    }
+    rsm_canonical_slash_path(rsm_join_path(home, "autoSkill-data", is_windows), is_windows)
+}
+
+fn rsm_local_path(root: str, is_windows: bool) -> str {
+    rsm_join_path(root, ".local", is_windows)
+}
+
+// --- 11. workspace-settings.mts pure helpers ---
+
+fn rsm_settings_file_path(root: str, is_windows: bool) -> str {
+    rsm_join_path(rsm_local_path(root, is_windows), "settings.json", is_windows)
+}
+
+fn rsm_select_folder(env_val: str, setting_val: str, home_dir: str, is_windows: bool) -> str {
+    let chosen = if (env_val.trim().len() > 0) { env_val.trim() } else { setting_val.trim() }
+    if (chosen.len() == 0) {
+        return ""
+    }
+    let expanded = rsm_expand_home(chosen, home_dir, is_windows)
+    rsm_canonical_slash_path(expanded, is_windows)
+}
+
+fn rsm_delivery_dir(
+    env_val: str,
+    setting_val: str,
+    caller_cwd: str,
+    host: str,
+    skill_dir: str,
+    root: str,
+    home_dir: str,
+    is_windows: bool,
+) -> str {
+    let selected = rsm_select_folder(env_val, setting_val, home_dir.clone(), is_windows)
+    if (selected.len() > 0) {
+        return selected
+    }
+    let effective_host = if (host.trim().len() > 0) { host.trim() } else { "generic" }
+    if (caller_cwd.trim().len() == 0 || effective_host == "generic") {
+        return ""
+    }
+    let folder = rsm_canonical_slash_path(rsm_expand_home(caller_cwd.trim(), home_dir, is_windows), is_windows)
+    let skill_c = rsm_canonical_slash_path(skill_dir, is_windows)
+    let root_c = rsm_canonical_slash_path(root, is_windows)
+    if (folder == skill_c || folder == root_c) {
+        return ""
+    }
+    folder
+}
+
+fn rsm_case_skill_dir(
+    env_val: str,
+    root: str,
+    session_key: str,
+    home_dir: str,
+    is_windows: bool,
+) -> str {
+    if (env_val.trim().len() == 0) {
+        let lp = rsm_local_path(root, is_windows)
+        let cp = rsm_join_path(lp, "case-plans", is_windows)
+        let sk = if (session_key.trim().len() > 0) { session_key.trim() } else { "default" }
+        let sd = rsm_join_path(cp, sk, is_windows)
+        return rsm_join_path(sd, "autoskill-cases", is_windows)
+    }
+    rsm_canonical_slash_path(rsm_expand_home(env_val.trim(), home_dir, is_windows), is_windows)
+}
+
+// --- HTTP Route Handler ---
+
+pub fn route_report_sync_misc_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<rsm_EvalReq>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let op = req.op.trim()
+    let res = rsm_EvalRes { op: op.clone() }
+    if (op == "status_text") {
+        res.value = rsm_status_text(req.status.clone())
+        res.valid = true
+    } else if (op == "kind_label") {
+        res.value = rsm_kind_label(req.kind.clone())
+        res.valid = true
+    } else if (op == "resolve_scope_verdict") {
+        let v = rsm_resolve_scope_verdict(req.complete, req.blocked_count, req.fail_count)
+        res.value = v.clone()
+        res.kind = rsm_honest_verdict_label(v)
+        res.valid = true
+    } else if (op == "clean_cell_text") {
+        let max_c = if (req.max_chars > 0) { req.max_chars.to_u64() } else { 32000 }
+        res.value = rsm_clean_cell_text(req.text.clone(), max_c)
+        res.valid = true
+    } else if (op == "md_escape_cell") {
+        res.value = rsm_md_escape_cell(req.text.clone())
+        res.valid = true
+    } else if (op == "is_deferred_verification") {
+        res.matched = rsm_is_deferred_verification_note(req.defer_flag, req.category.clone(), req.note.clone())
+        res.valid = true
+    } else if (op == "format_metric_rate") {
+        res.value = rsm_format_metric_rate(req.has_rate, req.numerator, req.denominator, req.empty_label.clone())
+        res.valid = true
+    } else if (op == "pass_rate_bps") {
+        let (ok, bps) = rsm_pass_rate_bps(req.passed, req.failed)
+        res.valid = ok
+        res.bps = bps
+    } else if (op == "validate_report_id") {
+        let (ok, kind) = rsm_is_valid_report_id(req.report_id.clone())
+        res.valid = ok
+        res.kind = kind
+    } else if (op == "legacy_report_folder") {
+        let (ok, path, err) = rsm_legacy_report_folder(req.report_id.clone(), req.local_root.clone(), req.is_windows)
+        res.valid = ok
+        res.value = path
+        res.error = err
+        if (!ok) {
+            res.code = "INVALID_REPORT_ID"
+        }
+    } else if (op == "report_index_path") {
+        let (ok, path, err) = rsm_report_index_path(req.report_id.clone(), req.local_root.clone(), req.is_windows)
+        res.valid = ok
+        res.value = path
+        res.error = err
+        if (!ok) {
+            res.code = "INVALID_REPORT_ID"
+        }
+    } else if (op == "project_report_folder") {
+        let (ok, path, err) = rsm_project_report_folder(req.project_id.clone(), req.report_id.clone(), req.root.clone(), req.is_windows)
+        res.valid = ok
+        res.value = path
+        res.error = err
+        if (!ok) {
+            res.code = "INVALID_REPORT_PATH"
+        }
+    } else if (op == "validate_idempotency_key") {
+        let (ok, code, err) = rsm_validate_idempotency_key(req.key.clone())
+        res.valid = ok
+        res.code = code
+        res.error = err
+    } else if (op == "validate_lease_seconds") {
+        let (ok, code, err) = rsm_validate_lease_seconds(req.seconds)
+        res.valid = ok
+        res.code = code
+        res.error = err
+    } else if (op == "request_fingerprint") {
+        res.hash = rsm_request_fingerprint(req.action.clone(), req.payload_json.clone())
+        res.value = res.hash.clone()
+        res.valid = true
+    } else if (op == "check_idempotency") {
+        let (allowed, code, err) = rsm_check_idempotency(req.existing_state.clone(), req.existing_hash.clone(), req.incoming_hash.clone())
+        res.allowed = allowed
+        res.valid = allowed
+        res.code = code
+        res.error = err
+    } else if (op == "can_clear_pending") {
+        res.allowed = rsm_can_clear_pending(req.existing_state.clone(), req.existing_token.clone(), req.req_token.clone())
+        res.valid = true
+    } else if (op == "log_level_rank") {
+        res.rank = rsm_log_level_rank(req.level.clone())
+        res.value = rsm_normalize_log_level(req.level.clone())
+        res.valid = true
+    } else if (op == "should_log") {
+        res.emit = rsm_should_log(req.level.clone(), req.target_level.clone())
+        res.valid = true
+    } else if (op == "is_sensitive_key") {
+        res.matched = rsm_is_sensitive_key(req.key.clone())
+        res.valid = true
+    } else if (op == "is_sensitive_flag") {
+        res.matched = rsm_is_sensitive_flag_name(req.flag.clone())
+        res.valid = true
+    } else if (op == "scrub_text") {
+        let lim = if (req.max_chars > 0) { req.max_chars.to_u64() } else { 0 }
+        res.value = rsm_scrub_text_limit(req.text.clone(), lim)
+        res.valid = true
+    } else if (op == "safe_argv") {
+        res.value = rsm_safe_argv(req.tokens.clone())
+        res.valid = true
+    } else if (op == "log_dedup_check") {
+        let (emit, suppressed, next_count) = rsm_log_dedup_check(req.last_at_ms, req.now_ms, req.prev_count, req.window_ms)
+        res.emit = emit
+        res.count = if (emit) { suppressed } else { next_count }
+        res.valid = true
+    } else if (op == "rotated_log_names") {
+        res.items = rsm_rotated_log_names(req.root.clone(), req.max_files, req.is_windows)
+        res.valid = true
+    } else if (op == "normalize_rel") {
+        res.value = rsm_normalize_rel(req.rel.clone())
+        res.valid = rsm_is_safe_rel(req.rel.clone())
+    } else if (op == "is_safe_rel") {
+        res.valid = rsm_is_safe_rel(req.rel.clone())
+    } else if (op == "is_pass_status") {
+        res.matched = rsm_is_pass_status(req.status.clone())
+        res.valid = true
+    } else if (op == "share_skip_flags") {
+        res.matched = rsm_is_skip_dir(req.name.clone()) || rsm_is_derived_document(req.rel.clone()) || rsm_is_project_skip_file(req.rel.clone())
+        res.valid = true
+    } else if (op == "manifest_errors") {
+        let errs = rsm_manifest_errors(req.has_manifest_obj, req.has_projects_arr, req.project_ids.clone(), req.members.clone())
+        res.errors = errs.clone()
+        res.count = errs.len().to_i64()
+        res.valid = errs.len() == 0
+    } else if (op == "share_next_hint") {
+        res.value = rsm_share_next_hint(req.missing_secrets.clone(), req.failed_count, req.skipped_count, req.imported_count)
+        res.valid = true
+    } else if (op == "stamps_equal") {
+        res.matched = rsm_stamps_equal(req.left_stamp.clone(), req.right_stamp.clone())
+        res.valid = true
+    } else if (op == "classify_sync_scan") {
+        let (action, reason) = rsm_classify_sync_scan(req.name.clone(), req.age_ms, req.stable_ms, req.has_stamp, req.is_duplicate, req.force)
+        res.value = action.clone()
+        res.kind = reason
+        res.defer = action == "deferred"
+        res.valid = true
+    } else if (op == "check_knowledge_collision") {
+        let (allowed, key, err) = rsm_check_knowledge_collision(req.existing_keys.clone(), req.existing_is_dir.clone(), req.rel.clone(), req.is_dir, req.is_windows)
+        res.allowed = allowed
+        res.valid = allowed
+        res.value = key
+        res.error = err
+        if (!allowed) {
+            res.code = "KNOWLEDGE_CONFLICT"
+        }
+    } else if (op == "unique_sorted_ids") {
+        res.items = rsm_unique_sorted_ids(req.ids.clone())
+        res.count = res.items.len().to_i64()
+        res.valid = true
+    } else if (op == "sanitize_scope_id") {
+        res.value = rsm_sanitize_scope_id(req.scope_id.clone())
+        res.valid = true
+    } else if (op == "title_key") {
+        res.value = rsm_title_key(req.text.clone())
+        res.valid = true
+    } else if (op == "scope_task_key") {
+        res.value = rsm_scope_task_key(req.project_id.clone(), req.host_id.clone(), req.session_id.clone())
+        res.hash = res.value.clone()
+        res.valid = true
+    } else if (op == "scope_file_path") {
+        res.value = rsm_scope_file_path(req.scope_id.clone(), req.local_root.clone(), req.is_windows)
+        res.valid = true
+    } else if (op == "format_det_id") {
+        res.value = rsm_format_det_id(req.prefix.clone(), req.index_num)
+        res.valid = true
+    } else if (op == "is_allowed_scope_ext") {
+        res.valid = rsm_is_allowed_scope_ext(req.rel.clone())
+    } else if (op == "scope_page_slice") {
+        let (page, next_off, has_more) = rsm_scope_page_slice(req.text.clone(), req.offset, req.page_chars)
+        res.value = page
+        res.next_offset = next_off
+        res.has_more = has_more
+        res.valid = true
+    } else if (op == "expand_home") {
+        res.value = rsm_expand_home(req.text.clone(), req.home_dir.clone(), req.is_windows)
+        res.valid = true
+    } else if (op == "default_workspace") {
+        res.value = rsm_default_workspace(req.home_dir.clone(), req.user_profile.clone(), req.is_windows)
+        res.valid = true
+    } else if (op == "settings_file_path") {
+        res.value = rsm_settings_file_path(req.root.clone(), req.is_windows)
+        res.valid = true
+    } else if (op == "delivery_dir") {
+        res.value = rsm_delivery_dir(
+            req.env_val.clone(),
+            req.setting_val.clone(),
+            req.caller_cwd.clone(),
+            req.host.clone(),
+            req.skill_dir.clone(),
+            req.root.clone(),
+            req.home_dir.clone(),
+            req.is_windows,
+        )
+        res.valid = res.value.len() > 0
+    } else if (op == "case_skill_dir") {
+        res.value = rsm_case_skill_dir(req.env_val.clone(), req.root.clone(), req.session_key.clone(), req.home_dir.clone(), req.is_windows)
+        res.valid = true
+    } else {
+        let err_res = rsm_EvalRes {
+            ok: false,
+            op: op.clone(),
+            code: "UNKNOWN_OP",
+            error: "unknown_op:${op}",
+        }
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", std.json.encode(err_res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "autoskill_server.r87 report_sync_misc_protocol pure helpers" {
+    // reporting.mts
+    assert(rsm_status_text("Pass") == "通过")
+    assert(rsm_status_text("NotRun") == "未执行")
+    assert(rsm_status_text("Unknown") == "未验证")
+    assert(rsm_kind_label("ui") == "页面")
+    assert(rsm_kind_label("api") == "接口")
+    assert(rsm_resolve_scope_verdict(true, 0, 0) == "complete_pass")
+    assert(rsm_resolve_scope_verdict(true, 0, 2) == "complete_with_failures")
+    assert(rsm_resolve_scope_verdict(false, 1, 0) == "blocked")
+    assert(rsm_resolve_scope_verdict(false, 0, 0) == "incomplete")
+    assert(rsm_md_escape_cell("a|b\nc") == "a\\|b<br>c")
+    assert(rsm_is_deferred_verification_note(false, "", "延后验真"))
+    assert(rsm_format_metric_rate(true, 3, 4, "未知") == "75.0%（3/4）")
+    assert(rsm_format_metric_rate(true, 0, 0, "未提供/不适用") == "未提供/不适用")
+    let (pr_ok, pr_bps) = rsm_pass_rate_bps(3, 1)
+    assert(pr_ok && pr_bps == 7500)
+
+    // report-locations.mts
+    let (r_ok, r_kind) = rsm_is_valid_report_id("run_abc-123")
+    assert(r_ok && r_kind == "run")
+    let (bad_ok, _) = rsm_is_valid_report_id("run_../evil")
+    assert(!bad_ok)
+    let (leg_ok, leg_path, _) = rsm_legacy_report_folder("run_r1", "/ws/.local", false)
+    assert(leg_ok && leg_path == "/ws/.local/runs/r1/test-report")
+    let (idx_ok, idx_path, _) = rsm_report_index_path("run_r1", "/ws/.local", false)
+    assert(idx_ok && idx_path == "/ws/.local/task-report-locations/run_r1.json")
+    let (pr_loc_ok, pr_loc_path, _) = rsm_project_report_folder("proj1", "run_r1", "/ws", false)
+    assert(pr_loc_ok && pr_loc_path == "/ws/projects/proj1/reports/run_r1")
+
+    // request-receipts.mts
+    let (ik_ok, _, _) = rsm_validate_idempotency_key("req-1")
+    assert(ik_ok)
+    let (ik_bad, ik_code, _) = rsm_validate_idempotency_key("   ")
+    assert(!ik_bad && ik_code == "validation_error")
+    let (ls_bad, _, _) = rsm_validate_lease_seconds(0)
+    assert(!ls_bad)
+    let fp1 = rsm_request_fingerprint("create", "{\"a\":1}")
+    let fp2 = rsm_request_fingerprint("create", "{\"a\":2}")
+    assert(fp1 != fp2)
+    let (id_ok, id_code, _) = rsm_check_idempotency("completed", fp1.clone(), fp1.clone())
+    assert(id_ok && id_code == "REPLAY")
+    let (id_conf, conf_code, _) = rsm_check_idempotency("pending", fp1, fp2)
+    assert(!id_conf && conf_code == "idempotency_conflict")
+    assert(rsm_can_clear_pending("pending", "tok-1", "tok-1"))
+    assert(!rsm_can_clear_pending("pending", "tok-1", "tok-2"))
+
+    // runtime-log.mts
+    assert(rsm_log_level_rank("warn") == 20)
+    assert(rsm_normalize_log_level("INVALID") == "info")
+    assert(rsm_should_log("warn", "error"))
+    assert(!rsm_should_log("warn", "info"))
+    assert(rsm_is_sensitive_key("API_KEY"))
+    assert(rsm_is_sensitive_flag_name("--access-token"))
+    assert(rsm_scrub_bearer_basic("Authorization: Bearer abc.def") == "Authorization: Bearer [REDACTED]")
+    assert(rsm_scrub_header_secret("Cookie: sid=12345\nnext") == "Cookie: [REDACTED]\nnext")
+    let argv: Vec<str> = ["--session", "s1", "secret", "set", "MY_KEY", "supersecret"]
+    assert(rsm_safe_argv(argv) == "secret set MY_KEY [REDACTED]")
+    let (emit1, _, cnt1) = rsm_log_dedup_check(1000, 2000, 0, 60000)
+    assert(!emit1 && cnt1 == 1)
+    let (emit2, sup2, cnt2) = rsm_log_dedup_check(1000, 70000, 3, 60000)
+    assert(emit2 && sup2 == 3 && cnt2 == 0)
+    let logs = rsm_rotated_log_names("/ws/.local/logs", 3, false)
+    assert(logs.len() == 3 && logs[2] == "/ws/.local/logs/runtime.jsonl")
+
+    // share.mts
+    assert(rsm_normalize_rel("\\a\\b") == "a/b")
+    assert(rsm_is_safe_rel("projects/p1/project.json"))
+    assert(!rsm_is_safe_rel("../escape"))
+    assert(!rsm_is_safe_rel("C:/Windows/win.ini"))
+    assert(rsm_is_pass_status("PASSED"))
+    assert(rsm_is_skip_dir("node_modules"))
+    assert(rsm_is_derived_document("cases.xlsx"))
+    let pids: Vec<str> = ["demo"]
+    let mems: Vec<str> = ["manifest.json"]
+    assert(rsm_manifest_errors(true, true, pids, mems).len() == 1)
+    let miss: Vec<str> = ["TOKEN"]
+    assert(rsm_contains_sub(rsm_share_next_hint(miss, 0, 0, 1), "autoskill secret set TOKEN"))
+
+    // stamp-utils.mts
+    let st_a: Vec<str> = ["f.json", "100", "200"]
+    let st_b: Vec<str> = ["f.json", "100", "200"]
+    let st_c: Vec<str> = ["f.json", "100", "201"]
+    assert(rsm_stamps_equal(st_a.clone(), st_b))
+    assert(!rsm_stamps_equal(st_a, st_c))
+
+    // sync-import.mts
+    assert(rsm_is_temp_filename("~$$pack.zip"))
+    assert(rsm_is_temp_filename("pack.zip.part"))
+    assert(rsm_is_sync_zip_candidate("pack.zip"))
+    let (sc1, sr1) = rsm_classify_sync_scan("pack.zip", 1000, 3000, true, false, false)
+    assert(sc1 == "deferred" && sr1 == "mtime_unstable")
+    let (sc2, sr2) = rsm_classify_sync_scan("pack.zip", 5000, 3000, true, true, false)
+    assert(sc2 == "skipped" && sr2 == "duplicate")
+    let (sc3, _) = rsm_classify_sync_scan("pack.zip", 5000, 3000, true, true, true)
+    assert(sc3 == "import")
+
+    // sync-project-target.mts
+    let ek: Vec<str> = ["knowledge"]
+    let ed: Vec<bool> = [true]
+    let (kc_ok, _, _) = rsm_check_knowledge_collision(ek, ed, "knowledge", false, false)
+    assert(!kc_ok)
+    let raw_ids: Vec<str> = ["b", "a", "b", " "]
+    let sorted = rsm_unique_sorted_ids(raw_ids)
+    assert(sorted.len() == 2 && sorted[0] == "a" && sorted[1] == "b")
+
+    // test-scope.mts
+    assert(rsm_sanitize_scope_id("proj/a:b") == "proj_a_b")
+    assert(rsm_title_key("验证：登录 - 成功！") == "登录成功")
+    assert(rsm_format_det_id("TC", 7) == "TC-007")
+    assert(rsm_is_allowed_scope_ext("cases.xlsx"))
+    assert(!rsm_is_allowed_scope_ext("image.png"))
+    let (pg, off, more) = rsm_scope_page_slice("abcdef", 2, 2)
+    assert(pg == "cd" && off == 4 && more)
+    assert(rsm_scope_task_key("p1", "", "") == "p1")
+    assert(rsm_scope_task_key("p1", "", "sess1") != "p1")
+
+    // workspace-paths.mts & workspace-settings.mts
+    assert(rsm_expand_home("~/data", "/home/u", false) == "/home/u/data")
+    assert(rsm_default_workspace("/home/u", "C:\\Users\\u", true) == "C:\\Users\\u\\autoSkill-data")
+    assert(rsm_settings_file_path("/ws", false) == "/ws/.local/settings.json")
+    assert(rsm_delivery_dir("", "", "/other", "claude", "/skill", "/ws", "/home/u", false) == "/other")
+    assert(rsm_delivery_dir("", "", "/ws", "claude", "/skill", "/ws", "/home/u", false) == "")
+    assert(rsm_case_skill_dir("", "/ws", "s1", "/home/u", false) == "/ws/.local/case-plans/s1/autoskill-cases")
+}

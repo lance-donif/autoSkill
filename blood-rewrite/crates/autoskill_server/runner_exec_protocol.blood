@@ -1,0 +1,1867 @@
+namespace autoskill_server
+
+// R87: Pure protocol/validation/state/formatting logic migrated from:
+// - skills/autoskill/app/autoskill/runner.mts
+// - skills/autoskill/app/autoskill/runner-execute.mts
+// - skills/autoskill/app/autoskill/runner-planning.mts
+// - skills/autoskill/app/autoskill/runner-session.mts
+// - skills/autoskill/app/autoskill/runner-session-auth.mts
+// - skills/autoskill/app/autoskill/runner-session-ui.mts
+// - skills/autoskill/app/autoskill/runner-types.mts
+// Zero fs/SQLite/http/subprocess/POSIX I/O (Windows-native compatible).
+
+@derive(std.Json)
+pub struct rep_Req {
+    pub op: str = ""
+    // Generic / auth / credential fields
+    pub value: str = ""
+    pub raw: str = ""
+    pub key: str = ""
+    pub exp_user: str = ""
+    pub exp_pass: str = ""
+    pub acc_user: str = ""
+    pub acc_pass: str = ""
+    pub env_user: str = ""
+    pub env_pass: str = ""
+    pub allow_positional_fallback: bool = true
+    pub max_len: u64 = 4096
+    // HTTP / session expiry / URL fields
+    pub status_code: i64 = 0
+    pub status: str = ""
+    pub url: str = ""
+    pub left_url: str = ""
+    pub right_url: str = ""
+    pub location: str = ""
+    pub body: str = ""
+    pub ignore_query_hash: bool = false
+    pub base_url: str = ""
+    pub start_url: str = ""
+    pub landing_path: str = ""
+    pub landed_url: str = ""
+    pub asserted_url: str = ""
+    pub target_start_url: str = ""
+    pub login_start_url: str = ""
+    // Effective auth / entry fields
+    pub override_mode: str = "inherit"
+    pub override_account_id: str = ""
+    pub session_account_id: str = ""
+    pub has_override_account: bool = false
+    pub has_session_account: bool = false
+    pub has_case_entry: bool = false
+    pub has_env_entry: bool = false
+    // UI session / locator / guard fields
+    pub guard_kind: str = ""
+    pub guard_id: str = ""
+    pub guard_phase: str = ""
+    pub count: i64 = 0
+    pub nth: i64 = 0
+    pub action: str = ""
+    pub visible: bool = false
+    pub has_first: bool = false
+    pub locator_count: i64 = 0
+    pub all_passed: bool = false
+    pub assertion_count: i64 = 0
+    pub var_name: str = ""
+    // Session / attempt / retry fields
+    pub case_id: str = ""
+    pub title: str = ""
+    pub attempt_index: i64 = 0
+    pub is_relogin_retry: bool = false
+    pub first_captcha_index: i64 = -1
+    pub action_indices: Vec<i64> = []
+    pub category: str = ""
+    pub blocker_category: str = ""
+    pub has_blocker: bool = false
+    pub signed_in: bool = false
+    pub has_login: bool = false
+    pub already_relogged: bool = false
+    pub cancelled: bool = false
+    // Planning / verification fields
+    pub kind: str = ""
+    pub declared: bool = false
+    pub independent: bool = true
+    pub perf_statuses: Vec<str> = []
+    pub row_statuses: Vec<str> = []
+    pub complete: bool = false
+    pub probe: bool = false
+    pub reused: bool = false
+    pub has_postconditions: bool = false
+    pub postcond_resolved: bool = false
+    pub design_unmapped: bool = false
+    pub target_started: bool = false
+    pub api_checks: i64 = 0
+    pub ui_assertions: i64 = 0
+    pub action_assertion_count: i64 = 0
+    pub postconditions_count: i64 = 0
+    pub step_statuses: Vec<str> = []
+    pub is_entry_flags: Vec<bool> = []
+    pub is_healing_flags: Vec<bool> = []
+    pub actions: Vec<str> = []
+    pub first_locators: Vec<str> = []
+    pub target_locators: Vec<str> = []
+    // Dependency edge list encoded as "src->dst"
+    pub target_id: str = ""
+    pub dep_edges: Vec<str> = []
+    // Execute / crash circuit / parallel / prefix / report fields
+    pub prerequisite: bool = false
+    pub is_chosen: bool = true
+    pub message: str = ""
+    pub consecutive_crashes: i64 = 0
+    pub env_down: bool = false
+    pub has_progress: bool = false
+    pub interrupted: bool = false
+    pub failed_count: i64 = 0
+    pub blocked_count: i64 = 0
+    pub risk: str = ""
+    pub engine: str = "playwright"
+    pub headed: bool = false
+    pub mixed: bool = false
+    pub as_login: bool = false
+    pub has_extract: bool = false
+    pub depended_on: bool = false
+    pub auth_only_deps: bool = true
+    pub no_login: bool = false
+    pub login_required: bool = false
+    pub has_login_id: bool = false
+    pub has_account_id: bool = false
+    pub has_automation: bool = true
+    pub has_captcha: bool = false
+    pub has_setup_cases: bool = false
+    pub has_assertions: bool = false
+    pub declared_prefix_len: i64 = 0
+    pub action_has_assertion: Vec<bool> = []
+    pub auth_key: str = "anon"
+    pub deleted: bool = false
+    pub trigger: str = ""
+    pub has_report_fn: bool = true
+    pub args: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct rep_Res {
+    pub ok: bool = true
+    pub op: str = ""
+    pub code: str = "OK"
+    pub error: str = ""
+    pub value: str = ""
+    pub username: str = ""
+    pub password: str = ""
+    pub valid: bool = false
+    pub matched: bool = false
+    pub number: i64 = 0
+    pub bucket: str = ""
+    pub status: str = ""
+    pub reason: str = ""
+    pub category: str = ""
+    pub verification: str = ""
+    pub business_status: str = ""
+    pub business_verified: bool = false
+    pub execution_status: str = ""
+    pub execution_only_pass: bool = false
+    pub performance_status: str = ""
+    pub group_key: str = ""
+    pub prefix_hash: str = ""
+    pub prefix_length: i64 = 0
+    pub run_id: str = ""
+    pub claim_token: str = ""
+    pub force_login: bool = false
+    pub backend: str = "blood"
+}
+
+// --- Safe ASCII & byte helpers (no from_byte, no as casts, UTF-8 safe) ---
+
+fn rep_to_lower_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (b >= 65 && b <= 90) {
+            out.push(b + 32)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn rep_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn rep_is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn rep_is_ascii_alnum(b: u8) -> bool {
+    rep_is_ascii_alpha(b) || rep_is_ascii_digit(b)
+}
+
+fn rep_is_ascii_ident_start(b: u8) -> bool {
+    rep_is_ascii_alpha(b) || b == 95
+}
+
+fn rep_is_ascii_ident_char(b: u8, allow_colon: bool) -> bool {
+    rep_is_ascii_alnum(b) || b == 95 || (allow_colon && b == 58)
+}
+
+fn rep_contains_sub(haystack: str, needle: str) -> bool {
+    let h = std.bytes.of_str(haystack)
+    let n = std.bytes.of_str(needle)
+    if (n.len() == 0) {
+        return true
+    }
+    if (n.len() > h.len()) {
+        return false
+    }
+    let max_start = h.len() - n.len()
+    let i: u64 = 0
+    while (i <= max_start) {
+        let ok = true
+        let j: u64 = 0
+        while (j < n.len()) {
+            if (h[i + j] != n[j]) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if (ok) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn rep_contains_sub_ci(haystack: str, needle_lower: str) -> bool {
+    rep_contains_sub(rep_to_lower_ascii(haystack), needle_lower)
+}
+
+fn rep_find_byte(s: str, target: u8) -> (bool, u64) {
+    let bytes = std.bytes.of_str(s)
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (bytes[i] == target) {
+            return (true, i)
+        }
+        i += 1
+    }
+    (false, 0)
+}
+
+fn rep_trim_trailing_slashes(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let end = bytes.len()
+    while (end > 0 && bytes[end - 1] == 47) {
+        end = end - 1
+    }
+    if (end == bytes.len()) {
+        s.clone()
+    } else {
+        s[0..end].clone()
+    }
+}
+
+fn rep_parse_int_clamped(raw: str, default_val: i64, min_val: i64, max_val: i64) -> i64 {
+    let t = raw.trim()
+    let bytes = std.bytes.of_str(t)
+    if (bytes.len() == 0) {
+        return default_val
+    }
+    let i: u64 = 0
+    let neg = false
+    if (bytes[0] == 45) {
+        neg = true
+        i = 1
+    } else if (bytes[0] == 43) {
+        i = 1
+    }
+    if (i >= bytes.len()) {
+        return default_val
+    }
+    let acc: i64 = 0
+    let has_digit = false
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        if (!rep_is_ascii_digit(b)) {
+            if (!has_digit) {
+                return default_val
+            }
+            break
+        }
+        has_digit = true
+        let d = (b - 48).to_i64()
+        if (acc <= 922337203685477580) {
+            acc = acc * 10 + d
+        }
+        i += 1
+    }
+    let signed = if (neg) { 0 - acc } else { acc }
+    if (signed < min_val) {
+        default_val
+    } else if (signed > max_val) {
+        max_val
+    } else {
+        signed
+    }
+}
+
+fn rep_hex_digit(v: u64) -> u8 {
+    let d = v & 15
+    if (d < 10) {
+        (48 + d).to_u8()
+    } else {
+        (87 + d).to_u8()
+    }
+}
+
+fn rep_u32_hex(v: u64) -> str {
+    let out: Vec<u8> = []
+    let shift: u64 = 28
+    let step: u64 = 0
+    while (step < 8) {
+        out.push(rep_hex_digit((v >> shift) & 15))
+        if (shift >= 4) {
+            shift = shift - 4
+        }
+        step += 1
+    }
+    std.text.from_utf8(out) ?? "00000000"
+}
+
+// Overflow-free deterministic 64-bit digest (two masked 32-bit mixing lanes).
+fn rep_digest_hex16(input: str) -> str {
+    let bytes = std.bytes.of_str(input)
+    let h1: u64 = 2166136261
+    let h2: u64 = 5381
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i].to_u64()
+        h1 = (((h1 ^ b) & 4294967295) * 131 + 17) & 4294967295
+        h2 = (((h2 + b) & 4294967295) * 65599 + (i & 255)) & 4294967295
+        i += 1
+    }
+    let a = rep_u32_hex(h1)
+    let b = rep_u32_hex(h2)
+    "${a}${b}"
+}
+
+fn rep_vec_contains_str(items: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (items[i] == target) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn rep_utf8_truncate(s: str, max_bytes: u64) -> str {
+    let bytes = std.bytes.of_str(s)
+    if (bytes.len() <= max_bytes) {
+        return s.clone()
+    }
+    let end = max_bytes
+    while (end > 0 && (bytes[end] & 192) == 128) {
+        end = end - 1
+    }
+    s[0..end].clone()
+}
+
+// --- runner-types.mts pure helpers ---
+
+pub fn rep_is_runner_status(status: str) -> bool {
+    status == "Queued" ||
+        status == "Running" ||
+        status == "Pass" ||
+        status == "Fail" ||
+        status == "Blocked" ||
+        status == "Cancelled" ||
+        status == "Deleted"
+}
+
+// --- runner-session-auth.mts pure helpers ---
+
+// Matches /^(?:\{\{[A-Za-z_][A-Za-z0-9_:]*\}\}|\$\{ENV:[A-Za-z_][A-Za-z0-9_]*\})$/
+pub fn rep_is_template_placeholder(raw: str) -> bool {
+    let bytes = std.bytes.of_str(raw)
+    let n = bytes.len()
+    if (n >= 5 && bytes[0] == 123 && bytes[1] == 123 && bytes[n - 2] == 125 && bytes[n - 1] == 125) {
+        if (!rep_is_ascii_ident_start(bytes[2])) {
+            return false
+        }
+        let i: u64 = 3
+        let stop = n - 2
+        while (i < stop) {
+            if (!rep_is_ascii_ident_char(bytes[i], true)) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    if (n >= 8 && bytes[0] == 36 && bytes[1] == 123 && bytes[2] == 69 && bytes[3] == 78 && bytes[4] == 86 && bytes[5] == 58 && bytes[n - 1] == 125) {
+        if (!rep_is_ascii_ident_start(bytes[6])) {
+            return false
+        }
+        let i: u64 = 7
+        let stop = n - 1
+        while (i < stop) {
+            if (!rep_is_ascii_ident_char(bytes[i], false)) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    false
+}
+
+pub fn rep_pick_first_non_empty(a: str, b: str, c: str) -> str {
+    if (a.len() > 0) {
+        a.clone()
+    } else if (b.len() > 0) {
+        b.clone()
+    } else {
+        c.clone()
+    }
+}
+
+pub fn rep_resolve_login_cred(
+    exp_user: str,
+    exp_pass: str,
+    acc_user: str,
+    acc_pass: str,
+    env_user: str,
+    env_pass: str,
+) -> (str, str) {
+    let u = rep_pick_first_non_empty(exp_user, acc_user, env_user)
+    let p = rep_pick_first_non_empty(exp_pass, acc_pass, env_pass)
+    (u, p)
+}
+
+pub fn rep_can_override_cred_step(raw_val: str, allow_positional_fallback: bool) -> bool {
+    if (!allow_positional_fallback && raw_val.len() == 0) {
+        return false
+    }
+    if (rep_is_template_placeholder(raw_val)) {
+        return false
+    }
+    true
+}
+
+pub fn rep_same_site_canonical(raw: str) -> str {
+    let k = rep_to_lower_ascii(raw.trim())
+    if (k == "strict") {
+        "Strict"
+    } else if (k == "none") {
+        "None"
+    } else {
+        "Lax"
+    }
+}
+
+pub fn rep_truncate_body_text(serialized: str, max_len: u64) -> (str, bool) {
+    let total = std.bytes.of_str(serialized).len()
+    let limit = if (max_len == 0) { 4096 } else { max_len }
+    if (total <= limit) {
+        return (serialized.clone(), false)
+    }
+    let head = rep_utf8_truncate(serialized, limit)
+    let total_s = std.text.show(total)
+    ("${head}…[truncated:${total_s}]", true)
+}
+
+fn rep_is_login_or_signin_url_path(url: str) -> bool {
+    let lower = rep_to_lower_ascii(url)
+    let bytes = std.bytes.of_str(lower)
+    let n = bytes.len()
+    let i: u64 = 0
+    while (i < n) {
+        if (bytes[i] == 47 || bytes[i] == 35) {
+            let start = i + 1
+            let rem = if (start < n) { lower[start..n].clone() } else { "" }
+            let matched_kw = ""
+            if (rem.starts_with("login")) {
+                matched_kw = "login"
+            } else if (rem.starts_with("signin")) {
+                matched_kw = "signin"
+            }
+            if (matched_kw.len() > 0) {
+                let after = start + std.bytes.of_str(matched_kw).len()
+                if (after >= n) {
+                    return true
+                }
+                let next_b = bytes[after]
+                if (next_b == 63 || next_b == 35) {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn rep_has_soft_api_session_expired(
+    status_code: i64,
+    resp_url: str,
+    location: str,
+    body: str,
+) -> bool {
+    if (status_code == 301 || status_code == 302 || status_code == 303 || status_code == 307) {
+        let loc_l = rep_to_lower_ascii(location)
+        if (rep_contains_sub(loc_l.clone(), "login") ||
+            rep_contains_sub(loc_l.clone(), "signin") ||
+            rep_contains_sub(loc_l, "auth")) {
+            return true
+        }
+    }
+    if (status_code == 200) {
+        if (rep_is_login_or_signin_url_path(resp_url)) {
+            return true
+        }
+        let body_head = rep_to_lower_ascii(rep_utf8_truncate(body, 8192))
+        if (rep_contains_sub(body_head.clone(), "\"session_expired\"") ||
+            rep_contains_sub(body_head.clone(), "\"token_expired\"") ||
+            rep_contains_sub(body_head.clone(), "\"not_logged_in\"") ||
+            rep_contains_sub(body_head, "\"unauthorized\"")) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn rep_effective_auth_mode(
+    override_mode: str,
+    override_account_id: str,
+    session_account_id: str,
+    has_override_account: bool,
+    has_session_account: bool,
+) -> (str, str, str) {
+    let mode = if (override_mode.trim().len() == 0) { "inherit" } else { override_mode.trim() }
+    if (mode == "none") {
+        return ("none", "", "")
+    }
+    if (mode == "account") {
+        let oid = override_account_id.trim()
+        if (has_session_account && session_account_id == oid && oid.len() > 0) {
+            return ("account", oid, "")
+        }
+        if (!has_override_account) {
+            return ("account", oid.clone(), "用例指定的账号 ${oid} 不存在")
+        }
+        return ("account", oid, "")
+    }
+    if (has_session_account) {
+        return ("account", session_account_id.clone(), "")
+    }
+    ("inherit", "", "")
+}
+
+pub fn rep_effective_entry_present(has_case_entry: bool, auth_mode: str, has_env_entry: bool) -> bool {
+    if (has_case_entry) {
+        return true
+    }
+    if (auth_mode == "none") {
+        return false
+    }
+    has_env_entry
+}
+
+fn rep_site_of_url(raw_url: str) -> str {
+    let s = rep_to_lower_ascii(raw_url.trim())
+    let start: u64 = 0
+    if (s.starts_with("https://")) {
+        start = 8
+    } else if (s.starts_with("http://")) {
+        start = 7
+    } else {
+        return ""
+    }
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let end = start
+    while (end < n && bytes[end] != 47 && bytes[end] != 63 && bytes[end] != 35) {
+        end += 1
+    }
+    if (end > start) {
+        s[start..end].clone()
+    } else {
+        ""
+    }
+}
+
+pub fn rep_login_probe_url(
+    base_url: str,
+    start_url: str,
+    landing_path: str,
+    landed_url: str,
+    asserted_url: str,
+    target_start_url: str,
+) -> str {
+    let exp = asserted_url.trim()
+    let resolved_asserted = ""
+    if (exp.len() > 0) {
+        if (exp.starts_with("/") && !exp.starts_with("//")) {
+            resolved_asserted = exp
+        } else if (rep_to_lower_ascii(exp.clone()).starts_with("http://") || rep_to_lower_ascii(exp.clone()).starts_with("https://")) {
+            let exp_site = rep_site_of_url(exp.clone())
+            let base_site = rep_site_of_url(base_url.clone())
+            if (exp_site.len() > 0 && exp_site == base_site) {
+                resolved_asserted = exp
+            }
+        } else if (base_url.trim().len() > 0) {
+            let base_site = rep_site_of_url(base_url.clone())
+            let exp_lower = rep_to_lower_ascii(exp.clone())
+            if (base_site.len() > 0 && (
+                exp_lower == base_site ||
+                exp_lower.starts_with("${base_site}/") ||
+                exp_lower.starts_with("${base_site}?") ||
+                exp_lower.starts_with("${base_site}#")
+            )) {
+                let scheme = if (rep_to_lower_ascii(base_url.trim()).starts_with("https://")) { "https://" } else { "http://" }
+                let candidate = "${scheme}${exp}"
+                if (rep_site_of_url(candidate.clone()) == base_site) {
+                    resolved_asserted = candidate
+                }
+            }
+        }
+    }
+    if (landing_path.len() > 0 && landing_path != start_url) {
+        landing_path.clone()
+    } else if (landed_url.len() > 0 && landed_url != start_url) {
+        landed_url.clone()
+    } else if (resolved_asserted.len() > 0 && resolved_asserted != start_url) {
+        resolved_asserted
+    } else if (target_start_url.len() > 0 && target_start_url != start_url) {
+        target_start_url.clone()
+    } else {
+        start_url.clone()
+    }
+}
+
+// --- runner-session-ui.mts pure helpers ---
+
+pub fn rep_is_relogin_guard_applied(kind: str, guard_id: str, phase: str) -> bool {
+    kind == "page_guard_relogin" && guard_id.len() > 0 && phase == "session_check"
+}
+
+pub fn rep_is_candidate_locator_ready(count: i64, nth: i64, action_name: str, visible: bool) -> bool {
+    let eff_nth = if (nth < 0) { 0 } else { nth }
+    if (count <= eff_nth) {
+        return false
+    }
+    action_name == "wait_hidden" || visible
+}
+
+pub fn rep_first_step_ready_precheck(has_first: bool, action_name: str, locator_count: i64) -> (bool, bool) {
+    // Returns (decided_immediately, ready_value)
+    if (!has_first) {
+        return (true, true)
+    }
+    if (action_name == "navigate" || action_name == "dialog") {
+        return (true, false)
+    }
+    if (locator_count <= 0) {
+        return (true, true)
+    }
+    (false, false)
+}
+
+pub fn rep_ui_write_verify_outcome(assertion_count: i64, all_passed: bool) -> (str, str, str) {
+    if (assertion_count <= 0) {
+        return ("Blocked", "unverified", "重登恢复后缺少可独立校验的断言，未重复提交已成功写操作")
+    }
+    if (all_passed) {
+        return ("Pass", "", "")
+    }
+    ("Fail", "assertion_failed", "重登恢复后断言未通过（未重复提交已成功写操作）")
+}
+
+pub fn rep_extract_ui_var_error(var_name: str, count: i64, text_val: str) -> (bool, str, str) {
+    if (count != 1) {
+        return (false, "missing_variable", "提取目标不唯一或不存在：${var_name}")
+    }
+    if (text_val.trim().len() == 0) {
+        return (false, "missing_variable", "页面没有返回：${var_name}")
+    }
+    (true, "", text_val.trim())
+}
+
+// --- runner-session.mts pure helpers ---
+
+pub fn rep_shot_filename(case_id: str) -> str {
+    let bytes = std.bytes.of_str(case_id)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        let ok = rep_is_ascii_alnum(b) || b == 95 || b == 46 || b == 45
+        if (ok) {
+            out.push(b)
+        } else {
+            out.push(95)
+        }
+        i += 1
+    }
+    let stem = std.text.from_utf8(out) ?? "case"
+    "${stem}.png"
+}
+
+pub fn rep_resolve_ui_attempt_kind(index: i64, is_relogin_retry: bool) -> str {
+    if (is_relogin_retry) {
+        "relogin_retry"
+    } else if (index > 0) {
+        "captcha_retry"
+    } else {
+        "case"
+    }
+}
+
+pub fn rep_ui_max_attempts(first_captcha_index: i64) -> i64 {
+    if (first_captcha_index >= 0) { 5 } else { 1 }
+}
+
+pub fn rep_is_target_attempt_kind(kind: str) -> bool {
+    kind == "case" || kind == "captcha_retry" || kind == "relogin_retry"
+}
+
+pub fn rep_should_retry_ui_relogin(
+    category: str,
+    signed_in: bool,
+    has_login: bool,
+    already_relogged: bool,
+    cancelled: bool,
+) -> bool {
+    category == "session_expired" && signed_in && has_login && !already_relogged && !cancelled
+}
+
+// --- runner-planning.mts pure helpers ---
+
+pub fn rep_is_detail_key(key: str) -> bool {
+    key == "target_started" ||
+        key == "execution_only_pass" ||
+        key == "steps" ||
+        key == "assertions" ||
+        key == "action_evidence" ||
+        key == "request" ||
+        key == "response" ||
+        key == "screenshots" ||
+        key == "screenshot_warnings" ||
+        key == "fallbacks" ||
+        key == "reused" ||
+        key == "relogin" ||
+        key == "write_deduplicated" ||
+        key == "extracted" ||
+        key == "attempts" ||
+        key == "verification" ||
+        key == "business_status" ||
+        key == "business_verified" ||
+        key == "performance_status" ||
+        key == "performance_assertions" ||
+        key == "execution_status" ||
+        key == "execution_blocker" ||
+        key == "last_attempt_status" ||
+        key == "load_user" ||
+        key == "load_iteration" ||
+        key == "postcondition_source" ||
+        key == "postcondition_results" ||
+        key == "setup_cases" ||
+        key == "healing_actions" ||
+        key == "environment" ||
+        key == "account" ||
+        key == "quarantined" ||
+        key == "quarantine_reason"
+}
+
+pub fn rep_normalize_pathname(url: str) -> str {
+    let raw = url.trim()
+    if (raw.len() == 0) {
+        return ""
+    }
+    let work = raw.clone()
+    let lower = rep_to_lower_ascii(raw.clone())
+    if (lower.starts_with("http://") || lower.starts_with("https://")) {
+        let after_scheme: u64 = if (lower.starts_with("https://")) { 8 } else { 7 }
+        let bytes = std.bytes.of_str(work)
+        let n = bytes.len()
+        let slash = after_scheme
+        while (slash < n && bytes[slash] != 47 && bytes[slash] != 63 && bytes[slash] != 35) {
+            slash += 1
+        }
+        if (slash >= n || bytes[slash] != 47) {
+            return "/"
+        }
+        work = work[slash..n].clone()
+    }
+    let wb = std.bytes.of_str(work)
+    let end: u64 = 0
+    while (end < wb.len() && wb[end] != 63 && wb[end] != 35) {
+        end += 1
+    }
+    let path = work[0..end].clone()
+    if (!path.starts_with("/")) {
+        path = "/${path}"
+    }
+    let trimmed = rep_trim_trailing_slashes(path)
+    if (trimmed.len() == 0) { "/" } else { trimmed }
+}
+
+fn rep_split_url_parts(raw: str) -> (str, str, str, str, str) {
+    // Returns (scheme, host, port, pathname, query_hash)
+    let s = rep_trim_trailing_slashes(raw.trim())
+    let lower = rep_to_lower_ascii(s.clone())
+    let scheme = ""
+    let after: u64 = 0
+    if (lower.starts_with("https://")) {
+        scheme = "https:"
+        after = 8
+    } else if (lower.starts_with("http://")) {
+        scheme = "http:"
+        after = 7
+    } else {
+        return ("", "", "", "", "")
+    }
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let auth_end = after
+    while (auth_end < n && bytes[auth_end] != 47 && bytes[auth_end] != 63 && bytes[auth_end] != 35) {
+        auth_end += 1
+    }
+    let authority = s[after..auth_end].clone()
+    let (has_colon, colon_pos) = rep_find_byte(authority, 58)
+    let host = if (has_colon) { authority[0..colon_pos].clone() } else { authority.clone() }
+    let an = std.bytes.of_str(authority).len()
+    let port = if (has_colon && colon_pos + 1 < an) { authority[(colon_pos + 1)..an].clone() } else { "" }
+    let rest = if (auth_end < n) { s[auth_end..n].clone() } else { "" }
+    let rb = std.bytes.of_str(rest)
+    let path_end: u64 = 0
+    while (path_end < rb.len() && rb[path_end] != 63 && rb[path_end] != 35) {
+        path_end += 1
+    }
+    let raw_path = rest[0..path_end].clone()
+    let pathname = rep_trim_trailing_slashes(raw_path)
+    let qh = if (path_end < rb.len()) { rest[path_end..rb.len()].clone() } else { "" }
+    (scheme, host, port, pathname, qh)
+}
+
+pub fn rep_same_url(left: str, right: str, ignore_query_hash: bool) -> bool {
+    let a = rep_trim_trailing_slashes(left.trim())
+    let b = rep_trim_trailing_slashes(right.trim())
+    if (a.len() == 0 || b.len() == 0) {
+        return false
+    }
+    if (!ignore_query_hash && a == b) {
+        return true
+    }
+    let (sa, ha, pa, pna, qha) = rep_split_url_parts(a)
+    let (sb, hb, pb, pnb, qhb) = rep_split_url_parts(b)
+    if (sa.len() == 0 || sb.len() == 0) {
+        return false
+    }
+    if (ignore_query_hash) {
+        if (pa.len() > 0 || pb.len() > 0) {
+            return false
+        }
+        return rep_to_lower_ascii(ha) == rep_to_lower_ascii(hb) && pna == pnb
+    }
+    let scheme_upgrade = pa.len() == 0 && pb.len() == 0 && sa != sb
+    scheme_upgrade && ha == hb && pna == pnb && qha == qhb
+}
+
+fn rep_strip_login_ext(seg: str) -> str {
+    let exts: Vec<str> = [".html", ".htm", ".php", ".aspx", ".asp"]
+    let sb = std.bytes.of_str(seg).len()
+    let i: u64 = 0
+    while (i < exts.len()) {
+        let ext = exts[i].clone()
+        let eb = std.bytes.of_str(ext).len()
+        if (sb > eb) {
+            let tail = seg[(sb - eb)..sb].clone()
+            if (tail == ext) {
+                return seg[0..(sb - eb)].clone()
+            }
+        }
+        i += 1
+    }
+    seg.clone()
+}
+
+pub fn rep_is_common_login_path(path: str) -> bool {
+    let norm = rep_to_lower_ascii(rep_trim_trailing_slashes(path.trim()))
+    if (norm.len() == 0) {
+        return false
+    }
+    let base = rep_strip_login_ext(norm)
+    let candidates: Vec<str> = ["login", "signin", "sign-in", "account/login", "auth/login"]
+    let i: u64 = 0
+    while (i < candidates.len()) {
+        let c = candidates[i].clone()
+        if (base == c || base == "/${c}") {
+            return true
+        }
+        let suffix = "/${c}"
+        let bb = std.bytes.of_str(base).len()
+        let sb = std.bytes.of_str(suffix).len()
+        if (bb > sb && base[(bb - sb)..bb].clone() == suffix) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn rep_is_redirected_to_login_url(
+    current_url: str,
+    login_start_url: str,
+    target_start_url: str,
+) -> bool {
+    let login_path = rep_normalize_pathname(login_start_url)
+    let current_path = rep_normalize_pathname(current_url)
+    let target_path = rep_normalize_pathname(target_start_url)
+    if (current_path.len() == 0) {
+        return false
+    }
+    if (login_path.len() > 0 && current_path == login_path && target_path != login_path) {
+        return true
+    }
+    rep_is_common_login_path(current_path) && !rep_is_common_login_path(target_path)
+}
+
+pub fn rep_should_retry_captcha_attempt(
+    status: str,
+    first_captcha: i64,
+    action_indices: Vec<i64>,
+) -> bool {
+    if (status != "Fail" || first_captcha < 0) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < action_indices.len()) {
+        if (action_indices[i] >= first_captcha) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn rep_resolve_execution_state(
+    status: str,
+    category: str,
+    blocker_category: str,
+    has_blocker: bool,
+) -> str {
+    if (category == "cancelled" || blocker_category == "cancelled" || status == "Cancelled") {
+        "cancelled"
+    } else if (has_blocker || status == "Blocked") {
+        "blocked"
+    } else {
+        "completed"
+    }
+}
+
+pub fn rep_expected_assertion_count(
+    kind: str,
+    api_checks: i64,
+    ui_assertions: i64,
+    action_assertion_count: i64,
+    postconditions_count: i64,
+) -> i64 {
+    if (kind == "api") {
+        api_checks + postconditions_count
+    } else {
+        ui_assertions + action_assertion_count + postconditions_count
+    }
+}
+
+pub fn rep_count_business_steps(
+    statuses: Vec<str>,
+    is_entry_flags: Vec<bool>,
+    is_healing_flags: Vec<bool>,
+) -> (bool, i64) {
+    let all_done = true
+    let count: i64 = 0
+    let i: u64 = 0
+    while (i < statuses.len()) {
+        if (statuses[i] != "done") {
+            all_done = false
+        }
+        let is_entry = if (i < is_entry_flags.len()) { is_entry_flags[i] } else { false }
+        let is_healing = if (i < is_healing_flags.len()) { is_healing_flags[i] } else { false }
+        if (!is_entry && !is_healing) {
+            count += 1
+        }
+        i += 1
+    }
+    (all_done, count)
+}
+
+pub fn rep_evaluate_verification(
+    kind: str,
+    declared: bool,
+    independent: bool,
+    perf_statuses: Vec<str>,
+    row_statuses: Vec<str>,
+    outcome_status: str,
+    category: str,
+    complete: bool,
+    probe: bool,
+    reused: bool,
+    has_postconditions: bool,
+    postcond_resolved: bool,
+    design_unmapped: bool,
+    target_started: bool,
+) -> (bool, str, str, bool, str) {
+    // Returns (execution_only_pass, verification, business_status, business_verified, performance_status)
+    let perf_status = "Unverified"
+    if (perf_statuses.len() > 0) {
+        let perf_fail = false
+        let i: u64 = 0
+        while (i < perf_statuses.len()) {
+            if (perf_statuses[i] == "fail" || perf_statuses[i] == "Fail") {
+                perf_fail = true
+            }
+            i += 1
+        }
+        perf_status = if (perf_fail) { "Fail" } else { "Pass" }
+    }
+    let has_failed_row = false
+    let all_passed_rows = row_statuses.len() > 0
+    let j: u64 = 0
+    while (j < row_statuses.len()) {
+        let rs = row_statuses[j].clone()
+        if (rs == "fail" || rs == "Fail" || rs == "false") {
+            has_failed_row = true
+            all_passed_rows = false
+        } else if (rs != "pass" && rs != "Pass" && rs != "true") {
+            all_passed_rows = false
+        }
+        j += 1
+    }
+    let checked = declared && independent && row_statuses.len() > 0 && !(probe || reused || category == "session_expired")
+    let initial_business = "Unverified"
+    if (checked) {
+        let neutral_cat = category.len() == 0 || category == "assertion_failed"
+        let api_perf_only_fail = kind == "api" && perf_status == "Fail" && category == "assertion_failed"
+        if (neutral_cat && has_failed_row) {
+            initial_business = "Fail"
+        } else if ((outcome_status == "Pass" || api_perf_only_fail) && all_passed_rows) {
+            initial_business = "Pass"
+        }
+    }
+    let eff_complete = !probe && complete
+    let business = if (eff_complete && !declared && independent) { "Pass" } else { initial_business }
+    if (has_postconditions && !postcond_resolved && business == "Pass") {
+        business = "Unverified"
+    }
+    let incomplete_target_pass = target_started &&
+        outcome_status == "Pass" &&
+        !eff_complete &&
+        !probe &&
+        !reused &&
+        (!has_postconditions || postcond_resolved)
+    if (incomplete_target_pass) {
+        business = "Fail"
+    }
+    if (business == "Pass" && design_unmapped) {
+        business = "Unverified"
+    }
+    let exec_only_pass = eff_complete && business == "Unverified"
+    let verif = if (business != "Unverified") { "verified" } else { "unverified" }
+    let biz_verified = business == "Pass"
+    (exec_only_pass, verif, business, biz_verified, perf_status)
+}
+
+pub fn rep_post_login_tail_start(actions: Vec<str>) -> i64 {
+    let submit_idx: i64 = -1
+    let i: u64 = 0
+    while (i < actions.len()) {
+        let a = actions[i].clone()
+        if (a == "fill" || a == "type" || a == "captcha") {
+            submit_idx = i.to_i64()
+        }
+        i += 1
+    }
+    if (submit_idx < 0) {
+        return -1
+    }
+    let after = (submit_idx + 1).to_u64()
+    if (after < actions.len()) {
+        let next_act = actions[after].clone()
+        if (next_act == "click" || next_act == "press") {
+            after += 1
+        }
+    }
+    after.to_i64()
+}
+
+pub fn rep_flow_starts_with_action(first_locators: Vec<str>, target_locators: Vec<str>) -> bool {
+    if (first_locators.len() == 0 || target_locators.len() == 0) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < target_locators.len()) {
+        if (rep_vec_contains_str(first_locators.clone(), target_locators[i].clone())) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn rep_split_edge(edge: str) -> (str, str) {
+    let bytes = std.bytes.of_str(edge)
+    let n = bytes.len()
+    let i: u64 = 0
+    while (i + 1 < n) {
+        if (bytes[i] == 45 && bytes[i + 1] == 62) {
+            let src = edge[0..i].trim()
+            let dst = if (i + 2 < n) { edge[(i + 2)..n].trim() } else { "" }
+            return (src, dst)
+        }
+        i += 1
+    }
+    ("", "")
+}
+
+pub fn rep_needs_dependency(case_id: str, target_id: str, dep_edges: Vec<str>) -> bool {
+    if (target_id.len() == 0 || case_id.len() == 0) {
+        return false
+    }
+    let stack: Vec<str> = []
+    let seen: Vec<str> = []
+    let e: u64 = 0
+    while (e < dep_edges.len()) {
+        let (src, dst) = rep_split_edge(dep_edges[e].clone())
+        if (src == case_id && dst.len() > 0) {
+            stack.push(dst)
+        }
+        e += 1
+    }
+    while (stack.len() > 0) {
+        let dep = stack.pop() ?? ""
+        if (dep.len() == 0) {
+            continue
+        }
+        if (dep == target_id) {
+            return true
+        }
+        if (!rep_vec_contains_str(seen.clone(), dep.clone())) {
+            seen.push(dep.clone())
+            let j: u64 = 0
+            while (j < dep_edges.len()) {
+                let (src, dst) = rep_split_edge(dep_edges[j].clone())
+                if (src == dep && dst.len() > 0) {
+                    stack.push(dst)
+                }
+                j += 1
+            }
+        }
+    }
+    false
+}
+
+// --- runner-execute.mts pure helpers ---
+
+pub fn rep_status_bucket(status: str) -> str {
+    if (status == "Pass") {
+        "passed"
+    } else if (status == "Fail") {
+        "failed"
+    } else {
+        "blocked"
+    }
+}
+
+pub fn rep_case_run_label(title: str, case_id: str, prerequisite: bool, is_chosen: bool) -> str {
+    let base = if (title.len() > 0) { title.clone() } else { case_id.clone() }
+    if (prerequisite) {
+        "前置：${base}"
+    } else if (!is_chosen) {
+        "后置验证：${base}"
+    } else {
+        base
+    }
+}
+
+fn rep_is_browser_failure_kind(cat: str) -> bool {
+    cat == "browser_crashed" || cat == "page_crashed" || cat == "page_timeout"
+}
+
+pub fn rep_detect_browser_failure(
+    category: str,
+    blocker_category: str,
+    status: str,
+    message: str,
+) -> str {
+    if (rep_is_browser_failure_kind(category)) {
+        return category.clone()
+    }
+    if (rep_is_browser_failure_kind(blocker_category)) {
+        return blocker_category.clone()
+    }
+    if (status == "Pass") {
+        return ""
+    }
+    let m = rep_to_lower_ascii(message)
+    if (rep_contains_sub(m.clone(), "browser has been closed") ||
+        rep_contains_sub(m.clone(), "browser closed") ||
+        rep_contains_sub(m.clone(), "target closed") ||
+        rep_contains_sub(m.clone(), "browser crashed")) {
+        "browser_crashed"
+    } else if (rep_contains_sub(m.clone(), "page crashed") ||
+        rep_contains_sub(m.clone(), "target page, context or browser has been closed")) {
+        "page_crashed"
+    } else if (rep_contains_sub(m.clone(), "page timeout") ||
+        rep_contains_sub(m, "navigation timeout")) {
+        "page_timeout"
+    } else {
+        ""
+    }
+}
+
+pub fn rep_has_business_step_progress(statuses: Vec<str>, is_entry_flags: Vec<bool>) -> bool {
+    let i: u64 = 0
+    while (i < statuses.len()) {
+        let is_entry = if (i < is_entry_flags.len()) { is_entry_flags[i] } else { false }
+        if (statuses[i] == "done" && !is_entry) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn rep_update_crash_circuit(
+    consecutive_crashes: i64,
+    env_down: bool,
+    failure_kind: str,
+    has_progress: bool,
+) -> (i64, bool) {
+    if (failure_kind == "browser_crashed" && !has_progress) {
+        let next = consecutive_crashes + 1
+        let next_down = env_down || next >= 3
+        (next, next_down)
+    } else {
+        (0, env_down)
+    }
+}
+
+pub fn rep_resolve_final_run_status(interrupted: bool, failed_count: i64, blocked_count: i64) -> str {
+    if (interrupted) {
+        "Cancelled"
+    } else if (failed_count > 0) {
+        "Fail"
+    } else if (blocked_count > 0) {
+        "Blocked"
+    } else {
+        "Pass"
+    }
+}
+
+pub fn rep_case_replay_concurrency(raw: str) -> i64 {
+    rep_parse_int_clamped(raw, 3, 1, 12)
+}
+
+pub fn rep_max_execute_attempts(raw: str) -> i64 {
+    rep_parse_int_clamped(raw, 3000, 1, 1000000)
+}
+
+pub fn rep_is_prefix_safe_nav_action(action: str) -> bool {
+    action == "click" ||
+        action == "frame_enter" ||
+        action == "frame_exit" ||
+        action == "hover" ||
+        action == "wait_visible" ||
+        action == "wait_hidden"
+}
+
+pub fn rep_is_parallelizable_ui_case(
+    prerequisite: bool,
+    kind: str,
+    depended_on: bool,
+    as_login: bool,
+    has_postconditions: bool,
+    has_extract: bool,
+    mixed: bool,
+    engine: str,
+    headed: bool,
+    auth_only_deps: bool,
+    no_login: bool,
+    has_login_id: bool,
+    login_required: bool,
+    override_mode: str,
+    has_case_entry: bool,
+    risk: str,
+    has_account_id: bool,
+    has_automation: bool,
+    has_captcha: bool,
+) -> bool {
+    if (prerequisite || kind != "ui" || depended_on) {
+        return false
+    }
+    if (as_login || has_postconditions || has_extract) {
+        return false
+    }
+    if (mixed || engine != "playwright" || headed) {
+        return false
+    }
+    if (!auth_only_deps) {
+        return false
+    }
+    if (override_mode == "account" || override_mode == "none") {
+        return false
+    }
+    if (has_case_entry) {
+        return false
+    }
+    let needs_auth = !no_login && (has_login_id || login_required)
+    if (needs_auth && (risk != "read" || override_mode == "override" || has_account_id)) {
+        return false
+    }
+    has_automation && !has_captcha
+}
+
+pub fn rep_extract_nav_prefix(
+    kind: str,
+    risk: str,
+    has_setup_cases: bool,
+    auth_key: str,
+    start_url: str,
+    base_url: str,
+    actions: Vec<str>,
+    action_has_assertion: Vec<bool>,
+    declared_prefix_len: i64,
+    has_assertions: bool,
+) -> (str, str, i64, str) {
+    // Returns (group_key, prefix_hash, prefix_length, norm_start_url)
+    if (kind != "ui" || risk != "read" || has_setup_cases) {
+        return ("", "", 0, "")
+    }
+    let eff_start_raw = if (start_url.trim().len() > 0) { start_url.trim() } else { base_url.trim() }
+    let norm_start = rep_trim_trailing_slashes(eff_start_raw)
+    let n = actions.len().to_i64()
+    let prefix_len: i64 = 0
+    if (declared_prefix_len > 0 && declared_prefix_len <= n) {
+        let all_safe = true
+        let i: i64 = 0
+        while (i < declared_prefix_len) {
+            let iu = i.to_u64()
+            let has_assert = if (iu < action_has_assertion.len()) { action_has_assertion[iu] } else { false }
+            if (has_assert || !rep_is_prefix_safe_nav_action(actions[iu].clone())) {
+                all_safe = false
+                break
+            }
+            i += 1
+        }
+        if (all_safe) {
+            prefix_len = declared_prefix_len
+        }
+    }
+    if (prefix_len == 0) {
+        let idx: u64 = 0
+        while (idx < actions.len()) {
+            let has_assert = if (idx < action_has_assertion.len()) { action_has_assertion[idx] } else { false }
+            if (has_assert || !rep_is_prefix_safe_nav_action(actions[idx].clone())) {
+                break
+            }
+            idx += 1
+        }
+        if (idx > 0 && (idx < actions.len() || has_assertions)) {
+            prefix_len = idx.to_i64()
+        }
+    }
+    if (prefix_len <= 0) {
+        return ("", "", 0, norm_start)
+    }
+    let sig = "${auth_key}|${norm_start}"
+    let k: i64 = 0
+    while (k < prefix_len) {
+        let act = actions[k.to_u64()].clone()
+        sig = "${sig}|${act}"
+        k += 1
+    }
+    let hash = rep_digest_hex16(sig)
+    let gkey = "${auth_key}|${norm_start}|${hash}"
+    (gkey, hash, prefix_len, norm_start)
+}
+
+pub fn rep_build_execution_report_status(
+    deleted: bool,
+    trigger: str,
+    has_report_fn: bool,
+) -> (str, str) {
+    if (deleted) {
+        return ("skipped", "运行已删除，报告已随记录清理")
+    }
+    if (trigger == "login" || trigger == "candidate" || trigger == "stability_observation") {
+        return ("skipped", "内部验证运行不单独生成运行报告")
+    }
+    if (!has_report_fn) {
+        return ("skipped", "报告模块未加载")
+    }
+    ("ready", "")
+}
+
+// --- runner.mts CLI arg parser ---
+
+pub fn rep_parse_runner_cli_args(args: Vec<str>) -> (str, str, bool) {
+    // Returns (run_id, claim_token, force_login)
+    if (args.len() == 0) {
+        return ("", "", false)
+    }
+    let run_id = args[0].clone()
+    let claim_token = ""
+    let force_login = false
+    let i: u64 = 1
+    while (i < args.len()) {
+        let cur = args[i].clone()
+        if (cur == "--claim-token" && i + 1 < args.len()) {
+            claim_token = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if (cur == "--force-login") {
+            force_login = true
+        }
+        i += 1
+    }
+    (run_id, claim_token, force_login)
+}
+
+// --- HTTP Route Handler ---
+
+pub fn route_runner_exec_eval(state: PersistedState, body: str) -> RouteResult {
+    let req = std.json.decode<rep_Req>(body) catch {
+        std.json.Bad { .. } => {
+            return RouteResult {
+                response: http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}"),
+                state: clone_state(state),
+                dirty: false,
+            }
+        }
+    }
+    let op = req.op.trim()
+    let res = rep_Res { op: op.clone() }
+
+    if (op == "is_runner_status") {
+        res.valid = rep_is_runner_status(req.status.clone())
+    } else if (op == "is_template_placeholder") {
+        res.valid = rep_is_template_placeholder(req.raw.clone())
+    } else if (op == "resolve_login_cred") {
+        let (u, p) = rep_resolve_login_cred(
+            req.exp_user.clone(),
+            req.exp_pass.clone(),
+            req.acc_user.clone(),
+            req.acc_pass.clone(),
+            req.env_user.clone(),
+            req.env_pass.clone(),
+        )
+        res.username = u
+        res.password = p
+        res.valid = res.username.len() > 0 || res.password.len() > 0
+    } else if (op == "can_override_cred_step") {
+        res.valid = rep_can_override_cred_step(req.raw.clone(), req.allow_positional_fallback)
+    } else if (op == "same_site_canonical") {
+        res.value = rep_same_site_canonical(req.raw.clone())
+        res.valid = true
+    } else if (op == "truncate_body_text") {
+        let (val, truncated) = rep_truncate_body_text(req.body.clone(), req.max_len)
+        res.value = val
+        res.matched = truncated
+        res.valid = true
+    } else if (op == "has_soft_api_session_expired") {
+        res.matched = rep_has_soft_api_session_expired(
+            req.status_code,
+            req.url.clone(),
+            req.location.clone(),
+            req.body.clone(),
+        )
+        res.valid = true
+    } else if (op == "effective_auth_mode") {
+        let (mode, acc_id, err) = rep_effective_auth_mode(
+            req.override_mode.clone(),
+            req.override_account_id.clone(),
+            req.session_account_id.clone(),
+            req.has_override_account,
+            req.has_session_account,
+        )
+        res.value = mode
+        res.username = acc_id
+        res.error = err
+        res.valid = res.error.len() == 0
+    } else if (op == "effective_entry_present") {
+        res.matched = rep_effective_entry_present(req.has_case_entry, req.override_mode.clone(), req.has_env_entry)
+        res.valid = true
+    } else if (op == "login_probe_url") {
+        res.value = rep_login_probe_url(
+            req.base_url.clone(),
+            req.start_url.clone(),
+            req.landing_path.clone(),
+            req.landed_url.clone(),
+            req.asserted_url.clone(),
+            req.target_start_url.clone(),
+        )
+        res.valid = true
+    } else if (op == "is_relogin_guard_applied") {
+        res.valid = rep_is_relogin_guard_applied(req.guard_kind.clone(), req.guard_id.clone(), req.guard_phase.clone())
+    } else if (op == "is_candidate_locator_ready") {
+        res.valid = rep_is_candidate_locator_ready(req.count, req.nth, req.action.clone(), req.visible)
+    } else if (op == "first_step_ready_precheck") {
+        let (decided, ready) = rep_first_step_ready_precheck(req.has_first, req.action.clone(), req.locator_count)
+        res.valid = decided
+        res.matched = ready
+    } else if (op == "ui_write_verify_outcome") {
+        let (st, cat, rsn) = rep_ui_write_verify_outcome(req.assertion_count, req.all_passed)
+        res.status = st
+        res.category = cat
+        res.reason = rsn
+        res.valid = true
+    } else if (op == "extract_ui_var_error") {
+        let (ok_var, cat, msg) = rep_extract_ui_var_error(req.var_name.clone(), req.count, req.value.clone())
+        res.valid = ok_var
+        res.category = cat
+        if (ok_var) {
+            res.value = msg
+        } else {
+            res.error = msg
+        }
+    } else if (op == "shot_filename") {
+        res.value = rep_shot_filename(req.case_id.clone())
+        res.valid = true
+    } else if (op == "resolve_ui_attempt_kind") {
+        res.value = rep_resolve_ui_attempt_kind(req.attempt_index, req.is_relogin_retry)
+        res.valid = true
+    } else if (op == "ui_max_attempts") {
+        res.number = rep_ui_max_attempts(req.first_captcha_index)
+        res.valid = true
+    } else if (op == "is_target_attempt_kind") {
+        res.valid = rep_is_target_attempt_kind(req.kind.clone())
+    } else if (op == "should_retry_ui_relogin") {
+        res.matched = rep_should_retry_ui_relogin(
+            req.category.clone(),
+            req.signed_in,
+            req.has_login,
+            req.already_relogged,
+            req.cancelled,
+        )
+        res.valid = true
+    } else if (op == "is_detail_key") {
+        res.valid = rep_is_detail_key(req.key.clone())
+    } else if (op == "normalize_pathname") {
+        res.value = rep_normalize_pathname(req.url.clone())
+        res.valid = true
+    } else if (op == "same_url") {
+        res.matched = rep_same_url(req.left_url.clone(), req.right_url.clone(), req.ignore_query_hash)
+        res.valid = true
+    } else if (op == "is_common_login_path") {
+        res.matched = rep_is_common_login_path(req.url.clone())
+        res.valid = true
+    } else if (op == "is_redirected_to_login_url") {
+        res.matched = rep_is_redirected_to_login_url(
+            req.url.clone(),
+            req.login_start_url.clone(),
+            req.target_start_url.clone(),
+        )
+        res.valid = true
+    } else if (op == "should_retry_captcha_attempt") {
+        res.matched = rep_should_retry_captcha_attempt(
+            req.status.clone(),
+            req.first_captcha_index,
+            req.action_indices.clone(),
+        )
+        res.valid = true
+    } else if (op == "resolve_execution_state") {
+        res.execution_status = rep_resolve_execution_state(
+            req.status.clone(),
+            req.category.clone(),
+            req.blocker_category.clone(),
+            req.has_blocker,
+        )
+        res.valid = true
+    } else if (op == "expected_assertion_count") {
+        res.number = rep_expected_assertion_count(
+            req.kind.clone(),
+            req.api_checks,
+            req.ui_assertions,
+            req.action_assertion_count,
+            req.postconditions_count,
+        )
+        res.valid = true
+    } else if (op == "count_business_steps") {
+        let (all_done, cnt) = rep_count_business_steps(
+            req.step_statuses.clone(),
+            req.is_entry_flags.clone(),
+            req.is_healing_flags.clone(),
+        )
+        res.matched = all_done
+        res.number = cnt
+        res.valid = true
+    } else if (op == "evaluate_verification") {
+        let (exec_only, verif, biz, biz_v, perf) = rep_evaluate_verification(
+            req.kind.clone(),
+            req.declared,
+            req.independent,
+            req.perf_statuses.clone(),
+            req.row_statuses.clone(),
+            req.status.clone(),
+            req.category.clone(),
+            req.complete,
+            req.probe,
+            req.reused,
+            req.has_postconditions,
+            req.postcond_resolved,
+            req.design_unmapped,
+            req.target_started,
+        )
+        res.execution_only_pass = exec_only
+        res.verification = verif
+        res.business_status = biz
+        res.business_verified = biz_v
+        res.performance_status = perf
+        res.execution_status = rep_resolve_execution_state(
+            req.status.clone(),
+            req.category.clone(),
+            req.blocker_category.clone(),
+            req.has_blocker,
+        )
+        res.valid = true
+    } else if (op == "post_login_tail_start") {
+        res.number = rep_post_login_tail_start(req.actions.clone())
+        res.valid = true
+    } else if (op == "flow_starts_with_action") {
+        res.matched = rep_flow_starts_with_action(req.first_locators.clone(), req.target_locators.clone())
+        res.valid = true
+    } else if (op == "needs_dependency") {
+        res.matched = rep_needs_dependency(req.case_id.clone(), req.target_id.clone(), req.dep_edges.clone())
+        res.valid = true
+    } else if (op == "status_bucket") {
+        res.bucket = rep_status_bucket(req.status.clone())
+        res.valid = true
+    } else if (op == "case_run_label") {
+        res.value = rep_case_run_label(req.title.clone(), req.case_id.clone(), req.prerequisite, req.is_chosen)
+        res.valid = true
+    } else if (op == "detect_browser_failure") {
+        let fkind = rep_detect_browser_failure(
+            req.category.clone(),
+            req.blocker_category.clone(),
+            req.status.clone(),
+            req.message.clone(),
+        )
+        res.category = fkind.clone()
+        res.matched = fkind.len() > 0
+        res.valid = true
+    } else if (op == "has_business_step_progress") {
+        res.matched = rep_has_business_step_progress(req.step_statuses.clone(), req.is_entry_flags.clone())
+        res.valid = true
+    } else if (op == "update_crash_circuit") {
+        let (next_c, next_down) = rep_update_crash_circuit(
+            req.consecutive_crashes,
+            req.env_down,
+            req.category.clone(),
+            req.has_progress,
+        )
+        res.number = next_c
+        res.matched = next_down
+        res.valid = true
+    } else if (op == "resolve_final_run_status") {
+        res.status = rep_resolve_final_run_status(req.interrupted, req.failed_count, req.blocked_count)
+        res.valid = true
+    } else if (op == "case_replay_concurrency") {
+        res.number = rep_case_replay_concurrency(req.raw.clone())
+        res.valid = true
+    } else if (op == "max_execute_attempts") {
+        res.number = rep_max_execute_attempts(req.raw.clone())
+        res.valid = true
+    } else if (op == "is_prefix_safe_nav_action") {
+        res.valid = rep_is_prefix_safe_nav_action(req.action.clone())
+    } else if (op == "is_parallelizable_ui_case") {
+        res.matched = rep_is_parallelizable_ui_case(
+            req.prerequisite,
+            req.kind.clone(),
+            req.depended_on,
+            req.as_login,
+            req.has_postconditions,
+            req.has_extract,
+            req.mixed,
+            req.engine.clone(),
+            req.headed,
+            req.auth_only_deps,
+            req.no_login,
+            req.has_login_id,
+            req.login_required,
+            req.override_mode.clone(),
+            req.has_case_entry,
+            req.risk.clone(),
+            req.has_account_id,
+            req.has_automation,
+            req.has_captcha,
+        )
+        res.valid = true
+    } else if (op == "extract_nav_prefix") {
+        let (gkey, phash, plen, norm_start) = rep_extract_nav_prefix(
+            req.kind.clone(),
+            req.risk.clone(),
+            req.has_setup_cases,
+            req.auth_key.clone(),
+            req.start_url.clone(),
+            req.base_url.clone(),
+            req.actions.clone(),
+            req.action_has_assertion.clone(),
+            req.declared_prefix_len,
+            req.has_assertions,
+        )
+        res.group_key = gkey
+        res.prefix_hash = phash
+        res.prefix_length = plen
+        res.value = norm_start
+        res.valid = plen > 0
+    } else if (op == "build_execution_report_status") {
+        let (st, rsn) = rep_build_execution_report_status(req.deleted, req.trigger.clone(), req.has_report_fn)
+        res.status = st
+        res.reason = rsn
+        res.valid = true
+    } else if (op == "parse_runner_cli_args") {
+        let (rid, tok, fl) = rep_parse_runner_cli_args(req.args.clone())
+        res.run_id = rid
+        res.claim_token = tok
+        res.force_login = fl
+        res.valid = res.run_id.len() > 0
+    } else {
+        let err_res = rep_Res {
+            ok: false,
+            op: op.clone(),
+            code: "UNKNOWN_OP",
+            error: "unknown_op:${op}",
+        }
+        return RouteResult {
+            response: http_json_response(400, "Bad Request", std.json.encode(err_res)),
+            state: clone_state(state),
+            dirty: false,
+        }
+    }
+
+    RouteResult {
+        response: http_json_response(200, "OK", std.json.encode(res)),
+        state: clone_state(state),
+        dirty: false,
+    }
+}
+
+test "autoskill_server.r87 runner_exec_protocol pure helpers" {
+    // runner-types.mts
+    assert(rep_is_runner_status("Pass"))
+    assert(rep_is_runner_status("Cancelled"))
+    assert(!rep_is_runner_status("Unknown"))
+
+    // runner-session-auth.mts
+    assert(rep_is_template_placeholder("{{ACCOUNT_USERNAME}}"))
+    assert(rep_is_template_placeholder("$${ENV:APP_TOKEN}"))
+    assert(!rep_is_template_placeholder("admin"))
+    let (cu, cp) = rep_resolve_login_cred("", "pw-exp", "user-acc", "", "user-env", "pw-env")
+    assert(cu == "user-acc" && cp == "pw-exp")
+    assert(!rep_can_override_cred_step("", false))
+    assert(rep_can_override_cred_step("", true))
+    assert(!rep_can_override_cred_step("{{username}}", true))
+    assert(rep_same_site_canonical("strict") == "Strict")
+    assert(rep_same_site_canonical("none") == "None")
+    assert(rep_same_site_canonical("unknown") == "Lax")
+    let (trunc_val, did_trunc) = rep_truncate_body_text("abcdef", 4)
+    assert(did_trunc && trunc_val == "abcd…[truncated:6]")
+    assert(rep_has_soft_api_session_expired(302, "", "https://app.test/login", ""))
+    assert(rep_has_soft_api_session_expired(200, "https://app.test/signin?next=/", "", ""))
+    assert(rep_has_soft_api_session_expired(200, "https://app.test/api/me", "", "{\"error\":\"session_expired\"}"))
+    assert(!rep_has_soft_api_session_expired(200, "https://app.test/api/me", "", "{\"ok\":true}"))
+    let (amode, aoid, aerr) = rep_effective_auth_mode("account", "acc-9", "acc-1", false, true)
+    assert(amode == "account" && aoid == "acc-9" && aerr.len() > 0)
+    assert(rep_login_probe_url("https://app.test", "/login", "/home", "", "", "") == "/home")
+    assert(rep_login_probe_url("https://app.test", "/login", "", "", "https://app.test/dash", "") == "https://app.test/dash")
+    assert(rep_effective_entry_present(false, "none", true) == false)
+    assert(rep_effective_entry_present(false, "inherit", true) == true)
+
+    // runner-session-ui.mts
+    assert(rep_is_relogin_guard_applied("page_guard_relogin", "g1", "session_check"))
+    assert(!rep_is_relogin_guard_applied("other", "g1", "session_check"))
+    assert(rep_is_candidate_locator_ready(2, 1, "click", true))
+    assert(!rep_is_candidate_locator_ready(1, 1, "click", true))
+    assert(rep_is_candidate_locator_ready(1, 0, "wait_hidden", false))
+    let (st_no_assert, cat_no_assert, _) = rep_ui_write_verify_outcome(0, true)
+    assert(st_no_assert == "Blocked" && cat_no_assert == "unverified")
+    let (ext_ok, ext_cat, _) = rep_extract_ui_var_error("order_id", 0, "")
+    assert(!ext_ok && ext_cat == "missing_variable")
+
+    // runner-session.mts
+    assert(rep_shot_filename("case:1/a b") == "case_1_a_b.png")
+    assert(rep_resolve_ui_attempt_kind(0, false) == "case")
+    assert(rep_resolve_ui_attempt_kind(1, false) == "captcha_retry")
+    assert(rep_resolve_ui_attempt_kind(0, true) == "relogin_retry")
+    assert(rep_ui_max_attempts(2) == 5)
+    assert(rep_ui_max_attempts(-1) == 1)
+    assert(rep_is_target_attempt_kind("captcha_retry"))
+    assert(!rep_is_target_attempt_kind("login_probe"))
+    assert(rep_should_retry_ui_relogin("session_expired", true, true, false, false))
+    assert(!rep_should_retry_ui_relogin("session_expired", true, true, true, false))
+
+    // runner-planning.mts
+    assert(rep_is_detail_key("business_verified"))
+    assert(!rep_is_detail_key("not_a_detail_key"))
+    assert(rep_normalize_pathname("https://app.test/a/b/?x=1#h") == "/a/b")
+    assert(rep_same_url("http://app.test/x/", "https://app.test/x", false))
+    assert(rep_same_url("https://app.test/x?a=1", "https://app.test/x?b=2", true))
+    assert(rep_is_common_login_path("/auth/login.html"))
+    assert(!rep_is_common_login_path("/dashboard"))
+    assert(rep_is_redirected_to_login_url("https://app.test/login", "https://app.test/login", "https://app.test/orders"))
+    let cap_idx: Vec<i64> = [1, 3]
+    assert(rep_should_retry_captcha_attempt("Fail", 2, cap_idx))
+    assert(!rep_should_retry_captcha_attempt("Pass", 2, cap_idx))
+    assert(rep_resolve_execution_state("Blocked", "", "", false) == "blocked")
+    assert(rep_resolve_execution_state("Pass", "cancelled", "", false) == "cancelled")
+    assert(rep_expected_assertion_count("api", 2, 0, 0, 1) == 3)
+    let perfs: Vec<str> = ["pass"]
+    let rows: Vec<str> = ["pass"]
+    let (exec_only, verif, biz, biz_v, perf_st) = rep_evaluate_verification(
+        "ui", true, true, perfs, rows, "Pass", "", true, false, false, false, false, false, true,
+    )
+    assert(!exec_only && verif == "verified" && biz == "Pass" && biz_v && perf_st == "Pass")
+    let acts: Vec<str> = ["fill", "fill", "click", "click"]
+    assert(rep_post_login_tail_start(acts) == 3)
+    let edges: Vec<str> = ["c->b", "b->a"]
+    assert(rep_needs_dependency("c", "a", edges))
+    assert(!rep_needs_dependency("a", "c", edges))
+
+    // runner-execute.mts
+    assert(rep_status_bucket("Pass") == "passed")
+    assert(rep_status_bucket("Fail") == "failed")
+    assert(rep_status_bucket("Blocked") == "blocked")
+    assert(rep_case_run_label("登录", "c1", true, true) == "前置：登录")
+    assert(rep_case_run_label("查询", "c2", false, false) == "后置验证：查询")
+    assert(rep_detect_browser_failure("", "", "Fail", "Target closed unexpectedly") == "browser_crashed")
+    let (cc, down) = rep_update_crash_circuit(2, false, "browser_crashed", false)
+    assert(cc == 3 && down)
+    assert(rep_resolve_final_run_status(false, 1, 0) == "Fail")
+    assert(rep_resolve_final_run_status(false, 0, 2) == "Blocked")
+    assert(rep_resolve_final_run_status(false, 0, 0) == "Pass")
+    assert(rep_case_replay_concurrency("99") == 12)
+    assert(rep_case_replay_concurrency("bad") == 3)
+    assert(rep_max_execute_attempts("50") == 50)
+    assert(rep_is_parallelizable_ui_case(
+        false, "ui", false, false, false, false, false, "playwright", false,
+        true, false, true, true, "inherit", false, "read", false, true, false,
+    ))
+    let p_acts: Vec<str> = ["click", "hover", "fill"]
+    let p_asst: Vec<bool> = [false, false, false]
+    let (gk, ph, pl, ns) = rep_extract_nav_prefix("ui", "read", false, "auth:u1", "https://app.test/home/", "", p_acts, p_asst, 0, false)
+    assert(pl == 2 && ph.len() == 16 && gk.starts_with("auth:u1|https://app.test/home|") && ns == "https://app.test/home")
+    let (rep_st, _) = rep_build_execution_report_status(false, "candidate", true)
+    assert(rep_st == "skipped")
+
+    // runner.mts
+    let cli: Vec<str> = ["run-1", "--claim-token", "tok-9", "--force-login"]
+    let (rid, tok, fl) = rep_parse_runner_cli_args(cli)
+    assert(rid == "run-1" && tok == "tok-9" && fl)
+}
