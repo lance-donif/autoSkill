@@ -1,91 +1,15 @@
 {
-  "name": "dsh-plugin-autoskill",
-  "version": "3.4.22",
+  "name": "autoskill",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
-  "description": "autoSkill: record browser sessions once, replay them without AI. Dashboard and schedules for DeepSeek Harness.",
-  "main": "./plugin/index.mts",
-  "exports": {
-    ".": "./plugin/index.mts",
-    "./client": "./plugin/client.js",
-    "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg",
-    "./cordis.patch.yml": "./cordis.patch.yml",
-    "./package.json": "./package.json"
-  },
-  "files": [
-    "plugin",
-    "skills",
-    "locale",
-    "icon.svg",
-    "cordis.patch.yml",
-    "README.md"
-  ],
-  "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml",
-      "platforms": [
-        "win32",
-        "linux"
-      ]
-    },
-    "client": {
-      "platform": "web",
-      "inject": [
-        "@deepseek-ai/dsh-client-ui-layout",
-        "@deepseek-ai/dsh-client-ui-sidebar",
-        "@deepseek-ai/dsh-client-ui-renderer",
-        "@deepseek-ai/dsh-api-session-controller",
-        "@deepseek-ai/dsh-client-ui-conversation",
-        "@deepseek-ai/dsh-client-ui-tool"
-      ]
-    }
-  },
+  "description": "autoSkill: single Blood CLI (bsqlite + http + playwright-cli) with pure HTML/CSS/JS frontend and AI skills.",
   "engines": {
-    "node": ">=24",
-    "dsh": "^0.2.2-rc.1 || ^0.3.0-alpha.1"
-  },
-  "scripts": {
-    "check": "node scripts/check-rules.mts",
-    "check:fast": "node scripts/check-rules.mts --changed",
-    "sync:ci": "node scripts/sync-github-ci.mts",
-    "workflow": "node scripts/run-workflow.mts",
-    "lint:landmines": "node .github/landmines/node_modules/oxlint/bin/oxlint .",
-    "test": "node scripts/run-tests.mts",
-    "test:fast": "node scripts/run-tests.mts --fast",
-    "test:unit": "node scripts/run-tests.mts --layer unit",
-    "test:unit:fast": "node scripts/run-tests.mts --fast --layer unit",
-    "test:unit:browser": "node scripts/run-tests.mts --layer unit --browser",
-    "test:range": "node --test tests/unit/e2e-host-tools-range.test.mts",
-    "test:pbt": "node scripts/run-tests.mts --layer pbt",
-    "test:mbt": "node scripts/run-tests.mts --layer mbt",
-    "verify:node24": "node scripts/node24-smoke.mts",
-    "verify:cli-matrix": "node scripts/verify-cli-matrix.mts",
-    "verify:api-perf": "node scripts/audit-api-perf.mts",
-    "verify:mock-platform": "node scripts/verify-mock-platform.mts --fast",
-    "typecheck": "tsrs --noEmit",
-    "lint:ts": "node scripts/check-ts-strict.mts",
-    "lint:oxlint": "oxlint --type-aware ."
+    "node": ">=24"
   },
   "dependencies": {
-    "@dagrejs/graphlib": "4.1.0",
-    "ajv": "8.20.0",
-    "argparse": "3.0.5",
-    "cheerio": "1.2.0",
-    "jpeg-js": "0.4.4",
-    "koffi": "3.5.1",
-    "onnxruntime-web": "1.31.1",
-    "pngjs": "7.0.0",
-    "tough-cookie": "6.1.1",
-    "undici": "8.14.1",
-    "xstate": "5.33.5",
-    "@playwright/cli": "0.1.27"
-  },
-  "devDependencies": {
-    "@anomaly/tear": "0.3.1",
-    "@types/node": "^26.6.12",
-    "oxlint": "^1.98.0",
-    "tsrs": "7.1.0"
+    "@playwright/cli": "0.1.27",
+    "argparse": "3.0.5"
   },
   "packageManager": "pnpm@12.30.1"
 }

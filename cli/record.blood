@@ -6,6 +6,7 @@ priv fn record_usage() -> str {
     s.push("  record step <id> goto <url> | reload\n")
     s.push("  record step <id> click|assert_visible <by> <target>\n")
     s.push("  record step <id> fill|select|assert_text <by> <target> <value>\n")
+    s.push("  record steps <id> <steps.json> (batch append JSON array of steps)\n")
     s.push("  record undo|cancel|stop|finish <id>\n")
     s.push("by: ref, css, xpath, testid, role, label, placeholder, text. Direct bsqlite storage (AUTOSKILL_DATA_DIR).\n")
     s
@@ -214,6 +215,63 @@ priv fn record_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Fs, std.
                 value: if is_val { args[6].clone() } else if args.len() == 5 { args[4].clone() } else { "" }
             }
             rec_step(mut state, args[2], step)
+        }
+    } else if op == "steps" && args.len() == 4 {
+        let raw_opt = std.sys.Fs.read_text(args[3]) catch {
+            std.sys.IoError { .. } => {
+                let _ = write_json_line("{\"error\":\"steps_file_unreadable\"}")
+                return 2
+            }
+            std.Malformed => {
+                let _ = write_json_line("{\"error\":\"steps_file_invalid_utf8\"}")
+                return 2
+            }
+        }
+        if raw_opt.trim() == "" {
+            (400, "{\"error\":\"steps_file_empty\"}", false)
+        } else {
+            let parsed = std.json.decode<Vec<RecordedStep>>(raw_opt) catch {
+                e => {
+                    let _ = write_json_line("{\"error\":\"invalid_steps_json\",\"detail\":${std.json.encode(std.text.show(e))}}")
+                    return 2
+                }
+            }
+            let ridx = match state.recordings.find_index({ r => r.id == args[2] }) {
+                .Some(idx) => idx
+                .None => {
+                    let _ = write_json_line("{\"error\":\"recording_not_found\"}")
+                    return 1
+                }
+            }
+            if state.recordings[ridx].status != "recording" {
+                (409, "{\"error\":\"recording_not_active\"}", false)
+            } else {
+                let bad_idx: i64 = -1
+                let clean_list: Vec<RecordedStep> = []
+                let k: u64 = 0
+                while k < parsed.len() {
+                    let st = parsed[k]
+                    if !validate_recorded_step(st) {
+                        bad_idx = k.to_i64()
+                        break
+                    }
+                    clean_list.push(RecordedStep {
+                        action: std.text.ascii_lower_str(st.action.trim()),
+                        by: std.text.ascii_lower_str(st.by.trim()),
+                        target: st.target.trim().clone(),
+                        value: st.value.clone()
+                    })
+                    k += 1
+                }
+                if bad_idx >= 0 {
+                    (400, "{\"error\":\"invalid_step_in_batch\",\"index\":$bad_idx}", false)
+                } else {
+                    for cs in clean_list {
+                        state.recordings[ridx].steps.push(cs.clone())
+                    }
+                    (200, "{\"ok\":true,\"recording_id\":${std.json.encode(args[2])},\"added\":${clean_list.len()},\"steps\":${state.recordings[ridx].steps.len()}}", true)
+                }
+            }
         }
     } else if args.len() == 3 && op == "undo" {
         rec_undo(mut state, args[2])

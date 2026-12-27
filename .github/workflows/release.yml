@@ -1,216 +1,384 @@
-name: Build and publish platform offline packages
+name: Build and publish Blood offline test packages
+
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Existing release tag to build when running from main
+        description: Release tag to build and upload (e.g. v0.3.0-blood.1)
         type: string
-        required: false
+        required: true
+      prerelease:
+        description: Mark release as prerelease (keeps stable Latest untouched)
+        type: boolean
+        default: true
+
 permissions:
   contents: write
+
 concurrency:
-  group: platform-offline-release
+  group: blood-offline-release-${{ github.ref }}
   cancel-in-progress: false
+
 env:
-  npm_config_offline: 'false'
-  pnpm_config_offline: 'false'
-  AUTOSKILL_HEADED: '0'
-  CHROME_VERSION: '157.0.8103.78'
+  BLOOD_VERSION: '0.0.23'
+  MARROW_COMMIT: 'c2a2aa50c06d362eb791c9b1b33fb9e4efcfec84'
+  NODE_VERSION: '24.24.0'
+  CHROME_VERSION: '159.0.8154.112'
   RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
-  RELEASE_REPOSITORY: ${{ github.repository }}
-  RELEASE_RUN_ID: ${{ github.run_id }}
-  STAGING_TAG: autoskill-build-${{ github.run_id }}
+  IS_PRERELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease == false && 'false' || 'true' }}
+
 jobs:
-  staging:
-    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_tag != '')
-    runs-on: ubuntu-24.04
-    outputs:
-      commit: ${{ steps.source.outputs.commit }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ github.ref_type == 'tag' && github.sha || format('refs/tags/{0}', inputs.release_tag) }}
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-      - name: Pin every build to the release source
-        id: source
-        run: |
-          node scripts/code-review.mts check --rule repository
-          node --input-type=module -e "
-            import assert from 'node:assert/strict';
-            import { readFileSync } from 'node:fs';
-            const version = JSON.parse(readFileSync('package.json', 'utf8')).version;
-            assert.equal(process.env.RELEASE_TAG, 'v' + version);
-          "
-          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - name: Prepare a private draft for native package transfer
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if gh release view "$STAGING_TAG" --repo "$RELEASE_REPOSITORY" --json isDraft > /dev/null 2>&1; then
-            test "$(gh release view "$STAGING_TAG" --repo "$RELEASE_REPOSITORY" --json isDraft --jq .isDraft)" = true
-          else
-            gh release create "$STAGING_TAG" --repo "$RELEASE_REPOSITORY" --draft --title "$RELEASE_TAG build $RELEASE_RUN_ID" --notes "Platform package transfer for $RELEASE_TAG."
-          fi
-  windows:
-    needs: staging
-    env:
-      RELEASE_COMMIT: ${{ needs.staging.outputs.commit }}
+  windows-x64:
+    name: Windows x64 offline bundle
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ needs.staging.outputs.commit }}
+      - uses: actions/checkout@v4
+
       - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v6
+
+      - uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: '24.24.0'
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
-      - name: Install locked dependencies for release tooling
+
+      - name: Install locked npm dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts
-      - uses: actions/cache@v5
-        with:
-          path: ${{ runner.temp }}/autoskill-windows/assets
-          key: runtime-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.CHROME_VERSION }}-${{ hashFiles('pnpm-lock.yaml', 'scripts/offline-assets.mts', 'scripts/fetch-*-assets.mts') }}
-      - name: Build and verify the extracted Windows x64 package
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
         shell: pwsh
         run: |
-          $build = Join-Path $env:RUNNER_TEMP 'autoskill-windows'
-          node scripts/fetch-windows-assets.mts --assets "$build/assets" --chrome-version "$env:CHROME_VERSION"
-          if ($LASTEXITCODE -ne 0) { throw 'Asset fetch failed' }
-          node scripts/build-windows-bundle.mts --assets "$build/assets" --output "$build/package" --zip
-          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
-          New-Item -ItemType Directory -Path "$build/fresh" | Out-Null
-          node scripts/release-smoke.mts --target windows-x64 --archive "$build/autoSkill-Windows-x64-Offline.zip" --work-dir "$build/fresh" --proof-output "$build/windows-x64-smoke.json"
-          if ($LASTEXITCODE -ne 0) { throw 'Package verification failed' }
-      - name: Stage Windows package
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$STAGING_TAG" "$RUNNER_TEMP"/autoskill-windows/autoSkill-*.zip "$RUNNER_TEMP"/autoskill-windows/windows-x64-smoke.json --clobber
+          $ErrorActionPreference = 'Stop'
+          $bloodDir = Join-Path $env:RUNNER_TEMP 'blood-home'
+          $zipPath = Join-Path $env:RUNNER_TEMP 'blood.zip'
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$($env:BLOOD_VERSION)/blood-$($env:BLOOD_VERSION)-windows-x86_64.zip" -OutFile $zipPath
+          New-Item -ItemType Directory -Force -Path $bloodDir | Out-Null
+          Expand-Archive -Path $zipPath -DestinationPath $bloodDir -Force
+          $bloodExe = Get-ChildItem -Path $bloodDir -Recurse -Filter 'blood.exe' | Select-Object -First 1
+          if (-not $bloodExe) { throw 'blood.exe not found in archive' }
+          $bloodBinDir = $bloodExe.Directory.FullName
+          $bloodRoot = (Get-Item $bloodBinDir).Parent.FullName
+          "BLOOD_HOME=$bloodRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$bloodBinDir" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & $bloodExe.FullName --version
+
+      - name: Build autoskill-blood.exe (release)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { throw 'blood pkg fetch failed' }
+          blood check
+          if ($LASTEXITCODE -ne 0) { throw 'blood check failed' }
+          blood build autoskill_bin.main --release -o autoskill-blood.exe
+          if ($LASTEXITCODE -ne 0) { throw 'blood build autoskill_bin failed' }
+          Get-Item autoskill-blood.exe | Select-Object Name, Length
+
+      - name: Build marrow_run.exe (captcha OCR runtime)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $marrowDir = Join-Path $env:RUNNER_TEMP 'marrow-src'
+          git clone --filter=blob:none --no-checkout https://github.com/codepawl/marrow.git $marrowDir
+          git -C $marrowDir checkout $env:MARROW_COMMIT
+          Push-Location $marrowDir
+          try {
+            blood pkg update
+            if ($LASTEXITCODE -ne 0) { throw 'marrow blood pkg update failed' }
+            blood build marrow_run.main --release -o marrow_run.exe
+            if ($LASTEXITCODE -ne 0) { throw 'marrow_run build failed' }
+            Copy-Item marrow_run.exe (Join-Path $env:GITHUB_WORKSPACE 'marrow_run.exe') -Force
+          } finally {
+            Pop-Location
+          }
+          Get-Item marrow_run.exe | Select-Object Name, Length
+
+      - name: Fetch offline Node.js and Chrome for Testing
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $assets = Join-Path $env:RUNNER_TEMP 'assets-win'
+          New-Item -ItemType Directory -Force -Path $assets | Out-Null
+          Invoke-WebRequest -Uri "https://nodejs.org/dist/v$($env:NODE_VERSION)/node-v$($env:NODE_VERSION)-win-x64.zip" -OutFile "$assets/node.zip"
+          Invoke-WebRequest -Uri "https://storage.googleapis.com/chrome-for-testing-public/$($env:CHROME_VERSION)/win64/chrome-win64.zip" -OutFile "$assets/chrome.zip"
+          Expand-Archive -Path "$assets/node.zip" -DestinationPath "$assets/node-extract" -Force
+          Expand-Archive -Path "$assets/chrome.zip" -DestinationPath "$assets/chrome-extract" -Force
+
+      - name: Assemble and smoke-test autoSkill-Windows-x64-Offline.zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $assets = Join-Path $env:RUNNER_TEMP 'assets-win'
+          $stageRoot = Join-Path $env:RUNNER_TEMP 'stage-win'
+          $bundle = Join-Path $stageRoot 'autoSkill-Windows-x64-Offline'
+          New-Item -ItemType Directory -Force -Path "$bundle\vendor\win-x64\chrome" | Out-Null
+
+          Copy-Item autoskill-blood.exe, marrow_run.exe, package.json, README.md $bundle -Force
+          Copy-Item frontend $bundle -Recurse -Force
+          Copy-Item skills $bundle -Recurse -Force
+          Copy-Item node_modules $bundle -Recurse -Force
+
+          $nodeTop = Get-ChildItem -Path "$assets/node-extract" -Directory | Select-Object -First 1
+          Copy-Item $nodeTop.FullName "$bundle\vendor\win-x64\node" -Recurse -Force
+          Copy-Item "$assets/chrome-extract/chrome-win64" "$bundle\vendor\win-x64\chrome\chrome-win64" -Recurse -Force
+
+          $zipOut = Join-Path $env:RUNNER_TEMP 'autoSkill-Windows-x64-Offline.zip'
+          if (Test-Path $zipOut) { Remove-Item $zipOut -Force }
+          Compress-Archive -Path $bundle -DestinationPath $zipOut -CompressionLevel Optimal
+
+          $verifyDir = Join-Path $env:RUNNER_TEMP 'verify-win'
+          Expand-Archive -Path $zipOut -DestinationPath $verifyDir -Force
+          $extracted = Join-Path $verifyDir 'autoSkill-Windows-x64-Offline'
+          $env:AUTOSKILL_DATA_DIR = Join-Path $env:RUNNER_TEMP 'smoke-data-win'
+          # Run from a neutral directory to prove the bundle works from any CWD
+          Push-Location $env:RUNNER_TEMP
+          try {
+            $ver = & "$extracted\skills\autoskill\autoskill.ps1" version
+            Write-Host "VERSION: $ver"
+            $doc = & "$extracted\skills\autoskill\autoskill.ps1" doctor
+            Write-Host "DOCTOR: $doc"
+            if ($LASTEXITCODE -ne 0) { throw "doctor failed with $LASTEXITCODE" }
+            $docObj = $doc | ConvertFrom-Json
+            if (-not $docObj.ok -or -not $docObj.has_browser -or -not $docObj.has_playwright_cli -or -not $docObj.has_captcha_runtime) {
+              throw "doctor check incomplete: $doc"
+            }
+            $samplePng = Join-Path $env:RUNNER_TEMP 'smoke-cap.png'
+            $capModule = Join-Path $extracted 'skills\autoskill\examples\shop-demo\captcha-png.mjs'
+            & "$extracted\vendor\win-x64\node\node.exe" --input-type=module -e "import { writeFileSync } from 'node:fs'; import { pathToFileURL } from 'node:url'; const m = await import(pathToFileURL(process.argv[1]).href); writeFileSync(process.argv[2], m.renderCaptchaPng('AB23'));" $capModule $samplePng
+            if ($LASTEXITCODE -ne 0) { throw "captcha sample generation failed" }
+            $cap = & "$extracted\skills\autoskill\autoskill.ps1" captcha $samplePng
+            Write-Host "CAPTCHA: $cap"
+            if ($LASTEXITCODE -ne 0) { throw "captcha smoke failed: $cap" }
+            $capObj = $cap | ConvertFrom-Json
+            if (-not $capObj.ok -or -not $capObj.text) { throw "captcha result invalid: $cap" }
+            $pwHelp = & "$extracted\skills\autoskill\autoskill.ps1" pw --help
+            if ($LASTEXITCODE -ne 0) { throw "pw --help failed: $pwHelp" }
+            Write-Host "PW_HELP_OK"
+          } finally {
+            Pop-Location
+          }
+          Get-Item $zipOut | Select-Object Name, Length
+
+      - name: Upload Windows offline artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: autoSkill-Windows-x64-Offline
+          path: ${{ runner.temp }}/autoSkill-Windows-x64-Offline.zip
+          retention-days: 7
+
   linux:
-    needs: staging
+    name: Linux ${{ matrix.arch }} offline bundle
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: x64
+            blood_arch: linux-x86_64
+            node_arch: linux-x64
+            chrome_plat: linux64
+            chrome_dir: chrome-linux64
             runner: ubuntu-24.04
           - arch: arm64
+            blood_arch: linux-arm64
+            node_arch: linux-arm64
+            chrome_plat: linux-arm64
+            chrome_dir: chrome-linux-arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ needs.staging.outputs.commit }}
+      - uses: actions/checkout@v4
+
       - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v6
+
+      - uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: '24.24.0'
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
-      - name: Install locked dependencies for release tooling
-        run: pnpm install --frozen-lockfile --ignore-scripts
-      - uses: actions/cache@v5
-        with:
-          path: ${{ runner.temp }}/autoskill-linux/assets
-          key: runtime-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.CHROME_VERSION }}-${{ hashFiles('pnpm-lock.yaml', 'scripts/offline-assets.mts', 'scripts/fetch-*-assets.mts') }}
-      - name: Build native Linux package
+
+      - name: Install build tools (clang, lld, zip)
         run: |
-          node scripts/fetch-linux-assets.mts --assets "$RUNNER_TEMP/autoskill-linux/assets" --arch '${{ matrix.arch }}' --chrome-version "$CHROME_VERSION"
-          node scripts/build-linux-bundle.mts --assets "$RUNNER_TEMP/autoskill-linux/assets" --output "$RUNNER_TEMP/autoskill-linux/package" --arch '${{ matrix.arch }}' --zip
-      - name: Verify the extracted native Linux package
-        shell: bash
-        timeout-minutes: 12
-        env:
-          ARCH: ${{ matrix.arch }}
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang lld zip unzip xz-utils curl
+
+      - name: Install locked npm dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: |
           set -euo pipefail
-          build="$RUNNER_TEMP/autoskill-linux"
-          mkdir "$build/fresh"
-          if ! command -v xvfb-run || ! command -v xauth || ! command -v xwininfo; then
-            sudo apt-get -o Acquire::Retries=3 update -qq
-            sudo apt-get install -y --no-install-recommends xvfb xauth x11-utils
-          fi
-          browser=chrome-linux64
-          if [[ "$ARCH" == arm64 ]]; then browser=chrome-linux-arm64; fi
-          if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns && "$(< /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" == 1 ]]; then
-            sudo apparmor_parser -r <<PROFILE
-          abi <abi/4.0>,
-          include <tunables/global>
-          profile autoskill-release-chrome "$build/fresh/bundle/autoskill/vendor/linux-$ARCH/chrome/$browser/chrome" flags=(unconfined) {
-            userns,
-          }
-          PROFILE
-          fi
-          xvfb-run -a -s '-screen 0 1600x900x24' node scripts/release-smoke.mts --target "linux-$ARCH" --archive "$build/autoSkill-Linux-$ARCH-Offline.zip" --work-dir "$build/fresh" --proof-output "$build/linux-$ARCH-smoke.json"
-      - name: Stage the Linux package and verification receipt
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$STAGING_TAG" "$RUNNER_TEMP"/autoskill-linux/autoSkill-*.zip "$RUNNER_TEMP"/autoskill-linux/linux-*-smoke.json --clobber
+          mkdir -p "$RUNNER_TEMP/blood-home"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${{ matrix.blood_arch }}.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP/blood-home" --strip-components=1
+          blood_bin="$(find "$RUNNER_TEMP/blood-home" -maxdepth 3 -name blood -type f | head -n1)"
+          test -n "$blood_bin"
+          chmod +x "$blood_bin"
+          blood_root="$(dirname "$(dirname "$blood_bin")")"
+          echo "BLOOD_HOME=$blood_root" >> "$GITHUB_ENV"
+          echo "BLOOD_CC=clang" >> "$GITHUB_ENV"
+          echo "$(dirname "$blood_bin")" >> "$GITHUB_PATH"
+          "$blood_bin" --version
+
+      - name: Build autoskill-blood (release)
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          blood check
+          blood build autoskill_bin.main --release -o autoskill-blood
+          ls -lh autoskill-blood
+
+      - name: Build marrow_run (captcha OCR runtime)
+        run: |
+          set -euo pipefail
+          marrow_dir="$RUNNER_TEMP/marrow-src"
+          git clone --filter=blob:none --no-checkout https://github.com/codepawl/marrow.git "$marrow_dir"
+          git -C "$marrow_dir" checkout "$MARROW_COMMIT"
+          (
+            cd "$marrow_dir"
+            blood pkg update
+            blood build marrow_run.main --release -o marrow_run
+          )
+          cp "$marrow_dir/marrow_run" ./marrow_run
+          ls -lh marrow_run
+
+      - name: Fetch offline Node.js and Chrome for Testing
+        run: |
+          set -euo pipefail
+          assets="$RUNNER_TEMP/assets-linux"
+          mkdir -p "$assets/node-extract" "$assets/chrome-extract"
+          curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-${{ matrix.node_arch }}.tar.xz" \
+            | tar -xJ -C "$assets/node-extract" --strip-components=1
+          curl -fsSL "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/${{ matrix.chrome_plat }}/${{ matrix.chrome_dir }}.zip" -o "$assets/chrome.zip"
+          unzip -q "$assets/chrome.zip" -d "$assets/chrome-extract"
+
+      - name: Assemble and smoke-test autoSkill-Linux-${{ matrix.arch }}-Offline.zip
+        run: |
+          set -euo pipefail
+          bundle_name="autoSkill-Linux-${{ matrix.arch }}-Offline"
+          assets="$RUNNER_TEMP/assets-linux"
+          bundle="$RUNNER_TEMP/stage-linux/$bundle_name"
+          mkdir -p "$bundle/vendor/linux-${{ matrix.arch }}/chrome"
+
+          cp autoskill-blood marrow_run package.json README.md "$bundle/"
+          cp scripts/setup-linux.sh "$bundle/setup-linux.sh"
+          cp -r frontend skills node_modules "$bundle/"
+          cp -r "$assets/node-extract" "$bundle/vendor/linux-${{ matrix.arch }}/node"
+          cp -r "$assets/chrome-extract/${{ matrix.chrome_dir }}" "$bundle/vendor/linux-${{ matrix.arch }}/chrome/${{ matrix.chrome_dir }}"
+          chmod +x "$bundle/autoskill-blood" "$bundle/marrow_run" "$bundle/setup-linux.sh" "$bundle/skills/autoskill/autoskill"
+
+          zip_out="$RUNNER_TEMP/${bundle_name}.zip"
+          rm -f "$zip_out"
+          (cd "$RUNNER_TEMP/stage-linux" && zip -qr "$zip_out" "$bundle_name")
+          ls -lh "$zip_out"
+
+          # Verify extracted bundle offline from a neutral directory
+          verify="$RUNNER_TEMP/verify-linux"
+          mkdir -p "$verify"
+          unzip -q "$zip_out" -d "$verify"
+          ext="$verify/$bundle_name"
+          export AUTOSKILL_DATA_DIR="$RUNNER_TEMP/smoke-data-linux"
+          (
+            cd "$RUNNER_TEMP"
+            sh "$ext/setup-linux.sh"
+            ver="$("$ext/skills/autoskill/autoskill" version)"
+            echo "VERSION: $ver"
+            doc="$("$ext/skills/autoskill/autoskill" doctor)"
+            echo "DOCTOR: $doc"
+            "$ext/vendor/linux-${{ matrix.arch }}/node/bin/node" -e "
+              const d = JSON.parse(process.argv[1]);
+              if (!d.ok || !d.has_browser || !d.has_playwright_cli || !d.has_captcha_runtime) {
+                throw new Error('doctor incomplete: ' + process.argv[1]);
+              }
+            " "$doc"
+            sample_png="$RUNNER_TEMP/smoke-cap.png"
+            "$ext/vendor/linux-${{ matrix.arch }}/node/bin/node" --input-type=module -e "
+              import fs from 'node:fs';
+              import { renderCaptchaPng } from '$ext/skills/autoskill/examples/shop-demo/captcha-png.mjs';
+              fs.writeFileSync('$sample_png', renderCaptchaPng('AB23'));
+            "
+            cap="$("$ext/skills/autoskill/autoskill" captcha "$sample_png")"
+            echo "CAPTCHA: $cap"
+            "$ext/vendor/linux-${{ matrix.arch }}/node/bin/node" -e "
+              const c = JSON.parse(process.argv[1]);
+              if (!c.ok || !c.text) throw new Error('captcha invalid: ' + process.argv[1]);
+            " "$cap"
+            "$ext/skills/autoskill/autoskill" pw --help >/dev/null
+            echo "PW_HELP_OK"
+          )
+
+      - name: Upload Linux ${{ matrix.arch }} offline artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: autoSkill-Linux-${{ matrix.arch }}-Offline
+          path: ${{ runner.temp }}/autoSkill-Linux-${{ matrix.arch }}-Offline.zip
+          retention-days: 7
+
   publish:
-    needs: [staging, windows, linux]
-    if: always() && needs.staging.result == 'success'
-    env:
-      RELEASE_COMMIT: ${{ needs.staging.outputs.commit }}
+    needs: [windows-x64, linux]
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v6
+      - name: Download all 3 offline packages
+        uses: actions/download-artifact@v4
         with:
-          ref: ${{ needs.staging.outputs.commit }}
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-          cache: pnpm
-          cache-dependency-path: pnpm-lock.yaml
-      - name: Install locked dependencies for release tooling
-        run: pnpm install --frozen-lockfile --ignore-scripts
-      - name: Require all three packages
-        env:
-          WINDOWS_RESULT: ${{ needs.windows.result }}
-          LINUX_RESULT: ${{ needs.linux.result }}
-        run: test "$WINDOWS_RESULT" = success && test "$LINUX_RESULT" = success
-      - name: Download the three packages and verification receipts
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -lh
+          sha256sum autoSkill-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download "$STAGING_TAG" --pattern 'autoSkill-*.zip' --dir "$RUNNER_TEMP/autoskill-bundles"
-          gh release download "$STAGING_TAG" --pattern '*-smoke.json' --dir "$RUNNER_TEMP/autoskill-release-proof"
-      - name: Verify all uploads before replacement and publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          node scripts/publish-release.mts --build "$RUNNER_TEMP/autoskill-bundles" --proof "$RUNNER_TEMP/autoskill-release-proof" --result "$RUNNER_TEMP/autoskill-release-result"
-      - name: Record publication result on main
-        if: always()
-        env:
-          RELEASE_JOB_STATUS: ${{ job.status }}
-        run: |
-          git fetch origin main
-          git switch -C main origin/main
-          node scripts/record-release-result.mts --result "$RUNNER_TEMP/autoskill-release-result" --proof "$RUNNER_TEMP/autoskill-release-proof"
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add reports docs
-          if ! git diff --cached --quiet; then
-            git commit -m "docs: record $RELEASE_TAG platform release result"
-            git push origin main
-          fi
-      - name: Remove the draft after publication and evidence recording
-        if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if gh release view "$STAGING_TAG" --json isDraft > /dev/null 2>&1; then
-            test "$(gh release view "$STAGING_TAG" --json isDraft --jq .isDraft)" = true
-            gh release delete "$STAGING_TAG" --yes
+          set -euo pipefail
+          notes="$RUNNER_TEMP/release-notes.md"
+          cat > "$notes" <<EOF
+          ## autoSkill Blood 测试离线包 (${RELEASE_TAG})
+
+          开箱即用离线包，已内置全部运行时依赖（无需联网安装 Node / Playwright / 浏览器 / OCR）：
+          - **\`autoskill-blood\`**（Blood \`${BLOOD_VERSION}\` 原生 \`--release\` 单二进制）
+          - **\`marrow_run\`**（\`codepawl/marrow\` 纯 Blood CPU 验证码推理引擎）+ \`captcha-ctc.pt2\` 模型
+          - **Node.js \`v${NODE_VERSION}\`**
+          - **Chrome for Testing \`${CHROME_VERSION}\`**
+          - **\`node_modules/\`**（精简后仅 \`@playwright/cli\` + \`argparse\`，~20 MB）
+          - **\`frontend/\`** 纯 HTML/CSS/JS 前端界面
+          - **\`skills/autoskill/\`** 技能文档、脚本与启动器
+
+          ### 包说明
+          | 文件 | 适用平台 |
+          | --- | --- |
+          | \`autoSkill-Windows-x64-Offline.zip\` | Windows 10/11 x64 |
+          | \`autoSkill-Linux-x64-Offline.zip\` | Linux x86_64（含统信 UOS / 银河麒麟 x86_64） |
+          | \`autoSkill-Linux-arm64-Offline.zip\` | Linux ARM64（银河麒麟 Kylin / 统信 UOS ARM64） |
+          | \`SHA256SUMS.txt\` | SHA-256 校验文件 |
+
+          ### 快速验证
+          - **Linux / 麒麟 / 统信**：解压后执行 \`sh setup-linux.sh\`（自动修复权限并运行 \`doctor\` 自检）。
+          - **Windows**：解压后在 PowerShell 执行 \`.\\skills\\autoskill\\autoskill.ps1 doctor\`（或 CMD 下运行 \`skills\\autoskill\\autoskill.cmd doctor\`）。
+          - **本地 UI**：运行 \`autoskill ui 8787\` 打开前端面板。
+
+          > 注：本版本为测试预发布包（prerelease），不会覆盖稳定版 \`v3.4.22\`。
+          EOF
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/autoSkill-*.zip dist/SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$RELEASE_TAG" --notes-file "$notes" --prerelease="$IS_PRERELEASE" --repo "$GITHUB_REPOSITORY"
+          else
+            flag="--prerelease"
+            if [ "$IS_PRERELEASE" = "false" ]; then flag="--latest"; fi
+            gh release create "$RELEASE_TAG" dist/autoSkill-*.zip dist/SHA256SUMS.txt \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "autoSkill Blood Offline Test (${RELEASE_TAG})" \
+              --notes-file "$notes" \
+              "$flag"
           fi

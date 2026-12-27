@@ -12,6 +12,27 @@ priv fn replay_valid_steps(rec: RecordingSession) -> bool {
     true
 }
 
+priv fn extract_pw_error_line(raw: str) -> str {
+    let best = ""
+    for line in raw.lines() {
+        let t = line.trim()
+        if t == "" || t == "### Error" || t.starts_with("### ") { continue }
+        best = t.clone()
+        if t.starts_with("Error:") || t.contains("strict mode violation") || t.contains("Timeout") {
+            break
+        }
+    }
+    scrub_text(best, 180)
+}
+
+priv fn format_ui_failure(step_idx: u64, step: RecordedStep, code: str, raw_err: str) -> str {
+    let tgt = if step.by != "" && step.target != "" { "${step.by}=${step.target}" } else if step.target != "" { step.target.clone() } else { step.by.clone() }
+    let tgt_clean = scrub_text(tgt, 80)
+    let where_str = if tgt_clean != "" { "step ${step_idx + 1} (${step.action} $tgt_clean)" } else { "step ${step_idx + 1} (${step.action})" }
+    let detail = extract_pw_error_line(raw_err)
+    if detail != "" { "$code: $where_str: $detail" } else { "$code: $where_str" }
+}
+
 priv fn run_ui_replay(session: str, steps: Vec<RecordedStep>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let cfg = pw_write_config(session)
     let i: u64 = 0
@@ -20,26 +41,28 @@ priv fn run_ui_replay(session: str, steps: Vec<RecordedStep>) -> str needs { std
         let act = st.action
         let ok = false
         let err = ""
+        let out_msg = ""
+        let step_val = if act == "fill" || act == "select" { expand_env_placeholders(st.value) } else { st.value.clone() }
         if act == "goto" {
             let args: Vec<str> = if i == 0 { ["open"] } else { ["goto"] }
             if i == 0 {
                 if cfg is .Some(p) { args.push("--config=$p") }
             }
             args.push(st.value.clone())
-            let (r_ok, _, r_err) = pw_exec(session, args, true, 30_000_000_000)
-            ok = r_ok; err = r_err
+            let (r_ok, r_out, r_err) = pw_exec(session, args, true, 30_000_000_000)
+            ok = r_ok; out_msg = r_out; err = r_err
         } else if act == "reload" {
-            let (r_ok, _, r_err) = pw_exec(session, ["reload"], true, 30_000_000_000)
-            ok = r_ok; err = r_err
+            let (r_ok, r_out, r_err) = pw_exec(session, ["reload"], true, 30_000_000_000)
+            ok = r_ok; out_msg = r_out; err = r_err
         } else if act == "click" || act == "fill" || act == "select" {
             if pw_target_arg(st.by, st.target) is .Some(tgt) {
                 let args: Vec<str> = [act.clone(), tgt]
-                if act != "click" { args.push(st.value.clone()) }
-                let (r_ok, _, r_err) = pw_exec(session, args, true, 15_000_000_000)
-                ok = r_ok; err = r_err
+                if act != "click" { args.push(step_val.clone()) }
+                let (r_ok, r_out, r_err) = pw_exec(session, args, true, 15_000_000_000)
+                ok = r_ok; out_msg = r_out; err = r_err
             } else {
                 let loc = pw_locator_js(st.by, st.target)
-                let val = std.json.encode(st.value)
+                let val = std.json.encode(step_val)
                 let js = if act == "click" {
                     "() => { const el = $loc; if (!el) return 'not_found'; el.click(); return 'ok'; }"
                 } else if act == "fill" {
@@ -48,7 +71,7 @@ priv fn run_ui_replay(session: str, steps: Vec<RecordedStep>) -> str needs { std
                     "() => { const el = $loc; if (!el) return 'not_found'; el.value = $val; el.dispatchEvent(new Event('change',{bubbles:true})); return 'ok'; }"
                 }
                 let (r_ok, r_out, r_err) = pw_exec(session, ["eval", "--format=json", js], true, 15_000_000_000)
-                ok = r_ok && r_out == "\"ok\""; err = r_err
+                ok = r_ok && r_out == "\"ok\""; out_msg = r_out; err = r_err
             }
         } else if act == "assert_visible" {
             let loc = pw_locator_js(st.by, st.target)
@@ -56,23 +79,29 @@ priv fn run_ui_replay(session: str, steps: Vec<RecordedStep>) -> str needs { std
             let (r_ok, r_out, r_err) = pw_exec(session, ["eval", "--format=json", js], true, 15_000_000_000)
             if !r_ok || r_out != "\"autoskill:verified\"" {
                 pw_close(session, cfg)
-                return if r_err == "playwright_cli_timeout" { "replay_timeout" } else { "assert_visible_failed" }
+                let code = if r_err == "playwright_cli_timeout" { "replay_timeout" } else { "assert_visible_failed" }
+                let detail = if r_err.trim() != "" { r_err } else if r_out.contains("assert_visible_failed") { "element missing or hidden" } else { r_out }
+                return format_ui_failure(i, st, code, detail)
             }
             ok = true
         } else if act == "assert_text" {
             let loc = pw_locator_js(st.by, st.target)
             let expected = std.json.encode(st.value)
-            let js = "() => { const el = $loc; if (!el) return 'assert_text_failed'; const t = (el.innerText || el.textContent || ''); return t.includes($expected) ? 'autoskill:verified' : 'assert_text_failed'; }"
+            let js = "() => { const el = $loc; if (!el) return 'element_not_found'; const t = (el.innerText || el.textContent || ''); return t.includes($expected) ? 'autoskill:verified' : 'text_mismatch'; }"
             let (r_ok, r_out, r_err) = pw_exec(session, ["eval", "--format=json", js], true, 15_000_000_000)
             if !r_ok || r_out != "\"autoskill:verified\"" {
                 pw_close(session, cfg)
-                return if r_err == "playwright_cli_timeout" { "replay_timeout" } else { "assert_text_failed" }
+                let code = if r_err == "playwright_cli_timeout" { "replay_timeout" } else { "assert_text_failed" }
+                let detail = if r_err.trim() != "" { r_err } else if r_out.contains("element_not_found") { "element not found" } else if r_out.contains("text_mismatch") { "expected text not found" } else { r_out }
+                return format_ui_failure(i, st, code, detail)
             }
             ok = true
         }
         if !ok {
             pw_close(session, cfg)
-            return if err == "playwright_cli_spawn_failed" || err == "playwright_cli_timeout" { err } else { "step_${act}_failed" }
+            let code = if err == "playwright_cli_spawn_failed" || err == "playwright_cli_timeout" { err.clone() } else { "step_${act}_failed" }
+            let detail = if err.trim() != "" && err != "step_${act}_failed" { err } else { out_msg }
+            return format_ui_failure(i, st, code, detail)
         }
         i += 1
     }

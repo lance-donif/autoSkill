@@ -72,6 +72,10 @@ test "recording state machine is idempotent, emits playwright-cli script, and gu
     let bad = st.recordings[0].clone()
     bad.steps[0].value = "file:///etc/passwd"
     assert !replay_valid_steps(bad)
+    let diag = format_ui_failure(7, RecordedStep { action: "click", by: "css", target: "form button[type=submit]", value: "" }, "step_click_failed", "### Error\nError: strict mode violation: resolved to 13 elements\nBearer super_secret_token")
+    assert diag.contains("step_click_failed") && diag.contains("step 8") && diag.contains("strict mode violation") && !diag.contains("super_secret_token")
+    let diag_plain = format_ui_failure(5, RecordedStep { action: "assert_text", by: "css", target: "h1", value: "" }, "assert_text_failed", "element not found")
+    assert diag_plain.contains("assert_text_failed") && diag_plain.contains("step 6") && diag_plain.contains("element not found")
 }
 
 test "API replay rejects status-only oracles, passes strong checks, and archives failures to KB" {

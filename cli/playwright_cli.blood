@@ -4,17 +4,26 @@ priv fn pw_env() -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = []
     for key in ["PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
                 "LOCALAPPDATA", "APPDATA", "TMP", "TEMP", "TMPDIR", "LANG", "LC_ALL",
+                "DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
                 "PLAYWRIGHT_BROWSERS_PATH", "AUTOSKILL_BROWSER_PATH"] {
         if std.sys.Env.var_non_empty(key) is .Some(v) { env.push("$key=$v") }
     }
     env
 }
 
-priv fn pw_bin() -> str needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var_non_empty("AUTOSKILL_PW_BIN") is .Some(v) { return v }
-    let local = "node_modules/.bin/playwright-cli"
-    if std.sys.Fs.exists(local) ?? false { return local }
-    "playwright-cli"
+priv fn pw_command() -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("AUTOSKILL_PW_BIN") is .Some(v) {
+        return std.sys.command(v)
+    }
+    let js_entry = bundle_path("node_modules/@playwright/cli/playwright-cli.js")
+    if std.sys.Fs.exists(js_entry) ?? false {
+        let cmd = std.sys.command(node_bin())
+        cmd.args.push(js_entry)
+        return cmd
+    }
+    let local = bundle_path("node_modules/.bin/playwright-cli")
+    if std.sys.Fs.exists(local) ?? false { return std.sys.command(local) }
+    std.sys.command("playwright-cli")
 }
 
 priv fn pw_write_config(session: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
@@ -27,14 +36,17 @@ priv fn pw_write_config(session: str) -> Option<str> needs { std.sys.Env, std.sy
 }
 
 priv fn pw_exec(session: str, args: Vec<str>, raw: bool, timeout_ns: u64) -> (bool, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let cmd = std.sys.command(pw_bin())
+    let cmd = pw_command()
     if session != "" { cmd.args.push("-s=$session") }
     if raw { cmd.args.push("--raw") }
     for a in args { cmd.args.push(a.clone()) }
     cmd.env = .Some(pw_env())
     cmd.timeout_ns = timeout_ns
     let out = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { .. } => return (false, "", "playwright_cli_spawn_failed")
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut { return (false, "", "playwright_cli_timeout") }
+            return (false, "", "playwright_cli_spawn_failed")
+        }
     }
     if out.timed_out { return (false, out.stdout, "playwright_cli_timeout") }
     if out.status is .Code { code } && code == 0 {
@@ -66,18 +78,19 @@ priv fn run_pw_checked(session: str, pw_cmd: str, args: Vec<str>) -> (u8, bool, 
         has_cfg = true
     }
     for a in args { argv.push(a.clone()) }
-    let cmd = std.sys.command(pw_bin())
+    let cmd = pw_command()
     if session != "" && is_valid_id(session) { cmd.args.push("-s=$session") }
     for a in argv { cmd.args.push(a.clone()) }
     cmd.env = .Some(pw_env())
     cmd.timeout_ns = 30_000_000_000
     let out = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { .. } => {
+        std.sys.IoError { kind, .. } => {
             if has_cfg {
                 if cfg_path is .Some(p) {
                     let _removed = try { std.sys.Fs.remove(p)?; true } catch { std.sys.IoError { .. } => false }
                 }
             }
+            if kind is .TimedOut { return (124, true, "", "playwright_cli_timeout") }
             return (1, false, "", "playwright_cli_spawn_failed")
         }
     }

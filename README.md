@@ -1,94 +1,94 @@
 # autoSkill
 
-**让 AI 帮你完成开发后的端到端测试，并把跑通的用例沉淀下来——下次直接零 Token 复测。**
+**单一 Blood CLI（`bsqlite` + `http` + `@playwright/cli`）驱动的 Web / API 自动化测试、录制回放与知识库工具。**
 
-改完代码不想手动点页面，又担心一直让 AI 测太费 Token？`autoSkill` 用一套统一的命令行（CLI）把“AI 探路测试 → 交付正式报告 → 沉淀无模型自动化资产”串成闭环。
+无需常驻后端即可通过统一 CLI 完成建项目、控件盘点、录制用例、UI / API 回放与失败知识沉淀；需要图形界面时按需启动极薄 `serve`/`ui` 托管纯 HTML/CSS/JS 前端。
 
-- **在线交互预览**：[打开 GitHub Pages 预览](https://lance-donif.github.io/autoSkill/preview/dashboard.html)
-- **离线包下载**：[最新 Release](https://github.com/lance-donif/autoSkill/releases/latest)（开箱即用，内置 Node.js 24、Chrome for Testing、Playwright、ONNX 验证码与压测运行时，支持 Windows x64 / Linux x64 / Linux ARM64）
-
----
-
-## 核心三件事
-
-### 1. 让 AI 自动测（UI + 接口）
-把代码改动、需求文档或测试地址交给 AI，它会通过统一 CLI 自动设计并执行测试。
-- 支持站内搜索、元素候选回退、原始预期锁定，减少误判。
-- 支持多会话隔离（`--session`），多个需求并行测试互不干扰。
-
-### 2. 自动交出正式“成绩单”
-测完直接把结果输出到 `autoSkill交付/` 目录，不用手工整理：
-- **14 列 Excel 测试用例表**、**Markdown 测试简报** 与 **Bug 清单**。
-- 真实保留 `Pass` / `Fail` / `Blocked` / `NotRun` / `Flaky` / `Unverified` 各项计数，失败时自动打包错误现场。
-
-### 3. 跑通即沉淀，以后不用再调 AI
-- 经冷启回放验证通过的 UI 与接口用例，会自动入库复用，后续回归测试**零 AI Token 消耗**。
-- 支持多环境 / 多账号切换、接口压测、定时巡检，并通过项目知识库沉淀业务流与路由经验。
+- **在线静态预览**：[打开 GitHub Pages 预览](https://lance-donif.github.io/autoSkill/preview/dashboard.html)
 
 ---
 
-## 无模型回放（省 Token 核心能力）
+## 目录结构
 
-沉淀下来的用例可以脱离大模型独立运行，按需在回放设置中切换执行方式：
-- **灵活选择路径**：支持原用例、纯 UI、纯接口或混合路径。
-- **并发与串联**：独立流程可用环境账号池并发跑；有依赖关系的步骤按顺序自动传值。
-- **长任务与对话检查**：同一对话每轮只检查新回复，支持等待耗时长的任务完成。
-- **可选录制**：私有 Jev 仅用于可选的录制导航。
-
-> 详细用法见：[流程配置与验证示例](skills/autoskill/references/flow.md)
+- **`cli/`**：唯一 Blood 包 `autoskill_bin`，直连 `bsqlite`（`autoskill.db`）存储与知识库（`kb`），内置 Blood `http` 客户端做原生 API 回放，经 [`microsoft/playwright-cli`](https://github.com/microsoft/playwright-cli)（`@playwright/cli`）转发所有浏览器操作。
+- **`frontend/`**：纯 HTML/CSS/JS 仪表盘静态资源（零 TypeScript，由 `serve`/`ui` 托管并转发 `/api/*`）。
+- **`skills/autoskill/`**：面向 AI 的技能文档（`SKILL.md` 与 `references/`）、CLI 入口脚本（`autoskill` / `autoskill.cmd` / `autoskill.ps1`）与内置靶场示例（`examples/shop-demo` 等）。
 
 ---
 
-## 快速开始（离线包）
+## 环境要求与安装
 
-- **Windows**：解压即用。
-- **Linux / UOS**：运行 `sh setup-linux.sh`。
-
-### 1. 启动与自检
-
-```bat
-autoskill\autoskill.cmd dashboard        # 打开本地仪表盘 [http://127.0.0.1:8787](http://127.0.0.1:8787)
-autoskill\autoskill.cmd verify           # 校验随包文件清单
-autoskill\autoskill.cmd doctor --launch  # 实测启动随包浏览器
-```
-
-### 2. 交给 AI 开始测试
-
-在 AI 对话中把 `autoskill` 目录交给智能体（DSH 中先发 `/autoskill-use`），直接给出测试地址或需求即可。
-
-常用高层命令参考：
-
-```sh
-autoskill --session "需求测试" context <URL或项目名>
-autoskill --session "需求测试" plan write <项目> --file 用例.json --expected-cases 1
-autoskill --session "需求测试" qa start <项目> --plan TC-001
-autoskill --session "需求测试" qa find <关键词>
-autoskill --session "需求测试" qa act --click <目标>
-autoskill --session "需求测试" qa probe <原预期短语>
-autoskill --session "需求测试" qa verify --contains <原预期短语>
-autoskill --session "需求测试" qa finish --title "用例标题" --wait
-```
-
-> **数据与安全**：数据默认保存在程序目录外的 `%USERPROFILE%\autoSkill-data`（Linux/UOS 为 `$HOME/autoSkill-data`），后续升级只需直接替换程序目录；账号凭据绝不会写入报告与错误包。
-
----
-
-## 目录与文档
-
-- [skills/autoskill/SKILL.md](skills/autoskill/SKILL.md) — AI 技能主契约
-- [命令手册](skills/autoskill/references/commands.md) — 完整 CLI 命令与参数
-
----
-
-## 开发与检查
-
-本地开发需要 **Node.js 24+**，详细规范见 [AGENTS.md](AGENTS.md)：
+- **Blood** `0.0.23`（+ `clang` + `lld`）
+- **Node.js** `>=24` 与 **pnpm**（用于安装 `@playwright/cli` 浏览器子进程）
+- 本地 Chromium / Chrome（可通过 `AUTOSKILL_BROWSER_PATH` 指定可执行文件路径）
 
 ```sh
 pnpm install --frozen-lockfile --ignore-scripts
-pnpm --dir .github/landmines install --frozen-lockfile --ignore-scripts
-pnpm run lint:ts           # TypeScript 7.1.2 严格检查（禁止 any / 非可擦除语法 / 断链导入）
-pnpm run typecheck         # tsrs --noEmit
-pnpm run check -- --full   # 与 Linux CI 同一入口，含 Landmines 和 Tear
-pnpm test                  # 单独运行测试
+blood pkg fetch
+```
+
+---
+
+## 快速开始
+
+### 1. 环境自检
+
+```sh
+./skills/autoskill/autoskill doctor
+# 或显式通过 blood 运行：
+blood run autoskill_bin.main -- doctor
+```
+
+> 若 `blood` 不在 `PATH`，设置 `BLOOD_HOME=/tmp/blood-home`、`BLOOD_CC=clang` 并调用 `/tmp/blood-home/bin/blood`。数据库路径默认 `<tmp>/autoskill-blood-data/autoskill.db`，可通过 `AUTOSKILL_DATA_DIR` 覆盖。
+
+### 2. 常用命令
+
+```sh
+# 建项目 / 查看项目
+autoskill project add shop-demo "星选商城" http://127.0.0.1:8792
+autoskill project list
+
+# 页面控件盘点 & 浏览器直控（转发给 playwright-cli）
+autoskill inventory scan shop-demo home http://127.0.0.1:8792/
+autoskill pw open http://127.0.0.1:8792/
+autoskill pw snapshot
+autoskill pw close
+
+# 录制与回放 UI 用例（支持 fill/select 使用 ${ENV:NAME} 占位符运行时展开）
+autoskill record start r1 shop-demo c_home "首页冒烟"
+autoskill record step r1 goto http://127.0.0.1:8792/
+autoskill record step r1 assert_visible css body
+autoskill record stop r1
+autoskill replay shop-demo c_home run_ui_1
+
+# 新增与回放原生 API 用例（必须包含响应体断言）
+autoskill case add-api shop-demo api_health "健康检查" GET http://127.0.0.1:8792/api/status 200 ok
+autoskill replay shop-demo api_health run_api_1
+
+# 知识库检索（失败回放会自动脱敏归档到 failure 分类）
+autoskill kb search shop-demo failure
+
+# 按需启动本地仪表盘（默认 http://127.0.0.1:8787）
+autoskill serve 8787 0
+```
+
+> 凭据占位符 `${ENV:NAME}` 仅在回放执行时从环境变量展开（支持 API 请求头/体与 UI `fill`/`select`），不会明文写入知识库；`AUTOSKILL_PW_SESSION` 可用于隔离并发浏览器会话。
+
+---
+
+## 文档导航
+
+- [skills/autoskill/SKILL.md](skills/autoskill/SKILL.md) — AI 技能主契约
+- [命令手册](skills/autoskill/references/commands.md) — 完整 CLI 命令与参数
+- [AGENTS.md](AGENTS.md) — 架构边界、Blood 语法铁律与协作规范
+
+---
+
+## 检查与测试
+
+```sh
+blood check
+blood lint
+blood test
+blood test --engine vm --seeds 0:50 -k "pbt:"
 ```

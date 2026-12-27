@@ -4,16 +4,43 @@ param(
   [string[]]$PassArgs
 )
 
-if ($env:AUTOSKILL_BLOOD_BIN -and (Test-Path -PathType Leaf -LiteralPath $env:AUTOSKILL_BLOOD_BIN)) {
-  & $env:AUTOSKILL_BLOOD_BIN @PassArgs
-  exit $LASTEXITCODE
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$bundleRoot = [System.IO.Path]::GetFullPath((Join-Path $here '..\..'))
+$vendorDir = Join-Path $bundleRoot 'vendor\win-x64'
+
+if (Test-Path -PathType Container -LiteralPath $vendorDir) {
+  if (-not $env:AUTOSKILL_ROOT) { $env:AUTOSKILL_ROOT = $bundleRoot }
+  $uiDir = Join-Path $bundleRoot 'frontend'
+  if (-not $env:AUTOSKILL_UI_DIR -and (Test-Path -PathType Container -LiteralPath $uiDir)) {
+    $env:AUTOSKILL_UI_DIR = $uiDir
+  }
+  $nodeDir = Join-Path $vendorDir 'node'
+  $nodeExe = Join-Path $nodeDir 'node.exe'
+  if (Test-Path -PathType Leaf -LiteralPath $nodeExe) {
+    if (-not $env:AUTOSKILL_NODE_BIN) { $env:AUTOSKILL_NODE_BIN = $nodeExe }
+    $pwBinDir = Join-Path $bundleRoot 'node_modules\.bin'
+    $env:PATH = "$nodeDir;$pwBinDir;$env:PATH"
+  }
+  $chromeExe = Join-Path $vendorDir 'chrome\chrome-win64\chrome.exe'
+  if (-not $env:AUTOSKILL_BROWSER_PATH -and (Test-Path -PathType Leaf -LiteralPath $chromeExe)) {
+    $env:AUTOSKILL_BROWSER_PATH = $chromeExe
+  }
+  $marrowExe = Join-Path $bundleRoot 'marrow_run.exe'
+  if (-not $env:AUTOSKILL_MARROW_BIN -and (Test-Path -PathType Leaf -LiteralPath $marrowExe)) {
+    $env:AUTOSKILL_MARROW_BIN = $marrowExe
+  }
 }
 
-$here = Split-Path -Parent $MyInvocation.MyCommand.Path
-$localExe = Join-Path $here 'autoskill-blood.exe'
-if (Test-Path -PathType Leaf -LiteralPath $localExe) {
-  & $localExe @PassArgs
-  exit $LASTEXITCODE
+$candidates = @()
+if ($env:AUTOSKILL_BLOOD_BIN) { $candidates += $env:AUTOSKILL_BLOOD_BIN }
+$candidates += (Join-Path $bundleRoot 'autoskill-blood.exe')
+$candidates += (Join-Path $here 'autoskill-blood.exe')
+
+foreach ($bin in $candidates) {
+  if ($bin -and (Test-Path -PathType Leaf -LiteralPath $bin)) {
+    & $bin @PassArgs
+    exit $LASTEXITCODE
+  }
 }
 
 $cmd = Get-Command autoskill-blood.exe -CommandType Application -ErrorAction SilentlyContinue
@@ -22,5 +49,5 @@ if ($cmd) {
   exit $LASTEXITCODE
 }
 
-[Console]::Error.WriteLine('{"error":"autoskill-blood.exe not found. Set AUTOSKILL_BLOOD_BIN or build with Blood on Windows (--target windows-x64)."}')
+[Console]::Error.WriteLine('{"error":"autoskill-blood.exe not found. Run from the extracted offline bundle or set AUTOSKILL_BLOOD_BIN."}')
 exit 3

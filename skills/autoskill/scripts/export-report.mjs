@@ -1,0 +1,578 @@
+#!/usr/bin/env node
+// Pure Node.js stdlib QA deliverable exporter: produces human-readable 14-column Excel (.xlsx),
+// Markdown summary (测试简报.md), and Bug list (Bug清单.md) from autoskill.db.
+// Zero npm dependencies. Strips technical selectors (CSS/XPath/testid/@ref) from human-facing columns.
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { deflateRawSync } from 'node:zlib';
+
+const HEADERS = [
+  '用例编号',
+  '所属模块',
+  '功能点',
+  '测试类型',
+  '用例标题',
+  '优先级',
+  '前置条件',
+  '测试数据',
+  '操作步骤',
+  '预期结果',
+  '实际结果',
+  '执行状态',
+  '备注',
+  '关联缺陷',
+];
+
+const COL_WIDTHS = [16, 14, 18, 14, 34, 8, 28, 26, 48, 36, 36, 10, 26, 14];
+
+// ---------- Pure-stdlib CRC32 + ZIP (for valid OpenXML .xlsx) ----------
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function buildZip(entries) {
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const { name, data } of entries) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const raw = Buffer.isBuffer(data) ? data : Buffer.from(data, 'utf8');
+    const crc = crc32(raw);
+    const comp = deflateRawSync(raw);
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(0, 10);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(comp.length, 18);
+    local.writeUInt32LE(raw.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    nameBuf.copy(local, 30);
+    locals.push(local, comp);
+
+    const central = Buffer.alloc(46 + nameBuf.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(8, 10);
+    central.writeUInt32LE(0, 12);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(comp.length, 20);
+    central.writeUInt32LE(raw.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(offset, 42);
+    nameBuf.copy(central, 46);
+    centrals.push(central);
+    offset += local.length + comp.length;
+  }
+  const cdBuf = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+  return Buffer.concat([...locals, cdBuf, eocd]);
+}
+
+function xmlEsc(s) {
+  return String(s ?? '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function colLetter(idx) {
+  let s = '';
+  let n = idx + 1;
+  while (n > 0) {
+    const r = (n - 1) % 26;
+    s = String.fromCharCode(65 + r) + s;
+    n = Math.floor((n - 1) / 26);
+  }
+  return s;
+}
+
+function buildXlsx(sheetName, headers, rows) {
+  const safeSheet = xmlEsc(sheetName.slice(0, 31));
+  const lastCol = colLetter(headers.length - 1);
+  const lastRow = rows.length + 1;
+
+  const colsXml = COL_WIDTHS.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('');
+
+  const cellXml = (rIdx, cIdx, val, styleIdx) => {
+    const ref = `${colLetter(cIdx)}${rIdx}`;
+    return `<c r="${ref}" t="inlineStr" s="${styleIdx}"><is><t xml:space="preserve">${xmlEsc(val)}</t></is></c>`;
+  };
+
+  let sheetRows = `<row r="1" ht="26" customHeight="1">${headers.map((h, i) => cellXml(1, i, h, 1)).join('')}</row>`;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const rNum = i + 2;
+    const status = String(r[11] || '');
+    const statusStyle = status === '通过' ? 3 : status === '失败' ? 4 : status === '阻塞' ? 5 : 2;
+    const maxLines = Math.max(1, ...r.map((v) => String(v ?? '').split('\n').length));
+    const ht = Math.min(260, Math.max(20, maxLines * 14 + 6));
+    const cells = r.map((v, c) => cellXml(rNum, c, v, c === 11 ? statusStyle : 2)).join('');
+    sheetRows += `<row r="${rNum}" ht="${ht}" customHeight="1">${cells}</row>`;
+  }
+
+  const sheetXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>
+  <cols>${colsXml}</cols>
+  <sheetData>${sheetRows}</sheetData>
+  <autoFilter ref="A1:${lastCol}${lastRow}"/>
+</worksheet>`;
+
+  const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="5">
+    <font><sz val="10"/><name val="Microsoft YaHei"/></font>
+    <font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Microsoft YaHei"/></font>
+    <font><b/><sz val="10"/><color rgb="FF166534"/><name val="Microsoft YaHei"/></font>
+    <font><b/><sz val="10"/><color rgb="FF991B1B"/><name val="Microsoft YaHei"/></font>
+    <font><b/><sz val="10"/><color rgb="FF92400E"/><name val="Microsoft YaHei"/></font>
+  </fonts>
+  <fills count="6">
+    <fill><patternFill patternType="none"/></fill>
+    <fill><patternFill patternType="gray125"/></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF1E3A5F"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFDCFCE7"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFFEE2E2"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFFEF3C7"/></patternFill></fill>
+  </fills>
+  <borders count="2">
+    <border><left/><right/><top/><bottom/><diagonal/></border>
+    <border>
+      <left style="thin"><color rgb="FFD1D5DB"/></left>
+      <right style="thin"><color rgb="FFD1D5DB"/></right>
+      <top style="thin"><color rgb="FFD1D5DB"/></top>
+      <bottom style="thin"><color rgb="FFD1D5DB"/></bottom>
+      <diagonal/>
+    </border>
+  </borders>
+  <cellXfs count="6">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
+    <xf numFmtId="0" fontId="1" fillId="2" borderId="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="2" fillId="3" borderId="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="3" fillId="4" borderId="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="4" fillId="5" borderId="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
+  </cellXfs>
+</styleSheet>`;
+
+  const workbookXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="${safeSheet}" sheetId="1" r:id="rId1"/></sheets>
+</workbook>`;
+
+  const wbRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>`;
+
+  const rootRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`;
+
+  const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+</Types>`;
+
+  return buildZip([
+    { name: '[Content_Types].xml', data: contentTypesXml },
+    { name: '_rels/.rels', data: rootRelsXml },
+    { name: 'xl/workbook.xml', data: workbookXml },
+    { name: 'xl/_rels/workbook.xml.rels', data: wbRelsXml },
+    { name: 'xl/styles.xml', data: stylesXml },
+    { name: 'xl/worksheets/sheet1.xml', data: sheetXml },
+  ]);
+}
+
+// ---------- Human-readable prose sanitizer (ZERO xpath/css/testid/@ref/secrets) ----------
+const SECRET_PATTERNS = [
+  /\{\{SECRET:[^}]*\}\}/g,
+  /\$\{TOTP:[^}]*\}/g,
+  /Bearer\s+[A-Za-z0-9._\-]{6,}/gi,
+];
+
+function scrubSecrets(s) {
+  let out = String(s ?? '');
+  for (const re of SECRET_PATTERNS) out = out.replace(re, '[已脱敏]');
+  return out;
+}
+
+function stripTechnicalLocators(s) {
+  return scrubSecrets(s)
+    .split('\n')
+    .map((line) => line
+      .replace(/\b(?:css|xpath|testid|ref|role|label|placeholder|text)\s*=\s*[^\s）)；;:,，]+/gi, '')
+      .replace(/\/\/[\w*@\[\]='"\-().:\s/]+/g, (m) => (m.startsWith('//') && !m.startsWith('///') ? '' : m))
+      .replace(/\[data-testid=["']?[^\]"']+["']?\]/gi, '')
+      .replace(/@[ef]\d+[a-z]*\d*/g, '')
+      .replace(/[ \t]{2,}/g, ' ')
+      .trim())
+    .filter(Boolean)
+    .join('\n');
+}
+
+const KNOWN_LABELS = [
+  ['addr-detail', '详细地址'],
+  ['addr-name', '收件人'],
+  ['addr-phone', '手机号'],
+  ['addr-region', '省市区'],
+  ['back-to-products', '返回商品列表'],
+  ['reset-filter', '重置筛选'],
+  ['search-input', '搜索框'],
+  ['search-btn', '搜索按钮'],
+  ['category-select', '分类筛选'],
+  ['sort-select', '排序方式'],
+  ['product-grid', '商品列表'],
+  ['products-empty', '空结果提示'],
+  ['product-detail-page', '商品详情页'],
+  ['view-detail', '查看详情'],
+  ['detail-price', '商品价格'],
+  ['detail-name', '商品名称'],
+  ['detail-qty', '购买数量'],
+  ['captcha-refresh', '刷新验证码'],
+  ['captcha-img', '验证码图片'],
+  ['captcha-input', '验证码输入框'],
+  ['login-username', '用户名'],
+  ['login-password', '密码'],
+  ['login-submit', '登录按钮'],
+  ['login-error', '登录错误提示'],
+  ['login-page', '登录页'],
+  ['nav-cart', '购物车'],
+  ['nav-products', '商品列表'],
+  ['add-to-cart', '加入购物车'],
+  ['username', '用户名'],
+  ['email', '邮箱'],
+  ['password', '密码'],
+  ['captcha', '验证码'],
+  ['search', '搜索框'],
+  ['qty', '数量'],
+  ['quantity', '数量'],
+  ['coupon', '优惠券码'],
+  ['address', '收货地址'],
+  ['submit', '提交'],
+  ['login', '登录'],
+  ['logout', '退出登录'],
+  ['save', '保存'],
+  ['cancel', '取消'],
+  ['delete', '删除'],
+  ['confirm', '确认'],
+  ['checkout', '去结算'],
+  ['cart', '购物车'],
+];
+
+function humanizeTarget(by, target, controlMap) {
+  const raw = String(target ?? '').trim();
+  if (!raw) return '当前页面';
+  if (controlMap && controlMap.has(raw)) {
+    const lbl = controlMap.get(raw);
+    if (lbl) return `「${lbl}」`;
+  }
+  if (by === 'text' || by === 'label' || by === 'placeholder' || by === 'role') {
+    const clean = stripTechnicalLocators(raw).replace(/^button:/i, '').replace(/^link:/i, '').trim();
+    if (clean) return `「${clean}」`;
+  }
+  const token = raw
+    .replace(/^#/, '')
+    .replace(/.*data-testid=['"]?([^'"\]]+).*/i, '$1')
+    .replace(/.*name=['"]?([^'"\]]+).*/i, '$1')
+    .replace(/.*placeholder=['"]?([^'"\]]+).*/i, '$1')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/[.#>:=+~*(),/'"]/g, ' ')
+    .trim()
+    .toLowerCase();
+  for (const [k, zh] of KNOWN_LABELS) {
+    if (token.includes(k)) return `「${zh}」`;
+  }
+  const simple = token.split(/\s+/).filter((w) => /^[a-z0-9_-]{2,24}$/i.test(w)).slice(-1)[0];
+  if (simple) {
+    return `「${simple.replace(/[-_]+/g, ' ')}」`;
+  }
+  return '对应控件';
+}
+
+function humanizeStep(step, idx, controlMap) {
+  const act = String(step.action ?? '').toLowerCase();
+  const val = scrubSecrets(step.value ?? '');
+  const who = humanizeTarget(step.by, step.target, controlMap);
+  if (act === 'goto') {
+    try {
+      const u = new URL(val);
+      return `${idx + 1}. 打开页面 ${u.pathname === '/' ? '首页' : u.pathname}`;
+    } catch {
+      return `${idx + 1}. 打开目标页面`;
+    }
+  }
+  if (act === 'reload') return `${idx + 1}. 刷新当前页面`;
+  if (act === 'click') return `${idx + 1}. 点击${who}`;
+  if (act === 'fill') {
+    const displayVal = /\$\{ENV:[^}]+\}/.test(val) ? '对应测试凭据（由环境变量注入）' : `“${val}”`;
+    return `${idx + 1}. 在${who}输入 ${displayVal}`;
+  }
+  if (act === 'select') return `${idx + 1}. 在${who}选择“${val}”`;
+  if (act === 'assert_visible') return `${idx + 1}. 确认${who}正常显示`;
+  if (act === 'assert_text') return `${idx + 1}. 校验${who}包含文字“${val}”`;
+  return `${idx + 1}. 执行操作 ${act}`;
+}
+
+function humanizeExpected(rec) {
+  if (!rec || !Array.isArray(rec.steps)) return '页面与业务状态符合预期';
+  const asserts = rec.steps.filter((s) => s.action === 'assert_visible' || s.action === 'assert_text');
+  if (!asserts.length) return '页面加载正常，无报错';
+  return asserts.slice(-3).map((s) => {
+    if (s.action === 'assert_text') return `页面显示“${scrubSecrets(s.value)}”`;
+    return '目标区域正常可见';
+  }).join('；');
+}
+
+function humanizeReason(reason) {
+  if (!reason) return '执行结果与预期一致';
+  // Remove raw selectors/xpath/css= from failure reasons shown to QA teammates
+  const clean = String(reason)
+    .replace(/\([^)]*(?:css|xpath|testid|#|\[)[^)]*\)/gi, '')
+    .replace(/step\s+(\d+)/i, '第 $1 步')
+    .replace('assert_text_failed', '文字校验未通过')
+    .replace('assert_visible_failed', '元素未正常显示')
+    .replace('step_click_failed', '点击操作失败')
+    .replace('step_fill_failed', '输入操作失败')
+    .replace('api_status_mismatch', '接口状态码不符')
+    .replace('api_body_missing_expected', '接口响应缺少预期内容')
+    .replace('api_json_assertion_failed', '接口字段值校验不符')
+    .replace('playwright_cli_timeout', '操作超时')
+    .replace('replay_timeout', '校验超时');
+  return stripTechnicalLocators(clean);
+}
+
+function inferTestType(c) {
+  const t = `${c.title || ''} ${c.id || ''}`.toLowerCase();
+  if (/边界|boundary|空|0|负|超|max|min|limit|stock|quota|exceed/.test(t)) return '边界值';
+  if (/等价|invalid|错误|非法|unauth|401|404|422|wrong|bad/.test(t)) return '等价类/负例';
+  if (/正交|组合|pairwise|combo|规格|优惠券/.test(t)) return '正交组合';
+  if (c.kind === 'api') return '接口校验';
+  return '端到端主流程';
+}
+
+function statusZh(st) {
+  if (st === 'passed') return '通过';
+  if (st === 'failed') return '失败';
+  if (st === 'blocked') return '阻塞';
+  return '未执行';
+}
+
+// ---------- Main ----------
+const [, , dataDir, projectId, outDirArg, metaPath] = process.argv;
+if (!dataDir || !projectId) {
+  console.log(JSON.stringify({ ok: false, error: 'usage: export-report.mjs <data_dir> <project_id> [out_dir] [meta.json]' }));
+  process.exit(2);
+}
+
+const outDir = outDirArg || join(dataDir, 'reports', projectId);
+mkdirSync(outDir, { recursive: true });
+
+const dbPath = join(dataDir, 'autoskill.db');
+const db = new DatabaseSync(dbPath, { readOnly: true });
+let state;
+try {
+  const row = db.prepare('SELECT value FROM autoskill_kv LIMIT 1').get();
+  if (!row) throw new Error('empty_database');
+  state = JSON.parse(String(row.value));
+} finally {
+  db.close();
+}
+
+const project = (state.projects || []).find((p) => p.id === projectId);
+if (!project) {
+  console.log(JSON.stringify({ ok: false, error: 'project_not_found', project_id: projectId }));
+  process.exit(3);
+}
+
+const meta = metaPath ? JSON.parse(readFileSync(metaPath, 'utf8')) : {};
+const caseMetaMap = new Map();
+for (const m of (meta.cases || [])) caseMetaMap.set(m.id, m);
+
+// Build friendly control label lookup from inventory
+const controlMap = new Map();
+for (const inv of (state.inventory || [])) {
+  if (inv.project_id !== projectId) continue;
+  for (const ctrl of (inv.snapshot?.controls || [])) {
+    const lbl = stripTechnicalLocators(ctrl.label || '');
+    if (lbl && ctrl.selector) controlMap.set(ctrl.selector, lbl);
+    if (lbl && ctrl.field) controlMap.set(`[name="${ctrl.field}"]`, lbl);
+  }
+}
+
+const cases = (state.cases || []).filter((c) => c.project_id === projectId);
+const recordings = (state.recordings || []).filter((r) => r.project_id === projectId);
+const runs = (state.runs || []).filter((r) => r.project_id === projectId);
+const kbItems = (state.knowledge || []).filter((k) => k.project_id === projectId);
+
+const latestRec = (cid) => {
+  for (let i = recordings.length - 1; i >= 0; i--) {
+    if (recordings[i].case_id === cid && recordings[i].status === 'finalized') return recordings[i];
+  }
+  return null;
+};
+const latestRun = (cid) => {
+  for (let i = runs.length - 1; i >= 0; i--) {
+    if (runs[i].case_id === cid) return runs[i];
+  }
+  return null;
+};
+
+const xlsxRows = [];
+const bugs = [];
+let passCount = 0;
+let failCount = 0;
+let unrunCount = 0;
+let totalUiSteps = 0;
+
+cases.forEach((c, idx) => {
+  const rec = latestRec(c.id);
+  const run = latestRun(c.id);
+  const cm = caseMetaMap.get(c.id) || {};
+  const st = run ? statusZh(run.status) : '未执行';
+  if (st === '通过') passCount++;
+  else if (st === '失败') failCount++;
+  else unrunCount++;
+
+  if (rec) totalUiSteps += rec.steps.length;
+
+  let stepsText = cm.steps || '';
+  let expectedText = cm.expected || '';
+  let testData = cm.test_data || '';
+  if (!stepsText) {
+    if (c.kind === 'api' && c.api) {
+      const apiPath = (() => {
+        try { return new URL(c.api.url).pathname + new URL(c.api.url).search; } catch { return c.api.path || c.api.url; }
+      })();
+      stepsText = `1. 发送 ${c.api.method} 请求至 ${apiPath}\n2. 检查响应状态码及业务字段`;
+      const checks = [`状态码为 ${c.api.expect_status}`];
+      if ((c.api.expect_contains || []).length) checks.push(`响应包含「${c.api.expect_contains.join('、')}」`);
+      if (c.api.expect_json_key) checks.push(`字段「${c.api.expect_json_key}」等于「${c.api.expect_json_value}」`);
+      expectedText = expectedText || checks.join('；');
+      testData = testData || (c.api.body ? scrubSecrets(c.api.body).slice(0, 120) : '无请求体');
+    } else if (rec) {
+      stepsText = rec.steps.map((s, si) => humanizeStep(s, si, controlMap)).join('\n');
+      expectedText = expectedText || humanizeExpected(rec);
+    } else {
+      stepsText = '按用例描述执行对应业务操作';
+      expectedText = expectedText || '功能与数据符合预期';
+    }
+  }
+
+  let bugId = cm.bug_id || '';
+  if (st === '失败' && !bugId) {
+    bugId = `BUG-${String(bugs.length + 1).padStart(3, '0')}`;
+  }
+  const actualText = cm.actual || (run ? humanizeReason(run.reason) : '尚未执行');
+  if (st === '失败') {
+    bugs.push({
+      id: bugId,
+      caseId: cm.display_id || `TC-${String(idx + 1).padStart(3, '0')}`,
+      title: cm.bug_title || stripTechnicalLocators(c.title),
+      severity: cm.severity || (c.kind === 'api' ? '高' : '高'),
+      module: cm.module || (c.kind === 'api' ? '核心接口' : '核心流程'),
+      steps: stripTechnicalLocators(stepsText),
+      expected: stripTechnicalLocators(expectedText),
+      actual: actualText,
+    });
+  }
+
+  xlsxRows.push([
+    cm.display_id || `TC-${String(idx + 1).padStart(3, '0')}`,
+    cm.module || (c.kind === 'api' ? '核心接口' : '前台与后台流程'),
+    cm.feature || stripTechnicalLocators(c.title).slice(0, 18),
+    cm.test_type || inferTestType(c),
+    stripTechnicalLocators(cm.title || c.title),
+    cm.priority || (st === '失败' ? 'P0' : 'P1'),
+    cm.precondition || `目标系统已可访问（${project.base_url}）`,
+    stripTechnicalLocators(testData || '见操作步骤'),
+    stripTechnicalLocators(stepsText),
+    stripTechnicalLocators(expectedText),
+    stripTechnicalLocators(actualText),
+    st,
+    stripTechnicalLocators(cm.note || (rec ? `共 ${rec.steps.length} 步自动校验` : '')),
+    bugId,
+  ]);
+});
+
+const xlsxPath = join(outDir, '测试用例.xlsx');
+const summaryPath = join(outDir, '测试简报.md');
+const bugPath = join(outDir, 'Bug清单.md');
+
+writeFileSync(xlsxPath, buildXlsx('测试用例', HEADERS, xlsxRows));
+
+const summaryMd = `# ${project.name} 测试简报
+
+- **目标地址**：${project.base_url}
+- **用例总数**：${cases.length}（通过 **${passCount}** / 失败 **${failCount}** / 未执行 **${unrunCount}**）
+- **UI 自动化总步数**：${totalUiSteps} 步
+- **发现缺陷数**：${bugs.length}
+- **知识库沉淀条数**：${kbItems.length}
+- **生成时间**：${new Date().toISOString()}
+
+## 用例覆盖概览
+
+| 编号 | 模块 | 测试类型 | 标题 | 状态 | 关联缺陷 |
+| --- | --- | --- | --- | --- | --- |
+${xlsxRows.map((r) => `| ${r[0]} | ${r[1]} | ${r[3]} | ${r[4]} | ${r[11]} | ${r[13] || '-'} |`).join('\n')}
+`;
+writeFileSync(summaryPath, summaryMd, 'utf8');
+
+const bugMd = bugs.length === 0
+  ? `# ${project.name} Bug 清单\n\n本次执行未发现失败缺陷。\n`
+  : `# ${project.name} Bug 清单\n\n共发现 **${bugs.length}** 个问题：\n\n` + bugs.map((b) =>
+    `## ${b.id}：${b.title}\n\n- **严重级别**：${b.severity}\n- **所属模块**：${b.module}\n- **关联用例**：${b.caseId}\n- **复现步骤**：\n${b.steps.split('\n').map((l) => `  ${l}`).join('\n')}\n- **预期结果**：${b.expected}\n- **实际结果**：${b.actual}\n`
+  ).join('\n---\n\n');
+writeFileSync(bugPath, bugMd, 'utf8');
+
+console.log(JSON.stringify({
+  ok: true,
+  project_id: projectId,
+  cases: cases.length,
+  passed: passCount,
+  failed: failCount,
+  unrun: unrunCount,
+  total_ui_steps: totalUiSteps,
+  bugs: bugs.length,
+  files: { xlsx: xlsxPath, summary: summaryPath, bugs: bugPath },
+}));
