@@ -2575,6 +2575,117 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         let total_f = next.folders.len()
         return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"moved\":$moved,\"revision\":$total_f,\"backend\":\"blood\"}"), state: next, dirty: true }
     }
+
+    let dg_pid = extract_project_subpath(req.path, "/design/generate")
+    if (dg_pid != "" && req.method == "POST") {
+        if (!autoskill_core.is_valid_session_id(dg_pid)) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}"), state: clone_state(state), dirty: false }
+        }
+        if (!has_project_id(state.projects.clone(), dg_pid)) {
+            return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"project_not_found\"}"), state: clone_state(state), dirty: false }
+        }
+        let next = clone_state(state)
+        let proj_case_count: u64 = 0
+        let ci: u64 = 0
+        while (ci < next.cases.len()) {
+            if (next.cases[ci].project_id == dg_pid) { proj_case_count += 1 }
+            ci += 1
+        }
+        let existing_count = proj_case_count
+        let sc_json = "["
+        let generated: u64 = 0
+        let skipped_dup: u64 = 0
+        let cats: Vec<str> = ["smoke", "boundary", "negative", "permission"]
+        let ki: u64 = 0
+        while (ki < cats.len()) {
+            let cat = cats[ki].clone()
+            let cid = "${dg_pid}_dg_${cat}"
+            let exists = false
+            let cj: u64 = 0
+            while (cj < next.cases.len()) {
+                if (next.cases[cj].id == cid) { exists = true }
+                cj += 1
+            }
+            if (exists) {
+                skipped_dup += 1
+            } else {
+                let title = "auto-design: $cat"
+                let sc_kind = if (cat == "smoke") { "ui" } else { "api" }
+                next.cases.push(CaseItem {
+                    id: cid.clone(),
+                    project_id: dg_pid.clone(),
+                    title: title.clone(),
+                    kind: sc_kind.clone(),
+                    oracle_status: 200,
+                    json_checks: 1,
+                    side_effects: 0,
+                    folder_id: "",
+                })
+                if (generated > 0) { sc_json.push(",") }
+                let ecid = json_escape(cid)
+                let etitle = json_escape(title)
+                let ekind = json_escape(sc_kind)
+                let ecat = json_escape(cat)
+                sc_json.push("{\"id\":\"$ecid\",\"title\":\"$etitle\",\"kind\":\"$ekind\",\"category\":\"$ecat\"}")
+                generated += 1
+            }
+            ki += 1
+        }
+        sc_json.push("]")
+        let epid = json_escape(dg_pid)
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"project_id\":\"$epid\",\"existing_cases\":$existing_count,\"generated\":$generated,\"skipped_duplicates\":$skipped_dup,\"scenarios\":$sc_json,\"backend\":\"blood\"}"), state: next, dirty: generated > 0 }
+    }
+    let rg_pid = extract_project_subpath(req.path, "/regression/prepare")
+    if (rg_pid != "" && req.method == "POST") {
+        if (!autoskill_core.is_valid_session_id(rg_pid)) {
+            return RouteResult { response: http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}"), state: clone_state(state), dirty: false }
+        }
+        if (!has_project_id(state.projects.clone(), rg_pid)) {
+            return RouteResult { response: http_json_response(404, "Not Found", "{\"error\":\"project_not_found\"}"), state: clone_state(state), dirty: false }
+        }
+        let q_json = "["
+        let q_count: u64 = 0
+        // Order: readonly/no-side-effect cases first, then side-effect cases
+        let pass_idx: u64 = 0
+        while (pass_idx < 2) {
+            let ci: u64 = 0
+            while (ci < state.cases.len()) {
+                let c = state.cases[ci].clone()
+                if (c.project_id == rg_pid) {
+                    let is_se = c.side_effects > 0
+                    if ((pass_idx == 0 && !is_se) || (pass_idx == 1 && is_se)) {
+                        if (q_count > 0) { q_json.push(",") }
+                        let ecid = json_escape(c.id)
+                        let etitle = json_escape(c.title)
+                        let ekind = json_escape(c.kind)
+                        let strat = if (is_se) { "isolated_side_effect" } else { "readonly_fast" }
+                        q_json.push("{\"case_id\":\"$ecid\",\"title\":\"$etitle\",\"kind\":\"$ekind\",\"execution_strategy\":\"$strat\"}")
+                        q_count += 1
+                    }
+                }
+                ci += 1
+            }
+            pass_idx += 1
+        }
+        q_json.push("]")
+        let hints_json = "["
+        let h_count: u64 = 0
+        let ki: u64 = 0
+        while (ki < state.knowledge.len()) {
+            let k = state.knowledge[ki].clone()
+            if (h_count < 16) {
+                if (h_count > 0) { hints_json.push(",") }
+                let eid = json_escape(k.id)
+                let ec = json_escape(k.content)
+                hints_json.push("{\"id\":\"$eid\",\"content\":\"$ec\"}")
+                h_count += 1
+            }
+            ki += 1
+        }
+        hints_json.push("]")
+        let epid = json_escape(rg_pid)
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"project_id\":\"$epid\",\"total_cases\":$q_count,\"queue\":$q_json,\"regression_hints\":$hints_json,\"backend\":\"blood\"}"), state: clone_state(state), dirty: false }
+    }
     let fl_pid = extract_project_subpath(req.path, "/folders")
     if (fl_pid != "") {
         if (!autoskill_core.is_valid_session_id(fl_pid)) {
@@ -2963,7 +3074,7 @@ pub fn route_request_with_context(req: HttpRequest, state: PersistedState, requi
         let rc = state.runs.len()
         let dc = state.deliveries.len()
         let kc = state.knowledge.len()
-        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":67,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
+        return RouteResult { response: http_json_response(200, "OK", "{\"ok\":true,\"backend\":\"blood\",\"persistence\":\"bsqlite_native\",\"runner\":\"playwright_cli\",\"routes\":69,\"projects\":$pc,\"cases\":$cc,\"runs\":$rc,\"deliveries\":$dc,\"knowledge\":$kc}"), state: clone_state(state), dirty: false }
     }
     let esc_path = json_escape(req.path)
     RouteResult {
@@ -3593,4 +3704,18 @@ test "R53 implements project folders CRUD, move-cases, and CSV export" {
     assert ex.response.starts_with("HTTP/1.1 200 OK") && ex.response.contains("c_fl1,Checkout,ui,fld_orders")
     let d1 = route_request_with_state(parse_http_request("DELETE /api/projects/p_fl/folders/fld_orders HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), mv.state, "")
     assert d1.response.starts_with("HTTP/1.1 200 OK") && d1.response.contains("\"deleted\":\"fld_orders\"")
+}
+
+test "R59 implements design/generate and regression/prepare routes" {
+    let st = empty_state()
+    let p1 = route_request_with_state(parse_http_request("POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"p_dg\",\"name\":\"Shop\",\"base_url\":\"http://127.0.0.1:8792\"}"), st, "")
+    let k1 = route_request_with_state(parse_http_request("POST /api/knowledge/upsert HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\nwait for toast"), p1.state, "")
+    let g1 = route_request_with_state(parse_http_request("POST /api/projects/p_dg/design/generate HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{}"), k1.state, "")
+    assert g1.response.starts_with("HTTP/1.1 200 OK") && g1.response.contains("\"generated\":4") && g1.response.contains("\"skipped_duplicates\":0")
+    let g2 = route_request_with_state(parse_http_request("POST /api/projects/p_dg/design/generate HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{}"), g1.state, "")
+    assert g2.response.starts_with("HTTP/1.1 200 OK") && g2.response.contains("\"generated\":0") && g2.response.contains("\"skipped_duplicates\":4")
+    let r1 = route_request_with_state(parse_http_request("POST /api/projects/p_dg/regression/prepare HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{}"), g2.state, "")
+    assert r1.response.starts_with("HTTP/1.1 200 OK") && r1.response.contains("\"total_cases\":4") && r1.response.contains("readonly_fast") && r1.response.contains("wait for toast")
+    let nf = route_request_with_state(parse_http_request("POST /api/projects/missing_p/regression/prepare HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{}"), g2.state, "")
+    assert nf.response.starts_with("HTTP/1.1 404 Not Found")
 }
