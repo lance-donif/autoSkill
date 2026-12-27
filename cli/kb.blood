@@ -1,0 +1,92 @@
+namespace autoskill_bin
+
+priv fn kb_list(state: PersistedState, project_id: str) -> Vec<KnowledgeItem> {
+    let out: Vec<KnowledgeItem> = []
+    for item in state.knowledge {
+        if project_id == "" || item.project_id == project_id { out.push(item.clone()) }
+    }
+    out
+}
+
+priv fn kb_upsert(mut state: PersistedState, item: KnowledgeItem) -> KnowledgeItem {
+    let clean_title = scrub_text(item.title, 200)
+    let clean_content = scrub_text(item.content, 2000)
+    let clean_cat = if item.category.trim() == "" { "general" } else { scrub_text(item.category, 64) }
+    let key = item.id.trim().clone()
+    if key == "" {
+        let next_num = state.knowledge.len() + 1
+        key = "kb_$next_num"
+        while state.knowledge.any({ k => k.id == key }) {
+            next_num += 1
+            key = "kb_$next_num"
+        }
+    }
+    let entry = KnowledgeItem {
+        id: key.clone(), project_id: item.project_id.trim().clone(),
+        category: clean_cat, title: clean_title, content: clean_content
+    }
+    if state.knowledge.find_index({ k => k.id == key }) is .Some(idx) {
+        state.knowledge[idx] = entry.clone()
+    } else {
+        state.knowledge.push(entry.clone())
+    }
+    entry
+}
+
+priv fn kb_search(state: PersistedState, project_id: str, query: str) -> Vec<KnowledgeItem> {
+    let q = std.text.ascii_lower_str(query.trim())
+    let out: Vec<KnowledgeItem> = []
+    for item in state.knowledge {
+        if project_id != "" && item.project_id != project_id { continue }
+        if q == ""
+            || std.text.ascii_lower_str(item.title).contains(q)
+            || std.text.ascii_lower_str(item.category).contains(q)
+            || std.text.ascii_lower_str(item.content).contains(q) {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+priv fn kb_delete(mut state: PersistedState, id: str) -> bool {
+    let .Some(idx) = state.knowledge.find_index({ k => k.id == id }) else { return false }
+    let _ = state.knowledge.remove(idx) ?? return false
+    true
+}
+
+priv fn kb_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 || args[1] == "help" {
+        let _ = write_json_line("usage: autoskill-blood kb list [project] | upsert <project> <category> <title> <content> | search <project> <query> | delete <id> | scrub <text>")
+        return if args.len() < 2 { 2 } else { 0 }
+    }
+    let op = args[1]
+    if op == "scrub" && args.len() >= 3 {
+        return write_json_line(scrub_text(args[2], 2000))
+    }
+    let state = load_state(data_dir)
+    if op == "list" {
+        let pid = if args.len() >= 3 { args[2] } else { "" }
+        let items = kb_list(state, pid)
+        return write_json_line("{\"items\":${std.json.encode(items)},\"total\":${items.len()}}")
+    }
+    if op == "upsert" && args.len() == 6 {
+        let saved = kb_upsert(mut state, KnowledgeItem {
+            id: "", project_id: args[2].clone(), category: args[3].clone(),
+            title: args[4].clone(), content: args[5].clone()
+        })
+        if !save_state(data_dir, mut state) { let _ = write_json_line("{\"error\":\"db_write_failed\"}"); return 3 }
+        return write_json_line(std.json.encode(saved))
+    }
+    if op == "search" && args.len() == 4 {
+        let pid = if args[2] == "*" { "" } else { args[2] }
+        let items = kb_search(state, pid, args[3])
+        return write_json_line("{\"items\":${std.json.encode(items)},\"total\":${items.len()}}")
+    }
+    if op == "delete" && args.len() == 3 {
+        if !kb_delete(mut state, args[2]) { let _ = write_json_line("{\"error\":\"kb_not_found\"}"); return 1 }
+        if !save_state(data_dir, mut state) { let _ = write_json_line("{\"error\":\"db_write_failed\"}"); return 3 }
+        return write_json_line("{\"ok\":true,\"deleted\":${std.json.encode(args[2])}}")
+    }
+    let _ = write_json_line("{\"error\":\"invalid_kb_command\"}")
+    2
+}

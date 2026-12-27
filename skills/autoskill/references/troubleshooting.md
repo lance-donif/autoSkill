@@ -1,17 +1,11 @@
 # 排障
 
-## 启动、多环境与诊断
-
-- `selection_required` 查 `context`/`binding.select`；`idempotency_conflict` 查原回执。跨环境用 `--environment` 勿改 `--url`。
-- `DESIGN_NOT_FROZEN / DESIGN_GATE_FAILED` 查 `coverage.gaps`；修正设计时可调 `design.append`（传 `replace:true` 或 `remove_case_ids` / `remove_scenario_ids`）后重审 `design.review(freeze:true)`；已有盘点或 `full_coverage` 时勿用 `scope.set` 替代冻结；`MISSING_DESIGN_BINDING` 用冻结号启动提交。
-- `UNKNOWN_DESIGN_CASE / DESIGN_VERSION_MISMATCH / DESIGN_HASH_MISMATCH` 重跑变更项。
-- `browser_session_lost` 查[桥接](commands.md)（PowerShell 单引号）。5xx、空白 iframe 或下载调 `browser diag --recent 20`；`needs_login`/401 查登录前置与环境账号，403 核权限。
-- `target_ambiguous` 缩范围；`target_occluded`（固定列 `occluded:true` 或浮层）关弹窗或滚入/点固定列；进激活页可见 iframe 重取快照。
-
-## 提交与收尾
-
-- `verdict.result`：`redo` 重断言或 `["restart"]`；`needs_fix` 待修，`bug` 留预期。
-- `reused_login` 沿用前置；`deferred_verify`/`pending` 待验，`blocked` 查前置；核 `published_ids`。
-- `report.build` 先验暂存，无暂存才续跑或重试环境受阻项，未发布禁 `update`。
-- `unsaved_steps` 断言提交或 restart；`no_business_cases` 补测。
-- `coverage_incomplete / COMPLETION_GATE_BLOCKED / EXECUTED_CASES_MISSING_ASSERTIONS` 补独立断言与冷启证据后重建。
+- `doctor` 非零退出码：`3` 未找到浏览器（设置 `AUTOSKILL_BROWSER_PATH`）；`4` 数据库目录不可写（检查 `AUTOSKILL_DATA_DIR`）；`5` 未找到 `playwright-cli`（确认已安装依赖或设置 `AUTOSKILL_PW_BIN`）。
+- `duplicate_run_id`：每次 `replay` 必须使用全新的 `run_id`，防止覆盖历史结论。
+- `api_oracle_status_only`（退出码 `2` / HTTP `422`）：`kind: "api"` 用例必须包含 `expect_contains` 或 `expect_json_key` 等响应体断言，不允许仅校验状态码。
+- `no_finalized_recording`：UI 用例需先执行 `record stop|finish <id>` 封板后才能 `replay`。
+- `replay_requires_valid_steps_initial_http_navigation_and_final_assertion`：首步必须是 HTTP/HTTPS `goto`，末步必须是 `assert_visible` 或 `assert_text`。
+- `denied_playwright_command` / `denied_playwright_flag`：`pw` / `run-pw` 拦截了危险子命令、禁用参数（如 `--insecure`/`--proxy`/`--config`）或 shell 元字符。
+- `assert_visible_failed` / `assert_text_failed`：真实页面断言未通过，错误信息已脱敏（不含页面原文）；可查看 `kb search <project> failure` 或使用 `pw snapshot` 检查最新元素定位。
+- `serve` 返回 `403`：仅允许 `127.0.0.1` / `localhost` / `[::1]` 的 Host/Origin；静态路径禁止 `..` 与编码穿越。
+- `serve` 返回 `401`：已设置 `AUTOSKILL_HOST_TOKEN`，写请求需携带 `Authorization: Bearer <token>`。

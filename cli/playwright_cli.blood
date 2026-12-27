@@ -1,0 +1,102 @@
+namespace autoskill_bin
+
+priv fn pw_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for key in ["PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
+                "LOCALAPPDATA", "APPDATA", "TMP", "TEMP", "TMPDIR", "LANG", "LC_ALL",
+                "PLAYWRIGHT_BROWSERS_PATH", "AUTOSKILL_BROWSER_PATH"] {
+        if std.sys.Env.var_non_empty(key) is .Some(v) { env.push("$key=$v") }
+    }
+    env
+}
+
+priv fn pw_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("AUTOSKILL_PW_BIN") is .Some(v) { return v }
+    let local = "node_modules/.bin/playwright-cli"
+    if std.sys.Fs.exists(local) ?? false { return local }
+    "playwright-cli"
+}
+
+priv fn pw_write_config(session: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(exe) = std.sys.Env.var_non_empty("AUTOSKILL_BROWSER_PATH") else { return .None }
+    let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? std.sys.Env.var_non_empty("TEMP") ?? std.sys.Env.var_non_empty("TMP") ?? "/tmp"
+    let cfg_path = std.path.join(tmp, "autoskill-pw-$session.json")
+    let json = "{\"browser\":{\"launchOptions\":{\"executablePath\":${std.json.encode(exe)},\"headless\":true}}}"
+    std.sys.Fs.write_atomic(cfg_path, json) ?? return .None
+    .Some(cfg_path)
+}
+
+priv fn pw_exec(session: str, args: Vec<str>, raw: bool, timeout_ns: u64) -> (bool, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command(pw_bin())
+    if session != "" { cmd.args.push("-s=$session") }
+    if raw { cmd.args.push("--raw") }
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.env = .Some(pw_env())
+    cmd.timeout_ns = timeout_ns
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return (false, "", "playwright_cli_spawn_failed")
+    }
+    if out.timed_out { return (false, out.stdout, "playwright_cli_timeout") }
+    if out.status is .Code { code } && code == 0 {
+        return (true, out.stdout.trim(), out.stderr)
+    }
+    (false, out.stdout, out.stderr)
+}
+
+priv fn pw_close(session: str, cfg_path: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let _ = pw_exec(session, ["close"], true, 15_000_000_000)
+    if cfg_path is .Some(p) {
+        if std.sys.Fs.exists(p) ?? false {
+            let _removed = try { std.sys.Fs.remove(p)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+}
+
+priv fn run_pw_checked(session: str, pw_cmd: str, args: Vec<str>) -> (u8, bool, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !validate_pw_command(pw_cmd, "") { return (126, false, "", "denied_playwright_command") }
+    for a in args {
+        if !validate_pw_command(pw_cmd, a) { return (126, false, "", "denied_playwright_flag") }
+    }
+    let argv: Vec<str> = [pw_cmd.clone()]
+    for a in args { argv.push(a.clone()) }
+    let cmd = std.sys.command(pw_bin())
+    if session != "" && is_valid_id(session) { cmd.args.push("-s=$session") }
+    for a in argv { cmd.args.push(a.clone()) }
+    cmd.env = .Some(pw_env())
+    cmd.timeout_ns = 30_000_000_000
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return (1, false, "", "playwright_cli_spawn_failed")
+    }
+    let code: u8 = match out.status {
+        .Code { code } => code
+        .Signal { number } => 128 + number
+        .Unknown => 1
+    }
+    let clean_out = scrub_text(out.stdout, 4096)
+    let clean_err = scrub_text(out.stderr, 2048)
+    (code, out.timed_out, clean_out, clean_err)
+}
+
+priv fn pw_target_arg(by: str, target: str) -> Option<str> {
+    let b = std.text.ascii_lower_str(by.trim())
+    if b == "ref" || b == "css" { return .Some(target.clone()) }
+    if b == "testid" { return .Some("[data-testid=${std.json.encode(target)}]") }
+    if b == "placeholder" { return .Some("[placeholder=${std.json.encode(target)}]") }
+    if b == "xpath" { return .Some(if target.starts_with("xpath=") { target.clone() } else { "xpath=$target" }) }
+    if b == "text" { return .Some(if target.starts_with("text=") { target.clone() } else { "text=$target" }) }
+    if b == "role" { return .Some(if target.starts_with("role=") { target.clone() } else { "role=$target" }) }
+    .None
+}
+
+priv fn pw_locator_js(by: str, target: str) -> str {
+    let b = std.text.ascii_lower_str(by.trim())
+    let t = std.json.encode(target)
+    if b == "css" { return "document.querySelector($t)" }
+    if b == "testid" { return "document.querySelector('[data-testid=' + JSON.stringify($t) + ']')" }
+    if b == "xpath" { return "document.evaluate($t, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue" }
+    if b == "label" { return "Array.from(document.querySelectorAll('label')).filter(l => (l.textContent||'').trim().includes($t)).map(l => l.control || document.getElementById(l.htmlFor)).find(Boolean)" }
+    if b == "placeholder" { return "document.querySelector('[placeholder=' + JSON.stringify($t) + ']')" }
+    if b == "text" { return "Array.from(document.querySelectorAll('a,button,label,h1,h2,h3,h4,p,span,div,li,td,th')).find(e => (e.innerText||e.textContent||'').includes($t))" }
+    if b == "role" { return "document.querySelector('[role=' + JSON.stringify($t) + ']') || document.querySelector($t)" }
+    "null"
+}

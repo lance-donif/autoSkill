@@ -1,20 +1,23 @@
-# Blood 单 CLI 与服务端接口速查
+# Blood 单 CLI 命令速查
 
-## 1. CLI 子命令（`/tmp/autoskill-blood`）
+统一入口：`skills/autoskill/autoskill`、`AUTOSKILL_BLOOD_BIN`，或在仓库根执行 `blood run autoskill_bin.main -- <cmd>`。默认数据库：`${AUTOSKILL_DATA_DIR:-<tmp>/autoskill-blood-data}/autoskill.db`。
 
-- `version`：输出版本、单 CLI 与 Blood 后端模式
-- `serve [port] [max_reqs] [data_dir]`：启动本地回环服务（默认 `8787`、`0`=持续运行、`/tmp/autoskill-blood-data`）
-- `run-pw <subcommand> [args...]`：经 Blood 安全壳校验后执行浏览器动作
-- `emit-mjs <url> <out_path>`：生成独立 `.mjs` 回放脚本
-- `emit-e2e-py <url> <out_path>`：生成带刷新持久化校验的 Python 回放脚本
-- `doctor` / `validate` / `scrub` / `lock-key` / `xlsx-cell` / `evidence` / `grade` / `gate` / `preserve-reason` / `ipc-encode` / `dom-classify` / `gateway-check` / `secret-check` / `sec-audit`
+- `version` / `help`：输出版本、能力摘要与命令列表
+- `doctor [data_dir]`：检查浏览器可执行文件、数据库目录可写性、`playwright-cli` 可用性
+- `project list` / `project add <id> <name> <base_url>` / `project delete <id>`
+- `case list [project]` / `case show <project> <case_id>` / `case add-api <project> <case_id> <title> <method> <url> <expect_status> <expect_contains> [body_json]` / `case delete <project> <case_id>`
+- `record start <id> <project> <case> <title> [browser_session]` / `record step ...` / `record undo <id>` / `record cancel <id>` / `record stop|finish <id>` / `record status [project]` / `record help`
+- `replay <project> <case> <run_id>`：自动按用例类型分派（UI 录制 → `playwright-cli`；`kind: "api"` → Blood `http` 客户端）
+- `inventory list <project>` / `inventory scan <project> <page_id> <url>`
+- `kb list [project]` / `kb upsert <project> <category> <title> <content>` / `kb search <project> <query>` / `kb delete <id>` / `kb scrub <text>`
+- `pw | run-pw <subcommand> [args...]`：经安全校验后转发给 `@playwright/cli`
+- `context <project_id> [data_dir]`：输出当前激活环境与账号上下文（不跨环境泄露账号）
+- `serve | ui [port] [max_reqs] [data_dir]`：启动极薄回环服务托管 `frontend/`（默认 `127.0.0.1:8787`），转发 `/api/*` 并实时读写 `autoskill.db`
 
-## 2. 主要 HTTP 路由（48 条，监听 `127.0.0.1`）
+## `serve` / `ui` 核心 HTTP 接口
 
-- **状态与诊断**：`GET /api/status`、`GET /api/summary`、`GET /api/dashboard`、`GET /api/state-revision`、`GET /api/diagnostics`、`GET /api/events`（SSE 快照）
-- **项目 / 用例 / 执行**：`GET|POST|DELETE /api/projects`、`GET|POST|DELETE /api/cases`（支持 `?project_id=`）、`GET|POST|DELETE /api/runs`（支持 `?project_id=`）、`POST /api/runs/start`、`POST /api/runs/finish`、`POST /api/runs/cancel`、`GET /api/results`
-- **录制壳**：`GET /api/recordings`、`POST /api/recordings/start`、`POST /api/recordings/step`、`POST /api/recordings/finish`
-- **浏览器安全壳**：`POST /api/browser/run-pw`
-- **投递 / 知识库 / 导入导出**：`GET|POST /api/host/deliveries`、`POST /api/host/deliveries/ack`、`POST /api/host/deliveries/resolve`、`GET|DELETE /api/knowledge`、`POST /api/knowledge/upsert`、`GET /api/data/export`、`GET /api/data/status`、`POST /api/data/import`、`POST /api/data/clear`
-- **规则校验工具**：`POST /api/secrets/validate`
-- **Dashboard 静态资源与兼容页签**：`GET /`、`/index.html`、`/css/*`、`/js/*`、`/vendor/*`、`/api/settings`、`/api/system/patch-status`、`/api/tasks`、`/api/secrets`、`/api/platform-accounts`、`/api/project-materials`、`/api/sync`、`/api/sync/conflicts`
+- **状态与事件**：`GET /api/status`、`/api/dashboard`、`/api/state-revision`、`/api/events`、`/api/diagnostics`、`/api/system/patch-status`
+- **项目/环境/覆盖率/报告**：`GET|POST|DELETE /api/projects`、`GET /api/projects/:id`、`GET|PUT /api/projects/:id/active-context`、`PUT /api/projects/:id/environments`、`GET /api/projects/:id/coverage/matrix`、`/coverage/gaps`、`/execution-tree`、`/report`（`?part=markdown|bugs`）
+- **用例/录制/执行**：`GET|POST|DELETE /api/cases`、`GET /api/projects/:id/cases/:cid/script`、`GET /api/recordings`、`POST /api/recordings/{start,step,undo,cancel,finish}`、`GET|POST|DELETE /api/runs`（`POST /api/runs` 支持 `items`/`execute:true` 触发真实回放）、`POST /api/runs/{start,finish,cancel}`、`GET /api/results`
+- **知识库/盘点/浏览器**：`GET|DELETE /api/knowledge`、`POST /api/knowledge/upsert`、`GET /api/projects/:id/knowledge`、`/knowledge-search`、`GET|PUT /api/projects/:id/inventory`、`POST /api/browser/run-pw`
+- **设置/密钥元数据/任务/数据**：`GET|PUT /api/settings`、`GET|POST /api/secrets`、`GET|DELETE /api/secrets/:name`、`GET|POST /api/tasks`、`GET /api/data/{status,export}`、`POST /api/data/{import,clear}`

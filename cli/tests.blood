@@ -1,0 +1,233 @@
+namespace autoskill_bin
+
+test "security primitives enforce id, path, loopback, bearer, scrub, and pw command rules" {
+    assert is_valid_id("shop-demo_1.0")
+    assert !is_valid_id("") && !is_valid_id(".") && !is_valid_id("..") && !is_valid_id("a/b") && !is_valid_id("a&b")
+    assert is_valid_var_name("API_TOKEN_1") && !is_valid_var_name("1BAD") && !is_valid_var_name("A-B")
+    assert is_inside("/tmp/ui", "/tmp/ui/index.html")
+    assert !is_inside("/tmp/ui", "/tmp/ui2/index.html")
+    assert !is_inside("/tmp/ui", "/tmp/ui/../secret")
+    assert is_http_url("http://127.0.0.1:8787/api/status") && !is_http_url("file:///etc/passwd")
+    assert url_origin_path("http://127.0.0.1:8787/path?a=1#h") == "http://127.0.0.1:8787/path"
+    assert validate_request_boundary("127.0.0.1:8787", "http://127.0.0.1:8787")
+    assert !validate_request_boundary("evil.example", "")
+    assert !validate_request_boundary("127.0.0.1:8787", "https://evil.example")
+    let tok = "0123456789abcdef0123456789abcdef"
+    assert verify_host_bearer(tok, "Bearer $tok")
+    assert !verify_host_bearer(tok, "Bearer wrong-token-0123456789")
+    assert !verify_host_bearer("short", "Bearer short")
+    let scrubbed = scrub_text(r"tok={{SECRET:PW}} env=${ENV:KEY} Bearer abc.def <!-- --> <script>x</script>", 400)
+    assert !scrubbed.contains("SECRET:PW") && !scrubbed.contains("abc.def") && !scrubbed.contains("-->") && !scrubbed.contains("<script")
+    assert validate_pw_command("open", "http://127.0.0.1:8787")
+    assert !validate_pw_command("install", "")
+    assert !validate_pw_command("click", "--insecure")
+    assert !validate_pw_command("click", "a;rm -rf /")
+}
+
+test "bsqlite persistence round-trip increments revision and preserves data" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("autoskill-db-test")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let st = empty_state()
+        assert upsert_project(mut st, ProjectItem { id: "demo", name: "Demo", base_url: "http://127.0.0.1:8787" })
+        let _ = kb_upsert(mut st, KnowledgeItem { id: "", project_id: "demo", category: "auth", title: "Login rule", content: "Use {{SECRET:PASS}}" })
+        assert save_state(root, mut st)
+        let loaded = load_state(root)
+        assert loaded.revision == 1
+        assert loaded.projects.len() == 1 && loaded.projects[0].id == "demo"
+        assert loaded.knowledge.len() == 1 && !loaded.knowledge[0].content.contains("SECRET:PASS")
+        assert kb_search(loaded, "demo", "login").len() == 1
+        assert kb_search(loaded, "other", "login").len() == 0
+        let kid = loaded.knowledge[0].id.clone()
+        assert kb_delete(mut loaded, kid)
+        assert loaded.knowledge.len() == 0
+    }
+}
+
+test "recording state machine is idempotent, emits playwright-cli script, and guards replay" {
+    let st = empty_state()
+    let (c1, _, d1) = rec_start(mut st, StartRecBody { id: "r1", project_id: "demo", case_id: "c1", title: "First" })
+    assert c1 == 200 && d1
+    let (c2, _, _) = rec_step(mut st, "r1", RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1:8787/" })
+    assert c2 == 200
+    let (c3, _, _) = rec_step(mut st, "r1", RecordedStep { action: "assert_text", by: "testid", target: "ok", value: "ready" })
+    assert c3 == 200
+    let (c4, b4, d4) = rec_finish(mut st, "r1")
+    assert c4 == 200 && d4 && b4.contains("playwright-cli") && st.cases.len() == 1
+    let (c5, b5, d5) = rec_finish(mut st, "r1")
+    assert c5 == 200 && !d5 && b5 == b4
+    let (cu, _, _) = rec_undo(mut st, "r1")
+    assert cu == 409
+    assert replay_valid_steps(st.recordings[0])
+    assert pw_target_arg("testid", "submit") is .Some(_)
+    assert pw_target_arg("label", "Name") is .None
+    let bad = st.recordings[0].clone()
+    bad.steps[0].value = "file:///etc/passwd"
+    assert !replay_valid_steps(bad)
+}
+
+test "API replay rejects status-only oracles, passes strong checks, and archives failures to KB" {
+    let weak = CaseItem { id: "weak", project_id: "demo", title: "Weak", kind: "api", oracle_status: 200 }
+    assert !validate_api_case_oracle(weak)
+    let strong = CaseItem {
+        id: "api_ok", project_id: "demo", title: "Status", kind: "api",
+        api: .Some(ApiSpec {
+            method: "GET", url: "http://127.0.0.1:9999/api/status",
+            expect_status: 200, expect_contains: ["bsqlite"], expect_json_key: "ok", expect_json_value: "true"
+        })
+    }
+    assert validate_api_case_oracle(strong)
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("autoskill-api-replay")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let st = empty_state()
+        assert upsert_project(mut st, ProjectItem { id: "demo", name: "Demo", base_url: "http://127.0.0.1:9999" })
+        let (ok_c, _) = upsert_case(mut st, strong)
+        assert ok_c
+        let bad_api = CaseItem {
+            id: "api_fail", project_id: "demo", title: "Missing needle", kind: "api",
+            api: .Some(ApiSpec {
+                method: "GET", url: "http://127.0.0.1:9999/api/status",
+                expect_status: 200, expect_contains: ["definitely-missing"]
+            })
+        }
+        let (ok_b, _) = upsert_case(mut st, bad_api)
+        assert ok_b
+        assert save_state(root, mut st)
+        let reply = http.StubReply.Ok {
+            status: 200u16,
+            body: std.bytes.of_str("{\"ok\":true,\"store\":\"bsqlite\"}")
+        }
+        let cfg = http.ClientStubConfig.empty().with_route(http.StubRoute.any(http.StubMatch.Any, reply))
+        provide { http.Client.Stub(move cfg) } {
+            let (code_p, body_p) = execute_case_replay(root, ReplayTarget { project_id: "demo", case_id: "api_ok", run_id: "run_p" })
+            assert code_p == 0 && body_p.contains("\"status\":\"passed\"")
+            let (code_dup, _) = execute_case_replay(root, ReplayTarget { project_id: "demo", case_id: "api_ok", run_id: "run_p" })
+            assert code_dup == 2
+            let (code_f, body_f) = execute_case_replay(root, ReplayTarget { project_id: "demo", case_id: "api_fail", run_id: "run_f" })
+            assert code_f == 1 && body_f.contains("\"status\":\"failed\"")
+        }
+        let after = load_state(root)
+        assert after.runs.len() == 2
+        assert after.knowledge.len() == 1 && after.knowledge[0].category == "failure"
+    }
+}
+
+test "serve router enforces loopback, bearer auth, static traversal guard, and CRUD" {
+    let st = empty_state()
+    let bad_host = route_request(parse_http_request("GET /api/status HTTP/1.1\r\nHost: evil.test\r\n\r\n"), st, "")
+    assert bad_host.response.starts_with("HTTP/1.1 403")
+    let unauth = route_request(parse_http_request("POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"p\",\"name\":\"P\",\"base_url\":\"http://localhost\"}"), st, "0123456789abcdef0123456789abcdef")
+    assert unauth.response.starts_with("HTTP/1.1 401")
+    assert resolve_ui_asset_path("frontend", "/../package.json") == ""
+    assert resolve_ui_asset_path("frontend", "/") == "frontend/index.html"
+    let r1 = route_request(parse_http_request("POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"p1\",\"name\":\"Demo\",\"base_url\":\"http://127.0.0.1:8787\"}"), st, "")
+    assert r1.dirty && r1.response.starts_with("HTTP/1.1 200")
+    let r_bad = route_request(parse_http_request("POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{"), r1.state, "")
+    assert !r_bad.dirty && r_bad.response.starts_with("HTTP/1.1 400")
+    let r_kb = route_request(parse_http_request("POST /api/knowledge/upsert HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"project_id\":\"p1\",\"category\":\"tip\",\"title\":\"T\",\"content\":\"Bearer secret123\"}"), r1.state, "")
+    assert r_kb.dirty && !r_kb.response.contains("secret123")
+    let r_api_weak = route_request(parse_http_request("POST /api/cases HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"c1\",\"project_id\":\"p1\",\"title\":\"Weak\",\"kind\":\"api\",\"oracle_status\":200}"), r_kb.state, "")
+    assert !r_api_weak.dirty && r_api_weak.response.starts_with("HTTP/1.1 422")
+}
+
+test "pbt: scrub_text is idempotent and strips secret tokens" (seed: u64, mut t: std.Tape) {
+    let prefix = ["ok ", "msg=", "hdr "][t.pick(3)]
+    let secret = ["{{SECRET:A}}", r"${ENV:KEY}", r"${TOTP:SEED}", "Bearer tok_12345"][t.pick(4)]
+    let suffix = [" end", " --> <script>", " \t\n"][t.pick(3)]
+    let raw = "$prefix$secret$suffix"
+    let once = scrub_text(raw, 256)
+    let twice = scrub_text(once, 256)
+    assert once == twice
+    assert !once.contains("tok_12345") && !once.contains("-->") && !once.contains("<script")
+}
+
+test "pbt: pass_rate_bps stays within 0..=10000 and is monotonic" (seed: u64, mut t: std.Tape) {
+    let p = t.pick(500)
+    let f = t.pick(500)
+    match pass_rate_bps(p, f) {
+        .None => assert p == 0 && f == 0
+        .Some(v) => {
+            assert v <= 10000
+            if pass_rate_bps(p + 1, f) is .Some(v2) {
+                assert v2 >= v
+            }
+        }
+    }
+}
+
+test "pbt: recording state machine preserves steps and case identity across retries" (seed: u64, mut t: std.Tape) {
+    let st = empty_state()
+    let phase = "none"
+    let count: u64 = 0
+    for _i in 0..16 {
+        let op = ["start", "step", "step", "undo", "cancel", "finish"][t.pick(6)]
+        if op == "start" {
+            let (c, _, d) = rec_start(mut st, StartRecBody { id: "r", project_id: "p", case_id: "c", title: "T" })
+            if phase == "none" { assert c == 200 && d; phase = "recording" } else { assert c == 409 && !d }
+        } else if op == "step" {
+            let (c, _, d) = rec_step(mut st, "r", RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1/" })
+            if phase == "none" { assert c == 404 && !d }
+            else if phase == "recording" { assert c == 200 && d; count += 1 }
+            else { assert c == 409 && !d }
+        } else if op == "undo" {
+            let (c, _, d) = rec_undo(mut st, "r")
+            if phase == "none" { assert c == 404 && !d }
+            else if phase == "recording" {
+                assert c == 200 && d == (count > 0)
+                if count > 0 { count -= 1 }
+            } else { assert c == 409 && !d }
+        } else if op == "cancel" {
+            let (c, _, d) = rec_cancel(mut st, "r")
+            if phase == "none" { assert c == 404 && !d }
+            else if phase == "recording" { assert c == 200 && d; phase = "cancelled" }
+            else if phase == "cancelled" { assert c == 200 && !d }
+            else { assert c == 409 && !d }
+        } else {
+            let (c, _, d) = rec_finish(mut st, "r")
+            if phase == "none" { assert c == 404 && !d }
+            else if phase == "recording" { assert c == 200 && d; phase = "finalized" }
+            else if phase == "finalized" { assert c == 200 && !d }
+            else { assert c == 409 && !d }
+        }
+    }
+    assert st.recordings.len() == (if phase == "none" { 0 } else { 1 })
+    assert st.cases.len() == (if phase == "finalized" { 1 } else { 0 })
+    if st.recordings.len() == 1 {
+        assert st.recordings[0].status == phase && st.recordings[0].steps.len() == count
+    }
+}
+
+test "pbt: http parse, host boundary, and PersistedState json round-trip" (seed: u64, mut t: std.Tape) {
+    let host = ["127.0.0.1:8787", "localhost", "[::1]:9", "evil.example"][t.pick(4)]
+    let ok = validate_request_boundary(host, "")
+    assert ok == (host != "evil.example")
+    let st = empty_state()
+    let n = t.pick(3)
+    for i in 0..n {
+        let _ = upsert_project(mut st, ProjectItem { id: "p$i", name: "P$i", base_url: "http://127.0.0.1:8787" })
+    }
+    let decoded = std.json.decode<PersistedState>(std.json.encode(st))?
+    assert decoded.projects.len() == st.projects.len()
+}
+
+test "pbt: context never leaks accounts across environments" (seed: u64, mut t: std.Tape) {
+    let p = ProjectItem {
+        id: "p", name: "P", base_url: "http://a.test",
+        accounts: [AccountItem { id: "acc_a" }, AccountItem { id: "acc_b" }],
+        environments: [
+            EnvItem { id: "e1", name: "E1", base_url: "http://a.test", is_default: true, login_required: true, account_ids: ["acc_a"], default_account_id: "acc_a" },
+            EnvItem { id: "e2", name: "E2", base_url: "http://b.test", login_required: true, account_ids: ["acc_b"], default_account_id: "acc_b" },
+            EnvItem { id: "e3", name: "E3", base_url: "http://c.test", login_required: false }
+        ]
+    }
+    let pick = t.pick(3)
+    let target_env = ["e1", "e2", "e3"][pick]
+    assert activate_project_context(mut p, target_env, "")
+    if target_env == "e1" { assert p.active_account_id == "acc_a" }
+    else if target_env == "e2" { assert p.active_account_id == "acc_b" }
+    else { assert p.active_account_id == "" }
+    assert !activate_project_context(mut p, "e1", "acc_b")
+}

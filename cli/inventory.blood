@@ -1,0 +1,118 @@
+namespace autoskill_bin
+
+priv fn inventory_control_id(page_id: str, c: InvControlInput) -> str {
+    let parts: Vec<str> = [page_id.clone(), std.json.encode(c.frame_path), std.json.encode(c.shadow_path), c.selector.clone()]
+    let digest = sha256_hex_str(std.json.encode(parts))
+    "ctrl_${digest[0..24]}"
+}
+
+priv fn get_project_inventory_json(state: PersistedState, pid: str) -> (u64, str) {
+    if !is_valid_id(pid) { return (400, "{\"error\":\"invalid_project_id\"}") }
+    if !has_project_id(state.projects, pid) { return (404, "{\"error\":\"project_not_found\"}") }
+    let pages: Vec<InventoryPage> = []
+    let controls: Vec<InvControlInput> = []
+    for item in state.inventory {
+        if item.project_id != pid { continue }
+        pages.push(item.snapshot.page.clone())
+        for c in item.snapshot.controls { controls.push(c.clone()) }
+    }
+    (200, "{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"pages\":${std.json.encode(pages)},\"controls\":${std.json.encode(controls)},\"total_pages\":${pages.len()},\"total_controls\":${controls.len()}}")
+}
+
+priv fn put_inventory_snapshot(mut state: PersistedState, pid: str, data: InventorySnapshot) -> (u64, str, bool) {
+    if !is_valid_id(pid) { return (400, "{\"error\":\"invalid_project_id\"}", false) }
+    if !has_project_id(state.projects, pid) { return (404, "{\"error\":\"project_not_found\"}", false) }
+    let page_id = data.page.page_id.clone()
+    let url = data.page.url
+    if !is_valid_id(page_id) || !is_http_url(url) || url.contains("?") || url.contains("#") || url_origin_path(url) == "" {
+        return (400, "{\"error\":\"invalid_inventory_page\"}", false)
+    }
+    let controls: Vec<InvControlInput> = []
+    let seen_ids: Vec<str> = []
+    let merged: u64 = 0
+    for c in data.controls {
+        if c.selector.trim_view() == "" || (c.page_id != "" && c.page_id != page_id) {
+            return (400, "{\"error\":\"invalid_inventory_control\"}", false)
+        }
+        let item = c.clone()
+        item.page_id = page_id.clone()
+        if item.control_id == "" { item.control_id = inventory_control_id(page_id, item) }
+        if !is_valid_id(item.control_id) { return (400, "{\"error\":\"invalid_control_id\"}", false) }
+        if seen_ids.find_index({ id => id == item.control_id }) is .Some(pos) {
+            controls[pos] = item
+            merged += 1
+        } else {
+            seen_ids.push(item.control_id.clone())
+            controls.push(item)
+        }
+    }
+    let count = controls.len()
+    let snapshot = InventorySnapshot { page: data.page.clone(), controls: controls }
+    let changed = true
+    if state.inventory.find_index({ item => item.project_id == pid && item.snapshot.page.page_id == page_id }) is .Some(idx) {
+        changed = std.json.encode(state.inventory[idx].snapshot) != std.json.encode(snapshot)
+        state.inventory[idx].snapshot = snapshot
+    } else {
+        state.inventory.push(InventoryEntry { project_id: pid.clone(), snapshot: snapshot })
+    }
+    (200, "{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"page_id\":${std.json.encode(page_id)},\"total_controls\":$count,\"merged\":$merged,\"changed\":$changed}", changed)
+}
+
+priv fn inventory_eval_js(page_id: str) -> str {
+    let pid = std.json.encode(page_id)
+    "() => { const page_id = $pid; const clean = t => String(t||'').trim().replace(/\\s+/g,' ').slice(0,256); function sel(el) { const p = []; for (let n = el; n; n = n.parentElement) { if (n.id && n.getRootNode().querySelectorAll('#'+CSS.escape(n.id)).length === 1) { p.unshift('#'+CSS.escape(n.id)); break; } let k = 1; for (let s = n.previousElementSibling; s; s = s.previousElementSibling) if (s.localName === n.localName) k++; p.unshift(CSS.escape(n.localName)+':nth-of-type('+k+')'); } return p.join(' > '); } const controls = []; function collect(root, sp) { for (const el of root.querySelectorAll('*')) { if (el.shadowRoot) collect(el.shadowRoot, [...sp, sel(el)]); if (!el.matches('a[href],button,input,select,textarea,summary,[contenteditable=true],[role=button],[role=link],[role=textbox],[role=combobox],[role=checkbox],[role=radio],[role=slider],[role=tab],[role=switch]')) continue; const tag = el.localName; if (tag === 'input' && el.type === 'hidden') continue; const input_type = tag === 'input' ? el.type : ''; const role = el.getAttribute('role') || ''; const label = clean(el.getAttribute('aria-label') || el.labels?.[0]?.innerText || el.getAttribute('placeholder') || (el.matches('button,a,summary') && el.innerText) || el.name || el.id); controls.push({tag, role, input_type, control_kind: role || input_type || tag, label, field: el.name || '', selector: sel(el), frame_path: [], shadow_path: sp, source: 'browser', constraints_json: ''}); } } collect(document, []); const dest = new URL(location.href); return {page: {page_id, url: dest.origin + dest.pathname, title: document.title}, controls}; }"
+}
+
+priv fn inventory_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args.len() < 3 || !is_valid_id(args[2]) {
+        let _ = write_json_line("usage: autoskill-blood inventory list <project> | inventory scan <project> <page_id> <url>")
+        return 2
+    }
+    let state = load_state(data_dir)
+    if args[1] == "list" && args.len() == 3 {
+        let (code, body) = get_project_inventory_json(state, args[2])
+        let _ = write_json_line(body)
+        return if code == 200 { 0 } else { 1 }
+    }
+    if args[1] != "scan" || args.len() != 5 || !is_valid_id(args[3]) || !is_http_url(args[4]) {
+        let _ = write_json_line("{\"error\":\"invalid_inventory_arguments\"}")
+        return 2
+    }
+    if !has_project_id(state.projects, args[2]) {
+        let _ = write_json_line("{\"error\":\"project_not_found\"}")
+        return 1
+    }
+    let session = "inv-${args[2]}-${args[3]}"
+    let cfg = pw_write_config(session)
+    let open_args: Vec<str> = ["open"]
+    if cfg is .Some(p) { open_args.push("--config=$p") }
+    open_args.push(args[4].clone())
+    let (opened, _, open_err) = pw_exec(session, open_args, true, 30_000_000_000)
+    if !opened {
+        pw_close(session, cfg)
+        let _ = write_json_line("{\"error\":${std.json.encode(if open_err != "" { "inventory_open_failed" } else { "inventory_navigation_failed" })}}")
+        return 1
+    }
+    let (ok, output, eval_err) = pw_exec(session, ["eval", "--format=json", inventory_eval_js(args[3])], true, 15_000_000_000)
+    pw_close(session, cfg)
+    if !ok {
+        let _ = write_json_line("{\"error\":${std.json.encode(if eval_err != "" { "inventory_eval_failed" } else { "inventory_failed" })}}")
+        return 1
+    }
+    let data = std.json.decode<InventorySnapshot>(output) ?? {
+        let _ = write_json_line("{\"error\":\"invalid_inventory_output\"}")
+        return 1
+    }
+    if data.page.page_id != args[3] {
+        let _ = write_json_line("{\"error\":\"wrong_inventory_page\"}")
+        return 1
+    }
+    let latest = load_state(data_dir)
+    let (status, body, dirty) = put_inventory_snapshot(mut latest, args[2], data)
+    if dirty && !save_state(data_dir, mut latest) {
+        let _ = write_json_line("{\"error\":\"db_write_failed\"}")
+        return 3
+    }
+    let _ = write_json_line(body)
+    if status == 200 { 0 } else { 1 }
+}

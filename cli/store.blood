@@ -1,0 +1,461 @@
+namespace autoskill_bin
+
+@derive(std.Json)
+priv struct AccountItem {
+    id: str
+    label: str = ""
+    username: str = ""
+}
+
+@derive(std.Json)
+priv struct EnvItem {
+    id: str
+    name: str
+    base_url: str
+    is_default: bool = false
+    login_required: bool = false
+    account_ids: Vec<str> = []
+    default_account_id: str = ""
+}
+
+@derive(std.Json)
+priv struct ProjectItem {
+    id: str
+    name: str
+    base_url: str
+    environments: Vec<EnvItem> = []
+    active_environment_id: str = ""
+    active_account_id: str = ""
+    accounts: Vec<AccountItem> = []
+}
+
+@derive(std.Json)
+priv struct ApiHeader {
+    name: str
+    value: str
+}
+
+@derive(std.Json)
+priv struct ApiSpec {
+    method: str = "GET"
+    url: str = ""
+    path: str = ""
+    headers: Vec<ApiHeader> = []
+    body: str = ""
+    expect_status: u64 = 200
+    expect_contains: Vec<str> = []
+    expect_json_key: str = ""
+    expect_json_value: str = ""
+}
+
+@derive(std.Json)
+priv struct CaseItem {
+    id: str
+    project_id: str
+    title: str
+    kind: str = "ui"
+    oracle_status: u64 = 200
+    json_checks: u64 = 0
+    side_effects: u64 = 0
+    folder_id: str = ""
+    api: Option<ApiSpec> = .None
+}
+
+@derive(std.Json)
+priv struct RunItem {
+    id: str
+    project_id: str
+    case_id: str
+    status: str
+    reason: str
+    kind: str = "ui"
+}
+
+@derive(std.Json)
+priv struct KnowledgeItem {
+    id: str
+    project_id: str = ""
+    category: str = "general"
+    title: str = ""
+    content: str
+}
+
+@derive(std.Json)
+priv struct RecordedStep {
+    action: str
+    by: str
+    target: str
+    value: str
+}
+
+@derive(std.Json)
+priv struct RecordingSession {
+    id: str
+    project_id: str
+    case_id: str
+    title: str
+    status: str
+    steps: Vec<RecordedStep>
+    generated_script: str
+    browser_session: str = ""
+}
+
+@derive(std.Json)
+priv struct InvControlInput {
+    control_id: str = ""
+    page_id: str = ""
+    tag: str = ""
+    role: str = ""
+    input_type: str = ""
+    control_kind: str = ""
+    label: str = ""
+    field: str = ""
+    selector: str = ""
+    frame_path: Vec<str> = []
+    shadow_path: Vec<str> = []
+    source: str = ""
+    constraints_json: str = ""
+}
+
+@derive(std.Json)
+priv struct InventoryPage {
+    page_id: str
+    url: str
+    title: str
+}
+
+@derive(std.Json)
+priv struct InventorySnapshot {
+    page: InventoryPage
+    controls: Vec<InvControlInput>
+}
+
+@derive(std.Json)
+priv struct InventoryEntry {
+    project_id: str
+    snapshot: InventorySnapshot
+}
+
+@derive(std.Json)
+priv struct FolderItem {
+    id: str
+    project_id: str
+    name: str
+    parent_id: str = ""
+}
+
+@derive(std.Json)
+priv struct TaskItem {
+    id: str
+    project_id: str
+    title: str
+    case_ids: Vec<str> = []
+    enabled: bool = true
+    rule_text: str = ""
+    next_due: str = ""
+    revision: u64 = 1
+}
+
+@derive(std.Json)
+priv struct SecretMetaItem {
+    name: str
+    kind: str = "env"
+    description: str = ""
+    project_id: str = ""
+    updated_at: str = ""
+    has_value: bool = false
+}
+
+@derive(std.Json)
+priv struct SettingsItem {
+    theme: str = "system"
+    browser: str = "chromium"
+    loopback_only: bool = true
+    default_timeout_ms: u64 = 30000
+    runner: str = "playwright-cli"
+}
+
+@derive(std.Json)
+priv struct PersistedState {
+    revision: u64 = 0
+    projects: Vec<ProjectItem> = []
+    cases: Vec<CaseItem> = []
+    runs: Vec<RunItem> = []
+    knowledge: Vec<KnowledgeItem> = []
+    recordings: Vec<RecordingSession> = []
+    inventory: Vec<InventoryEntry> = []
+    folders: Vec<FolderItem> = []
+    tasks: Vec<TaskItem> = []
+    secrets: Vec<SecretMetaItem> = []
+    settings: SettingsItem = SettingsItem {}
+}
+
+priv fn empty_state() -> PersistedState {
+    PersistedState {}
+}
+
+priv fn load_state(data_dir: str) -> PersistedState needs { std.sys.Fs } {
+    let db_path = std.path.join(data_dir, "autoskill.db")
+    if !(std.sys.Fs.exists(db_path) ?? false) { return empty_state() }
+    let db = bsqlite.Database.open(db_path) ?? return empty_state()
+    defer db.close()
+    let rs = db.query("SELECT value FROM autoskill_kv WHERE key = 'state' LIMIT 1") ?? return empty_state()
+    if rs.len() == 0 { return empty_state() }
+    let raw = match rs.cell(0, 0) {
+        .Some(cell) => cell.as_str() ?? ""
+        .None => ""
+    }
+    if raw.trim() == "" { return empty_state() }
+    std.json.decode<PersistedState>(raw) ?? empty_state()
+}
+
+priv fn save_state(data_dir: str, mut state: PersistedState) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(data_dir) ?? return false
+    state.revision += 1
+    let db = bsqlite.Database.open_rw(std.path.join(data_dir, "autoskill.db")) ?? return false
+    defer db.close()
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS autoskill_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)") ?? return false
+    let params = [bsqlite.OwnedVal.text(std.json.encode(state))]
+    let _ = db.exec_params("INSERT OR REPLACE INTO autoskill_kv (key, value) VALUES ('state', ?)", params) ?? return false
+    true
+}
+
+priv fn is_valid_api_method(m: str) -> bool {
+    let up = std.text.ascii_upper_str(m.trim())
+    up == "GET" || up == "POST" || up == "PUT" || up == "PATCH" || up == "DELETE"
+}
+
+priv fn validate_api_case_oracle(c: CaseItem) -> bool {
+    if c.kind != "api" { return true }
+    if c.api is .Some(spec) {
+        if !is_valid_api_method(spec.method) { return false }
+        if spec.url.trim() == "" && spec.path.trim() == "" { return false }
+        if spec.expect_status < 100 || spec.expect_status > 599 { return false }
+        let has_strong = spec.expect_contains.len() > 0 || spec.expect_json_key.trim() != ""
+        return has_strong || c.json_checks > 0 || c.side_effects > 0
+    }
+    c.json_checks > 0 || c.side_effects > 0
+}
+
+priv fn has_project_id(projects: Vec<ProjectItem>, pid: str) -> bool {
+    for p in projects {
+        if p.id == pid { return true }
+    }
+    false
+}
+
+priv fn find_project_index(projects: Vec<ProjectItem>, pid: str) -> Option<u64> {
+    projects.find_index { p => p.id == pid }
+}
+
+priv fn upsert_project(mut state: PersistedState, item: ProjectItem) -> bool {
+    if !is_valid_id(item.id) || item.name.trim() == "" { return false }
+    if item.base_url.trim() != "" && !is_http_url(item.base_url) { return false }
+    if find_project_index(state.projects, item.id) is .Some(idx) {
+        state.projects[idx] = item.clone()
+    } else {
+        state.projects.push(item.clone())
+    }
+    true
+}
+
+priv fn delete_project(mut state: PersistedState, pid: str) -> bool {
+    let .Some(idx) = find_project_index(state.projects, pid) else { return false }
+    let _ = state.projects.remove(idx) ?? return false
+    let i = state.cases.len()
+    while i > 0 { i -= 1; if state.cases[i].project_id == pid { let _ = state.cases.remove(i) ?? return true } }
+    i = state.runs.len()
+    while i > 0 { i -= 1; if state.runs[i].project_id == pid { let _ = state.runs.remove(i) ?? return true } }
+    i = state.recordings.len()
+    while i > 0 { i -= 1; if state.recordings[i].project_id == pid { let _ = state.recordings.remove(i) ?? return true } }
+    i = state.inventory.len()
+    while i > 0 { i -= 1; if state.inventory[i].project_id == pid { let _ = state.inventory.remove(i) ?? return true } }
+    i = state.folders.len()
+    while i > 0 { i -= 1; if state.folders[i].project_id == pid { let _ = state.folders.remove(i) ?? return true } }
+    true
+}
+
+priv fn find_case_index(cases: Vec<CaseItem>, pid: str, cid: str) -> Option<u64> {
+    cases.find_index { c => c.project_id == pid && c.id == cid }
+}
+
+priv fn upsert_case(mut state: PersistedState, item: CaseItem) -> (bool, str) {
+    if !is_valid_id(item.id) || !is_valid_id(item.project_id) || item.title.trim() == "" {
+        return (false, "invalid_case_fields")
+    }
+    if !validate_api_case_oracle(item) { return (false, "api_oracle_status_only") }
+    if find_case_index(state.cases, item.project_id, item.id) is .Some(idx) {
+        state.cases[idx] = item.clone()
+    } else {
+        state.cases.push(item.clone())
+    }
+    (true, "")
+}
+
+priv fn delete_case(mut state: PersistedState, pid: str, cid: str) -> bool {
+    let .Some(idx) = find_case_index(state.cases, pid, cid) else { return false }
+    let _ = state.cases.remove(idx) ?? return false
+    true
+}
+
+priv fn start_run_record(mut state: PersistedState, run: RunItem) -> (bool, str) {
+    if !is_valid_id(run.id) || !is_valid_id(run.project_id) || !is_valid_id(run.case_id) {
+        return (false, "invalid_run_fields")
+    }
+    for existing in state.runs {
+        if existing.id == run.id { return (false, "duplicate_run_id") }
+    }
+    state.runs.push(RunItem {
+        id: run.id.clone(), project_id: run.project_id.clone(), case_id: run.case_id.clone(),
+        status: "running", reason: "", kind: run.kind.clone()
+    })
+    (true, "")
+}
+
+priv fn finish_run_record(mut state: PersistedState, run_id: str, raw_status: str, reason: str) -> (bool, str) {
+    let norm = normalize_run_status(raw_status)
+    if !is_terminal_status(norm) { return (false, "invalid_terminal_status") }
+    let .Some(idx) = state.runs.find_index({ r => r.id == run_id }) else { return (false, "run_not_found") }
+    if is_terminal_status(state.runs[idx].status) { return (false, "run_already_finished") }
+    state.runs[idx].status = norm.clone()
+    state.runs[idx].reason = scrub_text(reason, 500)
+    (true, norm)
+}
+
+priv fn cancel_run_record(mut state: PersistedState, run_id: str) -> (bool, str) {
+    finish_run_record(mut state, run_id, "cancelled", "cancelled_by_user")
+}
+
+priv fn run_counts(state: PersistedState) -> (u64, u64, u64) {
+    let p: u64 = 0
+    let f: u64 = 0
+    let other: u64 = 0
+    for r in state.runs {
+        if r.status == "passed" { p += 1 }
+        else if r.status == "failed" { f += 1 }
+        else { other += 1 }
+    }
+    (p, f, other)
+}
+
+priv fn allows_env_account(env: EnvItem, accounts: Vec<AccountItem>, id: str) -> bool {
+    if id == "" || !env.login_required { return false }
+    if !env.account_ids.is_empty() {
+        return env.account_ids.contains(id) && (accounts.is_empty() || accounts.any({ a => a.id == id }))
+    }
+    accounts.any { a => a.id == id }
+}
+
+priv fn activate_project_context(mut project: ProjectItem, env_id: str, account_id: str) -> bool {
+    if project.environments.is_empty() && env_id == "" && account_id == "" {
+        project.active_environment_id = ""
+        project.active_account_id = ""
+        return true
+    }
+    let pos = if env_id != "" {
+        project.environments.find_index({ e => e.id == env_id }) ?? return false
+    } else {
+        project.environments.find_index({ e => e.is_default }) ?? 0
+    }
+    let .Some(env) = project.environments.get_view(pos) else { return false }
+    if env.id == "" || (account_id != "" && !allows_env_account(env, project.accounts, account_id)) { return false }
+    let next_env = env.id.clone()
+    let next_acc = if account_id != "" { account_id.clone() }
+        else if env_id == project.active_environment_id && allows_env_account(env, project.accounts, project.active_account_id) { project.active_account_id.clone() }
+        else if allows_env_account(env, project.accounts, env.default_account_id) { env.default_account_id.clone() }
+        else { "" }
+    project.active_environment_id = next_env
+    project.active_account_id = next_acc
+    true
+}
+
+priv fn read_project_context(state: PersistedState, pid: str) -> Option<str> {
+    for p in state.projects {
+        if p.id != pid { continue }
+        let url = p.base_url.clone()
+        for env in p.environments {
+            if env.id == p.active_environment_id { url = env.base_url.clone(); break }
+        }
+        return .Some("{\"project_id\":${std.json.encode(p.id)},\"environment_id\":${std.json.encode(p.active_environment_id)},\"account_id\":${std.json.encode(p.active_account_id)},\"base_url\":${std.json.encode(url)}}")
+    }
+    .None
+}
+
+priv fn write_json_line(s: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$s\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv fn project_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 || args[1] == "help" {
+        let _ = write_json_line("usage: autoskill-blood project list | add <id> <name> <base_url> | delete <id>")
+        return if args.len() < 2 { 2 } else { 0 }
+    }
+    let state = load_state(data_dir)
+    if args[1] == "list" {
+        return write_json_line("{\"items\":${std.json.encode(state.projects)},\"total\":${state.projects.len()}}")
+    }
+    if args[1] == "add" && args.len() == 5 {
+        let item = ProjectItem { id: args[2].clone(), name: args[3].clone(), base_url: args[4].clone() }
+        if !upsert_project(mut state, item) {
+            let _ = write_json_line("{\"error\":\"invalid_project_args\"}")
+            return 2
+        }
+        if !save_state(data_dir, mut state) { let _ = write_json_line("{\"error\":\"db_write_failed\"}"); return 3 }
+        return write_json_line("{\"ok\":true,\"id\":${std.json.encode(args[2])}}")
+    }
+    if args[1] == "delete" && args.len() == 3 {
+        if !delete_project(mut state, args[2]) { let _ = write_json_line("{\"error\":\"project_not_found\"}"); return 1 }
+        if !save_state(data_dir, mut state) { let _ = write_json_line("{\"error\":\"db_write_failed\"}"); return 3 }
+        return write_json_line("{\"ok\":true,\"deleted\":${std.json.encode(args[2])}}")
+    }
+    let _ = write_json_line("{\"error\":\"invalid_project_command\"}")
+    2
+}
+
+priv fn case_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 || args[1] == "help" {
+        let _ = write_json_line("usage: autoskill-blood case list [project] | show <project> <case_id> | add-api <project> <case_id> <title> <method> <url> <expect_status> <expect_contains> [body_json] | delete <project> <case_id>")
+        return if args.len() < 2 { 2 } else { 0 }
+    }
+    let state = load_state(data_dir)
+    if args[1] == "list" {
+        let pid = if args.len() >= 3 { args[2] } else { "" }
+        let items: Vec<CaseItem> = []
+        for c in state.cases {
+            if pid == "" || c.project_id == pid { items.push(c.clone()) }
+        }
+        return write_json_line("{\"items\":${std.json.encode(items)},\"total\":${items.len()}}")
+    }
+    if args[1] == "show" && args.len() == 4 {
+        let .Some(idx) = find_case_index(state.cases, args[2], args[3]) else {
+            let _ = write_json_line("{\"error\":\"case_not_found\"}"); return 1
+        }
+        return write_json_line(std.json.encode(state.cases[idx]))
+    }
+    if args[1] == "add-api" && (args.len() == 9 || args.len() == 10) {
+        let st = std.num.parse_u64(args[7]) ?? 0
+        let contains: Vec<str> = if args[8].trim() != "" { [args[8].clone()] } else { [] }
+        let body = if args.len() == 10 { args[9].clone() } else { "" }
+        let spec = ApiSpec {
+            method: std.text.ascii_upper_str(args[5].trim()), url: args[6].clone(),
+            body: body, expect_status: st, expect_contains: contains
+        }
+        let item = CaseItem {
+            id: args[3].clone(), project_id: args[2].clone(), title: args[4].clone(),
+            kind: "api", oracle_status: st, json_checks: if args[8].trim() != "" { 1 } else { 0 },
+            api: .Some(spec)
+        }
+        let (ok, err) = upsert_case(mut state, item)
+        if !ok { let _ = write_json_line("{\"error\":${std.json.encode(err)}}"); return 2 }
+        if !save_state(data_dir, mut state) { let _ = write_json_line("{\"error\":\"db_write_failed\"}"); return 3 }
+        return write_json_line("{\"ok\":true,\"id\":${std.json.encode(args[3])},\"kind\":\"api\"}")
+    }
+    if args[1] == "delete" && args.len() == 4 {
+        if !delete_case(mut state, args[2], args[3]) { let _ = write_json_line("{\"error\":\"case_not_found\"}"); return 1 }
+        if !save_state(data_dir, mut state) { let _ = write_json_line("{\"error\":\"db_write_failed\"}"); return 3 }
+        return write_json_line("{\"ok\":true,\"deleted\":${std.json.encode(args[3])}}")
+    }
+    let _ = write_json_line("{\"error\":\"invalid_case_command\"}")
+    2
+}

@@ -1,0 +1,241 @@
+namespace autoskill_bin
+
+priv fn replay_valid_steps(rec: RecordingSession) -> bool {
+    if rec.status != "finalized" || rec.steps.len() < 2 { return false }
+    if rec.steps[0].action != "goto" { return false }
+    let last = rec.steps[rec.steps.len() - 1].action
+    if last != "assert_visible" && last != "assert_text" { return false }
+    for step in rec.steps {
+        if !validate_recorded_step(step) { return false }
+        if step.action == "goto" && !is_http_url(step.value) { return false }
+    }
+    true
+}
+
+priv fn run_ui_replay(session: str, steps: Vec<RecordedStep>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cfg = pw_write_config(session)
+    let i: u64 = 0
+    while i < steps.len() {
+        let st = steps[i]
+        let act = st.action
+        let ok = false
+        let err = ""
+        if act == "goto" {
+            let args: Vec<str> = if i == 0 { ["open"] } else { ["goto"] }
+            if i == 0 {
+                if cfg is .Some(p) { args.push("--config=$p") }
+            }
+            args.push(st.value.clone())
+            let (r_ok, _, r_err) = pw_exec(session, args, true, 30_000_000_000)
+            ok = r_ok; err = r_err
+        } else if act == "reload" {
+            let (r_ok, _, r_err) = pw_exec(session, ["reload"], true, 30_000_000_000)
+            ok = r_ok; err = r_err
+        } else if act == "click" || act == "fill" || act == "select" {
+            if pw_target_arg(st.by, st.target) is .Some(tgt) {
+                let args: Vec<str> = [act.clone(), tgt]
+                if act != "click" { args.push(st.value.clone()) }
+                let (r_ok, _, r_err) = pw_exec(session, args, true, 15_000_000_000)
+                ok = r_ok; err = r_err
+            } else {
+                let loc = pw_locator_js(st.by, st.target)
+                let val = std.json.encode(st.value)
+                let js = if act == "click" {
+                    "() => { const el = $loc; if (!el) return 'not_found'; el.click(); return 'ok'; }"
+                } else if act == "fill" {
+                    "() => { const el = $loc; if (!el) return 'not_found'; el.value = $val; el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true})); return 'ok'; }"
+                } else {
+                    "() => { const el = $loc; if (!el) return 'not_found'; el.value = $val; el.dispatchEvent(new Event('change',{bubbles:true})); return 'ok'; }"
+                }
+                let (r_ok, r_out, r_err) = pw_exec(session, ["eval", "--format=json", js], true, 15_000_000_000)
+                ok = r_ok && r_out == "\"ok\""; err = r_err
+            }
+        } else if act == "assert_visible" {
+            let loc = pw_locator_js(st.by, st.target)
+            let js = "() => { const el = $loc; if (!el) return 'assert_visible_failed'; const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); return (r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none') ? 'autoskill:verified' : 'assert_visible_failed'; }"
+            let (r_ok, r_out, r_err) = pw_exec(session, ["eval", "--format=json", js], true, 15_000_000_000)
+            if !r_ok || r_out != "\"autoskill:verified\"" {
+                pw_close(session, cfg)
+                return if r_err == "playwright_cli_timeout" { "replay_timeout" } else { "assert_visible_failed" }
+            }
+            ok = true
+        } else if act == "assert_text" {
+            let loc = pw_locator_js(st.by, st.target)
+            let expected = std.json.encode(st.value)
+            let js = "() => { const el = $loc; if (!el) return 'assert_text_failed'; const t = (el.innerText || el.textContent || ''); return t.includes($expected) ? 'autoskill:verified' : 'assert_text_failed'; }"
+            let (r_ok, r_out, r_err) = pw_exec(session, ["eval", "--format=json", js], true, 15_000_000_000)
+            if !r_ok || r_out != "\"autoskill:verified\"" {
+                pw_close(session, cfg)
+                return if r_err == "playwright_cli_timeout" { "replay_timeout" } else { "assert_text_failed" }
+            }
+            ok = true
+        }
+        if !ok {
+            pw_close(session, cfg)
+            return if err == "playwright_cli_spawn_failed" || err == "playwright_cli_timeout" { err } else { "step_${act}_failed" }
+        }
+        i += 1
+    }
+    pw_close(session, cfg)
+    ""
+}
+
+priv fn resolve_api_url(project_base: str, spec: ApiSpec) -> str {
+    let raw = spec.url.trim()
+    if raw != "" { return raw.clone() }
+    let base = strip_trailing_slash(project_base.trim())
+    let p = spec.path.trim()
+    if p == "" { return "" }
+    if p.starts_with("/") { "$base$p" } else { "$base/$p" }
+}
+
+priv fn check_api_json_assertion(body: str, key: str, expected_val: str) -> bool {
+    let pat = "\"${json_escape(key)}\""
+    let pos = body.find(pat) ?? return false
+    let v = expected_val.trim()
+    if v == "" { return true }
+    let after = body[pos + pat.len()..body.len()].trim()
+    if !after.starts_with(":") { return false }
+    let rhs = after[1..after.len()].trim()
+    let quoted = std.json.encode(v)
+    rhs.starts_with(quoted) || rhs.starts_with(v)
+}
+
+priv fn run_api_replay(project_base: str, spec: ApiSpec) -> str needs { std.sys.Env, http.Client } {
+    let full_url = resolve_api_url(project_base, spec)
+    if !is_http_url(full_url) { return "invalid_api_url" }
+    let m = std.text.ascii_upper_str(spec.method.trim())
+    let req = if m == "GET" { http.ClientRequest.get(full_url) }
+        else if m == "POST" { http.ClientRequest.post(full_url) }
+        else if m == "PUT" { http.ClientRequest.put(full_url) }
+        else if m == "PATCH" { http.ClientRequest.patch(full_url) }
+        else if m == "DELETE" { http.ClientRequest.delete(full_url) }
+        else { return "invalid_api_method" }
+    for h in spec.headers {
+        let hval = expand_env_placeholders(h.value)
+        req = req.with_header(h.name, hval) catch {
+            http.InvalidHeader.EmptyName => return "invalid_api_header"
+            http.InvalidHeader.BadNameByte { .. } => return "invalid_api_header"
+            http.InvalidHeader.BadValueByte { .. } => return "invalid_api_header"
+            http.InvalidHeader.EmptyBearerToken => return "invalid_api_header"
+        }
+    }
+    if spec.body != "" {
+        let body = expand_env_placeholders(spec.body)
+        let bt = body.trim()
+        req = if bt.starts_with("{") || bt.starts_with("[") {
+            req.with_json_body(body)
+        } else {
+            req.with_text_body(body)
+        }
+    }
+    let bounded = req.with_timeout(http.ClientTimeout { total_ms: 15_000 }).with_max_response_bytes(4 * 1024 * 1024)
+    let resp = http.Client.execute(bounded) catch {
+        http.ClientError.Request { .. } => return "api_request_failed"
+        http.ClientError.Response { status, .. } => return "api_response_error: status $status"
+    }
+    let actual_status = resp.status.to_u64()
+    if actual_status != spec.expect_status {
+        return "api_status_mismatch: expected ${spec.expect_status} got $actual_status"
+    }
+    let text = resp.text() ?? return "api_invalid_response_body"
+    for needle in spec.expect_contains {
+        if needle != "" && !text.contains(needle) { return "api_body_missing_expected" }
+    }
+    if spec.expect_json_key.trim() != "" {
+        if !check_api_json_assertion(text, spec.expect_json_key.trim(), spec.expect_json_value) {
+            return "api_json_assertion_failed"
+        }
+    }
+    ""
+}
+
+priv struct ReplayTarget {
+    project_id: str
+    case_id: str
+    run_id: str
+}
+
+priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, http.Client } {
+    let project_id = target.project_id
+    let case_id = target.case_id
+    let run_id = target.run_id
+    if !is_valid_id(project_id) || !is_valid_id(case_id) || !is_valid_id(run_id) {
+        return (2, "{\"error\":\"invalid_replay_args\"}")
+    }
+    let state = load_state(data_dir)
+    for r in state.runs {
+        if r.id == run_id { return (2, "{\"error\":\"duplicate_run_id\"}") }
+    }
+    let project_base = ""
+    for p in state.projects {
+        if p.id == project_id { project_base = p.base_url.clone(); break }
+    }
+    let api_spec: Option<ApiSpec> = .None
+    if find_case_index(state.cases, project_id, case_id) is .Some(cidx) {
+        let c = state.cases[cidx]
+        if c.kind == "api" {
+            if !validate_api_case_oracle(c) {
+                return (2, "{\"error\":\"api_oracle_status_only\"}")
+            }
+            api_spec = c.api.clone()
+            if api_spec is .None { return (2, "{\"error\":\"api_spec_missing\"}") }
+        }
+    }
+    let ui_steps: Vec<RecordedStep> = []
+    let kind = "ui"
+    if api_spec is .Some(_) {
+        kind = "api"
+    } else {
+        let found = false
+        let i = state.recordings.len()
+        while i > 0 {
+            i -= 1
+            let rec = state.recordings[i]
+            if rec.project_id == project_id && rec.case_id == case_id && rec.status == "finalized" {
+                if !replay_valid_steps(rec) {
+                    return (2, "{\"error\":\"replay_requires_valid_steps_initial_http_navigation_and_final_assertion\"}")
+                }
+                ui_steps = rec.steps.clone()
+                found = true
+                break
+            }
+        }
+        if !found { return (2, "{\"error\":\"no_finalized_recording\"}") }
+    }
+    let (ok_start, start_err) = start_run_record(mut state, RunItem {
+        id: run_id.clone(), project_id: project_id.clone(), case_id: case_id.clone(),
+        status: "running", reason: "", kind: kind.clone()
+    })
+    if !ok_start { return (2, "{\"error\":${std.json.encode(start_err)}}") }
+    if !save_state(data_dir, mut state) { return (3, "{\"error\":\"db_write_failed\"}") }
+    let reason = if api_spec is .Some(spec) {
+        run_api_replay(project_base, spec)
+    } else {
+        run_ui_replay("replay-$run_id", ui_steps)
+    }
+    let status = if reason == "" { "passed" } else { "failed" }
+    let latest = load_state(data_dir)
+    let _ = finish_run_record(mut latest, run_id, status, reason)
+    if status == "failed" {
+        let _ = kb_upsert(mut latest, KnowledgeItem {
+            id: "", project_id: project_id.clone(), category: "failure",
+            title: "Replay failed: $case_id", content: reason.clone()
+        })
+    }
+    if !save_state(data_dir, mut latest) { return (3, "{\"error\":\"db_write_failed\"}") }
+    let body = "{\"id\":${std.json.encode(run_id)},\"project_id\":${std.json.encode(project_id)},\"case_id\":${std.json.encode(case_id)},\"kind\":\"$kind\",\"status\":\"$status\",\"reason\":${std.json.encode(reason)}}"
+    (if status == "passed" { 0 } else { 1 }, body)
+}
+
+priv fn replay_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, http.Client, std.sys.Stdio } {
+    if args.len() != 4 {
+        let _ = write_json_line("usage: autoskill-blood replay <project> <case> <run_id>")
+        return 2
+    }
+    let (code, body) = execute_case_replay(data_dir, ReplayTarget {
+        project_id: args[1].clone(), case_id: args[2].clone(), run_id: args[3].clone()
+    })
+    let _ = write_json_line(body)
+    code
+}

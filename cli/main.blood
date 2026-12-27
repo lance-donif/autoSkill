@@ -1,0 +1,124 @@
+namespace autoskill_bin
+
+priv fn banner() -> str {
+    "autoSkill-blood 0.3.0 (single-cli, bsqlite, playwright-cli, api-replay, blood 0.0.23)\n"
+}
+
+priv fn help_text() -> str {
+    let s = "autoskill-blood commands:\n"
+    s.push("  version | help\n")
+    s.push("  serve | ui [port] [max_reqs] [data_dir]\n")
+    s.push("  project list | add <id> <name> <base_url> | delete <id>\n")
+    s.push("  case list [project] | show <project> <case_id> | add-api <project> <case_id> <title> <method> <url> <expect_status> <expect_contains> [body_json] | delete <project> <case_id>\n")
+    s.push("  record start|step|undo|cancel|stop|finish|status|help\n")
+    s.push("  replay <project> <case> <run_id>\n")
+    s.push("  inventory list <project> | scan <project> <page_id> <url>\n")
+    s.push("  kb list [project] | upsert <project> <category> <title> <content> | search <project> <query> | delete <id> | scrub <text>\n")
+    s.push("  context <project_id> [data_dir]\n")
+    s.push("  pw | run-pw <subcommand> [args...]\n")
+    s.push("  doctor [data_dir]\n")
+    s
+}
+
+priv fn data_directory(args: Vec<str>, index: u64) -> str needs { std.sys.Env } {
+    if args.get_view(index) is .Some(dir) && dir.trim_view() != "" { return dir.to_owned() }
+    if std.sys.Env.var_non_empty("AUTOSKILL_DATA_DIR") is .Some(dir) { return dir.clone() }
+    std.path.join(std.sys.temp_dir(), "autoskill-blood-data")
+}
+
+priv fn browser_installed() -> bool needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var_non_empty("AUTOSKILL_BROWSER_PATH") is .Some(path) {
+        return std.sys.Fs.exists(path) ?? false
+    }
+    for name in ["chromium", "google-chrome", "chrome", "msedge"] {
+        if std.sys.which(name, .BinaryOnly) is .Some(_) { return true }
+    }
+    if std.os.target() is .Windows {
+        for var_name in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            if std.sys.Env.var_non_empty(var_name) is .Some(base) {
+                for rel in [r"Google\Chrome\Application\chrome.exe", r"Microsoft\Edge\Application\msedge.exe"] {
+                    if std.sys.Fs.exists(std.path.join(base, rel)) ?? false { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn writable_directory(dir: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dir) ?? return false
+    let probe = std.test.TempDir.new_in(dir, "autoskill-probe") ?? return false
+    std.test.TempDir.close(move probe) ?? return false
+    true
+}
+
+pub fn main() -> u8 {
+    let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            std.sys.Stdio.write_out(banner()) catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        let verb = args[0]
+        if verb == "version" || verb == "--version" {
+            std.sys.Stdio.write_out(banner()) catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        if verb == "help" || verb == "--help" {
+            std.sys.Stdio.write_out(help_text()) catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        if verb == "serve" || verb == "ui" {
+            let port_u64 = if args.len() >= 2 { std.num.parse_u64(args[1]) ?? 8787 } else { 8787 }
+            let max_reqs = if args.len() >= 3 { std.num.parse_u64(args[2]) ?? 0 } else { 0 }
+            let data_dir = data_directory(args, 3)
+            let port = if port_u64 == 0 && args.len() >= 2 && args[1] == "0" { 0u16 }
+                else if port_u64 == 0 || port_u64 > 65535 { 8787u16 }
+                else { port_u64.to_u16() }
+            return serve_loopback(port, max_reqs, data_dir)
+        }
+        let default_dir = data_directory([], 0)
+        if verb == "project" { return project_cli(args, default_dir) }
+        if verb == "case" { return case_cli(args, default_dir) }
+        if verb == "record" { return record_cli(args, default_dir) }
+        if verb == "replay" { return replay_cli(args, default_dir) }
+        if verb == "inventory" { return inventory_cli(args, default_dir) }
+        if verb == "kb" { return kb_cli(args, default_dir) }
+        if verb == "context" {
+            if args.len() < 2 || args.len() > 3 || args[1].trim_view() == "" {
+                let _ = write_json_line("usage: autoskill-blood context <project_id> [data_dir]")
+                return 2
+            }
+            let state = load_state(data_directory(args, 2))
+            let .Some(body) = read_project_context(state, args[1]) else {
+                let _ = write_json_line("{\"error\":\"project_not_found\"}")
+                return 3
+            }
+            return write_json_line(body)
+        }
+        if verb == "pw" || verb == "run-pw" {
+            if args.len() < 2 {
+                let _ = write_json_line("usage: autoskill-blood pw <subcommand> [args...]")
+                return 2
+            }
+            let pw_args: Vec<str> = []
+            let i: u64 = 2
+            while i < args.len() { pw_args.push(args[i].clone()); i += 1 }
+            let (code, timed_out, out_s, err_s) = run_pw_checked("", args[1], pw_args)
+            if out_s != "" { let _ = write_json_line(out_s) }
+            if err_s != "" && code != 0 { let _ = write_json_line(err_s) }
+            return if timed_out { 124 } else { code }
+        }
+        if verb == "doctor" {
+            let has_browser = browser_installed()
+            let db_ok = writable_directory(data_directory(args, 1))
+            let has_pw = (std.sys.Fs.exists("node_modules/.bin/playwright-cli") ?? false) || (std.sys.which("playwright-cli", .BinaryOnly) is .Some(_))
+            let code: u8 = if !has_browser { 3 } else if !db_ok { 4 } else if !has_pw { 5 } else { 0 }
+            let _ = write_json_line("{\"ok\":${code == 0},\"has_browser\":$has_browser,\"db_writable\":$db_ok,\"has_playwright_cli\":$has_pw,\"exit\":$code}")
+            return code
+        }
+        let _ = write_json_line("{\"error\":\"unknown_command\",\"command\":${std.json.encode(verb)}}")
+        2
+    }
+}

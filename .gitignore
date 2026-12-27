@@ -19,3 +19,4 @@ skills/autoskill-cases/
 .gridlines/
 # runtime test logs (not tracked)
 日志.md
+.playwright-cli/

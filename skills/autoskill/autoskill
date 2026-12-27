@@ -9,6 +9,6 @@ elif [ -x "/tmp/autoskill-blood" ]; then
 elif command -v autoskill-blood >/dev/null 2>&1; then
   exec autoskill-blood "$@"
 else
-  echo '{"error":"autoskill-blood binary not found. Set AUTOSKILL_BLOOD_BIN or build blood-rewrite/crates/autoskill_bin."}' >&2
+  echo '{"error":"autoskill-blood binary not found. Set AUTOSKILL_BLOOD_BIN or run: blood run autoskill_bin.main -- <args> from repo root (cli/)."}' >&2
   exit 3
 fi

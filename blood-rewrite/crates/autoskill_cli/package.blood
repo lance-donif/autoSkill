@@ -1,4 +1,0 @@
-Package {
-    name: "autoskill_cli"
-    version: "0.1.0"
-}

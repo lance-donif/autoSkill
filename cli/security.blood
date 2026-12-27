@@ -1,0 +1,288 @@
+namespace autoskill_bin
+
+priv fn is_valid_id(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || n > 64 || s == "." || s == ".." { return false }
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 46 || b == 95 || b == 45
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn is_valid_var_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 { return false }
+    let f = name.byte(0)
+    if !((f >= 65 && f <= 90) || (f >= 97 && f <= 122) || f == 95) { return false }
+    let i: u64 = 1
+    while i < n {
+        let b = name.byte(i)
+        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn strip_trailing_slash(s: str) -> str {
+    let end = s.len()
+    while end > 1 && s.byte(end - 1) == 47 { end -= 1 }
+    s[0..end].clone()
+}
+
+priv fn is_inside(root: str, target: str) -> bool {
+    if root == "" || target == "" { return false }
+    let nr = strip_trailing_slash(root)
+    let nt = strip_trailing_slash(target)
+    if nt == nr { return true }
+    if nt.contains("/../") || nt.ends_with("/..") || nt == ".." { return false }
+    let prefix = nr.clone()
+    if !prefix.ends_with("/") { prefix.push("/") }
+    nt.starts_with(prefix)
+}
+
+priv fn is_http_url(u: str) -> bool {
+    let s = u.trim()
+    if s.contains(" ") || s.contains("\t") || s.contains("\n") || s.contains("\r") || s.contains("\u{0}") || s.contains("@") {
+        return false
+    }
+    let low = std.text.ascii_lower_str(s)
+    let off: u64 = if low.starts_with("https://") { 8 } else if low.starts_with("http://") { 7 } else { return false }
+    if off >= s.len() { return false }
+    let rest = s[off..s.len()]
+    let slash = rest.find("/") ?? rest.len()
+    let qm = rest.find("?") ?? rest.len()
+    let hs = rest.find("#") ?? rest.len()
+    let end = if slash < qm { slash } else { qm }
+    let end = if hs < end { hs } else { end }
+    end > 0
+}
+
+priv fn url_origin_path(u: str) -> str {
+    if !is_http_url(u) { return "" }
+    let s = u.trim()
+    let qm = s.find("?") ?? s.len()
+    let hs = s.find("#") ?? s.len()
+    let end = if qm < hs { qm } else { hs }
+    s[0..end].clone()
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    let h = host.trim()
+    h == "127.0.0.1" || h.starts_with("127.0.0.1:")
+        || h == "localhost" || h.starts_with("localhost:")
+        || h == "[::1]" || h.starts_with("[::1]:")
+}
+
+priv fn validate_request_boundary(host: str, origin: str) -> bool {
+    if !is_loopback_host(host) { return false }
+    if origin != "" {
+        return origin.starts_with("http://127.0.0.1") || origin.starts_with("http://localhost") || origin.starts_with("http://[::1]")
+    }
+    true
+}
+
+priv fn default_csp_header() -> str {
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+}
+
+priv fn constant_time_eq(a: str, b: str) -> bool {
+    let la = a.len()
+    let lb = b.len()
+    let diff: u8 = if la == lb { 0 } else { 1 }
+    let min_len = if la < lb { la } else { lb }
+    let i: u64 = 0
+    while i < min_len {
+        if a.byte(i) != b.byte(i) { diff = 1 }
+        i += 1
+    }
+    diff == 0
+}
+
+priv fn verify_host_bearer(expected: str, auth_header: str) -> bool {
+    if expected.len() < 16 || !auth_header.starts_with("Bearer ") { return false }
+    constant_time_eq(expected, auth_header[7..auth_header.len()])
+}
+
+priv fn redact_span(s: str, open: str, close: str) -> str {
+    let out = ""
+    let rest = s.clone()
+    let guard: u64 = 0
+    while guard < 128 {
+        let start = rest.find(open) ?? { out.push(rest); return out }
+        out.push(rest[0..start])
+        let tail = rest[start..rest.len()]
+        let end = tail.find(close) ?? { out.push(tail); return out }
+        out.push("[REDACTED]")
+        let next = start + end + close.len()
+        rest = rest[next..rest.len()].clone()
+        guard += 1
+    }
+    out.push(rest)
+    out
+}
+
+priv fn redact_bearer(s: str) -> str {
+    let out = ""
+    let rest = s.clone()
+    let guard: u64 = 0
+    while guard < 64 {
+        let lo = std.text.ascii_lower_str(rest)
+        let pos = lo.find("bearer ") ?? { out.push(rest); return out }
+        out.push(rest[0..pos])
+        out.push("Bearer [REDACTED]")
+        let i = pos + 7
+        while i < rest.len() {
+            let b = rest.byte(i)
+            if b == 32 || b == 9 || b == 10 || b == 13 || b == 34 || b == 39 || b == 44 || b == 59 { break }
+            i += 1
+        }
+        rest = rest[i..rest.len()].clone()
+        guard += 1
+    }
+    out.push(rest)
+    out
+}
+
+priv fn neutralize_script_tag(s: str) -> str {
+    let out = ""
+    let rest = s.clone()
+    let guard: u64 = 0
+    while guard < 64 {
+        let lo = std.text.ascii_lower_str(rest)
+        let pos = lo.find("<script") ?? { out.push(rest); return out }
+        out.push(rest[0..pos])
+        out.push("<\\script")
+        rest = rest[pos + 7..rest.len()].clone()
+        guard += 1
+    }
+    out.push(rest)
+    out
+}
+
+priv fn scrub_text(raw: str, max_len: u64) -> str {
+    let s = raw.replace("\0", "").replace("\r", " ").replace("\n", " ").replace("\t", " ").trim()
+    while s.contains("  ") { s = s.replace("  ", " ") }
+    s = redact_span(s, "{{SECRET:", "}}")
+    s = redact_span(s, r"${ENV:", "}")
+    s = redact_span(s, r"${TOTP:", "}")
+    s = redact_bearer(s)
+    s = s.replace("-->", "-- >")
+    s = neutralize_script_tag(s)
+    if s.len() > max_len {
+        if max_len <= 3 {
+            let cut = s.floor_char_boundary(max_len)
+            return s[0..cut].trim().clone()
+        }
+        let cut = s.floor_char_boundary(max_len - 3)
+        let out = s[0..cut].clone()
+        out.push("…")
+        return out
+    }
+    s
+}
+
+priv fn has_shell_metachar(s: str) -> bool {
+    s.contains(";") || s.contains("|") || s.contains("&") || s.contains("`")
+        || s.contains("$") || s.contains("<") || s.contains(">")
+        || s.contains("\n") || s.contains("\r") || s.contains("\u{0}")
+}
+
+priv fn validate_pw_command(cmd: str, flag_arg: str) -> bool {
+    if cmd.trim() == "" || has_shell_metachar(cmd) { return false }
+    let norm = std.text.ascii_lower_str(cmd.trim().replace("\\", "/"))
+    let parts = norm.split("/")
+    let base = if parts.len() == 0 { "" } else { parts[parts.len() - 1] }
+    if base == "install" || base == "upgrade" || base == "update" || base == "doctor"
+        || base == "skills" || base == "connect" || base == "dashboard" || base == "auth"
+        || base == "state" || base == "cookies" || base == "storage" || base == "network"
+        || base == "record" || base == "flow" || base == "mcp" || base == "chat"
+        || base == "batch" || base == "pdf" || base == "har" || base == "download" {
+        return false
+    }
+    if flag_arg != "" {
+        let low = std.text.ascii_lower_str(flag_arg.trim())
+        if has_shell_metachar(low) { return false }
+        let eq = low.find("=") ?? low.len()
+        let col = low.find(":") ?? low.len()
+        let end = if eq < col { eq } else { col }
+        let key = low[0..end].trim()
+        if key == "--provider" || key == "-p" || key == "--proxy" || key == "--cdp"
+            || key == "--auto-connect" || key == "--config" || key == "--executable-path"
+            || key == "--args" || key == "--allowed-domains" || key == "--state"
+            || key == "--profile" || key == "--session" || key == "--headers"
+            || key == "--extension" || key == "--init-script" || key == "--restore"
+            || key == "--capture" || key == "--namespace" || key == "--engine"
+            || key == "--ignore-https-errors" || key == "--insecure" || key == "-k"
+            || key == "--no-verify" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn normalize_run_status(s: str) -> str {
+    let k = std.text.ascii_lower_str(s.trim())
+    if k == "pass" || k == "passed" || k == "ok" { return "passed" }
+    if k == "fail" || k == "failed" || k == "error" { return "failed" }
+    if k == "blocked" { return "blocked" }
+    if k == "cancelled" || k == "canceled" { return "cancelled" }
+    if k == "running" || k == "active" { return "running" }
+    "queued"
+}
+
+priv fn is_terminal_status(s: str) -> bool {
+    s == "passed" || s == "failed" || s == "cancelled"
+}
+
+priv fn pass_rate_bps(passed: u64, failed: u64) -> Option<u64> {
+    if passed > u64.MAX - failed { return .None }
+    let total = passed + failed
+    if total == 0 { return .None }
+    .Some((passed * 10000 + total / 2) / total)
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn sha256_hex_str(raw: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(raw).view_of())
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < 32 {
+        let b = digest[i]
+        out.push(hex_nibble((b >> 4) & 15u8))
+        out.push(hex_nibble(b & 15u8))
+        i += 1
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn json_escape(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+}
+
+priv fn expand_env_placeholders(raw: str) -> str needs { std.sys.Env } {
+    let out = ""
+    let rest = raw.clone()
+    let open = r"${ENV:"
+    let guard: u64 = 0
+    while guard < 64 {
+        let start = rest.find(open) ?? { out.push(rest); return out }
+        out.push(rest[0..start])
+        let after = rest[start + open.len()..rest.len()]
+        let end = after.find("}") ?? { out.push(rest[start..rest.len()]); return out }
+        let name = after[0..end].trim()
+        if is_valid_var_name(name) {
+            out.push(std.sys.Env.var(name) ?? "")
+        }
+        rest = after[end + 1..after.len()].clone()
+        guard += 1
+    }
+    out.push(rest)
+    out
+}

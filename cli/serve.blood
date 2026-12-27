@@ -1,0 +1,736 @@
+namespace autoskill_bin
+
+priv struct HttpRequest {
+    method: str
+    path: str
+    query: str
+    host: str
+    origin: str
+    auth: str
+    body: str
+}
+
+priv struct RouteResult {
+    response: str
+    state: PersistedState
+    dirty: bool
+}
+
+priv enum ReadOutcome {
+    Ok(str)
+    Closed
+    TooLarge
+    BadRequest
+}
+
+@derive(std.Json)
+priv struct IdReq {
+    id: str
+}
+
+@derive(std.Json)
+priv struct FinishRunBody {
+    id: str
+    status: str
+    reason: str = ""
+}
+
+@derive(std.Json)
+priv struct KbUpsertBody {
+    id: str = ""
+    project_id: str = ""
+    category: str = "general"
+    title: str = ""
+    content: str
+}
+
+@derive(std.Json)
+priv struct RecStepBody {
+    recording_id: str
+    action: str
+    by: str = ""
+    target: str = ""
+    value: str = ""
+}
+
+@derive(std.Json)
+priv struct RecIdBody {
+    recording_id: str
+}
+
+@derive(std.Json)
+priv struct RunPwBody {
+    cmd: str
+    args: Vec<str> = []
+    session: str = ""
+}
+
+@derive(std.Json)
+priv struct RunLaunchEntry {
+    project_id: str = ""
+    case_id: str = ""
+}
+
+@derive(std.Json)
+priv struct RunCreateBody {
+    id: str = ""
+    project_id: str = ""
+    case_id: str = ""
+    status: str = "running"
+    reason: str = ""
+    kind: str = "ui"
+    execute: bool = false
+    items: Vec<RunLaunchEntry> = []
+}
+
+@derive(std.Json)
+priv struct ContextPatchBody {
+    environment_id: str = ""
+    account_id: str = ""
+}
+
+@derive(std.Json)
+priv struct ProjectEnvsBody {
+    environments: Vec<EnvItem>
+    active_environment_id: str = ""
+}
+
+@derive(std.Json)
+priv struct MoveCasesBody {
+    case_ids: Vec<str>
+    folder_id: str = ""
+}
+
+@derive(std.Json)
+priv struct SecretUpsertBody {
+    name: str = ""
+    kind: str = "env"
+    description: str = ""
+    project_id: str = ""
+    updated_at: str = ""
+    value: str = ""
+}
+
+priv fn trim_cr(line: str) -> str {
+    if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
+}
+
+priv fn query_param(query: str, key: str) -> str {
+    let prefix = "$key="
+    for part in query.split("&") {
+        if part.starts_with(prefix) { return part[prefix.len()..part.len()].clone() }
+    }
+    ""
+}
+
+priv fn parse_http_request(raw: str) -> HttpRequest {
+    let sep = raw.find("\r\n\r\n") ?? raw.len()
+    let head = raw[0..sep].clone()
+    let body = if sep + 4 <= raw.len() { raw[sep + 4..raw.len()].clone() } else { "" }
+    let lines = head.split("\n")
+    let method = ""
+    let path = "/"
+    let query = ""
+    let host = ""
+    let origin = ""
+    let auth = ""
+    if lines.len() > 0 {
+        let parts = trim_cr(lines[0]).split(" ")
+        if parts.len() >= 1 { method = parts[0].trim().clone() }
+        if parts.len() >= 2 {
+            let tgt = parts[1].trim()
+            let q = tgt.find("?") ?? tgt.len()
+            path = tgt[0..q].clone()
+            query = if q + 1 < tgt.len() { tgt[q + 1..tgt.len()].clone() } else { "" }
+        }
+    }
+    let i: u64 = 1
+    while i < lines.len() {
+        let line = trim_cr(lines[i])
+        let col = line.find(":") ?? line.len()
+        if col < line.len() {
+            let k = std.text.ascii_lower_str(line[0..col].trim())
+            let v = line[col + 1..line.len()].trim().clone()
+            if k == "host" { host = v }
+            else if k == "origin" { origin = v }
+            else if k == "authorization" { auth = v }
+        }
+        i += 1
+    }
+    HttpRequest { method: method, path: path, query: query, host: host, origin: origin, auth: auth, body: body }
+}
+
+priv fn http_typed_response(status_code: u64, reason: str, content_type: str, body: str) -> str {
+    let csp = default_csp_header()
+    "HTTP/1.1 $status_code $reason\r\nContent-Type: $content_type\r\nContent-Length: ${body.len()}\r\nContent-Security-Policy: $csp\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn http_json_response(status_code: u64, reason: str, json_body: str) -> str {
+    http_typed_response(status_code, reason, "application/json; charset=utf-8", json_body)
+}
+
+priv fn http_sse_snapshot(state: PersistedState) -> str {
+    let payload = "event: snapshot\ndata: {\"revision\":${state.revision},\"projects\":${state.projects.len()},\"cases\":${state.cases.len()},\"runs\":${state.runs.len()},\"knowledge\":${state.knowledge.len()}}\n\n"
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nContent-Length: ${payload.len()}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n$payload"
+}
+
+priv fn rr(code: u64, reason: str, body: str, state: PersistedState, dirty: bool) -> RouteResult {
+    RouteResult { response: http_json_response(code, reason, body), state: state.clone(), dirty: dirty }
+}
+
+priv fn rr_err(code: u64, reason: str, err: str, state: PersistedState) -> RouteResult {
+    rr(code, reason, "{\"error\":${std.json.encode(err)}}", state, false)
+}
+
+priv fn extract_project_subpath(path: str, suffix: str) -> str {
+    let prefix = "/api/projects/"
+    if !path.starts_with(prefix) || !path.ends_with(suffix) { return "" }
+    let start = prefix.len()
+    let end = path.len() - suffix.len()
+    if end <= start { return "" }
+    let pid = path[start..end]
+    if pid.contains("/") { "" } else { pid.clone() }
+}
+
+priv fn static_content_type(path: str) -> str {
+    let p = std.text.ascii_lower_str(path)
+    if p.ends_with(".html") { return "text/html; charset=utf-8" }
+    if p.ends_with(".css") { return "text/css; charset=utf-8" }
+    if p.ends_with(".js") || p.ends_with(".mjs") { return "text/javascript; charset=utf-8" }
+    if p.ends_with(".json") { return "application/json; charset=utf-8" }
+    if p.ends_with(".svg") { return "image/svg+xml" }
+    "text/plain; charset=utf-8"
+}
+
+priv fn is_static_ui_path(path: str) -> bool {
+    path == "/" || path == "/index.html" || path.starts_with("/css/") || path.starts_with("/js/") || path.starts_with("/vendor/")
+}
+
+priv fn resolve_ui_asset_path(ui_dir: str, req_path: str) -> str {
+    if ui_dir.trim() == "" { return "" }
+    let rel = if req_path == "/" { "/index.html" } else { req_path }
+    let low = std.text.ascii_lower_str(rel)
+    if low.contains("..") || low.contains("\\") || low.contains("%2e") || low.contains("%2f") || low.contains("\u{0}") {
+        return ""
+    }
+    let root = strip_trailing_slash(ui_dir)
+    let full = "$root$rel"
+    if is_inside(root, full) { full } else { "" }
+}
+
+priv fn wants_keep_alive(raw: str) -> bool {
+    let sep = raw.find("\r\n\r\n") ?? raw.len()
+    let head = raw[0..sep].clone()
+    let lines = head.split("\n")
+    if lines.len() == 0 { return false }
+    let is_11 = trim_cr(lines[0]).ends_with("HTTP/1.1")
+    let i: u64 = 1
+    while i < lines.len() {
+        let line = trim_cr(lines[i])
+        let col = line.find(":") ?? line.len()
+        if col < line.len() && std.text.ascii_lower_str(line[0..col].trim()) == "connection" {
+            let v = std.text.ascii_lower_str(line[col + 1..line.len()].trim())
+            if v.contains("close") { return false }
+            if v.contains("keep-alive") { return true }
+        }
+        i += 1
+    }
+    is_11
+}
+
+priv fn inspect_head(raw_head: str) -> (bool, bool, u64) {
+    let lines = raw_head.split("\n")
+    let seen_cl = false
+    let cl_val: u64 = 0
+    let i: u64 = 1
+    while i < lines.len() {
+        let line = trim_cr(lines[i])
+        let col = line.find(":") ?? line.len()
+        if col < line.len() {
+            let k = std.text.ascii_lower_str(line[0..col].trim())
+            if k == "transfer-encoding" { return (false, false, 0) }
+            if k == "content-length" {
+                if seen_cl { return (false, false, 0) }
+                let parsed = std.num.parse_u64(line[col + 1..line.len()].trim()) ?? return (false, false, 0)
+                if parsed > 65536 { return (false, true, parsed) }
+                seen_cl = true
+                cl_val = parsed
+            }
+        }
+        i += 1
+    }
+    (true, false, cl_val)
+}
+
+priv fn read_http_request_strict(client: std.os.Fd) -> ReadOutcome needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    let total: u64 = 0
+    while total < 65536 {
+        let n = std.sys.Net.recv_upto(client, mut buf, 65536 - total) ?? 0
+        if n == 0 { break }
+        total += n
+        let cur = buf.to_str() ?? return .BadRequest
+        let sep = cur.find("\r\n\r\n") ?? cur.len()
+        if sep < cur.len() {
+            let (ok, too_large, need) = inspect_head(cur[0..sep])
+            if too_large { return .TooLarge }
+            if !ok { return .BadRequest }
+            if sep + 4 + need > 65536 { return .TooLarge }
+            if cur.len() - (sep + 4) >= need { return .Ok(cur) }
+        }
+    }
+    let final_s = buf.to_str() ?? return .BadRequest
+    if final_s == "" { .Closed } else { .Ok(final_s) }
+}
+
+priv fn build_coverage_matrix_json(state: PersistedState, pid: str) -> str {
+    let rows = ""
+    let count: u64 = 0
+    for c in state.cases {
+        if c.project_id != pid { continue }
+        let st = "unrun"
+        let i = state.runs.len()
+        while i > 0 {
+            i -= 1
+            if state.runs[i].project_id == pid && state.runs[i].case_id == c.id {
+                st = state.runs[i].status.clone()
+                break
+            }
+        }
+        if count > 0 { rows.push(",") }
+        rows.push("{\"case_id\":${std.json.encode(c.id)},\"title\":${std.json.encode(c.title)},\"kind\":${std.json.encode(c.kind)},\"status\":\"$st\"}")
+        count += 1
+    }
+    "{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"items\":[$rows],\"total\":$count}"
+}
+
+priv fn build_report(state: PersistedState, pid: str, part: str) -> (str, str) {
+    let p: u64 = 0
+    let f: u64 = 0
+    let bugs = ""
+    for r in state.runs {
+        if r.project_id != pid { continue }
+        if r.status == "passed" { p += 1 }
+        else if r.status == "failed" {
+            f += 1
+            bugs.push("- `${r.case_id}` (${r.id}): ${r.reason}\n")
+        }
+    }
+    if part == "markdown" {
+        return ("text/markdown; charset=utf-8", "# Test Report: $pid\n\n- Passed: $p\n- Failed: $f\n\n## Failures\n$bugs")
+    }
+    if part == "bugs" {
+        return ("text/markdown; charset=utf-8", "# Bugs: $pid\n\n$bugs")
+    }
+    ("application/json; charset=utf-8", "{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"passed\":$p,\"failed\":$f}")
+}
+
+priv fn route_request(req: HttpRequest, state: PersistedState, required_token: str) -> RouteResult {
+    if !validate_request_boundary(req.host, req.origin) {
+        return rr_err(403, "Forbidden", "untrusted_host_or_origin", state)
+    }
+    let is_write = req.method == "POST" || req.method == "PUT" || req.method == "PATCH" || req.method == "DELETE"
+    if is_write && required_token != "" && !verify_host_bearer(required_token, req.auth) {
+        return rr_err(401, "Unauthorized", "invalid_or_missing_bearer_token", state)
+    }
+    let m = req.method
+    let p = req.path
+    if m == "GET" && (p == "/api/status" || p == "/api/diagnostics") {
+        return rr(200, "OK", "{\"ok\":true,\"version\":\"0.3.0\",\"store\":\"bsqlite\",\"runner\":\"playwright-cli\",\"api_replay\":true,\"revision\":${state.revision},\"projects\":${state.projects.len()},\"cases\":${state.cases.len()},\"runs\":${state.runs.len()},\"knowledge\":${state.knowledge.len()}}", state, false)
+    }
+    if m == "GET" && p == "/api/dashboard" {
+        let (pass_n, fail_n, other_n) = run_counts(state)
+        let rate_json = match pass_rate_bps(pass_n, fail_n) { .Some(v) => "$v", .None => "null" }
+        return rr(200, "OK", "{\"ok\":true,\"projects\":${state.projects.len()},\"cases\":${state.cases.len()},\"runs\":${state.runs.len()},\"recordings\":${state.recordings.len()},\"passed\":$pass_n,\"failed\":$fail_n,\"other\":$other_n,\"pass_rate_bps\":$rate_json}", state, false)
+    }
+    if m == "GET" && p == "/api/state-revision" { return rr(200, "OK", "{\"revision\":${state.revision}}", state, false) }
+    if m == "GET" && p == "/api/events" { return RouteResult { response: http_sse_snapshot(state), state: state.clone(), dirty: false } }
+    if m == "GET" && p == "/api/system/patch-status" { return rr(200, "OK", "{\"ok\":true,\"update_available\":false}", state, false) }
+    if m == "GET" && p == "/api/projects" { return rr(200, "OK", "{\"items\":${std.json.encode(state.projects)},\"total\":${state.projects.len()}}", state, false) }
+    if m == "POST" && p == "/api/projects" {
+        let item = std.json.decode<ProjectItem>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        let next = state.clone()
+        if !upsert_project(mut next, item) { return rr_err(400, "Bad Request", "invalid_project", state) }
+        return rr(200, "OK", "{\"ok\":true,\"id\":${std.json.encode(item.id)}}", next, true)
+    }
+    if m == "DELETE" && p == "/api/projects" {
+        let parsed = std.json.decode<IdReq>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        let next = state.clone()
+        if !delete_project(mut next, parsed.id) { return rr_err(404, "Not Found", "project_not_found", state) }
+        return rr(200, "OK", "{\"ok\":true,\"deleted\":${std.json.encode(parsed.id)}}", next, true)
+    }
+    if m == "GET" && p == "/api/cases" {
+        let pid = query_param(req.query, "project_id")
+        let items: Vec<CaseItem> = []
+        for c in state.cases { if pid == "" || c.project_id == pid { items.push(c.clone()) } }
+        return rr(200, "OK", "{\"items\":${std.json.encode(items)},\"total\":${items.len()}}", state, false)
+    }
+    if m == "POST" && p == "/api/cases" {
+        let item = std.json.decode<CaseItem>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        let next = state.clone()
+        let (ok, err) = upsert_case(mut next, item)
+        if !ok { return rr_err(if err == "api_oracle_status_only" { 422 } else { 400 }, "Unprocessable Entity", err, state) }
+        return rr(200, "OK", "{\"ok\":true,\"id\":${std.json.encode(item.id)}}", next, true)
+    }
+    if m == "DELETE" && p == "/api/cases" {
+        let parsed = std.json.decode<IdReq>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        let pid = query_param(req.query, "project_id")
+        let next = state.clone()
+        let target_pid = pid.clone()
+        if target_pid == "" {
+            for c in next.cases { if c.id == parsed.id { target_pid = c.project_id.clone(); break } }
+        }
+        if !delete_case(mut next, target_pid, parsed.id) { return rr_err(404, "Not Found", "case_not_found", state) }
+        return rr(200, "OK", "{\"ok\":true,\"deleted\":${std.json.encode(parsed.id)}}", next, true)
+    }
+    if m == "GET" && p == "/api/runs" {
+        let pid = query_param(req.query, "project_id")
+        let items: Vec<RunItem> = []
+        for r in state.runs { if pid == "" || r.project_id == pid { items.push(r.clone()) } }
+        return rr(200, "OK", "{\"items\":${std.json.encode(items)},\"total\":${items.len()}}", state, false)
+    }
+    if m == "GET" && p == "/api/results" {
+        let items: Vec<RunItem> = []
+        for r in state.runs { if is_terminal_status(r.status) { items.push(r.clone()) } }
+        return rr(200, "OK", "{\"items\":${std.json.encode(items)},\"total\":${items.len()}}", state, false)
+    }
+    if m == "POST" && p == "/api/runs/start" {
+        let run = std.json.decode<RunItem>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        let next = state.clone()
+        let (ok, err) = start_run_record(mut next, run)
+        if !ok { return rr_err(if err == "duplicate_run_id" { 409 } else { 400 }, "Bad Request", err, state) }
+        return rr(200, "OK", "{\"ok\":true,\"status\":\"running\"}", next, true)
+    }
+    if m == "POST" && p == "/api/runs/finish" {
+        let req_f = std.json.decode<FinishRunBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        let next = state.clone()
+        let (ok, out) = finish_run_record(mut next, req_f.id, req_f.status, req_f.reason)
+        if !ok { return rr_err(409, "Conflict", out, state) }
+        return rr(200, "OK", "{\"ok\":true,\"status\":\"$out\"}", next, true)
+    }
+    if m == "POST" && p == "/api/runs/cancel" {
+        let parsed = std.json.decode<IdReq>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        let next = state.clone()
+        let (ok, out) = cancel_run_record(mut next, parsed.id)
+        if !ok { return rr_err(409, "Conflict", out, state) }
+        return rr(200, "OK", "{\"ok\":true,\"status\":\"$out\"}", next, true)
+    }
+    if m == "GET" && p.starts_with("/api/runs/") && p.len() > 10 {
+        let rid = p[10..p.len()]
+        for r in state.runs { if r.id == rid { return rr(200, "OK", std.json.encode(r), state, false) } }
+        return rr_err(404, "Not Found", "run_not_found", state)
+    }
+    if m == "DELETE" && p == "/api/runs" {
+        let parsed = std.json.decode<IdReq>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        let next = state.clone()
+        let .Some(idx) = next.runs.find_index({ r => r.id == parsed.id }) else { return rr_err(404, "Not Found", "run_not_found", state) }
+        let _ = next.runs.remove(idx) ?? return rr_err(500, "Internal Server Error", "delete_failed", state)
+        return rr(200, "OK", "{\"ok\":true,\"deleted\":${std.json.encode(parsed.id)}}", next, true)
+    }
+    if m == "GET" && p == "/api/knowledge" {
+        let items = kb_list(state, query_param(req.query, "project_id"))
+        return rr(200, "OK", "{\"items\":${std.json.encode(items)},\"total\":${items.len()}}", state, false)
+    }
+    if m == "POST" && p == "/api/knowledge/upsert" {
+        let parsed = std.json.decode<KbUpsertBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        let next = state.clone()
+        let saved = kb_upsert(mut next, KnowledgeItem {
+            id: parsed.id, project_id: parsed.project_id, category: parsed.category,
+            title: parsed.title, content: parsed.content
+        })
+        return rr(200, "OK", std.json.encode(saved), next, true)
+    }
+    if m == "DELETE" && p == "/api/knowledge" {
+        let parsed = std.json.decode<IdReq>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        let next = state.clone()
+        if !kb_delete(mut next, parsed.id) { return rr_err(404, "Not Found", "kb_not_found", state) }
+        return rr(200, "OK", "{\"ok\":true,\"deleted\":${std.json.encode(parsed.id)}}", next, true)
+    }
+    if m == "GET" && p == "/api/recordings" {
+        let pid = query_param(req.query, "project_id")
+        let items: Vec<RecordingSession> = []
+        for r in state.recordings { if pid == "" || r.project_id == pid { items.push(r.clone()) } }
+        return rr(200, "OK", "{\"items\":${std.json.encode(items)},\"total\":${items.len()}}", state, false)
+    }
+    if m == "POST" && p == "/api/recordings/start" {
+        let b = std.json.decode<StartRecBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        let next = state.clone()
+        let (st, body, dirty) = rec_start(mut next, b)
+        return rr(st, if st == 200 { "OK" } else { "Error" }, body, next, dirty)
+    }
+    if m == "POST" && p == "/api/recordings/step" {
+        let b = std.json.decode<RecStepBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        let next = state.clone()
+        let (st, body, dirty) = rec_step(mut next, b.recording_id, RecordedStep { action: b.action, by: b.by, target: b.target, value: b.value })
+        return rr(st, if st == 200 { "OK" } else { "Error" }, body, next, dirty)
+    }
+    if m == "POST" && (p == "/api/recordings/undo" || p == "/api/recordings/cancel" || p == "/api/recordings/finish") {
+        let b = std.json.decode<RecIdBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        let next = state.clone()
+        let (st, body, dirty) = if p.ends_with("/undo") { rec_undo(mut next, b.recording_id) }
+            else if p.ends_with("/cancel") { rec_cancel(mut next, b.recording_id) }
+            else { rec_finish(mut next, b.recording_id) }
+        return rr(st, if st == 200 { "OK" } else { "Error" }, body, next, dirty)
+    }
+    if m == "GET" && p == "/api/settings" { return rr(200, "OK", std.json.encode(state.settings), state, false) }
+    if m == "PUT" && p == "/api/settings" {
+        let s = std.json.decode<SettingsItem>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        let next = state.clone()
+        next.settings = s
+        return rr(200, "OK", std.json.encode(next.settings), next, true)
+    }
+    if m == "GET" && p == "/api/secrets" { return rr(200, "OK", "{\"items\":${std.json.encode(state.secrets)},\"total\":${state.secrets.len()}}", state, false) }
+    if m == "POST" && p == "/api/secrets" {
+        let s = std.json.decode<SecretUpsertBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        if !is_valid_var_name(s.name) { return rr_err(400, "Bad Request", "invalid_secret_name", state) }
+        let next = state.clone()
+        let meta = SecretMetaItem { name: s.name.clone(), kind: s.kind.clone(), description: scrub_text(s.description, 200), project_id: s.project_id.clone(), updated_at: s.updated_at.clone(), has_value: s.value != "" }
+        if next.secrets.find_index({ x => x.name == s.name }) is .Some(idx) { next.secrets[idx] = meta.clone() } else { next.secrets.push(meta.clone()) }
+        return rr(200, "OK", std.json.encode(meta), next, true)
+    }
+    if p.starts_with("/api/secrets/") && p.len() > 13 {
+        let sname = p[13..p.len()]
+        if m == "DELETE" {
+            let next = state.clone()
+            let .Some(idx) = next.secrets.find_index({ x => x.name == sname }) else { return rr_err(404, "Not Found", "secret_not_found", state) }
+            let _ = next.secrets.remove(idx) ?? return rr_err(500, "Internal Server Error", "delete_failed", state)
+            return rr(200, "OK", "{\"ok\":true,\"deleted\":${std.json.encode(sname)}}", next, true)
+        }
+        if m == "GET" {
+            for x in state.secrets { if x.name == sname { return rr(200, "OK", std.json.encode(x), state, false) } }
+            return rr_err(404, "Not Found", "secret_not_found", state)
+        }
+    }
+    if m == "GET" && p == "/api/tasks" { return rr(200, "OK", "{\"items\":${std.json.encode(state.tasks)},\"total\":${state.tasks.len()}}", state, false) }
+    if m == "POST" && p == "/api/tasks" {
+        let t = std.json.decode<TaskItem>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        let next = state.clone()
+        next.tasks.push(t.clone())
+        return rr(200, "OK", std.json.encode(t), next, true)
+    }
+    if m == "GET" && (p == "/api/data/status" || p == "/api/data/export") {
+        return rr(200, "OK", if p.ends_with("/export") { std.json.encode(state) } else { "{\"ok\":true,\"store\":\"bsqlite\",\"revision\":${state.revision},\"projects\":${state.projects.len()},\"cases\":${state.cases.len()},\"runs\":${state.runs.len()}}" }, state, false)
+    }
+    if m == "POST" && p == "/api/data/import" {
+        let imported = std.json.decode<PersistedState>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        return rr(200, "OK", "{\"ok\":true,\"projects\":${imported.projects.len()}}", imported, true)
+    }
+    if m == "POST" && p == "/api/data/clear" { return rr(200, "OK", "{\"ok\":true}", empty_state(), true) }
+    if m == "GET" && (p == "/api/platform-accounts" || p == "/api/project-materials" || p == "/api/sync/conflicts") {
+        return rr(200, "OK", "{\"items\":[],\"total\":0}", state, false)
+    }
+    if m == "GET" && p == "/api/sync" { return rr(200, "OK", "{\"ok\":true,\"conflicts\":[],\"exports\":[]}", state, false) }
+    let inv_pid = extract_project_subpath(p, "/inventory")
+    if inv_pid != "" {
+        if m == "GET" { let (st, body) = get_project_inventory_json(state, inv_pid); return rr(st, if st == 200 { "OK" } else { "Error" }, body, state, false) }
+        if m == "PUT" {
+            let snap = std.json.decode<InventorySnapshot>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+            let next = state.clone()
+            let (st, body, dirty) = put_inventory_snapshot(mut next, inv_pid, snap)
+            return rr(st, if st == 200 { "OK" } else { "Error" }, body, next, dirty)
+        }
+    }
+    let kp_pid = extract_project_subpath(p, "/knowledge")
+    if m == "GET" && kp_pid != "" {
+        let items = kb_list(state, kp_pid)
+        return rr(200, "OK", "{\"items\":${std.json.encode(items)},\"total\":${items.len()}}", state, false)
+    }
+    let ks_pid = extract_project_subpath(p, "/knowledge-search")
+    if m == "GET" && ks_pid != "" {
+        let items = kb_search(state, ks_pid, query_param(req.query, "q"))
+        return rr(200, "OK", "{\"items\":${std.json.encode(items)},\"total\":${items.len()}}", state, false)
+    }
+    let ctx_pid = extract_project_subpath(p, "/active-context")
+    if ctx_pid != "" {
+        if m == "GET" {
+            let .Some(ctx) = read_project_context(state, ctx_pid) else { return rr_err(404, "Not Found", "project_not_found", state) }
+            return rr(200, "OK", ctx, state, false)
+        }
+        if m == "PUT" {
+            let patch = std.json.decode<ContextPatchBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+            let next = state.clone()
+            let .Some(idx) = find_project_index(next.projects, ctx_pid) else { return rr_err(404, "Not Found", "project_not_found", state) }
+            let proj = next.projects[idx].clone()
+            if !activate_project_context(mut proj, patch.environment_id, patch.account_id) { return rr_err(400, "Bad Request", "invalid_context", state) }
+            next.projects[idx] = proj
+            let body = read_project_context(next, ctx_pid) ?? "{}"
+            return rr(200, "OK", body, next, true)
+        }
+    }
+    let env_pid = extract_project_subpath(p, "/environments")
+    if m == "PUT" && env_pid != "" {
+        let parsed = std.json.decode<ProjectEnvsBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        let next = state.clone()
+        let .Some(idx) = find_project_index(next.projects, env_pid) else { return rr_err(404, "Not Found", "project_not_found", state) }
+        next.projects[idx].environments = parsed.environments
+        next.projects[idx].active_environment_id = parsed.active_environment_id
+        return rr(200, "OK", std.json.encode(next.projects[idx]), next, true)
+    }
+    let cov_pid = extract_project_subpath(p, "/coverage/matrix")
+    if m == "GET" && cov_pid != "" { return rr(200, "OK", build_coverage_matrix_json(state, cov_pid), state, false) }
+    let gap_pid = extract_project_subpath(p, "/coverage/gaps")
+    if m == "GET" && gap_pid != "" { return rr(200, "OK", "{\"ok\":true,\"project_id\":${std.json.encode(gap_pid)},\"gaps\":[]}", state, false) }
+    let et_pid = extract_project_subpath(p, "/execution-tree")
+    if m == "GET" && et_pid != "" { return rr(200, "OK", build_coverage_matrix_json(state, et_pid), state, false) }
+    let dg_pid = extract_project_subpath(p, "/design/generate")
+    if m == "POST" && dg_pid != "" { return rr(200, "OK", "{\"ok\":true,\"project_id\":${std.json.encode(dg_pid)},\"scenarios\":[]}", state, false) }
+    let rpt_pid = extract_project_subpath(p, "/report")
+    if m == "GET" && rpt_pid != "" {
+        let (ct, body) = build_report(state, rpt_pid, query_param(req.query, "part"))
+        return RouteResult { response: http_typed_response(200, "OK", ct, body), state: state.clone(), dirty: false }
+    }
+    let fl_pid = extract_project_subpath(p, "/folders")
+    if fl_pid != "" {
+        if m == "GET" {
+            let items: Vec<FolderItem> = []
+            for f in state.folders { if f.project_id == fl_pid { items.push(f.clone()) } }
+            return rr(200, "OK", "{\"items\":${std.json.encode(items)},\"total\":${items.len()}}", state, false)
+        }
+        if m == "POST" {
+            let f = std.json.decode<FolderItem>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+            let next = state.clone()
+            let item = FolderItem { id: f.id.clone(), project_id: fl_pid.clone(), name: f.name.clone(), parent_id: f.parent_id.clone() }
+            next.folders.push(item.clone())
+            return rr(200, "OK", std.json.encode(item), next, true)
+        }
+    }
+    let mv_pid = extract_project_subpath(p, "/folders/move-cases")
+    if m == "POST" && mv_pid != "" {
+        let mv = std.json.decode<MoveCasesBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        let next = state.clone()
+        for c in mut next.cases {
+            if c.project_id == mv_pid && mv.case_ids.contains(c.id) { c.folder_id = mv.folder_id.clone() }
+        }
+        return rr(200, "OK", "{\"ok\":true}", next, true)
+    }
+    if m == "GET" && p.starts_with("/api/projects/") && p.ends_with("/script") {
+        let inner = p[14..p.len() - 7].clone()
+        let parts = inner.split("/cases/")
+        if parts.len() == 2 {
+            let .Some(scr) = latest_case_script(state, parts[0], parts[1]) else { return rr_err(404, "Not Found", "script_not_found", state) }
+            return rr(200, "OK", "{\"ok\":true,\"script\":${std.json.encode(scr)}}", state, false)
+        }
+    }
+    if m == "GET" && p.starts_with("/api/projects/") && !p[14..p.len()].contains("/") {
+        let pid = p[14..p.len()]
+        let .Some(idx) = find_project_index(state.projects, pid) else { return rr_err(404, "Not Found", "project_not_found", state) }
+        return rr(200, "OK", std.json.encode(state.projects[idx]), state, false)
+    }
+    rr_err(404, "Not Found", "not_found", state)
+}
+
+priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, http.Client } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port: port }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 }) catch {
+        std.sys.IoError { .. } => { let _ = write_json_line("{\"error\":\"bind_failed\",\"port\":$port}"); return 3 }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let token = std.sys.Env.var("AUTOSKILL_HOST_TOKEN") ?? ""
+    let ui_dir = std.sys.Env.var("AUTOSKILL_UI_DIR") ?? "frontend"
+    let bound_port = std.sys.Net.local_port(listener) ?? port
+    let _ = write_json_line("{\"event\":\"listening\",\"port\":$bound_port,\"store\":\"bsqlite\",\"ui_dir\":${std.json.encode(ui_dir)}}")
+    let served: u64 = 0
+    while max_requests == 0 || served < max_requests {
+        let client = std.sys.Net.accept(listener) ?? break
+        let conn_reqs: u64 = 0
+        while conn_reqs < 64 && (max_requests == 0 || served < max_requests) {
+            let keep_alive = false
+            let should_close = false
+            let resp_out = ""
+            match read_http_request_strict(client) {
+                .Closed => { break }
+                .TooLarge => { resp_out = http_json_response(413, "Payload Too Large", "{\"error\":\"payload_too_large\"}"); should_close = true }
+                .BadRequest => { resp_out = http_json_response(400, "Bad Request", "{\"error\":\"malformed_http_request\"}"); should_close = true }
+                .Ok(raw) => {
+                    keep_alive = wants_keep_alive(raw)
+                    let req = parse_http_request(raw)
+                    if req.method == "GET" && is_static_ui_path(req.path) {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else {
+                            let asset = resolve_ui_asset_path(ui_dir, req.path)
+                            if asset == "" { resp_out = http_json_response(403, "Forbidden", "{\"error\":\"invalid_static_path\"}") }
+                            else if !(std.sys.Fs.exists(asset) ?? false) { resp_out = http_json_response(404, "Not Found", "{\"error\":\"ui_asset_not_found\"}") }
+                            else { resp_out = http_typed_response(200, "OK", static_content_type(asset), std.sys.Fs.read_text(asset) ?? "") }
+                        }
+                    } else if req.method == "POST" && req.path == "/api/browser/run-pw" {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else if token != "" && !verify_host_bearer(token, req.auth) {
+                            resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
+                        } else {
+                            let pw_req = std.json.decode<RunPwBody>(req.body) ?? RunPwBody { cmd: "" }
+                            if pw_req.cmd == "" { resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_run_pw_json\"}") }
+                            else {
+                                let (code, timed_out, out_s, err_s) = run_pw_checked(pw_req.session, pw_req.cmd, pw_req.args)
+                                let ok_s = code == 0 && !timed_out
+                                resp_out = http_json_response(if timed_out { 504 } else { 200 }, if timed_out { "Gateway Timeout" } else { "OK" }, "{\"ok\":$ok_s,\"exit_code\":$code,\"timed_out\":$timed_out,\"stdout\":${std.json.encode(out_s)},\"stderr\":${std.json.encode(err_s)}}")
+                            }
+                        }
+                    } else if req.method == "POST" && req.path == "/api/runs" {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else if token != "" && !verify_host_bearer(token, req.auth) {
+                            resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
+                        } else {
+                            let b = std.json.decode<RunCreateBody>(req.body) ?? RunCreateBody {}
+                            if b.items.len() > 0 {
+                                let results = ""
+                                let ri: u64 = 0
+                                for item in b.items {
+                                    let rid = "run_${served}_${ri}"
+                                    let (_, rb) = execute_case_replay(data_dir, ReplayTarget {
+                                        project_id: item.project_id.clone(), case_id: item.case_id.clone(), run_id: rid
+                                    })
+                                    if ri > 0 { results.push(",") }
+                                    results.push(rb)
+                                    ri += 1
+                                }
+                                resp_out = http_json_response(200, "OK", "{\"ok\":true,\"items\":[$results]}")
+                            } else if b.execute && b.project_id != "" && b.case_id != "" {
+                                let rid = if b.id != "" { b.id.clone() } else { "run_$served" }
+                                let (rc, rb) = execute_case_replay(data_dir, ReplayTarget {
+                                    project_id: b.project_id.clone(), case_id: b.case_id.clone(), run_id: rid
+                                })
+                                resp_out = http_json_response(if rc == 0 || rc == 1 { 200 } else { 400 }, "OK", rb)
+                            } else if b.id != "" {
+                                let fresh = load_state(data_dir)
+                                let (ok, err) = start_run_record(mut fresh, RunItem { id: b.id, project_id: b.project_id, case_id: b.case_id, status: "running", reason: "", kind: b.kind })
+                                if !ok { resp_out = http_json_response(400, "Bad Request", "{\"error\":${std.json.encode(err)}}") }
+                                else if !save_state(data_dir, mut fresh) { resp_out = http_json_response(500, "Internal Server Error", "{\"error\":\"db_write_failed\"}") }
+                                else { resp_out = http_json_response(200, "OK", "{\"ok\":true,\"status\":\"running\"}") }
+                            } else {
+                                resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_run_payload\"}")
+                            }
+                        }
+                    } else {
+                        let fresh = load_state(data_dir)
+                        let res = route_request(req, fresh, token)
+                        if res.dirty {
+                            let next_st = res.state.clone()
+                            if !save_state(data_dir, mut next_st) {
+                                resp_out = http_json_response(500, "Internal Server Error", "{\"error\":\"persistence_write_failed\"}")
+                            } else {
+                                resp_out = res.response
+                            }
+                        } else {
+                            resp_out = res.response
+                        }
+                    }
+                    if keep_alive && resp_out.contains("Connection: close\r\n") {
+                        resp_out = resp_out.replace("Connection: close\r\n", "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=64\r\n")
+                    }
+                }
+            }
+            let _ = std.sys.Net.send(client, std.bytes.of_str(resp_out).view_of()) catch { std.sys.IoError { .. } => { should_close = true } }
+            served += 1
+            conn_reqs += 1
+            if should_close || !keep_alive { break }
+        }
+        std.sys.Net.shutdown_write(client) catch {
+            std.sys.IoError { .. } => { std.sys.Net.close_quiet(move client); continue }
+        }
+        std.sys.Net.close_quiet(move client)
+    }
+    0
+}

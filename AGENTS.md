@@ -2,18 +2,27 @@
 
 用户的建议有时可能不正确，所以请先核实问题本身。请在 95% 置信区间内做定量分析推测。
 
-## 项目环境与常用命令
+## 项目结构（单一 Blood 包 + Skills + 纯前端三块架构）
 
-- **技术栈**：Node.js `>=24`（原生执行 `.mts` 类型擦除）、**TypeScript `7.1.2`**（`strict: true` + `erasableSyntaxOnly: true`）、**pnpm `12.30.1`**、oxlint `1.98.0`（接入 `tsrs-lint` 类型感知后端）、DeepSeek Harness 插件（`dsh-plugin-autoskill`）
-- **包管理器**：统一使用 `pnpm`（禁止新增 `package-lock.json`，使用 `pnpm install` / `pnpm run`）
-- **TypeScript 静态检查**：`pnpm run lint:ts`（零依赖严格校验，CI 门禁） / `pnpm run typecheck`（`tsrs --noEmit`） / `pnpm run lint:oxlint`（`oxlint --type-aware .`）
-- **规则检查**：`pnpm run check:fast`（仅检查改动文件） / `pnpm run check`（全量检查）
-- **静态检查**：`pnpm run lint:landmines`
-- **单元测试**：`pnpm run test:unit:fast` / `pnpm run test:unit`（单文件调试：`node --test <file>`）
-- **全量测试**：`pnpm test`
-- **冒烟与专项校验**：`pnpm run verify:node24` / `pnpm run verify:mock-platform`
+- **`cli/`**：**唯一 Blood 包 `autoskill_bin`**（无独立 `backend/` 目录），直连 `bsqlite`（`autoskill.db`）存储与知识库（`kb`），内置 `http` 客户端做原生 API 接口回放，经 [`microsoft/playwright-cli`](https://github.com/microsoft/playwright-cli)（`@playwright/cli`）转发所有浏览器操作，并提供极薄 `serve`/`ui` 子命令托管 `frontend/` 并转发 `/api/*` 请求。
+- **`skills/`**：`skills/autoskill/` 存放面向 AI 的技能文档（`SKILL.md` 与 `references/`）、入口脚本与靶场示例；`skills/blood/` 存放 Blood 官方指南。
+- **`frontend/`**：纯 HTML/CSS/JS 前端静态资源（零 TypeScript，由 `cli/` 的 `serve`/`ui` 子命令托管）。
+- **根级配置**：`workspace.blood`（仅 `members: ["cli"]`）与 `package.lock`（仅 `bsqlite` 与 `http` 及其传递依赖共 6 个官方包）；`scripts/check.sh` 与 `scripts/verify-replay.ps1` 为校验脚本；`preview/` 为离线静态预览页。
 
-## 核心编码原则（参考 X / GitHub 热门 Karpathy 4 原则）
+> 除 `frontend/` 外严禁新增任何 `.ts` / `.mts` / `.cts` / `.tsx` 代码（当前全仓零 TS 文件）；严禁重新引入 `playwright-core`、独立 `backend/` 目录或无真实消费方的零 IO `*_protocol.blood` / `/eval` 镜像层。
+
+## 工具链与常用命令
+
+- **核心技术栈**：Blood `0.0.23` + `clang` + `lld` + Node.js `>=24` & `@playwright/cli`（仅用于 `playwright-cli` 浏览器子进程）
+- **环境变量**：若 `blood` 不在 `PATH`，使用 `BLOOD_HOME=/tmp/blood-home`、`BLOOD_CC=clang` 与 `/tmp/blood-home/bin/blood`；数据库目录通过 `AUTOSKILL_DATA_DIR` 指定（默认 `<tmp>/autoskill-blood-data`）
+- **拉取依赖**：`blood pkg fetch`
+- **静态检查与门禁**：`blood check` / `blood lint`（或 `./scripts/check.sh gate`）
+- **单元测试**：`blood test`（或 `./scripts/check.sh test`）
+- **VM 属性测试（PBT）**：`blood test --engine vm --seeds 0:50 -k "pbt:"`
+- **非 release 运行**：`blood run autoskill_bin.main -- <subcommand> ...`（**除非用户明确要求，不要自动跑 `blood build --release`**）
+- **Blood 语法铁律**：详见 `skills/blood/SKILL.md`（仅 `//`/`///` 注释、无 `let mut`、无尾分号、显式 `pub`/`priv`、显式 capability `needs { ... } fails { ... }`）
+
+## 核心编码原则（Karpathy 4 原则）
 
 ### 1. 先思考再编码（Think Before Coding）
 
@@ -25,51 +34,36 @@
 ### 2. 极简优先（Simplicity First）
 
 - **用最少的代码解决当前问题，拒绝任何投机性设计。**
-- 不添加需求之外的功能、配置项或“未来扩展性”。
+- 不添加需求之外的功能、配置项或“未来扩展性”；按真实调用链按需迁移。
 - 不为仅使用一次的逻辑抽抽象层，不为不可能发生的场景写冗余错误处理。
-- 自检标准：资深工程师看了会不会觉得“过度复杂”？如果会，重写简化（能用 50 行写完就不要写 200 行）。
+- 资深工程师看了会不会觉得“过度复杂”？如果会，重写简化。
 
 ### 3. 外科手术式修改（Surgical Changes）
 
 - **只动必须修改的代码，只清理你自己改动产生的垃圾。**
 - 修改现有代码时，不要顺手“优化”相邻代码、注释或格式，不要重构没坏的东西。
 - 保持仓库原有代码风格，即使你个人偏好不同。
-- 发现无关的死代码时，仅在回复中提及，不要擅自删除；但要清理你本次改动导致未使用的导入、变量或函数。
-- 自检标准：diff 中的每一行改动都应直接对应本次任务需求。
+- 发现无关的死代码时仅在回复中提及，不要擅自删除；清理你本次改动导致未使用的代码。
 
 ### 4. 目标驱动执行（Goal-Driven Execution）
 
 - **将任务转化为可验证的成功标准，循环执行直到验证通过。**
-- 修 Bug：先写/定位能稳定复现问题的测试，再修复直到通过。
-- 加校验或新功能：明确边界用例与预期输出，跑通对应测试。
-- 重构：确保重构前后测试均通过，分步小步验证，不要把验证全堆到最后。
-- 对多步任务先给出简洁的“步骤 → 验证”计划。
-
-> 例外：对于错别字修正、显而易见的单行改动等极小任务，可跳过繁琐推理，直接精准完成。
+- 修 Bug：先定位能稳定复现问题的测试，再修复直到通过。
+- 加功能/校验：明确边界用例与预期输出，跑通对应测试与 `blood lint`。
+- 重构：分步小步验证，确保 `blood check`、`blood lint`、`blood test` 与 VM PBT 均通过。
 
 ## 行动边界
 
 - **Always（始终执行）**
-  - 完成代码修改后，运行与改动相关的最小验证命令（如 `pnpm run check:fast`、`pnpm run test:unit:fast`），如实报告结果。
+  - 完成 Blood 代码修改后，运行 `blood check`、`blood lint` 与相关测试（`blood test` / VM PBT），如实报告结果。
   - 若任务涉及跨平台逻辑，留意 `win32` 与 `linux` 兼容性。
 - **Ask First（先确认）**
-  - 新增或升级依赖（`package.json` / `pnpm-lock.yaml`）。
-  - 修改 `.github/workflows`、发布脚本或大范围跨模块重构。
+  - 新增或升级依赖（`package.lock` / `package.json` / `pnpm-lock.yaml`）。
+  - 修改 CI 工作流、发布脚本或大范围跨模块重构。
   - 删除已有公开接口、配置文件或数据文件。
 - **Never（禁止）**
   - 提交任何密钥、Token、`.env` 或凭据文件到仓库。
   - 对 `main` 分支执行强推（`git push --force`）。
-  - 未经要求大面积格式化或改动与任务无关的文件。
-
-## 兼容性约束
-
-- 不要保留向后兼容性，避免冗余双轨逻辑与历史包袱。
-- Skill 变更需通过 `Checks + Hill-climbing` 二元校验与 holdout 对比。
-- 改动代码或测试后运行 `node scripts/sync-github-ci.mts` 保持 GitHub CI 配置同步。
-
-## TypeScript 与静态检查规则（零容忍）
-
-- **严禁使用 `any`**：禁止 `: any`、`as any`、`<any>`、`any[]`、`Array<any>`、`Promise<any>`、`Record<K, any>` 等任何显式或隐式 `any`；外部未知输入统一使用 `unknown` 并通过类型守卫收窄。
-- **严禁绕过类型检查**：禁止使用 `@ts-ignore` 与 `@ts-nocheck`。
-- **Node 24 原生兼容**：所有 `.mts` 模块必须遵守 `erasableSyntaxOnly: true`（禁止 `enum` 与 `namespace`，统一使用 `as const` 对象 + 联合类型与 ES Modules）。
-- **工具链兼容性**：当前锁定最新 `tsrs@7.1.0`（Oxc TypeScript Rust 编译器，内置 TS 7.1.2 类型检查；`typescript-eslint@8.76.0` 尚只声明支持 `<6.1.0`）；显式 `any`、禁用指令、非可擦除语法与断链相对导入统一由 `pnpm run lint:ts`（`scripts/check-ts-strict.mts`）与 `pnpm run typecheck`（`tsrs --noEmit`）强制校验。
+  - 在生产密钥/TLS 上依赖未经审计的预发布 Blood `0.0.23` 原语。
+  - 绕过 `blood lint` 或添加无关的大面积格式化改动。
+  - 未经用户要求自动运行 `blood build --release`。
