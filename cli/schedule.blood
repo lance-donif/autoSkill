@@ -1,0 +1,157 @@
+namespace autoskill_bin
+
+@derive(std.Json)
+priv struct TaskRule {
+    kind: str = "manual"
+    minutes: u64 = 0
+    time: str = ""
+    days: Vec<u64> = []
+    timezone: str = "Asia/Shanghai"
+    at: str = ""
+}
+
+priv fn next_task_time(rule: TaskRule, now: i64) -> Option<i64> needs { std.sys.Clock } {
+    if rule.kind == "interval" {
+        if rule.minutes == 0 || rule.minutes > 525600 { return .None }
+        return .Some(now + rule.minutes.to_i64() * 60_000_000_000)
+    }
+    if rule.kind == "at" {
+        let at = std.time.parse_rfc3339(rule.at) ?? return .None
+        if at.ns <= now { return .None }
+        return .Some(at.ns)
+    }
+    if rule.kind != "daily" && rule.kind != "weekly" { return .None }
+    let fields = rule.time.split(":")
+    if fields.len() != 2 || fields[0].len() != 2 || fields[1].len() != 2 { return .None }
+    let hour = std.num.parse_u64(fields[0]) ?? return .None
+    let minute = std.num.parse_u64(fields[1]) ?? return .None
+    if hour > 23 || minute > 59 { return .None }
+    let days = "*"
+    if rule.kind == "weekly" {
+        if rule.days.len() == 0 || rule.days.len() > 7 { return .None }
+        days = ""
+        for day in rule.days {
+            if day > 6 { return .None }
+            if days != "" { days.push(",") }
+            days.push("${day + 1}")
+        }
+    }
+    let cron = schedule.CronSchedule.parse("$minute $hour * * $days") ?? return .None
+    if rule.timezone == "UTC" { return cron.next_after_utc(now) }
+    if rule.timezone == "Asia/Shanghai" { return cron.next_after_at_offset(now, 28800) }
+    if rule.timezone != "local" { return .None }
+    let offset = std.sys.Clock.zone_offset(std.time.Timestamp { ns: now }) ?? return .None
+    let .Some(first) = cron.next_after_at_offset(now, offset) else { return .None }
+    let actual = std.sys.Clock.zone_offset(std.time.Timestamp { ns: first }) ?? return .None
+    if actual == offset { return .Some(first) }
+    let .Some(other) = cron.next_after_at_offset(now, actual) else { return .None }
+    let check = std.sys.Clock.zone_offset(std.time.Timestamp { ns: other }) ?? return .None
+    if check != actual { return cron.next_after_at_offset(first, actual) }
+    .Some(other)
+}
+
+priv fn prepare_task(mut task: TaskItem, now: i64) -> bool needs { std.sys.Clock } {
+    let rule = task.rule.clone()
+    task.next_due = ""
+    if rule.kind == "manual" {
+        task.enabled = false
+        task.rule_text = "手动"
+        return true
+    }
+    let .Some(due) = next_task_time(rule, now) else { return false }
+    task.rule_text = if rule.kind == "daily" { "每天 ${rule.time}" }
+        else if rule.kind == "weekly" {
+            let label = ""
+            for day in rule.days { label.push("周${day + 1} ") }
+            "$label${rule.time}"
+        }
+        else if rule.kind == "interval" { "每 ${rule.minutes} 分钟" }
+        else { "单次 ${rule.at}" }
+    if task.enabled { task.next_due = std.time.format_rfc3339(std.time.Timestamp { ns: due }) }
+    true
+}
+
+priv fn run_batch(data_dir: str, entries: Vec<RunLaunchEntry>, headed: bool, prefix: str) -> (u64, str, str, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, http.Client } {
+    if entries.len() == 0 { return (422, "{\"error\":\"no_cases\"}", "blocked", "") }
+    let stamp = std.sys.Clock.wall().ns
+    let items = ""
+    let first = ""
+    let failed = false
+    let blocked = false
+    let n: u64 = 0
+    let flat: Vec<RunLaunchEntry> = []
+    for entry in entries {
+        if entry.case_ids.len() == 0 { flat.push(entry.clone()) }
+        for cid in entry.case_ids {
+            flat.push(RunLaunchEntry { project_id: entry.project_id.clone(), case_id: cid.clone(), environment_id: entry.environment_id.clone(), account_id: entry.account_id.clone() })
+        }
+    }
+    for item in flat {
+        let rid = "${prefix}_${stamp}_$n"
+        let (rc, body) = execute_case_replay(data_dir, ReplayTarget {
+            project_id: item.project_id.clone(), case_id: item.case_id.clone(), run_id: rid.clone(), headed: headed,
+            environment_id: item.environment_id.clone(), account_id: item.account_id.clone()
+        })
+        if rc > 1 { blocked = true }
+        else if first == "" { first = rid.clone() }
+        if rc == 1 { failed = true }
+        if n > 0 { items.push(",") }
+        items.push(body)
+        n += 1
+    }
+    let status = if blocked { "blocked" } else if failed { "failed" } else { "passed" }
+    let error = if blocked { ",\"error\":\"replay_blocked\"" } else { "" }
+    let json = "{\"ok\":${!blocked && !failed},\"id\":${std.json.encode(first)},\"status\":\"$status\",\"items\":[$items]$error}"
+    (if blocked { 422 } else { 200 }, json, status, first)
+}
+
+priv fn run_task(data_dir: str, state: PersistedState, task: TaskItem) -> (u64, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, http.Client } {
+    let entries: Vec<RunLaunchEntry> = []
+    if task.case_ids.len() == 0 {
+        for item in state.cases {
+            if item.project_id == task.project_id {
+                entries.push(RunLaunchEntry { environment_id: task.environment_id.clone(), account_id: task.account_id.clone(), project_id: item.project_id.clone(), case_id: item.id.clone() })
+            }
+        }
+    } else {
+        for id in task.case_ids { entries.push(RunLaunchEntry { environment_id: task.environment_id.clone(), account_id: task.account_id.clone(), project_id: task.project_id.clone(), case_id: id.clone() }) }
+    }
+    let (code, json, status, first) = run_batch(data_dir, entries, task.headed, "task")
+    let .Some(next) = load_state(data_dir) else { return (500, "{\"error\":\"db_read_failed\"}") }
+    if next.tasks.find_index({ t => t.id == task.id && t.revision == task.revision }) is .Some(i) {
+        next.tasks[i].last_status = status
+        next.tasks[i].last_run_id = first
+        next.tasks[i].last_finished = std.time.format_rfc3339(std.sys.Clock.wall())
+        if !save_state(data_dir, mut next) { return (500, "{\"error\":\"task_result_write_failed\"}") }
+    }
+    (code, json)
+}
+
+// Advance the persisted due time before replay. Only one server can commit the same revision.
+priv fn dispatch_due(data_dir: str) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, http.Client } {
+    let .Some(state) = load_state(data_dir) else { return false }
+    let now = std.sys.Clock.wall().ns
+    let pending = false
+    let i: u64 = 0
+    while i < state.tasks.len() {
+        let task = state.tasks[i].clone()
+        let idx = i
+        i += 1
+        if !task.enabled || task.rule.kind == "manual" || task.next_due == "" { continue }
+        let due = std.time.parse_rfc3339(task.next_due) ?? continue
+        pending = true
+        if due.ns > now { continue }
+        task.revision += 1
+        task.last_status = "running"
+        task.last_run_id = ""
+        task.last_finished = ""
+        if task.rule.kind == "at" || !prepare_task(mut task, now) {
+            task.enabled = false
+            task.next_due = ""
+        }
+        state.tasks[idx] = task.clone()
+        if save_state(data_dir, mut state) { let _ = run_task(data_dir, state, task) }
+        return true
+    }
+    pending
+}

@@ -146,6 +146,13 @@ priv struct FolderItem {
 
 @derive(std.Json)
 priv struct TaskItem {
+    environment_id: str = ""
+    account_id: str = ""
+    rule: TaskRule = TaskRule {}
+    headed: bool = false
+    last_status: str = ""
+    last_run_id: str = ""
+    last_finished: str = ""
     id: str
     project_id: str
     title: str
@@ -312,6 +319,10 @@ priv fn delete_project(mut state: PersistedState, pid: str) -> bool {
     while i > 0 { i -= 1; if state.runs[i].project_id == pid { let _ = state.runs.remove(i) ?? return true } }
     i = state.recordings.len()
     while i > 0 { i -= 1; if state.recordings[i].project_id == pid { let _ = state.recordings.remove(i) ?? return true } }
+    i = state.tasks.len()
+    while i > 0 { i -= 1; if state.tasks[i].project_id == pid { let _ = state.tasks.remove(i) ?? return true } }
+    i = state.loads.len()
+    while i > 0 { i -= 1; if state.loads[i].plan.project_id == pid { let _ = state.loads.remove(i) ?? return true } }
     i = state.inventory.len()
     while i > 0 { i -= 1; if state.inventory[i].project_id == pid { let _ = state.inventory.remove(i) ?? return true } }
     i = state.folders.len()

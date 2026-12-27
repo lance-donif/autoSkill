@@ -95,7 +95,7 @@ function formatSkippedReason(row) {
 
 function parseRows(items, response) {
   return items.map((item) => {
-    const runs = (Array.isArray(response?.runs) ? response.runs : []).filter((run) => run.project_id === item.project_id && typeof run.id === 'string' && run.id.trim());
+    const runs = (Array.isArray(response?.runs) ? response.runs : response?.items || []).filter((run) => run.project_id === item.project_id && typeof run.id === 'string' && run.id.trim());
     const skipped = (Array.isArray(response?.skipped) ? response.skipped : []).filter((row) => row.project_id === item.project_id && typeof row.reason === 'string' && row.reason.trim());
     const base = { project_id: item.project_id, name: item.name, item };
     if (runs.length && !skipped.length) return { ...base, state: 'accepted', runs, id: runs[0].id };

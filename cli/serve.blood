@@ -67,12 +67,16 @@ priv struct RunPwBody {
 
 @derive(std.Json)
 priv struct RunLaunchEntry {
+    case_ids: Vec<str> = []
+    environment_id: str = ""
+    account_id: str = ""
     project_id: str = ""
     case_id: str = ""
 }
 
 @derive(std.Json)
 priv struct RunCreateBody {
+    headed: bool = false
     id: str = ""
     project_id: str = ""
     case_id: str = ""
@@ -168,21 +172,27 @@ priv struct ProjectPatchBody {
 
 @derive(std.Json)
 priv struct TaskCreateBody {
+    environment_id: str = ""
+    account_id: str = ""
     id: str = ""
     project_id: str = ""
     title: str = ""
     case_ids: Vec<str> = []
     enabled: bool = true
-    rule_text: str = ""
-    next_due: str = ""
+    rule: TaskRule = TaskRule {}
+    headed: bool = false
 }
 
 @derive(std.Json)
 priv struct TaskPatchBody {
+    environment_id: Option<str> = .None
+    account_id: Option<str> = .None
+    expected_data_id: Option<str> = .None
     title: Option<str> = .None
     enabled: Option<bool> = .None
-    rule_text: Option<str> = .None
-    next_due: Option<str> = .None
+    rule: Option<TaskRule> = .None
+    headed: Option<bool> = .None
+    expected_revision: Option<u64> = .None
     case_ids: Option<Vec<str>> = .None
 }
 
@@ -452,7 +462,7 @@ priv fn scope_projects(state: PersistedState, ids: str) -> PersistedState {
     out
 }
 
-priv fn route_request(req: HttpRequest, stored: PersistedState, required_token: str, data_dir: str) -> RouteResult {
+priv fn route_request(req: HttpRequest, stored: PersistedState, required_token: str, data_dir: str) -> RouteResult needs { std.sys.Clock } {
     if !validate_request_boundary(req.host, req.origin) {
         return rr_err(403, "Forbidden", "untrusted_host_or_origin", stored)
     }
@@ -469,7 +479,7 @@ priv fn route_request(req: HttpRequest, stored: PersistedState, required_token: 
     route_data(req, stored, data_dir)
 }
 
-priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> RouteResult {
+priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> RouteResult needs { std.sys.Clock } {
     let m = req.method
     let p = req.path
     let data_id = std.path.normalize(data_dir)
@@ -523,7 +533,9 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
             rec_cnt += 1
         }
         let exec_n = pass_n + fail_n + other_n
-        let body = "{\"ok\":true,\"projects\":${state.projects.len()},\"cases\":${state.cases.len()},\"runs\":${state.runs.len()},\"recordings\":${state.recordings.len()},\"passed\":$pass_n,\"failed\":$fail_n,\"other\":$other_n,\"pass_rate_bps\":$rate_json,\"summary\":{\"results\":{\"executions\":$exec_n,\"passed\":$pass_n,\"failed\":$fail_n,\"blocked\":0},\"cases\":{\"total\":${state.cases.len()},\"ui\":$ui_n,\"api\":$api_n,\"added\":0},\"runs\":{\"total\":${state.runs.len()},\"latest_batch\":{\"pass_rate\":$pr_dec,\"passed\":$pass_n,\"failed\":$fail_n,\"blocked\":0,\"total\":$exec_n}},\"trend\":{\"unit\":\"day\",\"points\":[]},\"tasks\":{\"total\":${state.tasks.len()},\"enabled\":0,\"paused\":${state.tasks.len()},\"tasks\":[]}},\"failures\":{\"items\":[$fail_items],\"total\":$fail_n},\"recent\":{\"items\":[$rec_items],\"total\":${state.runs.len()}}}"
+        let enabled: u64 = 0
+        for t in state.tasks { if t.enabled { enabled += 1 } }
+        let body = "{\"ok\":true,\"projects\":${state.projects.len()},\"cases\":${state.cases.len()},\"runs\":${state.runs.len()},\"recordings\":${state.recordings.len()},\"passed\":$pass_n,\"failed\":$fail_n,\"other\":$other_n,\"pass_rate_bps\":$rate_json,\"summary\":{\"results\":{\"executions\":$exec_n,\"passed\":$pass_n,\"failed\":$fail_n,\"blocked\":0},\"cases\":{\"total\":${state.cases.len()},\"ui\":$ui_n,\"api\":$api_n,\"added\":0},\"runs\":{\"total\":${state.runs.len()},\"latest_batch\":{\"pass_rate\":$pr_dec,\"passed\":$pass_n,\"failed\":$fail_n,\"blocked\":0,\"total\":$exec_n}},\"trend\":{\"unit\":\"day\",\"points\":[]},\"tasks\":{\"total\":${state.tasks.len()},\"enabled\":$enabled,\"paused\":${state.tasks.len() - enabled},\"tasks\":${std.json.encode(state.tasks)}}},\"failures\":{\"items\":[$fail_items],\"total\":$fail_n},\"recent\":{\"items\":[$rec_items],\"total\":${state.runs.len()}}}"
         return rr(200, "OK", body, state, false)
     }
     if m == "GET" && p == "/api/state-revision" { return rr(200, "OK", "{\"revision\":${state.revision}}", state, false) }
@@ -751,7 +763,7 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
             return rr_err(404, "Not Found", "secret_not_found", state)
         }
     }
-    if m == "GET" && p == "/api/tasks" { return rr(200, "OK", "{\"items\":${std.json.encode(state.tasks)},\"total\":${state.tasks.len()}}", state, false) }
+    if m == "GET" && p == "/api/tasks" { return rr(200, "OK", "{\"data_id\":${std.json.encode(data_id)},\"items\":${std.json.encode(state.tasks)},\"total\":${state.tasks.len()}}", state, false) }
     if m == "POST" && p == "/api/tasks" {
         let raw = std.json.decode<TaskCreateBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
         if raw.project_id == "" || raw.title.trim() == "" {
@@ -762,9 +774,12 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
         let t = TaskItem {
             id: tid, project_id: raw.project_id, title: raw.title.trim().clone(),
             case_ids: raw.case_ids, enabled: raw.enabled,
-            rule_text: if raw.rule_text != "" { raw.rule_text } else { "手动/定时" },
-            next_due: raw.next_due, revision: 1
+            rule: raw.rule, headed: raw.headed, environment_id: raw.environment_id, account_id: raw.account_id
         }
+        if !is_valid_id(t.id) || !has_project_id(state.projects, t.project_id) || state.tasks.find_index({ row => row.id == t.id }) is .Some(_) {
+            return rr_err(400, "Bad Request", "invalid_task_identity", state)
+        }
+        if !prepare_task(mut t, std.sys.Clock.wall().ns) { return rr_err(400, "Bad Request", "invalid_task_rule", state) }
         next.tasks.push(t.clone())
         return rr(200, "OK", std.json.encode(t), next, true)
     }
@@ -793,6 +808,12 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
         }
         let .Some(imported) = decode_snapshot(req.body) else {
             return rr_err(400, "Bad Request", "invalid_import_payload", state)
+        }
+        let ti: u64 = 0
+        while ti < imported.tasks.len() {
+            imported.tasks[ti].enabled = false
+            imported.tasks[ti].next_due = ""
+            ti += 1
         }
         imported.revision = state.revision
         return rr(200, "OK", "{\"ok\":true,\"status\":\"imported\",\"projects\":${imported.projects.len()},\"cases\":${imported.cases.len()},\"knowledge\":${imported.knowledge.len()}}", imported, true)
@@ -1094,17 +1115,33 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
             let patch = std.json.decode<TaskPatchBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
             let next = state.clone()
             let .Some(idx) = next.tasks.find_index({ t => t.id == tid }) else { return rr_err(404, "Not Found", "task_not_found", state) }
-            if patch.title is .Some(v) { next.tasks[idx].title = v.clone() }
-            if patch.enabled is .Some(v) { next.tasks[idx].enabled = v }
-            if patch.rule_text is .Some(v) { next.tasks[idx].rule_text = v.clone() }
-            if patch.next_due is .Some(v) { next.tasks[idx].next_due = v.clone() }
-            if patch.case_ids is .Some(v) { next.tasks[idx].case_ids = v.clone() }
+            let task = next.tasks[idx].clone()
+            if patch.expected_revision is .Some(v) && v != task.revision { return rr_err(409, "Conflict", "task_revision_changed", state) }
+            if patch.title is .Some(v) { task.title = v.trim().clone() }
+            if task.title == "" { return rr_err(400, "Bad Request", "invalid_task_title", state) }
+            if patch.enabled is .Some(v) { task.enabled = v }
+            if patch.environment_id is .Some(v) { task.environment_id = v.clone() }
+            if patch.account_id is .Some(v) { task.account_id = v.clone() }
+            if patch.headed is .Some(v) { task.headed = v }
+            if patch.rule is .Some(v) { task.rule = v.clone() }
+            if patch.case_ids is .Some(v) { task.case_ids = v.clone() }
+            if patch.rule is .Some(_) || task.enabled != next.tasks[idx].enabled {
+                if !task.enabled { task.next_due = "" }
+                else if task.rule.kind == "manual" || !prepare_task(mut task, std.sys.Clock.wall().ns) { return rr_err(400, "Bad Request", "invalid_task_rule", state) }
+            }
+            next.tasks[idx] = task
             next.tasks[idx].revision += 1
             return rr(200, "OK", std.json.encode(next.tasks[idx]), next, true)
         }
         if m == "DELETE" {
             let next = state.clone()
             let .Some(idx) = next.tasks.find_index({ t => t.id == tid }) else { return rr_err(404, "Not Found", "task_not_found", state) }
+            if req.body != "" {
+                let guard = std.json.decode<TaskPatchBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+                if guard.expected_data_id != .Some(data_id) || guard.expected_revision != .Some(next.tasks[idx].revision) {
+                    return rr_err(409, "Conflict", "task_revision_or_directory_changed", state)
+                }
+            }
             let _ = next.tasks.remove(idx) ?? return rr_err(500, "Internal Server Error", "delete_failed", state)
             return rr(200, "OK", "{\"ok\":true,\"deleted\":${std.json.encode(tid)}}", next, true)
         }
@@ -1158,8 +1195,22 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
     let bound_port = std.sys.Net.local_port(listener) ?? port
     let _ = write_json_line("{\"event\":\"listening\",\"port\":$bound_port,\"store\":\"bsqlite\",\"ui_dir\":${std.json.encode(ui_dir)}}")
     let served: u64 = 0
+    let tick: u64 = 0
+    let pending = false
     while max_requests == 0 || served < max_requests {
-        let client = std.sys.Net.accept(listener) ?? break
+        if tick == 0 || std.sys.Clock.now() >= tick {
+            pending = dispatch_due(data_dir)
+            std.sys.Net.set_nonblocking(listener, pending) ?? return 1
+            tick = std.sys.Clock.now() + 1_000_000_000
+        }
+        let client = std.sys.Net.accept(listener) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { return 1 }
+                std.sys.Clock.sleep(std.time.millis(20))
+                continue
+            }
+        }
+        if pending { std.sys.Net.set_nonblocking(client, false) ?? { std.sys.Net.close_quiet(move client); return 1 } }
         let conn_reqs: u64 = 0
         while conn_reqs < 64 && (max_requests == 0 || served < max_requests) {
             let keep_alive = false
@@ -1171,6 +1222,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                 .BadRequest => { resp_out = http_json_response(400, "Bad Request", "{\"error\":\"malformed_http_request\"}"); should_close = true }
                 .Ok(raw) => {
                     let req = parse_http_request(raw)
+                    if req.path.starts_with("/api/tasks") && req.method != "GET" { tick = 0 }
                     if req.method == "GET" && is_static_ui_path(req.path) {
                         if !validate_request_boundary(req.host, req.origin) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
@@ -1202,20 +1254,10 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                         } else {
                             let b = std.json.decode<RunCreateBody>(req.body) ?? RunCreateBody {}
                             if b.items.len() > 0 {
-                                let results = ""
-                                let ri: u64 = 0
-                                for item in b.items {
-                                    let rid = "run_${served}_${ri}"
-                                    let (_, rb) = execute_case_replay(data_dir, ReplayTarget {
-                                        project_id: item.project_id.clone(), case_id: item.case_id.clone(), run_id: rid
-                                    })
-                                    if ri > 0 { results.push(",") }
-                                    results.push(rb)
-                                    ri += 1
-                                }
-                                resp_out = http_json_response(200, "OK", "{\"ok\":true,\"items\":[$results]}")
+                                let (code, result, _, _) = run_batch(data_dir, b.items, b.headed, "run")
+                                resp_out = http_json_response(code, if code == 200 { "OK" } else { "Error" }, result)
                             } else if b.execute && b.project_id != "" && b.case_id != "" {
-                                let rid = if b.id != "" { b.id.clone() } else { "run_$served" }
+                                let rid = if b.id != "" { b.id.clone() } else { "run_${std.sys.Clock.wall().ns}" }
                                 let (rc, rb) = execute_case_replay(data_dir, ReplayTarget {
                                     project_id: b.project_id.clone(), case_id: b.case_id.clone(), run_id: rid
                                 })
@@ -1282,29 +1324,8 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             let tid = req.path[11..req.path.len() - 4].clone()
                             if load_state(data_dir) is .Some(fresh) {
                                 if fresh.tasks.find_index({ t => t.id == tid }) is .Some(tidx) {
-                                    let task = fresh.tasks[tidx].clone()
-                                    let run_cids: Vec<str> = if task.case_ids.len() > 0 {
-                                        task.case_ids.clone()
-                                    } else {
-                                        let all_ids: Vec<str> = []
-                                        for c in fresh.cases {
-                                            if c.project_id == task.project_id { all_ids.push(c.id.clone()) }
-                                        }
-                                        all_ids
-                                    }
-                                    let results = ""
-                                    let ri: u64 = 0
-                                    let first_rid = "task_${tid}_${served}_0"
-                                    for cid in run_cids {
-                                        let rid = "task_${tid}_${served}_${ri}"
-                                        let (_, rb) = execute_case_replay(data_dir, ReplayTarget {
-                                            project_id: task.project_id.clone(), case_id: cid.clone(), run_id: rid
-                                        })
-                                        if ri > 0 { results.push(",") }
-                                        results.push(rb)
-                                        ri += 1
-                                    }
-                                    resp_out = http_json_response(200, "OK", "{\"ok\":true,\"id\":${std.json.encode(first_rid)},\"task_id\":${std.json.encode(tid)},\"items\":[$results]}")
+                                    let (code, result) = run_task(data_dir, fresh, fresh.tasks[tidx])
+                                    resp_out = http_json_response(code, if code == 200 { "OK" } else { "Error" }, result)
                                 } else {
                                     resp_out = http_json_response(404, "Not Found", "{\"error\":\"task_not_found\"}")
                                 }

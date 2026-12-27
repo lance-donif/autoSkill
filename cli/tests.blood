@@ -159,6 +159,10 @@ test "API replay rejects status-only oracles, passes strong checks, and archives
 }
 
 test "serve router enforces loopback, bearer auth, static traversal guard, and CRUD" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } { router_contracts() }
+}
+
+priv fn router_contracts() needs { std.sys.Clock } {
     let st = empty_state()
     let bad_host = route_request(parse_http_request("GET /api/status HTTP/1.1\r\nHost: evil.test\r\n\r\n"), st, "", "/tmp/as-test")
     assert bad_host.response.starts_with("HTTP/1.1 403")
@@ -351,4 +355,17 @@ test "pbt: context never leaks accounts across environments" (seed: u64, mut t: 
     else if target_env == "e2" { assert p.active_account_id == "acc_b" }
     else { assert p.active_account_id == "" }
     assert !activate_project_context(mut p, "e1", "acc_b")
+}
+
+test "schedule: weekly Sunday and daily local dates advance strictly; invalid rules rejected" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let start = std.time.parse_rfc3339("2026-12-26T23:00:00Z")?
+        let due = std.time.parse_rfc3339("2026-12-27T01:00:00Z")?
+        let rule = TaskRule { kind: "weekly", time: "09:00", days: [6] }
+        assert next_task_time(rule, start.ns) == .Some(due.ns)
+        assert next_task_time(rule, due.ns) == .Some(due.ns + 604800000000000)
+        assert next_task_time(TaskRule { kind: "daily", timezone: "local", time: "01:00" }, start.ns) == .Some(due.ns)
+        assert next_task_time(TaskRule { kind: "daily", time: "24:00" }, start.ns) is .None
+        assert next_task_time(TaskRule { kind: "interval", minutes: 0 }, start.ns) is .None
+    }
 }

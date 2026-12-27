@@ -3,9 +3,8 @@ import { Component, h as v } from '../../vendor/preact-10.29.1.js';
 import { Glyph, NativeRegion } from '../ui-components.js';
 import { projectIndex } from '../shell.js';
 import { ensurePreferences } from '../preferences.js';
-import { h, replace, api, deleteSelection, scope, scopeQuery, go, href, route, attempt, toast, fmtTime, fmtUntil, ENGINE, refresh } from '../core.js';
+import { h, replace, api, scope, scopeQuery, go, href, route, attempt, toast, fmtTime, fmtUntil, ENGINE, refresh } from '../core.js';
 import { drawer, closeOverlay, confirm, menuItem, moreMenu, preferredHeaded } from '../ui.js';
-import { activeState, stateResults } from '../status-view.js';
 
 const DAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 const ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai';
@@ -20,7 +19,7 @@ export async function readView() {
   const requestedNew = route().params.has('new');
   const [taskPayload, projects] = await Promise.all([api('/tasks' + query), projectIndex()]);
   const tasks = Array.isArray(taskPayload) ? taskPayload : (Array.isArray(taskPayload?.items) ? taskPayload.items : []);
-  return { tasks, projects, emptyProject, requestedNew };
+  return { tasks: tasks.map(task => ({...task, data_id: taskPayload.data_id})), projects, emptyProject, requestedNew };
 }
 
 async function setEnabled(event, task) {
@@ -38,7 +37,7 @@ async function runNow(event, task) {
 
 async function removeTask(task) {
   if (!(await confirm({ title: `删除「${task.title}」？`, text: '任务会被删除，已经产生的执行记录会保留。', action: '删除', danger: true }))) return;
-  if (await attempt(() => deleteSelection('/tasks/' + task.id, [task]))) { toast('已删除'); refresh(); }
+  if (await attempt(() => api('/tasks/' + task.id, {method:'DELETE', body:{expected_data_id:task.data_id, expected_revision:task.revision}}))) { toast('已删除'); refresh(); }
 }
 
 function TaskRow({ task, projects }) {
@@ -50,13 +49,13 @@ function TaskRow({ task, projects }) {
       'aria-label': `${task.enabled ? '暂停' : '启用'}「${task.title}」`, onClick: (event) => setEnabled(event, task),
     })),
     v('td', null, v('button', { type: 'button', class: 'title case-title', 'aria-haspopup': 'dialog', onClick: (event) => { event.stopPropagation(); edit(); } }, task.title), v('div', { class: 'sub' }, taskDescription(task))),
-    v('td', null, task.rule_text, zone && zone !== ZONE && v('div', { class: 'sub' }, zone)),
+    v('td', null, task.rule_text, zone && zone !== 'local' && zone !== ZONE && v('div', { class: 'sub' }, zone)),
     v('td', { class: 'sub num' }, task.enabled
       ? [fmtUntil(task.next_due), v('div', { class: 'muted' }, fmtTime(task.next_due))] : '已暂停'),
     v('td', null, task.last_status
-      ? v('a', { href: href('runs/' + task.last_run_id), onClick: (event) => event.stopPropagation(), class: 'stack' },
-        v(NativeRegion, { tag: 'span', class: 'stack', version: JSON.stringify(task.last_run_state),
-          build: () => [activeState({ state: task.last_run_state }), stateResults({ state: task.last_run_state })] }), v('span', { class: 'sub num' }, fmtTime(task.last_finished)))
+      ? v(task.last_run_id ? 'a' : 'span', {href: task.last_run_id ? href('runs/' + task.last_run_id) : undefined, class:'stack'},
+        ({passed:'通过', failed:'失败', blocked:'未能执行', running:'执行中'})[task.last_status] || task.last_status,
+        task.last_finished && v('span', {class:'sub num'}, fmtTime(task.last_finished)))
       : v('span', { class: 'sub' }, '未执行')),
     v('td', { class: 'actions', onClick: (event) => event.stopPropagation() }, v('div', { class: 'row-action-controls' },
       v('button', { type: 'button', class: 'btn sm', title: '不等到计划时间，现在就执行一次', onClick: (event) => runNow(event, task) },
@@ -97,6 +96,7 @@ export class View extends Component {
       v('div', { class: 'page-head' }, v('div', { class: 'grow' }, v('h1', null, '定时任务'),
         tasks.length > 0 && v('p', { class: 'sub' }, `${enabled} 个启用 · ${tasks.length - enabled} 个暂停`)),
       tasks.length > 0 && create()),
+      v('p', {class:'sub'}, '任务由正在运行的本机服务执行。关闭服务后，错过的多次执行将在重启后合并为一次。'),
       v('section', { class: 'card' }, tasks.length
         ? v(ScheduleTable, { tasks, projects })
         : v('div', { class: 'empty' }, v('div', { class: 'art' }, v(Glyph, { name: 'clock' })),
@@ -194,7 +194,7 @@ function scheduleContextEditor(task, projectSelect, projects) {
 
 function editor(task, done, projects) {
   if (!projects.length) { toast('先创建项目，再安排定时任务', { bad: true }); return; }
-  const rule = task?.rule || { kind: 'daily', time: '09:00' };
+  const rule = task?.rule?.kind && task.rule.kind !== 'manual' ? task.rule : { kind: 'daily', time: '09:00' };
   const picked = new Set(Array.isArray(task?.case_ids) ? task.case_ids : []);
   let cases = [];
   let caseLoadVersion = 0;
@@ -211,9 +211,9 @@ function editor(task, done, projects) {
   const allCases = h('input', { class: 'check', type: 'checkbox', checked: !picked.size, id: 'tk-all' });
   const error = h('p', { class: 'error', role: 'alert', hidden: true });
   const current = { kind: rule.kind, time: rule.time || '09:00', days: new Set(rule.days || [0, 1, 2, 3, 4]), minutes: rule.minutes || 60,
-    timezone: (task && calendarZone(rule)) || ZONE,
+    timezone: (task && calendarZone(task.rule)) || 'local',
     at: rule.at ? new Date(rule.at) : new Date(Date.now() + 3600000) };
-  const initialRule = task ? JSON.stringify(scheduleRule(current)) : null;
+  const initialRule = task && task.rule?.kind !== 'manual' ? JSON.stringify(scheduleRule(current)) : null;
   const contextEditor = scheduleContextEditor(task, project, projects);
   const replayFields = h('div', { class: 'stack' },
     contextEditor.node,
@@ -246,7 +246,7 @@ function editor(task, done, projects) {
       replace(detail, h('div', { class: 'row' }, '在', h('input', { class: 'input', type: 'datetime-local', value: local, style: 'width:230px', 'aria-label': '执行时间',
         onChange: (event) => { current.at = new Date(event.target.value); } }), '执行一次'));
     }
-    if (current.kind !== 'interval') detail.append(h('span', { class: 'hint' }, `执行时区为 ${current.kind === 'at' ? ZONE : current.timezone}`));
+    if (current.kind !== 'interval') detail.append(h('span', { class: 'hint' }, `执行时区为 ${current.kind === 'at' || current.timezone === 'local' ? ZONE : current.timezone}`));
   }
   function paintCases() {
     caseBox.hidden = allCases.checked;

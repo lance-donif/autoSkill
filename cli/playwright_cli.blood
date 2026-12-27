@@ -27,10 +27,14 @@ priv fn pw_command() -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
 }
 
 priv fn pw_write_config(session: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    pw_browser_config(session, false)
+}
+
+priv fn pw_browser_config(session: str, headed: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     let .Some(exe) = std.sys.Env.var_non_empty("AUTOSKILL_BROWSER_PATH") else { return .None }
-    let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? std.sys.Env.var_non_empty("TEMP") ?? std.sys.Env.var_non_empty("TMP") ?? "/tmp"
+    let tmp = std.sys.temp_dir()
     let cfg_path = std.path.join(tmp, "autoskill-pw-$session.json")
-    let json = "{\"browser\":{\"launchOptions\":{\"executablePath\":${std.json.encode(exe)},\"headless\":true}}}"
+    let json = "{\"browser\":{\"launchOptions\":{\"executablePath\":${std.json.encode(exe)},\"headless\":${!headed}}}}"
     std.sys.Fs.write_atomic(cfg_path, json) ?? return .None
     .Some(cfg_path)
 }

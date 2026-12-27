@@ -99,8 +99,8 @@ priv fn text_js(st: RecordedStep) -> str {
     "async () => { const deadline = Date.now() + 4000; let last = 'element_not_found'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (res && res.el) { const el = res.el; const t = (el.innerText || el.textContent || ''); if (t.includes($expected)) return 'autoskill:verified'; last = 'text_mismatch'; } else { last = 'element_not_found'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
 }
 
-priv fn run_ui_replay(session: str, steps: Vec<RecordedStep>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let cfg = pw_write_config(session)
+priv fn run_ui_replay(session: str, steps: Vec<RecordedStep>, headed: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cfg = pw_browser_config(session, headed)
     let i: u64 = 0
     while i < steps.len() {
         let st = steps[i]
@@ -112,6 +112,7 @@ priv fn run_ui_replay(session: str, steps: Vec<RecordedStep>) -> str needs { std
         if act == "goto" {
             let args: Vec<str> = if i == 0 { ["open"] } else { ["goto"] }
             if i == 0 {
+                if headed { args.push("--headed") }
                 if cfg is .Some(p) { args.push("--config=$p") }
             }
             args.push(st.value.clone())
@@ -265,6 +266,9 @@ priv fn request_checked(project_base: str, spec: ApiSpec, timeout: u64) -> str n
 }
 
 priv struct ReplayTarget {
+    environment_id: str = ""
+    account_id: str = ""
+    headed: bool = false
     project_id: str
     case_id: str
     run_id: str
@@ -283,7 +287,14 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
     }
     let project_base = ""
     for p in state.projects {
-        if p.id == project_id { project_base = p.base_url.clone(); break }
+        if p.id != project_id { continue }
+        project_base = p.base_url.clone()
+        if target.account_id != "" { return (2, "{\"error\":\"account_injection_unsupported\"}") }
+        if target.environment_id != "" {
+            let .Some(ei) = p.environments.find_index({ e => e.id == target.environment_id }) else { return (2, "{\"error\":\"unknown_environment\"}") }
+            project_base = p.environments[ei].base_url.clone()
+        }
+        break
     }
     let api_spec: Option<ApiSpec> = .None
     if find_case_index(state.cases, project_id, case_id) is .Some(cidx) {
@@ -301,6 +312,7 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
     if api_spec is .Some(_) {
         kind = "api"
     } else {
+        if target.environment_id != "" { return (2, "{\"error\":\"recorded_url_environment_override_unsupported\"}") }
         let found = false
         let i = state.recordings.len()
         while i > 0 {
@@ -326,7 +338,7 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
     let reason = if api_spec is .Some(spec) {
         run_api_replay(project_base, spec)
     } else {
-        run_ui_replay("replay-$run_id", ui_steps)
+        run_ui_replay("replay-$run_id", ui_steps, target.headed)
     }
     let status = if reason == "" { "passed" } else { "failed" }
     let .Some(latest) = load_state(data_dir) else { return (3, "{\"error\":\"db_read_failed\"}") }
