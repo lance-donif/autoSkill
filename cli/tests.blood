@@ -88,6 +88,23 @@ test "recording state machine is idempotent, emits playwright-cli script, and gu
     assert rep_json.contains("\"product_bugs\":1") && rep_json.contains("\"locator_issues\":1")
     let (_, rep_bugs) = build_report(rep_st, "p1", "bugs")
     assert rep_bugs.contains("Product Bug Candidates (1)") && rep_bugs.contains("Non-Product (1)")
+    assert validate_recorded_step(RecordedStep { action: "dialog", by: "", target: "", value: "dismiss" })
+    assert validate_recorded_step(RecordedStep { action: "dialog", by: "", target: "ok", value: "accept" })
+    assert !validate_recorded_step(RecordedStep { action: "dialog", by: "", target: "", value: "invalid" })
+    assert validate_recorded_step(RecordedStep { action: "press", by: "", target: "", value: "Escape" })
+    assert !validate_recorded_step(RecordedStep { action: "press", by: "", target: "", value: "a;rm" })
+    assert validate_recorded_step(RecordedStep { action: "dismiss_modal", by: "", target: "", value: "" })
+    assert validate_recorded_step(RecordedStep { action: "dismiss_modal", by: "text", target: "知道了", value: "" })
+    assert validate_pw_command("dialog-accept", "hello world")
+    assert validate_pw_command("dialog-dismiss", "")
+    assert validate_pw_command("press", "Escape")
+    let modal_scr = compile_recording_script("Modal", [
+        RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1/" },
+        RecordedStep { action: "dialog", by: "", target: "", value: "dismiss" },
+        RecordedStep { action: "press", by: "", target: "", value: "Escape" },
+        RecordedStep { action: "dismiss_modal", by: "", target: "", value: "" }
+    ])
+    assert modal_scr.contains("dialog-dismiss") && modal_scr.contains("press \"Escape\"") && modal_scr.contains("dismiss_modal")
 }
 
 test "API replay rejects status-only oracles, passes strong checks, and archives failures to KB" {

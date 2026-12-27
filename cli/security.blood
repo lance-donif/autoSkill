@@ -232,7 +232,7 @@ priv fn validate_pw_command(cmd: str, flag_arg: str) -> bool {
         if !is_flag && (base == "open" || base == "goto") && !is_http_url(trimmed) { return false }
         let allows_data_chars = !is_flag && (
             base == "eval" || base == "run-code" || base == "fill" || base == "type"
-            || base == "select" || base == "open" || base == "goto"
+            || base == "select" || base == "open" || base == "goto" || base == "dialog-accept"
         )
         if !allows_data_chars && has_shell_metachar(low) { return false }
         if is_flag {

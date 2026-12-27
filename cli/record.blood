@@ -6,9 +6,11 @@ priv fn record_usage() -> str {
     s.push("  record step <id> goto <url> | reload\n")
     s.push("  record step <id> click|assert_visible <by> <target>\n")
     s.push("  record step <id> fill|select|assert_text <by> <target> <value>\n")
+    s.push("  record step <id> dialog accept|dismiss [prompt]\n")
+    s.push("  record step <id> press <key> | dismiss_modal [<by> <target>]\n")
     s.push("  record steps <id> <steps.json> (batch append JSON array of steps)\n")
     s.push("  record undo|cancel|stop|finish <id>\n")
-    s.push("by: ref, css, xpath, testid, role, label, placeholder, text. Direct bsqlite storage (AUTOSKILL_DATA_DIR).\n")
+    s.push("by: ref, css, xpath, testid, role, label, placeholder, text (supports frame>> chains). Direct bsqlite storage (AUTOSKILL_DATA_DIR).\n")
     s
 }
 
@@ -25,6 +27,21 @@ priv fn validate_recorded_step(step: RecordedStep) -> bool {
         return is_http_url(step.value) && !is_sensitive_upload(step.value)
     }
     if act == "reload" { return true }
+    if act == "dialog" {
+        let mode = std.text.ascii_lower_str(step.value.trim())
+        return mode == "accept" || mode == "dismiss"
+    }
+    if act == "press" {
+        let k = step.value.trim()
+        return k != "" && !has_shell_metachar(k)
+    }
+    if act == "dismiss_modal" {
+        if step.target.trim() == "" { return true }
+        let by = std.text.ascii_lower_str(step.by.trim())
+        let by_ok = by == "ref" || by == "css" || by == "xpath" || by == "testid"
+            || by == "role" || by == "label" || by == "placeholder" || by == "text"
+        return by_ok && !is_sensitive_upload(step.target)
+    }
     let is_loc = act == "click" || act == "assert_visible"
     let is_val = act == "fill" || act == "select" || act == "assert_text"
     if !is_loc && !is_val { return false }
@@ -48,6 +65,19 @@ priv fn compile_recording_script(title: str, steps: Vec<RecordedStep>) -> str {
             out.push("playwright-cli $cmd ${std.json.encode(st.value)}\n")
         } else if act == "reload" {
             out.push("playwright-cli reload\n")
+        } else if act == "dialog" {
+            let mode = std.text.ascii_lower_str(st.value.trim())
+            if mode == "dismiss" {
+                out.push("playwright-cli dialog-dismiss\n")
+            } else if st.target.trim() != "" {
+                out.push("playwright-cli dialog-accept ${std.json.encode(st.target)}\n")
+            } else {
+                out.push("playwright-cli dialog-accept\n")
+            }
+        } else if act == "press" {
+            out.push("playwright-cli press ${std.json.encode(st.value)}\n")
+        } else if act == "dismiss_modal" {
+            out.push("playwright-cli --raw eval --format=json # dismiss_modal ${std.json.encode(st.by)} ${std.json.encode(st.target)}\n")
         } else if act == "click" {
             let tgt = pw_target_arg(st.by, st.target) ?? st.target
             out.push("playwright-cli click ${std.json.encode(tgt)}\n")
@@ -204,7 +234,22 @@ priv fn record_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Fs, std.
         let act = std.text.ascii_lower_str(args[3].trim())
         let is_loc = act == "click" || act == "assert_visible"
         let is_val = act == "fill" || act == "select" || act == "assert_text"
-        if !((act == "goto" && args.len() == 5) || (act == "reload" && args.len() == 4) ||
+        if act == "dialog" && (args.len() == 5 || args.len() == 6) {
+            rec_step(mut state, args[2], RecordedStep {
+                action: "dialog", by: "",
+                target: if args.len() == 6 { args[5].clone() } else { "" },
+                value: args[4].clone()
+            })
+        } else if act == "press" && args.len() == 5 {
+            rec_step(mut state, args[2], RecordedStep { action: "press", by: "", target: "", value: args[4].clone() })
+        } else if act == "dismiss_modal" && (args.len() == 4 || args.len() == 6) {
+            rec_step(mut state, args[2], RecordedStep {
+                action: "dismiss_modal",
+                by: if args.len() == 6 { args[4].clone() } else { "" },
+                target: if args.len() == 6 { args[5].clone() } else { "" },
+                value: ""
+            })
+        } else if !((act == "goto" && args.len() == 5) || (act == "reload" && args.len() == 4) ||
              (is_loc && args.len() == 6) || (is_val && args.len() == 7)) {
             (400, "{\"error\":\"invalid_step_args\"}", false)
         } else {

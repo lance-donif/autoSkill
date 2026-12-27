@@ -58,6 +58,8 @@ metadata:
    - 先一次性枚举被测系统的 **全部页面路由 / 核心表单与交互 / 关键 API / 角色边界**，写入任务清单。
 2. **分层批量执行（遇到问题先记录，不中断其余模块）**：
    - **UI 长链路用例**：`record start r1 <id> c_e2e "<业务闭环>"` → `record steps r1 steps.json`（或逐条 `record step`）→ `record stop r1`
+     - 多层同源 `iframe`（如 Layui 后台弹层）用 `frame>>` 作用域定位（例：`#content-frame >> #layui-layer-iframe1 >> input[name="name"]`），回放自带 4s 轮询等待；避免依赖带动态图标字符的整段页签 XPath。
+     - 遇到提示/公告弹窗使用 `dismiss_modal`（仅安全关闭「知道了/跳过/关闭」等非破坏性遮罩，不会误点业务「确定/删除」）；原生浏览器弹窗使用 `dialog accept|dismiss`；登录后的弹窗规则归档至 `kb`（分类 `modal_dismiss`）。
    - **API 正/反例用例**：`case add-api <id> api_health "<标题>" GET <url> 200 <needle>`（仅断言状态码的弱断言会被拒绝）
    - **全量回放**：`replay <id> <case_id> <run_id>`（UI + API 均跑完；失败项自动归档 `kb` 并继续跑下一条）
 3. **硬停止门禁（Stop Gate — 任一项不达标不得宣告完成）**：
@@ -65,7 +67,7 @@ metadata:
    - Console Error / 未捕获异常 = `0`
    - 意外 HTTP `4xx`/`5xx`（非负例测试预期）= `0`
    - 核心交互（新增/编辑/查询/删除/边界与负例）均已覆盖且至少 1 条长链路回放通过
-   - 所有发现的缺陷已归档至 `kb` 并写入 Bug 清单（未修项如实标注，严禁隐瞒或虚报覆盖率）
+   - 所有发现的缺陷已归档至 `kb` 并写入 Bug 清单；`iframe_context_timeout` / `locator_not_found` / `replay_timeout` 单独归类为「脚本/定位器问题（非产品缺陷）」，严禁虚报产品缺陷或隐瞒失败
 4. **统一交付 QA 报告**：
    - `report <id> ./交付报告 meta.json` → 产出 **`测试用例.xlsx`**（14 列人类可读）、**`测试简报.md`** 与 **`Bug清单.md`**
    - 回复时必须附带**量化覆盖率摘要**（路由 `X/Y`、交互 `X/Y`、API `X/Y`、Console Error 数、缺陷数）
