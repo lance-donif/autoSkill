@@ -1,0 +1,257 @@
+namespace autoskill_bin
+
+// ============================================================================
+// verify_store_v2_tests.blood — Unit tests for store_v2.blood
+//
+// Covers:
+//   1. DDL completeness for all 8 sharded v2 tables and key columns.
+//   2. StoreV2Checkpoint JSON encode/decode round-trip and invalid payload guard.
+//   3. store_v2_export_report_view_json output:
+//      - top-level project, cases, runs, summary fields
+//      - blocked counted independently (never folded into unrun)
+//      - old recording version passed run excluded from current coverage
+//      - explicit test_type passthrough (and "unspecified" default when omitted)
+//      - missing project error payload
+// ============================================================================
+
+priv fn store_v2_test_ddl_has(ddl: Vec<str>, needle: str) -> bool {
+    for stmt in ddl {
+        if stmt.contains(needle) { return true }
+    }
+    false
+}
+
+test "store_v2: schema ddl covers all 8 tables and required columns" {
+    assert STORE_V2_SCHEMA_VERSION == 2
+    let ddl = store_v2_schema_ddl()
+    assert ddl.len() == 8
+
+    assert store_v2_test_ddl_has(ddl, "CREATE TABLE IF NOT EXISTS autoskill_schema_meta")
+    assert store_v2_test_ddl_has(ddl, "schema_version")
+    assert store_v2_test_ddl_has(ddl, "checkpoint_id")
+    assert store_v2_test_ddl_has(ddl, "updated_at")
+
+    assert store_v2_test_ddl_has(ddl, "CREATE TABLE IF NOT EXISTS autoskill_revisions")
+    assert store_v2_test_ddl_has(ddl, "revision")
+
+    assert store_v2_test_ddl_has(ddl, "CREATE TABLE IF NOT EXISTS autoskill_runs")
+    assert store_v2_test_ddl_has(ddl, "completed_steps")
+    assert store_v2_test_ddl_has(ddl, "created_at")
+    assert store_v2_test_ddl_has(ddl, "payload_json")
+
+    assert store_v2_test_ddl_has(ddl, "CREATE TABLE IF NOT EXISTS autoskill_run_steps")
+    assert store_v2_test_ddl_has(ddl, "step_index")
+    assert store_v2_test_ddl_has(ddl, "evidence_path")
+    assert store_v2_test_ddl_has(ddl, "error_code")
+
+    assert store_v2_test_ddl_has(ddl, "CREATE TABLE IF NOT EXISTS autoskill_tasks")
+    assert store_v2_test_ddl_has(ddl, "claim_token")
+    assert store_v2_test_ddl_has(ddl, "lease_until")
+
+    assert store_v2_test_ddl_has(ddl, "CREATE TABLE IF NOT EXISTS autoskill_case_versions")
+    assert store_v2_test_ddl_has(ddl, "definition_hash")
+    assert store_v2_test_ddl_has(ddl, "finalized_at")
+
+    assert store_v2_test_ddl_has(ddl, "CREATE TABLE IF NOT EXISTS autoskill_assertions")
+    assert store_v2_test_ddl_has(ddl, "assertion_index")
+    assert store_v2_test_ddl_has(ddl, "expected")
+
+    assert store_v2_test_ddl_has(ddl, "CREATE TABLE IF NOT EXISTS autoskill_knowledge_usage")
+    assert store_v2_test_ddl_has(ddl, "knowledge_id")
+    assert store_v2_test_ddl_has(ddl, "knowledge_version")
+    assert store_v2_test_ddl_has(ddl, "action_kind")
+}
+
+test "store_v2: checkpoint encode/decode round-trip and validation" {
+    let cp = StoreV2Checkpoint {
+        schema_version: STORE_V2_SCHEMA_VERSION,
+        checkpoint_id: "cp_001",
+        revision: 42,
+        runs_count: 10,
+        tasks_count: 3,
+        case_versions_count: 7,
+        updated_at: "2026-12-29T05:00:00Z"
+    }
+    let encoded = store_v2_encode_checkpoint(cp)
+    let .Some(decoded) = store_v2_decode_checkpoint(encoded) else {
+        assert false
+        return
+    }
+    assert decoded.schema_version == 2
+    assert decoded.checkpoint_id == "cp_001"
+    assert decoded.revision == 42
+    assert decoded.runs_count == 10
+    assert decoded.tasks_count == 3
+    assert decoded.case_versions_count == 7
+    assert decoded.updated_at == "2026-12-29T05:00:00Z"
+
+    // Missing required fields must fail decode cleanly.
+    let bad = "{\"schema_version\":2,\"checkpoint_id\":\"cp_bad\"}"
+    assert store_v2_decode_checkpoint(bad) is .None
+}
+
+test "store_v2: report view json counts blocked independently and excludes old recordings" {
+    let state = empty_state()
+    state.projects.push(ProjectItem {
+        id: "p_v2",
+        name: "Demo V2",
+        base_url: "http://localhost:3000"
+    })
+    state.cases.push(CaseItem {
+        id: "c_stale",
+        project_id: "p_v2",
+        title: "Login flow",
+        kind: "ui"
+    })
+    state.cases.push(CaseItem {
+        id: "c_blocked",
+        project_id: "p_v2",
+        title: "SSO login blocked",
+        kind: "ui"
+    })
+    state.cases.push(CaseItem {
+        id: "c_passed",
+        project_id: "p_v2",
+        title: "Dashboard check",
+        kind: "ui"
+    })
+
+    // Old recording finalized earlier, new recording finalized later for c_stale.
+    state.recordings.push(RecordingSession {
+        id: "rec_old",
+        project_id: "p_v2",
+        case_id: "c_stale",
+        title: "Login v1",
+        status: "finalized",
+        steps: [],
+        generated_script: ""
+    })
+    state.recordings.push(RecordingSession {
+        id: "rec_new",
+        project_id: "p_v2",
+        case_id: "c_stale",
+        title: "Login v2",
+        status: "finalized",
+        steps: [],
+        generated_script: ""
+    })
+    state.recordings.push(RecordingSession {
+        id: "rec_dash",
+        project_id: "p_v2",
+        case_id: "c_passed",
+        title: "Dash v1",
+        status: "finalized",
+        steps: [],
+        generated_script: ""
+    })
+
+    // Runs: stale passed run on rec_old, blocked run without recording, valid passed run on rec_dash.
+    state.runs.push(RunItem {
+        id: "run_old",
+        project_id: "p_v2",
+        case_id: "c_stale",
+        status: "passed",
+        reason: "ok",
+        kind: "ui",
+        recording_id: "rec_old"
+    })
+    state.runs.push(RunItem {
+        id: "run_blocked",
+        project_id: "p_v2",
+        case_id: "c_blocked",
+        status: "blocked",
+        reason: "env_missing_sso",
+        kind: "ui",
+        recording_id: ""
+    })
+    state.runs.push(RunItem {
+        id: "run_dash",
+        project_id: "p_v2",
+        case_id: "c_passed",
+        status: "passed",
+        reason: "ok",
+        kind: "ui",
+        recording_id: "rec_dash"
+    })
+
+    let raw = store_v2_export_report_view_json(state, "p_v2")
+    let doc = std.json.Cursor.new(raw)
+    let _ = doc.field("project")?
+    let _ = doc.field("cases")?
+    let _ = doc.field("runs")?
+    let _ = doc.field("summary")?
+
+    let view = std.json.decode<StoreV2ReportView>(raw)?
+    assert view.schema_version == 2
+    assert view.project.id == "p_v2"
+    assert view.summary.total_cases == 3
+    assert view.summary.passed == 1
+    assert view.summary.failed == 0
+    assert view.summary.blocked == 1
+    assert view.summary.unrun == 1
+    assert view.summary.stale_evidence == 1
+    assert view.summary.verified_evidence == 1
+    assert view.summary.historical_passed_runs == 2
+    assert view.summary.historical_blocked_runs == 1
+
+    // Verify per-case verdicts
+    assert view.cases.len() == 3
+    assert view.cases[0].id == "c_stale"
+    assert view.cases[0].current_version_verdict == "unrun"
+    assert view.cases[0].evidence_status == "stale_evidence"
+    assert view.cases[0].stale_run_count == 1
+    assert view.cases[0].historical_passed_count == 1
+    assert view.cases[0].test_type == "unspecified"
+
+    assert view.cases[1].id == "c_blocked"
+    assert view.cases[1].current_version_verdict == "blocked"
+    assert view.cases[1].matched_run_id == "run_blocked"
+
+    assert view.cases[2].id == "c_passed"
+    assert view.cases[2].current_version_verdict == "passed"
+    assert view.cases[2].evidence_status == "verified"
+    assert view.cases[2].matched_recording_id == "rec_dash"
+}
+
+test "store_v2: report view json passes through explicit test_type and handles missing project" {
+    let state = empty_state()
+    state.projects.push(ProjectItem {
+        id: "p_tt",
+        name: "Test Type Project",
+        base_url: "http://localhost:4000"
+    })
+    state.cases.push(CaseItem {
+        id: "c_sec",
+        project_id: "p_tt",
+        title: "Login page",
+        kind: "ui"
+    })
+    state.cases.push(CaseItem {
+        id: "c_plain",
+        project_id: "p_tt",
+        title: "Security wording in title must not infer",
+        kind: "ui"
+    })
+
+    let case_metas: Vec<StoreV2CaseVersionMeta> = [
+        StoreV2CaseVersionMeta {
+            project_id: "p_tt",
+            case_id: "c_sec",
+            case_version: "v2",
+            recording_version: "r2",
+            test_type: "security"
+        }
+    ]
+    let run_metas: Vec<StoreV2RunVersionMeta> = []
+    let raw = store_v2_export_report_view_json_with_meta(state, "p_tt", case_metas, run_metas)
+    let view = std.json.decode<StoreV2ReportView>(raw)?
+    assert view.cases.len() == 2
+    assert view.cases[0].id == "c_sec"
+    assert view.cases[0].test_type == "security"
+    assert view.cases[0].case_version == "v2"
+    assert view.cases[1].id == "c_plain"
+    assert view.cases[1].test_type == "unspecified"
+
+    let missing_raw = store_v2_export_report_view_json(state, "p_nonexistent")
+    assert missing_raw.contains("project_not_found")
+}

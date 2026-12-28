@@ -127,10 +127,21 @@ export async function api(path, options = {}) {
   let data = null;
   try { data = await response.json(); } catch { /* empty body */ }
   if (!response.ok) {
-    const error = new ApiError((data && typeof data.detail === 'string' && data.detail) || `请求没有成功（${response.status}）`);
+    const serverDetail = data && typeof data.detail === 'string' && data.detail ? data.detail : '';
+    const message = serverDetail || `请求没有成功（${response.status}）`;
+    const error = new ApiError(message);
     error.status = response.status;
     error.code = data?.code;
     error.details = data;
+    if (response.status === 409) {
+      error.conflict = true;
+      error.content_revision = data?.content_revision ?? data?.latest_revision ?? null;
+      error.hint = '内容版本冲突（HTTP 409），请刷新页面获取最新 content_revision 后重试';
+    }
+    if (response.status === 501) {
+      error.notImplemented = true;
+      error.hint = '当前能力未启用或未实现（HTTP 501）';
+    }
     throw error;
   }
   return data;

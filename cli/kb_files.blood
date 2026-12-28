@@ -1,0 +1,797 @@
+namespace autoskill_bin
+
+// ============================================================================
+// kb_files.blood — Project-level Markdown knowledge base files & layout
+//
+// Layout under `<data_dir>/projects/<project_id>/knowledge/`:
+//   index.md, glossary.md, routes.md, quirks.md
+//   rules/, flows/, examples/, failures/
+//   .archive/
+//
+// Security invariants:
+//   - Only `.md` files are accepted; symlinks are rejected via `lstat`.
+//   - No `..`, absolute paths, backslashes, NUL bytes, or escaping links.
+//   - Hard file size limit (2 MiB) on both read and write.
+//   - Pure data parsing/serialization; never executes commands or scripts.
+// ============================================================================
+
+priv const KB_FILE_MAX_BYTES: u64 = 2097152
+
+@derive(std.Json)
+priv struct KbFileMeta {
+    id: str = ""
+    doc_type: str = ""
+    status: str = "pending_review"
+    source: str = ""
+    updated_at: str = ""
+}
+
+@derive(std.Json)
+priv struct KbFileDoc {
+    meta: KbFileMeta = KbFileMeta {}
+    body: str = ""
+}
+
+@derive(std.Json)
+priv struct KbFileResult {
+    ok: bool = false
+    status: u64 = 400
+    error: str = ""
+    path: str = ""
+    revision: str = ""
+    current_revision: str = ""
+    conflict_path: str = ""
+}
+
+@derive(std.Json)
+priv struct KbFileLegacyHint {
+    found: bool = false
+    legacy_path: str = ""
+    target_path: str = ""
+    hint: str = ""
+}
+
+priv fn kb_file_is_allowed_subdir(name: str) -> bool {
+    name == "rules" || name == "flows" || name == "examples" || name == "failures" || name == ".archive"
+}
+
+priv fn kb_file_is_root_doc(name: str) -> bool {
+    name == "index.md" || name == "glossary.md" || name == "routes.md" || name == "quirks.md"
+}
+
+priv fn kb_file_is_archive_path(rel_path: str) -> bool {
+    rel_path == ".archive" || rel_path.starts_with(".archive/")
+}
+
+priv fn kb_file_has_control_char(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn kb_file_is_windows_abs(s: str) -> bool {
+    if s.len() < 2 { return false }
+    let c0 = s.byte(0)
+    let is_alpha = (c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8)
+    is_alpha && s.byte(1) == 58u8
+}
+
+// Strict relative path validation for managed Markdown files.
+// Rejects: empty paths, NUL/control chars, backslashes, absolute paths,
+// drive prefixes, `..` or `.` segments, empty segments, and non-`.md` files.
+priv fn kb_file_validate_rel_path(raw: str) -> Option<str> {
+    let s = raw.trim()
+    if s == "" || s.len() > 256 { return .None }
+    if kb_file_has_control_char(s) { return .None }
+    if s.contains("\\") { return .None }
+    if s.starts_with("/") || kb_file_is_windows_abs(s) { return .None }
+    let parts = s.split("/")
+    if parts.len() == 0 { return .None }
+    let clean_parts: Vec<str> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i]
+        if seg == "" || seg == "." || seg == ".." { return .None }
+        if seg.contains(":") { return .None }
+        clean_parts.push(seg.clone())
+        i += 1
+    }
+    let norm = ""
+    let k: u64 = 0
+    while k < clean_parts.len() {
+        if k > 0 { norm.push("/") }
+        norm.push(clean_parts[k])
+        k += 1
+    }
+    let low = std.text.ascii_lower_str(norm)
+    if !low.ends_with(".md") { return .None }
+    .Some(norm)
+}
+
+// Validates a Markdown relative link target from `doc_rel_path` so it cannot
+// escape the knowledge root or use dangerous URI schemes.
+priv fn kb_file_validate_link(doc_rel_path: str, link_target: str) -> bool {
+    let t = link_target.trim()
+    if t == "" || kb_file_has_control_char(t) || t.contains("\\") { return false }
+    if t.starts_with("#") { return true }
+    let low = std.text.ascii_lower_str(t)
+    if low.starts_with("http://") || low.starts_with("https://") {
+        return is_http_url(t)
+    }
+    if low.starts_with("file:") || low.starts_with("javascript:") || low.starts_with("data:") || low.starts_with("vbscript:") {
+        return false
+    }
+    if t.starts_with("/") || kb_file_is_windows_abs(t) { return false }
+    // Strip query/fragment for path containment check.
+    let qm = t.find("?") ?? t.len()
+    let hs = t.find("#") ?? t.len()
+    let cut = if qm < hs { qm } else { hs }
+    let path_part = t[0..cut].clone()
+    if path_part == "" { return true }
+    // Build base directory stack from doc_rel_path.
+    let .Some(clean_doc) = kb_file_validate_rel_path(doc_rel_path) else { return false }
+    let doc_parts = clean_doc.split("/")
+    let stack: Vec<str> = []
+    let i: u64 = 0
+    while i + 1 < doc_parts.len() {
+        stack.push(doc_parts[i].clone())
+        i += 1
+    }
+    let link_parts = path_part.split("/")
+    let j: u64 = 0
+    while j < link_parts.len() {
+        let seg = link_parts[j]
+        if seg == "" || seg == "." {
+            j += 1
+            continue
+        }
+        if seg == ".." {
+            if stack.len() == 0 { return false }
+            let _ = stack.pop() ?? return false
+            j += 1
+            continue
+        }
+        if seg.contains(":") { return false }
+        stack.push(seg.clone())
+        j += 1
+    }
+    stack.len() > 0
+}
+
+priv fn kb_file_root(data_dir: str, project_id: str) -> Option<str> {
+    if data_dir.trim() == "" || !is_valid_id(project_id) { return .None }
+    let projects_dir = std.path.join(strip_trailing_slash(data_dir), "projects")
+    let proj_dir = std.path.join(projects_dir, project_id)
+    .Some(std.path.join(proj_dir, "knowledge"))
+}
+
+priv fn kb_file_resolve_path(data_dir: str, project_id: str, rel_path: str) -> Option<str> {
+    let .Some(root) = kb_file_root(data_dir, project_id) else { return .None }
+    let .Some(clean_rel) = kb_file_validate_rel_path(rel_path) else { return .None }
+    let full = std.path.join(root, clean_rel)
+    if !is_inside(root, full) { return .None }
+    .Some(full)
+}
+
+priv fn kb_file_content_revision(content: str) -> str {
+    sha256_hex_str(content)
+}
+
+priv fn kb_file_normalize_meta(meta: KbFileMeta) -> KbFileMeta {
+    let id = scrub_text(meta.id, 128)
+    let doc_type = scrub_text(meta.doc_type, 64)
+    let source = scrub_text(meta.source, 256)
+    let raw_status = scrub_text(meta.status, 64)
+    let updated_at = scrub_text(meta.updated_at, 64)
+    // Missing source always defaults status to "pending_review".
+    let status = if source == "" {
+        "pending_review"
+    } else if raw_status == "" {
+        "pending_review"
+    } else {
+        raw_status
+    }
+    KbFileMeta {
+        id: id,
+        doc_type: doc_type,
+        status: status,
+        source: source,
+        updated_at: updated_at,
+    }
+}
+
+priv fn kb_file_unquote(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 {
+        let first = t.byte(0)
+        let last = t.byte(t.len() - 1)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return t[1..t.len() - 1].clone()
+        }
+    }
+    t.clone()
+}
+
+// Parses managed YAML-like frontmatter (`id`, `doc_type`, `status`, `source`, `updated_at`).
+priv fn kb_file_parse_doc(raw: str) -> KbFileDoc {
+    let norm = raw.replace("\r\n", "\n").replace("\r", "\n")
+    if !norm.starts_with("---\n") {
+        let meta = kb_file_normalize_meta(KbFileMeta {})
+        return KbFileDoc { meta: meta, body: norm }
+    }
+    let after_open = norm[4..norm.len()]
+    let end_idx: u64 = 0
+    let body_start: u64 = 0
+    let found = false
+    if after_open.starts_with("---\n") {
+        end_idx = 0
+        body_start = 4
+        found = true
+    } else if after_open == "---" {
+        end_idx = 0
+        body_start = 3
+        found = true
+    } else if after_open.ends_with("\n---") {
+        end_idx = after_open.len() - 4
+        body_start = after_open.len()
+        found = true
+    } else {
+        let pos = after_open.find("\n---\n") ?? after_open.len()
+        if pos < after_open.len() {
+            end_idx = pos
+            body_start = pos + 5
+            found = true
+        }
+    }
+    if !found {
+        let meta = kb_file_normalize_meta(KbFileMeta {})
+        return KbFileDoc { meta: meta, body: norm }
+    }
+    let header = after_open[0..end_idx].clone()
+    let body = if body_start < after_open.len() { after_open[body_start..after_open.len()].clone() } else { "" }
+    let meta = KbFileMeta { id: "", doc_type: "", status: "", source: "", updated_at: "" }
+    let lines = header.split("\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line != "" && !line.starts_with("#") {
+            let col = line.find(":") ?? line.len()
+            if col < line.len() {
+                let key = std.text.ascii_lower_str(line[0..col].trim())
+                let val = kb_file_unquote(line[col + 1..line.len()])
+                if key == "id" { meta.id = val }
+                else if key == "doc_type" { meta.doc_type = val }
+                else if key == "status" { meta.status = val }
+                else if key == "source" { meta.source = val }
+                else if key == "updated_at" { meta.updated_at = val }
+            }
+        }
+        i += 1
+    }
+    KbFileDoc { meta: kb_file_normalize_meta(meta), body: body }
+}
+
+// Serializes managed frontmatter + body deterministically for round-trip parsing.
+priv fn kb_file_serialize_doc(doc: KbFileDoc) -> str {
+    let m = kb_file_normalize_meta(doc.meta)
+    let out = "---\n"
+    out.push("id: ${m.id}\n")
+    out.push("doc_type: ${m.doc_type}\n")
+    out.push("status: ${m.status}\n")
+    out.push("source: ${m.source}\n")
+    out.push("updated_at: ${m.updated_at}\n")
+    out.push("---\n")
+    out.push(doc.body)
+    out
+}
+
+priv fn kb_file_stub_content(doc_id: str, doc_type: str, title: str) -> str {
+    let doc = KbFileDoc {
+        meta: KbFileMeta {
+            id: doc_id.clone(),
+            doc_type: doc_type.clone(),
+            status: "pending_review",
+            source: "",
+            updated_at: "",
+        },
+        body: "# $title\n",
+    }
+    kb_file_serialize_doc(doc)
+}
+
+priv fn kb_file_ensure_dir(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(path) ?? return false
+    let st = std.sys.Fs.lstat(path) ?? return false
+    st.kind is .Dir
+}
+
+priv fn kb_file_ensure_parent_dir(full_path: str) -> bool needs { std.sys.Fs } {
+    let parent = std.path.parent(full_path) ?? return false
+    kb_file_ensure_dir(parent)
+}
+
+priv fn kb_file_read_checked(full_path: str) -> Option<str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(full_path) ?? return .None
+    if !(st.kind is .File) { return .None }
+    if st.len > KB_FILE_MAX_BYTES { return .None }
+    let text = std.sys.Fs.read_text(full_path) ?? return .None
+    if text.len() > KB_FILE_MAX_BYTES { return .None }
+    .Some(text)
+}
+
+priv fn kb_file_exists_any(full_path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.lstat(full_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn kb_file_fail(status: u64, error: str, path: str) -> KbFileResult {
+    KbFileResult {
+        ok: false,
+        status: status,
+        error: error.clone(),
+        path: path.clone(),
+        revision: "",
+        current_revision: "",
+        conflict_path: "",
+    }
+}
+
+// Initializes `<data_dir>/projects/<project_id>/knowledge/` layout idempotently.
+priv fn kb_file_init_layout(data_dir: str, project_id: str) -> KbFileResult needs { std.sys.Fs } {
+    let .Some(root) = kb_file_root(data_dir, project_id) else {
+        return kb_file_fail(400, "invalid_project_id", "")
+    }
+    if !kb_file_ensure_dir(root) {
+        return kb_file_fail(500, "mkdir_failed", root)
+    }
+    for sub in ["rules", "flows", "examples", "failures", ".archive"] {
+        let sub_dir = std.path.join(root, sub)
+        if !kb_file_ensure_dir(sub_dir) {
+            return kb_file_fail(500, "mkdir_failed", sub_dir)
+        }
+    }
+    let stubs: Vec<(str, str, str, str)> = [
+        ("index.md", "${project_id}_index", "index", "Knowledge Index"),
+        ("glossary.md", "${project_id}_glossary", "glossary", "Glossary"),
+        ("routes.md", "${project_id}_routes", "routes", "Routes"),
+        ("quirks.md", "${project_id}_quirks", "quirks", "Quirks"),
+    ]
+    let i: u64 = 0
+    while i < stubs.len() {
+        let (fname, doc_id, doc_type, title) = stubs[i]
+        let fpath = std.path.join(root, fname)
+        if !kb_file_exists_any(fpath) {
+            let content = kb_file_stub_content(doc_id, doc_type, title)
+            std.sys.Fs.write_atomic(fpath, content) ?? return kb_file_fail(500, "write_failed", fpath)
+        } else {
+            let st = std.sys.Fs.lstat(fpath) ?? return kb_file_fail(400, "invalid_file", fpath)
+            if !(st.kind is .File) {
+                return kb_file_fail(400, "symlink_or_non_file", fpath)
+            }
+        }
+        i += 1
+    }
+    KbFileResult {
+        ok: true,
+        status: 200,
+        error: "",
+        path: root,
+        revision: "",
+        current_revision: "",
+        conflict_path: "",
+    }
+}
+
+priv fn kb_file_collect_md_files(root: str, cur_rel: str, mut out: Vec<str>, depth: u64) needs { std.sys.Fs } {
+    if depth > 16 { return }
+    let dir_path = if cur_rel == "" { root.clone() } else { std.path.join(root, cur_rel) }
+    let entries = std.sys.Fs.list(dir_path) ?? return
+    let i: u64 = 0
+    while i < entries.len() {
+        let ent = entries[i]
+        let name = ent.name.clone()
+        if name == "" || name == "." || name == ".." || name == ".archive" {
+            i += 1
+            continue
+        }
+        let child_rel = if cur_rel == "" { name.clone() } else { "$cur_rel/$name" }
+        let child_full = std.path.join(root, child_rel)
+        let kind: u8 = try {
+            let st = std.sys.Fs.lstat(child_full)?
+            if st.kind is .Dir { 1u8 } else if st.kind is .File { 2u8 } else { 0u8 }
+        } catch {
+            std.sys.IoError { .. } => 0u8
+        }
+        if kind == 1u8 {
+            kb_file_collect_md_files(root, child_rel, mut out, depth + 1)
+        } else if kind == 2u8 {
+            let low = std.text.ascii_lower_str(child_rel)
+            if low.ends_with(".md") {
+                out.push(child_rel)
+            }
+        }
+        i += 1
+    }
+}
+
+// Scans active (non-archived) Markdown files for another document with the same `id`.
+priv fn kb_file_find_duplicate_id(data_dir: str, project_id: str, doc_id: str, exclude_rel_path: str) -> Option<str> needs { std.sys.Fs } {
+    let target_id = doc_id.trim()
+    if target_id == "" { return .None }
+    let .Some(root) = kb_file_root(data_dir, project_id) else { return .None }
+    if !kb_file_exists_any(root) { return .None }
+    let files: Vec<str> = []
+    kb_file_collect_md_files(root, "", mut files, 0)
+    let i: u64 = 0
+    while i < files.len() {
+        let rel = files[i]
+        if rel != exclude_rel_path {
+            let full = std.path.join(root, rel)
+            if kb_file_read_checked(full) is .Some(raw) {
+                let doc = kb_file_parse_doc(raw)
+                if doc.meta.id == target_id {
+                    return .Some(rel.clone())
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+// Optimistic-lock atomic write.
+// - If `expected_revision` is non-empty and does not match the current file's
+//   `content_revision` (or `"new"` when creating), returns HTTP-like `status: 409`.
+// - Rejects duplicate `id` across active docs with `status: 409`.
+// - Rejects non-`.md` paths, traversal paths, symlinks, and content > 2 MiB.
+priv fn kb_file_save_checked(
+    data_dir: str,
+    project_id: str,
+    rel_path: str,
+    content: str,
+    expected_revision: str,
+) -> KbFileResult needs { std.sys.Fs } {
+    let .Some(clean_rel) = kb_file_validate_rel_path(rel_path) else {
+        return kb_file_fail(400, "invalid_path", rel_path)
+    }
+    let .Some(full_path) = kb_file_resolve_path(data_dir, project_id, clean_rel) else {
+        return kb_file_fail(400, "path_outside_root", clean_rel)
+    }
+    if content.len() > KB_FILE_MAX_BYTES {
+        return kb_file_fail(413, "file_too_large", clean_rel)
+    }
+    let parsed = kb_file_parse_doc(content)
+    if !kb_file_is_archive_path(clean_rel) && parsed.meta.id != "" {
+        if kb_file_find_duplicate_id(data_dir, project_id, parsed.meta.id, clean_rel) is .Some(dup_rel) {
+            return KbFileResult {
+                ok: false,
+                status: 409,
+                error: "duplicate_id",
+                path: clean_rel,
+                revision: "",
+                current_revision: "",
+                conflict_path: dup_rel,
+            }
+        }
+    }
+    let exists = kb_file_exists_any(full_path)
+    if exists {
+        let .Some(existing) = kb_file_read_checked(full_path) else {
+            return kb_file_fail(400, "unreadable_or_symlink", clean_rel)
+        }
+        let cur_rev = kb_file_content_revision(existing)
+        if expected_revision != "" && expected_revision != cur_rev {
+            return KbFileResult {
+                ok: false,
+                status: 409,
+                error: "revision_conflict",
+                path: clean_rel.clone(),
+                revision: "",
+                current_revision: cur_rev,
+                conflict_path: clean_rel,
+            }
+        }
+    } else if expected_revision != "" && expected_revision != "new" {
+        return KbFileResult {
+            ok: false,
+            status: 409,
+            error: "revision_conflict",
+            path: clean_rel.clone(),
+            revision: "",
+            current_revision: "",
+            conflict_path: clean_rel,
+        }
+    }
+    if !kb_file_ensure_parent_dir(full_path) {
+        return kb_file_fail(500, "mkdir_failed", clean_rel)
+    }
+    std.sys.Fs.write_atomic(full_path, content) ?? return kb_file_fail(500, "write_failed", clean_rel)
+    KbFileResult {
+        ok: true,
+        status: 200,
+        error: "",
+        path: clean_rel,
+        revision: kb_file_content_revision(content),
+        current_revision: "",
+        conflict_path: "",
+    }
+}
+
+// Renames a managed Markdown file while preserving its frontmatter `id`.
+priv fn kb_file_rename(
+    data_dir: str,
+    project_id: str,
+    old_rel_path: str,
+    new_rel_path: str,
+    expected_revision: str,
+) -> KbFileResult needs { std.sys.Fs } {
+    let .Some(clean_old) = kb_file_validate_rel_path(old_rel_path) else {
+        return kb_file_fail(400, "invalid_old_path", old_rel_path)
+    }
+    let .Some(clean_new) = kb_file_validate_rel_path(new_rel_path) else {
+        return kb_file_fail(400, "invalid_new_path", new_rel_path)
+    }
+    if kb_file_is_archive_path(clean_old) || kb_file_is_archive_path(clean_new) {
+        return kb_file_fail(400, "archive_path_disallowed", clean_new)
+    }
+    if clean_old == clean_new {
+        return kb_file_fail(400, "same_path", clean_new)
+    }
+    let .Some(old_full) = kb_file_resolve_path(data_dir, project_id, clean_old) else {
+        return kb_file_fail(400, "path_outside_root", clean_old)
+    }
+    let .Some(new_full) = kb_file_resolve_path(data_dir, project_id, clean_new) else {
+        return kb_file_fail(400, "path_outside_root", clean_new)
+    }
+    if !kb_file_exists_any(old_full) {
+        return kb_file_fail(404, "not_found", clean_old)
+    }
+    if kb_file_exists_any(new_full) {
+        return KbFileResult {
+            ok: false,
+            status: 409,
+            error: "target_exists",
+            path: clean_new.clone(),
+            revision: "",
+            current_revision: "",
+            conflict_path: clean_new,
+        }
+    }
+    let .Some(existing) = kb_file_read_checked(old_full) else {
+        return kb_file_fail(400, "unreadable_or_symlink", clean_old)
+    }
+    let cur_rev = kb_file_content_revision(existing)
+    if expected_revision != "" && expected_revision != cur_rev {
+        return KbFileResult {
+            ok: false,
+            status: 409,
+            error: "revision_conflict",
+            path: clean_old.clone(),
+            revision: "",
+            current_revision: cur_rev,
+            conflict_path: clean_old,
+        }
+    }
+    let parsed = kb_file_parse_doc(existing)
+    if parsed.meta.id != "" {
+        if kb_file_find_duplicate_id(data_dir, project_id, parsed.meta.id, clean_old) is .Some(dup_rel) {
+            return KbFileResult {
+                ok: false,
+                status: 409,
+                error: "duplicate_id",
+                path: clean_new,
+                revision: "",
+                current_revision: cur_rev,
+                conflict_path: dup_rel,
+            }
+        }
+    }
+    if !kb_file_ensure_parent_dir(new_full) {
+        return kb_file_fail(500, "mkdir_failed", clean_new)
+    }
+    // Write destination atomically before removing source to preserve ID and avoid loss.
+    std.sys.Fs.write_atomic(new_full, existing) ?? return kb_file_fail(500, "write_failed", clean_new)
+    let _removed = try { std.sys.Fs.remove(old_full)?; true } catch { std.sys.IoError { .. } => false }
+    if !_removed {
+        return kb_file_fail(500, "remove_old_failed", clean_old)
+    }
+    KbFileResult {
+        ok: true,
+        status: 200,
+        error: "",
+        path: clean_new,
+        revision: cur_rev,
+        current_revision: "",
+        conflict_path: "",
+    }
+}
+
+priv fn kb_file_unique_archive_rel(data_dir: str, project_id: str, clean_rel: str) -> Option<str> needs { std.sys.Fs } {
+    let base_rel = ".archive/$clean_rel"
+    let .Some(base_full) = kb_file_resolve_path(data_dir, project_id, base_rel) else { return .None }
+    if !kb_file_exists_any(base_full) {
+        return .Some(base_rel)
+    }
+    let stem = if clean_rel.len() > 3 { clean_rel[0..clean_rel.len() - 3].clone() } else { clean_rel.clone() }
+    let idx: u64 = 1
+    while idx < 1000 {
+        let cand_rel = ".archive/$stem.$idx.md"
+        let .Some(cand_full) = kb_file_resolve_path(data_dir, project_id, cand_rel) else { return .None }
+        if !kb_file_exists_any(cand_full) {
+            return .Some(cand_rel)
+        }
+        idx += 1
+    }
+    .None
+}
+
+// Recoverable deletion: moves the Markdown file into `.archive/` instead of unlinking permanently.
+priv fn kb_file_archive_delete(
+    data_dir: str,
+    project_id: str,
+    rel_path: str,
+    expected_revision: str,
+) -> KbFileResult needs { std.sys.Fs } {
+    let .Some(clean_rel) = kb_file_validate_rel_path(rel_path) else {
+        return kb_file_fail(400, "invalid_path", rel_path)
+    }
+    if kb_file_is_archive_path(clean_rel) {
+        return kb_file_fail(400, "already_archived", clean_rel)
+    }
+    let .Some(src_full) = kb_file_resolve_path(data_dir, project_id, clean_rel) else {
+        return kb_file_fail(400, "path_outside_root", clean_rel)
+    }
+    if !kb_file_exists_any(src_full) {
+        return kb_file_fail(404, "not_found", clean_rel)
+    }
+    let .Some(existing) = kb_file_read_checked(src_full) else {
+        return kb_file_fail(400, "unreadable_or_symlink", clean_rel)
+    }
+    let cur_rev = kb_file_content_revision(existing)
+    if expected_revision != "" && expected_revision != cur_rev {
+        return KbFileResult {
+            ok: false,
+            status: 409,
+            error: "revision_conflict",
+            path: clean_rel.clone(),
+            revision: "",
+            current_revision: cur_rev,
+            conflict_path: clean_rel,
+        }
+    }
+    let .Some(archive_rel) = kb_file_unique_archive_rel(data_dir, project_id, clean_rel) else {
+        return kb_file_fail(500, "archive_path_failed", clean_rel)
+    }
+    let .Some(archive_full) = kb_file_resolve_path(data_dir, project_id, archive_rel) else {
+        return kb_file_fail(400, "path_outside_root", archive_rel)
+    }
+    if !kb_file_ensure_parent_dir(archive_full) {
+        return kb_file_fail(500, "mkdir_failed", archive_rel)
+    }
+    std.sys.Fs.write_atomic(archive_full, existing) ?? return kb_file_fail(500, "write_failed", archive_rel)
+    let _removed = try { std.sys.Fs.remove(src_full)?; true } catch { std.sys.IoError { .. } => false }
+    if !_removed {
+        return kb_file_fail(500, "remove_source_failed", clean_rel)
+    }
+    KbFileResult {
+        ok: true,
+        status: 200,
+        error: "",
+        path: archive_rel,
+        revision: cur_rev,
+        current_revision: "",
+        conflict_path: "",
+    }
+}
+
+// Restores an archived Markdown document back to an active path inside the knowledge root.
+priv fn kb_file_restore_archived(
+    data_dir: str,
+    project_id: str,
+    archive_rel_path: str,
+    target_rel_path: str,
+) -> KbFileResult needs { std.sys.Fs } {
+    let .Some(clean_arch) = kb_file_validate_rel_path(archive_rel_path) else {
+        return kb_file_fail(400, "invalid_archive_path", archive_rel_path)
+    }
+    if !kb_file_is_archive_path(clean_arch) {
+        return kb_file_fail(400, "not_in_archive", clean_arch)
+    }
+    let .Some(clean_target) = kb_file_validate_rel_path(target_rel_path) else {
+        return kb_file_fail(400, "invalid_target_path", target_rel_path)
+    }
+    if kb_file_is_archive_path(clean_target) {
+        return kb_file_fail(400, "target_in_archive", clean_target)
+    }
+    let .Some(arch_full) = kb_file_resolve_path(data_dir, project_id, clean_arch) else {
+        return kb_file_fail(400, "path_outside_root", clean_arch)
+    }
+    let .Some(target_full) = kb_file_resolve_path(data_dir, project_id, clean_target) else {
+        return kb_file_fail(400, "path_outside_root", clean_target)
+    }
+    if !kb_file_exists_any(arch_full) {
+        return kb_file_fail(404, "not_found", clean_arch)
+    }
+    if kb_file_exists_any(target_full) {
+        return kb_file_fail(409, "target_exists", clean_target)
+    }
+    let .Some(content) = kb_file_read_checked(arch_full) else {
+        return kb_file_fail(400, "unreadable_or_symlink", clean_arch)
+    }
+    let parsed = kb_file_parse_doc(content)
+    if parsed.meta.id != "" {
+        if kb_file_find_duplicate_id(data_dir, project_id, parsed.meta.id, "") is .Some(dup_rel) {
+            return KbFileResult {
+                ok: false,
+                status: 409,
+                error: "duplicate_id",
+                path: clean_target,
+                revision: "",
+                current_revision: kb_file_content_revision(content),
+                conflict_path: dup_rel,
+            }
+        }
+    }
+    if !kb_file_ensure_parent_dir(target_full) {
+        return kb_file_fail(500, "mkdir_failed", clean_target)
+    }
+    std.sys.Fs.write_atomic(target_full, content) ?? return kb_file_fail(500, "write_failed", clean_target)
+    let _removed = try { std.sys.Fs.remove(arch_full)?; true } catch { std.sys.IoError { .. } => false }
+    if !_removed {
+        return kb_file_fail(500, "remove_archive_failed", clean_arch)
+    }
+    KbFileResult {
+        ok: true,
+        status: 200,
+        error: "",
+        path: clean_target,
+        revision: kb_file_content_revision(content),
+        current_revision: "",
+        conflict_path: "",
+    }
+}
+
+// Detects common legacy temporary KB directories and returns a migration hint.
+priv fn kb_file_detect_legacy_dir(data_dir: str, project_id: str) -> KbFileLegacyHint needs { std.sys.Fs } {
+    let .Some(target) = kb_file_root(data_dir, project_id) else {
+        return KbFileLegacyHint { found: false, legacy_path: "", target_path: "", hint: "" }
+    }
+    let base = strip_trailing_slash(data_dir)
+    let candidates: Vec<str> = [
+        std.path.join(std.path.join(std.path.join(base, "projects"), project_id), "kb"),
+        std.path.join(std.path.join(std.path.join(base, "projects"), project_id), "tmp_kb"),
+        std.path.join(std.path.join(base, "tmp"), "knowledge"),
+        std.path.join(base, "kb"),
+        std.path.join(base, "knowledge"),
+    ]
+    let i: u64 = 0
+    while i < candidates.len() {
+        let cand = candidates[i]
+        if kb_file_exists_any(cand) {
+            let is_dir = try {
+                let st = std.sys.Fs.lstat(cand)?
+                st.kind is .Dir
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if is_dir {
+                return KbFileLegacyHint {
+                    found: true,
+                    legacy_path: cand.clone(),
+                    target_path: target.clone(),
+                    hint: "Legacy knowledge directory detected at $cand; migrate .md files into $target",
+                }
+            }
+        }
+        i += 1
+    }
+    KbFileLegacyHint { found: false, legacy_path: "", target_path: target, hint: "" }
+}

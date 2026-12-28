@@ -1,0 +1,337 @@
+namespace autoskill_bin
+
+// ============================================================================
+// store_v2.blood — Sharded SQLite storage schema (v2), checkpoints, and
+// report view JSON projection consuming cli/verdict.blood.
+//
+// All structs use the StoreV2 prefix and all functions use the store_v2_ prefix.
+// Does NOT modify cli/store.blood or autoskill_kv.
+// ============================================================================
+
+priv const STORE_V2_SCHEMA_VERSION: u64 = 2
+
+@derive(std.Json)
+priv struct StoreV2Checkpoint {
+    schema_version: u64 = 2
+    checkpoint_id: str = ""
+    revision: u64 = 0
+    runs_count: u64 = 0
+    tasks_count: u64 = 0
+    case_versions_count: u64 = 0
+    updated_at: str = ""
+}
+
+@derive(std.Json)
+priv struct StoreV2CaseVersionMeta {
+    project_id: str
+    case_id: str
+    case_version: str = ""
+    recording_version: str = ""
+    api_version: str = ""
+    test_type: str = ""
+}
+
+@derive(std.Json)
+priv struct StoreV2RunVersionMeta {
+    run_id: str
+    case_version: str = ""
+    recording_version: str = ""
+    api_version: str = ""
+}
+
+@derive(std.Json)
+priv struct StoreV2ReportViewCase {
+    id: str
+    project_id: str
+    title: str
+    kind: str = "ui"
+    test_type: str = "unspecified"
+    folder_id: str = ""
+    api: Option<ApiSpec> = .None
+    case_version: str = ""
+    recording_version: str = ""
+    api_version: str = ""
+    current_version_verdict: str = "unrun"
+    evidence_status: str = "missing_recording"
+    matched_run_id: str = ""
+    matched_recording_id: str = ""
+    historical_passed_count: u64 = 0
+    historical_failed_count: u64 = 0
+    historical_blocked_count: u64 = 0
+    stale_run_count: u64 = 0
+    unattributed_run_count: u64 = 0
+    reason: str = ""
+}
+
+@derive(std.Json)
+priv struct StoreV2ReportViewSummary {
+    project_id: str
+    schema_version: u64 = 2
+    total_cases: u64 = 0
+    passed: u64 = 0
+    failed: u64 = 0
+    blocked: u64 = 0
+    unrun: u64 = 0
+    unverified: u64 = 0
+    verified_evidence: u64 = 0
+    stale_evidence: u64 = 0
+    missing_recording: u64 = 0
+    unattributed: u64 = 0
+    historical_passed_runs: u64 = 0
+    historical_failed_runs: u64 = 0
+    historical_blocked_runs: u64 = 0
+}
+
+@derive(std.Json)
+priv struct StoreV2ReportView {
+    schema_version: u64 = 2
+    project: ProjectItem
+    cases: Vec<StoreV2ReportViewCase> = []
+    runs: Vec<RunItem> = []
+    recordings: Vec<RecordingSession> = []
+    inventory: Vec<InventoryEntry> = []
+    knowledge: Vec<KnowledgeItem> = []
+    summary: StoreV2ReportViewSummary
+}
+
+// Ordered DDL statements for the sharded v2 SQLite schema.
+priv fn store_v2_schema_ddl() -> Vec<str> {
+    [
+        "CREATE TABLE IF NOT EXISTS autoskill_schema_meta (schema_version INTEGER PRIMARY KEY, checkpoint_id TEXT NOT NULL, updated_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS autoskill_revisions (revision INTEGER PRIMARY KEY, updated_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS autoskill_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, case_id TEXT NOT NULL, case_version TEXT NOT NULL DEFAULT '', recording_id TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, completed_steps INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS autoskill_run_steps (run_id TEXT NOT NULL, step_index INTEGER NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL, evidence_path TEXT NOT NULL DEFAULT '', error_code TEXT NOT NULL DEFAULT '', PRIMARY KEY (run_id, step_index))",
+        "CREATE TABLE IF NOT EXISTS autoskill_tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, claim_token TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS autoskill_case_versions (project_id TEXT NOT NULL, case_id TEXT NOT NULL, version TEXT NOT NULL, definition_hash TEXT NOT NULL, finalized_at TEXT NOT NULL DEFAULT '', PRIMARY KEY (project_id, case_id, version))",
+        "CREATE TABLE IF NOT EXISTS autoskill_assertions (project_id TEXT NOT NULL, case_id TEXT NOT NULL, case_version TEXT NOT NULL, assertion_index INTEGER NOT NULL, kind TEXT NOT NULL, expected TEXT NOT NULL, PRIMARY KEY (project_id, case_id, case_version, assertion_index))",
+        "CREATE TABLE IF NOT EXISTS autoskill_knowledge_usage (task_id TEXT NOT NULL, project_id TEXT NOT NULL, knowledge_id TEXT NOT NULL, knowledge_version TEXT NOT NULL DEFAULT '', case_id TEXT NOT NULL DEFAULT '', case_version TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', action_kind TEXT NOT NULL DEFAULT '')"
+    ]
+}
+
+// Initialize all v2 sharded tables in the target SQLite database file.
+priv fn store_v2_init_schema(db_path: str) -> bool needs { std.sys.Fs } {
+    let db = bsqlite.Database.open_rw(db_path) ?? return false
+    defer db.close()
+    let _ = db.exec("BEGIN IMMEDIATE") ?? return false
+    let ddl = store_v2_schema_ddl()
+    for stmt in ddl {
+        let _ = db.exec(stmt) ?? return false
+    }
+    let _ = db.exec("COMMIT") ?? return false
+    true
+}
+
+priv fn store_v2_encode_checkpoint(cp: StoreV2Checkpoint) -> str {
+    std.json.encode(cp)
+}
+
+priv fn store_v2_decode_checkpoint(raw: str) -> Option<StoreV2Checkpoint> {
+    let doc = std.json.Cursor.new(raw)
+    for key in ["schema_version", "checkpoint_id", "revision", "runs_count", "tasks_count", "case_versions_count", "updated_at"] {
+        let _ = doc.field(key) ?? return .None
+    }
+    let decoded = std.json.decode<StoreV2Checkpoint>(raw) ?? return .None
+    .Some(decoded)
+}
+
+priv fn store_v2_find_case_meta(
+    metas: Vec<StoreV2CaseVersionMeta>,
+    project_id: str,
+    case_id: str
+) -> Option<StoreV2CaseVersionMeta> {
+    for m in metas {
+        if m.project_id == project_id && m.case_id == case_id {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+priv fn store_v2_find_run_meta(
+    metas: Vec<StoreV2RunVersionMeta>,
+    run_id: str
+) -> Option<StoreV2RunVersionMeta> {
+    for m in metas {
+        if m.run_id == run_id {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+priv fn store_v2_latest_finalized_recording_id(
+    recordings: Vec<RecordingSession>,
+    project_id: str,
+    case_id: str
+) -> str {
+    let i = recordings.len()
+    while i > 0 {
+        i -= 1
+        let rec = recordings[i]
+        if rec.project_id == project_id && rec.case_id == case_id && rec.status == "finalized" {
+            return rec.id.clone()
+        }
+    }
+    ""
+}
+
+priv fn store_v2_resolve_test_type(explicit: str) -> str {
+    let trimmed = explicit.trim()
+    if trimmed != "" { trimmed.clone() } else { "unspecified" }
+}
+
+priv fn store_v2_find_verdict_result(
+    results: Vec<VerdictResult>,
+    project_id: str,
+    case_id: str
+) -> Option<VerdictResult> {
+    for r in results {
+        if r.project_id == project_id && r.case_id == case_id {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+priv fn store_v2_export_report_view_json_with_meta(
+    state: PersistedState,
+    project_id: str,
+    case_metas: Vec<StoreV2CaseVersionMeta>,
+    run_metas: Vec<StoreV2RunVersionMeta>
+) -> str {
+    let .Some(p_idx) = find_project_index(state.projects, project_id) else {
+        return "{\"ok\":false,\"error\":\"project_not_found\",\"project_id\":${std.json.encode(project_id)}}"
+    }
+    let project = state.projects[p_idx].clone()
+
+    let proj_cases: Vec<CaseItem> = []
+    for c in state.cases {
+        if c.project_id == project_id { proj_cases.push(c.clone()) }
+    }
+    let proj_runs: Vec<RunItem> = []
+    for r in state.runs {
+        if r.project_id == project_id { proj_runs.push(r.clone()) }
+    }
+    let proj_recs: Vec<RecordingSession> = []
+    for rec in state.recordings {
+        if rec.project_id == project_id { proj_recs.push(rec.clone()) }
+    }
+    let proj_inv: Vec<InventoryEntry> = []
+    for inv in state.inventory {
+        if inv.project_id == "" || inv.project_id == project_id { proj_inv.push(inv.clone()) }
+    }
+    let proj_kb: Vec<KnowledgeItem> = []
+    for kb in state.knowledge {
+        if kb.project_id == "" || kb.project_id == project_id { proj_kb.push(kb.clone()) }
+    }
+
+    let verdict_recs: Vec<VerdictRecordingMeta> = []
+    for rec in proj_recs {
+        verdict_recs.push(VerdictRecordingMeta {
+            recording_id: rec.id.clone(),
+            project_id: rec.project_id.clone(),
+            case_id: rec.case_id.clone(),
+            recording_version: rec.id.clone(),
+            status: rec.status.clone()
+        })
+    }
+
+    let verdict_cases: Vec<VerdictCaseSnapshot> = []
+    for c in proj_cases {
+        let latest_rec_id = store_v2_latest_finalized_recording_id(proj_recs, project_id, c.id)
+        let case_ver = "v1"
+        let rec_ver = latest_rec_id.clone()
+        let api_ver = ""
+        if store_v2_find_case_meta(case_metas, project_id, c.id) is .Some(cm) {
+            if cm.case_version.trim() != "" { case_ver = cm.case_version.trim().clone() }
+            if cm.recording_version.trim() != "" { rec_ver = cm.recording_version.trim().clone() }
+            api_ver = cm.api_version.trim().clone()
+        }
+        verdict_cases.push(verdict_case_from_store(c, case_ver, rec_ver, api_ver))
+    }
+
+    let verdict_runs: Vec<VerdictRunEvidence> = []
+    for r in proj_runs {
+        let run_case_ver = "v1"
+        let run_rec_ver = r.recording_id.trim().clone()
+        let run_api_ver = ""
+        if store_v2_find_run_meta(run_metas, r.id) is .Some(rm) {
+            if rm.case_version.trim() != "" { run_case_ver = rm.case_version.trim().clone() }
+            if rm.recording_version.trim() != "" { run_rec_ver = rm.recording_version.trim().clone() }
+            run_api_ver = rm.api_version.trim().clone()
+        }
+        verdict_runs.push(verdict_run_from_store(r, run_case_ver, run_rec_ver, run_api_ver))
+    }
+
+    let v_summary = verdict_summarize_cases(project_id, verdict_cases, verdict_runs, verdict_recs)
+
+    let view_cases: Vec<StoreV2ReportViewCase> = []
+    for c in proj_cases {
+        let explicit_tt = ""
+        if store_v2_find_case_meta(case_metas, project_id, c.id) is .Some(cm) {
+            explicit_tt = cm.test_type.clone()
+        }
+        let vr = store_v2_find_verdict_result(v_summary.results, project_id, c.id) ?? VerdictResult {
+            case_id: c.id.clone(),
+            project_id: c.project_id.clone(),
+            kind: c.kind.clone()
+        }
+        view_cases.push(StoreV2ReportViewCase {
+            id: c.id.clone(),
+            project_id: c.project_id.clone(),
+            title: c.title.clone(),
+            kind: c.kind.clone(),
+            test_type: store_v2_resolve_test_type(explicit_tt),
+            folder_id: c.folder_id.clone(),
+            api: c.api.clone(),
+            case_version: vr.case_version.clone(),
+            recording_version: vr.recording_version.clone(),
+            api_version: vr.api_version.clone(),
+            current_version_verdict: vr.current_version_verdict.clone(),
+            evidence_status: vr.evidence_status.clone(),
+            matched_run_id: vr.matched_run_id.clone(),
+            matched_recording_id: vr.matched_recording_id.clone(),
+            historical_passed_count: vr.historical_passed_count,
+            historical_failed_count: vr.historical_failed_count,
+            historical_blocked_count: vr.historical_blocked_count,
+            stale_run_count: vr.stale_run_count,
+            unattributed_run_count: vr.unattributed_run_count,
+            reason: vr.reason.clone()
+        })
+    }
+
+    let view = StoreV2ReportView {
+        schema_version: STORE_V2_SCHEMA_VERSION,
+        project: project,
+        cases: view_cases,
+        runs: proj_runs,
+        recordings: proj_recs,
+        inventory: proj_inv,
+        knowledge: proj_kb,
+        summary: StoreV2ReportViewSummary {
+            project_id: v_summary.project_id.clone(),
+            schema_version: STORE_V2_SCHEMA_VERSION,
+            total_cases: v_summary.total_cases,
+            passed: v_summary.passed,
+            failed: v_summary.failed,
+            blocked: v_summary.blocked,
+            unrun: v_summary.unrun,
+            unverified: v_summary.unverified,
+            verified_evidence: v_summary.verified_evidence,
+            stale_evidence: v_summary.stale_evidence,
+            missing_recording: v_summary.missing_recording,
+            unattributed: v_summary.unattributed,
+            historical_passed_runs: v_summary.historical_passed_runs,
+            historical_failed_runs: v_summary.historical_failed_runs,
+            historical_blocked_runs: v_summary.historical_blocked_runs
+        }
+    }
+    std.json.encode(view)
+}
+
+// Export a report view JSON directly consumable by export-report.mjs --view-json.
+priv fn store_v2_export_report_view_json(state: PersistedState, project_id: str) -> str {
+    let empty_cases: Vec<StoreV2CaseVersionMeta> = []
+    let empty_runs: Vec<StoreV2RunVersionMeta> = []
+    store_v2_export_report_view_json_with_meta(state, project_id, empty_cases, empty_runs)
+}

@@ -1,0 +1,306 @@
+namespace autoskill_bin
+
+// ============================================================================
+// verify_task_worker_tests.blood — Regression tests for task_worker.blood
+//
+// Coverage:
+//   1. Complete 8-state validity, terminality, and legal/illegal transitions.
+//   2. Duplicate claim rejection while lease is active, and invalid inputs.
+//   3. Late result rejection (expired/mismatched token and stale revision).
+//   4. Idempotent terminal commit with matching token (no rewrite).
+//   5. Heartbeat token check, terminal check, and lease expiry check.
+//   6. Lease expiry recovery for non-write tasks vs blocking write-in-flight.
+//   7. Interruption of write-in-flight action preserves steps & forbids blind retry.
+//   8. Cancellation stops new actions and preserves write_in_flight / cleanup_pending.
+// ============================================================================
+
+test "worker: canonical 8-state validity and terminality" {
+    let valid_states = ["queued", "claimed", "running", "passed", "failed", "blocked", "cancelled", "interrupted"]
+    for s in valid_states {
+        assert worker_is_valid_status(s)
+    }
+    assert !worker_is_valid_status("")
+    assert !worker_is_valid_status("pending")
+    assert !worker_is_valid_status("done")
+    assert !worker_is_valid_status("RUNNING")
+
+    assert !worker_is_terminal_status("queued")
+    assert !worker_is_terminal_status("claimed")
+    assert !worker_is_terminal_status("running")
+    assert worker_is_terminal_status("passed")
+    assert worker_is_terminal_status("failed")
+    assert worker_is_terminal_status("blocked")
+    assert worker_is_terminal_status("cancelled")
+    assert worker_is_terminal_status("interrupted")
+}
+
+test "worker: complete 8-state legal and illegal transition matrix" {
+    // queued
+    assert worker_can_transition("queued", "claimed")
+    assert worker_can_transition("queued", "cancelled")
+    assert worker_can_transition("queued", "blocked")
+    assert !worker_can_transition("queued", "running")
+    assert !worker_can_transition("queued", "passed")
+    assert !worker_can_transition("queued", "failed")
+    assert !worker_can_transition("queued", "interrupted")
+
+    // claimed
+    assert worker_can_transition("claimed", "claimed")
+    assert worker_can_transition("claimed", "running")
+    assert worker_can_transition("claimed", "failed")
+    assert worker_can_transition("claimed", "blocked")
+    assert worker_can_transition("claimed", "cancelled")
+    assert worker_can_transition("claimed", "interrupted")
+    assert !worker_can_transition("claimed", "passed")
+    assert !worker_can_transition("claimed", "queued")
+
+    // running
+    assert worker_can_transition("running", "claimed")
+    assert worker_can_transition("running", "passed")
+    assert worker_can_transition("running", "failed")
+    assert worker_can_transition("running", "blocked")
+    assert worker_can_transition("running", "cancelled")
+    assert worker_can_transition("running", "interrupted")
+    assert !worker_can_transition("running", "queued")
+
+    // terminal states reject all outgoing transitions
+    let terminals = ["passed", "failed", "blocked", "cancelled", "interrupted"]
+    let all_states = ["queued", "claimed", "running", "passed", "failed", "blocked", "cancelled", "interrupted"]
+    for from_s in terminals {
+        for to_s in all_states {
+            assert !worker_can_transition(from_s, to_s)
+        }
+    }
+    assert !worker_can_transition("unknown", "queued")
+    assert !worker_can_transition("queued", "unknown")
+}
+
+test "worker: claim queued task, reject duplicate claim while lease active" {
+    let t0 = WorkerTaskRecord { id: "t_dup" }
+    let bad_worker = worker_claim_task(t0, "", "tok_1", 1000, 5000)
+    assert !bad_worker.ok
+    assert bad_worker.reason == "empty_worker_id"
+
+    let bad_lease = worker_claim_task(t0, "w1", "tok_1", 1000, 0)
+    assert !bad_lease.ok
+    assert bad_lease.reason == "invalid_lease"
+
+    let c1 = worker_claim_task(t0, "w1", "tok_1", 1000, 5000)
+    assert c1.ok
+    assert c1.reason == "claimed"
+    assert c1.task.status == "claimed"
+    assert c1.task.revision == 1
+    assert c1.task.claim_token == "tok_1"
+    assert c1.task.worker_id == "w1"
+    assert c1.task.lease_until_ms == 6000
+    assert c1.task.last_heartbeat_ms == 1000
+
+    // Duplicate claim before lease expiry must be rejected without mutating task.
+    let dup = worker_claim_task(c1.task, "w2", "tok_2", 3000, 5000)
+    assert !dup.ok
+    assert dup.reason == "lease_active"
+    assert dup.task.revision == 1
+    assert dup.task.claim_token == "tok_1"
+    assert dup.task.worker_id == "w1"
+}
+
+test "worker: heartbeat validates token, lease expiry, and non-terminal status" {
+    let t0 = WorkerTaskRecord { id: "t_hb" }
+    let c1 = worker_claim_task(t0, "w1", "tok_1", 1000, 5000)
+    assert c1.ok
+
+    let wrong_tok = worker_heartbeat(c1.task, "tok_other", 2000, 5000)
+    assert !wrong_tok.ok
+    assert wrong_tok.reason == "invalid_token"
+
+    let ok_hb = worker_heartbeat(c1.task, "tok_1", 2000, 5000)
+    assert ok_hb.ok
+    assert ok_hb.reason == "heartbeat_ok"
+    assert ok_hb.task.last_heartbeat_ms == 2000
+    assert ok_hb.task.lease_until_ms == 7000
+
+    let expired_hb = worker_heartbeat(ok_hb.task, "tok_1", 7000, 5000)
+    assert !expired_hb.ok
+    assert expired_hb.reason == "lease_expired"
+
+    let run = worker_commit_result(ok_hb.task, "tok_1", ok_hb.task.revision, "running", 1)
+    assert run.ok
+    let pass = worker_commit_result(run.task, "tok_1", run.task.revision, "passed", 3)
+    assert pass.ok
+
+    let term_hb = worker_heartbeat(pass.task, "tok_1", 8000, 5000)
+    assert !term_hb.ok
+    assert term_hb.reason == "task_terminal"
+}
+
+test "worker: late result with expired token or stale revision is rejected" {
+    let t0 = WorkerTaskRecord { id: "t_late" }
+    let c1 = worker_claim_task(t0, "w1", "tok_old", 1000, 5000)
+    assert c1.ok
+    let r1 = worker_commit_result(c1.task, "tok_old", c1.task.revision, "running", 2)
+    assert r1.ok
+    assert r1.task.revision == 2
+
+    // Stale revision with current token rejected.
+    let stale_rev = worker_commit_result(r1.task, "tok_old", 1, "passed", 5)
+    assert !stale_rev.ok
+    assert stale_rev.reason == "stale_revision"
+    assert stale_rev.task.status == "running"
+    assert stale_rev.task.completed_steps == 2
+
+    // Lease expires and worker 2 reclaims with new token and incremented revision.
+    let c2 = worker_claim_task(r1.task, "w2", "tok_new", 7000, 5000)
+    assert c2.ok
+    assert c2.reason == "reclaimed_expired_lease"
+    assert c2.task.revision == 3
+    assert c2.task.claim_token == "tok_new"
+    assert c2.task.worker_id == "w2"
+    assert c2.task.completed_steps == 2
+
+    // Late commit from worker 1 (expired token) must be rejected.
+    let late_tok = worker_commit_result(c2.task, "tok_old", 2, "failed", 2)
+    assert !late_tok.ok
+    assert late_tok.reason == "invalid_token"
+    assert late_tok.task.status == "claimed"
+    assert late_tok.task.revision == 3
+}
+
+test "worker: idempotent terminal commit with same token does not rewrite" {
+    let t0 = WorkerTaskRecord { id: "t_idem" }
+    let c1 = worker_claim_task(t0, "w1", "tok_1", 1000, 5000)
+    let r1 = worker_commit_result(c1.task, "tok_1", c1.task.revision, "running", 2)
+    let p1 = worker_commit_result(r1.task, "tok_1", r1.task.revision, "passed", 4)
+    assert p1.ok
+    assert !p1.idempotent
+    assert p1.task.status == "passed"
+    assert p1.task.revision == 3
+    assert p1.task.completed_steps == 4
+    assert p1.task.lease_until_ms == 0
+
+    // Retrying with same token is a safe idempotent no-op.
+    let p2 = worker_commit_result(p1.task, "tok_1", r1.task.revision, "failed", 99)
+    assert p2.ok
+    assert p2.idempotent
+    assert p2.reason == "already_terminal"
+    assert p2.task.status == "passed"
+    assert p2.task.revision == 3
+    assert p2.task.completed_steps == 4
+
+    // Different token against terminal task is rejected.
+    let wrong = worker_commit_result(p1.task, "tok_2", p1.task.revision, "failed", 99)
+    assert !wrong.ok
+    assert wrong.reason == "invalid_token"
+}
+
+test "worker: write-in-flight interruption preserves steps and forbids blind retry" {
+    let t0 = WorkerTaskRecord {
+        id: "t_write",
+        status: "running",
+        revision: 2,
+        claim_token: "tok_w",
+        worker_id: "w1",
+        lease_until_ms: 5000,
+        last_heartbeat_ms: 2000,
+        completed_steps: 3,
+        write_in_flight: true,
+        cleanup_pending: false
+    }
+
+    // Reclaiming expired write-in-flight task must be blocked until reconciliation.
+    let reclaim = worker_claim_task(t0, "w2", "tok_2", 6000, 5000)
+    assert !reclaim.ok
+    assert reclaim.reason == "write_in_flight_needs_reconciliation"
+    assert reclaim.needs_reconciliation
+    assert !reclaim.allow_retry
+
+    // Marking interrupted preserves completed_steps, flags reconciliation & cleanup, forbids blind retry.
+    let intr = worker_mark_interrupted(t0, 6000)
+    assert intr.ok
+    assert intr.reason == "interrupted_needs_reconciliation"
+    assert intr.needs_reconciliation
+    assert !intr.allow_retry
+    assert intr.task.status == "interrupted"
+    assert intr.task.revision == 3
+    assert intr.task.claim_token == ""
+    assert intr.task.lease_until_ms == 0
+    assert intr.task.completed_steps == 3
+    assert intr.task.write_in_flight
+    assert intr.task.cleanup_pending
+
+    // Late commit from crashed worker is rejected.
+    let late = worker_commit_result(intr.task, "tok_w", 2, "passed", 5)
+    assert !late.ok
+    assert late.reason == "invalid_token"
+    assert late.task.status == "interrupted"
+
+    // Non-write task interruption allows retry while preserving completed steps.
+    let read_task = WorkerTaskRecord {
+        id: "t_read",
+        status: "running",
+        revision: 2,
+        claim_token: "tok_r",
+        worker_id: "w1",
+        lease_until_ms: 5000,
+        last_heartbeat_ms: 2000,
+        completed_steps: 2,
+        write_in_flight: false,
+        cleanup_pending: false
+    }
+    let intr_r = worker_mark_interrupted(read_task, 6000)
+    assert intr_r.ok
+    assert intr_r.reason == "interrupted"
+    assert !intr_r.needs_reconciliation
+    assert intr_r.allow_retry
+    assert intr_r.task.completed_steps == 2
+}
+
+test "worker: cancel stops new actions and preserves write_in_flight and cleanup_pending" {
+    let t0 = WorkerTaskRecord {
+        id: "t_cancel",
+        status: "running",
+        revision: 4,
+        claim_token: "tok_c",
+        worker_id: "w1",
+        lease_until_ms: 9000,
+        last_heartbeat_ms: 4000,
+        completed_steps: 2,
+        write_in_flight: true,
+        cleanup_pending: true
+    }
+
+    // Wrong revision rejected.
+    let stale = worker_cancel_task(t0, 3)
+    assert !stale.ok
+    assert stale.reason == "stale_revision"
+    assert stale.task.status == "running"
+
+    // Matching revision cancels and preserves flags.
+    let c = worker_cancel_task(t0, 4)
+    assert c.ok
+    assert c.reason == "cancelled"
+    assert c.needs_reconciliation
+    assert !c.allow_retry
+    assert c.task.status == "cancelled"
+    assert c.task.revision == 5
+    assert c.task.claim_token == ""
+    assert c.task.lease_until_ms == 0
+    assert c.task.completed_steps == 2
+    assert c.task.write_in_flight
+    assert c.task.cleanup_pending
+
+    // Subsequent claim and heartbeat rejected.
+    let claim_after = worker_claim_task(c.task, "w2", "tok_2", 10000, 5000)
+    assert !claim_after.ok
+    assert claim_after.reason == "not_claimable"
+
+    let hb_after = worker_heartbeat(c.task, "tok_c", 5000, 5000)
+    assert !hb_after.ok
+    assert hb_after.reason == "task_terminal"
+
+    // Repeat cancel with current revision is idempotent.
+    let c_idem = worker_cancel_task(c.task, 5)
+    assert c_idem.ok
+    assert c_idem.idempotent
+    assert c_idem.reason == "already_cancelled"
+    assert c_idem.task.revision == 5
+}

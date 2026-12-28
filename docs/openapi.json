@@ -1,0 +1,650 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "autoSkill Blood CLI Local HTTP API",
+    "version": "0.3.0",
+    "description": "Local loopback API contract implemented by cli/serve.blood covering knowledge CRUD/search, tasks, runs, coverage, execution tree, reports, and explicit 409/501 responses."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8787",
+      "description": "Local loopback server (default dynamic or configured port)"
+    }
+  ],
+  "tags": [
+    { "name": "knowledge", "description": "Project knowledge CRUD and Chinese-aware substring search" },
+    { "name": "tasks", "description": "Scheduled and manual run tasks with optimistic revision checks" },
+    { "name": "runs", "description": "Execution runs, state transitions, and screenshots" },
+    { "name": "coverage", "description": "Coverage matrix and inventory gap analysis" },
+    { "name": "execution-tree", "description": "Execution tree (explicitly reports missing parent/child step evidence)" },
+    { "name": "reports", "description": "JSON, Markdown, Bug list, and XLSX test reports" },
+    { "name": "unimplemented", "description": "Legacy or deferred endpoints returning explicit 501 Not Implemented" }
+  ],
+  "components": {
+    "schemas": {
+      "ErrorResponse": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": { "type": "string" },
+          "error_code": { "type": "string" }
+        }
+      },
+      "NotImplementedResponse": {
+        "type": "object",
+        "required": ["error", "error_code"],
+        "properties": {
+          "error": { "type": "string" },
+          "error_code": { "type": "string", "const": "not_implemented" }
+        }
+      },
+      "ConflictResponse": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": { "type": "string" },
+          "error_code": {
+            "type": "string",
+            "examples": ["revision_conflict", "project_isolation_conflict"]
+          }
+        }
+      },
+      "KnowledgeDocument": {
+        "type": "object",
+        "required": ["id", "project_id", "name", "title", "category", "content", "sha256", "content_revision", "download_url", "text"],
+        "properties": {
+          "id": { "type": "string" },
+          "project_id": { "type": "string" },
+          "name": { "type": "string" },
+          "file": { "type": "string" },
+          "title": { "type": "string" },
+          "category": { "type": "string", "const": "knowledge" },
+          "kb_category": { "type": "string" },
+          "content": { "type": "string" },
+          "sha256": { "type": "string", "description": "Hex SHA-256 of content" },
+          "content_revision": { "type": "string", "description": "Matches sha256 for optimistic concurrency checks" },
+          "download_url": { "type": "string" },
+          "text": { "type": "boolean" }
+        }
+      },
+      "KnowledgeListResponse": {
+        "type": "object",
+        "required": ["items", "total"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/KnowledgeDocument" }
+          },
+          "total": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "KnowledgeCreateRequest": {
+        "type": "object",
+        "required": ["content"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "title": { "type": "string" },
+          "category": { "type": "string", "default": "general" },
+          "content": { "type": "string" }
+        }
+      },
+      "KnowledgeUpdateRequest": {
+        "type": "object",
+        "required": ["content"],
+        "properties": {
+          "name": { "type": "string" },
+          "title": { "type": "string" },
+          "category": { "type": "string" },
+          "content": { "type": "string" },
+          "expected_hash": { "type": "string" },
+          "content_revision": { "type": "string" }
+        }
+      },
+      "KnowledgeDeleteRequest": {
+        "type": "object",
+        "properties": {
+          "expected_hash": { "type": "string" },
+          "content_revision": { "type": "string" }
+        }
+      },
+      "TaskItem": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "project_id": { "type": "string" },
+          "title": { "type": "string" },
+          "case_ids": { "type": "array", "items": { "type": "string" } },
+          "enabled": { "type": "boolean" },
+          "headed": { "type": "boolean" },
+          "environment_id": { "type": "string" },
+          "account_id": { "type": "string" },
+          "revision": { "type": "integer" },
+          "next_due": { "type": "string" }
+        }
+      },
+      "CoverageRow": {
+        "type": "object",
+        "required": ["case_id", "title", "kind", "status"],
+        "properties": {
+          "case_id": { "type": "string" },
+          "title": { "type": "string" },
+          "kind": { "type": "string" },
+          "status": { "type": "string" }
+        }
+      },
+      "CoverageMatrixResponse": {
+        "type": "object",
+        "required": ["ok", "project_id", "items", "total"],
+        "properties": {
+          "ok": { "type": "boolean" },
+          "project_id": { "type": "string" },
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/CoverageRow" } },
+          "total": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "ExecutionTreeResponse": {
+        "type": "object",
+        "required": ["ok", "project_id", "tree", "has_step_evidence", "reason", "summary", "items", "total"],
+        "properties": {
+          "ok": { "type": "boolean" },
+          "project_id": { "type": "string" },
+          "tree": {
+            "type": "array",
+            "description": "Empty when parent/child step evidence is not available; flat matrix rows are never disguised as tree nodes.",
+            "items": { "type": "object" }
+          },
+          "has_step_evidence": { "type": "boolean" },
+          "reason": { "type": "string" },
+          "summary": {
+            "type": "object",
+            "properties": {
+              "total_cases": { "type": "integer" },
+              "tree_nodes": { "type": "integer" }
+            }
+          },
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/CoverageRow" } },
+          "total": { "type": "integer" }
+        }
+      },
+      "ReportSummaryResponse": {
+        "type": "object",
+        "required": ["ok", "project_id", "passed", "failed", "product_bugs", "locator_issues"],
+        "properties": {
+          "ok": { "type": "boolean" },
+          "project_id": { "type": "string" },
+          "passed": { "type": "integer" },
+          "failed": { "type": "integer" },
+          "product_bugs": { "type": "integer" },
+          "locator_issues": { "type": "integer" }
+        }
+      }
+    },
+    "responses": {
+      "Conflict": {
+        "description": "Optimistic concurrency or project isolation conflict",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ConflictResponse" }
+          }
+        }
+      },
+      "NotImplemented": {
+        "description": "Endpoint is explicitly not implemented in cli/serve.blood",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/NotImplementedResponse" }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "Resource not found",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+          }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/api/project-materials": {
+      "get": {
+        "tags": ["knowledge"],
+        "summary": "List projects with materials",
+        "responses": {
+          "200": { "description": "Projects index" }
+        }
+      }
+    },
+    "/api/project-materials/{pid}": {
+      "get": {
+        "tags": ["knowledge"],
+        "summary": "List knowledge items for a project with project metadata",
+        "parameters": [
+          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Project knowledge bundle including sha256, content_revision, download_url" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/project-materials/{pid}/knowledge": {
+      "get": {
+        "tags": ["knowledge"],
+        "summary": "List project knowledge documents",
+        "parameters": [
+          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Knowledge document list",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/KnowledgeListResponse" }
+              }
+            }
+          },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "post": {
+        "tags": ["knowledge"],
+        "summary": "Create a project knowledge document",
+        "parameters": [
+          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/KnowledgeCreateRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Created knowledge document",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/KnowledgeDocument" }
+              }
+            }
+          },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" }
+        }
+      }
+    },
+    "/api/project-materials/{pid}/knowledge/{kid}": {
+      "get": {
+        "tags": ["knowledge"],
+        "summary": "Get a single knowledge document (project-isolated)",
+        "parameters": [
+          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "kid", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Knowledge document detail",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/KnowledgeDocument" }
+              }
+            }
+          },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "put": {
+        "tags": ["knowledge"],
+        "summary": "Update a knowledge document with content_revision/expected_hash check",
+        "parameters": [
+          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "kid", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/KnowledgeUpdateRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated knowledge document",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/KnowledgeDocument" }
+              }
+            }
+          },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" }
+        }
+      },
+      "delete": {
+        "tags": ["knowledge"],
+        "summary": "Delete a project knowledge document (project-isolated, optional revision guard)",
+        "parameters": [
+          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "kid", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/KnowledgeDeleteRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Deletion confirmation" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" }
+        }
+      }
+    },
+    "/api/project-materials/{pid}/knowledge/raw": {
+      "post": {
+        "tags": ["knowledge", "unimplemented"],
+        "summary": "Raw multipart material upload (not implemented in Blood CLI)",
+        "parameters": [
+          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "501": { "$ref": "#/components/responses/NotImplemented" }
+        }
+      }
+    },
+    "/api/projects/{pid}/knowledge-search": {
+      "get": {
+        "tags": ["knowledge"],
+        "summary": "Search project knowledge with URL-decoded UTF-8/Chinese substring matching",
+        "parameters": [
+          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "q", "in": "query", "required": false, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Search results in unified {items, total} envelope",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/KnowledgeListResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/tasks": {
+      "get": {
+        "tags": ["tasks"],
+        "summary": "List tasks",
+        "responses": {
+          "200": { "description": "Tasks list with data_id, items, total" }
+        }
+      },
+      "post": {
+        "tags": ["tasks"],
+        "summary": "Create a task",
+        "responses": {
+          "200": {
+            "description": "Created task",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TaskItem" } }
+            }
+          },
+          "400": { "description": "Invalid task payload or rule" }
+        }
+      }
+    },
+    "/api/tasks/{tid}": {
+      "patch": {
+        "tags": ["tasks"],
+        "summary": "Update a task with optional expected_revision check",
+        "parameters": [
+          { "name": "tid", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated task",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TaskItem" } }
+            }
+          },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" }
+        }
+      },
+      "delete": {
+        "tags": ["tasks"],
+        "summary": "Delete a task with optional expected_revision/expected_data_id guard",
+        "parameters": [
+          { "name": "tid", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Deleted task confirmation" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" }
+        }
+      }
+    },
+    "/api/tasks/{tid}/run": {
+      "post": {
+        "tags": ["tasks"],
+        "summary": "Trigger immediate execution of a task",
+        "parameters": [
+          { "name": "tid", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Task run result" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/runs": {
+      "get": {
+        "tags": ["runs"],
+        "summary": "List runs",
+        "responses": {
+          "200": { "description": "Runs list {items, total}" }
+        }
+      },
+      "post": {
+        "tags": ["runs"],
+        "summary": "Create or execute a run batch",
+        "responses": {
+          "200": { "description": "Run launch result" },
+          "400": { "description": "Invalid run payload" }
+        }
+      }
+    },
+    "/api/runs/{id}": {
+      "get": {
+        "tags": ["runs"],
+        "summary": "Get run details",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Run details with results" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/runs/{id}/error-pack": {
+      "get": {
+        "tags": ["runs", "unimplemented"],
+        "summary": "Run error pack download (not implemented in Blood CLI)",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "501": { "$ref": "#/components/responses/NotImplemented" }
+        }
+      }
+    },
+    "/api/projects/{pid}/coverage/matrix": {
+      "get": {
+        "tags": ["coverage"],
+        "summary": "Get project coverage matrix",
+        "parameters": [
+          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Coverage matrix",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CoverageMatrixResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{pid}/coverage/gaps": {
+      "get": {
+        "tags": ["coverage"],
+        "summary": "Get uncovered inventory control gaps",
+        "parameters": [
+          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Gap list {ok, project_id, gaps, total}" }
+        }
+      }
+    },
+    "/api/projects/{pid}/execution-tree": {
+      "get": {
+        "tags": ["execution-tree"],
+        "summary": "Get project execution tree",
+        "description": "Returns tree: [] and has_step_evidence: false when parent/child step evidence is absent; never disguises flat matrix rows as a tree.",
+        "parameters": [
+          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Explicit execution tree response",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ExecutionTreeResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{pid}/report": {
+      "get": {
+        "tags": ["reports"],
+        "summary": "Get project test report (JSON summary, Markdown report, or Bugs Markdown)",
+        "parameters": [
+          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } },
+          {
+            "name": "part",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "enum": ["markdown", "bugs"] }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Report content",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ReportSummaryResponse" }
+              },
+              "text/markdown": {
+                "schema": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{pid}/report/xlsx": {
+      "post": {
+        "tags": ["reports"],
+        "summary": "Export project test report as base64 XLSX",
+        "parameters": [
+          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "JSON containing base64 xlsx string" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/projects/{pid}/postman": {
+      "get": {
+        "tags": ["reports", "unimplemented"],
+        "summary": "Postman export (not implemented in Blood CLI)",
+        "parameters": [
+          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "501": { "$ref": "#/components/responses/NotImplemented" }
+        }
+      }
+    },
+    "/api/data/export": {
+      "get": {
+        "tags": ["reports"],
+        "summary": "Export full JSON state snapshot",
+        "responses": {
+          "200": { "description": "JSON snapshot" }
+        }
+      },
+      "post": {
+        "tags": ["unimplemented"],
+        "summary": "ZIP export unsupported in Blood CLI",
+        "responses": {
+          "501": { "$ref": "#/components/responses/NotImplemented" }
+        }
+      }
+    },
+    "/api/data/import": {
+      "post": {
+        "tags": ["reports"],
+        "summary": "Import JSON state snapshot (legacy directory import returns 501)",
+        "responses": {
+          "200": { "description": "Import succeeded" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "501": { "$ref": "#/components/responses/NotImplemented" }
+        }
+      }
+    },
+    "/api/sync/export": {
+      "post": {
+        "tags": ["unimplemented"],
+        "summary": "Sync export unsupported in Blood CLI",
+        "responses": { "501": { "$ref": "#/components/responses/NotImplemented" } }
+      }
+    },
+    "/api/sync/import": {
+      "post": {
+        "tags": ["unimplemented"],
+        "summary": "Sync import unsupported in Blood CLI",
+        "responses": { "501": { "$ref": "#/components/responses/NotImplemented" } }
+      }
+    },
+    "/api/sync/scan": {
+      "post": {
+        "tags": ["unimplemented"],
+        "summary": "Sync scan unsupported in Blood CLI",
+        "responses": { "501": { "$ref": "#/components/responses/NotImplemented" } }
+      }
+    },
+    "/api/system/apply-patch": {
+      "post": {
+        "tags": ["unimplemented"],
+        "summary": "Apply patch unsupported in Blood CLI",
+        "responses": { "501": { "$ref": "#/components/responses/NotImplemented" } }
+      }
+    }
+  }
+}

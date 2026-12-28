@@ -1,0 +1,348 @@
+namespace autoskill_bin
+
+// ============================================================================
+// verify_verdict_tests.blood — A1 regression suite for verdict.blood
+//
+// Permanent fault-regression fixtures:
+//   1. Old recording passed -> assertion edited & case re-finalized ->
+//      current_version_verdict must be "unrun" with evidence_status = "stale_evidence".
+//   2. New recording passes for finalized version -> counted as "passed" / "verified".
+//   3. API definition version change -> independent version verdict.
+//   4. Empty recording_id and unattributed history -> "unverified".
+//   5. blocked is counted independently and never folded into unrun.
+// ============================================================================
+
+test "verdict: stale passed recording becomes unrun with stale_evidence after case assertion revision" {
+    let old_case = VerdictCaseSnapshot {
+        case_id: "c_login",
+        project_id: "p_demo",
+        kind: "ui",
+        case_version: "v1",
+        recording_version: "r1",
+        api_version: ""
+    }
+    let recs: Vec<VerdictRecordingMeta> = [
+        VerdictRecordingMeta {
+            recording_id: "rec_v1",
+            project_id: "p_demo",
+            case_id: "c_login",
+            recording_version: "r1",
+            status: "finalized"
+        }
+    ]
+    let runs: Vec<VerdictRunEvidence> = [
+        VerdictRunEvidence {
+            run_id: "run_v1",
+            project_id: "p_demo",
+            case_id: "c_login",
+            status: "passed",
+            reason: "ok",
+            kind: "ui",
+            recording_id: "rec_v1",
+            case_version: "v1",
+            recording_version: "r1",
+            api_version: ""
+        }
+    ]
+
+    let v1_res = verdict_evaluate_case(old_case, runs, recs)
+    assert v1_res.current_version_verdict == "passed"
+    assert v1_res.evidence_status == "verified"
+    assert v1_res.matched_run_id == "run_v1"
+    assert v1_res.matched_recording_id == "rec_v1"
+    assert v1_res.historical_passed_count == 1
+
+    // Same case edits assertions and re-finalizes to v2; old v1 passed run remains history.
+    let new_case = VerdictCaseSnapshot {
+        case_id: "c_login",
+        project_id: "p_demo",
+        kind: "ui",
+        case_version: "v2",
+        recording_version: "r1",
+        api_version: ""
+    }
+    let v2_res = verdict_evaluate_case(new_case, runs, recs)
+    assert v2_res.case_version == "v2"
+    assert v2_res.current_version_verdict == "unrun"
+    assert v2_res.evidence_status == "stale_evidence"
+    assert v2_res.matched_run_id == ""
+    assert v2_res.matched_recording_id == ""
+    assert v2_res.historical_passed_count == 1
+    assert v2_res.stale_run_count == 1
+}
+
+test "verdict: new recording passed on revised version restores passed verified coverage" {
+    let revised_case = VerdictCaseSnapshot {
+        case_id: "c_login",
+        project_id: "p_demo",
+        kind: "ui",
+        case_version: "v2",
+        recording_version: "r2",
+        api_version: ""
+    }
+    let recs: Vec<VerdictRecordingMeta> = [
+        VerdictRecordingMeta {
+            recording_id: "rec_v1",
+            project_id: "p_demo",
+            case_id: "c_login",
+            recording_version: "r1",
+            status: "finalized"
+        },
+        VerdictRecordingMeta {
+            recording_id: "rec_v2",
+            project_id: "p_demo",
+            case_id: "c_login",
+            recording_version: "r2",
+            status: "finalized"
+        }
+    ]
+    let runs: Vec<VerdictRunEvidence> = [
+        VerdictRunEvidence {
+            run_id: "run_v1",
+            project_id: "p_demo",
+            case_id: "c_login",
+            status: "passed",
+            reason: "ok",
+            kind: "ui",
+            recording_id: "rec_v1",
+            case_version: "v1",
+            recording_version: "r1",
+            api_version: ""
+        },
+        VerdictRunEvidence {
+            run_id: "run_v2",
+            project_id: "p_demo",
+            case_id: "c_login",
+            status: "passed",
+            reason: "ok",
+            kind: "ui",
+            recording_id: "rec_v2",
+            case_version: "v2",
+            recording_version: "r2",
+            api_version: ""
+        }
+    ]
+
+    let res = verdict_evaluate_case(revised_case, runs, recs)
+    assert res.current_version_verdict == "passed"
+    assert res.evidence_status == "verified"
+    assert res.matched_run_id == "run_v2"
+    assert res.matched_recording_id == "rec_v2"
+    assert res.historical_passed_count == 2
+    assert res.stale_run_count == 1
+}
+
+test "verdict: recording_version bump invalidates old run even when case_version stays equal" {
+    let case_snap = VerdictCaseSnapshot {
+        case_id: "c_checkout",
+        project_id: "p_demo",
+        kind: "ui",
+        case_version: "v1",
+        recording_version: "r2",
+        api_version: ""
+    }
+    let recs: Vec<VerdictRecordingMeta> = [
+        VerdictRecordingMeta {
+            recording_id: "rec_r1",
+            project_id: "p_demo",
+            case_id: "c_checkout",
+            recording_version: "r1",
+            status: "finalized"
+        }
+    ]
+    let runs: Vec<VerdictRunEvidence> = [
+        VerdictRunEvidence {
+            run_id: "run_r1",
+            project_id: "p_demo",
+            case_id: "c_checkout",
+            status: "passed",
+            reason: "ok",
+            kind: "ui",
+            recording_id: "rec_r1",
+            case_version: "v1",
+            recording_version: "r1",
+            api_version: ""
+        }
+    ]
+
+    let res = verdict_evaluate_case(case_snap, runs, recs)
+    assert res.current_version_verdict == "unrun"
+    assert res.evidence_status == "stale_evidence"
+    assert res.matched_run_id == ""
+    assert res.matched_recording_id == ""
+    assert res.historical_passed_count == 1
+    assert res.stale_run_count == 1
+}
+
+test "verdict: api definition version change invalidates prior api passed run independently" {
+    let api_case_v2 = VerdictCaseSnapshot {
+        case_id: "c_orders_api",
+        project_id: "p_demo",
+        kind: "api",
+        case_version: "v1",
+        recording_version: "",
+        api_version: "api_v2"
+    }
+    let recs: Vec<VerdictRecordingMeta> = []
+    let runs: Vec<VerdictRunEvidence> = [
+        VerdictRunEvidence {
+            run_id: "run_api_1",
+            project_id: "p_demo",
+            case_id: "c_orders_api",
+            status: "passed",
+            reason: "ok",
+            kind: "api",
+            recording_id: "rec_api_1",
+            case_version: "v1",
+            recording_version: "",
+            api_version: "api_v1"
+        }
+    ]
+
+    let stale = verdict_evaluate_case(api_case_v2, runs, recs)
+    assert stale.current_version_verdict == "unrun"
+    assert stale.evidence_status == "stale_evidence"
+    assert stale.historical_passed_count == 1
+    assert stale.stale_run_count == 1
+
+    runs.push(VerdictRunEvidence {
+        run_id: "run_api_2",
+        project_id: "p_demo",
+        case_id: "c_orders_api",
+        status: "passed",
+        reason: "ok",
+        kind: "api",
+        recording_id: "rec_api_2",
+        case_version: "v1",
+        recording_version: "",
+        api_version: "api_v2"
+    })
+    let fresh = verdict_evaluate_case(api_case_v2, runs, recs)
+    assert fresh.current_version_verdict == "passed"
+    assert fresh.evidence_status == "verified"
+    assert fresh.matched_run_id == "run_api_2"
+    assert fresh.matched_recording_id == "rec_api_2"
+    assert fresh.historical_passed_count == 2
+}
+
+test "verdict: empty recording_id and unattributed version history return unverified" {
+    let case_snap = VerdictCaseSnapshot {
+        case_id: "c_profile",
+        project_id: "p_demo",
+        kind: "ui",
+        case_version: "v1",
+        recording_version: "",
+        api_version: ""
+    }
+    let empty_rec_runs: Vec<VerdictRunEvidence> = [
+        VerdictRunEvidence {
+            run_id: "run_no_rec",
+            project_id: "p_demo",
+            case_id: "c_profile",
+            status: "passed",
+            reason: "ok",
+            kind: "ui",
+            recording_id: "",
+            case_version: "v1",
+            recording_version: "",
+            api_version: ""
+        }
+    ]
+    let recs: Vec<VerdictRecordingMeta> = []
+
+    let r1 = verdict_evaluate_case(case_snap, empty_rec_runs, recs)
+    assert r1.current_version_verdict == "unverified"
+    assert r1.evidence_status == "missing_recording"
+    assert r1.matched_run_id == ""
+    assert r1.matched_recording_id == ""
+    assert r1.unattributed_run_count == 1
+
+    // Missing case_version on historical run cannot be attributed -> unverified / unattributed.
+    let unattr_runs: Vec<VerdictRunEvidence> = [
+        VerdictRunEvidence {
+            run_id: "run_legacy",
+            project_id: "p_demo",
+            case_id: "c_profile",
+            status: "passed",
+            reason: "ok",
+            kind: "ui",
+            recording_id: "rec_legacy",
+            case_version: "",
+            recording_version: "",
+            api_version: ""
+        }
+    ]
+    let r2 = verdict_evaluate_case(case_snap, unattr_runs, recs)
+    assert r2.current_version_verdict == "unverified"
+    assert r2.evidence_status == "unattributed"
+    assert r2.matched_run_id == ""
+    assert r2.unattributed_run_count == 1
+
+    // Missing api_version on an API run when case tracks api_version -> unverified / unattributed.
+    let api_case = VerdictCaseSnapshot {
+        case_id: "c_pay_api",
+        project_id: "p_demo",
+        kind: "api",
+        case_version: "v1",
+        recording_version: "",
+        api_version: "api_v3"
+    }
+    let api_unattr: Vec<VerdictRunEvidence> = [
+        VerdictRunEvidence {
+            run_id: "run_api_legacy",
+            project_id: "p_demo",
+            case_id: "c_pay_api",
+            status: "passed",
+            reason: "ok",
+            kind: "api",
+            recording_id: "rec_api_legacy",
+            case_version: "v1",
+            recording_version: "",
+            api_version: ""
+        }
+    ]
+    let r3 = verdict_evaluate_case(api_case, api_unattr, recs)
+    assert r3.current_version_verdict == "unverified"
+    assert r3.evidence_status == "unattributed"
+    assert r3.matched_run_id == ""
+}
+
+test "verdict: summarize_cases counts blocked independently and never folds into unrun" {
+    let cases: Vec<VerdictCaseSnapshot> = [
+        VerdictCaseSnapshot { case_id: "c_pass", project_id: "p_sum", kind: "ui", case_version: "v1", recording_version: "r1" },
+        VerdictCaseSnapshot { case_id: "c_fail", project_id: "p_sum", kind: "ui", case_version: "v1", recording_version: "r1" },
+        VerdictCaseSnapshot { case_id: "c_block", project_id: "p_sum", kind: "ui", case_version: "v1", recording_version: "r1" },
+        VerdictCaseSnapshot { case_id: "c_stale", project_id: "p_sum", kind: "ui", case_version: "v2", recording_version: "r1" },
+        VerdictCaseSnapshot { case_id: "c_unattr", project_id: "p_sum", kind: "ui", case_version: "v1", recording_version: "" },
+        VerdictCaseSnapshot { case_id: "c_never", project_id: "p_sum", kind: "ui", case_version: "v1", recording_version: "" },
+        // Noise from another project must be excluded.
+        VerdictCaseSnapshot { case_id: "c_other", project_id: "p_other", kind: "ui", case_version: "v1", recording_version: "" }
+    ]
+    let recs: Vec<VerdictRecordingMeta> = [
+        VerdictRecordingMeta { recording_id: "rec_p", project_id: "p_sum", case_id: "c_pass", recording_version: "r1" },
+        VerdictRecordingMeta { recording_id: "rec_f", project_id: "p_sum", case_id: "c_fail", recording_version: "r1" },
+        VerdictRecordingMeta { recording_id: "rec_s", project_id: "p_sum", case_id: "c_stale", recording_version: "r1" }
+    ]
+    let runs: Vec<VerdictRunEvidence> = [
+        VerdictRunEvidence { run_id: "r_p", project_id: "p_sum", case_id: "c_pass", status: "passed", recording_id: "rec_p", case_version: "v1", recording_version: "r1" },
+        VerdictRunEvidence { run_id: "r_f", project_id: "p_sum", case_id: "c_fail", status: "failed", reason: "assertion_failed", recording_id: "rec_f", case_version: "v1", recording_version: "r1" },
+        VerdictRunEvidence { run_id: "r_b", project_id: "p_sum", case_id: "c_block", status: "blocked", reason: "env_login_required", recording_id: "", case_version: "v1", recording_version: "" },
+        VerdictRunEvidence { run_id: "r_s", project_id: "p_sum", case_id: "c_stale", status: "passed", recording_id: "rec_s", case_version: "v1", recording_version: "r1" },
+        VerdictRunEvidence { run_id: "r_u", project_id: "p_sum", case_id: "c_unattr", status: "passed", recording_id: "", case_version: "v1", recording_version: "" },
+        VerdictRunEvidence { run_id: "r_x", project_id: "p_other", case_id: "c_other", status: "passed", recording_id: "rec_x", case_version: "v1" }
+    ]
+
+    let s = verdict_summarize_cases("p_sum", cases, runs, recs)
+    assert s.total_cases == 6
+    assert s.passed == 1
+    assert s.failed == 1
+    assert s.blocked == 1
+    assert s.unrun == 2
+    assert s.unverified == 1
+    assert s.passed + s.failed + s.blocked + s.unrun + s.unverified == s.total_cases
+    assert s.stale_evidence == 1
+    assert s.historical_passed_runs == 3
+    assert s.historical_failed_runs == 1
+    assert s.historical_blocked_runs == 1
+    assert s.results.len() == 6
+}

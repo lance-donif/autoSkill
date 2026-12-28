@@ -1,0 +1,388 @@
+namespace autoskill_bin
+
+// ============================================================================
+// task_worker.blood — Canonical 8-state task lifecycle & worker lease protocol
+//
+// Pure state-machine and idempotency primitives for task scheduling, worker
+// claiming, heartbeats, result commits, cancellation, and crash recovery.
+// Never mutates persisted state or performs I/O.
+// ============================================================================
+
+@derive(std.Json)
+priv struct WorkerTaskRecord {
+    id: str
+    status: str = "queued"
+    revision: u64 = 0
+    claim_token: str = ""
+    worker_id: str = ""
+    lease_until_ms: i64 = 0
+    last_heartbeat_ms: i64 = 0
+    completed_steps: u64 = 0
+    write_in_flight: bool = false
+    cleanup_pending: bool = false
+}
+
+@derive(std.Json)
+priv struct WorkerTransitionResult {
+    ok: bool = false
+    idempotent: bool = false
+    needs_reconciliation: bool = false
+    allow_retry: bool = false
+    reason: str = ""
+    task: WorkerTaskRecord
+}
+
+priv fn worker_clone_record(task: WorkerTaskRecord) -> WorkerTaskRecord {
+    WorkerTaskRecord {
+        id: task.id.clone(),
+        status: task.status.clone(),
+        revision: task.revision,
+        claim_token: task.claim_token.clone(),
+        worker_id: task.worker_id.clone(),
+        lease_until_ms: task.lease_until_ms,
+        last_heartbeat_ms: task.last_heartbeat_ms,
+        completed_steps: task.completed_steps,
+        write_in_flight: task.write_in_flight,
+        cleanup_pending: task.cleanup_pending
+    }
+}
+
+priv fn worker_reject(task: WorkerTaskRecord, reason: str, needs_reconciliation: bool, allow_retry: bool) -> WorkerTransitionResult {
+    WorkerTransitionResult {
+        ok: false,
+        idempotent: false,
+        needs_reconciliation: needs_reconciliation,
+        allow_retry: allow_retry,
+        reason: reason.clone(),
+        task: worker_clone_record(task)
+    }
+}
+
+priv fn worker_is_valid_status(status: str) -> bool {
+    status == "queued"
+        || status == "claimed"
+        || status == "running"
+        || status == "passed"
+        || status == "failed"
+        || status == "blocked"
+        || status == "cancelled"
+        || status == "interrupted"
+}
+
+priv fn worker_is_terminal_status(status: str) -> bool {
+    status == "passed"
+        || status == "failed"
+        || status == "blocked"
+        || status == "cancelled"
+        || status == "interrupted"
+}
+
+priv fn worker_can_transition(from_status: str, to_status: str) -> bool {
+    if !worker_is_valid_status(from_status) || !worker_is_valid_status(to_status) {
+        return false
+    }
+    if from_status == "queued" {
+        return to_status == "claimed" || to_status == "cancelled" || to_status == "blocked"
+    }
+    if from_status == "claimed" {
+        return to_status == "claimed"
+            || to_status == "running"
+            || to_status == "failed"
+            || to_status == "blocked"
+            || to_status == "cancelled"
+            || to_status == "interrupted"
+    }
+    if from_status == "running" {
+        return to_status == "claimed"
+            || to_status == "passed"
+            || to_status == "failed"
+            || to_status == "blocked"
+            || to_status == "cancelled"
+            || to_status == "interrupted"
+    }
+    false
+}
+
+priv fn worker_is_lease_expired(task: WorkerTaskRecord, now_ms: i64) -> bool {
+    if task.status != "claimed" && task.status != "running" {
+        return false
+    }
+    now_ms >= task.lease_until_ms
+}
+
+priv fn worker_claim_task(
+    task: WorkerTaskRecord,
+    worker_id: str,
+    token: str,
+    now_ms: i64,
+    lease_ms: i64
+) -> WorkerTransitionResult {
+    if !worker_is_valid_status(task.status) {
+        return worker_reject(task, "invalid_status", false, false)
+    }
+    if worker_id == "" {
+        return worker_reject(task, "empty_worker_id", false, false)
+    }
+    if token == "" {
+        return worker_reject(task, "empty_token", false, false)
+    }
+    if lease_ms <= 0 {
+        return worker_reject(task, "invalid_lease", false, false)
+    }
+
+    if task.status == "queued" {
+        let next = WorkerTaskRecord {
+            id: task.id.clone(),
+            status: "claimed",
+            revision: task.revision + 1,
+            claim_token: token.clone(),
+            worker_id: worker_id.clone(),
+            lease_until_ms: now_ms + lease_ms,
+            last_heartbeat_ms: now_ms,
+            completed_steps: task.completed_steps,
+            write_in_flight: task.write_in_flight,
+            cleanup_pending: task.cleanup_pending
+        }
+        return WorkerTransitionResult {
+            ok: true,
+            idempotent: false,
+            needs_reconciliation: false,
+            allow_retry: false,
+            reason: "claimed",
+            task: next
+        }
+    }
+
+    if task.status == "claimed" || task.status == "running" {
+        if !worker_is_lease_expired(task, now_ms) {
+            return worker_reject(task, "lease_active", task.write_in_flight, false)
+        }
+        if task.write_in_flight {
+            return worker_reject(task, "write_in_flight_needs_reconciliation", true, false)
+        }
+        let next = WorkerTaskRecord {
+            id: task.id.clone(),
+            status: "claimed",
+            revision: task.revision + 1,
+            claim_token: token.clone(),
+            worker_id: worker_id.clone(),
+            lease_until_ms: now_ms + lease_ms,
+            last_heartbeat_ms: now_ms,
+            completed_steps: task.completed_steps,
+            write_in_flight: task.write_in_flight,
+            cleanup_pending: task.cleanup_pending
+        }
+        return WorkerTransitionResult {
+            ok: true,
+            idempotent: false,
+            needs_reconciliation: false,
+            allow_retry: false,
+            reason: "reclaimed_expired_lease",
+            task: next
+        }
+    }
+
+    let needs_reconcile = task.status == "interrupted" && task.write_in_flight
+    let can_retry = task.status == "interrupted" && !task.write_in_flight
+    worker_reject(task, "not_claimable", needs_reconcile, can_retry)
+}
+
+priv fn worker_heartbeat(
+    task: WorkerTaskRecord,
+    token: str,
+    now_ms: i64,
+    lease_ms: i64
+) -> WorkerTransitionResult {
+    if !worker_is_valid_status(task.status) {
+        return worker_reject(task, "invalid_status", false, false)
+    }
+    if worker_is_terminal_status(task.status) {
+        return worker_reject(task, "task_terminal", task.write_in_flight, false)
+    }
+    if task.status != "claimed" && task.status != "running" {
+        return worker_reject(task, "not_active", false, false)
+    }
+    if token == "" || task.claim_token != token {
+        return worker_reject(task, "invalid_token", task.write_in_flight, false)
+    }
+    if lease_ms <= 0 {
+        return worker_reject(task, "invalid_lease", task.write_in_flight, false)
+    }
+    if worker_is_lease_expired(task, now_ms) {
+        return worker_reject(task, "lease_expired", task.write_in_flight, !task.write_in_flight)
+    }
+    let next = WorkerTaskRecord {
+        id: task.id.clone(),
+        status: task.status.clone(),
+        revision: task.revision,
+        claim_token: task.claim_token.clone(),
+        worker_id: task.worker_id.clone(),
+        lease_until_ms: now_ms + lease_ms,
+        last_heartbeat_ms: now_ms,
+        completed_steps: task.completed_steps,
+        write_in_flight: task.write_in_flight,
+        cleanup_pending: task.cleanup_pending
+    }
+    WorkerTransitionResult {
+        ok: true,
+        idempotent: false,
+        needs_reconciliation: false,
+        allow_retry: false,
+        reason: "heartbeat_ok",
+        task: next
+    }
+}
+
+priv fn worker_commit_result(
+    task: WorkerTaskRecord,
+    token: str,
+    expected_revision: u64,
+    new_status: str,
+    completed_steps: u64
+) -> WorkerTransitionResult {
+    if !worker_is_valid_status(task.status) || !worker_is_valid_status(new_status) {
+        return worker_reject(task, "invalid_status", false, false)
+    }
+    if token == "" || task.claim_token != token {
+        return worker_reject(task, "invalid_token", task.write_in_flight, false)
+    }
+    // Idempotent retry: same token against an already-terminal task does not rewrite.
+    if worker_is_terminal_status(task.status) {
+        return WorkerTransitionResult {
+            ok: true,
+            idempotent: true,
+            needs_reconciliation: task.write_in_flight && (task.status == "interrupted" || task.status == "cancelled"),
+            allow_retry: false,
+            reason: "already_terminal",
+            task: worker_clone_record(task)
+        }
+    }
+    if expected_revision != task.revision {
+        return worker_reject(task, "stale_revision", task.write_in_flight, false)
+    }
+    if !worker_can_transition(task.status, new_status) {
+        return worker_reject(task, "invalid_transition", task.write_in_flight, false)
+    }
+
+    let next_steps = if completed_steps > task.completed_steps { completed_steps } else { task.completed_steps }
+    let terminal = worker_is_terminal_status(new_status)
+    let next_write_in_flight = if new_status == "passed" { false } else { task.write_in_flight }
+    let next_cleanup = if new_status == "cancelled" || (new_status == "interrupted" && task.write_in_flight) {
+        true
+    } else {
+        task.cleanup_pending
+    }
+    let next = WorkerTaskRecord {
+        id: task.id.clone(),
+        status: new_status.clone(),
+        revision: task.revision + 1,
+        claim_token: task.claim_token.clone(),
+        worker_id: task.worker_id.clone(),
+        lease_until_ms: if terminal { 0 } else { task.lease_until_ms },
+        last_heartbeat_ms: task.last_heartbeat_ms,
+        completed_steps: next_steps,
+        write_in_flight: next_write_in_flight,
+        cleanup_pending: next_cleanup
+    }
+    let needs_reconcile = next_write_in_flight && (new_status == "interrupted" || new_status == "cancelled")
+    let can_retry = !next_write_in_flight && new_status != "cancelled" && new_status != "passed" && terminal
+    WorkerTransitionResult {
+        ok: true,
+        idempotent: false,
+        needs_reconciliation: needs_reconcile,
+        allow_retry: can_retry,
+        reason: "committed",
+        task: next
+    }
+}
+
+priv fn worker_cancel_task(
+    task: WorkerTaskRecord,
+    expected_revision: u64
+) -> WorkerTransitionResult {
+    if !worker_is_valid_status(task.status) {
+        return worker_reject(task, "invalid_status", false, false)
+    }
+    if expected_revision != task.revision {
+        return worker_reject(task, "stale_revision", task.write_in_flight, false)
+    }
+    if task.status == "cancelled" {
+        return WorkerTransitionResult {
+            ok: true,
+            idempotent: true,
+            needs_reconciliation: task.write_in_flight,
+            allow_retry: false,
+            reason: "already_cancelled",
+            task: worker_clone_record(task)
+        }
+    }
+    if worker_is_terminal_status(task.status) {
+        return worker_reject(task, "already_terminal", task.write_in_flight, false)
+    }
+    let next_cleanup = if task.write_in_flight { true } else { task.cleanup_pending }
+    let next = WorkerTaskRecord {
+        id: task.id.clone(),
+        status: "cancelled",
+        revision: task.revision + 1,
+        claim_token: "",
+        worker_id: task.worker_id.clone(),
+        lease_until_ms: 0,
+        last_heartbeat_ms: task.last_heartbeat_ms,
+        completed_steps: task.completed_steps,
+        write_in_flight: task.write_in_flight,
+        cleanup_pending: next_cleanup
+    }
+    WorkerTransitionResult {
+        ok: true,
+        idempotent: false,
+        needs_reconciliation: next.write_in_flight,
+        allow_retry: false,
+        reason: "cancelled",
+        task: next
+    }
+}
+
+priv fn worker_mark_interrupted(
+    task: WorkerTaskRecord,
+    now_ms: i64
+) -> WorkerTransitionResult {
+    if !worker_is_valid_status(task.status) {
+        return worker_reject(task, "invalid_status", false, false)
+    }
+    if task.status == "interrupted" {
+        return WorkerTransitionResult {
+            ok: true,
+            idempotent: true,
+            needs_reconciliation: task.write_in_flight,
+            allow_retry: !task.write_in_flight,
+            reason: "already_interrupted",
+            task: worker_clone_record(task)
+        }
+    }
+    if worker_is_terminal_status(task.status) || task.status == "queued" {
+        return worker_reject(task, "not_interruptible", task.write_in_flight, false)
+    }
+    let next_cleanup = if task.write_in_flight { true } else { task.cleanup_pending }
+    let next_heartbeat = if task.last_heartbeat_ms == 0 { now_ms } else { task.last_heartbeat_ms }
+    let next = WorkerTaskRecord {
+        id: task.id.clone(),
+        status: "interrupted",
+        revision: task.revision + 1,
+        claim_token: "",
+        worker_id: task.worker_id.clone(),
+        lease_until_ms: 0,
+        last_heartbeat_ms: next_heartbeat,
+        completed_steps: task.completed_steps,
+        write_in_flight: task.write_in_flight,
+        cleanup_pending: next_cleanup
+    }
+    let reason = if task.write_in_flight { "interrupted_needs_reconciliation" } else { "interrupted" }
+    WorkerTransitionResult {
+        ok: true,
+        idempotent: false,
+        needs_reconciliation: task.write_in_flight,
+        allow_retry: !task.write_in_flight,
+        reason: reason,
+        task: next
+    }
+}

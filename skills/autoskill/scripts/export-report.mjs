@@ -384,13 +384,10 @@ function humanizeReason(reason) {
   return stripTechnicalLocators(clean);
 }
 
-function inferTestType(c) {
-  const t = `${c.title || ''} ${c.id || ''}`.toLowerCase();
-  if (/边界|boundary|空|0|负|超|max|min|limit|stock|quota|exceed/.test(t)) return '边界值';
-  if (/等价|invalid|错误|非法|unauth|401|404|422|wrong|bad/.test(t)) return '等价类/负例';
-  if (/正交|组合|pairwise|combo|规格|优惠券/.test(t)) return '正交组合';
-  if (c.kind === 'api') return '接口校验';
-  return '端到端主流程';
+function resolveTestType(cm, c) {
+  const explicit = cm?.test_type ?? c?.test_type;
+  if (typeof explicit === 'string' && explicit.trim()) return explicit.trim();
+  return 'unspecified';
 }
 
 function statusZh(st) {
@@ -400,26 +397,86 @@ function statusZh(st) {
   return '未执行';
 }
 
+function parseArgs(argv) {
+  const flags = { viewJsonPath: null, outDirArg: null, metaPath: null, stdoutXlsx: false };
+  const positional = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--view-json') {
+      flags.viewJsonPath = argv[++i] || null;
+    } else if (arg.startsWith('--view-json=')) {
+      flags.viewJsonPath = arg.slice('--view-json='.length) || null;
+    } else if (arg === '--stdout-xlsx') {
+      flags.stdoutXlsx = true;
+    } else if (arg === '--out-dir') {
+      flags.outDirArg = argv[++i] || null;
+    } else if (arg.startsWith('--out-dir=')) {
+      flags.outDirArg = arg.slice('--out-dir='.length) || null;
+    } else if (arg === '--meta') {
+      flags.metaPath = argv[++i] || null;
+    } else if (arg.startsWith('--meta=')) {
+      flags.metaPath = arg.slice('--meta='.length) || null;
+    } else {
+      positional.push(arg);
+    }
+  }
+  return { ...flags, positional };
+}
+
 // ---------- Main ----------
-const [, , dataDir, projectId, outDirArg, metaPath] = process.argv;
-if (!dataDir || !projectId) {
-  console.log(JSON.stringify({ ok: false, error: 'usage: export-report.mjs <data_dir> <project_id> [out_dir] [meta.json]' }));
-  process.exit(2);
-}
-
-const outDir = outDirArg || join(dataDir, 'reports', projectId);
-const streamXlsx = outDirArg === '--stdout-xlsx';
-
-const dbPath = join(dataDir, 'autoskill.db');
-const db = new DatabaseSync(dbPath, { readOnly: true });
+const args = parseArgs(process.argv.slice(2));
+let dataDir = null;
+let projectId = null;
+let outDirArg = args.outDirArg;
+let metaPath = args.metaPath;
+let streamXlsx = args.stdoutXlsx;
 let state;
-try {
-  const row = db.prepare("SELECT value FROM autoskill_kv WHERE key='state'").get();
-  if (!row) throw new Error('empty_database');
-  state = JSON.parse(String(row.value));
-} finally {
-  db.close();
+
+if (args.viewJsonPath) {
+  const raw = JSON.parse(readFileSync(args.viewJsonPath, 'utf8'));
+  if (raw.project && !Array.isArray(raw.projects)) {
+    state = {
+      projects: [raw.project],
+      cases: raw.cases || [],
+      recordings: raw.recordings || [],
+      runs: raw.runs || [],
+      inventory: raw.inventory || [],
+      knowledge: raw.knowledge || [],
+    };
+  } else {
+    state = raw;
+  }
+  projectId = args.positional[0] || state.projects?.[0]?.id || null;
+  if (!outDirArg && args.positional[1]) outDirArg = args.positional[1];
+  if (!metaPath && args.positional[2]) metaPath = args.positional[2];
+  if (!projectId) {
+    console.log(JSON.stringify({ ok: false, error: 'project_id_missing' }));
+    process.exit(2);
+  }
+} else {
+  [dataDir, projectId] = args.positional;
+  if (!outDirArg) outDirArg = args.positional[2] || null;
+  if (!metaPath) metaPath = args.positional[3] || null;
+  if (outDirArg === '--stdout-xlsx') {
+    streamXlsx = true;
+    outDirArg = null;
+  }
+  if (!dataDir || !projectId) {
+    console.log(JSON.stringify({ ok: false, error: 'usage: export-report.mjs <data_dir> <project_id> [out_dir] [meta.json] | --view-json <path> [project_id] [out_dir] [meta.json]' }));
+    process.exit(2);
+  }
+  const dbPath = join(dataDir, 'autoskill.db');
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const row = db.prepare("SELECT value FROM autoskill_kv WHERE key='state'").get();
+    if (!row) throw new Error('empty_database');
+    state = JSON.parse(String(row.value));
+  } finally {
+    db.close();
+  }
 }
+
+const outDir = outDirArg || (dataDir ? join(dataDir, 'reports', projectId) : join(process.cwd(), 'reports', projectId));
 
 const project = (state.projects || []).find((p) => p.id === projectId);
 if (!project) {
@@ -434,7 +491,7 @@ for (const m of (meta.cases || [])) caseMetaMap.set(m.id, m);
 // Build friendly control label lookup from inventory
 const controlMap = new Map();
 for (const inv of (state.inventory || [])) {
-  if (inv.project_id !== projectId) continue;
+  if (inv.project_id && inv.project_id !== projectId) continue;
   for (const ctrl of (inv.snapshot?.controls || [])) {
     const lbl = stripTechnicalLocators(ctrl.label || '');
     if (lbl && ctrl.selector) controlMap.set(ctrl.selector, lbl);
@@ -442,10 +499,10 @@ for (const inv of (state.inventory || [])) {
   }
 }
 
-const cases = (state.cases || []).filter((c) => c.project_id === projectId);
-const recordings = (state.recordings || []).filter((r) => r.project_id === projectId);
-const runs = (state.runs || []).filter((r) => r.project_id === projectId);
-const kbItems = (state.knowledge || []).filter((k) => k.project_id === projectId);
+const cases = (state.cases || []).filter((c) => !c.project_id || c.project_id === projectId);
+const recordings = (state.recordings || []).filter((r) => !r.project_id || r.project_id === projectId);
+const runs = (state.runs || []).filter((r) => !r.project_id || r.project_id === projectId);
+const kbItems = (state.knowledge || []).filter((k) => !k.project_id || k.project_id === projectId);
 
 const latestRec = (cid) => {
   for (let i = recordings.length - 1; i >= 0; i--) {
@@ -462,21 +519,31 @@ const latestRun = (cid) => {
 
 const xlsxRows = [];
 const bugs = [];
+const locatorIssues = [];
 const reportedRuns = [];
 let passCount = 0;
 let failCount = 0;
+let blockedCount = 0;
 let unrunCount = 0;
 let totalUiSteps = 0;
 
 cases.forEach((c, idx) => {
   const rec = latestRec(c.id);
   const candidate = latestRun(c.id);
-  const run = candidate?.recording_id && candidate.recording_id !== rec?.id ? null : candidate;
-  if (run?.recording_id && ['passed','failed'].includes(run.status)) reportedRuns.push(run.id);
+  const candidateRecId = typeof candidate?.recording_id === 'string' ? candidate.recording_id.trim() : '';
+  const hasValidRecId = candidateRecId.length > 0;
+  // Empty recording_id is never a valid match for a recorded case or a run without matching recording.
+  const run = candidate && hasValidRecId
+    ? (rec && candidateRecId === rec.id ? candidate : null)
+    : (!args.viewJsonPath && candidate && candidate.recording_id === undefined
+        ? candidate
+        : (!rec && c.kind === 'api' && candidate && candidate.recording_id === undefined ? candidate : null));
+  if (run && hasValidRecId && ['passed', 'failed'].includes(run.status)) reportedRuns.push(run.id);
   const cm = caseMetaMap.get(c.id) || {};
   const st = run ? statusZh(run.status) : '未执行';
   if (st === '通过') passCount++;
   else if (st === '失败') failCount++;
+  else if (st === '阻塞') blockedCount++;
   else unrunCount++;
 
   if (rec) totalUiSteps += rec.steps.length;
@@ -513,7 +580,7 @@ cases.forEach((c, idx) => {
   const actualText = cm.actual || (run ? humanizeReason(run.reason) : '尚未执行');
   if (st === '失败') {
     const entry = {
-      id: isLocatorIssue ? `LOC-${String((globalThis.__locIssues ||= []).length + 1).padStart(3, '0')}` : bugId,
+      id: isLocatorIssue ? `LOC-${String(locatorIssues.length + 1).padStart(3, '0')}` : bugId,
       caseId: cm.display_id || `TC-${String(idx + 1).padStart(3, '0')}`,
       title: cm.bug_title || stripTechnicalLocators(c.title),
       severity: isLocatorIssue ? '脚本/定位' : (cm.severity || '高'),
@@ -522,7 +589,7 @@ cases.forEach((c, idx) => {
       expected: stripTechnicalLocators(expectedText),
       actual: actualText,
     };
-    if (isLocatorIssue) globalThis.__locIssues.push(entry);
+    if (isLocatorIssue) locatorIssues.push(entry);
     else bugs.push(entry);
   }
 
@@ -530,7 +597,7 @@ cases.forEach((c, idx) => {
     cm.display_id || `TC-${String(idx + 1).padStart(3, '0')}`,
     cm.module || (c.kind === 'api' ? '核心接口' : '页面流程'),
     cm.feature || stripTechnicalLocators(c.title).slice(0, 18),
-    cm.test_type || inferTestType(c),
+    resolveTestType(cm, c),
     stripTechnicalLocators(cm.title || c.title),
     cm.priority || (st === '失败' ? 'P0' : 'P1'),
     cm.precondition || `目标系统已可访问（${project.base_url}）`,
@@ -544,7 +611,6 @@ cases.forEach((c, idx) => {
   ]);
 });
 
-const locatorIssues = globalThis.__locIssues || [];
 const xlsxPath = join(outDir, '测试用例.xlsx');
 const summaryPath = join(outDir, '测试简报.md');
 const bugPath = join(outDir, 'Bug清单.md');
@@ -554,13 +620,13 @@ if (streamXlsx) {
   await new Promise((resolve, reject) => process.stdout.write(workbook.toString('base64'), err => err ? reject(err) : resolve()));
   process.exit(0);
 }
-mkdirSync(outDir, {recursive:true});
+mkdirSync(outDir, { recursive: true });
 writeFileSync(xlsxPath, workbook);
 
 const summaryMd = `# ${project.name} 测试简报
 
 - **目标地址**：${project.base_url}
-- **用例总数**：${cases.length}（通过 **${passCount}** / 失败 **${failCount}** / 未执行 **${unrunCount}**）
+- **用例总数**：${cases.length}（通过 **${passCount}** / 失败 **${failCount}** / 阻塞 **${blockedCount}** / 未执行 **${unrunCount}**）
 - **UI 自动化总步数**：${totalUiSteps} 步
 - **产品缺陷候选数**：${bugs.length}
 - **脚本/定位器问题（非产品缺陷）**：${locatorIssues.length}
@@ -592,7 +658,8 @@ console.log(JSON.stringify({
   cases: cases.length,
   passed: passCount,
   failed: failCount,
-  unrun: unrunCount,
+  blocked: blockedCount,
+  unrun: args.viewJsonPath ? unrunCount : (unrunCount + blockedCount),
   total_ui_steps: totalUiSteps,
   reported_runs: reportedRuns,
   bugs: bugs.length,

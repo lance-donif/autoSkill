@@ -7,6 +7,7 @@ import { statePill, stateResults } from '../status-view.js';
 import { closeOverlay, confirm, drawer, menuButton, menuItem, moreMenu, preferredHeaded, runButton, startRun } from '../ui.js';
 import { Glyph, NativeRegion } from '../ui-components.js';
 import { EIGHT_METRICS, readMetricDetail } from '../coverage-metrics.js';
+import { downloadCases } from './report-controls.js';
 
 const selected = new Map(); // "project/case" -> {project_id, case_id}
 const sidebarModeByProject = new Map(); // projectId -> 'folders' | 'execution'
@@ -618,6 +619,10 @@ function collectExecutionNodeCaseIds(nodes, targetNodeId) {
 }
 
 function ExecutionTree({ project, data, selectedId, choose }) {
+  if (data && data.has_step_evidence === false) {
+    return v('nav', { class: 'folder-tree', 'aria-label': `${project.name}执行路径树` },
+      v('p', { class: 'sub', style: 'padding:8px', role: 'status' }, '暂无步骤级执行证据，当前数据不构成父子执行树。'));
+  }
   const nodes = Array.isArray(data?.tree) ? data.tree : [];
   const totalCases = data?.summary?.total_cases ?? 0;
   const renderNode = (node, depth) => [
@@ -777,11 +782,11 @@ async function projectSettings(projectId, options = {}) {
   });
   const sessionNode = session?.saved ? h('div', { class: 'row wrap' },
     h('span', { class: 'sub grow' }, `登录态保存于 ${fmtTime(session.saved_at)}`), forget) : null;
+  const excelBtn = h('button', { class: 'btn', type: 'button' }, icon('table'), 'Excel 测试报告');
+  excelBtn.addEventListener('click', () => attempt(() => downloadCases(projectId), excelBtn));
   const exportNode = h('details', { class: 'more' }, h('summary', {}, '导出'),
     h('div', { class: 'row wrap', style: 'margin-top:12px' },
-      h('a', { class: 'btn', href: `/api/projects/${projectId}/report`, download: '' }, icon('table'), 'Excel 测试报告'),
-      h('a', { class: 'btn', href: `/api/projects/${projectId}/postman?part=collection`, download: '' }, icon('api'), 'Postman 集合'),
-      h('a', { class: 'btn', href: `/api/projects/${projectId}/postman?part=environment`, download: '' }, 'Postman 环境')));
+      excelBtn));
   const tabs = projectSettingsTabs(project, { runtime, credentials, sessionNode, exportNode, platformStore, initialEnvId: options.envId, addEnv: options.addEnv });
 
   const save = h('button', { class: 'btn primary', type: 'button' }, '保存');

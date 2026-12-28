@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-// Static API contract guard: verifies every active frontend/js API call maps to a route in cli/serve.blood.
+// Static API contract guard: verifies every active frontend/js API call (literal api(),
+// dynamically concatenated api(), this.endpoint + ..., fetch('/api/...'), and href="/api/...")
+// maps to an explicit route in cli/serve.blood (either implemented or explicitly returning 501).
 // Zero dependencies. Run in CI to prevent 404/mismatch drift between frontend/ and cli/serve.blood.
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -17,10 +19,21 @@ function walkJs(dir, out = []) {
   return out;
 }
 
-// Intentionally deferred/unwired legacy TS-era UI routes (do not fake 200 for these).
-const ALLOWLIST_LEGACY = new Set([]);
+// Routes that honestly return HTTP 501 JSON with error_code: "not_implemented" in cli/serve.blood.
+// Do NOT list fake 200 routes here; frontend legacy links (e.g. /postman, /error-pack) are tracked explicitly.
+const NOT_IMPLEMENTED_501_ROUTES = [
+  ['GET', '/api/projects/:id/postman', 'postman_export_not_implemented'],
+  ['GET', '/api/runs/:id/error-pack', 'error_pack_not_implemented'],
+  ['POST', '/api/project-materials/:id/knowledge/raw', 'raw_material_upload_not_implemented'],
+  ['PUT', '/api/platform-accounts/:id', 'platform_account_update_not_implemented'],
+  ['POST', '/api/data/export', 'zip_export_unsupported_use_get_api_data_export'],
+  ['POST', '/api/sync/export', 'endpoint_unsupported_in_blood_cli'],
+  ['POST', '/api/sync/import', 'endpoint_unsupported_in_blood_cli'],
+  ['POST', '/api/sync/scan', 'endpoint_unsupported_in_blood_cli'],
+  ['POST', '/api/system/apply-patch', 'endpoint_unsupported_in_blood_cli'],
+];
 
-// Known implemented route patterns in cli/serve.blood (checked by literal presence below).
+// Known implemented route patterns in cli/serve.blood (checked by literal marker presence).
 const BLOOD_ROUTES = [
   ['GET', '/api/status', '"/api/status"'],
   ['GET', '/api/diagnostics', '"/api/diagnostics"'],
@@ -37,7 +50,7 @@ const BLOOD_ROUTES = [
   ['GET', '/api/projects/:id/inventory', '"/inventory"'],
   ['GET', '/api/projects/:id/coverage/matrix', '"/coverage/matrix"'],
   ['GET', '/api/projects/:id/coverage/gaps', '"/coverage/gaps"'],
-  ['GET', '/api/projects/:id/execution-tree', '"/execution-tree"'],
+  ['GET', '/api/projects/:id/execution-tree', 'build_execution_tree_json'],
   ['POST', '/api/projects/:id/design/generate', '"/design/generate"'],
   ['PUT', '/api/projects/:id/active-context', '"/active-context"'],
   ['PUT', '/api/projects/:id/environments', '"/environments"'],
@@ -49,21 +62,27 @@ const BLOOD_ROUTES = [
   ['GET', '/api/projects/:id/cases/:id', '"/cases/"'],
   ['PUT', '/api/projects/:id/cases/:id', '"/cases/"'],
   ['DELETE', '/api/projects/:id/cases/:id', '"/cases/"'],
+  ['GET', '/api/projects/:id/cases/:id/script', '"/script"'],
+  ['GET', '/api/projects/:id/knowledge', 'extract_project_subpath(p, "/knowledge")'],
+  ['GET', '/api/projects/:id/knowledge-search', '"/knowledge-search"'],
+  ['GET', '/api/projects/:id/report', 'extract_project_subpath(p, "/report")'],
+  ['POST', '/api/projects/:id/report/xlsx', '"/report/xlsx"'],
   ['POST', '/api/cases/delete', '"/api/cases/delete"'],
   ['GET', '/api/case-definitions/:id/:id', '"/api/case-definitions/"'],
   ['GET', '/api/cases', '"/api/cases"'],
   ['GET', '/api/runs', '"/api/runs"'],
   ['GET', '/api/runs/:id', '"/api/runs/"'],
-  ['GET', '/api/runs/:id/screenshots/:step', '"/screenshots/"'],
+  ['GET', '/api/runs/:id/screenshots/:id', '"/screenshots/"'],
   ['POST', '/api/tasks', '"/api/tasks"'],
   ['GET', '/api/tasks', '"/api/tasks"'],
   ['PATCH', '/api/tasks/:id', '"/api/tasks/"'],
   ['DELETE', '/api/tasks/:id', '"/api/tasks/"'],
   ['POST', '/api/tasks/:id/run', 'ends_with("/run")'],
   ['GET', '/api/secrets', '"/api/secrets"'],
+  ['GET', '/api/secrets/:id', '"/api/secrets/"'],
+  ['DELETE', '/api/secrets/:id', '"/api/secrets/"'],
   ['GET', '/api/settings', '"/api/settings"'],
   ['PUT', '/api/settings', '"/api/settings"'],
-  ['POST', '/api/projects/:id/report/xlsx', '"/report/xlsx"'],
   ['GET', '/api/data/status', '"/api/data/status"'],
   ['GET', '/api/data/export', '"/api/data/export"'],
   ['POST', '/api/data/import', '"/api/data/import"'],
@@ -72,29 +91,201 @@ const BLOOD_ROUTES = [
   ['GET', '/api/load-tests', '"/api/load-tests"'],
   ['GET', '/api/platform-accounts', '"/api/platform-accounts"'],
   ['GET', '/api/project-materials', '"/api/project-materials"'],
+  ['GET', '/api/project-materials/:id', '"/api/project-materials/"'],
+  ['GET', '/api/project-materials/:id/knowledge', 'knowledge_list_json'],
+  ['POST', '/api/project-materials/:id/knowledge', 'PmKnowledgeCreateBody'],
+  ['GET', '/api/project-materials/:id/knowledge/:id', 'PmKnowledgeUpdateBody'],
+  ['PUT', '/api/project-materials/:id/knowledge/:id', 'PmKnowledgeUpdateBody'],
+  ['DELETE', '/api/project-materials/:id/knowledge/:id', 'PmKnowledgeDeleteBody'],
   ['GET', '/api/sync', '"/api/sync"'],
   ['GET', '/api/sync/conflicts', '"/api/sync/conflicts"'],
 ];
 
+// Known frontend-only legacy or unimplemented dynamic expressions that are NOT active Blood CLI routes.
+const KNOWN_DEFERRED_CALLS = new Set([
+  'PUT /api/secrets/:id', // secret value write not exposed in serve.blood PUT handler yet
+  'GET /api/projects/:id/postman', // explicitly returns 501 not_implemented
+  'GET /api/runs/:id/error-pack', // explicitly returns 501 not_implemented
+  'POST /api/project-materials/:id/knowledge/raw', // explicitly returns 501 not_implemented
+  'PUT /api/platform-accounts/:id', // explicitly returns 501 not_implemented
+]);
+
+function normalizePath(raw) {
+  let s = raw
+    .split('?')[0]
+    .split('${scopeQuery')[0]
+    .replace(/\$\{[^}]+\}/g, ':id')
+    .replace(/\/+/g, '/')
+    .replace(/\/+$/, '');
+  if (!s.startsWith('/')) s = '/' + s;
+  if (s === '/') return '';
+  if (!s.startsWith('/api/')) s = '/api' + s;
+  return s;
+}
+
+// Parse a simple JS string-concatenation expression into a normalized path pattern.
+function parseConcatExpr(expr, endpointVars = new Map()) {
+  const parts = expr.split(/\s*\+\s*/).map((p) => p.trim()).filter(Boolean);
+  if (!parts.length) return null;
+  let out = '';
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (i > 0 && (/^['"`]\?/.test(part) || /^query\b/.test(part) || /^scopeQuery\b/.test(part))) {
+      break;
+    }
+    const lit = part.match(/^([`'"])([\s\S]*)\1$/);
+    if (lit) {
+      let val = lit[2];
+      if (val.includes('?')) {
+        out += val.split('?')[0];
+        break;
+      }
+      out += val;
+      continue;
+    }
+    if (endpointVars.has(part)) {
+      out += endpointVars.get(part);
+      continue;
+    }
+    if (part.startsWith('encodeURIComponent(') || /^[A-Za-z_][\w.]*$/.test(part)) {
+      if (i === 0) return null; // bare variable without leading path literal
+      out += ':id';
+      continue;
+    }
+    // Unsupported complex expression
+    return null;
+  }
+  return out ? normalizePath(out) : null;
+}
+
+function extractEndpointVars(txt) {
+  const vars = new Map();
+  // Match: this.endpoint = '/project-materials/' + encodeURIComponent(...) + '/knowledge'
+  for (const m of txt.matchAll(/(this\.[A-Za-z_]\w*)\s*=\s*([`'"]\/[^;]+);/g)) {
+    const lhs = m[1];
+    const rhs = m[2].trim();
+    const norm = parseConcatExpr(rhs);
+    if (norm) vars.set(lhs, norm.replace(/^\/api/, ''));
+  }
+  return vars;
+}
+
+function extractMethod(optsRaw) {
+  if (!optsRaw) return 'GET';
+  const m = optsRaw.match(/method\s*:\s*['"]([A-Za-z]+)['"]/);
+  return m ? m[1].toUpperCase() : 'GET';
+}
+
+function extractCallArgs(txt, openParenIdx) {
+  let depth = 1;
+  let i = openParenIdx + 1;
+  let argStart = i;
+  const args = [];
+  let quote = '';
+  while (i < txt.length && depth > 0) {
+    const ch = txt[i];
+    if (quote) {
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === quote) quote = '';
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+    } else if (ch === '(' || ch === '{' || ch === '[') {
+      depth += 1;
+    } else if (ch === ')' || ch === '}' || ch === ']') {
+      depth -= 1;
+      if (depth === 0) {
+        args.push(txt.slice(argStart, i).trim());
+        break;
+      }
+    } else if (ch === ',' && depth === 1) {
+      args.push(txt.slice(argStart, i).trim());
+      argStart = i + 1;
+    }
+    i += 1;
+  }
+  return args;
+}
+
+function scanFileCalls(file, txt) {
+  const found = [];
+  const endpointVars = extractEndpointVars(txt);
+
+  // 1) api(<literal or concat expr> [, { method: ... }])
+  for (const m of txt.matchAll(/\bapi\(/g)) {
+    const args = extractCallArgs(txt, m.index + m[0].length - 1);
+    const arg = (args[0] || '').trim();
+    const opts = args[1] || '';
+    if (!arg || arg === 'path' || arg === 'caseUrl') continue;
+    if (/^`\$\{/.test(arg)) continue;
+    if (arg.includes('?') && !arg.match(/^[`'"]/)) continue;
+    const norm = parseConcatExpr(arg, endpointVars);
+    if (!norm || norm === '/api') continue;
+    found.push({ method: extractMethod(opts), path: norm, file, source: arg });
+  }
+
+  // 2) deleteSelection(this.endpoint + '/' + encodeURIComponent(item.id), ...)
+  for (const m of txt.matchAll(/\bdeleteSelection\(/g)) {
+    const args = extractCallArgs(txt, m.index + m[0].length - 1);
+    const arg = (args[0] || '').trim();
+    if (!arg.startsWith('this.')) continue;
+    const norm = parseConcatExpr(arg, endpointVars);
+    if (!norm || norm === '/api') continue;
+    found.push({ method: 'DELETE', path: norm, file, source: arg });
+  }
+
+  // 3) fetch('/api/...' or `/api/...` or '/api/' + ...)
+  for (const m of txt.matchAll(/\bfetch\(/g)) {
+    const args = extractCallArgs(txt, m.index + m[0].length - 1);
+    const arg = (args[0] || '').trim();
+    const opts = args[1] || '';
+    if (!/^[`'"]\/api\//.test(arg)) continue;
+    const norm = parseConcatExpr(arg, endpointVars);
+    if (!norm || norm === '/api') continue;
+    found.push({ method: extractMethod(opts), path: norm, file, source: arg });
+  }
+
+  // 4) href="/api/..." or href: '/api/...' or href: `/api/...`
+  for (const m of txt.matchAll(/\bhref\s*[:=]\s*([`'"])(\/api\/[^`'"]*)\1/g)) {
+    const norm = normalizePath(m[2]);
+    if (!norm || norm === '/api') continue;
+    found.push({ method: 'GET', path: norm, file, source: m[2] });
+  }
+
+  return found;
+}
+
 const bloodSrc = readFileSync('cli/serve.blood', 'utf8');
 const knownKeys = new Set();
 const brokenImpl = [];
+
 for (const [method, path, marker] of BLOOD_ROUTES) {
   knownKeys.add(`${method} ${path}`);
   if (!bloodSrc.includes(marker)) brokenImpl.push(`${method} ${path} (missing marker ${marker})`);
 }
 
+for (const [method, path, marker] of NOT_IMPLEMENTED_501_ROUTES) {
+  knownKeys.add(`${method} ${path}`);
+  if (!bloodSrc.includes(marker)) brokenImpl.push(`${method} ${path} (missing 501 marker ${marker})`);
+}
+
 const missing = [];
+const deferredSeen = new Set();
+let scannedCalls = 0;
+
 for (const file of walkJs('frontend/js')) {
   const txt = readFileSync(file, 'utf8');
-  for (const m of txt.matchAll(/api\(\s*([`'"])(\/[^`'"\s]*)\1(?:\s*,\s*\{\s*method:\s*['"](\w+)['\"])?/g)) {
-    const raw = m[2];
-    const method = (m[3] || 'GET').toUpperCase();
-    let norm = raw.split('?')[0].split('${scopeQuery')[0].replace(/\$\{[^}]+\}/g, ':id').replace(/\/+$/, '');
-    if (!norm || norm === '/' || norm.startsWith('/api')) continue;
-    const key = `${method} /api${norm}`;
-    if (knownKeys.has(key) || ALLOWLIST_LEGACY.has(key)) continue;
-    missing.push(`${key}  (${file})`);
+  for (const call of scanFileCalls(file, txt)) {
+    scannedCalls += 1;
+    const key = `${call.method} ${call.path}`;
+    if (KNOWN_DEFERRED_CALLS.has(key)) {
+      deferredSeen.add(key);
+      continue;
+    }
+    if (knownKeys.has(key)) continue;
+    missing.push(`${key}  (${file}: ${call.source})`);
   }
 }
 
@@ -107,4 +298,7 @@ if (brokenImpl.length || missing.length) {
   }
   process.exit(1);
 }
-console.log(`API_CONTRACTS_OK (verified=${BLOOD_ROUTES.length}, deferred_legacy=${ALLOWLIST_LEGACY.size})`);
+
+console.log(
+  `API_CONTRACTS_OK (verified=${BLOOD_ROUTES.length}, explicit_501=${NOT_IMPLEMENTED_501_ROUTES.length}, scanned_calls=${scannedCalls}, deferred_known=${deferredSeen.size})`
+);

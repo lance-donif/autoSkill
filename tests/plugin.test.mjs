@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
-import { apply, Config } from '../plugin/index.js';
+import { apply, buildRuntimeEnv, Config, probeServer, stopChild } from '../plugin/index.js';
 
 test('host values support DSH refs, reject invalid ports and non-loopback endpoints', () => {
   assert.equal(Config({port:{get:()=>9012}}).port,9012);
@@ -111,3 +111,172 @@ test('client follows startup to a verified dashboard and stops polling on dispos
   panel().children[2].children[0].attrs.onClick();
   assert.deepEqual(windows, ['http://127.0.0.1:9812/#/dashboard']);
 });
+
+test('buildRuntimeEnv enforces allowlist and sets AUTOSKILL_HOST_TOKEN', t => {
+  const prevEnv = process.env;
+  t.after(() => { process.env = prevEnv; });
+  process.env = {
+    PATH: '/usr/bin',
+    HOME: '/tmp/home',
+    OPENAI_API_KEY: 'sk-should-not-leak',
+    AWS_SECRET_ACCESS_KEY: 'aws-secret',
+    UNRELATED_TOKEN: 'secret-token',
+  };
+
+  const generated = buildRuntimeEnv('/tmp/ws-a');
+  assert.equal(generated.PATH, '/usr/bin');
+  assert.equal(generated.HOME, '/tmp/home');
+  assert.equal(generated.AUTOSKILL_DATA_DIR, '/tmp/ws-a');
+  assert.equal('OPENAI_API_KEY' in generated, false);
+  assert.equal('AWS_SECRET_ACCESS_KEY' in generated, false);
+  assert.equal('UNRELATED_TOKEN' in generated, false);
+  assert.match(generated.AUTOSKILL_HOST_TOKEN, /^[0-9a-f]{64}$/);
+
+  const explicit = buildRuntimeEnv('/tmp/ws-b', 'session-token-123');
+  assert.equal(explicit.AUTOSKILL_HOST_TOKEN, 'session-token-123');
+
+  process.env.AUTOSKILL_HOST_TOKEN = 'env-token-456';
+  const fromEnv = buildRuntimeEnv('/tmp/ws-c');
+  assert.equal(fromEnv.AUTOSKILL_HOST_TOKEN, 'env-token-456');
+});
+
+test('probeServer strictly verifies workspace ownership', async t => {
+  const { resolve } = await import('node:path');
+  const expected = resolve('/tmp/autoskill-expected-ws');
+  const other = resolve('/tmp/autoskill-other-ws');
+  let reportedRoot = expected;
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, store: 'bsqlite', root: reportedRoot, data_id: 'id-1' }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const port = server.address().port;
+
+  // Missing workspace must never silently reuse an existing server.
+  assert.equal(await probeServer({ host: '127.0.0.1', port }), 'occupied');
+  assert.equal(await probeServer({ host: '127.0.0.1', port, workspace: '   ' }), 'occupied');
+
+  // Matching workspace succeeds.
+  assert.equal(await probeServer({ host: '127.0.0.1', port, workspace: expected }), 'ready');
+
+  // Mismatched workspace must be rejected as occupied.
+  reportedRoot = other;
+  assert.equal(await probeServer({ host: '127.0.0.1', port, workspace: expected }), 'occupied');
+});
+
+test('startup probe loop enforces hard timeout and stops stalled child', async t => {
+  const { default: childProcess } = await import('node:child_process');
+  const { EventEmitter } = await import('node:events');
+  const { default: fs } = await import('node:fs');
+  const { default: http } = await import('node:http');
+  const { syncBuiltinESMExports } = await import('node:module');
+  const { join, resolve } = await import('node:path');
+
+  const prevEnv = process.env;
+  const repoRoot = resolve(new URL('..', import.meta.url).pathname);
+  const fakeBin = join(repoRoot, 'fake-autoskill-blood');
+  t.after(() => {
+    process.env = prevEnv;
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  process.env = { ...prevEnv, AUTOSKILL_BLOOD_BIN: fakeBin };
+
+  const child = new EventEmitter();
+  child.exitCode = null;
+  child.killed = false;
+  let killCount = 0;
+  let spawnOptions = null;
+  child.kill = () => { killCount += 1; child.exitCode = 0; child.killed = true; };
+
+  t.mock.method(fs, 'existsSync', (p) => p === fakeBin);
+  t.mock.method(childProcess, 'spawn', (_cmd, _args, options) => {
+    spawnOptions = options;
+    return child;
+  });
+  t.mock.method(http, 'request', () => {
+    const req = new EventEmitter();
+    req.setTimeout = () => {};
+    req.end = () => { req.emit('error', { code: 'ECONNREFUSED' }); };
+    return req;
+  });
+  syncBuiltinESMExports();
+
+  let route = null;
+  const warnings = [];
+  const cleanups = [];
+  const ctx = {
+    effect(fn) { cleanups.push(fn()); },
+    inject([dep], fn) {
+      if (dep === 'connection') {
+        fn({ effect: ctx.effect, connection: { fetch: { register(r) { route = r; return () => {}; } } } });
+      }
+    },
+    logger: { warn(msg) { warnings.push(String(msg)); }, info() {} },
+  };
+  apply(ctx, { port: 9129, workspace: '/tmp/autoskill-timeout-ws', startupTimeoutMs: 50 });
+  await delay(120);
+
+  assert.equal(spawnOptions.detached, process.platform !== 'win32');
+  assert.match(spawnOptions.env.AUTOSKILL_HOST_TOKEN, /^[0-9a-f]{64}$/);
+  assert.equal(killCount, 1);
+  assert.ok(warnings.some((m) => /timed out/i.test(m)));
+  const res = await route.fetch();
+  assert.equal((await res.json()).status, 'offline');
+  for (const dispose of cleanups.reverse()) dispose?.();
+});
+
+test('stopChild signals process group on POSIX when pid is available', t => {
+  if (process.platform === 'win32') return;
+  const sent = [];
+  t.mock.method(process, 'kill', (pid, signal) => { sent.push({ pid, signal }); });
+  const child = { pid: 43210, exitCode: null, killed: false, kill() { sent.push({ fallback: true }); } };
+  stopChild(child, 5000);
+  assert.deepEqual(sent, [{ pid: -43210, signal: 'SIGTERM' }]);
+});
+
+test('client has no hard sidebarRight dependency or closest(button) DOM hijacking', async t => {
+  const { readFileSync } = await import('node:fs');
+  const { runInNewContext } = await import('node:vm');
+  const src = readFileSync(new URL('../plugin/client.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /closest\(\s*['"]button['"]\s*\)/);
+  assert.doesNotMatch(src, /addEventListener\(\s*['"]click['"]\s*,[^,]+,\s*true\s*\)/);
+
+  const react = {
+    createElement: (tag, attrs, ...children) => ({ tag, attrs, children }),
+    useSyncExternalStore: (_, read) => read(),
+  };
+  const opened = [];
+  let plugin, panel;
+  const cleanups = [];
+  const context = {
+    URL, AbortController,
+    window: {
+      __ModuleLoader__: { load({ factory }) { plugin = factory(() => react); } },
+      open(url, target, features) { opened.push({ url, target, features }); },
+    },
+    fetch: async () => Response.json({ status: 'ready', dashboard_origin: 'http://127.0.0.1:9812' }),
+    setTimeout: (fn) => fn,
+    clearTimeout: () => {},
+  };
+  runInNewContext(src, context);
+  assert.equal(plugin.inject.includes('sidebarRight'), false);
+  plugin.apply({
+    effect(fn) { cleanups.push(fn()); },
+    slots: {
+      inject(_slot, fn) { return fn(); },
+      register({ name }, view) { if (name === 'main') panel = view; return () => {}; },
+    },
+  });
+  t.after(() => cleanups.reverse().forEach(dispose => dispose?.()));
+  await delay(0);
+  panel().children[2].children[0].attrs.onClick();
+  assert.deepEqual(opened, [{
+    url: 'http://127.0.0.1:9812/#/dashboard',
+    target: '_blank',
+    features: 'noopener,noreferrer',
+  }]);
+});
+

@@ -221,6 +221,31 @@ priv struct DeleteCasesBody {
     items: Vec<DeleteCaseRef> = []
 }
 
+@derive(std.Json)
+priv struct PmKnowledgeCreateBody {
+    id: str = ""
+    name: str = ""
+    title: str = ""
+    category: str = "general"
+    content: str
+}
+
+@derive(std.Json)
+priv struct PmKnowledgeUpdateBody {
+    name: str = ""
+    title: str = ""
+    category: str = ""
+    content: str
+    expected_hash: str = ""
+    content_revision: str = ""
+}
+
+@derive(std.Json)
+priv struct PmKnowledgeDeleteBody {
+    expected_hash: str = ""
+    content_revision: str = ""
+}
+
 priv fn trim_cr(line: str) -> str {
     if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
 }
@@ -290,6 +315,65 @@ priv fn rr(code: u64, reason: str, body: str, state: PersistedState, dirty: bool
 
 priv fn rr_err(code: u64, reason: str, err: str, state: PersistedState) -> RouteResult {
     rr(code, reason, "{\"error\":${std.json.encode(err)}}", state, false)
+}
+
+priv fn rr_err_code(code: u64, reason: str, error_code: str, err: str, state: PersistedState) -> RouteResult {
+    rr(code, reason, "{\"error\":${std.json.encode(err)},\"error_code\":${std.json.encode(error_code)}}", state, false)
+}
+
+priv fn rr_not_implemented(err: str, state: PersistedState) -> RouteResult {
+    rr_err_code(501, "Not Implemented", "not_implemented", err, state)
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+priv fn url_decode(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw).view_of()
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 43u8 {
+            out.push(32u8)
+            i += 1
+        } else if b == 37u8 && i + 2 < bytes.len() {
+            if hex_val(bytes[i + 1]) is .Some(hi) && hex_val(bytes[i + 2]) is .Some(lo) {
+                out.push((hi << 4) | lo)
+                i += 3
+            } else {
+                out.push(b)
+                i += 1
+            }
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8(out) ?? raw.clone()
+}
+
+priv fn knowledge_item_json(k: KnowledgeItem) -> str {
+    let sha = sha256_hex_str(k.content)
+    let kname = if k.id.ends_with(".md") { k.id.clone() } else { "${k.id}.md" }
+    let kfile = "knowledge/$kname"
+    let dl = "/api/project-materials/${k.project_id}/knowledge/${k.id}"
+    "{\"id\":${std.json.encode(k.id)},\"project_id\":${std.json.encode(k.project_id)},\"name\":${std.json.encode(kname)},\"file\":${std.json.encode(kfile)},\"title\":${std.json.encode(k.title)},\"category\":\"knowledge\",\"kb_category\":${std.json.encode(k.category)},\"content\":${std.json.encode(k.content)},\"sha256\":${std.json.encode(sha)},\"content_revision\":${std.json.encode(sha)},\"download_url\":${std.json.encode(dl)},\"text\":true}"
+}
+
+priv fn knowledge_list_json(items: Vec<KnowledgeItem>) -> str {
+    let body = ""
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 { body.push(",") }
+        body.push(knowledge_item_json(items[i]))
+        i += 1
+    }
+    "{\"items\":[$body],\"total\":${items.len()}}"
 }
 
 priv fn extract_project_subpath(path: str, suffix: str) -> str {
@@ -407,6 +491,27 @@ priv fn build_coverage_matrix_json(state: PersistedState, pid: str) -> str {
         count += 1
     }
     "{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"items\":[$rows],\"total\":$count}"
+}
+
+priv fn build_execution_tree_json(state: PersistedState, pid: str) -> str {
+    let rows = ""
+    let count: u64 = 0
+    for c in state.cases {
+        if c.project_id != pid { continue }
+        let st = "unrun"
+        let i = state.runs.len()
+        while i > 0 {
+            i -= 1
+            if state.runs[i].project_id == pid && state.runs[i].case_id == c.id {
+                st = state.runs[i].status.clone()
+                break
+            }
+        }
+        if count > 0 { rows.push(",") }
+        rows.push("{\"case_id\":${std.json.encode(c.id)},\"title\":${std.json.encode(c.title)},\"kind\":${std.json.encode(c.kind)},\"status\":\"$st\"}")
+        count += 1
+    }
+    "{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"tree\":[],\"has_step_evidence\":false,\"reason\":\"no_parent_child_step_evidence\",\"summary\":{\"total_cases\":$count,\"tree_nodes\":0},\"items\":[$rows],\"total\":$count}"
 }
 
 priv fn is_locator_or_timing_reason(reason: str) -> bool {
@@ -734,6 +839,9 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
         if !ok { return rr_err(409, "Conflict", out, state) }
         return rr(200, "OK", "{\"ok\":true,\"status\":\"$out\"}", next, true)
     }
+    if m == "GET" && p.starts_with("/api/runs/") && p.ends_with("/error-pack") {
+        return rr_not_implemented("error_pack_not_implemented", state)
+    }
     if m == "GET" && p.starts_with("/api/runs/") && p.len() > 10 {
         let rid = p[10..p.len()]
         for r in state.runs {
@@ -896,12 +1004,12 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
         return rr(200, "OK", std.json.encode(state), state, false)
     }
     if m == "POST" && p == "/api/data/export" {
-        return rr_err(501, "Not Implemented", "zip_export_unsupported_use_get_api_data_export", state)
+        return rr_not_implemented("zip_export_unsupported_use_get_api_data_export", state)
     }
     if m == "POST" && p == "/api/data/import" {
         let probe = std.json.decode<ImportMetaProbe>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
         if probe.source != "" || probe.target != "" {
-            return rr_err(501, "Not Implemented", "legacy_dir_import_unsupported", state)
+            return rr_not_implemented("legacy_dir_import_unsupported", state)
         }
         let doc = std.json.Cursor.new(req.body)
         let _ = doc.field("projects") ?? return rr_err(400, "Bad Request", "invalid_import_payload", state)
@@ -953,22 +1061,116 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
     if m == "GET" && (p == "/api/platform-accounts" || p == "/api/sync/conflicts") {
         return rr(200, "OK", "{\"items\":[],\"total\":0}", state, false)
     }
+    if m == "PUT" && p.starts_with("/api/platform-accounts/") && p.len() > 23 {
+        return rr_not_implemented("platform_account_update_not_implemented", state)
+    }
     if m == "GET" && p == "/api/load-tests" {
         return rr(200, "OK", "{\"items\":${std.json.encode(state.loads)},\"total\":${state.loads.len()}}", state, false)
     }
     if m == "GET" && p == "/api/project-materials" {
         return rr(200, "OK", "{\"projects\":${std.json.encode(state.projects)},\"items\":[],\"total\":0}", state, false)
     }
+    if p.starts_with("/api/project-materials/") && p.contains("/knowledge") {
+        let inner = p[23..p.len()].clone()
+        let parts = inner.split("/knowledge")
+        if parts.len() == 2 && parts[0] != "" && !parts[0].contains("/") {
+            let pm_pid = url_decode(parts[0])
+            let .Some(_) = find_project_index(state.projects, pm_pid) else { return rr_err(404, "Not Found", "project_not_found", state) }
+            let tail = parts[1].clone()
+            if tail == "" {
+                if m == "GET" {
+                    let items = kb_list(state, pm_pid)
+                    return rr(200, "OK", knowledge_list_json(items), state, false)
+                }
+                if m == "POST" {
+                    let body = std.json.decode<PmKnowledgeCreateBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+                    let raw_id = if body.id.trim() != "" {
+                        body.id.trim().clone()
+                    } else if body.name.trim() != "" {
+                        let nm = body.name.trim().clone()
+                        if nm.ends_with(".md") && nm.len() > 3 { nm[0..nm.len() - 3].clone() } else { nm }
+                    } else {
+                        ""
+                    }
+                    if raw_id != "" {
+                        if state.knowledge.find_index({ k => k.id == raw_id }) is .Some(eidx) {
+                            if state.knowledge[eidx].project_id != pm_pid {
+                                return rr_err_code(409, "Conflict", "project_isolation_conflict", "knowledge_id_belongs_to_other_project", state)
+                            }
+                        }
+                    }
+                    let title = if body.title.trim() != "" { body.title.trim().clone() } else if body.name.trim() != "" { body.name.trim().clone() } else { raw_id.clone() }
+                    let next = state.clone()
+                    let saved = kb_upsert(mut next, KnowledgeItem {
+                        id: raw_id, project_id: pm_pid.clone(), category: body.category.clone(),
+                        title: title, content: body.content.clone()
+                    })
+                    return rr(200, "OK", knowledge_item_json(saved), next, true)
+                }
+            } else if tail == "/raw" && m == "POST" {
+                return rr_not_implemented("raw_material_upload_not_implemented", state)
+            } else if tail.starts_with("/") && tail.len() > 1 {
+                let raw_kid = url_decode(tail[1..tail.len()].clone())
+                let kid = if raw_kid.ends_with(".md") && raw_kid.len() > 3 {
+                    if state.knowledge.find_index({ k => k.id == raw_kid }) is .Some(_) { raw_kid.clone() }
+                    else { raw_kid[0..raw_kid.len() - 3].clone() }
+                } else {
+                    raw_kid.clone()
+                }
+                if m == "GET" {
+                    if state.knowledge.find_index({ k => k.id == kid && k.project_id == pm_pid }) is .Some(kidx) {
+                        return rr(200, "OK", knowledge_item_json(state.knowledge[kidx]), state, false)
+                    }
+                    return rr_err(404, "Not Found", "knowledge_not_found", state)
+                }
+                if m == "PUT" {
+                    let body = std.json.decode<PmKnowledgeUpdateBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+                    let .Some(kidx) = state.knowledge.find_index({ k => k.id == kid && k.project_id == pm_pid }) else {
+                        return rr_err(404, "Not Found", "knowledge_not_found", state)
+                    }
+                    let existing = state.knowledge[kidx].clone()
+                    let current_rev = sha256_hex_str(existing.content)
+                    let expected = if body.expected_hash != "" { body.expected_hash.clone() } else { body.content_revision.clone() }
+                    if expected != "" && expected != current_rev {
+                        return rr_err_code(409, "Conflict", "revision_conflict", "content_revision_mismatch", state)
+                    }
+                    let new_title = if body.title.trim() != "" { body.title.trim().clone() } else { existing.title.clone() }
+                    let new_cat = if body.category.trim() != "" { body.category.trim().clone() } else { existing.category.clone() }
+                    let next = state.clone()
+                    let saved = kb_upsert(mut next, KnowledgeItem {
+                        id: existing.id.clone(), project_id: pm_pid.clone(), category: new_cat,
+                        title: new_title, content: body.content.clone()
+                    })
+                    return rr(200, "OK", knowledge_item_json(saved), next, true)
+                }
+                if m == "DELETE" {
+                    let .Some(kidx) = state.knowledge.find_index({ k => k.id == kid && k.project_id == pm_pid }) else {
+                        return rr_err(404, "Not Found", "knowledge_not_found", state)
+                    }
+                    if req.body.trim() != "" {
+                        let guard = std.json.decode<PmKnowledgeDeleteBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+                        let current_rev = sha256_hex_str(state.knowledge[kidx].content)
+                        let expected = if guard.expected_hash != "" { guard.expected_hash.clone() } else { guard.content_revision.clone() }
+                        if expected != "" && expected != current_rev {
+                            return rr_err_code(409, "Conflict", "revision_conflict", "content_revision_mismatch", state)
+                        }
+                    }
+                    let next = state.clone()
+                    if !kb_delete(mut next, kid) { return rr_err(404, "Not Found", "knowledge_not_found", state) }
+                    return rr(200, "OK", "{\"ok\":true,\"deleted\":${std.json.encode(kid)},\"project_id\":${std.json.encode(pm_pid)}}", next, true)
+                }
+            }
+        }
+    }
     if m == "GET" && p.starts_with("/api/project-materials/") && p.len() > 23 {
-        let pm_pid = p[23..p.len()]
+        let pm_pid = url_decode(p[23..p.len()].clone())
         let .Some(pidx) = find_project_index(state.projects, pm_pid) else { return rr_err(404, "Not Found", "project_not_found", state) }
+        let items = kb_list(state, pm_pid)
         let kitems = ""
         let kcnt: u64 = 0
-        for k in state.knowledge {
-            if k.project_id != pm_pid { continue }
+        for k in items {
             if kcnt > 0 { kitems.push(",") }
-            let kname = "${k.id}.md"
-            kitems.push("{\"id\":${std.json.encode(k.id)},\"name\":${std.json.encode(kname)},\"title\":${std.json.encode(k.title)},\"category\":\"knowledge\",\"content\":${std.json.encode(k.content)},\"sha256\":\"\"}")
+            kitems.push(knowledge_item_json(k))
             kcnt += 1
         }
         return rr(200, "OK", "{\"project\":${std.json.encode(state.projects[pidx])},\"items\":[$kitems],\"total\":$kcnt}", state, false)
@@ -980,7 +1182,11 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
         return rr(200, "OK", "{\"ok\":true,\"sync_dir\":${std.json.encode(state.settings.sync_dir)},\"error_dir\":${std.json.encode(state.settings.error_dir)},\"conflicts\":[],\"files\":[],\"exports\":[],\"last_scan\":null}", state, false)
     }
     if m == "POST" && (p == "/api/sync/export" || p == "/api/sync/import" || p == "/api/sync/scan" || p == "/api/system/apply-patch") {
-        return rr_err(501, "Not Implemented", "endpoint_unsupported_in_blood_cli", state)
+        return rr_not_implemented("endpoint_unsupported_in_blood_cli", state)
+    }
+    let pm_export_pid = extract_project_subpath(p, "/postman")
+    if m == "GET" && pm_export_pid != "" {
+        return rr_not_implemented("postman_export_not_implemented", state)
     }
     let inv_pid = extract_project_subpath(p, "/inventory")
     if inv_pid != "" {
@@ -995,12 +1201,13 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
     let kp_pid = extract_project_subpath(p, "/knowledge")
     if m == "GET" && kp_pid != "" {
         let items = kb_list(state, kp_pid)
-        return rr(200, "OK", "{\"items\":${std.json.encode(items)},\"total\":${items.len()}}", state, false)
+        return rr(200, "OK", knowledge_list_json(items), state, false)
     }
     let ks_pid = extract_project_subpath(p, "/knowledge-search")
     if m == "GET" && ks_pid != "" {
-        let items = kb_search(state, ks_pid, query_param(req.query, "q"))
-        return rr(200, "OK", "{\"items\":${std.json.encode(items)},\"total\":${items.len()}}", state, false)
+        let q = url_decode(query_param(req.query, "q"))
+        let items = kb_search(state, url_decode(ks_pid), q)
+        return rr(200, "OK", knowledge_list_json(items), state, false)
     }
     let ctx_pid = extract_project_subpath(p, "/active-context")
     if ctx_pid != "" {
@@ -1056,7 +1263,7 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
         return rr(200, "OK", "{\"ok\":true,\"project_id\":${std.json.encode(gap_pid)},\"gaps\":[$gitems],\"total\":$gcnt}", state, false)
     }
     let et_pid = extract_project_subpath(p, "/execution-tree")
-    if m == "GET" && et_pid != "" { return rr(200, "OK", build_coverage_matrix_json(state, et_pid), state, false) }
+    if m == "GET" && et_pid != "" { return rr(200, "OK", build_execution_tree_json(state, et_pid), state, false) }
     let dg_pid = extract_project_subpath(p, "/design/generate")
     if m == "POST" && dg_pid != "" {
         let sitems = ""

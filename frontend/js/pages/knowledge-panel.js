@@ -322,7 +322,8 @@ export class KnowledgePanel extends Component {
     this.searchTimer = setTimeout(async () => {
       try {
         const result = await api('/projects/' + project + '/knowledge-search?q=' + encodeURIComponent(term), { signal: search.signal });
-        if (!search.signal.aborted) this.setState({ matches: new Set(result.matches.map((item) => item.id)) });
+        const rawItems = Array.isArray(result?.items) ? result.items : (Array.isArray(result?.matches) ? result.matches : []);
+        if (!search.signal.aborted) this.setState({ matches: new Set(rawItems.map((item) => item.id)) });
       } catch (error) {
         if (!search.signal.aborted) this.setState({ searchError: error.message });
       }
@@ -339,7 +340,7 @@ export class KnowledgePanel extends Component {
     }
     const content = String(form.get('content'));
     const isEdit = this.state.editing === 'edit';
-    const previous = isEdit ? this.state.document.content_revision : null;
+    const previous = isEdit ? (this.state.document?.content_revision ?? this.state.item?.sha256 ?? null) : null;
     this.setState({ busy: true, error: '' });
     try {
       const identity = this.props.data.workspace_identity;
@@ -347,7 +348,7 @@ export class KnowledgePanel extends Component {
       const item = isEdit
         ? await api(this.endpoint + '/' + encodeURIComponent(this.state.item.id) + query, {
           method: 'PUT',
-          body: { content, expected_hash: previous },
+          body: { content, content_revision: previous, expected_hash: previous },
         })
         : await api(this.endpoint + query, {
           method: 'POST',
@@ -356,12 +357,20 @@ export class KnowledgePanel extends Component {
       if (this.closed) return;
       this.setState(({ items }) => ({
         items: [...items.filter((entry) => entry.id !== item.id), item], item, editing: '', dirty: false,
-        document: { id: item.id, file: 'knowledge/' + item.name, content, content_revision: item.sha256 },
+        document: { id: item.id, file: 'knowledge/' + item.name, content, content_revision: item.content_revision ?? item.sha256 },
       }));
       this.search(this.state.query);
       toast('知识已保存');
     } catch (error) {
-      if (!this.closed) this.setState({ error: error.message });
+      if (!this.closed) {
+        if (error.conflict || error.status === 409) {
+          const msg = '文档已被修改（版本冲突），请刷新获取最新 content_revision 后重新保存。';
+          this.setState({ error: msg });
+          toast(msg, { bad: true, action: { label: '刷新', run: () => { this.setState({ editing: '', dirty: false, error: '' }); refresh(); } } });
+        } else {
+          this.setState({ error: error.message });
+        }
+      }
     } finally {
       if (!this.closed) this.setState({ busy: false });
     }
@@ -369,7 +378,7 @@ export class KnowledgePanel extends Component {
 
   remove = async (item) => {
     const data = this.props.data;
-    const expectedHash = this.state.document?.content_revision ?? item.sha256;
+    const expectedHash = this.state.document?.content_revision ?? item.content_revision ?? item.sha256;
     const agreed = await confirm({ title: '删除这份知识？', text: item.name, action: '删除', danger: true });
     if (!agreed || this.closed) return;
     this.setState({ busy: true, error: '' });
@@ -377,7 +386,7 @@ export class KnowledgePanel extends Component {
       await deleteSelection(
         this.endpoint + '/' + encodeURIComponent(item.id),
         [data],
-        { body: { expected_hash: expectedHash } },
+        { body: { content_revision: expectedHash, expected_hash: expectedHash } },
       );
       if (this.closed) return;
       const items = this.state.items.filter((entry) => entry.id !== item.id);
@@ -387,7 +396,16 @@ export class KnowledgePanel extends Component {
       await this.read(next);
       toast('已删除');
     } catch (error) {
-      if (!this.closed) toast(error.message, { bad: true });
+      if (!this.closed) {
+        if (error.conflict || error.status === 409) {
+          toast('文档已被修改（版本冲突），请刷新获取最新 content_revision 后重试删除。', {
+            bad: true,
+            action: { label: '刷新', run: () => refresh() },
+          });
+        } else {
+          toast(error.message, { bad: true });
+        }
+      }
     } finally {
       if (!this.closed) this.setState({ busy: false });
     }

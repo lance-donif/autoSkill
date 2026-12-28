@@ -25,29 +25,26 @@ export function setCoverageReportEnabled(enabled) {
 }
 
 function countUnverifiedInRun(run) {
+  if (typeof run?.unverified_count === 'number') return run.unverified_count;
   if (typeof run?.unverified === 'number') return run.unverified;
-  const rows = Array.isArray(run?.results) ? run.results.filter((r) => !r.prerequisite) : [];
-  let count = 0;
-  for (const row of rows) {
-    const checks = Array.isArray(row.detail?.assertions) ? row.detail.assertions : [];
-    const judged = checks.filter((c) => c && typeof c.passed === 'boolean');
-    const isRawPass = String(row.status || '').toLowerCase() === 'pass';
-    const unverified = row.state?.checks?.business === 'unverified'
-      || row.detail?.business_status === 'Unverified'
-      || (isRawPass && (judged.length === 0 || judged.some((c) => c.passed !== true)));
-    if (unverified && row.state?.outcome !== 'fail') count += 1;
-  }
-  return count;
+  return 0;
 }
 
 export function reportVerdict(run) {
-  const outcome = run.state?.outcome;
   if (run.status === 'Queued') return statePill('queued');
   if (run.status === 'Running') return statePill('running');
+  const verdict = String(run.verdict || '').toLowerCase();
+  const evidenceStatus = String(run.evidence_status || '').toLowerCase();
+  if (verdict === 'fail' || verdict === 'failed') return statePill('fail', '', '不通过');
+  if (verdict === 'blocked') return statePill('blocked', '', '受阻');
+  if (verdict === 'stale_evidence' || evidenceStatus === 'stale_evidence') return statePill('unverified', '', '证据过期');
+  if (verdict === 'unverified' || evidenceStatus === 'unverified') return statePill('unverified', '', '未验证');
+  if (verdict === 'pass' || verdict === 'passed') return statePill('pass');
+  if (verdict === 'not_run') return statePill('not_run');
+  const outcome = run.state?.outcome;
   if (outcome === 'fail' || run.status === 'Fail' || (run.failed || 0) > 0) return statePill('fail', '', '不通过');
   if (outcome === 'blocked' || run.status === 'Blocked' || (run.blocked || 0) > 0) return statePill('blocked', '', '受阻');
-  const unverified = countUnverifiedInRun(run);
-  if (unverified > 0) return statePill('not_run', '', '未验证');
+  if (countUnverifiedInRun(run) > 0) return statePill('unverified', '', '未验证');
   if ((outcome === 'pass' || (!outcome && run.status === 'Pass')) && run.total > 0 && run.passed === run.total && !run.not_run) {
     return statePill('pass');
   }
@@ -56,13 +53,12 @@ export function reportVerdict(run) {
 
 export function reportStats(run, duration) {
   const unverified = countUnverifiedInRun(run);
-  const rawPassed = run.passed || 0;
-  const passed = Math.max(0, rawPassed - unverified);
-  const failed = run.failed || 0;
-  const blocked = run.blocked || 0;
-  const notRun = run.not_run || 0;
+  const passed = run.passed ?? 0;
+  const failed = run.failed ?? 0;
+  const blocked = run.blocked ?? 0;
+  const notRun = run.not_run ?? 0;
   const total = run.total ?? 0;
-  const executed = run.executed ?? (rawPassed + failed + blocked);
+  const executed = run.executed ?? (passed + failed + blocked + unverified);
   const stat = (label, value, tone = '') => h('div', { class: tone ? `stat ${tone}` : 'stat' },
     h('span', { class: 'stat-value' }, String(value)), h('span', { class: 'stat-label' }, label));
   return h('div', { class: 'stats' },
@@ -111,7 +107,6 @@ export async function exportCoverageMatrix(projectId) {
 
 export function coverageReportControls(projectId, { includeCoverage = includeCoverageSummary, onToggle } = {}) {
   if (!projectId) return null;
-  const encoded = encodeURIComponent(projectId);
   const toggleBtn = h('button', {
     class: 'btn sm',
     type: 'button',
@@ -124,15 +119,18 @@ export function coverageReportControls(projectId, { includeCoverage = includeCov
       onToggle?.(next);
     },
   }, includeCoverage ? '已含覆盖摘要' : '不含覆盖摘要');
-  const excelLink = h('a', { class: 'btn', download: '', href: `/api/projects/${encoded}/report` },
-    icon('table'), '导出 14 列 Excel');
+  const excelBtn = h('button', {
+    class: 'btn',
+    type: 'button',
+    onClick: () => attempt(() => downloadCases(projectId), excelBtn),
+  }, icon('table'), '导出 14 列 Excel');
   const exportBtn = h('button', {
     class: 'btn',
     type: 'button',
     onClick: () => attempt(() => exportCoverageMatrix(projectId), exportBtn),
   }, icon('folder'), '导出覆盖矩阵');
   const viewLink = h('a', { class: 'btn ghost', href: href('coverage', { project: projectId }) }, icon('spark'), '查看覆盖矩阵');
-  return h('div', { class: 'row wrap', style: 'gap:8px;align-items:center' }, toggleBtn, excelLink, exportBtn, viewLink);
+  return h('div', { class: 'row wrap', style: 'gap:8px;align-items:center' }, toggleBtn, excelBtn, exportBtn, viewLink);
 }
 
 export function reportControls(download, { errorPackUrl = '', projectId = '', includeCoverage = includeCoverageSummary, onToggleCoverage } = {}) {

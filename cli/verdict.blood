@@ -1,0 +1,341 @@
+namespace autoskill_bin
+
+// ============================================================================
+// verdict.blood — Unified version-aware verdict & evidence consistency core (A1)
+//
+// Pure functions for serve.blood and report exports.
+// Never mutates persisted state; safe to evaluate deterministically.
+// ============================================================================
+
+@derive(std.Json)
+priv struct VerdictCaseSnapshot {
+    case_id: str
+    project_id: str
+    kind: str = "ui"
+    case_version: str = ""
+    recording_version: str = ""
+    api_version: str = ""
+}
+
+@derive(std.Json)
+priv struct VerdictRunEvidence {
+    run_id: str
+    project_id: str
+    case_id: str
+    status: str
+    reason: str = ""
+    kind: str = "ui"
+    recording_id: str = ""
+    case_version: str = ""
+    recording_version: str = ""
+    api_version: str = ""
+}
+
+@derive(std.Json)
+priv struct VerdictRecordingMeta {
+    recording_id: str
+    project_id: str
+    case_id: str
+    recording_version: str = ""
+    status: str = ""
+}
+
+@derive(std.Json)
+priv struct VerdictResult {
+    case_id: str
+    project_id: str
+    kind: str = "ui"
+    case_version: str = ""
+    recording_version: str = ""
+    api_version: str = ""
+    // "passed" | "failed" | "blocked" | "unrun" | "unverified"
+    current_version_verdict: str = "unrun"
+    // "verified" | "stale_evidence" | "missing_recording" | "unattributed"
+    evidence_status: str = "missing_recording"
+    matched_run_id: str = ""
+    matched_recording_id: str = ""
+    historical_passed_count: u64 = 0
+    historical_failed_count: u64 = 0
+    historical_blocked_count: u64 = 0
+    stale_run_count: u64 = 0
+    unattributed_run_count: u64 = 0
+    reason: str = ""
+}
+
+@derive(std.Json)
+priv struct CoverageVerdictSummary {
+    project_id: str
+    total_cases: u64 = 0
+    passed: u64 = 0
+    failed: u64 = 0
+    blocked: u64 = 0
+    unrun: u64 = 0
+    unverified: u64 = 0
+    verified_evidence: u64 = 0
+    stale_evidence: u64 = 0
+    missing_recording: u64 = 0
+    unattributed: u64 = 0
+    historical_passed_runs: u64 = 0
+    historical_failed_runs: u64 = 0
+    historical_blocked_runs: u64 = 0
+    results: Vec<VerdictResult> = []
+}
+
+priv fn verdict_is_counted_status(norm: str) -> bool {
+    norm == "passed" || norm == "failed" || norm == "blocked"
+}
+
+priv fn verdict_find_recording(
+    recordings: Vec<VerdictRecordingMeta>,
+    project_id: str,
+    case_id: str,
+    recording_id: str
+) -> Option<VerdictRecordingMeta> {
+    let target = recording_id.trim()
+    if target == "" { return .None }
+    for rec in recordings {
+        if rec.project_id == project_id && rec.case_id == case_id && rec.recording_id.trim() == target {
+            return .Some(rec.clone())
+        }
+    }
+    .None
+}
+
+// Classify one run against the current case snapshot.
+// Returns:
+//   "matched"           - matches current version & has valid evidence
+//   "stale"             - attributed to an older case/recording/api version
+//   "missing_recording" - claims current version (or passed/failed) with empty/missing recording_id
+//   "unattributed"      - missing required version fields or cross-case recording mismatch
+//   "ignored"           - non-terminal run (queued/running/cancelled)
+priv fn verdict_classify_run(
+    c: VerdictCaseSnapshot,
+    r: VerdictRunEvidence,
+    recordings: Vec<VerdictRecordingMeta>,
+    norm_status: str
+) -> str {
+    if !verdict_is_counted_status(norm_status) { return "ignored" }
+
+    let case_ver = c.case_version.trim()
+    let rec_ver = c.recording_version.trim()
+    let api_ver = c.api_version.trim()
+    let run_case_ver = r.case_version.trim()
+    let run_rec_ver = r.recording_version.trim()
+    let run_api_ver = r.api_version.trim()
+    let run_rec_id = r.recording_id.trim()
+    let is_api = c.kind == "api"
+
+    // Cannot attribute any run when case itself lacks a finalized version.
+    if case_ver == "" { return "unattributed" }
+
+    // Empty case_version on a run cannot be attributed to a concrete version.
+    if run_case_ver == "" { return "unattributed" }
+
+    // Case version mismatch -> stale historical evidence.
+    if run_case_ver != case_ver { return "stale" }
+
+    // Independent API definition version check for API cases.
+    if is_api && api_ver != "" {
+        if run_api_ver == "" { return "unattributed" }
+        if run_api_ver != api_ver { return "stale" }
+    }
+
+    // Passed / failed runs MUST carry a non-empty recording_id.
+    // Blocked runs are allowed to match the current version without a recording.
+    if norm_status != "blocked" {
+        if run_rec_id == "" { return "missing_recording" }
+        if recordings.len() > 0 {
+            let .Some(rec) = verdict_find_recording(recordings, c.project_id, c.case_id, run_rec_id) else {
+                return "missing_recording"
+            }
+            if rec_ver != "" {
+                let effective_rec_ver = if run_rec_ver != "" { run_rec_ver } else { rec.recording_version.trim() }
+                if effective_rec_ver == "" { return "unattributed" }
+                if effective_rec_ver != rec_ver { return "stale" }
+            }
+        } else if rec_ver != "" {
+            if run_rec_ver == "" { return "unattributed" }
+            if run_rec_ver != rec_ver { return "stale" }
+        }
+    } else if rec_ver != "" && run_rec_ver != "" && run_rec_ver != rec_ver {
+        return "stale"
+    }
+
+    "matched"
+}
+
+priv fn verdict_evaluate_case(
+    c: VerdictCaseSnapshot,
+    runs: Vec<VerdictRunEvidence>,
+    recordings: Vec<VerdictRecordingMeta>
+) -> VerdictResult {
+    let hist_passed: u64 = 0
+    let hist_failed: u64 = 0
+    let hist_blocked: u64 = 0
+    let stale_n: u64 = 0
+    let unattr_n: u64 = 0
+
+    let has_matched = false
+    let matched_status = ""
+    let matched_run_id = ""
+    let matched_rec_id = ""
+    let matched_reason = ""
+
+    let saw_current_missing_rec = false
+    let saw_unattributed_reason = ""
+    let missing_rec_reason = ""
+    let stale_reason = ""
+
+    // Scan newest-to-oldest so the first matched run is the latest valid verdict.
+    let i = runs.len()
+    while i > 0 {
+        i -= 1
+        let r = runs[i]
+        if r.project_id != c.project_id || r.case_id != c.case_id { continue }
+
+        let norm = normalize_run_status(r.status)
+        if norm == "passed" { hist_passed += 1 }
+        else if norm == "failed" { hist_failed += 1 }
+        else if norm == "blocked" { hist_blocked += 1 }
+
+        let cls = verdict_classify_run(c, r, recordings, norm)
+        if cls == "ignored" { continue }
+
+        if cls == "matched" {
+            if !has_matched {
+                has_matched = true
+                matched_status = norm.clone()
+                matched_run_id = r.run_id.clone()
+                matched_rec_id = r.recording_id.trim().clone()
+                matched_reason = r.reason.clone()
+            }
+        } else if cls == "stale" {
+            stale_n += 1
+            if stale_reason == "" { stale_reason = "stale_version_evidence" }
+        } else if cls == "missing_recording" {
+            unattr_n += 1
+            saw_current_missing_rec = true
+            if missing_rec_reason == "" { missing_rec_reason = "missing_recording_id" }
+        } else {
+            unattr_n += 1
+            if saw_unattributed_reason == "" { saw_unattributed_reason = "unattributed_run_version" }
+        }
+    }
+
+    let final_verdict = "unrun"
+    let final_evidence = "missing_recording"
+    let final_run_id = ""
+    let final_rec_id = ""
+    let final_reason = ""
+
+    if has_matched {
+        final_verdict = matched_status
+        final_run_id = matched_run_id
+        final_rec_id = matched_rec_id
+        final_reason = matched_reason
+        if final_verdict == "blocked" && final_rec_id == "" {
+            final_evidence = "missing_recording"
+        } else {
+            final_evidence = "verified"
+        }
+    } else if saw_current_missing_rec {
+        final_verdict = "unverified"
+        final_evidence = "missing_recording"
+        final_reason = missing_rec_reason
+    } else if stale_n > 0 {
+        final_verdict = "unrun"
+        final_evidence = "stale_evidence"
+        final_reason = stale_reason
+    } else if unattr_n > 0 {
+        final_verdict = "unverified"
+        final_evidence = "unattributed"
+        final_reason = saw_unattributed_reason
+    }
+
+    VerdictResult {
+        case_id: c.case_id.clone(),
+        project_id: c.project_id.clone(),
+        kind: c.kind.clone(),
+        case_version: c.case_version.trim().clone(),
+        recording_version: c.recording_version.trim().clone(),
+        api_version: c.api_version.trim().clone(),
+        current_version_verdict: final_verdict,
+        evidence_status: final_evidence,
+        matched_run_id: final_run_id,
+        matched_recording_id: final_rec_id,
+        historical_passed_count: hist_passed,
+        historical_failed_count: hist_failed,
+        historical_blocked_count: hist_blocked,
+        stale_run_count: stale_n,
+        unattributed_run_count: unattr_n,
+        reason: final_reason
+    }
+}
+
+priv fn verdict_summarize_cases(
+    project_id: str,
+    cases: Vec<VerdictCaseSnapshot>,
+    runs: Vec<VerdictRunEvidence>,
+    recordings: Vec<VerdictRecordingMeta>
+) -> CoverageVerdictSummary {
+    let summary = CoverageVerdictSummary { project_id: project_id.clone() }
+    for c in cases {
+        if c.project_id != project_id { continue }
+        let res = verdict_evaluate_case(c, runs, recordings)
+        summary.total_cases += 1
+
+        if res.current_version_verdict == "passed" { summary.passed += 1 }
+        else if res.current_version_verdict == "failed" { summary.failed += 1 }
+        else if res.current_version_verdict == "blocked" { summary.blocked += 1 }
+        else if res.current_version_verdict == "unverified" { summary.unverified += 1 }
+        else { summary.unrun += 1 }
+
+        if res.evidence_status == "verified" { summary.verified_evidence += 1 }
+        else if res.evidence_status == "stale_evidence" { summary.stale_evidence += 1 }
+        else if res.evidence_status == "missing_recording" { summary.missing_recording += 1 }
+        else { summary.unattributed += 1 }
+
+        summary.historical_passed_runs += res.historical_passed_count
+        summary.historical_failed_runs += res.historical_failed_count
+        summary.historical_blocked_runs += res.historical_blocked_count
+        summary.results.push(res)
+    }
+    summary
+}
+
+// Adapter helpers for converting existing store records when version tags are supplied.
+priv fn verdict_case_from_store(
+    c: CaseItem,
+    case_version: str,
+    recording_version: str,
+    api_version: str
+) -> VerdictCaseSnapshot {
+    VerdictCaseSnapshot {
+        case_id: c.id.clone(),
+        project_id: c.project_id.clone(),
+        kind: c.kind.clone(),
+        case_version: case_version.clone(),
+        recording_version: recording_version.clone(),
+        api_version: api_version.clone()
+    }
+}
+
+priv fn verdict_run_from_store(
+    r: RunItem,
+    case_version: str,
+    recording_version: str,
+    api_version: str
+) -> VerdictRunEvidence {
+    VerdictRunEvidence {
+        run_id: r.id.clone(),
+        project_id: r.project_id.clone(),
+        case_id: r.case_id.clone(),
+        status: r.status.clone(),
+        reason: r.reason.clone(),
+        kind: r.kind.clone(),
+        recording_id: r.recording_id.clone(),
+        case_version: case_version.clone(),
+        recording_version: recording_version.clone(),
+        api_version: api_version.clone()
+    }
+}

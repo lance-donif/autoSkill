@@ -1,6 +1,7 @@
 // Thin pure-JavaScript DeepSeek Harness (DSH 0.2–0.4) plugin host adapter for autoSkill Blood.
 // Blood (autoskill-blood) remains the single business backend; zero TypeScript is required.
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { dirname, join, resolve } from 'node:path';
@@ -10,13 +11,31 @@ const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url));
 const PACKAGE_ROOT = resolve(PLUGIN_DIR, '..');
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 8787;
+const DEFAULT_STARTUP_TIMEOUT_MS = 60_000;
 const NO_STORE_HEADERS = { 'Cache-Control': 'no-store' };
+const ENV_ALLOWLIST = [
+  'PATH', 'Path', 'PATHEXT',
+  'HOME', 'USER', 'LOGNAME', 'USERPROFILE', 'HOMEPATH', 'HOMEDRIVE',
+  'APPDATA', 'LOCALAPPDATA',
+  'TEMP', 'TMP', 'TMPDIR',
+  'SystemRoot', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'ComSpec',
+  'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'SHELL',
+  'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_RUNTIME_DIR',
+  'DISPLAY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS',
+  'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy',
+  'BLOOD_HOME',
+  'AUTOSKILL_ROOT', 'AUTOSKILL_UI_DIR', 'AUTOSKILL_DATA_DIR',
+  'AUTOSKILL_NODE_BIN', 'AUTOSKILL_BROWSER_PATH', 'AUTOSKILL_MARROW_BIN',
+  'AUTOSKILL_BLOOD_BIN', 'AUTOSKILL_HOST_TOKEN',
+  'AUTOSKILL_BROWSER_HEADLESS', 'AUTOSKILL_LOG_LEVEL',
+];
 
 export const name = 'dsh-plugin-autoskill';
 
 function validateConfig(input) {
   const raw = {};
-  for (const key of ['host', 'port', 'workspace', 'autoStart']) {
+  for (const key of ['host', 'port', 'workspace', 'autoStart', 'startupTimeoutMs']) {
     const value = input?.[key];
     raw[key] = typeof value?.get === 'function' ? value.get() : value;
   }
@@ -29,6 +48,13 @@ function validateConfig(input) {
   const out = { host: DEFAULT_HOST, port: rawPort };
   if (typeof raw.workspace === 'string' && raw.workspace.trim()) out.workspace = resolve(raw.workspace.trim());
   if (raw.autoStart === false) out.autoStart = false;
+  if (raw.startupTimeoutMs !== undefined && raw.startupTimeoutMs !== null) {
+    const timeoutMs = Number(raw.startupTimeoutMs);
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1) {
+      throw new Error(`autoSkill 配置无效：startupTimeoutMs 须为正整数（收到 ${String(raw.startupTimeoutMs)}）`);
+    }
+    out.startupTimeoutMs = timeoutMs;
+  }
   return out;
 }
 
@@ -78,8 +104,18 @@ function resolveBloodBinary() {
   return null;
 }
 
-function buildRuntimeEnv(workspace) {
-  const env = { ...process.env };
+export function buildRuntimeEnv(workspace, hostToken) {
+  const env = {};
+  for (const key of ENV_ALLOWLIST) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  const configuredToken =
+    typeof hostToken === 'string' && hostToken.trim()
+      ? hostToken.trim()
+      : typeof env.AUTOSKILL_HOST_TOKEN === 'string' && env.AUTOSKILL_HOST_TOKEN.trim()
+        ? env.AUTOSKILL_HOST_TOKEN.trim()
+        : '';
+  env.AUTOSKILL_HOST_TOKEN = configuredToken || randomBytes(32).toString('hex');
   env.AUTOSKILL_ROOT = env.AUTOSKILL_ROOT || PACKAGE_ROOT;
   const uiDir = join(PACKAGE_ROOT, 'frontend');
   if (!env.AUTOSKILL_UI_DIR && existsSync(uiDir)) env.AUTOSKILL_UI_DIR = uiDir;
@@ -118,7 +154,9 @@ function buildRuntimeEnv(workspace) {
   return env;
 }
 
-function probeServer(cfg, timeoutMs = 5000) {
+export function probeServer(cfg, timeoutMs = 5000) {
+  const hasWorkspace = typeof cfg.workspace === 'string' && cfg.workspace.trim().length > 0;
+  const expectedRoot = hasWorkspace ? resolve(cfg.workspace) : null;
   return new Promise((done) => {
     const req = httpRequest(
       { host: cfg.host, port: cfg.port, path: '/api/data/status', method: 'GET', agent: false },
@@ -134,8 +172,8 @@ function probeServer(cfg, timeoutMs = 5000) {
           try {
             const data = JSON.parse(body);
             const valid = res.statusCode === 200 && data.ok === true && data.store === 'bsqlite'
-              && typeof data.root === 'string' && data.root && data.data_id
-              && (!cfg.workspace || resolve(data.root) === cfg.workspace);
+              && typeof data.root === 'string' && data.root.trim().length > 0 && Boolean(data.data_id)
+              && expectedRoot !== null && resolve(data.root) === expectedRoot;
             done(valid ? 'ready' : 'occupied');
           } catch { done('occupied'); }
         });
@@ -184,28 +222,59 @@ function sendJson(res, statusCode, payload) {
   res?.end?.(JSON.stringify(payload));
 }
 
-function stopChild(child) {
+export function stopChild(child, timeoutMs = 2000) {
   if (!child || child.exitCode !== null || child.killed) return;
-  try {
-    child.kill('SIGTERM');
-  } catch {
-    return;
-  }
-  const timer = setTimeout(() => {
-    if (child.exitCode === null) {
+  const hasPid = Number.isInteger(child.pid) && child.pid > 0;
+  const isPosix = process.platform !== 'win32';
+  const sendSignal = (signal) => {
+    if (isPosix && hasPid) {
       try {
-        child.kill('SIGKILL');
+        process.kill(-child.pid, signal);
+        return true;
       } catch {
-        // already exited
+        // Fall through to direct child.kill if group signal fails.
       }
     }
-  }, 2000);
+    try {
+      child.kill(signal);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (!sendSignal('SIGTERM')) return;
+  const timer = setTimeout(() => {
+    if (child.exitCode !== null) return;
+    if (!isPosix && hasPid) {
+      try {
+        const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+          stdio: 'ignore',
+          windowsHide: true,
+        });
+        killer.on('error', () => {
+          try { child.kill('SIGKILL'); } catch { /* already exited */ }
+        });
+        return;
+      } catch {
+        // Fall through to direct SIGKILL.
+      }
+    }
+    sendSignal('SIGKILL');
+  }, timeoutMs);
   timer.unref?.();
 }
 
 export function apply(ctx, rawConfig) {
   const cfg = validateConfig(rawConfig);
   const dashboardOrigin = `http://${cfg.host}:${cfg.port}`;
+  const hostToken =
+    typeof process.env.AUTOSKILL_HOST_TOKEN === 'string' && process.env.AUTOSKILL_HOST_TOKEN.trim()
+      ? process.env.AUTOSKILL_HOST_TOKEN.trim()
+      : randomBytes(32).toString('hex');
+  const childProbeCfg = cfg.workspace
+    ? cfg
+    : { ...cfg, workspace: process.env.AUTOSKILL_DATA_DIR ? resolve(process.env.AUTOSKILL_DATA_DIR) : PACKAGE_ROOT };
+  const startupTimeoutMs = cfg.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
   let disposed = false;
   let routeRegistered = false;
   let managedChild = null;
@@ -214,7 +283,9 @@ export function apply(ctx, rawConfig) {
   const trackEffect = (fn, label) => ctx.effect(fn, label);
   const status = async () => {
     // A manually started service or a slow first compilation can become ready later.
-    if (!disposed && serverState !== 'starting') serverState = await probeServer(cfg, 1000);
+    if (!disposed && serverState !== 'starting') {
+      serverState = await probeServer(managedChild ? childProbeCfg : cfg, 1000);
+    }
     return { dashboard_origin: dashboardOrigin, status: serverState };
   };
   const registerHostRoute = (host) => {
@@ -278,8 +349,9 @@ export function apply(ctx, rawConfig) {
       }
       const child = spawn(launcher.command, args, {
         cwd: PACKAGE_ROOT,
-        env: buildRuntimeEnv(cfg.workspace),
+        env: buildRuntimeEnv(cfg.workspace, hostToken),
         stdio: 'ignore',
+        detached: process.platform !== 'win32',
         windowsHide: true,
       });
       managedChild = child;
@@ -296,15 +368,25 @@ export function apply(ctx, rawConfig) {
         }
         ctx?.logger?.warn?.(`dsh-plugin-autoskill: failed to start autoskill-blood: ${err.message}`);
       });
+      const deadline = Date.now() + startupTimeoutMs;
       for (let i = 0; active && !disposed && managedChild === child; i += 1) {
-        const result = await probeServer(cfg, 300);
+        const result = await probeServer(childProbeCfg, 300);
         if (!active || disposed || managedChild !== child) return;
         if (result === 'ready') {
           serverState = 'ready';
           ctx?.logger?.info?.(`dsh-plugin-autoskill: Blood dashboard ready at ${dashboardOrigin}`);
           return;
         }
-        await new Promise((r) => setTimeout(r, i < 40 ? 250 : 1000));
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+          serverState = 'failed';
+          ctx?.logger?.warn?.(`dsh-plugin-autoskill: startup probe timed out after ${startupTimeoutMs}ms at ${dashboardOrigin}`);
+          const staleChild = managedChild;
+          managedChild = null;
+          stopChild(staleChild);
+          return;
+        }
+        await new Promise((r) => setTimeout(r, Math.min(i < 40 ? 250 : 1000, remainingMs)));
       }
     })().catch(err => {
       if (!disposed) serverState = 'failed';

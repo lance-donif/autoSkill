@@ -1,0 +1,429 @@
+namespace autoskill_bin
+
+// ============================================================================
+// rules_design.blood — Structured rule input model & deterministic validator (C1)
+//
+// Supports manual, file-imported, and AI-proposed rule specs without requiring
+// an LLM at import time. Enforces explicit expectation provenance, blocks
+// reverse-inferred expectations ("observed_response"), protects confirmed
+// business expectations from unconfirmed AI proposals, validates input domains
+// (min/max bounds, non-empty enums, unique factor names), and rejects embedded
+// plaintext credentials in favor of ${ENV:VAR_NAME} placeholders.
+// ============================================================================
+
+@derive(std.Json)
+priv struct RuleInputDomain {
+    name: str
+    data_type: str = "string"          // "int" | "number" | "string" | "bool" | "enum" | "secret"
+    has_min: bool = false
+    min_value: i64 = 0
+    has_max: bool = false
+    max_value: i64 = 0
+    enum_values: Vec<str> = []
+    constraints: Vec<str> = []
+    sample_values: Vec<str> = []
+    required: bool = true
+}
+
+@derive(std.Json)
+priv struct RuleExpected {
+    id: str = ""
+    description: str
+    expected_source: str = ""          // "requirement" | "spec" | "api_contract" | "business_rule" | "confirmed_kb" | "manual" (forbidden: "observed_response")
+    condition: str = ""
+    confirmed: bool = false
+    origin: str = "manual"             // "manual" | "file_import" | "ai_proposed"
+    replaces_expected_id: str = ""
+}
+
+@derive(std.Json)
+priv struct RuleSpec {
+    requirement_id: str = ""
+    title: str
+    page_or_endpoint: str = ""
+    knowledge_source: str = ""
+    preconditions: Vec<str> = []
+    input_domains: Vec<RuleInputDomain> = []
+    expected_outcomes: Vec<RuleExpected> = []
+    side_effects: Vec<str> = []
+    origin: str = "manual"             // "manual" | "file_import" | "ai_proposed"
+    confirmed: bool = false
+}
+
+@derive(std.Json)
+priv struct RuleValidationIssue {
+    code: str
+    severity: str = "error"            // "error" | "warning"
+    field: str = ""
+    message: str
+}
+
+priv fn rule_spec_is_valid_origin(origin: str) -> bool {
+    let o = std.text.ascii_lower_str(origin.trim())
+    o == "manual" || o == "file_import" || o == "ai_proposed"
+}
+
+priv fn rule_spec_is_env_placeholder(raw: str) -> bool {
+    let s = raw.trim()
+    if !s.starts_with(r"${ENV:") || !s.ends_with("}") {
+        return false
+    }
+    if s.len() <= 7 {
+        return false
+    }
+    let var_name = s[6..(s.len() - 1)]
+    is_valid_var_name(var_name)
+}
+
+priv fn rule_spec_is_credential_name(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name.trim())
+    low.contains("password")
+        || low.contains("passwd")
+        || low == "pwd"
+        || low.ends_with("_pwd")
+        || low.contains("secret")
+        || low.contains("token")
+        || low.contains("api_key")
+        || low.contains("apikey")
+        || low.contains("private_key")
+}
+
+priv fn rule_spec_has_inline_credential_kv(raw: str, key: str) -> bool {
+    let low = std.text.ascii_lower_str(raw)
+    let pos = low.find(key) ?? return false
+    let rest = raw[(pos + key.len())..raw.len()].trim()
+    if rest == "" { return false }
+    let val = if rest.starts_with("=") || rest.starts_with(":") {
+        rest[1..rest.len()].trim()
+    } else {
+        rest
+    }
+    if val == "" { return false }
+    let first_tok = if val.starts_with("\"") || val.starts_with("'") {
+        let q = val[0..1]
+        let inner = val[1..val.len()]
+        let end_q = inner.find(q) ?? inner.len()
+        inner[0..end_q].clone()
+    } else {
+        let sp = val.find(" ") ?? val.len()
+        let sc = val.find(";") ?? val.len()
+        let cm = val.find(",") ?? val.len()
+        let end = if sp < sc { sp } else { sc }
+        let end = if cm < end { cm } else { end }
+        val[0..end].clone()
+    }
+    if first_tok == "" { return false }
+    !rule_spec_is_env_placeholder(first_tok)
+}
+
+priv fn rule_spec_contains_plaintext_secret_literal(raw: str) -> bool {
+    let s = raw.trim()
+    if s == "" { return false }
+    if rule_spec_is_env_placeholder(s) { return false }
+    let low = std.text.ascii_lower_str(s)
+    if low.starts_with("bearer ") {
+        let tok = s[7..s.len()].trim()
+        if tok != "" && !rule_spec_is_env_placeholder(tok) { return true }
+    }
+    if rule_spec_has_inline_credential_kv(s, "password=") { return true }
+    if rule_spec_has_inline_credential_kv(s, "password:") { return true }
+    if rule_spec_has_inline_credential_kv(s, "secret=") { return true }
+    if rule_spec_has_inline_credential_kv(s, "secret:") { return true }
+    if rule_spec_has_inline_credential_kv(s, "token=") { return true }
+    if rule_spec_has_inline_credential_kv(s, "token:") { return true }
+    false
+}
+
+priv fn rule_spec_push_issue(
+    mut issues: Vec<RuleValidationIssue>,
+    code: str,
+    severity: str,
+    field: str,
+    message: str
+) {
+    issues.push(RuleValidationIssue {
+        code: code.clone(),
+        severity: severity.clone(),
+        field: field.clone(),
+        message: message.clone()
+    })
+}
+
+priv fn rule_spec_contains_name(names: Vec<str>, target: str) -> bool {
+    for n in names {
+        if n == target { return true }
+    }
+    false
+}
+
+priv fn rule_spec_validate_domain(
+    d: RuleInputDomain,
+    index: u64,
+    mut seen_names: Vec<str>,
+    mut issues: Vec<RuleValidationIssue>
+) {
+    let field_prefix = "input_domains[$index]"
+    let trimmed_name = d.name.trim()
+    let norm_name = std.text.ascii_lower_str(trimmed_name)
+
+    if trimmed_name == "" {
+        rule_spec_push_issue(
+            mut issues,
+            "empty_factor_name",
+            "error",
+            "$field_prefix.name",
+            "Input domain factor name must not be empty"
+        )
+    } else if rule_spec_contains_name(seen_names, norm_name) {
+        rule_spec_push_issue(
+            mut issues,
+            "duplicate_factor_name",
+            "error",
+            "$field_prefix.name",
+            "Duplicate input domain factor name: $trimmed_name"
+        )
+    } else {
+        seen_names.push(norm_name)
+    }
+
+    let dtype = std.text.ascii_lower_str(d.data_type.trim())
+    if d.has_min && d.has_max && d.min_value > d.max_value {
+        rule_spec_push_issue(
+            mut issues,
+            "invalid_numeric_range",
+            "error",
+            "$field_prefix",
+            "Numeric range inverted for $trimmed_name: min ($(d.min_value)) > max ($(d.max_value))"
+        )
+    }
+
+    if dtype == "enum" && d.enum_values.len() == 0 {
+        rule_spec_push_issue(
+            mut issues,
+            "empty_enum_values",
+            "error",
+            "$field_prefix.enum_values",
+            "Enum input domain $trimmed_name must declare at least one value"
+        )
+    }
+
+    let is_cred = dtype == "secret" || rule_spec_is_credential_name(trimmed_name)
+
+    let ei: u64 = 0
+    for ev in d.enum_values {
+        let ev_t = ev.trim()
+        if ev_t == "" {
+            rule_spec_push_issue(
+                mut issues,
+                "empty_enum_value",
+                "error",
+                "$field_prefix.enum_values[$ei]",
+                "Enum value for $trimmed_name must not be blank"
+            )
+        } else if (is_cred && !rule_spec_is_env_placeholder(ev_t))
+            || rule_spec_contains_plaintext_secret_literal(ev_t) {
+            rule_spec_push_issue(
+                mut issues,
+                "plaintext_credential",
+                "error",
+                "$field_prefix.enum_values[$ei]",
+                "Plaintext credential detected in $trimmed_name; use $${ENV:VAR_NAME} placeholder"
+            )
+        }
+        ei += 1
+    }
+
+    let si: u64 = 0
+    for sv in d.sample_values {
+        let sv_t = sv.trim()
+        if sv_t != "" {
+            if (is_cred && !rule_spec_is_env_placeholder(sv_t))
+                || rule_spec_contains_plaintext_secret_literal(sv_t) {
+                rule_spec_push_issue(
+                    mut issues,
+                    "plaintext_credential",
+                    "error",
+                    "$field_prefix.sample_values[$si]",
+                    "Plaintext credential detected in $trimmed_name; use $${ENV:VAR_NAME} placeholder"
+                )
+            }
+        }
+        si += 1
+    }
+
+    let ci: u64 = 0
+    for c in d.constraints {
+        if rule_spec_contains_plaintext_secret_literal(c) {
+            rule_spec_push_issue(
+                mut issues,
+                "plaintext_credential",
+                "error",
+                "$field_prefix.constraints[$ci]",
+                "Plaintext credential detected in constraint for $trimmed_name; use $${ENV:VAR_NAME} placeholder"
+            )
+        }
+        ci += 1
+    }
+}
+
+priv fn rule_spec_validate(spec: RuleSpec) -> Vec<RuleValidationIssue> {
+    let issues: Vec<RuleValidationIssue> = []
+    let rule_origin = std.text.ascii_lower_str(spec.origin.trim())
+
+    if spec.requirement_id.trim() == "" {
+        rule_spec_push_issue(
+            mut issues,
+            "missing_requirement_id",
+            "error",
+            "requirement_id",
+            "requirement_id must not be empty"
+        )
+    }
+
+    if spec.title.trim() == "" {
+        rule_spec_push_issue(
+            mut issues,
+            "missing_title",
+            "error",
+            "title",
+            "title must not be empty"
+        )
+    }
+
+    if !rule_spec_is_valid_origin(rule_origin) {
+        rule_spec_push_issue(
+            mut issues,
+            "invalid_origin",
+            "error",
+            "origin",
+            "origin must be one of manual, file_import, or ai_proposed"
+        )
+    }
+
+    if spec.expected_outcomes.len() == 0 {
+        rule_spec_push_issue(
+            mut issues,
+            "empty_expected_outcomes",
+            "error",
+            "expected_outcomes",
+            "Rule must declare at least one expected outcome with an explicit source"
+        )
+    }
+
+    let xi: u64 = 0
+    for exp in spec.expected_outcomes {
+        let ep = "expected_outcomes[$xi]"
+        if exp.description.trim() == "" {
+            rule_spec_push_issue(
+                mut issues,
+                "empty_expected_description",
+                "error",
+                "$ep.description",
+                "Expected outcome description must not be empty"
+            )
+        }
+
+        let src = std.text.ascii_lower_str(exp.expected_source.trim())
+        if src == "" {
+            rule_spec_push_issue(
+                mut issues,
+                "missing_expected_source",
+                "error",
+                "$ep.expected_source",
+                "Expected outcome must explicitly declare expected_source"
+            )
+        } else if src == "observed_response" {
+            rule_spec_push_issue(
+                mut issues,
+                "forbidden_observed_response_source",
+                "error",
+                "$ep.expected_source",
+                "Deriving expected outcomes from observed_response is strictly forbidden"
+            )
+        }
+
+        let exp_origin = std.text.ascii_lower_str(exp.origin.trim())
+        if exp_origin != "" && !rule_spec_is_valid_origin(exp_origin) {
+            rule_spec_push_issue(
+                mut issues,
+                "invalid_expected_origin",
+                "error",
+                "$ep.origin",
+                "Expected outcome origin must be manual, file_import, or ai_proposed"
+            )
+        }
+
+        // Protect confirmed business expectations from unconfirmed AI proposals.
+        let ai_unconfirmed_override =
+            (exp_origin == "ai_proposed" && !exp.confirmed && exp.replaces_expected_id.trim() != "")
+            || (rule_origin == "ai_proposed" && !spec.confirmed && exp.confirmed)
+            || (spec.confirmed && exp_origin == "ai_proposed" && !exp.confirmed)
+
+        if ai_unconfirmed_override {
+            rule_spec_push_issue(
+                mut issues,
+                "unconfirmed_ai_override",
+                "error",
+                ep,
+                "Unconfirmed ai_proposed rule/outcome cannot override a confirmed business expectation"
+            )
+        }
+
+        xi += 1
+    }
+
+    let seen_names: Vec<str> = []
+    let di: u64 = 0
+    for d in spec.input_domains {
+        rule_spec_validate_domain(d, di, mut seen_names, mut issues)
+        di += 1
+    }
+
+    issues
+}
+
+// Validate a proposed rule against an existing confirmed rule with the same requirement_id.
+priv fn rule_spec_validate_against(proposed: RuleSpec, existing: RuleSpec) -> Vec<RuleValidationIssue> {
+    let issues = rule_spec_validate(proposed)
+    let prop_origin = std.text.ascii_lower_str(proposed.origin.trim())
+    if prop_origin == "ai_proposed"
+        && !proposed.confirmed
+        && existing.confirmed
+        && proposed.requirement_id.trim() != ""
+        && proposed.requirement_id.trim() == existing.requirement_id.trim() {
+        rule_spec_push_issue(
+            mut issues,
+            "unconfirmed_ai_override",
+            "error",
+            "origin",
+            "Unconfirmed ai_proposed rule cannot override confirmed rule $(existing.requirement_id)"
+        )
+    }
+    issues
+}
+
+priv fn rule_spec_has_errors(issues: Vec<RuleValidationIssue>) -> bool {
+    for issue in issues {
+        if issue.severity == "error" { return true }
+    }
+    false
+}
+
+priv fn rule_spec_has_issue_code(issues: Vec<RuleValidationIssue>, code: str) -> bool {
+    for issue in issues {
+        if issue.code == code { return true }
+    }
+    false
+}
+
+priv fn rule_spec_is_valid(spec: RuleSpec) -> bool {
+    !rule_spec_has_errors(rule_spec_validate(spec))
+}
+
+priv fn rule_spec_parse_json(raw: str) -> Option<RuleSpec> {
+    let trimmed = raw.trim()
+    if trimmed == "" || !trimmed.starts_with("{") {
+        return .None
+    }
+    .Some(std.json.decode<RuleSpec>(trimmed) ?? return .None)
+}

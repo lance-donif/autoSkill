@@ -1,0 +1,228 @@
+namespace autoskill_bin
+
+// ============================================================================
+// agent_browser.blood — Unit & property tests (pkg/verify)
+// ============================================================================
+
+test "mod_agent_browser: ab_is_stable_locator rejects @e refs and ref by-type across chains" {
+    let reject_e1 = !ab_is_stable_locator("css", "@e1")
+    let reject_e42 = !ab_is_stable_locator("role", "@e42")
+    let reject_ref_by = !ab_is_stable_locator("ref", "#btn")
+    let reject_ref_case = !ab_is_stable_locator(" REF ", "e1")
+    let reject_nested_ref = !ab_is_stable_locator("css", "iframe#outer >> @e3")
+    let reject_mid_ref = !ab_is_stable_locator("css", "@e1 >> button.save")
+    let reject_empty = !ab_is_stable_locator("css", "   ")
+    let reject_unknown = !ab_is_stable_locator("aria", "Submit")
+
+    let accept_css = ab_is_stable_locator("css", "#save-btn")
+    let accept_xpath = ab_is_stable_locator("xpath", "//button[@id='ok']")
+    let accept_role = ab_is_stable_locator("role", "button")
+    let accept_label = ab_is_stable_locator("label", "Email")
+    let accept_text = ab_is_stable_locator("text", "Submit")
+    let accept_testid = ab_is_stable_locator("testid", "login-btn")
+    let accept_placeholder = ab_is_stable_locator("placeholder", "Enter email")
+    let accept_iframe = ab_is_stable_locator("css", "iframe#outer >> iframe#inner >> button.save")
+
+    assert(reject_e1 && reject_e42 && reject_ref_by && reject_ref_case && reject_nested_ref && reject_mid_ref)
+    assert(reject_empty && reject_unknown)
+    assert(accept_css && accept_xpath && accept_role && accept_label && accept_text && accept_testid && accept_placeholder && accept_iframe)
+}
+
+test "mod_agent_browser: ab_locator_to_args maps all locator kinds natively" {
+    let r_role = ab_locator_to_args(" ROLE ", "button")
+    assert(r_role.len() == 3 && r_role[0] == "find" && r_role[1] == "role" && r_role[2] == "button")
+
+    let r_label = ab_locator_to_args("label", "Username")
+    assert(r_label.len() == 3 && r_label[0] == "find" && r_label[1] == "label" && r_label[2] == "Username")
+
+    let r_text = ab_locator_to_args("text", "Save")
+    assert(r_text.len() == 3 && r_text[0] == "find" && r_text[1] == "text" && r_text[2] == "Save")
+
+    let r_tid = ab_locator_to_args("testid", "submit-btn")
+    assert(r_tid.len() == 1 && r_tid[0] == "[data-testid=\"submit-btn\"]")
+
+    let r_ph = ab_locator_to_args("placeholder", "Email")
+    assert(r_ph.len() == 1 && r_ph[0] == "[placeholder=\"Email\"]")
+
+    let r_css = ab_locator_to_args("css", ".btn.primary")
+    assert(r_css.len() == 1 && r_css[0] == ".btn.primary")
+
+    let r_xp = ab_locator_to_args("xpath", "//button[text()='OK']")
+    assert(r_xp.len() == 1 && r_xp[0] == "//button[text()='OK']")
+
+    let r_ref = ab_locator_to_args("css", "@e9")
+    assert(r_ref.len() == 0)
+}
+
+test "mod_agent_browser: ab_split_frame_chain splits nested iframes cleanly" {
+    let (f0, l0) = ab_split_frame_chain("#submit")
+    assert(f0.len() == 0 && l0 == "#submit")
+
+    let (f1, l1) = ab_split_frame_chain("iframe#outer >> button.ok")
+    assert(f1.len() == 1 && f1[0] == "iframe#outer" && l1 == "button.ok")
+
+    let (f2, l2) = ab_split_frame_chain(" iframe.app >>  iframe#modal >>  [data-testid=\"confirm\"] ")
+    assert(f2.len() == 2 && f2[0] == "iframe.app" && f2[1] == "iframe#modal" && l2 == "[data-testid=\"confirm\"]")
+}
+
+test "mod_agent_browser: ab_step_to_args covers all 11 actions and rejects @e1" {
+    let s_goto1 = RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1:8080/login" }
+    let a_goto1 = ab_step_to_args(s_goto1, "admin", true, true)
+    assert(a_goto1.len() == 5 && a_goto1[0] == "--session" && a_goto1[1] == "admin" && a_goto1[2] == "open" && a_goto1[3] == "--headed" && a_goto1[4] == "http://127.0.0.1:8080/login")
+
+    let a_goto2 = ab_step_to_args(s_goto1, "admin", false, true)
+    assert(a_goto2.len() == 4 && a_goto2[2] == "goto" && a_goto2[3] == "http://127.0.0.1:8080/login")
+
+    let s_click = RecordedStep { action: "click", by: "role", target: "button", value: "" }
+    let a_click = ab_step_to_args(s_click, "user1", false, false)
+    assert(a_click.len() == 6 && a_click[2] == "find" && a_click[3] == "role" && a_click[4] == "button" && a_click[5] == "click")
+
+    let s_fill = RecordedStep { action: "fill", by: "label", target: "Email", value: "a@b.com" }
+    let a_fill = ab_step_to_args(s_fill, "", false, false)
+    assert(a_fill.len() == 5 && a_fill[0] == "find" && a_fill[1] == "label" && a_fill[2] == "Email" && a_fill[3] == "fill" && a_fill[4] == "a@b.com")
+
+    let s_sel = RecordedStep { action: "select", by: "testid", target: "role-select", value: "manager" }
+    let a_sel = ab_step_to_args(s_sel, "", false, false)
+    assert(a_sel.len() == 3 && a_sel[0] == "select" && a_sel[1] == "[data-testid=\"role-select\"]" && a_sel[2] == "manager")
+
+    let s_press = RecordedStep { action: "press", by: "", target: "", value: "Enter" }
+    let a_press = ab_step_to_args(s_press, "", false, false)
+    assert(a_press.len() == 2 && a_press[0] == "press" && a_press[1] == "Enter")
+
+    let s_reload = RecordedStep { action: "reload", by: "", target: "", value: "" }
+    let a_reload = ab_step_to_args(s_reload, "", false, false)
+    assert(a_reload.len() == 1 && a_reload[0] == "reload")
+
+    let s_dlg_acc = RecordedStep { action: "dialog", by: "", target: "ok", value: "accept" }
+    let a_dlg_acc = ab_step_to_args(s_dlg_acc, "", false, false)
+    assert(a_dlg_acc.len() == 3 && a_dlg_acc[0] == "dialog" && a_dlg_acc[1] == "accept" && a_dlg_acc[2] == "ok")
+
+    let s_dlg_dis = RecordedStep { action: "dialog", by: "", target: "", value: "dismiss" }
+    let a_dlg_dis = ab_step_to_args(s_dlg_dis, "", false, false)
+    assert(a_dlg_dis.len() == 2 && a_dlg_dis[0] == "dialog" && a_dlg_dis[1] == "dismiss")
+
+    let s_shot = RecordedStep { action: "screenshot", by: "css", target: "#main", value: "out.png" }
+    let a_shot = ab_step_to_args(s_shot, "", false, false)
+    assert(a_shot.len() == 3 && a_shot[0] == "screenshot" && a_shot[1] == "#main" && a_shot[2] == "out.png")
+
+    let s_av = RecordedStep { action: "assert_visible", by: "testid", target: "dashboard", value: "" }
+    let a_av = ab_step_to_args(s_av, "", false, false)
+    assert(a_av.len() == 2 && a_av[0] == "wait" && a_av[1] == "[data-testid=\"dashboard\"]")
+
+    let s_at_global = RecordedStep { action: "assert_text", by: "", target: "", value: "Welcome" }
+    let a_at_global = ab_step_to_args(s_at_global, "", false, false)
+    assert(a_at_global.len() == 3 && a_at_global[0] == "wait" && a_at_global[1] == "--text" && a_at_global[2] == "Welcome")
+
+    let s_at_sel = RecordedStep { action: "assert_text", by: "css", target: "#toast", value: "Saved" }
+    let a_at_sel = ab_step_to_args(s_at_sel, "", false, false)
+    assert(a_at_sel.len() == 3 && a_at_sel[0] == "get" && a_at_sel[1] == "text" && a_at_sel[2] == "#toast")
+
+    let s_modal = RecordedStep { action: "dismiss_modal", by: "", target: "", value: "" }
+    let a_modal = ab_step_to_args(s_modal, "", false, false)
+    assert(a_modal.len() == 2 && a_modal[0] == "eval" && a_modal[1].contains("dismiss"))
+
+    let s_bad_ref = RecordedStep { action: "click", by: "css", target: "@e1", value: "" }
+    assert(ab_step_to_args(s_bad_ref, "admin", false, false).len() == 0)
+}
+
+test "mod_agent_browser: ab_step_to_commands expands nested iframe chain with frame main reset" {
+    let step = RecordedStep {
+        action: "click",
+        by: "testid",
+        target: "iframe#outer >> iframe#inner >> submit-order",
+        value: "",
+    }
+    let cmds = ab_step_to_commands(step, "buyer", false, false)
+    assert(cmds.len() == 4)
+    assert(cmds[0].len() == 4 && cmds[0][0] == "--session" && cmds[0][1] == "buyer" && cmds[0][2] == "frame" && cmds[0][3] == "iframe#outer")
+    assert(cmds[1].len() == 4 && cmds[1][2] == "frame" && cmds[1][3] == "iframe#inner")
+    assert(cmds[2].len() == 4 && cmds[2][2] == "click" && cmds[2][3] == "[data-testid=\"submit-order\"]")
+    assert(cmds[3].len() == 4 && cmds[3][2] == "frame" && cmds[3][3] == "main")
+
+    let av_step = RecordedStep {
+        action: "assert_visible",
+        by: "css",
+        target: "iframe#outer >> #status",
+        value: "",
+    }
+    let av_cmds = ab_step_to_commands(av_step, "ops", false, false)
+    assert(av_cmds.len() == 4)
+    assert(av_cmds[0][2] == "frame" && av_cmds[0][3] == "iframe#outer")
+    assert(av_cmds[1][2] == "wait" && av_cmds[1][3] == "#status")
+    assert(av_cmds[2][2] == "is" && av_cmds[2][3] == "visible" && av_cmds[2][4] == "#status")
+    assert(av_cmds[3][2] == "frame" && av_cmds[3][3] == "main")
+
+    let bad_nested = RecordedStep {
+        action: "click",
+        by: "css",
+        target: "iframe#outer >> @e5",
+        value: "",
+    }
+    assert(ab_step_to_commands(bad_nested, "ops", false, false).len() == 0)
+}
+
+test "mod_agent_browser: multi-role session and state save/load args" {
+    let valid_s = ab_session_args("approver-01")
+    assert(valid_s.len() == 2 && valid_s[0] == "--session" && valid_s[1] == "approver-01")
+
+    let invalid_s = ab_session_args("bad;session")
+    assert(invalid_s.len() == 0)
+
+    let save_args = ab_state_save_args("admin", "/tmp/admin-state.json")
+    assert(save_args.len() == 5 && save_args[0] == "--session" && save_args[1] == "admin" && save_args[2] == "state" && save_args[3] == "save" && save_args[4] == "/tmp/admin-state.json")
+
+    let load_args = ab_state_load_args("viewer", "/tmp/viewer-state.json")
+    assert(load_args.len() == 5 && load_args[0] == "--session" && load_args[1] == "viewer" && load_args[2] == "state" && load_args[3] == "load" && load_args[4] == "/tmp/viewer-state.json")
+
+    assert(ab_state_save_args("admin", "").len() == 0)
+    assert(ab_state_load_args("admin", "   ").len() == 0)
+}
+
+test "mod_agent_browser: ab_build_batch_json serializes valid flows and rejects @e1" {
+    let steps: Vec<RecordedStep> = [
+        RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1:9000/app" },
+        RecordedStep { action: "click", by: "css", target: "iframe#f1 >> #btn", value: "" },
+        RecordedStep { action: "assert_text", by: "", target: "", value: "Done" },
+    ]
+    let json = ab_build_batch_json(steps)
+    let expected = "[[\"open\",\"http://127.0.0.1:9000/app\"],[\"frame\",\"iframe#f1\"],[\"click\",\"#btn\"],[\"frame\",\"main\"],[\"wait\",\"--text\",\"Done\"]]"
+    assert(json == expected)
+
+    let bad_steps: Vec<RecordedStep> = [
+        RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1:9000/app" },
+        RecordedStep { action: "click", by: "css", target: "@e1", value: "" },
+    ]
+    assert(ab_build_batch_json(bad_steps) == "")
+}
+
+test "mod_agent_browser: ab_env enforces offline flags and session override" {
+    provide { std.sys.Host } {
+        let env = ab_env_for_session("role-qa")
+        let has_pw_skip = false
+        let has_ab_skip = false
+        let has_pp_skip = false
+        let has_session = false
+        for entry in env {
+            if entry == "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1" { has_pw_skip = true }
+            if entry == "AGENT_BROWSER_SKIP_DOWNLOAD=1" { has_ab_skip = true }
+            if entry == "PUPPETEER_SKIP_DOWNLOAD=1" { has_pp_skip = true }
+            if entry == "AGENT_BROWSER_SESSION=role-qa" { has_session = true }
+        }
+        assert(has_pw_skip && has_ab_skip && has_pp_skip && has_session)
+    }
+}
+
+test "mod_agent_browser: property check on locator stability and arg generation" {
+    verify.property(verify.TrialOptions { name: "mod_ab_locator_props", seed: 1601u64, trials: 120u64 }) { mut t =>
+        let by = ["css", "xpath", "role", "label", "text", "testid", "placeholder", "ref"][t.pick(8)]
+        let tgt = ["@e1", "@e2", "#ok", "save-btn", "iframe#a >> @e4", "iframe#a >> #leaf"][t.pick(6)]
+        let stable = ab_is_stable_locator(by, tgt)
+        let should_reject = by == "ref" || tgt.starts_with("@") || tgt.contains(">> @")
+        let step = RecordedStep { action: "click", by: by.clone(), target: tgt.clone(), value: "" }
+        if should_reject {
+            !stable && ab_step_to_args(step, "s1", false, false).len() == 0
+        } else {
+            stable && ab_step_to_args(step, "s1", false, false).len() >= 3
+        }
+    }
+}

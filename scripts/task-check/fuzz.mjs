@@ -1,10 +1,36 @@
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
 import { startOperation } from '../../frontend/js/start-operation.js';
 import { actions, trace } from './live.mjs';
 
-const fc = createRequire(resolve(process.env.TASK_TOOLS, 'package.json'))('fast-check');
+function loadTool(pkgName) {
+  const candidates = [
+    process.env.TASK_TOOLS,
+    join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'autoskill-task-tools'),
+    '/tmp/tools/npm',
+    process.cwd(),
+  ].filter(Boolean);
+  for (const dir of candidates) {
+    const pkgPath = resolve(dir, 'package.json');
+    if (!existsSync(pkgPath)) continue;
+    try {
+      return createRequire(pkgPath)(pkgName);
+    } catch {
+      // Try next local candidate.
+    }
+  }
+  console.error(
+    `ERROR: Unable to load '${pkgName}'. TASK_TOOLS is ${process.env.TASK_TOOLS ? `'${process.env.TASK_TOOLS}'` : 'unset'}.`,
+  );
+  console.error(`Checked: ${candidates.join(', ')}`);
+  console.error('Set TASK_TOOLS to a directory containing node_modules/' + pkgName + ' or run: bash scripts/check-tasks.sh tools --online');
+  process.exit(1);
+}
+
+const fc = loadTool('fast-check');
 const seed = Number(process.env.SEED ?? 424242);
 const numRuns = Number(process.env.RUNS ?? 40);
 const path = process.env.REPLAY;

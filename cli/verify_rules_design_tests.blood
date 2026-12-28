@@ -1,0 +1,319 @@
+namespace autoskill_bin
+
+// ============================================================================
+// verify_rules_design_tests.blood — C1 unit tests for rules_design.blood
+//
+// Covers:
+//   1. Valid structured rule passes (manual & file_import JSON)
+//   2. Empty expected_outcomes rejected
+//   3. expected_source == "observed_response" rejected
+//   4. Numeric range inversion (min > max) rejected
+//   5. Empty enum domain & duplicate factor names rejected
+//   6. Plaintext credentials rejected; ${ENV:VAR_NAME} placeholder allowed
+//   7. Unconfirmed ai_proposed override of confirmed business expectation rejected
+//   8. rule_spec_parse_json round-trip & malformed JSON handling
+// ============================================================================
+
+test "rules_design: valid structured rule passes validation" {
+    let spec = RuleSpec {
+        requirement_id: "REQ-INSPECT-001",
+        title: "巡检间隔边界与正交组合校验",
+        page_or_endpoint: "POST /api/tasks",
+        knowledge_source: "PRD-2026-v3#section-4.2",
+        preconditions: ["authenticated_admin"],
+        input_domains: [
+            RuleInputDomain {
+                name: "interval_minutes",
+                data_type: "int",
+                has_min: true,
+                min_value: 5,
+                has_max: true,
+                max_value: 1440,
+                constraints: ["must be integer"]
+            },
+            RuleInputDomain {
+                name: "notify_channel",
+                data_type: "enum",
+                enum_values: ["email", "webhook", "none"]
+            },
+            RuleInputDomain {
+                name: "api_token",
+                data_type: "secret",
+                sample_values: [r"${ENV:INSPECT_API_TOKEN}"]
+            }
+        ],
+        expected_outcomes: [
+            RuleExpected {
+                id: "EXP-1",
+                description: "合法间隔与通道组合保存成功并返回任务 ID",
+                expected_source: "requirement",
+                condition: "5 <= interval_minutes <= 1440",
+                confirmed: true,
+                origin: "manual"
+            },
+            RuleExpected {
+                id: "EXP-2",
+                description: "越界间隔返回 422 且不写入数据库",
+                expected_source: "api_contract",
+                condition: "interval_minutes < 5 || interval_minutes > 1440",
+                confirmed: true,
+                origin: "manual"
+            }
+        ],
+        side_effects: ["creates task record"],
+        origin: "manual",
+        confirmed: true
+    }
+
+    let issues = rule_spec_validate(spec)
+    assert issues.len() == 0
+    assert rule_spec_is_valid(spec)
+}
+
+test "rules_design: rejects empty expected_outcomes and missing expected_source" {
+    let empty_exp = RuleSpec {
+        requirement_id: "REQ-EMPTY-001",
+        title: "无预期规则",
+        expected_outcomes: [],
+        origin: "manual",
+        confirmed: false
+    }
+    let issues = rule_spec_validate(empty_exp)
+    assert rule_spec_has_errors(issues)
+    assert rule_spec_has_issue_code(issues, "empty_expected_outcomes")
+
+    let no_src = RuleSpec {
+        requirement_id: "REQ-NOSRC-001",
+        title: "缺少预期来源",
+        expected_outcomes: [
+            RuleExpected {
+                description: "返回成功",
+                expected_source: ""
+            }
+        ],
+        origin: "manual",
+        confirmed: false
+    }
+    let issues2 = rule_spec_validate(no_src)
+    assert rule_spec_has_issue_code(issues2, "missing_expected_source")
+}
+
+test "rules_design: rejects observed_response as expected_source" {
+    let spec = RuleSpec {
+        requirement_id: "REQ-OBS-001",
+        title: "禁止从实际返回值反推预期",
+        page_or_endpoint: "GET /api/status",
+        expected_outcomes: [
+            RuleExpected {
+                id: "EXP-BAD",
+                description: "HTTP 200 and body matches last run",
+                expected_source: "observed_response",
+                confirmed: false,
+                origin: "ai_proposed"
+            }
+        ],
+        origin: "ai_proposed",
+        confirmed: false
+    }
+    let issues = rule_spec_validate(spec)
+    assert rule_spec_has_errors(issues)
+    assert rule_spec_has_issue_code(issues, "forbidden_observed_response_source")
+    assert !rule_spec_is_valid(spec)
+}
+
+test "rules_design: rejects inverted numeric range, empty enum, and duplicate factor names" {
+    let spec = RuleSpec {
+        requirement_id: "REQ-DOM-001",
+        title: "输入域异常检测",
+        input_domains: [
+            RuleInputDomain {
+                name: "interval_minutes",
+                data_type: "int",
+                has_min: true,
+                min_value: 100,
+                has_max: true,
+                max_value: 10
+            },
+            RuleInputDomain {
+                name: "INTERVAL_MINUTES",
+                data_type: "int",
+                has_min: true,
+                min_value: 1,
+                has_max: true,
+                max_value: 5
+            },
+            RuleInputDomain {
+                name: "mode",
+                data_type: "enum",
+                enum_values: []
+            }
+        ],
+        expected_outcomes: [
+            RuleExpected {
+                description: "Reject invalid configuration",
+                expected_source: "spec",
+                confirmed: true,
+                origin: "manual"
+            }
+        ],
+        origin: "manual",
+        confirmed: true
+    }
+
+    let issues = rule_spec_validate(spec)
+    assert rule_spec_has_errors(issues)
+    assert rule_spec_has_issue_code(issues, "invalid_numeric_range")
+    assert rule_spec_has_issue_code(issues, "duplicate_factor_name")
+    assert rule_spec_has_issue_code(issues, "empty_enum_values")
+}
+
+test "rules_design: rejects plaintext credentials and allows ENV placeholders" {
+    let bad_cred = RuleSpec {
+        requirement_id: "REQ-SEC-001",
+        title: "内嵌明文凭据检测",
+        input_domains: [
+            RuleInputDomain {
+                name: "password",
+                data_type: "string",
+                sample_values: ["hunter2-plain"]
+            },
+            RuleInputDomain {
+                name: "auth_header",
+                data_type: "string",
+                constraints: ["token=sk-live-secret123"]
+            }
+        ],
+        expected_outcomes: [
+            RuleExpected {
+                description: "Login succeeds",
+                expected_source: "requirement",
+                confirmed: true,
+                origin: "manual"
+            }
+        ],
+        origin: "manual",
+        confirmed: true
+    }
+    let issues = rule_spec_validate(bad_cred)
+    assert rule_spec_has_errors(issues)
+    assert rule_spec_has_issue_code(issues, "plaintext_credential")
+
+    let good_cred = RuleSpec {
+        requirement_id: "REQ-SEC-002",
+        title: "占位符凭据放行",
+        input_domains: [
+            RuleInputDomain {
+                name: "password",
+                data_type: "secret",
+                sample_values: [r"${ENV:DEMO_PASSWORD}"]
+            },
+            RuleInputDomain {
+                name: "auth_header",
+                data_type: "string",
+                constraints: [r"token=${ENV:DEMO_API_TOKEN}"]
+            }
+        ],
+        expected_outcomes: [
+            RuleExpected {
+                description: "Login succeeds",
+                expected_source: "requirement",
+                confirmed: true,
+                origin: "manual"
+            }
+        ],
+        origin: "manual",
+        confirmed: true
+    }
+    assert rule_spec_is_valid(good_cred)
+}
+
+test "rules_design: protects confirmed business expectations from unconfirmed ai_proposed overrides" {
+    let confirmed_rule = RuleSpec {
+        requirement_id: "REQ-PROTECT-001",
+        title: "已确认业务规则",
+        expected_outcomes: [
+            RuleExpected {
+                id: "EXP-CONFIRMED",
+                description: "Amount must be positive",
+                expected_source: "business_rule",
+                confirmed: true,
+                origin: "manual"
+            }
+        ],
+        origin: "manual",
+        confirmed: true
+    }
+
+    let ai_override_rule = RuleSpec {
+        requirement_id: "REQ-PROTECT-001",
+        title: "未确认 AI 提议覆盖",
+        expected_outcomes: [
+            RuleExpected {
+                id: "EXP-AI",
+                description: "Allow negative amount as draft",
+                expected_source: "spec",
+                confirmed: false,
+                origin: "ai_proposed",
+                replaces_expected_id: "EXP-CONFIRMED"
+            }
+        ],
+        origin: "ai_proposed",
+        confirmed: false
+    }
+
+    let issues_self = rule_spec_validate(ai_override_rule)
+    assert rule_spec_has_errors(issues_self)
+    assert rule_spec_has_issue_code(issues_self, "unconfirmed_ai_override")
+
+    let ai_same_req = RuleSpec {
+        requirement_id: "REQ-PROTECT-001",
+        title: "未确认 AI 规则试图覆盖同需求已确认规则",
+        expected_outcomes: [
+            RuleExpected {
+                id: "EXP-AI-2",
+                description: "Relax validation",
+                expected_source: "spec",
+                confirmed: false,
+                origin: "ai_proposed"
+            }
+        ],
+        origin: "ai_proposed",
+        confirmed: false
+    }
+    let issues_against = rule_spec_validate_against(ai_same_req, confirmed_rule)
+    assert rule_spec_has_errors(issues_against)
+    assert rule_spec_has_issue_code(issues_against, "unconfirmed_ai_override")
+
+    let mixed_confirmed = RuleSpec {
+        requirement_id: "REQ-PROTECT-002",
+        title: "已确认规则混入未确认 AI 预期",
+        expected_outcomes: [
+            RuleExpected {
+                id: "EXP-MIX",
+                description: "Unconfirmed AI outcome",
+                expected_source: "spec",
+                confirmed: false,
+                origin: "ai_proposed"
+            }
+        ],
+        origin: "manual",
+        confirmed: true
+    }
+    let issues_mix = rule_spec_validate(mixed_confirmed)
+    assert rule_spec_has_issue_code(issues_mix, "unconfirmed_ai_override")
+}
+
+test "rules_design: rule_spec_parse_json imports file_import JSON and rejects invalid JSON" {
+    let raw = r#"{"requirement_id":"REQ-JSON-001","title":"导入规则","page_or_endpoint":"POST /api/orders","knowledge_source":"spec.md","input_domains":[{"name":"qty","data_type":"int","has_min":true,"min_value":1,"has_max":true,"max_value":99}],"expected_outcomes":[{"id":"E1","description":"Creates order","expected_source":"api_contract","confirmed":true,"origin":"file_import"}],"origin":"file_import","confirmed":true}"#
+    let .Some(parsed) = rule_spec_parse_json(raw) else { assert false; return }
+    assert parsed.requirement_id == "REQ-JSON-001"
+    assert parsed.origin == "file_import"
+    assert parsed.confirmed
+    assert parsed.input_domains.len() == 1
+    assert parsed.input_domains[0].min_value == 1 && parsed.input_domains[0].max_value == 99
+    assert rule_spec_is_valid(parsed)
+
+    assert rule_spec_parse_json("") is .None
+    assert rule_spec_parse_json("{broken") is .None
+    assert rule_spec_parse_json("[]") is .None
+}

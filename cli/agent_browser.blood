@@ -1,0 +1,504 @@
+namespace autoskill_bin
+
+// ============================================================================
+// E1 `agent-browser` adapter layer (offline-first, multi-role, iframe-safe)
+// ============================================================================
+
+priv struct ab_BinResolution {
+    bin: str
+    source: str
+    is_js: bool = false
+    hint: str = ""
+}
+
+priv fn ab_is_js_entry(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    low.ends_with(".js") || low.ends_with(".mjs") || low.ends_with(".cjs")
+}
+
+priv fn ab_resolve_bin() -> ab_BinResolution needs { std.sys.Env, std.sys.Fs } {
+    let hint = if std.sys.Env.var_non_empty("AUTOSKILL_PW_BIN") is .Some(_) {
+        "AUTOSKILL_PW_BIN detected; agent-browser is the default adapter (set AUTOSKILL_BROWSER_CLI_BIN to override)"
+    } else {
+        ""
+    }
+    if std.sys.Env.var_non_empty("AUTOSKILL_BROWSER_CLI_BIN") is .Some(v) {
+        return ab_BinResolution {
+            bin: v.clone(),
+            source: "env",
+            is_js: ab_is_js_entry(v),
+            hint: hint,
+        }
+    }
+    let js_entry = bundle_path("node_modules/agent-browser/bin/agent-browser.js")
+    if std.sys.Fs.exists(js_entry) ?? false {
+        return ab_BinResolution {
+            bin: js_entry,
+            source: "bundle",
+            is_js: true,
+            hint: hint,
+        }
+    }
+    if std.os.target() is .Windows {
+        let local_cmd = bundle_path("node_modules/.bin/agent-browser.cmd")
+        if std.sys.Fs.exists(local_cmd) ?? false {
+            return ab_BinResolution {
+                bin: local_cmd,
+                source: "bundle",
+                is_js: false,
+                hint: hint,
+            }
+        }
+    } else {
+        let local = bundle_path("node_modules/.bin/agent-browser")
+        if std.sys.Fs.exists(local) ?? false {
+            return ab_BinResolution {
+                bin: local,
+                source: "bundle",
+                is_js: false,
+                hint: hint,
+            }
+        }
+    }
+    if std.sys.which("agent-browser", .BinaryOnly) is .Some(found) {
+        return ab_BinResolution {
+            bin: found.clone(),
+            source: "path",
+            is_js: ab_is_js_entry(found),
+            hint: hint,
+        }
+    }
+    ab_BinResolution {
+        bin: "agent-browser",
+        source: "missing",
+        is_js: false,
+        hint: hint,
+    }
+}
+
+priv fn ab_command_for_resolution(res: ab_BinResolution) -> std.sys.Command needs { std.sys.Env } {
+    if res.is_js {
+        let cmd = std.sys.command(node_bin())
+        cmd.args.push(res.bin.clone())
+        return cmd
+    }
+    if std.os.target() is .Windows {
+        let low = std.text.ascii_lower_str(res.bin)
+        if low.ends_with(".cmd") || low.ends_with(".bat") {
+            let shell = std.sys.Env.var_non_empty("COMSPEC") ?? "cmd.exe"
+            let cmd = std.sys.command(shell)
+            cmd.args.push("/d")
+            cmd.args.push("/c")
+            cmd.args.push(res.bin.clone())
+            return cmd
+        }
+    }
+    std.sys.command(res.bin.clone())
+}
+
+priv fn ab_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for key in ["PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT",
+                "ProgramFiles", "ProgramFiles(x86)", "CommonProgramFiles", "NODE_PATH",
+                "LOCALAPPDATA", "APPDATA", "TMP", "TEMP", "TMPDIR", "LANG", "LC_ALL",
+                "DISPLAY", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "DBUS_SESSION_BUS_ADDRESS",
+                "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+                "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
+                "PLAYWRIGHT_BROWSERS_PATH", "AUTOSKILL_BROWSER_PATH",
+                "AGENT_BROWSER_SESSION", "AGENT_BROWSER_EXECUTABLE_PATH"] {
+        if std.sys.Env.var_non_empty(key) is .Some(v) {
+            env.push("$key=$v")
+        }
+    }
+    if std.sys.Env.var_non_empty("AGENT_BROWSER_EXECUTABLE_PATH") is .None {
+        if std.sys.Env.var_non_empty("AUTOSKILL_BROWSER_PATH") is .Some(exe) {
+            env.push("AGENT_BROWSER_EXECUTABLE_PATH=$exe")
+        }
+    }
+    // Strictly disable online browser auto-downloads for offline/airgapped runs.
+    env.push("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1")
+    env.push("AGENT_BROWSER_SKIP_DOWNLOAD=1")
+    env.push("PUPPETEER_SKIP_DOWNLOAD=1")
+    env
+}
+
+priv fn ab_env_for_session(session: str) -> Vec<str> needs { std.sys.Env } {
+    let raw = ab_env()
+    if session.trim() == "" || !is_valid_id(session) { return raw }
+    let env: Vec<str> = []
+    for item in raw {
+        if item.starts_with("AGENT_BROWSER_SESSION=") { continue }
+        env.push(item.clone())
+    }
+    env.push("AGENT_BROWSER_SESSION=$session")
+    env
+}
+
+priv fn ab_is_temp_ref(raw: str) -> bool {
+    let s = raw.trim()
+    if s == "" { return false }
+    s.starts_with("@")
+}
+
+priv fn ab_is_stable_locator(by: str, target: str) -> bool {
+    let b = std.text.ascii_lower_str(by.trim())
+    if b == "ref" { return false }
+    let t = target.trim()
+    if t == "" { return false }
+    if b != "css" && b != "xpath" && b != "role" && b != "label" && b != "text" && b != "testid" && b != "placeholder" {
+        return false
+    }
+    if t.contains(">>") {
+        let segs = t.split(">>")
+        let i: u64 = 0
+        while i < segs.len() {
+            let seg = segs[i].trim()
+            if seg == "" || ab_is_temp_ref(seg) { return false }
+            i += 1
+        }
+        return true
+    }
+    !ab_is_temp_ref(t)
+}
+
+priv fn ab_split_frame_chain(target: str) -> (Vec<str>, str) {
+    let t = target.trim()
+    if !t.contains(">>") {
+        let empty: Vec<str> = []
+        return (empty, t.clone())
+    }
+    let segs = t.split(">>")
+    let frames: Vec<str> = []
+    let cleaned: Vec<str> = []
+    let i: u64 = 0
+    while i < segs.len() {
+        let seg = segs[i].trim()
+        if seg != "" { cleaned.push(seg.clone()) }
+        i += 1
+    }
+    if cleaned.len() == 0 {
+        return (frames, "")
+    }
+    if cleaned.len() == 1 {
+        return (frames, cleaned[0].clone())
+    }
+    let j: u64 = 0
+    while j + 1 < cleaned.len() {
+        frames.push(cleaned[j].clone())
+        j += 1
+    }
+    (frames, cleaned[cleaned.len() - 1].clone())
+}
+
+priv fn ab_locator_to_args(by: str, target: str) -> Vec<str> {
+    let b = std.text.ascii_lower_str(by.trim())
+    let leaf = target.trim()
+    if leaf == "" || ab_is_temp_ref(leaf) || b == "ref" { return [] }
+    if b == "role" { return ["find", "role", leaf.clone()] }
+    if b == "label" { return ["find", "label", leaf.clone()] }
+    if b == "text" { return ["find", "text", leaf.clone()] }
+    if b == "testid" { return ["[data-testid=${std.json.encode(leaf)}]"] }
+    if b == "placeholder" { return ["[placeholder=${std.json.encode(leaf)}]"] }
+    if b == "css" || b == "xpath" { return [leaf.clone()] }
+    []
+}
+
+priv fn ab_session_args(session: str) -> Vec<str> {
+    let s = session.trim()
+    if s == "" || !is_valid_id(s) { return [] }
+    ["--session", s.clone()]
+}
+
+priv fn ab_state_save_args(session: str, state_path: str) -> Vec<str> {
+    let p = state_path.trim()
+    if p == "" { return [] }
+    let args = ab_session_args(session)
+    args.push("state")
+    args.push("save")
+    args.push(p.clone())
+    args
+}
+
+priv fn ab_state_load_args(session: str, state_path: str) -> Vec<str> {
+    let p = state_path.trim()
+    if p == "" { return [] }
+    let args = ab_session_args(session)
+    args.push("state")
+    args.push("load")
+    args.push(p.clone())
+    args
+}
+
+priv fn ab_step_action_args(step: RecordedStep, leaf_target: str, is_first_goto: bool, headed: bool) -> Vec<str> {
+    let act = std.text.ascii_lower_str(step.action.trim())
+    if act == "goto" {
+        if !is_http_url(step.value) { return [] }
+        let args: Vec<str> = if is_first_goto { ["open"] } else { ["goto"] }
+        if is_first_goto && headed { args.push("--headed") }
+        args.push(step.value.clone())
+        return args
+    }
+    if act == "reload" {
+        return ["reload"]
+    }
+    if act == "press" {
+        if step.value.trim() == "" { return [] }
+        return ["press", step.value.clone()]
+    }
+    if act == "dialog" {
+        let mode = std.text.ascii_lower_str(step.value.trim())
+        if mode == "dismiss" { return ["dialog", "dismiss"] }
+        let args: Vec<str> = ["dialog", "accept"]
+        if leaf_target.trim() != "" { args.push(leaf_target.trim().clone()) }
+        return args
+    }
+    if act == "screenshot" {
+        let args: Vec<str> = ["screenshot"]
+        if leaf_target.trim() != "" {
+            if !ab_is_stable_locator(step.by, leaf_target) { return [] }
+            let loc = ab_locator_to_args(step.by, leaf_target)
+            if loc.len() == 0 { return [] }
+            for a in loc { args.push(a.clone()) }
+        }
+        if step.value.trim() != "" { args.push(step.value.trim().clone()) }
+        return args
+    }
+    if act == "dismiss_modal" {
+        let target_step = RecordedStep {
+            label: step.label.clone(),
+            action: step.action.clone(),
+            by: step.by.clone(),
+            target: leaf_target.clone(),
+            value: step.value.clone(),
+        }
+        return ["eval", dismiss_modal_js(target_step)]
+    }
+    if act == "click" || act == "fill" || act == "select" {
+        if !ab_is_stable_locator(step.by, leaf_target) { return [] }
+        let b = std.text.ascii_lower_str(step.by.trim())
+        let args: Vec<str> = []
+        if b == "role" || b == "label" || b == "text" {
+            args.push("find")
+            args.push(b.clone())
+            args.push(leaf_target.trim().clone())
+            args.push(act.clone())
+        } else {
+            let loc = ab_locator_to_args(step.by, leaf_target)
+            if loc.len() == 0 { return [] }
+            args.push(act.clone())
+            for a in loc { args.push(a.clone()) }
+        }
+        if act != "click" { args.push(step.value.clone()) }
+        return args
+    }
+    if act == "assert_visible" {
+        if !ab_is_stable_locator(step.by, leaf_target) { return [] }
+        let loc = ab_locator_to_args(step.by, leaf_target)
+        if loc.len() == 0 { return [] }
+        let args: Vec<str> = ["wait"]
+        for a in loc { args.push(a.clone()) }
+        return args
+    }
+    if act == "assert_text" {
+        if step.value.trim() == "" && leaf_target.trim() == "" { return [] }
+        if leaf_target.trim() != "" {
+            if !ab_is_stable_locator(step.by, leaf_target) { return [] }
+            let loc = ab_locator_to_args(step.by, leaf_target)
+            if loc.len() == 0 { return [] }
+            let args: Vec<str> = ["get", "text"]
+            for a in loc { args.push(a.clone()) }
+            return args
+        }
+        return ["wait", "--text", step.value.clone()]
+    }
+    []
+}
+
+priv fn ab_step_to_args(step: RecordedStep, session: str, is_first_goto: bool, headed: bool) -> Vec<str> {
+    let act = std.text.ascii_lower_str(step.action.trim())
+    let has_loc = act == "click" || act == "fill" || act == "select" || act == "assert_visible"
+        || (act == "assert_text" && step.target.trim() != "")
+        || (act == "screenshot" && step.target.trim() != "")
+    if has_loc && !ab_is_stable_locator(step.by, step.target) {
+        return []
+    }
+    let (_, leaf) = ab_split_frame_chain(step.target)
+    let action_args = ab_step_action_args(step, leaf, is_first_goto, headed)
+    if action_args.len() == 0 { return [] }
+    let out = ab_session_args(session)
+    for a in action_args { out.push(a.clone()) }
+    out
+}
+
+priv fn ab_step_to_commands(step: RecordedStep, session: str, is_first_goto: bool, headed: bool) -> Vec<Vec<str>> {
+    let act = std.text.ascii_lower_str(step.action.trim())
+    let has_loc = act == "click" || act == "fill" || act == "select" || act == "assert_visible"
+        || (act == "assert_text" && step.target.trim() != "")
+        || (act == "screenshot" && step.target.trim() != "")
+    if has_loc && !ab_is_stable_locator(step.by, step.target) {
+        return []
+    }
+    let (frames, leaf) = ab_split_frame_chain(step.target)
+    let action_args = ab_step_action_args(step, leaf, is_first_goto, headed)
+    if action_args.len() == 0 { return [] }
+
+    let prefix = ab_session_args(session)
+    let cmds: Vec<Vec<str>> = []
+
+    if frames.len() > 0 && act != "dismiss_modal" && act != "goto" && act != "reload" && act != "press" && act != "dialog" {
+        for fr in frames {
+            let fcmd = prefix.clone()
+            fcmd.push("frame")
+            fcmd.push(fr.clone())
+            cmds.push(fcmd)
+        }
+    }
+
+    let main_cmd = prefix.clone()
+    for a in action_args { main_cmd.push(a.clone()) }
+    cmds.push(main_cmd)
+
+    if act == "assert_visible" {
+        let loc = ab_locator_to_args(step.by, leaf)
+        if loc.len() > 0 {
+            let vis_cmd = prefix.clone()
+            vis_cmd.push("is")
+            vis_cmd.push("visible")
+            for a in loc { vis_cmd.push(a.clone()) }
+            cmds.push(vis_cmd)
+        }
+    } else if act == "assert_text" && step.value.trim() != "" && leaf.trim() != "" {
+        let wait_cmd = prefix.clone()
+        wait_cmd.push("wait")
+        wait_cmd.push("--text")
+        wait_cmd.push(step.value.clone())
+        cmds.push(wait_cmd)
+    }
+
+    if frames.len() > 0 && act != "dismiss_modal" && act != "goto" && act != "reload" && act != "press" && act != "dialog" {
+        let reset_cmd = prefix.clone()
+        reset_cmd.push("frame")
+        reset_cmd.push("main")
+        cmds.push(reset_cmd)
+    }
+
+    cmds
+}
+
+priv fn ab_encode_str_array(items: Vec<str>) -> str {
+    let out = "["
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(items[i]))
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+priv fn ab_build_batch_json(steps: Vec<RecordedStep>) -> str {
+    let out = "["
+    let first_cmd = true
+    let saw_goto = false
+    let i: u64 = 0
+    while i < steps.len() {
+        let st = steps[i]
+        let is_first = st.action == "goto" && !saw_goto
+        if st.action == "goto" { saw_goto = true }
+        let cmds = ab_step_to_commands(st, "", is_first, false)
+        if cmds.len() == 0 {
+            return ""
+        }
+        let j: u64 = 0
+        while j < cmds.len() {
+            if !first_cmd { out.push(",") }
+            out.push(ab_encode_str_array(cmds[j]))
+            first_cmd = false
+            j += 1
+        }
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+priv fn ab_force_close(session: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let res = ab_resolve_bin()
+    let cmd = ab_command_for_resolution(res)
+    let sargs = ab_session_args(session)
+    for a in sargs { cmd.args.push(a.clone()) }
+    cmd.args.push("close")
+    cmd.env = .Some(ab_env_for_session(session))
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, options) catch {
+        std.sys.IoError { .. } => return
+    }
+    let waited = child.wait_within(5_000_000_000) catch {
+        std.sys.IoError { .. } => {
+            child.abort()
+            return
+        }
+    }
+    if waited is .None {
+        child.abort()
+        return
+    }
+    let _ = child.close() catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+priv fn ab_exec_with_cleanup(session: str, args: Vec<str>, timeout_ns: u64) -> (bool, bool, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let res = ab_resolve_bin()
+    let cmd = ab_command_for_resolution(res)
+    let sargs = ab_session_args(session)
+    for a in sargs { cmd.args.push(a.clone()) }
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.env = .Some(ab_env_for_session(session))
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, options) catch {
+        std.sys.IoError { .. } => return (false, false, "", "agent_browser_spawn_failed")
+    }
+    let waited = child.wait_within(timeout_ns) catch {
+        std.sys.IoError { .. } => {
+            child.abort()
+            ab_force_close(session)
+            return (false, true, "", "agent_browser_timeout")
+        }
+    }
+    let .Some(_exit) = waited else {
+        child.abort()
+        ab_force_close(session)
+        return (false, true, "", "agent_browser_timeout")
+    }
+    let out = child.close() catch {
+        std.sys.IoError { .. } => {
+            ab_force_close(session)
+            return (false, false, "", "agent_browser_spawn_failed")
+        }
+    }
+    let code: u8 = match out.status {
+        .Code { code } => code
+        .Signal { number } => 128 + number
+        .Unknown => 1
+    }
+    if code != 0 {
+        return (false, false, out.stdout, out.stderr)
+    }
+    (true, false, out.stdout.trim(), out.stderr)
+}

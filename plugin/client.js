@@ -40,6 +40,7 @@ window.__ModuleLoader__.load({
     }
 
     function openBrowserTab(ctx, url) {
+      if (!ctx?.sidebarRight || typeof ctx.sidebarRight.openTab !== 'function') return false;
       try {
         ctx.sidebarRight.openTab('browser', { params: { url } });
         return true;
@@ -48,7 +49,7 @@ window.__ModuleLoader__.load({
       }
     }
 
-    exports.inject = ['slots', 'layout', 'sidebarRight'];
+    exports.inject = ['slots', 'layout'];
     exports.apply = (ctx) => {
       let host = { starting: true, origin: null };
       let retry;
@@ -103,23 +104,14 @@ window.__ModuleLoader__.load({
       };
 
       const Icon = () => {
-        const iconRef = React.useRef(null);
-        React.useLayoutEffect(() => {
-          const btn = iconRef.current?.closest('button');
-          if (!btn) return undefined;
-          const onClick = (event) => {
-            if (host.origin && openBrowserTab(ctx, host.origin + '/#/dashboard')) {
-              event.preventDefault();
-              event.stopPropagation();
-            }
-          };
-          btn.addEventListener('click', onClick, true);
-          return () => btn.removeEventListener('click', onClick, true);
-        }, []);
         return h('svg', {
-          ref: iconRef,
           'aria-hidden': true, width: 18, height: 18, viewBox: '0 0 24 24',
           fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round',
+          onClick: (event) => {
+            if (host.origin && openBrowserTab(ctx, host.origin + '/#/dashboard')) {
+              event.stopPropagation();
+            }
+          },
         }, h('path', { d: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z' }));
       };
 

@@ -192,11 +192,22 @@ function emptyHistory(filtered) {
 }
 
 function historyVerdict(item) {
-  if (item.status === 'Blocked' || item.state?.outcome === 'blocked') {
+  const verdict = String(item.verdict || '').toLowerCase();
+  const evidenceStatus = String(item.evidence_status || '').toLowerCase();
+  if (verdict === 'blocked' || item.status === 'Blocked' || item.state?.outcome === 'blocked') {
     return statePill('blocked', '', '受阻');
   }
-  if (item.status === 'Unverified' || item.state?.checks?.business === 'unverified') {
+  if (verdict === 'stale_evidence' || evidenceStatus === 'stale_evidence' || item.stale_evidence) {
+    return statePill('unverified', '', '证据过期');
+  }
+  if (verdict === 'unverified' || evidenceStatus === 'unverified' || item.status === 'Unverified' || item.state?.checks?.business === 'unverified') {
     return statePill('unverified', '', '未验证');
+  }
+  if (verdict === 'pass' || verdict === 'passed' || verdict === 'fail' || verdict === 'failed' || verdict === 'not_run') {
+    const normalized = verdict === 'passed' ? 'pass' : (verdict === 'failed' ? 'fail' : verdict);
+    const pill = statePill(normalized);
+    if (item.state?.scope?.historical) pill.title = `历史执行 · ${pill.title}`;
+    return pill;
   }
   const value = HISTORY_STATUSES[item.history_status] || item.state?.outcome || 'not_run';
   const pill = statePill(value);
@@ -273,10 +284,8 @@ function RunTable({ items, params, update }) {
     v('tbody', null, items.map((run) => v(HistoryRow, { key: run.id, run, params, update }))));
 }
 
-function hasErrorPack(run) {
-  if (active(run)) return false;
-  if (run.has_error_pack) return true;
-  return !['load', 'native'].includes(run.family) && ((run.failed || 0) > 0 || (run.blocked || 0) > 0);
+function hasErrorPack() {
+  return false;
 }
 
 const REPLAY_MODE_LABELS = {
@@ -329,11 +338,11 @@ function runProgress(run) {
     return h('div', { class: 'stack', style: 'gap:4px' }, h('div', { class: 'progress' }, h('i', { style: `width:${width}%` })),
       h('span', { class: 'sub num' }, `${run.done}/${run.total}`));
   }
-  const passed = run.passed || 0;
-  const failed = run.failed || 0;
-  const blocked = run.blocked || 0;
-  const unverified = run.unverified || 0;
-  const notRun = run.not_run || 0;
+  const passed = run.passed ?? 0;
+  const failed = run.failed ?? 0;
+  const blocked = run.blocked ?? 0;
+  const unverified = typeof run.unverified_count === 'number' ? run.unverified_count : (run.unverified ?? 0);
+  const notRun = run.not_run ?? 0;
   const total = run.total ?? 0;
   const executed = run.executed ?? (passed + failed + blocked + unverified);
   const unverifiedPart = unverified > 0 ? ` · ${unverified} 未验证` : '';
@@ -717,27 +726,36 @@ function publicationSummary(run, offline) {
 function deriveRowEvidenceSummary(row, run) {
   const detail = row.detail || {};
   const rawStatus = String(row.status || '').toLowerCase();
-  const isNotRun = !rawStatus || rawStatus === 'notrun' || rawStatus === 'not_run';
+  const verdict = String(row.verdict || '').toLowerCase();
+  const evidenceStatus = String(row.evidence_status || detail.evidence_status || '').toLowerCase();
+  const isNotRun = verdict === 'not_run' || (!verdict && (!rawStatus || rawStatus === 'notrun' || rawStatus === 'not_run'));
   const checks = Array.isArray(detail.assertions) ? detail.assertions.filter((c) => c && typeof c.passed === 'boolean') : [];
   const assertionsTotal = typeof detail.assertions_total === 'number' ? detail.assertions_total : checks.length;
   const assertionsPassed = typeof detail.assertions_passed === 'number'
     ? detail.assertions_passed
     : checks.filter((c) => c.passed === true).length;
-  const assertionsVerified = assertionsTotal > 0 && assertionsPassed === assertionsTotal;
-  const trigger = String(detail.trigger || run?.trigger || '').toLowerCase();
-  const coldSignal = detail.cold_replay === true || COLD_REPLAY_TRIGGERS.has(trigger);
-  const isBlocked = rawStatus === 'blocked' || row.state?.outcome === 'blocked';
-  const isFail = rawStatus === 'fail' || row.state?.outcome === 'fail';
-  const isUnverified = !isNotRun && !isBlocked && !isFail && (!assertionsVerified || row.state?.checks?.business === 'unverified');
-  const coldReplay = !isNotRun && !isBlocked && !isFail && assertionsVerified && coldSignal;
-  const evidenceComplete = !isNotRun && !isBlocked && !isFail && assertionsVerified;
-  return { isNotRun, isBlocked, isUnverified, assertionsTotal, assertionsPassed, coldReplay, evidenceComplete };
+  const staleEvidence = Boolean(row.stale_evidence || detail.stale_evidence || evidenceStatus === 'stale_evidence' || verdict === 'stale_evidence');
+  const recordingId = row.recording_id ?? detail.recording_id ?? run?.recording_id ?? '';
+  const isBlocked = verdict === 'blocked' || rawStatus === 'blocked' || row.state?.outcome === 'blocked';
+  const isFail = verdict === 'fail' || verdict === 'failed' || rawStatus === 'fail' || row.state?.outcome === 'fail';
+  const isUnverified = !isNotRun && !isBlocked && !isFail && (
+    staleEvidence
+    || verdict === 'unverified'
+    || evidenceStatus === 'unverified'
+    || row.state?.checks?.business === 'unverified'
+  );
+  const coldReplay = !staleEvidence && (detail.cold_replay === true || evidenceStatus === 'cold_replayed' || evidenceStatus === 'verified');
+  const evidenceComplete = !isNotRun && !isBlocked && !isFail && !isUnverified && !staleEvidence && (
+    evidenceStatus === 'complete' || evidenceStatus === 'verified' || detail.evidence_complete === true
+  );
+  return { isNotRun, isBlocked, isUnverified, staleEvidence, recordingId, assertionsTotal, assertionsPassed, coldReplay, evidenceComplete };
 }
 
 function renderRowEvidenceTags(ev) {
   if (ev.isNotRun) return null;
   return [
     h('span', { class: 'tag', style: 'margin-left:6px', title: '独立断言核验计数' }, `断言 ${ev.assertionsPassed}/${ev.assertionsTotal}`),
+    ev.staleEvidence ? h('span', { class: 'tag', style: 'margin-left:6px', title: '录制版本已变更或 recording_id 不匹配，旧证据失效' }, '证据过期') : null,
     ev.coldReplay ? h('span', { class: 'tag accent', style: 'margin-left:6px' }, '冷启回放') : null,
     ev.evidenceComplete ? h('span', { class: 'tag accent', style: 'margin-left:6px' }, '证据完整') : null,
   ];
@@ -745,7 +763,12 @@ function renderRowEvidenceTags(ev) {
 
 function renderRowVerdictPill(row, ev) {
   if (ev.isBlocked) return statePill('blocked', '', '受阻');
+  if (ev.staleEvidence) return statePill('unverified', '', '证据过期');
   if (ev.isUnverified) return statePill('unverified', '', '未验证');
+  const verdict = String(row.verdict || '').toLowerCase();
+  if (verdict === 'pass' || verdict === 'passed') return statePill('pass');
+  if (verdict === 'fail' || verdict === 'failed') return statePill('fail');
+  if (verdict === 'not_run') return statePill('not_run');
   return stateResults(row);
 }
 
@@ -772,6 +795,10 @@ function resultRow(run, row, offline) {
 }
 
 function renderResultStatusBanner(row, ev) {
+  if (ev.staleEvidence) {
+    return h('div', { class: 'banner' }, icon('warn'),
+      h('span', {}, h('b', {}, '证据已过期'), '：recording_id 不匹配或录制版本已更新，不计入通过率与覆盖率。'));
+  }
   if (ev.isUnverified) {
     return h('div', { class: 'banner' }, icon('warn'),
       h('span', {}, h('b', {}, '断言未验证'), '：缺少独立断言执行通过记录，不计入断言覆盖率与通过率。'));

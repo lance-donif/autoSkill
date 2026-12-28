@@ -1,0 +1,291 @@
+namespace autoskill_bin
+
+// ============================================================================
+// verify_kb_files_tests.blood — Verification tests for kb_files.blood (B1)
+// Covers:
+//   1. Layout initialization (index/glossary/routes/quirks + subdirs + .archive)
+//   2. Path traversal, `..`, absolute path, backslash, extension, link, size checks
+//   3. Managed frontmatter round-trip parsing & serialization
+//   4. Missing source defaults status = "pending_review"
+//   5. Content digest revision & optimistic-lock 409 conflict detection
+//   6. Duplicate ID conflict detection
+//   7. Rename preserving ID
+//   8. Recoverable archive delete & restore
+//   9. Legacy temp directory detection & migration hint
+// ============================================================================
+
+test "kb_files: init layout creates required files and directories idempotently" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("autoskill-kb-init")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let data_dir = std.test.TempDir.path(dir)
+
+        let init1 = kb_file_init_layout(data_dir, "proj_alpha")
+        assert init1.ok && init1.status == 200
+        let .Some(root) = kb_file_root(data_dir, "proj_alpha") else { assert false; return }
+
+        for sub in ["rules", "flows", "examples", "failures", ".archive"] {
+            let p = std.path.join(root, sub)
+            let st = std.sys.Fs.lstat(p)?
+            assert st.kind is .Dir
+        }
+        for fname in ["index.md", "glossary.md", "routes.md", "quirks.md"] {
+            let p = std.path.join(root, fname)
+            let st = std.sys.Fs.lstat(p)?
+            assert st.kind is .File
+        }
+
+        // Modify index.md and verify re-init preserves existing content.
+        let custom = kb_file_serialize_doc(KbFileDoc {
+            meta: KbFileMeta {
+                id: "proj_alpha_index",
+                doc_type: "index",
+                status: "verified",
+                source: "manual",
+                updated_at: "2026-12-29T00:00:00Z",
+            },
+            body: "# Custom Index\nKeep me.\n",
+        })
+        let saved = kb_file_save_checked(data_dir, "proj_alpha", "index.md", custom, "")
+        assert saved.ok
+
+        let init2 = kb_file_init_layout(data_dir, "proj_alpha")
+        assert init2.ok
+        let read_back = std.sys.Fs.read_text(std.path.join(root, "index.md"))?
+        assert read_back.contains("Keep me.")
+
+        // Invalid project_id rejected.
+        let bad = kb_file_init_layout(data_dir, "../escape")
+        assert !bad.ok && bad.status == 400
+    }
+}
+
+test "kb_files: rejects traversal, dotdot, absolute paths, bad extensions, and escaping links" {
+    assert kb_file_validate_rel_path("rules/login.md") is .Some("rules/login.md")
+    assert kb_file_validate_rel_path("index.md") is .Some("index.md")
+    assert kb_file_validate_rel_path(".archive/old.md") is .Some(".archive/old.md")
+
+    assert kb_file_validate_rel_path("") is .None
+    assert kb_file_validate_rel_path("../secret.md") is .None
+    assert kb_file_validate_rel_path("rules/../../secret.md") is .None
+    assert kb_file_validate_rel_path("rules/../index.md") is .None
+    assert kb_file_validate_rel_path("/etc/passwd.md") is .None
+    assert kb_file_validate_rel_path("C:\\Windows\\a.md") is .None
+    assert kb_file_validate_rel_path("rules\\login.md") is .None
+    assert kb_file_validate_rel_path("rules/./login.md") is .None
+    assert kb_file_validate_rel_path("rules//login.md") is .None
+    assert kb_file_validate_rel_path("rules/script.sh") is .None
+    assert kb_file_validate_rel_path("rules/config.json") is .None
+    assert kb_file_validate_rel_path("rules/a.md.txt") is .None
+    assert kb_file_validate_rel_path("rules/bad\u{0}.md") is .None
+
+    // Relative Markdown links.
+    assert kb_file_validate_link("rules/login.md", "../index.md")
+    assert kb_file_validate_link("rules/login.md", "./auth.md#otp")
+    assert kb_file_validate_link("index.md", "flows/checkout.md")
+    assert kb_file_validate_link("index.md", "#overview")
+    assert kb_file_validate_link("index.md", "https://example.com/docs")
+    assert !kb_file_validate_link("rules/login.md", "../../outside.md")
+    assert !kb_file_validate_link("index.md", "../outside.md")
+    assert !kb_file_validate_link("index.md", "/abs/path.md")
+    assert !kb_file_validate_link("index.md", "javascript:alert(1)")
+    assert !kb_file_validate_link("index.md", "file:///etc/passwd")
+    assert !kb_file_validate_link("index.md", "data:text/html,hi")
+    assert !kb_file_validate_link("index.md", "rules\\escape.md")
+
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("autoskill-kb-sec")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let data_dir = std.test.TempDir.path(dir)
+        let _ = kb_file_init_layout(data_dir, "proj_sec")
+
+        let r1 = kb_file_save_checked(data_dir, "proj_sec", "../escape.md", "# nope\n", "")
+        assert !r1.ok && r1.status == 400
+        let r2 = kb_file_save_checked(data_dir, "proj_sec", "rules/bad.sh", "echo hi\n", "")
+        assert !r2.ok && r2.status == 400
+        let r3 = kb_file_save_checked(data_dir, "proj_sec", "/tmp/abs.md", "# abs\n", "")
+        assert !r3.ok && r3.status == 400
+
+        // Oversized content (> 2 MiB) rejected with 413.
+        let chunk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let big = chunk
+        while big.len() <= KB_FILE_MAX_BYTES {
+            big.push(big.clone())
+        }
+        let r_big = kb_file_save_checked(data_dir, "proj_sec", "rules/big.md", big, "")
+        assert !r_big.ok && r_big.status == 413
+    }
+}
+
+test "kb_files: frontmatter round-trip parsing and missing source defaults to pending_review" {
+    let original = KbFileDoc {
+        meta: KbFileMeta {
+            id: "doc_login_01",
+            doc_type: "rule",
+            status: "verified",
+            source: "run:run_42",
+            updated_at: "2026-12-29T05:00:00Z",
+        },
+        body: "# Login Rule\nAlways check session cookie.\n",
+    }
+    let serialized = kb_file_serialize_doc(original)
+    let parsed = kb_file_parse_doc(serialized)
+    assert parsed.meta.id == "doc_login_01"
+    assert parsed.meta.doc_type == "rule"
+    assert parsed.meta.status == "verified"
+    assert parsed.meta.source == "run:run_42"
+    assert parsed.meta.updated_at == "2026-12-29T05:00:00Z"
+    assert parsed.body == "# Login Rule\nAlways check session cookie.\n"
+
+    // Missing source forces status = "pending_review".
+    let unsourced_raw = "---\nid: doc_no_src\ndoc_type: quirk\nstatus: verified\nupdated_at: 2026-12-29T05:00:00Z\n---\n# Unsourced\n"
+    let unsourced = kb_file_parse_doc(unsourced_raw)
+    assert unsourced.meta.id == "doc_no_src"
+    assert unsourced.meta.source == ""
+    assert unsourced.meta.status == "pending_review"
+
+    // Document without frontmatter defaults to pending_review.
+    let plain = kb_file_parse_doc("# Just Markdown\nBody.\n")
+    assert plain.meta.id == ""
+    assert plain.meta.source == ""
+    assert plain.meta.status == "pending_review"
+    assert plain.body == "# Just Markdown\nBody.\n"
+}
+
+test "kb_files: content_revision, optimistic lock 409 conflict, and duplicate ID detection" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("autoskill-kb-rev")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let data_dir = std.test.TempDir.path(dir)
+        assert kb_file_init_layout(data_dir, "proj_rev").ok
+
+        let v1 = kb_file_serialize_doc(KbFileDoc {
+            meta: KbFileMeta {
+                id: "rule_checkout",
+                doc_type: "rule",
+                status: "verified",
+                source: "spec:v1",
+                updated_at: "2026-12-29T01:00:00Z",
+            },
+            body: "# Checkout v1\n",
+        })
+        let rev1 = kb_file_content_revision(v1)
+        assert rev1.len() == 64
+        assert rev1 == kb_file_content_revision(v1)
+
+        // Create with expected_revision = "new".
+        let save1 = kb_file_save_checked(data_dir, "proj_rev", "rules/checkout.md", v1, "new")
+        assert save1.ok && save1.status == 200
+        assert save1.revision == rev1
+
+        // Creating again with "new" fails with 409 conflict.
+        let save_dup_new = kb_file_save_checked(data_dir, "proj_rev", "rules/checkout.md", v1, "new")
+        assert !save_dup_new.ok && save_dup_new.status == 409
+        assert save_dup_new.current_revision == rev1
+
+        // Saving with stale revision fails with 409.
+        let v2 = kb_file_serialize_doc(KbFileDoc {
+            meta: KbFileMeta {
+                id: "rule_checkout",
+                doc_type: "rule",
+                status: "verified",
+                source: "spec:v2",
+                updated_at: "2026-12-29T02:00:00Z",
+            },
+            body: "# Checkout v2\n",
+        })
+        let bad_rev = kb_file_save_checked(data_dir, "proj_rev", "rules/checkout.md", v2, "0000stale")
+        assert !bad_rev.ok && bad_rev.status == 409
+        assert bad_rev.error == "revision_conflict"
+        assert bad_rev.current_revision == rev1
+
+        // Saving with matching revision succeeds atomically.
+        let save2 = kb_file_save_checked(data_dir, "proj_rev", "rules/checkout.md", v2, rev1)
+        assert save2.ok && save2.status == 200
+        assert save2.revision == kb_file_content_revision(v2)
+        assert save2.revision != rev1
+
+        // Duplicate ID in another file is rejected with 409.
+        let dup_doc = kb_file_serialize_doc(KbFileDoc {
+            meta: KbFileMeta {
+                id: "rule_checkout",
+                doc_type: "flow",
+                status: "pending_review",
+                source: "",
+                updated_at: "",
+            },
+            body: "# Duplicate ID\n",
+        })
+        let save_dup_id = kb_file_save_checked(data_dir, "proj_rev", "flows/dup.md", dup_doc, "new")
+        assert !save_dup_id.ok && save_dup_id.status == 409
+        assert save_dup_id.error == "duplicate_id"
+        assert save_dup_id.conflict_path == "rules/checkout.md"
+    }
+}
+
+test "kb_files: rename preserves ID and archive delete is recoverable" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("autoskill-kb-life")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let data_dir = std.test.TempDir.path(dir)
+        assert kb_file_init_layout(data_dir, "proj_life").ok
+        let .Some(root) = kb_file_root(data_dir, "proj_life") else { assert false; return }
+
+        let content = kb_file_serialize_doc(KbFileDoc {
+            meta: KbFileMeta {
+                id: "flow_signup",
+                doc_type: "flow",
+                status: "verified",
+                source: "recording:rec_9",
+                updated_at: "2026-12-29T03:00:00Z",
+            },
+            body: "# Signup Flow\nStep 1: open /signup\n",
+        })
+        let saved = kb_file_save_checked(data_dir, "proj_life", "flows/signup_old.md", content, "new")
+        assert saved.ok
+
+        // Rename preserves ID and removes old path.
+        let ren = kb_file_rename(data_dir, "proj_life", "flows/signup_old.md", "flows/signup_new.md", saved.revision)
+        assert ren.ok && ren.status == 200
+        assert ren.path == "flows/signup_new.md"
+        assert !(std.sys.Fs.exists(std.path.join(root, "flows/signup_old.md")) ?? true)
+        let moved_raw = std.sys.Fs.read_text(std.path.join(root, "flows/signup_new.md"))?
+        let moved_doc = kb_file_parse_doc(moved_raw)
+        assert moved_doc.meta.id == "flow_signup"
+        assert moved_doc.body.contains("Step 1: open /signup")
+
+        // Recoverable archive delete moves file into .archive/.
+        let arch = kb_file_archive_delete(data_dir, "proj_life", "flows/signup_new.md", ren.revision)
+        assert arch.ok && arch.status == 200
+        assert arch.path.starts_with(".archive/")
+        assert !(std.sys.Fs.exists(std.path.join(root, "flows/signup_new.md")) ?? true)
+        let arch_raw = std.sys.Fs.read_text(std.path.join(root, arch.path))?
+        assert kb_file_parse_doc(arch_raw).meta.id == "flow_signup"
+
+        // Archived ID no longer blocks duplicate ID scan, and restore brings it back.
+        let rest = kb_file_restore_archived(data_dir, "proj_life", arch.path, "flows/signup_restored.md")
+        assert rest.ok && rest.status == 200
+        assert !(std.sys.Fs.exists(std.path.join(root, arch.path)) ?? true)
+        let rest_raw = std.sys.Fs.read_text(std.path.join(root, "flows/signup_restored.md"))?
+        assert kb_file_parse_doc(rest_raw).meta.id == "flow_signup"
+    }
+}
+
+test "kb_files: detects legacy temp directory and returns migration hint" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("autoskill-kb-legacy")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let data_dir = std.test.TempDir.path(dir)
+
+        let none_hint = kb_file_detect_legacy_dir(data_dir, "proj_leg")
+        assert !none_hint.found
+
+        let legacy_dir = std.path.join(std.path.join(std.path.join(data_dir, "projects"), "proj_leg"), "kb")
+        std.sys.Fs.make_dir_all(legacy_dir)?
+
+        let found_hint = kb_file_detect_legacy_dir(data_dir, "proj_leg")
+        assert found_hint.found
+        assert found_hint.legacy_path == legacy_dir
+        assert found_hint.hint.contains("migrate .md files")
+    }
+}

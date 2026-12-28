@@ -88,7 +88,7 @@ function normalizeSingleTraceRow(row, index) {
 }
 
 function normalizeRows(matrix) {
-  const list = matrix?.rows || matrix?.matrix || matrix?.traceability || [];
+  const list = matrix?.items || matrix?.rows || matrix?.matrix || matrix?.traceability || [];
   return Array.isArray(list) ? list.map(normalizeSingleTraceRow) : [];
 }
 
