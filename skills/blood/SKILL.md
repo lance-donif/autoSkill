@@ -1,6 +1,6 @@
 ---
 name: blood
-description: Write, test and ship Blood code, or work on the Blood compiler. Use when a task touches `.blood` files, a `package.blood` or `workspace.blood`, a Blood store directory, `@derive`, the compiler under `compiler/`, or a Blood diagnostic that needs decoding.
+description: "Write, test, lint, build, and troubleshoot Blood (`v0.0.25`) code and CLI workflows. Use when working on `.blood` files, `package.blood` or `workspace.blood`, a Blood store directory, `@derive`, Blood `std`/packages, or decoding Blood diagnostics. Do NOT use for modifying the Blood compiler itself (this repository does not contain the Blood compiler source) or for non-Blood languages."
 ---
 
 # Blood
@@ -9,7 +9,7 @@ Store-backed `.blood` language (store in the user cache; `--db DIR` / `$BLOOD_DB
 
 - **Inner loop:** edit, run `blood test` (skip `check`/`lint`; checks selected tests & what they reach; may skip untested `main()`).
 - **Finish gate (once at end):** `blood check` + `blood lint` (plus `blood build` for binaries).
-- **Compiler/repo work:** see `AGENTS.md`, `docs/compiler-workflow.md`, `docs/style.md`, `docs/invariants.md`.
+- **This repository (`autoSkill`):** see root `AGENTS.md` for `cli/` (`autoskill_bin`), `skills/`, and `frontend/` conventions (it does not document the Blood compiler).
 
 > **Pre-alpha:** No back-compat before 1.0. Crypto (`std.crypto`, `std.hash` BLAKE3, `pkg/bls`, `pkg/jwt`, `pkg/kzg`, `pkg/merkle`, `pkg/secp256k1`) and TLS (`pkg/tls`, `pkg/tls/io`, `pkg/http/tls`) are unaudited — **not for production**.
 
@@ -148,62 +148,7 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
 
 ## Install
 
-**Recommended (installer):**
-- **macOS 15+ arm64 / Linux x86-64-v3 (glibc 2.27+):** check [Releases](https://github.com/anomalyco/blood/releases) for a matching latest-release archive, then download, inspect, and run `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh` (`sh install.sh`). It installs `blood` and its precompiled `std-store` into `~/.blood` (SHA-256 verified, atomic staging). Then run `export PATH="$HOME/.blood/bin:$PATH"` and `blood --version`. Update later with `blood update` (`blood update --check` only checks; manages installs under `~/.blood/toolchains`).
-- **Linux arm64 (glibc 2.27+):** `install.sh`, `blood update`, and downloads of missing pinned versions use the `linux-arm64` archive when a release has one.
-- **Windows 10/11 x86-64-v3 (experimental in `0.x`):** native builds need Clang 16+, `lld-link`, MSVC C++ Build Tools, Windows SDK. If [Releases](https://github.com/anomalyco/blood/releases) has a Windows ZIP, download, inspect, and run `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1` in PowerShell 5.1 or 7 (`powershell -File install.ps1` or `pwsh -File install.ps1`); it adds `$env:LOCALAPPDATA\Programs\Blood\bin` to user `PATH`. Open a new terminal and run `blood --version`. Otherwise see `docs/windows-bootstrap.md` in the Blood repo.
-
-**Manual verified archive install (into `~/.local/blood`):** one archive per host plus `SHA256SUMS.txt`; each archive holds `blood` and its precompiled `std-store`, which must stay together in `~/.local/blood`. No GitHub account or `gh` is needed:
-
-```sh
-(
-  set -eu
-  ver=0.0.25
-  platform=$(uname -sm) || exit 1
-  case "$platform" in
-    "Darwin arm64") host=macos-arm64 ;;
-    "Linux x86_64") host=linux-x86_64 ;;
-    "Linux aarch64") host=linux-arm64 ;;
-    *) echo "no prebuilt blood $ver for $platform" >&2; exit 1 ;;
-  esac
-  [ -n "$HOME" ] || exit 1
-  dir="$HOME/.local/blood"
-  if [ -e "$dir" ] || [ -L "$dir" ]; then echo "$dir already exists" >&2; exit 1; fi
-  mkdir -p "$HOME/.local" || exit 1
-  tmp=$(mktemp -d "$HOME/.local/blood.XXXXXX") || exit 1
-  [ -n "$tmp" ] || exit 1
-  cleanup() {
-    rc=$?
-    if [ ! -L "$tmp" ] && [ ! -L "$tmp/install" ] &&
-       [ ! -L "$tmp/install/std-store" ] && [ -d "$tmp/install/std-store" ]; then
-      find -P "$tmp/install/std-store" -type d -exec chmod u+w {} + || :
-    fi
-    rm -rf "$tmp" || :
-    return "$rc"
-  }
-  trap cleanup EXIT
-  archive="blood-$ver-$host.tar.gz"
-  base="https://github.com/anomalyco/blood/releases/download/v$ver"
-  curl -fsSL "$base/$archive" -o "$tmp/$archive" || exit 1
-  curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt" || exit 1
-  (
-    cd -- "$tmp" || exit 1
-    grep "  $archive\$" SHA256SUMS.txt > archive.sha256 || exit 1
-    if command -v sha256sum >/dev/null; then sha256sum -c archive.sha256 || exit 1
-    else shasum -a 256 -c archive.sha256 || exit 1; fi
-  ) || exit 1
-  mkdir "$tmp/install" || exit 1
-  tar -xzf "$tmp/$archive" -C "$tmp/install" || exit 1
-  if [ ! -x "$tmp/install/blood" ] ||
-     [ ! -s "$tmp/install/std-store/sysroot.k2" ]; then
-    echo "expected blood and its standard library at the archive root" >&2
-    exit 1
-  fi
-  mv "$tmp/install" "$dir" || exit 1
-); [ $? -eq 0 ] && export PATH="$HOME/.local/blood:$PATH" && "$HOME/.local/blood/blood" --version
-```
-
-Intel macOS is cross-compile only. `blood guide` prints a minimal package, workflow and core laws.
+Supports **macOS 15+ arm64**, **Linux x86-64-v3** (glibc 2.27+), **Linux arm64** (glibc 2.27+), and experimental **Windows 10/11 x86-64-v3** (Intel macOS is cross-compile only). Read [references/install.md](references/install.md) only when installing or upgrading the Blood toolchain (official `install.sh` / `install.ps1` installers and the SHA-256 verified manual archive script for `v0.0.25`).
 
 ## Where to read next
 
@@ -212,8 +157,12 @@ Intel macOS is cross-compile only. `blood guide` prints a minimal package, workf
 | One topic, offline | `blood guide packages\|ffi\|effects\|bytes\|concurrency\|testing\|ui\|perf` |
 | A `std` function | Signatures above; in a project, `blood map --sig 'std.text.*'` or `'std.*gzip*'` |
 | One definition | `blood show --docs std.sys.run_bytes std.time.parse_rfc3339`; plain `blood show` adds fields/variants |
-| A package | `README.md` under `pkg/`, or `blood map --sig 'csv.*'` once added |
-| A whole program | `examples/` |
-| Language rules, errors, surprises | `references/{language,errors,traps}.md` |
+| A package | `blood guide packages`, or `blood map --sig 'csv.*'` once added |
 | Style and naming | `blood guide style\|naming` |
 | Upgrading Blood | `blood guide upgrading` (`UPGRADE.md`, `api-diff.txt`, `blood rewrite`, `blood pkg update`) |
+
+Reference files (read on demand):
+- [references/language.md](references/language.md) — Read when you need full syntax, visibility, ownership, types, control flow, services, closures, traits, text/bytes, or test rules.
+- [references/errors.md](references/errors.md) — Read when decoding Blood checker diagnostics and compiler error messages.
+- [references/traps.md](references/traps.md) — Read when debugging diagnostic examples, CLI refusals, runtime traps, silent-clone defaults, or visibility/scanner surprises.
+- [references/install.md](references/install.md) — Read when installing or upgrading the Blood toolchain (recommended installers and manual SHA-256 verified archive script).
