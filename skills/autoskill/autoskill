@@ -11,12 +11,13 @@ case "$(uname -m)" in
   *) ARCH_TARGET="" ;;
 esac
 
+export AUTOSKILL_ROOT="${AUTOSKILL_ROOT:-${BUNDLE_ROOT}}"
+if [ -d "${BUNDLE_ROOT}/frontend" ] && [ -z "${AUTOSKILL_UI_DIR:-}" ]; then
+  export AUTOSKILL_UI_DIR="${BUNDLE_ROOT}/frontend"
+fi
+
 if [ -n "${ARCH_TARGET}" ] && [ -d "${BUNDLE_ROOT}/vendor/${ARCH_TARGET}" ]; then
   VENDOR_DIR="${BUNDLE_ROOT}/vendor/${ARCH_TARGET}"
-  export AUTOSKILL_ROOT="${AUTOSKILL_ROOT:-${BUNDLE_ROOT}}"
-  if [ -d "${BUNDLE_ROOT}/frontend" ] && [ -z "${AUTOSKILL_UI_DIR:-}" ]; then
-    export AUTOSKILL_UI_DIR="${BUNDLE_ROOT}/frontend"
-  fi
   if [ -x "${VENDOR_DIR}/node/bin/node" ]; then
     export AUTOSKILL_NODE_BIN="${AUTOSKILL_NODE_BIN:-${VENDOR_DIR}/node/bin/node}"
     export PATH="${VENDOR_DIR}/node/bin:${BUNDLE_ROOT}/node_modules/.bin:${PATH}"
@@ -47,11 +48,13 @@ elif command -v autoskill-blood >/dev/null 2>&1; then
 elif command -v blood >/dev/null 2>&1 && [ -f "${BUNDLE_ROOT}/workspace.blood" ]; then
   cd "${BUNDLE_ROOT}"
   exec blood run autoskill_bin.main -- "$@"
-elif [ -x "${BLOOD_HOME:-/tmp/blood-home}/bin/blood" ] && [ -f "${BUNDLE_ROOT}/workspace.blood" ]; then
-  BLOOD_BIN="${BLOOD_HOME:-/tmp/blood-home}/bin/blood"
-  cd "${BUNDLE_ROOT}"
-  exec "${BLOOD_BIN}" run autoskill_bin.main -- "$@"
-else
-  echo '{"error":"autoskill-blood binary not found. Set AUTOSKILL_BLOOD_BIN or run from an offline bundle / repo with blood installed."}' >&2
-  exit 3
+elif [ -f "${BUNDLE_ROOT}/workspace.blood" ]; then
+  for BLOOD_BIN in "${BLOOD_HOME:-/tmp/blood-home}/bin/blood" "${BLOOD_HOME:-/tmp/blood-home}/blood"; do
+    if [ -x "${BLOOD_BIN}" ]; then
+      cd "${BUNDLE_ROOT}"
+      exec "${BLOOD_BIN}" run autoskill_bin.main -- "$@"
+    fi
+  done
 fi
+echo '{"error":"autoskill-blood binary not found. Set AUTOSKILL_BLOOD_BIN or run from an offline bundle / repo with blood installed."}' >&2
+exit 3

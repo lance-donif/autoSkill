@@ -25,19 +25,18 @@ window.__ModuleLoader__.load({
       }
     }
 
-    async function resolveOrigin(signal) {
+    async function resolveHost(signal) {
       try {
         const res = await fetch('api/autoskill.host', { credentials: 'same-origin', cache: 'no-store', signal });
         if (res.ok) {
           const data = await res.json();
-          if (data?.status !== 'ready') return null;
-          const origin = parseOrigin(data?.dashboard_origin);
-          if (origin) return origin;
+          if (data?.status === 'starting') return { starting: true, origin: null };
+          if (data?.status === 'ready') return { starting: false, origin: parseOrigin(data.dashboard_origin) };
         }
       } catch {
         // Never send the user to another process on a guessed port.
       }
-      return null;
+      return { starting: false, origin: null };
     }
 
     function openBrowserTab(ctx, url) {
@@ -51,22 +50,31 @@ window.__ModuleLoader__.load({
 
     exports.inject = ['slots', 'layout', 'sidebarRight'];
     exports.apply = (ctx) => {
-      let origin = null;
+      let host = { starting: true, origin: null };
+      let retry;
+      let pending;
       let disposed = false;
       const listeners = new Set();
       const emit = () => { for (const fn of listeners) fn(); };
 
       async function refresh() {
+        if (disposed) return;
+        clearTimeout(retry);
+        pending?.abort();
         const controller = new AbortController();
+        pending = controller;
         const timer = setTimeout(() => controller.abort(), 5000);
         try {
-          const next = await resolveOrigin(controller.signal);
-          if (!disposed && next !== origin) {
-            origin = next;
+          const next = await resolveHost(controller.signal);
+          if (disposed || pending !== controller) return;
+          if (next.starting) retry = setTimeout(refresh, 500);
+          if (next.starting !== host.starting || next.origin !== host.origin) {
+            host = next;
             emit();
           }
         } finally {
           clearTimeout(timer);
+          if (pending === controller) pending = null;
         }
       }
 
@@ -74,10 +82,12 @@ window.__ModuleLoader__.load({
         listeners.add(fn);
         return () => listeners.delete(fn);
       };
-      const getOrigin = () => origin;
+      const getHost = () => host;
 
       const Panel = () => {
-        const currentOrigin = React.useSyncExternalStore(subscribe, getOrigin, getOrigin);
+        const { origin: currentOrigin, starting } = React.useSyncExternalStore(subscribe, getHost, getHost);
+        if (starting) return h('section', { style: STYLE.card },
+          h('p', { role: 'status' }, '仪表盘启动中，就绪后将自动连接。'));
         if (!currentOrigin) return h('section', { style: STYLE.card },
           h('p', null, '仪表盘尚未就绪，请检查服务、端口和数据目录。'),
           h('button', { type: 'button', onClick: refresh }, '重新连接'));
@@ -98,7 +108,7 @@ window.__ModuleLoader__.load({
           const btn = iconRef.current?.closest('button');
           if (!btn) return undefined;
           const onClick = (event) => {
-            if (origin && openBrowserTab(ctx, origin + '/#/dashboard')) {
+            if (host.origin && openBrowserTab(ctx, host.origin + '/#/dashboard')) {
               event.preventDefault();
               event.stopPropagation();
             }
@@ -116,7 +126,12 @@ window.__ModuleLoader__.load({
       void refresh();
       ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: 'autoskill-dashboard' }, Panel)), 'autoskill: dashboard panel');
       ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: 'autoskill-dashboard', order: 30, label: () => 'autoSkill 仪表盘' }, Icon)), 'autoskill: dashboard nav');
-      ctx.effect(() => () => { disposed = true; listeners.clear(); }, 'autoskill: shell lifetime');
+      ctx.effect(() => () => {
+        disposed = true;
+        clearTimeout(retry);
+        pending?.abort();
+        listeners.clear();
+      }, 'autoskill: shell lifetime');
     };
     return module.exports;
   },

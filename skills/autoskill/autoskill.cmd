@@ -4,9 +4,10 @@ set "SCRIPT_DIR=%~dp0"
 for %%I in ("%SCRIPT_DIR%..\..") do set "BUNDLE_ROOT=%%~fI"
 set "VENDOR_DIR=%BUNDLE_ROOT%\vendor\win-x64"
 
+if not defined AUTOSKILL_ROOT set "AUTOSKILL_ROOT=%BUNDLE_ROOT%"
+if not defined AUTOSKILL_UI_DIR if exist "%BUNDLE_ROOT%\frontend" set "AUTOSKILL_UI_DIR=%BUNDLE_ROOT%\frontend"
+
 if exist "%VENDOR_DIR%" (
-  if not defined AUTOSKILL_ROOT set "AUTOSKILL_ROOT=%BUNDLE_ROOT%"
-  if not defined AUTOSKILL_UI_DIR if exist "%BUNDLE_ROOT%\frontend" set "AUTOSKILL_UI_DIR=%BUNDLE_ROOT%\frontend"
   if exist "%VENDOR_DIR%\node\node.exe" (
     if not defined AUTOSKILL_NODE_BIN set "AUTOSKILL_NODE_BIN=%VENDOR_DIR%\node\node.exe"
     set "PATH=%VENDOR_DIR%\node;%BUNDLE_ROOT%\node_modules\.bin;%PATH%"
@@ -42,10 +43,12 @@ exit /b %AUTOSKILL_EXIT%
 
 :try_blood_home
 if not defined BLOOD_HOME goto missing
-if not exist "%BLOOD_HOME%\bin\blood.exe" goto missing
+set "BLOOD_TOOL=%BLOOD_HOME%\bin\blood.exe"
+if not exist "%BLOOD_TOOL%" set "BLOOD_TOOL=%BLOOD_HOME%\blood.exe"
+if not exist "%BLOOD_TOOL%" goto missing
 if not exist "%BUNDLE_ROOT%\workspace.blood" goto missing
 pushd "%BUNDLE_ROOT%"
-"%BLOOD_HOME%\bin\blood.exe" run autoskill_bin.main -- %*
+"%BLOOD_TOOL%" run autoskill_bin.main -- %*
 set "AUTOSKILL_EXIT=%ERRORLEVEL%"
 popd
 exit /b %AUTOSKILL_EXIT%

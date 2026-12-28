@@ -4,7 +4,9 @@ priv fn pw_env() -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = []
     for key in ["PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
                 "LOCALAPPDATA", "APPDATA", "TMP", "TEMP", "TMPDIR", "LANG", "LC_ALL",
-                "DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+                "DISPLAY", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "DBUS_SESSION_BUS_ADDRESS",
+                "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+                "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
                 "PLAYWRIGHT_BROWSERS_PATH", "AUTOSKILL_BROWSER_PATH"] {
         if std.sys.Env.var_non_empty(key) is .Some(v) { env.push("$key=$v") }
     }
@@ -31,7 +33,7 @@ priv fn pw_write_config(session: str) -> Option<str> needs { std.sys.Env, std.sy
 }
 
 priv fn pw_browser_config(session: str, headed: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let .Some(exe) = std.sys.Env.var_non_empty("AUTOSKILL_BROWSER_PATH") else { return .None }
+    let exe = browser_executable() ?? return .None
     let tmp = std.sys.temp_dir()
     let cfg_path = std.path.join(tmp, "autoskill-pw-$session.json")
     let json = "{\"browser\":{\"launchOptions\":{\"executablePath\":${std.json.encode(exe)},\"headless\":${!headed}}}}"
@@ -101,13 +103,14 @@ priv fn pw_close(session: str, cfg_path: Option<str>) needs { std.sys.Env, std.s
 }
 
 priv fn run_pw_checked(session: str, pw_cmd: str, args: Vec<str>) -> (u8, bool, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if session != "" && !is_valid_id(session) { return (126, false, "", "invalid_browser_session") }
     if !validate_pw_command(pw_cmd, "") { return (126, false, "", "denied_playwright_command") }
     for a in args {
         if !validate_pw_command(pw_cmd, a) { return (126, false, "", "denied_playwright_flag") }
     }
     let norm_cmd = std.text.ascii_lower_str(pw_cmd.trim())
     let has_cfg = false
-    let cfg_path: Option<str> = if norm_cmd == "open" { pw_write_config(if session != "" { session } else { "default" }) } else { .None }
+    let cfg_path: Option<str> = if norm_cmd == "open" { pw_browser_config(if session != "" { session } else { "default" }, args.contains("--headed")) } else { .None }
     let argv: Vec<str> = [pw_cmd.clone()]
     if cfg_path is .Some(p) {
         argv.push("--config=$p")
@@ -115,7 +118,7 @@ priv fn run_pw_checked(session: str, pw_cmd: str, args: Vec<str>) -> (u8, bool, 
     }
     for a in args { argv.push(a.clone()) }
     let cmd = pw_command()
-    if session != "" && is_valid_id(session) { cmd.args.push("-s=$session") }
+    if session != "" { cmd.args.push("-s=$session") }
     for a in argv { cmd.args.push(a.clone()) }
     cmd.env = .Some(pw_env())
     let (ok, timed_out, out_raw, err_raw) = run_detached_capture(cmd, 30_000_000_000)
@@ -126,7 +129,7 @@ priv fn run_pw_checked(session: str, pw_cmd: str, args: Vec<str>) -> (u8, bool, 
     }
     let code: u8 = if ok { 0 } else if timed_out { 124 } else { 1 }
     let clean_out = scrub_multiline(out_raw, 16384)
-    let clean_err = if timed_out { "playwright_cli_timeout".clone() } else if err_raw == "playwright_cli_spawn_failed" { err_raw } else { scrub_text(err_raw, 2048) }
+    let clean_err = if timed_out { "playwright_cli_timeout" } else { scrub_text(err_raw, 2048) }
     (code, timed_out, clean_out, clean_err)
 }
 

@@ -3,6 +3,16 @@ import { api, attempt, fmtDuration, fmtNumber, fmtPercent, h, href, icon, toast 
 import { statePill } from '../status-view.js';
 import { EIGHT_METRICS, readMetricDetail } from '../coverage-metrics.js';
 
+export async function downloadCases(projectId) {
+  const {xlsx} = await api(`/projects/${encodeURIComponent(projectId)}/report/xlsx`, {method:'POST', body:{}});
+  const bytes = Uint8Array.from(atob(xlsx), ch => ch.charCodeAt(0));
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([bytes], {type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
+  link.download = '测试用例.xlsx';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
 let includeCoverageSummary = true;
 
 export function isCoverageReportEnabled() {

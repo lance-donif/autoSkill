@@ -46,6 +46,7 @@ priv struct KbUpsertBody {
 
 @derive(std.Json)
 priv struct RecStepBody {
+    label: str = ""
     recording_id: str
     action: str
     by: str = ""
@@ -451,6 +452,103 @@ priv fn settings_response_json(s: SettingsItem, data_id: str) -> str {
     "{\"data_id\":${std.json.encode(data_id)},\"theme\":${std.json.encode(s.theme)},\"browser\":${std.json.encode(s.browser)},\"loopback_only\":${s.loopback_only},\"default_timeout_ms\":${s.default_timeout_ms},\"runner\":${std.json.encode(s.runner)},\"headed\":${s.headed},\"sync_dir\":${std.json.encode(s.sync_dir)},\"error_dir\":${std.json.encode(s.error_dir)},\"dashboard\":{\"theme\":${std.json.encode(dash_theme)},\"headed\":${s.headed},\"engine\":\"playwright\"},\"dashboard_defaults\":{\"theme\":\"light\",\"headed\":true,\"engine\":\"playwright\"},\"dsh_compaction\":$dsh_json,\"jev\":$jev_json}"
 }
 
+// Only public step descriptions belong on the dashboard. Never send recorded inputs,
+// URLs, selectors, browser session names or generated scripts here.
+@derive(std.Json)
+priv struct FlowStep {
+    action: str
+    label: str
+}
+
+@derive(std.Json)
+priv struct UiFlow {
+    project_id: str
+    project_name: str
+    title: str
+    status: str
+    run_id: str = ""
+    completed_steps: u64 = 0
+    report_exported: bool = false
+    steps: Vec<FlowStep> = []
+}
+
+priv fn ui_flow(state: PersistedState, rec: RecordingSession, run_id: str) -> UiFlow {
+    let flow = UiFlow {
+        project_id: rec.project_id.clone(), project_name: rec.project_id.clone(),
+        title: scrub_text(rec.title, 200), status: rec.status.clone()
+    }
+    if find_project_index(state.projects, rec.project_id) is .Some(i) {
+        flow.project_name = scrub_text(state.projects[i].name, 120)
+    }
+    for step in rec.steps {
+        flow.steps.push(FlowStep { action: step.action.clone(), label: scrub_text(step.label, 160) })
+    }
+    let i = state.runs.len()
+    while i > 0 {
+        i -= 1
+        let run = state.runs[i]
+        if run_id != "" && run.id != run_id { continue }
+        if run.recording_id != rec.id || run.project_id != rec.project_id || run.case_id != rec.case_id { continue }
+        flow.status = run.status.clone()
+        flow.run_id = run.id.clone()
+        flow.completed_steps = run.completed_steps
+        flow.report_exported = run.report_exported
+        break
+    }
+    flow
+}
+
+priv fn recording_for_run(state: PersistedState, run: RunItem) -> Option<u64> {
+    if run.recording_id == "" { return .None }
+    state.recordings.find_index { r => r.id == run.recording_id && r.project_id == run.project_id && r.case_id == run.case_id }
+}
+
+priv fn run_screenshot(data_dir: str, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let parts = path.split("/")
+    if parts.len() != 6 || parts[3] == "" || !is_valid_id(parts[3]) || parts[4] != "screenshots" { return .None }
+    let number = std.num.parse_u64(parts[5]) ?? return .None
+    if number == 0 || parts[5] != "$number" { return .None }
+    let state = load_state(data_dir) ?? return .None
+    let ri = state.runs.find_index({ r => r.id == parts[3] }) ?? return .None
+    let run = state.runs[ri]
+    let idx = recording_for_run(state, run) ?? return .None
+    let steps = state.recordings[idx].steps
+    if number > run.completed_steps || number > steps.len() || steps[number - 1].action != "screenshot" { return .None }
+    let file = screenshot_path(data_dir, run.id, number, false) ?? return .None
+    read_screenshot(file)
+}
+
+priv fn dashboard_flow(state: PersistedState) -> str {
+    if state.recordings.len() == 0 { return "null" }
+    let latest: u64 = 0
+    let i: u64 = 1
+    while i < state.recordings.len() {
+        if state.recordings[i].activity_revision >= state.recordings[latest].activity_revision { latest = i }
+        i += 1
+    }
+    std.json.encode(ui_flow(state, state.recordings[latest], ""))
+}
+
+priv fn run_state_json(status: str) -> str {
+    let pass: u64 = if status == "passed" { 1 } else { 0 }
+    let fail: u64 = if status == "failed" { 1 } else { 0 }
+    let phase = if pass + fail > 0 { "completed" } else { status.clone() }
+    let outcome = if pass == 1 { "pass" } else if fail == 1 { "fail" } else { "not_run" }
+    "{\"phase\":${std.json.encode(phase)},\"outcome\":\"$outcome\",\"passed\":$pass,\"failed\":$fail,\"blocked\":0,\"unexecuted\":${1 - pass - fail}}"
+}
+
+priv fn run_list_item(r: RunItem, projects: Vec<ProjectItem>) -> str {
+    let pname = r.project_id.clone()
+    if find_project_index(projects, r.project_id) is .Some(i) { pname = projects[i].name.clone() }
+    let rp: u64 = if r.status == "passed" { 1 } else { 0 }
+    let rf: u64 = if r.status == "failed" { 1 } else { 0 }
+    let done = rp + rf
+    let engine = if r.kind == "api" { "http" } else { "playwright" }
+    let status = if rp == 1 { "Pass" } else if rf == 1 { "Fail" } else if r.status == "running" { "Running" }
+        else if r.status == "queued" { "Queued" } else { r.status.clone() }
+    "{\"id\":${std.json.encode(r.id)},\"project_id\":${std.json.encode(r.project_id)},\"project_name\":${std.json.encode(pname)},\"case_id\":${std.json.encode(r.case_id)},\"status\":${std.json.encode(status)},\"raw_status\":${std.json.encode(r.status)},\"reason\":${std.json.encode(r.reason)},\"kind\":${std.json.encode(r.kind)},\"trigger\":\"manual\",\"engine\":\"$engine\",\"total\":1,\"done\":$done,\"executed\":$done,\"passed\":$rp,\"failed\":$rf,\"state\":${run_state_json(r.status)}}"
+}
+
 priv fn scope_projects(state: PersistedState, ids: str) -> PersistedState {
     let selected = ids.replace("%2C", ",").replace("%2c", ",").split(",")
     let out = PersistedState {}
@@ -513,7 +611,7 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
                 let ctitle = r.case_id.clone()
                 for c in state.cases { if c.project_id == r.project_id && c.id == r.case_id { ctitle = c.title.clone(); break } }
                 if fail_cnt > 0 { fail_items.push(",") }
-                fail_items.push("{\"run_id\":${std.json.encode(r.id)},\"case_id\":${std.json.encode(r.case_id)},\"case_title\":${std.json.encode(ctitle)},\"project_id\":${std.json.encode(r.project_id)},\"project_name\":${std.json.encode(pname)},\"category\":\"functional\",\"reason\":${std.json.encode(r.reason)},\"actual\":${std.json.encode(r.reason)},\"status\":\"Fail\",\"state\":{\"passed\":0,\"failed\":1,\"blocked\":0,\"unexecuted\":0}}")
+                fail_items.push("{\"run_id\":${std.json.encode(r.id)},\"case_id\":${std.json.encode(r.case_id)},\"case_title\":${std.json.encode(ctitle)},\"project_id\":${std.json.encode(r.project_id)},\"project_name\":${std.json.encode(pname)},\"category\":\"functional\",\"reason\":${std.json.encode(r.reason)},\"actual\":${std.json.encode(r.reason)},\"status\":\"Fail\",\"state\":${run_state_json(r.status)}}")
                 fail_cnt += 1
                 if fail_cnt >= 6 { break }
             }
@@ -523,20 +621,14 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
         let ri = state.runs.len()
         while ri > 0 && rec_cnt < 6 {
             ri -= 1
-            let r = state.runs[ri].clone()
-            let pname = r.project_id.clone()
-            for pr in state.projects { if pr.id == r.project_id { pname = pr.name.clone(); break } }
-            let rp: u64 = if r.status == "passed" { 1 } else { 0 }
-            let rf: u64 = if r.status == "failed" { 1 } else { 0 }
-            let st_label = if r.status == "passed" { "Pass" } else if r.status == "failed" { "Fail" } else { r.status.clone() }
             if rec_cnt > 0 { rec_items.push(",") }
-            rec_items.push("{\"id\":${std.json.encode(r.id)},\"project_id\":${std.json.encode(r.project_id)},\"project_name\":${std.json.encode(pname)},\"status\":${std.json.encode(st_label)},\"trigger\":\"manual\",\"engine\":\"playwright\",\"total\":1,\"done\":1,\"passed\":$rp,\"failed\":$rf,\"state\":{\"passed\":$rp,\"failed\":$rf,\"blocked\":0,\"unexecuted\":0}}")
+            rec_items.push(run_list_item(state.runs[ri], state.projects))
             rec_cnt += 1
         }
         let exec_n = pass_n + fail_n + other_n
         let enabled: u64 = 0
         for t in state.tasks { if t.enabled { enabled += 1 } }
-        let body = "{\"ok\":true,\"projects\":${state.projects.len()},\"cases\":${state.cases.len()},\"runs\":${state.runs.len()},\"recordings\":${state.recordings.len()},\"passed\":$pass_n,\"failed\":$fail_n,\"other\":$other_n,\"pass_rate_bps\":$rate_json,\"summary\":{\"results\":{\"executions\":$exec_n,\"passed\":$pass_n,\"failed\":$fail_n,\"blocked\":0},\"cases\":{\"total\":${state.cases.len()},\"ui\":$ui_n,\"api\":$api_n,\"added\":0},\"runs\":{\"total\":${state.runs.len()},\"latest_batch\":{\"pass_rate\":$pr_dec,\"passed\":$pass_n,\"failed\":$fail_n,\"blocked\":0,\"total\":$exec_n}},\"trend\":{\"unit\":\"day\",\"points\":[]},\"tasks\":{\"total\":${state.tasks.len()},\"enabled\":$enabled,\"paused\":${state.tasks.len() - enabled},\"tasks\":${std.json.encode(state.tasks)}}},\"failures\":{\"items\":[$fail_items],\"total\":$fail_n},\"recent\":{\"items\":[$rec_items],\"total\":${state.runs.len()}}}"
+        let body = "{\"ok\":true,\"projects\":${state.projects.len()},\"cases\":${state.cases.len()},\"runs\":${state.runs.len()},\"recordings\":${state.recordings.len()},\"flow\":${dashboard_flow(state)},\"passed\":$pass_n,\"failed\":$fail_n,\"other\":$other_n,\"pass_rate_bps\":$rate_json,\"summary\":{\"results\":{\"executions\":$exec_n,\"passed\":$pass_n,\"failed\":$fail_n,\"blocked\":0},\"cases\":{\"total\":${state.cases.len()},\"ui\":$ui_n,\"api\":$api_n,\"added\":0},\"runs\":{\"total\":${state.runs.len()},\"latest_batch\":{\"pass_rate\":$pr_dec,\"passed\":$pass_n,\"failed\":$fail_n,\"blocked\":0,\"total\":$exec_n}},\"trend\":{\"unit\":\"day\",\"points\":[]},\"tasks\":{\"total\":${state.tasks.len()},\"enabled\":$enabled,\"paused\":${state.tasks.len() - enabled},\"tasks\":${std.json.encode(state.tasks)}}},\"failures\":{\"items\":[$fail_items],\"total\":$fail_n},\"recent\":{\"items\":[$rec_items],\"total\":${state.runs.len()}}}"
         return rr(200, "OK", body, state, false)
     }
     if m == "GET" && p == "/api/state-revision" { return rr(200, "OK", "{\"revision\":${state.revision}}", state, false) }
@@ -610,15 +702,8 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
         let rcnt: u64 = 0
         for r in state.runs {
             if pid != "" && r.project_id != pid { continue }
-            let pname = r.project_id.clone()
-            for pr in state.projects { if pr.id == r.project_id { pname = pr.name.clone(); break } }
-            let rp: u64 = if r.status == "passed" { 1 } else { 0 }
-            let rf: u64 = if r.status == "failed" { 1 } else { 0 }
-            let ru: u64 = if rp == 0 && rf == 0 { 1 } else { 0 }
-            let rex = rp + rf
-            let st_label = if rp == 1 { "Pass" } else if rf == 1 { "Fail" } else { r.status.clone() }
             if rcnt > 0 { ritems.push(",") }
-            ritems.push("{\"id\":${std.json.encode(r.id)},\"project_id\":${std.json.encode(r.project_id)},\"project_name\":${std.json.encode(pname)},\"case_id\":${std.json.encode(r.case_id)},\"status\":${std.json.encode(st_label)},\"raw_status\":${std.json.encode(r.status)},\"reason\":${std.json.encode(r.reason)},\"kind\":${std.json.encode(r.kind)},\"total\":1,\"done\":$rex,\"executed\":$rex,\"passed\":$rp,\"failed\":$rf,\"state\":{\"passed\":$rp,\"failed\":$rf,\"blocked\":0,\"unexecuted\":$ru}}")
+            ritems.push(run_list_item(r, state.projects))
             rcnt += 1
         }
         return rr(200, "OK", "{\"items\":[$ritems],\"total\":$rcnt}", state, false)
@@ -651,7 +736,15 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
     }
     if m == "GET" && p.starts_with("/api/runs/") && p.len() > 10 {
         let rid = p[10..p.len()]
-        for r in state.runs { if r.id == rid { return rr(200, "OK", std.json.encode(r), state, false) } }
+        for r in state.runs {
+            if r.id != rid { continue }
+            let body = std.json.encode(r)
+            if recording_for_run(state, r) is .Some(idx) {
+                let flow = ui_flow(state, state.recordings[idx], rid)
+                return rr(200, "OK", "${body[0..body.len() - 1]},\"flow\":${std.json.encode(flow)}}", state, false)
+            }
+            return rr(200, "OK", body, state, false)
+        }
         return rr_err(404, "Not Found", "run_not_found", state)
     }
     if m == "DELETE" && p == "/api/runs" {
@@ -695,7 +788,7 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
     if m == "POST" && p == "/api/recordings/step" {
         let b = std.json.decode<RecStepBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
         let next = state.clone()
-        let (st, body, dirty) = rec_step(mut next, b.recording_id, RecordedStep { action: b.action, by: b.by, target: b.target, value: b.value })
+        let (st, body, dirty) = rec_step(mut next, b.recording_id, RecordedStep { label: b.label, action: b.action, by: b.by, target: b.target, value: b.value })
         return rr(st, if st == 200 { "OK" } else { "Error" }, body, next, dirty)
     }
     if m == "POST" && (p == "/api/recordings/undo" || p == "/api/recordings/cancel" || p == "/api/recordings/finish") {
@@ -1232,6 +1325,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
             let keep_alive = false
             let should_close = false
             let resp_out = ""
+            let image: Vec<u8> = []
             match read_http_request_strict(client) {
                 .Closed => { break }
                 .TooLarge => { resp_out = http_json_response(413, "Payload Too Large", "{\"error\":\"payload_too_large\"}"); should_close = true }
@@ -1247,6 +1341,15 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             if asset == "" { resp_out = http_json_response(403, "Forbidden", "{\"error\":\"invalid_static_path\"}") }
                             else if !(std.sys.Fs.exists(asset) ?? false) { resp_out = http_json_response(404, "Not Found", "{\"error\":\"ui_asset_not_found\"}") }
                             else { resp_out = http_typed_response(200, "OK", static_content_type(asset), std.sys.Fs.read_text(asset) ?? "") }
+                        }
+                    } else if req.method == "GET" && req.path.starts_with("/api/runs/") && req.path.contains("/screenshots/") {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else if run_screenshot(data_dir, req.path) is .Some(png) {
+                            image = png
+                            resp_out = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: ${image.len()}\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+                        } else {
+                            resp_out = http_json_response(404, "Not Found", "{\"error\":\"screenshot_not_found\"}")
                         }
                     } else if req.method == "POST" && req.path == "/api/browser/run-pw" {
                         if !validate_request_boundary(req.host, req.origin) {
@@ -1378,6 +1481,9 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                 }
             }
             let _ = std.sys.Net.send(client, std.bytes.of_str(resp_out).view_of()) catch { std.sys.IoError { .. } => { should_close = true } }
+            if image.len() > 0 {
+                let _ = std.sys.Net.send(client, image.view_of()) catch { std.sys.IoError { .. } => { should_close = true } }
+            }
             served += 1
             conn_reqs += 1
             if should_close || !keep_alive { break }

@@ -110,6 +110,37 @@ test "recording state machine is idempotent, emits playwright-cli script, and gu
     assert !modal_scr.contains("--format=json #") && modal_scr.contains("closest(dialog)")
 }
 
+test "screenshot steps are scoped, need a final oracle and keep private fields off the dashboard" {
+    let start = RecordedStep { action: "goto", by: "", target: "", value: "https://example.org/private" }
+    let image = RecordedStep { action: "screenshot", by: "css", target: "#target", label: "保存原图", value: "" }
+    let check = RecordedStep { action: "assert_visible", by: "css", target: "#target", value: "" }
+    assert validate_recorded_step(image)
+    let rec = RecordingSession {
+        id: "capture", project_id: "docs", case_id: "article", title: "查看文章", status: "finalized",
+        steps: [start, image], generated_script: "", browser_session: "private_session"
+    }
+    assert !replay_valid_steps(rec)
+    rec.steps.push(check)
+    assert replay_valid_steps(rec)
+    let script = compile_recording_script(rec.title, rec.steps)
+    assert script.contains("screenshot \"css=#target\" --filename=step-2.png")
+    let st = empty_state()
+    st.recordings.push(rec.clone())
+    let desc = dashboard_flow(st)
+    assert desc.contains("保存原图") && !desc.contains("#target") && !desc.contains("private")
+    let run = RunItem { id: "one", project_id: "docs", case_id: "article", status: "running", reason: "", recording_id: "capture", completed_steps: 1 }
+    st.runs.push(run.clone())
+    assert ui_flow(st, rec, "one").completed_steps == 1
+    run.id = "two"
+    run.status = "failed"
+    run.completed_steps = 2
+    st.runs.push(run)
+    assert ui_flow(st, rec, "").status == "failed"
+    assert ui_flow(st, rec, "one").completed_steps == 1
+    let old = std.json.decode<RunItem>(r#"{"id":"old","project_id":"docs","case_id":"article","status":"passed","reason":""}"#)?
+    assert old.recording_id == "" && old.completed_steps == 0 && !old.report_exported
+}
+
 test "API replay rejects status-only oracles, passes strong checks, and archives failures to KB" {
     let weak = CaseItem { id: "weak", project_id: "demo", title: "Weak", kind: "api", oracle_status: 200 }
     assert !validate_api_case_oracle(weak)

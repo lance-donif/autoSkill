@@ -5,15 +5,7 @@ import { projectIndex } from '../shell.js';
 import { Glyph } from '../ui-components.js';
 import { readMetricDetail } from '../coverage-metrics.js';
 
-async function downloadCases(projectId) {
-  const {xlsx} = await api(`/projects/${encodeURIComponent(projectId)}/report/xlsx`, {method:'POST', body:{}});
-  const bytes = Uint8Array.from(atob(xlsx), ch => ch.charCodeAt(0));
-  const link = document.createElement('a');
-  link.href = URL.createObjectURL(new Blob([bytes], {type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
-  link.download = '测试用例.xlsx';
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-}
+import { downloadCases } from './report-controls.js';
 
 const COVERAGE_METRICS = [
   { key: 'feature_design_coverage', aliases: ['feature_design_coverage'], label: '功能设计覆盖率', def: '已设计场景的功能点数 ÷ 范围内功能点总数。' },

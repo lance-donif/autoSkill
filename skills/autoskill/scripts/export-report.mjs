@@ -332,6 +332,7 @@ function humanizeTarget(by, target, controlMap) {
 
 function humanizeStep(step, idx, controlMap) {
   const act = String(step.action ?? '').toLowerCase();
+  if (step.label?.trim()) return `${idx + 1}. ${scrubSecrets(step.label.trim())}`;
   const val = scrubSecrets(step.value ?? '');
   const who = humanizeTarget(step.by, step.target, controlMap);
   if (act === 'goto') {
@@ -343,6 +344,7 @@ function humanizeStep(step, idx, controlMap) {
     }
   }
   if (act === 'reload') return `${idx + 1}. 刷新当前页面`;
+  if (act === 'screenshot') return `${idx + 1}. 保存目标区域截图`;
   if (act === 'click') return `${idx + 1}. 点击${who}`;
   if (act === 'fill') {
     const displayVal = /\$\{ENV:[^}]+\}/.test(val) ? '对应测试凭据（由环境变量注入）' : `“${val}”`;
@@ -460,6 +462,7 @@ const latestRun = (cid) => {
 
 const xlsxRows = [];
 const bugs = [];
+const reportedRuns = [];
 let passCount = 0;
 let failCount = 0;
 let unrunCount = 0;
@@ -467,7 +470,9 @@ let totalUiSteps = 0;
 
 cases.forEach((c, idx) => {
   const rec = latestRec(c.id);
-  const run = latestRun(c.id);
+  const candidate = latestRun(c.id);
+  const run = candidate?.recording_id && candidate.recording_id !== rec?.id ? null : candidate;
+  if (run?.recording_id && ['passed','failed'].includes(run.status)) reportedRuns.push(run.id);
   const cm = caseMetaMap.get(c.id) || {};
   const st = run ? statusZh(run.status) : '未执行';
   if (st === '通过') passCount++;
@@ -523,7 +528,7 @@ cases.forEach((c, idx) => {
 
   xlsxRows.push([
     cm.display_id || `TC-${String(idx + 1).padStart(3, '0')}`,
-    cm.module || (c.kind === 'api' ? '核心接口' : '前台与后台流程'),
+    cm.module || (c.kind === 'api' ? '核心接口' : '页面流程'),
     cm.feature || stripTechnicalLocators(c.title).slice(0, 18),
     cm.test_type || inferTestType(c),
     stripTechnicalLocators(cm.title || c.title),
@@ -589,6 +594,7 @@ console.log(JSON.stringify({
   failed: failCount,
   unrun: unrunCount,
   total_ui_steps: totalUiSteps,
+  reported_runs: reportedRuns,
   bugs: bugs.length,
   locator_issues: locatorIssues.length,
   files: { xlsx: xlsxPath, summary: summaryPath, bugs: bugPath },

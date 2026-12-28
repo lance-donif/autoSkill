@@ -23,8 +23,11 @@
 - 本地 Chromium / Chrome（可通过 `AUTOSKILL_BROWSER_PATH` 指定可执行文件路径）
 
 ```sh
-pnpm install --frozen-lockfile --ignore-scripts
+# 首次联网安装时允许获取本地缓存缺少的依赖
+pnpm install --frozen-lockfile --ignore-scripts --config.offline=false
 blood pkg fetch
+# 源码模式提前编译并缓存 CLI，减少首次执行用例的等待
+blood run autoskill_bin.main -- version
 ```
 
 ---
@@ -39,37 +42,45 @@ blood pkg fetch
 blood run autoskill_bin.main -- doctor
 ```
 
-> 若 `blood` 不在 `PATH`，设置 `BLOOD_HOME=/tmp/blood-home`、`BLOOD_CC=clang` 并调用 `/tmp/blood-home/bin/blood`。数据库路径默认 `<tmp>/autoskill-blood-data/autoskill.db`，可通过 `AUTOSKILL_DATA_DIR` 覆盖。
+> 若 `blood` 不在 `PATH`，设置 `BLOOD_HOME` 和 `BLOOD_CC=clang`。入口会在 `BLOOD_HOME/bin` 和 `BLOOD_HOME` 下查找编译器。数据库路径默认 `<tmp>/autoskill-blood-data/autoskill.db`，可通过 `AUTOSKILL_DATA_DIR` 覆盖。
 
-### 2. 常用命令
+### 2. 录制、回放与截图
+
+以下用 `autoskill` 指代仓库的 `./skills/autoskill/autoskill` 或 Windows 下的 `skills\autoskill\autoskill.cmd`。需要进度界面时，复用宿主仪表盘，或在独立终端用相同的数据目录运行 `autoskill serve 8787 0`，打开 [本地总览](http://127.0.0.1:8787/#/dashboard)。
+
+`record` 保存步骤，`pw` 操作当前页面。下例假定示例站点运行在 8792 端口，须按页面快照替换目标选择器。总览从 `record start` 起显示任务，回放时自动更新进度。运行 ID 必须唯一。
 
 ```sh
-# 建项目 / 查看项目
-autoskill project add shop-demo "星选商城" http://127.0.0.1:8792
 autoskill project list
-
-# 页面控件盘点 & 浏览器直控（转发给 playwright-cli）
-autoskill inventory scan shop-demo home http://127.0.0.1:8792/
+# 项目不存在时创建
+autoskill project add shop-demo "星选商城" http://127.0.0.1:8792
+autoskill record start r1 shop-demo c_home "核对首页标题并截图"
+autoskill record step r1 goto http://127.0.0.1:8792/
 autoskill pw open http://127.0.0.1:8792/
 autoskill pw snapshot
-autoskill pw close
-
-# 录制与回放 UI 用例（支持 fill/select 使用 ${ENV:NAME} 占位符运行时展开）
-autoskill record start r1 shop-demo c_home "首页冒烟"
-autoskill record step r1 goto http://127.0.0.1:8792/
-autoskill record step r1 assert_visible css body
+autoskill record step r1 assert_text css h1 "星选商城"
+autoskill record step r1 screenshot css h1
+autoskill record step r1 assert_visible css h1
 autoskill record stop r1
+autoskill pw close
 autoskill replay shop-demo c_home run_ui_1
+autoskill report shop-demo ./reports
+```
+
+回放结果的 `screenshots` 列出相对数据目录的 PNG 路径。可在总览和执行详情下载原图。报告包括 `测试用例.xlsx`、`测试简报.md` 和 `Bug清单.md`。批量录制的 `label` 用作步骤说明，详见[录制示例](skills/autoskill/references/flow.md)。
+
+### 3. 接口用例和页面盘点
+
+```sh
+autoskill inventory scan shop-demo home http://127.0.0.1:8792/
 
 # 新增与回放原生 API 用例（必须包含响应体断言）
 autoskill case add-api shop-demo api_health "健康检查" GET http://127.0.0.1:8792/api/status 200 ok
 autoskill replay shop-demo api_health run_api_1
+autoskill report shop-demo ./reports
 
 # 知识库检索（失败回放会自动脱敏归档到 failure 分类）
 autoskill kb search shop-demo failure
-
-# 按需启动本地仪表盘（默认 http://127.0.0.1:8787）
-autoskill serve 8787 0
 ```
 
 > 凭据占位符 `${ENV:NAME}` 仅在回放执行时从环境变量展开（支持 API 请求头/体与 UI `fill`/`select`），不会明文写入知识库；`AUTOSKILL_PW_SESSION` 可用于隔离并发浏览器会话。

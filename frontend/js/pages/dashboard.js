@@ -7,6 +7,7 @@ import { trendChart, trendTable, legend, fillBuckets, splitBar } from '../charts
 import { activeState, stateResults } from '../status-view.js';
 import { Glyph, NativeRegion } from '../ui-components.js';
 import { state } from '../shell.js';
+import { UiFlow } from '../ui-flow.js';
 
 const DEFINITIONS = {
   rate: '最近一批运行通过的目标用例数 ÷ 该批目标用例数。',
@@ -45,9 +46,11 @@ export async function readView() {
   return { ...data, selection, current, query };
 }
 
-export function View({ summary, failures, recent, selection, current, query }) {
+export function View({ summary, failures, recent, selection, current, query, flow }) {
   const { results, cases, runs } = summary;
   const center = (state.status?.role ?? document.documentElement.dataset.role) === 'center';
+  const task = flow && h(UiFlow, { flow });
+  if (!cases.total && !runs.total && !results.executions && task) return [h(PageHead), task];
   if (isDefaultScope(selection) && !cases.total && !runs.total && !results.executions) {
     return [h(PageHead), h('div', { class: 'card' }, h(Empty, {
       glyph: 'spark', title: '暂无测试记录',
@@ -56,6 +59,7 @@ export function View({ summary, failures, recent, selection, current, query }) {
   const hasRecent = recent.items.length > 0;
   return [
     h(PageHead),
+    task,
     summaryKpis(results, cases, runs.latest_batch, selection),
     h('div', { class: 'dash-grid' + (center ? '' : ' full') },
       h(TrendCard, { trend: summary.trend, selection, hasRuns: results.executions > 0 }),
@@ -179,7 +183,7 @@ class FailuresCard extends Component {
 function RecentCard({ recent }) {
   const body = h('div', { class: 'list' }, recent.items.map((run) => h('a', { key: run.id, class: 'list-row', href: href('runs/' + run.id) },
       h(NativeRegion, { class: 'stack', style: 'gap:4px', version: JSON.stringify([run.state, run.delete_requested]),
-        build: () => [activeState(run), stateResults(run)] }),
+        build: () => activeState(run) || stateResults(run) }),
       h('span', { class: 'grow' },
         h('div', { class: 'primary-text ellipsis' }, run.project_name),
         h('div', { class: 'secondary-text ellipsis' }, ['Queued', 'Running'].includes(run.status)

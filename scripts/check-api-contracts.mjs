@@ -54,6 +54,7 @@ const BLOOD_ROUTES = [
   ['GET', '/api/cases', '"/api/cases"'],
   ['GET', '/api/runs', '"/api/runs"'],
   ['GET', '/api/runs/:id', '"/api/runs/"'],
+  ['GET', '/api/runs/:id/screenshots/:step', '"/screenshots/"'],
   ['POST', '/api/tasks', '"/api/tasks"'],
   ['GET', '/api/tasks', '"/api/tasks"'],
   ['PATCH', '/api/tasks/:id', '"/api/tasks/"'],

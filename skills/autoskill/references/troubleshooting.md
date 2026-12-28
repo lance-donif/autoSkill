@@ -1,5 +1,8 @@
 # 排障
 
+- 首次从源码运行会编译 CLI，可在安装依赖后执行一次 `blood run autoskill_bin.main -- version`。已有离线包时直接运行包内的 `autoskill`。
+- 前端没有看到录制时，执行 `record status <项目>`，检查仪表盘和 CLI 是否共用 `AUTOSKILL_DATA_DIR`，并清除无关的项目筛选。将 `serve` 放在独立终端运行。
+- `step_screenshot_failed` 时，用 `pw snapshot` 或 `pw eval` 检查目标 CSS 是否匹配一个可见元素。检查回放结果的 `screenshots` 获取已完成的截图路径。
 - `doctor` 非零退出码：`3` 未找到浏览器（设置 `AUTOSKILL_BROWSER_PATH`）；`4` 数据库目录不可写（检查 `AUTOSKILL_DATA_DIR`）；`5` 未找到 `playwright-cli`（确认已安装依赖或设置 `AUTOSKILL_PW_BIN`）。
 - `duplicate_run_id`：每次 `replay` 必须使用全新的 `run_id`，防止覆盖历史结论。
 - `api_oracle_status_only`（退出码 `2` / HTTP `422`）：`kind: "api"` 用例必须包含 `expect_contains` 或 `expect_json_key` 等响应体断言，不允许仅校验状态码。

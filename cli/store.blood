@@ -69,6 +69,9 @@ priv struct RunItem {
     status: str
     reason: str
     kind: str = "ui"
+    recording_id: str = ""
+    completed_steps: u64 = 0
+    report_exported: bool = false
 }
 
 @derive(std.Json)
@@ -82,6 +85,7 @@ priv struct KnowledgeItem {
 
 @derive(std.Json)
 priv struct RecordedStep {
+    label: str = ""
     action: str
     by: str
     target: str
@@ -98,6 +102,7 @@ priv struct RecordingSession {
     steps: Vec<RecordedStep>
     generated_script: str
     browser_session: str = ""
+    activity_revision: u64 = 0
 }
 
 @derive(std.Json)

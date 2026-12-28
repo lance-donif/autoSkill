@@ -29,23 +29,29 @@ priv fn data_directory(args: Vec<str>, index: u64) -> str needs { std.sys.Env } 
     std.path.join(std.sys.temp_dir(), "autoskill-blood-data")
 }
 
-priv fn browser_installed() -> bool needs { std.sys.Fs, std.sys.Env } {
+priv fn browser_executable() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     if std.sys.Env.var_non_empty("AUTOSKILL_BROWSER_PATH") is .Some(path) {
-        return std.sys.Fs.exists(path) ?? false
+        return .Some(path)
     }
     for name in ["chromium", "google-chrome", "chrome", "msedge"] {
-        if std.sys.which(name, .BinaryOnly) is .Some(_) { return true }
+        if std.sys.which(name, .BinaryOnly) is .Some(path) { return .Some(path) }
     }
     if std.os.target() is .Windows {
         for var_name in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
             if std.sys.Env.var_non_empty(var_name) is .Some(base) {
                 for rel in [r"Google\Chrome\Application\chrome.exe", r"Microsoft\Edge\Application\msedge.exe"] {
-                    if std.sys.Fs.exists(std.path.join(base, rel)) ?? false { return true }
+                    let path = std.path.join(base, rel)
+                    if std.sys.Fs.exists(path) ?? false { return .Some(path) }
                 }
             }
         }
     }
-    false
+    .None
+}
+
+priv fn browser_installed() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let path = browser_executable() ?? return false
+    std.sys.Fs.exists(path) ?? false
 }
 
 priv fn writable_directory(dir: str) -> bool needs { std.sys.Fs } {
@@ -189,6 +195,7 @@ pub fn main() -> u8 {
                 .Signal { number } => 128 + number
                 .Unknown => 1
             }
+            if code == 0 && !out.timed_out { mark_reported_runs(default_dir, args[1], out.stdout.trim()) }
             return if out.timed_out { 124 } else { code }
         }
         if verb == "doctor" {
@@ -223,4 +230,27 @@ priv fn report_command(data_dir: str, pid: str) -> std.sys.Command needs { std.s
     cmd.args.push(pid.clone())
     cmd.timeout_ns = 30_000_000_000
     cmd
+}
+
+@derive(std.Json)
+priv struct ReportReceipt {
+    reported_runs: Vec<str>
+}
+
+// Only tag runs actually included in a successful three-file CLI export.
+priv fn mark_reported_runs(data_dir: str, pid: str, receipt: str) needs { std.sys.Fs } {
+    let report = std.json.decode<ReportReceipt>(receipt) ?? return
+    if report.reported_runs.len() == 0 { return }
+    let .Some(state) = load_state(data_dir) else { return }
+    let changed = false
+    let i: u64 = 0
+    while i < state.runs.len() {
+        let run = state.runs[i]
+        if run.project_id == pid && !run.report_exported && report.reported_runs.contains(run.id) {
+            state.runs[i].report_exported = true
+            changed = true
+        }
+        i += 1
+    }
+    if changed { let _ = save_state(data_dir, mut state) }
 }

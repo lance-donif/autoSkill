@@ -5,10 +5,11 @@ priv fn record_usage() -> str {
     s.push("  record status [project]\n")
     s.push("  record step <id> goto <url> | reload\n")
     s.push("  record step <id> click|assert_visible <by> <target>\n")
+    s.push("  record step <id> screenshot css <selector> (saved to screenshots/<run_id>/step-<number>.png)\n")
     s.push("  record step <id> fill|select|assert_text <by> <target> <value>\n")
     s.push("  record step <id> dialog accept|dismiss [prompt]\n")
     s.push("  record step <id> press <key> | dismiss_modal [<by> <target>]\n")
-    s.push("  record steps <id> <steps.json> (batch append JSON array of steps)\n")
+    s.push("  record steps <id> <steps.json> (JSON array: action, by, target, value, optional public label)\n")
     s.push("  record undo|cancel|stop|finish <id>\n")
     s.push("by: ref, css, xpath, testid, role, label, placeholder, text (supports frame>> chains). Direct bsqlite storage (AUTOSKILL_DATA_DIR).\n")
     s
@@ -27,6 +28,11 @@ priv fn validate_recorded_step(step: RecordedStep) -> bool {
         return is_http_url(step.value) && !is_sensitive_upload(step.value)
     }
     if act == "reload" { return true }
+    if act == "screenshot" {
+        let sel = step.target.trim()
+        return std.text.ascii_lower_str(step.by.trim()) == "css" && step.value == "" && sel != "" && !sel.starts_with("-")
+            && !sel.contains(">>") && !sel.contains("\u{0}") && !is_sensitive_upload(sel)
+    }
     if act == "dialog" {
         let mode = std.text.ascii_lower_str(step.value.trim())
         return mode == "accept" || mode == "dismiss"
@@ -76,6 +82,9 @@ priv fn compile_recording_script(title: str, steps: Vec<RecordedStep>) -> str {
             out.push("playwright-cli $cmd ${command_arg(st.value)}\n")
         } else if act == "reload" {
             out.push("playwright-cli reload\n")
+        } else if act == "screenshot" {
+            let selector = "css=${st.target}"
+            out.push("playwright-cli screenshot ${command_arg(selector)} --filename=step-${i + 1}.png\n")
         } else if act == "dialog" {
             if std.text.ascii_lower_str(st.value.trim()) == "dismiss" {
                 out.push("playwright-cli dialog-dismiss\n")
@@ -139,7 +148,7 @@ priv fn rec_start(mut state: PersistedState, req: StartRecBody) -> (u64, str, bo
     let rec = RecordingSession {
         id: req.id.clone(), project_id: req.project_id.clone(), case_id: req.case_id.clone(),
         title: req.title.trim().clone(), status: "recording", steps: [],
-        generated_script: "", browser_session: bsess.clone()
+        generated_script: "", browser_session: bsess.clone(), activity_revision: state.revision
     }
     state.recordings.push(rec.clone())
     (200, std.json.encode(rec), true)
@@ -156,12 +165,14 @@ priv fn rec_step(mut state: PersistedState, recording_id: str, step: RecordedSte
         return (422, "{\"error\":\"invalid_recorded_step\"}", false)
     }
     let clean = RecordedStep {
+        label: scrub_text(step.label, 160),
         action: std.text.ascii_lower_str(step.action.trim()),
         by: std.text.ascii_lower_str(step.by.trim()),
         target: step.target.clone(),
         value: step.value.clone()
     }
     state.recordings[idx].steps.push(clean)
+    state.recordings[idx].activity_revision = state.revision
     (200, "{\"ok\":true,\"recording_id\":${std.json.encode(recording_id)},\"steps\":${state.recordings[idx].steps.len()}}", true)
 }
 
@@ -173,7 +184,10 @@ priv fn rec_undo(mut state: PersistedState, recording_id: str) -> (u64, str, boo
         return (409, "{\"error\":\"recording_not_active\"}", false)
     }
     let n = state.recordings[idx].steps.len()
-    if n > 0 { let _ = state.recordings[idx].steps.remove(n - 1) ?? return (500, "{\"error\":\"undo_failed\"}", false) }
+    if n > 0 {
+        let _ = state.recordings[idx].steps.remove(n - 1) ?? return (500, "{\"error\":\"undo_failed\"}", false)
+        state.recordings[idx].activity_revision = state.revision
+    }
     (200, "{\"ok\":true,\"recording_id\":${std.json.encode(recording_id)},\"steps\":${state.recordings[idx].steps.len()}}", n > 0)
 }
 
@@ -188,6 +202,7 @@ priv fn rec_cancel(mut state: PersistedState, recording_id: str) -> (u64, str, b
         return (200, std.json.encode(state.recordings[idx]), false)
     }
     state.recordings[idx].status = "cancelled"
+    state.recordings[idx].activity_revision = state.revision
     (200, std.json.encode(state.recordings[idx]), true)
 }
 
@@ -206,6 +221,7 @@ priv fn rec_finish(mut state: PersistedState, recording_id: str) -> (u64, str, b
     let cid = state.recordings[idx].case_id.clone()
     let script = compile_recording_script(title, state.recordings[idx].steps)
     state.recordings[idx].status = "finalized"
+    state.recordings[idx].activity_revision = state.revision
     state.recordings[idx].generated_script = script
     let _ = upsert_case(mut state, CaseItem { id: cid, project_id: pid, title: title, kind: "ui" })
     (200, std.json.encode(state.recordings[idx]), true)
@@ -247,7 +263,7 @@ priv fn record_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Fs, std.
         })
     } else if op == "step" && args.len() >= 4 {
         let act = std.text.ascii_lower_str(args[3].trim())
-        let is_loc = act == "click" || act == "assert_visible"
+        let is_loc = act == "click" || act == "assert_visible" || act == "screenshot"
         let is_val = act == "fill" || act == "select" || act == "assert_text"
         if act == "dialog" && (args.len() == 5 || args.len() == 6) {
             rec_step(mut state, args[2], RecordedStep {
@@ -316,6 +332,7 @@ priv fn record_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Fs, std.
                         break
                     }
                     clean_list.push(RecordedStep {
+                        label: scrub_text(st.label, 160),
                         action: std.text.ascii_lower_str(st.action.trim()),
                         by: std.text.ascii_lower_str(st.by.trim()),
                         target: st.target.trim().clone(),
@@ -326,6 +343,7 @@ priv fn record_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Fs, std.
                 if bad_idx >= 0 {
                     (400, "{\"error\":\"invalid_step_in_batch\",\"index\":$bad_idx}", false)
                 } else {
+                    state.recordings[ridx].activity_revision = state.revision
                     for cs in clean_list {
                         state.recordings[ridx].steps.push(cs.clone())
                     }

@@ -8,12 +8,13 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $bundleRoot = [System.IO.Path]::GetFullPath((Join-Path $here '..\..'))
 $vendorDir = Join-Path $bundleRoot 'vendor\win-x64'
 
+if (-not $env:AUTOSKILL_ROOT) { $env:AUTOSKILL_ROOT = $bundleRoot }
+$uiDir = Join-Path $bundleRoot 'frontend'
+if (-not $env:AUTOSKILL_UI_DIR -and (Test-Path -PathType Container -LiteralPath $uiDir)) {
+  $env:AUTOSKILL_UI_DIR = $uiDir
+}
+
 if (Test-Path -PathType Container -LiteralPath $vendorDir) {
-  if (-not $env:AUTOSKILL_ROOT) { $env:AUTOSKILL_ROOT = $bundleRoot }
-  $uiDir = Join-Path $bundleRoot 'frontend'
-  if (-not $env:AUTOSKILL_UI_DIR -and (Test-Path -PathType Container -LiteralPath $uiDir)) {
-    $env:AUTOSKILL_UI_DIR = $uiDir
-  }
   $nodeDir = Join-Path $vendorDir 'node'
   $nodeExe = Join-Path $nodeDir 'node.exe'
   if (Test-Path -PathType Leaf -LiteralPath $nodeExe) {
@@ -52,8 +53,10 @@ if ($cmd) {
 $blood = Get-Command blood.exe -CommandType Application -ErrorAction SilentlyContinue
 $bloodPath = if ($blood) { $blood.Source } else { $null }
 if (-not $bloodPath -and $env:BLOOD_HOME) {
-  $homeBlood = Join-Path $env:BLOOD_HOME 'bin\blood.exe'
-  if (Test-Path -PathType Leaf -LiteralPath $homeBlood) { $bloodPath = $homeBlood }
+  foreach ($relative in 'bin\blood.exe', 'blood.exe') {
+    $homeBlood = Join-Path $env:BLOOD_HOME $relative
+    if (Test-Path -PathType Leaf -LiteralPath $homeBlood) { $bloodPath = $homeBlood; break }
+  }
 }
 if ($bloodPath -and (Test-Path -PathType Leaf -LiteralPath (Join-Path $bundleRoot 'workspace.blood'))) {
   Set-Location -LiteralPath $bundleRoot

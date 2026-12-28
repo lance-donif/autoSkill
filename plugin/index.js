@@ -63,6 +63,7 @@ function resolveBloodBinary() {
   const searchDirs = [
     ...pathDirs,
     process.env.BLOOD_HOME ? join(process.env.BLOOD_HOME, 'bin') : null,
+    process.env.BLOOD_HOME,
   ].filter(Boolean);
   for (const dir of searchDirs) {
     const found = join(dir, bloodName);
@@ -201,7 +202,11 @@ export function apply(ctx, rawConfig) {
   let serverState = 'starting';
 
   const trackEffect = (fn, label) => ctx.effect(fn, label);
-  const status = () => ({ dashboard_origin: dashboardOrigin, status: serverState });
+  const status = async () => {
+    // A manually started service or a slow first compilation can become ready later.
+    if (!disposed && serverState !== 'starting') serverState = await probeServer(cfg, 1000);
+    return { dashboard_origin: dashboardOrigin, status: serverState };
+  };
   const registerHostRoute = (host) => {
     if (disposed || routeRegistered) return;
     const connection = host.connection?.fetch;
@@ -210,9 +215,9 @@ export function apply(ctx, rawConfig) {
     const cleanup = connection?.register
       ? connection.register({
           path: '/api/autoskill.host', methods: ['GET'], requestBody: 'buffered',
-          fetch: async () => Response.json(status(), {headers: {'Cache-Control':'no-store'}}),
+          fetch: async () => Response.json(await status(), {headers: {'Cache-Control':'no-store'}}),
         })
-      : registrar.get('/api/autoskill.host', (_req, res) => sendJson(res, 200, status()));
+      : registrar.get('/api/autoskill.host', async (_req, res) => sendJson(res, 200, await status()));
     routeRegistered = true;
     return () => {
       routeRegistered = false;
@@ -281,7 +286,7 @@ export function apply(ctx, rawConfig) {
         }
         ctx?.logger?.warn?.(`dsh-plugin-autoskill: failed to start autoskill-blood: ${err.message}`);
       });
-      for (let i = 0; i < 240 && active && !disposed && managedChild === child; i += 1) {
+      for (let i = 0; active && !disposed && managedChild === child; i += 1) {
         const result = await probeServer(cfg, 300);
         if (!active || disposed || managedChild !== child) return;
         if (result === 'ready') {
@@ -289,9 +294,8 @@ export function apply(ctx, rawConfig) {
           ctx?.logger?.info?.(`dsh-plugin-autoskill: Blood dashboard ready at ${dashboardOrigin}`);
           return;
         }
-        await new Promise((r) => setTimeout(r, 250));
+        await new Promise((r) => setTimeout(r, i < 40 ? 250 : 1000));
       }
-      if (active && !disposed && managedChild === child) serverState = 'failed';
     })().catch(err => {
       if (!disposed) serverState = 'failed';
       ctx.logger?.warn?.(err.message);

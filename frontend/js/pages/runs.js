@@ -25,6 +25,7 @@ import { refreshShell } from '../shell.js';
 import { primaryState, stateLabel, statePill, stateResults } from '../status-view.js';
 import { confirm, empty, menuItem, moreMenu } from '../ui.js';
 import { Glyph, NativeRegion } from '../ui-components.js';
+import { UiFlow } from '../ui-flow.js';
 import {
   coverageReportControls,
   isCoverageReportEnabled,
@@ -90,6 +91,7 @@ async function readRun(id, params, isCurrent) {
   }
   if (!isCurrent()) return null;
   if (run.family === 'load') { go(`load-tests/${id}`, Object.fromEntries(params)); return null; }
+  if (run.flow) return { run };
   const coverage = run.project_id
     ? await api(`/projects/${encodeURIComponent(run.project_id)}/coverage/matrix?summary_only=1`).catch(() => null)
     : null;
@@ -629,6 +631,11 @@ class Result extends Component {
 export function View(props) {
   if (!props) return null;
   if (props.deletingReport) return v(DeletionNotices);
+  if (props.run?.flow) return [
+    v('a', { class: 'back', href: returnToRuns() }, v(Glyph, { name: 'right' }), '返回执行记录'),
+    v(UiFlow, { flow: props.run.flow, detail: true }),
+    props.run.reason && v('p', { class: 'banner bad' }, props.run.reason),
+  ];
   return props.run ? v(RunView, props) : v(HistoryView, props);
 }
 

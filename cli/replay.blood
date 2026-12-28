@@ -103,8 +103,41 @@ priv fn text_js(st: RecordedStep) -> str {
     "async () => { const deadline = Date.now() + 4000; let last = 'element_not_found'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (res && res.el) { const el = res.el; const t = (el.innerText || el.textContent || ''); if (t.includes($expected)) return 'autoskill:verified'; last = 'text_mismatch'; } else { last = 'element_not_found'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
 }
 
-priv fn run_ui_replay(session: str, steps: Vec<RecordedStep>, headed: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn screenshot_path(data_dir: str, run_id: str, number: u64, create: bool) -> Option<str> needs { std.sys.Fs } {
+    if !is_valid_id(run_id) || number == 0 { return .None }
+    let dir = data_dir.clone()
+    for name in ["screenshots", run_id.clone()] {
+        dir = std.path.join(dir, name)
+        if create { std.sys.Fs.make_dir_all(dir) ?? return .None }
+        let stat = std.sys.Fs.lstat(dir) ?? return .None
+        if !(stat.kind is .Dir) { return .None }
+    }
+    .Some(std.path.join(dir, "step-$number.png"))
+}
+
+priv fn read_screenshot(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) ?? return .None
+    if !(stat.kind is .File) { return .None }
+    if stat.len < 33 || stat.len > 16 * 1024 * 1024 { return .None }
+    let png = std.sys.Fs.read(path) ?? return .None
+    if png.len() < 33 || png[0] != 137 || png[1] != 80 || png[2] != 78 || png[3] != 71
+        || png[4] != 13 || png[5] != 10 || png[6] != 26 || png[7] != 10 { return .None }
+    .Some(png)
+}
+
+// Never hold a database transaction while the browser is working.
+priv fn save_ui_progress(data_dir: str, run_id: str, completed: u64) -> bool needs { std.sys.Fs } {
+    let .Some(state) = load_state(data_dir) else { return false }
+    let .Some(idx) = state.runs.find_index({ r => r.id == run_id }) else { return false }
+    if state.runs[idx].status != "running" { return false }
+    state.runs[idx].completed_steps = completed
+    save_state(data_dir, mut state)
+}
+
+priv fn run_ui_replay(data_dir: str, run_id: str, steps: Vec<RecordedStep>, headed: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let session = "replay-$run_id"
     let cfg = pw_browser_config(session, headed)
+    defer pw_close(session, cfg)
     let i: u64 = 0
     while i < steps.len() {
         let st = steps[i]
@@ -122,6 +155,12 @@ priv fn run_ui_replay(session: str, steps: Vec<RecordedStep>, headed: bool) -> s
             args.push(st.value.clone())
             let (r_ok, r_out, r_err) = pw_exec(session, args, true, 30_000_000_000)
             ok = r_ok; out_msg = r_out; err = r_err
+        } else if act == "screenshot" {
+            let path = screenshot_path(data_dir, run_id, i + 1, true) ?? return "screenshot_directory_failed"
+            let taken = try { let _ = std.sys.Fs.lstat(path)?; true } catch { std.sys.IoError { .. } => false }
+            if taken { return "screenshot_already_exists" }
+            let (r_ok, r_out, r_err) = pw_exec(session, ["screenshot", "css=${st.target}", "--filename=$path"], true, 15_000_000_000)
+            ok = r_ok && (read_screenshot(path) is .Some(_)); out_msg = r_out; err = r_err
         } else if act == "reload" {
             let (r_ok, r_out, r_err) = pw_exec(session, ["reload"], true, 30_000_000_000)
             ok = r_ok; out_msg = r_out; err = r_err
@@ -153,7 +192,6 @@ priv fn run_ui_replay(session: str, steps: Vec<RecordedStep>, headed: bool) -> s
             let js = visible_js(st)
             let (r_ok, r_out, r_err) = pw_exec(session, ["eval", "--format=json", js], true, 15_000_000_000)
             if !r_ok || r_out != "\"autoskill:verified\"" {
-                pw_close(session, cfg)
                 let code = if r_err == "playwright_cli_timeout" { "replay_timeout" } else if r_out.contains("frame_not_ready") { "iframe_context_timeout" } else if r_out.contains("element_not_found") { "locator_not_found" } else { "assert_visible_failed" }
                 let detail = if r_err.trim() != "" { r_err } else if r_out.contains("frame_not_ready") { r_out } else if r_out.contains("element_not_found") { "element not found" } else if r_out.contains("assert_visible_failed") { "element missing or hidden" } else { r_out }
                 return format_ui_failure(i, st, code, detail)
@@ -163,7 +201,6 @@ priv fn run_ui_replay(session: str, steps: Vec<RecordedStep>, headed: bool) -> s
             let js = text_js(st)
             let (r_ok, r_out, r_err) = pw_exec(session, ["eval", "--format=json", js], true, 15_000_000_000)
             if !r_ok || r_out != "\"autoskill:verified\"" {
-                pw_close(session, cfg)
                 let code = if r_err == "playwright_cli_timeout" { "replay_timeout" } else if r_out.contains("frame_not_ready") { "iframe_context_timeout" } else if r_out.contains("element_not_found") { "locator_not_found" } else { "assert_text_failed" }
                 let detail = if r_err.trim() != "" { r_err } else if r_out.contains("frame_not_ready") { r_out } else if r_out.contains("element_not_found") { "element not found" } else if r_out.contains("text_mismatch") { "expected text not found" } else { r_out }
                 return format_ui_failure(i, st, code, detail)
@@ -171,7 +208,6 @@ priv fn run_ui_replay(session: str, steps: Vec<RecordedStep>, headed: bool) -> s
             ok = true
         }
         if !ok {
-            pw_close(session, cfg)
             let code = if err == "playwright_cli_spawn_failed" || err == "playwright_cli_timeout" { err.clone() }
                 else if out_msg.contains("frame_not_ready") { "iframe_context_timeout" }
                 else if out_msg.contains("element_not_found") { "locator_not_found" }
@@ -180,8 +216,8 @@ priv fn run_ui_replay(session: str, steps: Vec<RecordedStep>, headed: bool) -> s
             return format_ui_failure(i, st, code, detail)
         }
         i += 1
+        if i < steps.len() && !save_ui_progress(data_dir, run_id, i) { return "replay_progress_interrupted" }
     }
-    pw_close(session, cfg)
     ""
 }
 
@@ -312,6 +348,7 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
         }
     }
     let ui_steps: Vec<RecordedStep> = []
+    let recording_id = ""
     let kind = "ui"
     if api_spec is .Some(_) {
         kind = "api"
@@ -327,6 +364,8 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
                     return (2, "{\"error\":\"replay_requires_valid_steps_initial_http_navigation_and_final_assertion\"}")
                 }
                 ui_steps = rec.steps.clone()
+                recording_id = rec.id.clone()
+                state.recordings[i].activity_revision = state.revision
                 found = true
                 break
             }
@@ -338,15 +377,28 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
         status: "running", reason: "", kind: kind.clone()
     })
     if !ok_start { return (2, "{\"error\":${std.json.encode(start_err)}}") }
+    state.runs[state.runs.len() - 1].recording_id = recording_id
     if !save_state(data_dir, mut state) { return (3, "{\"error\":\"db_write_failed\"}") }
     let reason = if api_spec is .Some(spec) {
         run_api_replay(project_base, spec)
     } else {
-        run_ui_replay("replay-$run_id", ui_steps, target.headed)
+        run_ui_replay(data_dir, run_id, ui_steps, target.headed)
     }
     let status = if reason == "" { "passed" } else { "failed" }
     let .Some(latest) = load_state(data_dir) else { return (3, "{\"error\":\"db_read_failed\"}") }
-    let _ = finish_run_record(mut latest, run_id, status, reason)
+    let (finished, outcome) = finish_run_record(mut latest, run_id, status, reason)
+    if !finished { return (1, "{\"error\":${std.json.encode(outcome)}}") }
+    let screenshots: Vec<str> = []
+    if kind == "ui" {
+        if latest.runs.find_index({ r => r.id == run_id }) is .Some(idx) {
+            if status == "passed" { latest.runs[idx].completed_steps = ui_steps.len() }
+            let i: u64 = 0
+            while i < latest.runs[idx].completed_steps && i < ui_steps.len() {
+                if ui_steps[i].action == "screenshot" { screenshots.push("screenshots/$run_id/step-${i + 1}.png") }
+                i += 1
+            }
+        }
+    }
     if status == "failed" {
         let _ = kb_upsert(mut latest, KnowledgeItem {
             id: "", project_id: project_id.clone(), category: "failure",
@@ -354,7 +406,7 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
         })
     }
     if !save_state(data_dir, mut latest) { return (3, "{\"error\":\"db_write_failed\"}") }
-    let body = "{\"id\":${std.json.encode(run_id)},\"project_id\":${std.json.encode(project_id)},\"case_id\":${std.json.encode(case_id)},\"kind\":\"$kind\",\"status\":\"$status\",\"reason\":${std.json.encode(reason)}}"
+    let body = "{\"id\":${std.json.encode(run_id)},\"project_id\":${std.json.encode(project_id)},\"case_id\":${std.json.encode(case_id)},\"kind\":\"$kind\",\"status\":\"$status\",\"reason\":${std.json.encode(reason)},\"screenshots\":${std.json.encode(screenshots)}}"
     (if status == "passed" { 0 } else { 1 }, body)
 }
 

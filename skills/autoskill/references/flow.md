@@ -1,13 +1,33 @@
-# 录制、接口编写与回放主流程
+# 从打开页面到交付截图
 
-1. **环境检查**：运行 `doctor` 确认浏览器、`AUTOSKILL_DATA_DIR` 可写及 `playwright-cli` 就绪。
-2. **创建项目**（直写 `autoskill.db`，无需先开 `serve`）：
-   - `project add shop-demo "星选商城" http://127.0.0.1:8792`
-3. **编写或录制用例**：
-   - **UI 用例**：`record start <id> <project> <case> <title>` → `record step ...` → `record stop <id>`（幂等，自动编译 `playwright-cli` 命令脚本并登记用例）。
-   - **API 用例**：`case add-api <project> <case> <title> <method> <url> <expect_status> <expect_contains> [body_json]`（拒绝仅状态码弱断言）。
-4. **执行回放并验真**：
-   - `replay <project> <case> <run_id>`：通过返回退出码 `0`；失败返回 `1` 并自动将脱敏失败原因沉淀至知识库 `failure` 分类；无效参数/重复 `run_id`/弱断言返回 `2`。
-5. **查看知识库、报告或仪表盘**：
-   - 知识库：`kb search <project> <query>`
-   - 按需打开前端：`serve 8787 0` → 访问 `http://127.0.0.1:8787/`；报告接口 `GET /api/projects/<id>/report?part=markdown|bugs`。
+以下命令以文档页为例。替换真实网址、项目、唯一录制 ID、用例 ID 和运行 ID。宿主已有仪表盘时直接复用，独立使用时在另一终端以同一数据目录启动 `autoskill serve 8787 0`。
+
+```sh
+autoskill project list
+# 仅在项目尚不存在时添加
+autoskill project add docs "文档站" https://docs.example.org
+autoskill record start rec1 docs diagram "查看请求流程图"
+autoskill record step rec1 goto https://docs.example.org/guide
+autoskill pw open https://docs.example.org/guide
+autoskill pw snapshot
+```
+
+从实际页面确定标题、图和断言。以下是追加文件 `steps.json` 的示例，已录入的首步不重复写。
+
+```json
+[
+  {"action":"assert_text","by":"css","target":"main h1","value":"请求流程","label":"核对文章标题"},
+  {"action":"screenshot","by":"css","target":"main figure","value":"","label":"保存含图注的流程图"},
+  {"action":"assert_visible","by":"css","target":"main figure svg","value":"","label":"确认流程图可见"}
+]
+```
+
+```sh
+autoskill record steps rec1 steps.json
+autoskill record stop rec1
+autoskill pw close
+autoskill replay docs diagram run1
+autoskill report docs ./report
+```
+
+检查仪表盘中的 4 步及第 3 步原图，确认图文完整、字号可读。报告是项目级汇总，交付时标明本次用例和运行 ID。回放失败也要导出结果。
