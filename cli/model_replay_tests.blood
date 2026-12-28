@@ -1,0 +1,40 @@
+namespace autoskill_bin
+
+// Exhaust every word of length 0..3 over seven representatives. The first
+// two assertions are valid; the last assertion lacks its expected text.
+// Uppercase GOTO passes step validation but cannot open a replay.
+test "model: replay requires literal endpoints and rejects any invalid interior step" {
+    let alphabet = [
+        RecordedStep { action: "goto", by: "", target: "", value: "https://example.test" },
+        RecordedStep { action: "assert_visible", by: "css", target: "#ok", value: "" },
+        RecordedStep { action: "assert_text", by: "css", target: "#ok", value: "ok" },
+        RecordedStep { action: "click", by: "css", target: "#next", value: "" },
+        RecordedStep { action: "GOTO", by: "", target: "", value: "https://example.test" },
+        RecordedStep { action: "goto", by: "", target: "", value: "file:///example" },
+        RecordedStep { action: "assert_text", by: "css", target: "#ok", value: "" }
+    ]
+    for status in ["draft", "finalized"] {
+        let count: u64 = 1
+        for size in 0..4 {
+            for pattern in 0..count {
+                let code: u64 = pattern
+                let steps: Vec<RecordedStep> = []
+                let expected = status == "finalized" && size >= 2
+                for i in 0..size {
+                    let index = code % alphabet.len()
+                    code = code / alphabet.len()
+                    steps.push(alphabet[index].clone())
+                    if index >= 5 { expected = false }
+                    if i == 0 && index != 0 { expected = false }
+                    if i + 1 == size && index != 1 && index != 2 { expected = false }
+                }
+                let rec = RecordingSession {
+                    id: "r", project_id: "p", case_id: "c", title: "Replay",
+                    status: status.clone(), steps: steps, generated_script: ""
+                }
+                assert replay_valid_steps(rec) == expected
+            }
+            count = count * alphabet.len()
+        }
+    }
+}

@@ -7,9 +7,9 @@ namespace autoskill_bin
 test "mod_schedule: next_task_time strictly advances for interval and at rules" {
     verify.property(verify.TrialOptions { name: "mod_sched_interval_at", seed: 9001u64, trials: 120u64 }) { mut t =>
         provide { std.sys.Clock = std.sys.Clock.Fixed } {
-            let start = try { std.time.parse_rfc3339("2026-12-26T23:00:00Z")? } catch { _ => return false }
-            let future = try { std.time.parse_rfc3339("2026-12-27T01:00:00Z")? } catch { _ => return false }
-            let past = try { std.time.parse_rfc3339("2026-12-26T22:59:59Z")? } catch { _ => return false }
+            let start = std.time.parse_rfc3339("2026-12-26T23:00:00Z") ?? return false
+            let future = std.time.parse_rfc3339("2026-12-27T01:00:00Z") ?? return false
+            let past = std.time.parse_rfc3339("2026-12-26T22:59:59Z") ?? return false
             let mins = [1u64, 5u64, 15u64, 60u64, 1440u64, 525600u64][t.pick(6)]
             let want = start.ns + mins.to_i64() * 60_000_000_000
             let interval_ok = match next_task_time(TaskRule { kind: "interval", minutes: mins }, start.ns) {
@@ -30,8 +30,8 @@ test "mod_schedule: next_task_time strictly advances for interval and at rules" 
 test "mod_schedule: next_task_time weekly Sunday and daily advance strictly" {
     verify.property(verify.TrialOptions { name: "mod_sched_weekly_daily", seed: 9002u64, trials: 120u64 }) { mut t =>
         provide { std.sys.Clock = std.sys.Clock.Fixed } {
-            let start = try { std.time.parse_rfc3339("2026-12-26T23:00:00Z")? } catch { _ => return false }
-            let due = try { std.time.parse_rfc3339("2026-12-27T01:00:00Z")? } catch { _ => return false }
+            let start = std.time.parse_rfc3339("2026-12-26T23:00:00Z") ?? return false
+            let due = std.time.parse_rfc3339("2026-12-27T01:00:00Z") ?? return false
             let sunday_rule = TaskRule { kind: "weekly", time: "09:00", days: [6] }
             let sunday_first = next_task_time(sunday_rule.clone(), start.ns) == .Some(due.ns)
             let sunday_next = next_task_time(sunday_rule, due.ns) == .Some(due.ns + 604_800_000_000_000)
@@ -59,7 +59,7 @@ test "mod_schedule: next_task_time weekly Sunday and daily advance strictly" {
 test "mod_schedule: next_task_time rejects invalid interval and malformed rules" {
     verify.property(verify.TrialOptions { name: "mod_sched_invalid_rules", seed: 9003u64, trials: 160u64 }) { mut t =>
         provide { std.sys.Clock = std.sys.Clock.Fixed } {
-            let start = try { std.time.parse_rfc3339("2026-12-26T23:00:00Z")? } catch { _ => return false }
+            let start = std.time.parse_rfc3339("2026-12-26T23:00:00Z") ?? return false
             let bad_interval = [0u64, 525601u64, 999999u64][t.pick(3)]
             let bad_time = ["24:00", "12:60", "9:00", "09:5", "ab:cd", ""][t.pick(6)]
             let bad_kind = ["", "hourly", "cron", "monthly"][t.pick(4)]
@@ -82,7 +82,7 @@ test "mod_schedule: next_task_time rejects invalid interval and malformed rules"
 test "mod_schedule: prepare_task normalizes manual enabled disabled and invalid tasks" {
     verify.property(verify.TrialOptions { name: "mod_sched_prepare_norm", seed: 9004u64, trials: 120u64 }) { mut t =>
         provide { std.sys.Clock = std.sys.Clock.Fixed } {
-            let start = try { std.time.parse_rfc3339("2026-12-26T23:00:00Z")? } catch { _ => return false }
+            let start = std.time.parse_rfc3339("2026-12-26T23:00:00Z") ?? return false
             let enabled = [true, false][t.pick(2)]
 
             // manual always forces enabled = false, clears next_due, sets rule_text = "手动"
@@ -113,8 +113,8 @@ test "mod_schedule: prepare_task normalizes manual enabled disabled and invalid 
             }
             let valid_ok = prepare_task(mut task, start.ns) && task.rule_text == expected_text
             let due_ok = if enabled {
-                try { let parsed = std.time.parse_rfc3339(task.next_due)?; parsed.ns > start.ns } catch { _ => false,
-                 }
+                let parsed = std.time.parse_rfc3339(task.next_due) ?? return false
+                parsed.ns > start.ns
             } else {
                 task.next_due == ""
             }
@@ -135,7 +135,7 @@ test "mod_schedule: prepare_task normalizes manual enabled disabled and invalid 
 test "mod_schedule: prepare_task is idempotent across all weekly days" {
     verify.property(verify.TrialOptions { name: "mod_sched_weekly_idempotent", seed: 9005u64, trials: 100u64 }) { mut t =>
         provide { std.sys.Clock = std.sys.Clock.Fixed } {
-            let start = try { std.time.parse_rfc3339("2026-12-26T23:00:00Z")? } catch { _ => return false }
+            let start = std.time.parse_rfc3339("2026-12-26T23:00:00Z") ?? return false
             let day = t.pick(7)
             let labels = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
             let task = TaskItem {
@@ -421,7 +421,10 @@ impl verify.Model<SchedRuleState, SchedRuleAct> for SchedRuleModel {
     }
     fn check(_m: Self, s: SchedRuleState, mut broken: Vec<verify.FailureId>) {
         provide { std.sys.Clock = std.sys.Clock.Fixed } {
-            let start = try { std.time.parse_rfc3339("2026-12-26T23:00:00Z")? } catch { _ => return }
+            let start = std.time.parse_rfc3339("2026-12-26T23:00:00Z") ?? {
+                broken.push(verify.FailureId.invariant("schedule", verify.FailureKind.Custom("sched_invalid_start")))
+                return
+            }
             let rule = build_sched_rule(s)
             let is_manual = s.kind_idx == 0u8
             let expect_next_some = if s.kind_idx == 1u8 || s.kind_idx == 4u8 { true }
@@ -461,8 +464,11 @@ impl verify.Model<SchedRuleState, SchedRuleAct> for SchedRuleModel {
                     broken.push(verify.FailureId.invariant("schedule", verify.FailureKind.Custom("sched_invalid_kept_due")))
                 }
             } else if s.enabled {
-                let parsed_ns = try { let p = std.time.parse_rfc3339(task.next_due)?; p.ns } catch { _ => 0i64 }
-                if parsed_ns <= start.ns {
+                let parsed = std.time.parse_rfc3339(task.next_due) ?? {
+                    broken.push(verify.FailureId.invariant("schedule", verify.FailureKind.Custom("sched_invalid_due")))
+                    return
+                }
+                if parsed.ns <= start.ns {
                     broken.push(verify.FailureId.invariant("schedule", verify.FailureKind.Custom("sched_enabled_due_not_future")))
                 }
             } else {

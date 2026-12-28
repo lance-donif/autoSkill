@@ -1,0 +1,47 @@
+namespace autoskill_bin
+
+// Concrete witnesses for AutoSkill.Routes.dispatch. Each request starts from
+// the same project. Check the entire returned state, including clean reads.
+test "model: project route method, path, boundary and authorization matrix" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } { model_project_routes() }
+}
+
+priv fn model_project_routes() needs { std.sys.Clock } {
+    let initial = empty_state()
+    initial.projects.push(ProjectItem { id: "demo", name: "Before", base_url: "http://localhost" })
+    let token = "0123456789abcdef0123456789abcdef"
+    for method in ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
+        let write = method != "GET" && method != "OPTIONS"
+        let body = if method == "DELETE" { "{\"id\":\"demo\"}" }
+            else if method == "PATCH" { "{\"name\":\"After\"}" }
+            else { "{\"id\":\"demo\",\"name\":\"After\",\"base_url\":\"http://localhost\"}" }
+        for path in ["/api/projects", "/api/projects/demo", "/api/projects/demo/unknown"] {
+            let collection = path == "/api/projects"
+            let item = path == "/api/projects/demo"
+            let replace = (collection && method == "POST") || (item && method == "PATCH")
+            let remove_row = collection && method == "DELETE"
+            let read = (collection || item) && method == "GET"
+            for host in ["localhost", "outside.test"] {
+                for origin in ["http://localhost", "http://outside.test"] {
+                    let trusted = host == "localhost" && origin == "http://localhost"
+                    for required in ["", token.clone()] {
+                        for auth in ["", "Bearer wrong", "Bearer $token"] {
+                            let raw = "$method $path HTTP/1.1\r\nHost: $host\r\nOrigin: $origin\r\nAuthorization: $auth\r\n\r\n$body"
+                            let result = route_request(parse_http_request(raw), initial, required, "demo")
+                            let status: u64 = if !trusted { 403 }
+                                else if write && required != "" && auth != "Bearer $token" { 401 }
+                                else if read || replace || remove_row { 200 }
+                                else { 404 }
+                            assert result.response.starts_with("HTTP/1.1 $status ")
+                            assert result.dirty == (status == 200 && (replace || remove_row))
+                            let expected = initial.clone()
+                            if status == 200 && replace { expected.projects[0].name = "After" }
+                            if status == 200 && remove_row { expected.projects = [] }
+                            assert std.json.encode(result.state) == std.json.encode(expected)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

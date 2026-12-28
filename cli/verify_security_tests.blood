@@ -524,7 +524,7 @@ test "mod_security: bearer and blacklist guards reject weakened conditions" {
         let real_accepts_exact = verify_host_bearer(good_tok.clone(), "Bearer $good_tok")
 
         // Mutant dropping path/case normalization would allow win_blocked; real guard must reject both cmd and eval+flag.
-        let real_rejects_win = !validate_pw_command(win_blocked.clone(), "")
+        let real_rejects_win = !validate_pw_command(win_blocked, "")
         let real_rejects_flag = !validate_pw_command("eval", crit_flag.clone())
         let real_rejects_flag_click = !validate_pw_command("click", crit_flag.clone())
 

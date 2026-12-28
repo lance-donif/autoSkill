@@ -50,7 +50,7 @@ test "mod_load_main: decode_load valid json round-trip and defaults" {
                 && r.p95_us == 200u64
                 && r.max_us == 250u64
                 && r.first_error == ""
-        } catch { _ => false }
+        } catch { std.json.Bad { .. } => false }
 
         round_trip_ok && defaults_ok && res_ok
     }

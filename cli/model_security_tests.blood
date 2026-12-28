@@ -1,0 +1,51 @@
+namespace autoskill_bin
+
+// formal/Security.lean: 5 real endpoints x 2 hosts x 3 origins x 3 token
+// configurations x 4 authorization headers. Every write can change the fixture.
+test "model: boundary takes precedence over bearer and rejected requests preserve state" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } { security_dispatch_matrix() }
+}
+
+priv fn security_dispatch_matrix() needs { std.sys.Clock } {
+    let initial = PersistedState {
+        revision: 7,
+        projects: [ProjectItem { id: "p1", name: "Demo", base_url: "http://localhost" }],
+        recordings: [RecordingSession {
+            id: "r1", project_id: "p1", case_id: "c1", title: "Session",
+            status: "recording", steps: [], generated_script: ""
+        }]
+    }
+    let before = std.json.encode(initial)
+    let visited: u64 = 0
+    for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+        let path = if method == "GET" { "/api/status" }
+            else if method == "POST" { "/api/projects" }
+            else if method == "PUT" { "/api/settings" }
+            else if method == "PATCH" { "/api/projects/p1" }
+            else { "/api/projects/p1/session" }
+        let body = if method == "POST" { "{\"id\":\"p2\",\"name\":\"Other\",\"base_url\":\"http://localhost\"}" }
+            else if method == "PUT" { "{\"sync_dir\":\"demo\"}" }
+            else if method == "PATCH" { "{\"name\":\"Renamed\"}" }
+            else { "" }
+        for host in ["localhost:8787", "remote.invalid"] {
+            for origin in ["", "http://$host", "https://$host"] {
+                for token in ["", "0123456789abcde", "0123456789abcdef"] {
+                    for auth in ["", "Bearer $token", "bearer $token", "Bearer 0123456789abcdeg"] {
+                        let raw = "$method $path HTTP/1.1\r\nHost: $host\r\nOrigin: $origin\r\nAuthorization: $auth\r\n\r\n$body"
+                        let res = route_request(parse_http_request(raw), initial, token, "demo")
+                        let trusted = host == "localhost:8787" && !origin.starts_with("https:")
+                        let authenticated = token == "0123456789abcdef" && auth == "Bearer 0123456789abcdef"
+                        let allowed = trusted && (method == "GET" || token == "" || authenticated)
+                        let code = if allowed { "200" } else if trusted { "401" } else { "403" }
+                        assert res.response.starts_with("HTTP/1.1 $code ")
+                        let changed = allowed && method != "GET"
+                        assert res.dirty == changed
+                        assert (std.json.encode(res.state) != before) == changed
+                        visited += 1
+                    }
+                }
+            }
+        }
+    }
+    assert visited == 360
+}

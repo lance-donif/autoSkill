@@ -13,8 +13,8 @@ test "mod_replay: replay_valid_steps enforces finalized status, length, head/tai
         let bad_action = RecordedStep { action: "shell", by: "css", target: "#x", value: "ls" }
         let tail_vis = RecordedStep { action: "assert_visible", by: "css", target: "#done", value: "" }
         let tail_txt = RecordedStep { action: "assert_text", by: "testid", target: "status", value: "ok" }
-        let tail_ok = if t.pick(2) == 0 { tail_vis.clone() } else { tail_txt.clone() }
-        let head_ok = if t.pick(2) == 0 { goto_http.clone() } else { goto_https.clone() }
+        let tail_ok = if t.pick(2) == 0 { tail_vis } else { tail_txt }
+        let head_ok = if t.pick(2) == 0 { goto_http } else { goto_https.clone() }
         let bad_status = ["draft", "recording", "cancelled", ""][t.pick(4)]
 
         let valid_min = RecordingSession {

@@ -1,0 +1,50 @@
+namespace autoskill_bin
+
+// All 4^3 traces of close requests for two recordings of one case, including
+// retries and conflicting requests. Compare every prefix to AutoSkill.Record.
+test "model: recording close order and latest finalized script" {
+    let initial = empty_state()
+    for id in ["older", "newer"] {
+        let (code, _, dirty) = rec_start(mut initial, StartRecBody {
+            id: id.clone(), project_id: "p", case_id: "c", title: id.clone()
+        })
+        assert code == 200 && dirty
+    }
+    let actions = ["older.finish", "older.cancel", "newer.finish", "newer.cancel"]
+    for a in actions {
+        for b in actions {
+            for c in actions {
+                let state = initial.clone()
+                let older = "recording"
+                let newer = "recording"
+                for event in [a.clone(), b.clone(), c.clone()] {
+                    let old = event.starts_with("older.")
+                    let id = if old { "older" } else { "newer" }
+                    let before = if old { older.clone() } else { newer.clone() }
+                    let finish = event.ends_with(".finish")
+                    let target = if finish { "finalized" } else { "cancelled" }
+                    let snapshot = std.json.encode(state)
+                    let (code, _, dirty) = if finish { rec_finish(mut state, id) } else { rec_cancel(mut state, id) }
+                    assert dirty == (before == "recording")
+                    if dirty {
+                        assert code == 200
+                        if old { older = target.clone() } else { newer = target.clone() }
+                    } else {
+                        assert (code == 200 && before == target) || (code == 409 && before != target)
+                        assert std.json.encode(state) == snapshot
+                    }
+                    assert state.recordings[0].status == older
+                    assert state.recordings[1].status == newer
+                    let script = latest_case_script(state, "p", "c")
+                    if newer == "finalized" || older == "finalized" {
+                        let title = if newer == "finalized" { "newer" } else { "older" }
+                        let text = match script { .Some(s) => s, .None => "" }
+                        assert text == "# playwright-cli replay script: $title\nplaywright-cli close\n"
+                    } else {
+                        assert script is .None
+                    }
+                }
+            }
+        }
+    }
+}

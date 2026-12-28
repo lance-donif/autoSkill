@@ -380,7 +380,7 @@ test "verify: replay oracle rejects status-only weak api assertions" {
 }
 
 test "verify: replay_valid_steps enforces head/tail constraints" {
-    verify.property(verify.TrialOptions { name: "replay_steps_bounds", seed: 402u64, trials: 80u64 }) { mut t =>
+    verify.property(verify.TrialOptions { name: "replay_steps_bounds", seed: 402u64, trials: 80u64 }) { mut _t =>
         let goto_ok = RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1/" }
         let shot = RecordedStep { action: "screenshot", by: "css", target: "#app", label: "snap", value: "" }
         let oracle = RecordedStep { action: "assert_visible", by: "css", target: "#app", value: "" }

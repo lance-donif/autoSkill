@@ -1,0 +1,59 @@
+namespace autoskill_bin
+
+// Attach a distinct payload at each position so a reorder cannot pass.
+priv fn model_store_append(mut st: PersistedState, pid: str, id: str) {
+    st.cases.push(CaseItem { id: id.clone(), project_id: pid.clone(), title: "case" })
+    st.runs.push(RunItem { id: id.clone(), project_id: pid.clone(), case_id: id.clone(), status: "passed", reason: "" })
+    st.recordings.push(RecordingSession {
+        id: id.clone(), project_id: pid.clone(), case_id: id.clone(), title: "rec",
+        status: "finalized", steps: [], generated_script: ""
+    })
+    st.tasks.push(TaskItem { id: id.clone(), project_id: pid.clone(), title: "task" })
+    st.loads.push(LoadResult {
+        id: id.clone(), plan: LoadPlan { project_id: pid.clone(), case_id: id.clone() },
+        passed: 1, failed: 0, elapsed_ms: 1, mean_us: 1, p95_us: 1, max_us: 1, first_error: ""
+    })
+    st.inventory.push(InventoryEntry {
+        project_id: pid.clone(),
+        snapshot: InventorySnapshot {
+            page: InventoryPage { page_id: id.clone(), url: "http://localhost/", title: "page" },
+            controls: []
+        }
+    })
+    st.folders.push(FolderItem { id: id.clone(), project_id: pid.clone(), name: "folder" })
+}
+
+test "model: project deletion is a stable filter and commutes across seven collections" {
+    // All 3^4 ownership sequences with overlapping project names, including
+    // adjacent removals, interleaved siblings and no rows for a project.
+    let ids = ["p", "p1", "p10"]
+    for pattern in 0..81 {
+        let st = empty_state()
+        let kept = empty_state()
+        let last = empty_state()
+        for pid in ids {
+            let project = ProjectItem { id: pid.clone(), name: pid.clone(), base_url: "" }
+            st.projects.push(project.clone())
+            if pid != "p" { kept.projects.push(project.clone()) }
+            if pid == "p10" { last.projects.push(project.clone()) }
+        }
+        let code: u64 = pattern
+        for i in 0..4 {
+            let pid = ids[code % 3]
+            code = code / 3
+            model_store_append(mut st, pid, "row-$i")
+            if pid != "p" { model_store_append(mut kept, pid, "row-$i") }
+            if pid == "p10" { model_store_append(mut last, pid, "row-$i") }
+        }
+        let other = st.clone()
+        assert delete_project(mut st, "p")
+        assert std.json.encode(st) == std.json.encode(kept)
+        assert !delete_project(mut st, "p")
+        assert std.json.encode(st) == std.json.encode(kept)
+        assert delete_project(mut st, "p1")
+        assert delete_project(mut other, "p1")
+        assert delete_project(mut other, "p")
+        assert std.json.encode(st) == std.json.encode(last)
+        assert std.json.encode(other) == std.json.encode(last)
+    }
+}

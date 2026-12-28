@@ -103,3 +103,24 @@ blood lint
 blood test
 blood test --engine vm --seeds 0:50 -k "pbt:"
 ```
+
+### 形式化验证
+
+在 PATH 中准备 Lean 4.19.0（只用核心库）、Blood 0.0.25、clang、lld 和 Node.js 24，执行 `blood pkg fetch` 后运行 `bash scripts/check-formal.sh`。脚本在临时目录编译证明与 CLI，使用独立的临时 SQLite 数据库。
+
+| 模型（位于 `formal/`） | 证明范围 | 实现检查 |
+| --- | --- | --- |
+| Skills | 过期录制、终态统计和失败分类 | `tests/skills-model.test.mjs` 执行报表导出 |
+| Dsh | 启动条件、子进程归属、至多一次 SIGTERM | `tests/dsh-model.test.mjs` 调用插件，模拟探测和子进程 |
+| Frontend | 唯一进度游标、截图、并发启动合并与重试、路由守卫短路 | `tests/frontend-model.test.mjs` 与 `tests/navigation-model.test.mjs` |
+| Api | HTTP 响应分类、条件请求和预取失效 | `tests/api-model.test.mjs` 模拟 fetch 与时钟 |
+| Routes | 项目集合、单项目与未匹配路径的方法分派 | `cli/model_routes_tests.blood` |
+| Security | 来源检查优先级、写入授权与拒绝时的状态 | `cli/model_security_tests.blood` |
+| Store | 删除项目时七个子集合的顺序与隔离 | `cli/model_store_tests.blood` |
+| Record | 双录制终态、关闭顺序和脚本选择 | `cli/model_record_tests.blood` |
+| Replay | 终态、首尾动作与中间步骤的合法性 | `cli/model_replay_tests.blood` |
+| Schedule | UTC 与上海固定偏移下每天或每周单日的下一触发时间 | `cli/model_schedule_tests.blood` |
+
+`ProjectApi.lean` 组合 Security、Routes 与 Api，证明访问检查一致性及客户端收到错误时模型保持项目状态。它还生成 36 组预期结果，`scripts/check-project-api.mjs` 经前端 `api()` 请求本地服务，核对 HTTP 状态、项目名称及修订号。该矩阵以已存在的项目和未配置令牌的服务为前提。令牌分支另由 Blood 测试覆盖。
+
+Lean 证明针对各文件中定义的模型及前提。实现检查在有限输入上核对行为，未证明所有实现路径与模型等价。静态接口扫描由 `scripts/check-api-contracts.mjs` 单独执行。

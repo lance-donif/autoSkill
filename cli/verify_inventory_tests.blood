@@ -70,7 +70,7 @@ test "mod_inventory: put_inventory_snapshot write update idempotence and dedup" 
         let c_updated = InvControlInput { control_id: "", page_id: "", selector: sel.clone(), label: "Updated", control_kind: "button" }
 
         let page = InventoryPage { page_id: page_id.clone(), url: "http://127.0.0.1:8787/$page_id", title: "Page" }
-        let snap_dup = InventorySnapshot { page: page.clone(), controls: [c_first.clone(), c_dup] }
+        let snap_dup = InventorySnapshot { page: page.clone(), controls: [c_first, c_dup] }
         let snap_upd = InventorySnapshot { page: page, controls: [c_updated] }
 
         // First write deduplicates the two controls with identical derived control_id

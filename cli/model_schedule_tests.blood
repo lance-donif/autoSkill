@@ -1,0 +1,30 @@
+namespace autoskill_bin
+
+// formal/Schedule.lean: every weekday, both fixed zones, both period
+// lengths and both ends of the local day. Check a second on either side
+// of each occurrence, and the exact deadline (no immediate repeat).
+test "model: calendar rules choose the first strictly future fixed-offset slot" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let monday = std.time.parse_rfc3339("2026-12-28T00:00:00Z")?
+        let day_ns: i64 = 86_400_000_000_000
+        let second: i64 = 1_000_000_000
+        for day in [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64] {
+            for zone in ["UTC", "Asia/Shanghai"] {
+                let offset: i64 = if zone == "UTC" { 0 } else { 28_800 * second }
+                for time in ["00:00", "23:59"] {
+                    let clock: i64 = if time == "00:00" { 0 } else { 86_340 * second }
+                    let slot = monday.ns + day.to_i64() * day_ns + clock - offset
+                    for kind in ["daily", "weekly"] {
+                        let period = if kind == "daily" { day_ns } else { 7 * day_ns }
+                        let rule = TaskRule {
+                            kind: kind.clone(), time: time.clone(), timezone: zone.clone(), days: [day]
+                        }
+                        assert next_task_time(rule, slot - second) == .Some(slot)
+                        assert next_task_time(rule, slot) == .Some(slot + period)
+                        assert next_task_time(rule, slot + second) == .Some(slot + period)
+                    }
+                }
+            }
+        }
+    }
+}

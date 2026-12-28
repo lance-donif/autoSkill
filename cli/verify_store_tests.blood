@@ -571,7 +571,7 @@ impl verify.Model<PreflightAggState, PreflightAggAct> for PreflightAggModel {
                 broken.push(verify.FailureId.invariant("mod_store_preflight_agg", verify.FailureKind.Custom("p1_ctx_missing")))
                 return
             }
-            let .Some(p1_ctx) = (try { std.json.decode<PreflightProjectContext>(p1_raw)? } catch { std.json.Bad { .. } => Option.None }) else {
+            let p1_ctx = std.json.decode<PreflightProjectContext>(p1_raw) ?? {
                 broken.push(verify.FailureId.invariant("mod_store_preflight_agg", verify.FailureKind.Custom("p1_ctx_decode_failed")))
                 return
             }
@@ -594,7 +594,7 @@ impl verify.Model<PreflightAggState, PreflightAggAct> for PreflightAggModel {
                 broken.push(verify.FailureId.invariant("mod_store_preflight_agg", verify.FailureKind.Custom("p2_ctx_missing")))
                 return
             }
-            let .Some(p2_ctx) = (try { std.json.decode<PreflightProjectContext>(p2_raw)? } catch { std.json.Bad { .. } => Option.None }) else {
+            let p2_ctx = std.json.decode<PreflightProjectContext>(p2_raw) ?? {
                 broken.push(verify.FailureId.invariant("mod_store_preflight_agg", verify.FailureKind.Custom("p2_ctx_decode_failed")))
                 return
             }
