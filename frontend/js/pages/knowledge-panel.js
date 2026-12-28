@@ -322,7 +322,7 @@ export class KnowledgePanel extends Component {
     this.searchTimer = setTimeout(async () => {
       try {
         const result = await api('/projects/' + project + '/knowledge-search?q=' + encodeURIComponent(term), { signal: search.signal });
-        if (!search.signal.aborted) this.setState({ matches: new Set(result.matches.map((item) => item.id)) });
+        if (!search.signal.aborted) this.setState({ matches: new Set((Array.isArray(result?.items) ? result.items : []).map((item) => item.id)) });
       } catch (error) {
         if (!search.signal.aborted) this.setState({ searchError: error.message });
       }

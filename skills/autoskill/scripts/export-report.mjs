@@ -393,10 +393,74 @@ function inferTestType(c) {
   return '端到端主流程';
 }
 
+function fnv1a64Hex(input) {
+  let h = 14695981039346656037n;
+  const prime = 1099511628211n;
+  const mask = 0xffffffffffffffffn;
+  const bytes = Buffer.from(String(input ?? ''), 'utf8');
+  for (let i = 0; i < bytes.length; i++) {
+    h = ((h ^ BigInt(bytes[i])) * prime) & mask;
+  }
+  return h.toString(16).padStart(16, '0');
+}
+
+function apiSpecVersion(c) {
+  const spec = c?.api;
+  if (!spec) return '';
+  const canonical = [
+    String(spec.method || 'GET').trim().toUpperCase(),
+    spec.url || '',
+    spec.path || '',
+    spec.body || '',
+    String(spec.expect_status ?? 200),
+    JSON.stringify(Array.isArray(spec.expect_contains) ? spec.expect_contains : []),
+    spec.expect_json_key || '',
+    spec.expect_json_value || '',
+  ].join('|');
+  return `api:${fnv1a64Hex(canonical)}`;
+}
+
+function resolveCaseVerdict(c, rec, projectRuns) {
+  if (c.kind === 'api') {
+    const curVer = apiSpecVersion(c);
+    let latest = null;
+    for (let i = projectRuns.length - 1; i >= 0; i--) {
+      const r = projectRuns[i];
+      if (r.case_id !== c.id) continue;
+      if (!latest) latest = r;
+      if (curVer && r.case_version === curVer) {
+        return { status: r.status, run: r, currentVersion: curVer, runVersion: r.case_version };
+      }
+    }
+    if (!latest) return { status: 'not_run', run: null, currentVersion: curVer, runVersion: '' };
+    if (!latest.case_version) return { status: 'needs_verification', run: latest, currentVersion: curVer, runVersion: '' };
+    return { status: 'not_run', run: null, currentVersion: curVer, runVersion: latest.case_version };
+  }
+  const recId = rec?.id || '';
+  let latest = null;
+  for (let i = projectRuns.length - 1; i >= 0; i--) {
+    const r = projectRuns[i];
+    if (r.case_id !== c.id) continue;
+    if (!latest) latest = r;
+    if (recId && r.recording_id === recId) {
+      return { status: r.status, run: r, currentVersion: recId, runVersion: r.recording_id };
+    }
+  }
+  if (!recId) {
+    return latest
+      ? { status: 'needs_verification', run: latest, currentVersion: '', runVersion: latest.recording_id || '' }
+      : { status: 'not_run', run: null, currentVersion: '', runVersion: '' };
+  }
+  if (!latest) return { status: 'not_run', run: null, currentVersion: recId, runVersion: '' };
+  if (!latest.recording_id) return { status: 'needs_verification', run: latest, currentVersion: recId, runVersion: '' };
+  return { status: 'not_run', run: null, currentVersion: recId, runVersion: latest.recording_id };
+}
+
 function statusZh(st) {
   if (st === 'passed') return '通过';
   if (st === 'failed') return '失败';
   if (st === 'blocked') return '阻塞';
+  if (st === 'needs_verification') return '待核实';
   return '未执行';
 }
 
@@ -466,17 +530,19 @@ const reportedRuns = [];
 let passCount = 0;
 let failCount = 0;
 let unrunCount = 0;
+let needsVerificationCount = 0;
 let totalUiSteps = 0;
 
 cases.forEach((c, idx) => {
   const rec = latestRec(c.id);
-  const candidate = latestRun(c.id);
-  const run = candidate?.recording_id && candidate.recording_id !== rec?.id ? null : candidate;
+  const verdict = resolveCaseVerdict(c, rec, runs);
+  const run = verdict.status === 'not_run' || verdict.status === 'needs_verification' ? null : verdict.run;
   if (run?.recording_id && ['passed','failed'].includes(run.status)) reportedRuns.push(run.id);
   const cm = caseMetaMap.get(c.id) || {};
-  const st = run ? statusZh(run.status) : '未执行';
+  const st = statusZh(verdict.status);
   if (st === '通过') passCount++;
   else if (st === '失败') failCount++;
+  else if (st === '待核实') needsVerificationCount++;
   else unrunCount++;
 
   if (rec) totalUiSteps += rec.steps.length;
@@ -560,7 +626,7 @@ writeFileSync(xlsxPath, workbook);
 const summaryMd = `# ${project.name} 测试简报
 
 - **目标地址**：${project.base_url}
-- **用例总数**：${cases.length}（通过 **${passCount}** / 失败 **${failCount}** / 未执行 **${unrunCount}**）
+- **用例总数**：${cases.length}（通过 **${passCount}** / 失败 **${failCount}** / 未执行 **${unrunCount}** / 待核实 **${needsVerificationCount}**）
 - **UI 自动化总步数**：${totalUiSteps} 步
 - **产品缺陷候选数**：${bugs.length}
 - **脚本/定位器问题（非产品缺陷）**：${locatorIssues.length}
@@ -593,6 +659,7 @@ console.log(JSON.stringify({
   passed: passCount,
   failed: failCount,
   unrun: unrunCount,
+  needs_verification: needsVerificationCount,
   total_ui_steps: totalUiSteps,
   reported_runs: reportedRuns,
   bugs: bugs.length,

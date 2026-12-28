@@ -72,6 +72,7 @@ priv struct RunItem {
     recording_id: str = ""
     completed_steps: u64 = 0
     report_exported: bool = false
+    case_version: str = ""
 }
 
 @derive(std.Json)
@@ -605,4 +606,97 @@ priv fn case_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Fs, std.sy
     }
     let _ = write_json_line("{\"error\":\"invalid_case_command\"}")
     2
+}
+
+// Canonical deterministic version tag for a case (UI uses latest finalized recording id; API uses canonical spec hash).
+@overflow(wrap)
+priv fn fnv1a64_hex(input: str) -> str {
+    let h: u64 = 14695981039346656037
+    let prime: u64 = 1099511628211
+    let i: u64 = 0
+    let n = input.len()
+    while i < n {
+        h = (h ^ input.byte(i).to_u64()) * prime
+        i += 1
+    }
+    let hex_digits = "0123456789abcdef"
+    let out = ""
+    let shift: u64 = 60
+    let k: u64 = 0
+    while k < 16 {
+        let nibble = (h >> shift) & 15
+        out.push(hex_digits[nibble..nibble + 1])
+        if shift >= 4 { shift -= 4 }
+        k += 1
+    }
+    out
+}
+
+priv fn api_spec_version(c: CaseItem) -> str {
+    let .Some(spec) = c.api else { return "" }
+    let canonical = "${std.text.ascii_upper_str(spec.method.trim())}|${spec.url}|${spec.path}|${spec.body}|${spec.expect_status}|${std.json.encode(spec.expect_contains)}|${spec.expect_json_key}|${spec.expect_json_value}"
+    "api:${fnv1a64_hex(canonical)}"
+}
+
+// Single source of truth for current-version verdict across CLI, HTTP coverage matrix, and report export.
+// Returns (verdict_status, current_version, matched_run_id, run_version).
+// verdict_status in: "passed" | "failed" | "blocked" | "running" | "not_run" | "needs_verification"
+priv fn resolve_case_verdict(state: PersistedState, pid: str, c: CaseItem) -> (str, str, str, str) {
+    if c.kind == "api" {
+        let cur_ver = api_spec_version(c)
+        let latest_id = ""
+        let latest_ver = ""
+        let has_any = false
+        let i = state.runs.len()
+        while i > 0 {
+            i -= 1
+            let r = state.runs[i]
+            if r.project_id != pid || r.case_id != c.id { continue }
+            if !has_any {
+                has_any = true
+                latest_id = r.id.clone()
+                latest_ver = r.case_version.clone()
+            }
+            if cur_ver != "" && r.case_version == cur_ver {
+                return (r.status.clone(), cur_ver, r.id.clone(), r.case_version.clone())
+            }
+        }
+        if !has_any { return ("not_run", cur_ver, "", "") }
+        if latest_ver == "" { return ("needs_verification", cur_ver, latest_id, "") }
+        return ("not_run", cur_ver, "", latest_ver)
+    }
+    let rec_id = ""
+    let ri = state.recordings.len()
+    while ri > 0 {
+        ri -= 1
+        let rec = state.recordings[ri]
+        if rec.project_id == pid && rec.case_id == c.id && rec.status == "finalized" {
+            rec_id = rec.id.clone()
+            break
+        }
+    }
+    let latest_id = ""
+    let latest_rec = ""
+    let has_any = false
+    let i = state.runs.len()
+    while i > 0 {
+        i -= 1
+        let r = state.runs[i]
+        if r.project_id != pid || r.case_id != c.id { continue }
+        if !has_any {
+            has_any = true
+            latest_id = r.id.clone()
+            latest_rec = r.recording_id.clone()
+        }
+        if rec_id != "" && r.recording_id == rec_id {
+            return (r.status.clone(), rec_id, r.id.clone(), r.recording_id.clone())
+        }
+    }
+    if rec_id == "" {
+        if has_any { return ("needs_verification", "", latest_id, latest_rec) }
+        return ("not_run", "", "", "")
+    }
+    if !has_any { return ("not_run", rec_id, "", "") }
+    if latest_rec == "" { return ("needs_verification", rec_id, latest_id, "") }
+    ("not_run", rec_id, "", latest_rec)
 }
