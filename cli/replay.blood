@@ -418,6 +418,17 @@ priv fn replay_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Env, std
     let (code, body) = execute_case_replay(data_dir, ReplayTarget {
         project_id: args[1].clone(), case_id: args[2].clone(), run_id: args[3].clone()
     })
-    let _ = write_json_line(body)
+    let out_body = if code <= 1 {
+        let exported = export_and_mark_report(data_dir, args[1])
+        let trimmed = body.trim()
+        if trimmed.len() > 1 && trimmed.ends_with("}") {
+            "${trimmed[0..trimmed.len() - 1]},\"report_exported\":$exported}"
+        } else {
+            body
+        }
+    } else {
+        body
+    }
+    let _ = write_json_line(out_body)
     code
 }

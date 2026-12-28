@@ -15,7 +15,7 @@ priv fn help_text() -> str {
     s.push("  replay <project> <case> <run_id>\n")
     s.push("  inventory list <project> | scan <project> <page_id> <url>\n")
     s.push("  kb list [project] | upsert <project> <category> <title> <content> | search <project> <query> | delete <id> | scrub <text>\n")
-    s.push("  context <project_id> [data_dir]\n")
+    s.push("  context [project_id] [data_dir]\n")
     s.push("  pw | run-pw <subcommand> [args...]\n")
     s.push("  captcha <image.png>\n")
     s.push("  report <project> [out_dir] [meta.json]\n")
@@ -116,12 +116,14 @@ pub fn main() -> u8 {
         if verb == "inventory" { return inventory_cli(args, default_dir) }
         if verb == "kb" { return kb_cli(args, default_dir) }
         if verb == "context" {
-            if args.len() < 2 || args.len() > 3 || args[1].trim_view() == "" {
-                let _ = write_json_line("usage: autoskill-blood context <project_id> [data_dir]")
+            if args.len() < 1 || args.len() > 3 {
+                let _ = write_json_line("usage: autoskill-blood context [project_id] [data_dir]")
                 return 2
             }
-            let .Some(state) = load_state(data_directory(args, 2)) else { let _ = write_json_line("{\"error\":\"db_read_failed\"}"); return 3 }
-            let .Some(body) = read_project_context(state, args[1]) else {
+            let pid = if args.len() >= 2 { args[1].trim() } else { "" }
+            let dir = if args.len() >= 3 { data_directory(args, 2) } else { default_dir }
+            let .Some(state) = load_state(dir) else { let _ = write_json_line("{\"error\":\"db_read_failed\"}"); return 3 }
+            let .Some(body) = read_preflight_context(state, pid) else {
                 let _ = write_json_line("{\"error\":\"project_not_found\"}")
                 return 3
             }
@@ -253,4 +255,21 @@ priv fn mark_reported_runs(data_dir: str, pid: str, receipt: str) needs { std.sy
         i += 1
     }
     if changed { let _ = save_state(data_dir, mut state) }
+}
+
+priv fn export_and_mark_report(data_dir: str, pid: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cmd = report_command(data_dir, pid)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let code: u8 = match out.status {
+        .Code { code } => code
+        .Signal { number } => 128 + number
+        .Unknown => 1
+    }
+    if !out.timed_out && code == 0 {
+        mark_reported_runs(data_dir, pid, out.stdout.trim())
+        return true
+    }
+    false
 }

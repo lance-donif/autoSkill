@@ -87,6 +87,7 @@ priv fn run_batch(data_dir: str, entries: Vec<RunLaunchEntry>, headed: bool, pre
             flat.push(RunLaunchEntry { project_id: entry.project_id.clone(), case_id: cid.clone(), environment_id: entry.environment_id.clone(), account_id: entry.account_id.clone() })
         }
     }
+    let reported_pids: Vec<str> = []
     for item in flat {
         let rid = "${prefix}_${stamp}_$n"
         let (rc, body) = execute_case_replay(data_dir, ReplayTarget {
@@ -94,11 +95,17 @@ priv fn run_batch(data_dir: str, entries: Vec<RunLaunchEntry>, headed: bool, pre
             environment_id: item.environment_id.clone(), account_id: item.account_id.clone()
         })
         if rc > 1 { blocked = true }
-        else if first == "" { first = rid.clone() }
+        else {
+            if first == "" { first = rid.clone() }
+            if !reported_pids.contains(item.project_id) { reported_pids.push(item.project_id.clone()) }
+        }
         if rc == 1 { failed = true }
         if n > 0 { items.push(",") }
         items.push(body)
         n += 1
+    }
+    for pid in reported_pids {
+        let _ = export_and_mark_report(data_dir, pid)
     }
     let status = if blocked { "blocked" } else if failed { "failed" } else { "passed" }
     let error = if blocked { ",\"error\":\"replay_blocked\"" } else { "" }

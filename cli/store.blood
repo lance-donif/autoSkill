@@ -441,6 +441,93 @@ priv fn read_project_context(state: PersistedState, pid: str) -> Option<str> {
     .None
 }
 
+@derive(std.Json)
+priv struct CaseSummary {
+    id: str
+    project_id: str
+    title: str
+    kind: str
+    folder_id: str
+}
+
+@derive(std.Json)
+priv struct PreflightTotals {
+    projects: u64
+    cases: u64
+    kb: u64
+}
+
+@derive(std.Json)
+priv struct PreflightOverview {
+    projects: Vec<ProjectItem>
+    cases: Vec<CaseSummary>
+    kb: Vec<KnowledgeItem>
+    totals: PreflightTotals
+}
+
+@derive(std.Json)
+priv struct PreflightProjectContext {
+    project_id: str
+    environment_id: str
+    account_id: str
+    base_url: str
+    projects: Vec<ProjectItem>
+    environments: Vec<EnvItem>
+    accounts: Vec<AccountItem>
+    cases: Vec<CaseSummary>
+    kb: Vec<KnowledgeItem>
+}
+
+priv fn read_preflight_context(state: PersistedState, pid: str) -> Option<str> {
+    if pid == "" {
+        let cases: Vec<CaseSummary> = []
+        for c in state.cases {
+            cases.push(CaseSummary {
+                id: c.id.clone(), project_id: c.project_id.clone(),
+                title: c.title.clone(), kind: c.kind.clone(), folder_id: c.folder_id.clone()
+            })
+        }
+        let overview = PreflightOverview {
+            projects: state.projects.clone(),
+            cases: cases,
+            kb: state.knowledge.clone(),
+            totals: PreflightTotals {
+                projects: state.projects.len(),
+                cases: state.cases.len(),
+                kb: state.knowledge.len()
+            }
+        }
+        return .Some(std.json.encode(overview))
+    }
+    let .Some(idx) = find_project_index(state.projects, pid) else { return .None }
+    let p = state.projects[idx]
+    let url = p.base_url.clone()
+    for env in p.environments {
+        if env.id == p.active_environment_id { url = env.base_url.clone(); break }
+    }
+    let cases: Vec<CaseSummary> = []
+    for c in state.cases {
+        if c.project_id == pid {
+            cases.push(CaseSummary {
+                id: c.id.clone(), project_id: c.project_id.clone(),
+                title: c.title.clone(), kind: c.kind.clone(), folder_id: c.folder_id.clone()
+            })
+        }
+    }
+    let ctx = PreflightProjectContext {
+        project_id: p.id.clone(),
+        environment_id: p.active_environment_id.clone(),
+        account_id: p.active_account_id.clone(),
+        base_url: url,
+        projects: state.projects.clone(),
+        environments: p.environments.clone(),
+        accounts: p.accounts.clone(),
+        cases: cases,
+        kb: kb_list(state, pid)
+    }
+    .Some(std.json.encode(ctx))
+}
+
 priv fn write_json_line(s: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.write_out("$s\n") catch { std.sys.IoError { .. } => return 1 }
     0
