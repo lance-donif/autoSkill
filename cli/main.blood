@@ -1,7 +1,7 @@
 namespace autoskill_bin
 
 priv fn banner() -> str {
-    "autoSkill-blood 0.3.0 (single-cli, bsqlite, playwright-cli, api-replay, blood 0.0.23)\n"
+    "autoSkill-blood 0.3.0 (single-cli, bsqlite, playwright-cli, api-replay, blood 0.0.25)\n"
 }
 
 priv fn help_text() -> str {
@@ -10,7 +10,7 @@ priv fn help_text() -> str {
     s.push("  serve | ui [port] [max_reqs] [data_dir]\n")
     s.push("  project list | add <id> <name> <base_url> | delete <id>\n")
     s.push("  case list [project] | show <project> <case_id> | add-api <project> <case_id> <title> <method> <url> <expect_status> <expect_contains> [body_json] | delete <project> <case_id>\n")
-    s.push("  record start|step|undo|cancel|stop|finish|status|help\n")
+    s.push("  record start|step|steps|undo|cancel|stop|finish|status|help\n")
     s.push("  load <project> <case> [requests] [concurrency]\n")
     s.push("  replay <project> <case> <run_id>\n")
     s.push("  inventory list <project> | scan <project> <page_id> <url>\n")

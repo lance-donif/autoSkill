@@ -16,7 +16,7 @@ or `fix` fields. Query-engine host refusals (workspace discovery or manifest fai
 selection (`--db` absent and `$BLOOD_DB` unset or empty; an existing `.blood/` is ignored),
 store-opening verbs except `load` and standalone `--profdata` profiles emit
 `{"ok":false,"error":"no_project","message":"..."}`. The same shape reports `no_store` (a
-read-only command such as `--frozen` with no workspace store slot) and workspace-store errors
+read-only command such as `--read-only-store` with no workspace store slot) and workspace-store errors
 `cache_inside_checkout`, `invalid_slot`, `invalid_lock_name`, `unusable_cache`, and `cache_io`.
 Past that, `blood --json build` without `ENTRY` reads the nearest `package.blood` and returns
 `{"ok":false,"error":"..."}` if it is missing, unreadable, malformed, or lacks `entry:`;
@@ -27,8 +27,7 @@ optional `"verb"` and `"flag"` fields (`error` is a snake_case code such as `mis
 `unknown_command`, `retired_command`, `unknown_flag`, `missing_value`, `missing_operand`,
 `extra_operand`, or `bad_operand`, distinct from the uncoded post-parse `{"ok":false,"error":"..."}`
 usage-refusal shape above; `"flag"` appears on `unknown_flag` and `missing_value`). For lint findings,
-`blood --json lint` emits its own JSON schema with structured `findings` and `diagnostics`
-(`ws.Diagnostic`) objects.
+`blood --json lint` emits `schema_version: 1`, `count`, `errors`, `warnings`, `advice`, and `findings`.
 
 Common diagnostics and CLI refusals:
 
@@ -40,7 +39,7 @@ Common diagnostics and CLI refusals:
 | `loop_arity_mismatch` | `continue(..)` passes a different number of state values than the loop holds | pass every state variable, in order |
 | `unbound_name`, `dot_call` | `<name> is not bound; did you mean <near>?` | a near name is bound (typo, wrong case, an old name): use it; the hint lists up to three |
 | `dot_call` | `` `.copy()` is retired: write `.clone()` ... `` | strict ownership forbids `.copy()`; use `.clone()`, `.to_owned()` (views), or drop it on `std.Copy` |
-| (a CLI refusal, no code) | ``--frozen needs an accepted head; run `blood check` first`` | the selected store has no accepted snapshot; run `blood check` without `--frozen` first, or verify `--db` / `$BLOOD_DB` |
+| (a CLI refusal, no code) | ``--read-only-store needs an accepted head; run `blood check` first`` | the selected store has no accepted snapshot; run `blood check` without `--read-only-store` first, or verify `--db` / `$BLOOD_DB` |
 | `duplicate_definition` | one name declared twice in a scope | rename or delete one |
 | `second_class_closure` | ``a parameter written `T -> R` can only be called, or passed on to another one ..`` | to store or return it, declare the parameter as `fn(T) -> R`: callers can then pass only functions and closures with no captures, `needs` or `fails` |
 | `unsupported:closure` | ``unsupported closure: a closure or function can be stored or returned only as a `fn(T) -> R` ..`` | write that type if it captures nothing (`let f: fn(u64) -> u64 = { x => x + 1 }`); pass one that captures straight to a call whose parameter is `T -> R` |
@@ -214,7 +213,7 @@ Other ownership and clone traps:
 ## Visibility, sweeps & scanner traps
 
 - **Bare `fn` is public (`unwired_export`):** in binary packages, `blood lint` (and
-  `tools/lint-ratchet.sh` in the Blood compiler repo) flags bare `fn` and `pub fn` helpers reached
+  `blood-dev ci ratchet-diff --ratchet lint` in the Blood compiler repo) flags bare `fn` and `pub fn` helpers reached
   only by tests with `unwired_export`. Mark package-local test-only helpers `priv fn` — sibling
   test files in the same package and namespace call `priv fn` directly by short name.
 - **Private associated methods from sibling files:** `priv fn Type.method(...)` is visible only in

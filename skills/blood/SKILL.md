@@ -5,7 +5,7 @@ description: Write, test and ship Blood code, or work on the Blood compiler. Use
 
 # Blood
 
-Store-backed `.blood` language (`.blood/store` else `.blood/store-main`; `--db DIR` / `$BLOOD_DB`). Verdicts auto-sync disk edits on the default branch unless `--frozen`.
+Store-backed `.blood` language (store in the user cache; `--db DIR` / `$BLOOD_DB`). Verdicts auto-sync disk edits on the default branch unless `--read-only-store`.
 
 - **Inner loop:** edit, run `blood test` (skip `check`/`lint`; checks selected tests & what they reach; may skip untested `main()`).
 - **Finish gate (once at end):** `blood check` + `blood lint` (plus `blood build` for binaries).
@@ -13,7 +13,7 @@ Store-backed `.blood` language (`.blood/store` else `.blood/store-main`; `--db D
 
 > **Pre-alpha:** No back-compat before 1.0. Crypto (`std.crypto`, `std.hash` BLAKE3, `pkg/bls`, `pkg/jwt`, `pkg/kzg`, `pkg/merkle`, `pkg/secp256k1`) and TLS (`pkg/tls`, `pkg/tls/io`, `pkg/http/tls`) are unaudited — **not for production**.
 
-The `v0.0.23` snapshot matches the syntax below.
+The `v0.0.25` snapshot matches the syntax below.
 
 ## Write this
 
@@ -98,7 +98,7 @@ tests: std.r#test.TempDir.with_prefix(str)->TempDir needs { std.sys.Env, std.sys
 
 ## Already Exists
 
-Add a `Dep` instead of reimplementing (`blood guide packages` says what each one does):
+Add a `Dep` instead of reimplementing (`blood guide packages`):
 
 - **Data:** `pkg/bsqlite` `pkg/sql` `pkg/pg` `pkg/kv` `pkg/parquet` `pkg/gguf` `pkg/git` `pkg/arrow` `pkg/bitmap` `pkg/cache` `pkg/graph` `pkg/redis` `pkg/sketch` `pkg/trie`
 - **Formats:** `pkg/csv` `pkg/toml` `pkg/yaml` `pkg/xml` `pkg/md` `pkg/pdf` `pkg/svg` `pkg/mermaid` `pkg/binfmt` `pkg/proto` `pkg/config` `pkg/cbor` `pkg/msgpack` `pkg/semver` `pkg/html`
@@ -111,7 +111,7 @@ Add a `Dep` instead of reimplementing (`blood guide packages` says what each one
 
 ## A project
 
-Needs **Clang 16+** (`$BLOOD_CC`); **macOS 15+** arm64, **Linux x86-64-v3**, or **Linux arm64** (optional archive). On Linux arm64, programs you build need Armv8.2 with dot product; `BLOOD_CPU=generic` drops that. Start: `blood new app && cd app && blood test`. Minimal manifest: `Package { name: "app" }`. Manifests, workspaces, `caps`, `std-store`: `blood guide packages`; C and `Ptr`: `blood guide ffi`; services and layers: `blood guide effects`.
+Needs **Clang 16+** (`$BLOOD_CC`); **macOS 15+** arm64, **Linux x86-64-v3**, or **Linux arm64** (optional archive; built binaries need Armv8.2 dotprod, `BLOOD_CPU=generic` drops it). Start: `blood new app && cd app && blood test`. Minimal: `Package { name: "app" }`. Manifests, workspaces, `caps`, `std-store`: `blood guide packages`; C/`Ptr`: `blood guide ffi`; services/layers: `blood guide effects`.
 
 ## Ownership
 
@@ -138,13 +138,13 @@ No stutter (`csv.parse`), `Owner.Companion`, `Error`/`Owner.Error`/`FooError`, `
 |---|---|
 | Start, learn, inspect | `new [PATH] [--name PKG] [--lib \| --workspace]` / `guide [topic\|list]` / `show [--sig \| --docs \| --callers \| --expanded] SYM...` |
 | Bind the checkout | `load DIR` (a plain load checks the whole checkout) |
-| Types, ownership and lints | `check [PATH\|SYM...]` / `lint [--fix [--dry-run]] [--dead [--entry NAME]...] [NAME\|FILE...]` / `rewrite --pass NAME` |
+| Check, lint | `check [PATH\|SYM...]` / `lint [--fix [--dry-run]] [--dead [--entry NAME]...] [NAME\|FILE...]` / `rewrite (--to VER\|--pass NAME\|RULES.blood)` |
 | Signatures and structure | `map [PATH\|GLOB...] [--sig] [--docs] [--all] [--deps] [--outline] [--kind fn\|type\|trait\|impl\|test]` |
 | Tests | `test [TARGET...] [-k TEXT] [--all-reaching] [--list] [--dev \| --release] [--guard[=underflow]] [--seed N \| --seeds N\|START:COUNT \| --fuzz N\|Ns \| --replay TOKEN] [--trials N] [--shrink-probes N] [--engine vm\|native] [--trace] [--timeout SEC\|TEST=SEC]... [--show-output] [--update] [--slowest N]` |
 | Build and measure | `build [ENTRY] [-o OUT] [--dev] [--emit exe\|dylib\|cdylib\|staticlib\|ir] [--target TRIPLE]` / `build --std-store DIR` / `run [--dev \| --release] [--symbols] [--target TRIPLE] [ENTRY \| FILE.blood] [-- ARGS...]` / `bench [-k SUBSTR] [--compare REF]` / `profile ENTRY [--alloc] [--heap-live] [--compare TAG\|PATH]` |
 | Packages, cache and toolchains | `pkg add\|remove\|update\|lock\|fetch\|why\|info` / `cache prune [--max-gb N] [--dry-run]` / `toolchain install <ver>\|list\|default <ver>\|use <ver>` / `update [--check] [--offline]` / `daemon start\|stop\|status\|serve [--stdio]` / `lsp` |
 
-Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-color`, `--format=tty|compact|json`, `--frozen`, `--self-profile[-json]`, `--self-profile-trace`, `--all-errors`. `BLOOD_DAEMON=1` opts into resident daemon (`check`/`build`).
+Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-color`, `--format=tty|compact|json`, `--frozen` (locked/offline), `--read-only-store`, `--self-profile[-json]`, `--self-profile-trace`, `--all-errors`. `BLOOD_DAEMON=1` opts into resident daemon (`check`/`build`).
 
 ## Install
 
@@ -158,7 +158,7 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
 ```sh
 (
   set -eu
-  ver=0.0.23
+  ver=0.0.25
   platform=$(uname -sm) || exit 1
   case "$platform" in
     "Darwin arm64") host=macos-arm64 ;;
@@ -203,17 +203,17 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
 ); [ $? -eq 0 ] && export PATH="$HOME/.local/blood:$PATH" && "$HOME/.local/blood/blood" --version
 ```
 
-Intel macOS is a cross-compilation target only. `blood guide` prints a
-canonical package, the workflow and the core laws on one screen.
+Intel macOS is cross-compile only. `blood guide` prints a minimal package, workflow and core laws.
 
 ## Where to read next
 
 | Need | Read |
 |---|---|
 | One topic, offline | `blood guide packages\|ffi\|effects\|bytes\|concurrency\|testing\|ui\|perf` |
-| A `std` function | The signatures above first. Then, inside a project, `blood map --sig 'std.text.*'` for a module, or `blood map --sig 'std.*gzip*'` to search by name |
-| How one definition behaves | `blood show --docs std.sys.run_bytes std.time.parse_rfc3339`; for a type, plain `blood show` adds its fields or variants |
-| What a package offers | Its `README.md` under `pkg/`, or `blood map --sig 'csv.*'` once it's added |
+| A `std` function | Signatures above; in a project, `blood map --sig 'std.text.*'` or `'std.*gzip*'` |
+| One definition | `blood show --docs std.sys.run_bytes std.time.parse_rfc3339`; plain `blood show` adds fields/variants |
+| A package | `README.md` under `pkg/`, or `blood map --sig 'csv.*'` once added |
 | A whole program | `examples/` |
 | Language rules, errors, surprises | `references/{language,errors,traps}.md` |
 | Style and naming | `blood guide style\|naming` |
+| Upgrading Blood | `blood guide upgrading` (`UPGRADE.md`, `api-diff.txt`, `blood rewrite`, `blood pkg update`) |

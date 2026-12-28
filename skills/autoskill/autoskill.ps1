@@ -49,5 +49,17 @@ if ($cmd) {
   exit $LASTEXITCODE
 }
 
+$blood = Get-Command blood.exe -CommandType Application -ErrorAction SilentlyContinue
+$bloodPath = if ($blood) { $blood.Source } else { $null }
+if (-not $bloodPath -and $env:BLOOD_HOME) {
+  $homeBlood = Join-Path $env:BLOOD_HOME 'bin\blood.exe'
+  if (Test-Path -PathType Leaf -LiteralPath $homeBlood) { $bloodPath = $homeBlood }
+}
+if ($bloodPath -and (Test-Path -PathType Leaf -LiteralPath (Join-Path $bundleRoot 'workspace.blood'))) {
+  Set-Location -LiteralPath $bundleRoot
+  & $bloodPath run autoskill_bin.main -- @PassArgs
+  exit $LASTEXITCODE
+}
+
 [Console]::Error.WriteLine('{"error":"autoskill-blood.exe not found. Run from the extracted offline bundle or set AUTOSKILL_BLOOD_BIN."}')
 exit 3

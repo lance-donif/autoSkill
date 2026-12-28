@@ -22,11 +22,11 @@ metadata:
 
 ## 常用 CLI 命令
 
-通过 `skills/autoskill/autoskill`、`AUTOSKILL_BLOOD_BIN` 或在仓库根执行 `blood run autoskill_bin.main -- <cmd>`：
+通过 `skills/autoskill/autoskill`（Windows 使用 `skills/autoskill/autoskill.cmd` 或 `autoskill.ps1`）、`AUTOSKILL_BLOOD_BIN`，或在仓库根执行 `blood run autoskill_bin.main -- <cmd>`（未构建原生二进制时入口脚本会自动回退到 `blood run`）：
 
 - `project list | add <id> <name> <base_url> | delete <id>`
 - `case list [project] | show <project> <case_id> | add-api <project> <case_id> <title> <method> <url> <expect_status> <expect_contains> [body_json] | delete <project> <case_id>`
-- `record start <id> <project> <case> <title> [browser_session]` / `step` / `steps <id> <steps.json>`（批量导入长链路）/ `undo` / `cancel` / `stop|finish` / `status [project]` / `help`
+- `record start <id> <project> <case> <title> [browser_session]` / `step`（`goto|reload|click|fill|select|assert_visible|assert_text|dialog|press|dismiss_modal`）/ `steps <id> <steps.json>`（批量导入长链路）/ `undo` / `cancel` / `stop|finish` / `status [project]` / `help`
 - `replay <project> <case> <run_id>`（自动识别：`kind: "api"` 走 `http` 客户端回放，UI 录制走 `playwright-cli` 回放）
 - `inventory list <project> | scan <project> <page_id> <url>`
 - `kb list [project] | upsert <project> <category> <title> <content> | search <project> <query> | delete <id> | scrub <text>`

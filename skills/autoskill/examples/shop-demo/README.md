@@ -1,6 +1,6 @@
 # 星选商城示例站点（Shop Demo）
 
-autoSkill 随附的模拟电商靶场，仅使用 Node.js 24 标准库与仓库既有 `pngjs` 依赖，全部数据保存在内存并监听 `127.0.0.1`。
+autoSkill 随附的模拟电商靶场，仅使用 Node.js 24 标准库，全部数据保存在内存并监听 `127.0.0.1`。
 
 启动：`node skills/autoskill/examples/shop-demo/server.mjs --port 8792 --bugs default`（默认开启 3 项 CRUD 缺陷；可传 `--bugs all` 开启全部 13 项，或 `--bugs none` 全部关闭）
 

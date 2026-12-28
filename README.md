@@ -18,7 +18,7 @@
 
 ## 环境要求与安装
 
-- **Blood** `0.0.23`（+ `clang` + `lld`）
+- **Blood** `0.0.25`（+ `clang` + `lld`）
 - **Node.js** `>=24` 与 **pnpm**（用于安装 `@playwright/cli` 浏览器子进程）
 - 本地 Chromium / Chrome（可通过 `AUTOSKILL_BROWSER_PATH` 指定可执行文件路径）
 

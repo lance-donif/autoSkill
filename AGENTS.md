@@ -13,8 +13,9 @@
 
 ## 工具链与常用命令
 
-- **核心技术栈**：Blood `0.0.23` + `clang` + `lld` + Node.js `>=24` & `@playwright/cli`（仅用于 `playwright-cli` 浏览器子进程）
+- **核心技术栈**：Blood `0.0.25` + `clang` + `lld` + Node.js `>=24` & `@playwright/cli`（仅用于 `playwright-cli` 浏览器子进程）
 - **环境变量**：若 `blood` 不在 `PATH`，使用 `BLOOD_HOME=/tmp/blood-home`、`BLOOD_CC=clang` 与 `/tmp/blood-home/bin/blood`；数据库目录通过 `AUTOSKILL_DATA_DIR` 指定（默认 `<tmp>/autoskill-blood-data`）
+- **自动升级 Blood（规则）**：发现本机 `blood --version` 与仓库 `package.lock` / 文档中的版本不一致时（例如 `blood test` 报 `package.lock ... ref pin expected refs/tags/vX.Y.Z`），先自动运行 `blood pkg update` 把 `package.lock` 升级到当前工具链版本，再同步更新 `AGENTS.md`、`README.md`、`cli/main.blood` 版本横幅、`skills/blood/`（官方技能快照）与 CI `BLOOD_VERSION`；不要停留在旧版本（如 `0.0.23`）。Windows 上 native 构建/测试需注入 VS Build Tools 的 `LIB`/`INCLUDE`（或使用 Developer PowerShell），不要因缺 `kernel32.lib` 放弃验证。
 - **拉取依赖**：`blood pkg fetch`
 - **静态检查与门禁**：`blood check` / `blood lint`（或 `./scripts/check.sh gate`）
 - **单元测试**：`blood test`（或 `./scripts/check.sh test`）
@@ -64,6 +65,6 @@
 - **Never（禁止）**
   - 提交任何密钥、Token、`.env` 或凭据文件到仓库。
   - 对 `main` 分支执行强推（`git push --force`）。
-  - 在生产密钥/TLS 上依赖未经审计的预发布 Blood `0.0.23` 原语。
+  - 在生产密钥/TLS 上依赖未经审计的预发布 Blood `0.0.25` 原语。
   - 绕过 `blood lint` 或添加无关的大面积格式化改动。
   - 未经用户要求自动运行 `blood build --release`。

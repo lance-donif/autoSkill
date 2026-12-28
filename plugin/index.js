@@ -53,7 +53,25 @@ function resolveBloodBinary() {
     join(PACKAGE_ROOT, 'skills', 'autoskill', exe),
   ].filter(Boolean);
   for (const cand of candidates) {
-    if (existsSync(cand)) return cand;
+    if (existsSync(cand)) return { command: cand, prefix: [] };
+  }
+  // Source checkout without a native build: fall back to the Blood toolchain.
+  const bloodName = process.platform === 'win32' ? 'blood.exe' : 'blood';
+  const pathDirs = (process.env.PATH || process.env.Path || '')
+    .split(process.platform === 'win32' ? ';' : ':')
+    .filter(Boolean);
+  const searchDirs = [
+    ...pathDirs,
+    process.env.BLOOD_HOME ? join(process.env.BLOOD_HOME, 'bin') : null,
+  ].filter(Boolean);
+  for (const dir of searchDirs) {
+    const found = join(dir, bloodName);
+    if (existsSync(found)) {
+      if (existsSync(join(PACKAGE_ROOT, 'workspace.blood'))) {
+        return { command: found, prefix: ['run', 'autoskill_bin.main', '--'] };
+      }
+      break;
+    }
   }
   return null;
 }
@@ -232,18 +250,18 @@ export function apply(ctx, rawConfig) {
         if (existing === 'occupied') ctx.logger?.warn?.('autoSkill 端口已被其他服务或数据目录占用');
         return;
       }
-      const bin = resolveBloodBinary();
-      if (!bin) {
+      const launcher = resolveBloodBinary();
+      if (!launcher) {
         if (active && !disposed) serverState = 'stopped';
         ctx?.logger?.warn?.(`dsh-plugin-autoskill: autoskill-blood binary not found; expecting external service at ${dashboardOrigin}`);
         return;
       }
       if (!active || disposed) return;
-      const args = ['ui', String(cfg.port)];
+      const args = [...launcher.prefix, 'ui', String(cfg.port)];
       if (cfg.workspace) {
         args.push('0', cfg.workspace);
       }
-      const child = spawn(bin, args, {
+      const child = spawn(launcher.command, args, {
         cwd: PACKAGE_ROOT,
         env: buildRuntimeEnv(cfg.workspace),
         stdio: 'ignore',
@@ -263,7 +281,7 @@ export function apply(ctx, rawConfig) {
         }
         ctx?.logger?.warn?.(`dsh-plugin-autoskill: failed to start autoskill-blood: ${err.message}`);
       });
-      for (let i = 0; i < 20 && active && !disposed && managedChild === child; i += 1) {
+      for (let i = 0; i < 240 && active && !disposed && managedChild === child; i += 1) {
         const result = await probeServer(cfg, 300);
         if (!active || disposed || managedChild !== child) return;
         if (result === 'ready') {

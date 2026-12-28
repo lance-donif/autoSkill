@@ -30,8 +30,30 @@ if exist "%SCRIPT_DIR%autoskill-blood.exe" (
 )
 for %%I in (autoskill-blood.exe) do set "AUTOSKILL_BLOOD_BIN=%%~$PATH:I"
 if defined AUTOSKILL_BLOOD_BIN goto run
+
+where blood >nul 2>nul
+if errorlevel 1 goto try_blood_home
+if not exist "%BUNDLE_ROOT%\workspace.blood" goto missing
+pushd "%BUNDLE_ROOT%"
+blood run autoskill_bin.main -- %*
+set "AUTOSKILL_EXIT=%ERRORLEVEL%"
+popd
+exit /b %AUTOSKILL_EXIT%
+
+:try_blood_home
+if not defined BLOOD_HOME goto missing
+if not exist "%BLOOD_HOME%\bin\blood.exe" goto missing
+if not exist "%BUNDLE_ROOT%\workspace.blood" goto missing
+pushd "%BUNDLE_ROOT%"
+"%BLOOD_HOME%\bin\blood.exe" run autoskill_bin.main -- %*
+set "AUTOSKILL_EXIT=%ERRORLEVEL%"
+popd
+exit /b %AUTOSKILL_EXIT%
+
+:missing
 echo {"error":"autoskill-blood.exe not found. Run from the extracted offline bundle or set AUTOSKILL_BLOOD_BIN."} 1>&2
 exit /b 3
+
 :run
 "%AUTOSKILL_BLOOD_BIN%" %*
 exit /b %ERRORLEVEL%

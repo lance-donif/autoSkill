@@ -20,3 +20,8 @@ skills/autoskill-cases/
 # runtime test logs (not tracked)
 日志.md
 .playwright-cli/
+# local native builds
+/autoskill-blood
+/autoskill-blood.exe
+/marrow_run
+/marrow_run.exe

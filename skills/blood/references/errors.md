@@ -8,9 +8,9 @@ and `diagnostics: Vec<str>` containing sorted compact rendered diagnostic string
 manifest failures) return a host refusal object with `route: "query-v2"`, `ok: false`,
 `error: "workspace_refused"`, and `message` (exit 1, no `diagnostics`). Earlier refusals exit 2
 with smaller shapes: outside a project under default store selection (`--db` absent, `$BLOOD_DB`
-unset or empty, and no existing `.blood/` store), `blood --json check` (and other store-opening
+unset or empty; an existing `.blood/` is ignored), `blood --json check` (and other store-opening
 verbs except `load` and standalone `--profdata` profiles) emits
-`{"ok":false,"error":"no_project","message":"..."}` (no `route`); past that check, `blood --json build`
+`{"ok":false,"error":"no_project","message":"..."}` (no `route`; same shape for `no_store` and workspace-store errors in [traps.md](traps.md)); past that check, `blood --json build`
 without `ENTRY` reads the nearest enclosing `package.blood` first and returns only
 `{"ok":false,"error":"..."}` on failures such as a missing, unreadable, or malformed manifest or
 missing `entry:`. The table follows `compiler/ir/codes.blood` in declaration order.
@@ -82,7 +82,7 @@ The parser can report a specific code such as `unclosed_delimiter` or fall back 
 | `let_else_falls_through` | a `let ... else` block that does not diverge | end it in `fail`, `break` or `continue` |
 | `unbound_name` | a name nothing declares, or a private name outside its home | fix the spelling or the full path |
 | `unclosed_delimiter` | a `(`, `[` or `{` with no partner | close it |
-| `old_syntax` | a form Blood replaced (e.g. an `as` cast) | write the form the message names |
+| `old_syntax` | a form Blood replaced (e.g. an `as` cast) | write the form the message names; for supported legacy forms, see `blood rewrite` and `blood guide upgrading` |
 | `unterminated_string` | a string literal with no closing quote | close it |
 | `duplicate_definition` | one name declared twice in a scope | rename or delete one |
 | `not_built_yet` | a construct that parses but is not implemented | use the shape the message names |
