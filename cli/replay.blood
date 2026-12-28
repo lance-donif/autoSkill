@@ -401,8 +401,8 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
     }
     if status == "failed" {
         let _ = kb_upsert(mut latest, KnowledgeItem {
-            id: "", project_id: project_id.clone(), category: "failure",
-            title: "Replay failed: $case_id", content: reason.clone()
+            id: "kb_fail_$case_id", project_id: project_id.clone(), category: "failure",
+            title: "回放失败：$case_id", content: reason.clone()
         })
     }
     if !save_state(data_dir, mut latest) { return (3, "{\"error\":\"db_write_failed\"}") }

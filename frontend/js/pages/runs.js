@@ -91,6 +91,7 @@ async function readRun(id, params, isCurrent) {
   }
   if (!isCurrent()) return null;
   if (run.family === 'load') { go(`load-tests/${id}`, Object.fromEntries(params)); return null; }
+  if (!Array.isArray(run.results)) run = { ...run, results: [] };
   if (run.flow) return { run };
   const coverage = run.project_id
     ? await api(`/projects/${encodeURIComponent(run.project_id)}/coverage/matrix?summary_only=1`).catch(() => null)
@@ -514,7 +515,8 @@ function focusRunResult(run, focus) {
   if (!focus) return false;
   const byResult = focus.startsWith('result:');
   const id = focus.replace(/^result:/, '');
-  const matches = run.results.filter((row) => (byResult ? resultKey(row) : row.case_id) === id);
+  const results = Array.isArray(run.results) ? run.results : [];
+  const matches = results.filter((row) => (byResult ? resultKey(row) : row.case_id) === id);
   if (matches.length !== 1) return false;
   requestAnimationFrame(() => {
     const current = route();
@@ -541,7 +543,8 @@ class RunView extends Component {
 
   render({ run, coverage, focus }) {
     const running = active(run);
-    const firstExpanded = run.results.findIndex((row) => {
+    const results = Array.isArray(run.results) ? run.results : [];
+    const firstExpanded = results.findIndex((row) => {
       const key = resultKey(row);
       const isSelected = focus === (focus?.startsWith('result:') ? `result:${key}` : row.case_id);
       return focus ? isSelected : !row.prerequisite && row.state?.outcome !== 'pass';
@@ -553,12 +556,12 @@ class RunView extends Component {
         v('div', { class: 'banner bad', role: 'alert' }, v(Glyph, { name: 'warn' }), `删除未完成：${run.deletion_error}。可以重试删除。`),
       v(Summary, { run, coverage }),
       v(NativeRegion, { class: 'native-inline', version: runActionVersion(run.id), build: () => runActionFeedback(run) }),
-      v(NativeRegion, { class: 'native-inline', version: JSON.stringify([focus, run.results.map((row) => [row.id, row.case_id, row.state?.outcome])]),
+      v(NativeRegion, { class: 'native-inline', version: JSON.stringify([focus, results.map((row) => [row.id, row.case_id, row.state?.outcome])]),
         build: () => focusNotice(run, focus) }),
       v('section', { class: 'card' },
         v('div', { class: 'card-head' }, v('div', { class: 'grow' }, v('h2', null, '用例结果'),
-          run.results.some((row) => row.prerequisite) && v('p', { class: 'sub' }, '自动执行的前置用例不计入统计。'))),
-        run.results.length ? v('div', { class: 'result-list' }, run.results.map((row, index) =>
+          results.some((row) => row.prerequisite) && v('p', { class: 'sub' }, '自动执行的前置用例不计入统计。'))),
+        results.length ? v('div', { class: 'result-list' }, results.map((row, index) =>
           v(Result, { key: `${resultKey(row)}/${focus}`, run, row, focus, eager: index === firstExpanded })))
           : v(NativeRegion, { version: running, build: () => empty({ glyph: 'clock', title: running ? '正在准备' : '没有结果' }) })),
     ];
@@ -641,11 +644,12 @@ export function View(props) {
 
 function reportRows(run, offline = false, focus = null) {
   const running = active(run);
+  const results = Array.isArray(run.results) ? run.results : [];
   return h('section', { class: 'card' },
     h('div', { class: 'card-head' }, h('div', { class: 'grow' }, h('h2', {}, '用例结果'),
-      run.results.some((row) => row.prerequisite) && h('p', { class: 'sub' }, '自动执行的前置用例不计入统计。'))),
-    run.results.length
-      ? h('div', { class: 'result-list' }, run.results.map((row) => resultRow(run, row, offline, focus)))
+      results.some((row) => row.prerequisite) && h('p', { class: 'sub' }, '自动执行的前置用例不计入统计。'))),
+    results.length
+      ? h('div', { class: 'result-list' }, results.map((row) => resultRow(run, row, offline, focus)))
       : empty({ glyph: 'clock', title: running ? '正在准备' : '没有结果' }));
 }
 
@@ -653,12 +657,13 @@ const resultKey = (row) => String(row.id ?? row.case_id);
 
 function focusNotice(run, focus) {
   if (!focus) return null;
+  const results = Array.isArray(run.results) ? run.results : [];
   if (focus.startsWith('result:')) {
-    return run.results.some((row) => String(row.id) === focus.slice(7))
+    return results.some((row) => String(row.id) === focus.slice(7))
       ? null
       : h('div', { class: 'banner', role: 'status' }, '本次运行没有该结果记录，请在下方选择实际结果。');
   }
-  const matches = run.results.filter((row) => row.case_id === focus);
+  const matches = results.filter((row) => row.case_id === focus);
   if (matches.length < 2) return null;
   return h('div', { class: 'banner', role: 'status' }, '此用例编号有多条执行结果，请选择要查看的记录：',
     matches.map((row) => h('a', { class: 'btn sm', href: href(`runs/${run.id}`, { ...Object.fromEntries(route().params), case: `result:${row.id}` }) },
@@ -670,7 +675,8 @@ function offlineReport(run, coverage = null) {
 }
 
 function summaryFacts(run) {
-  const spent = run.results.reduce((sum, row) => sum + (row.duration_ms || 0), 0);
+  const results = Array.isArray(run.results) ? run.results : [];
+  const spent = results.reduce((sum, row) => sum + (row.duration_ms || 0), 0);
   const envLabel = run.environment_name || run.environment?.name || run.environment_id || '';
   const accLabel = run.account_label || run.account?.label || run.account?.username || run.account_id || '';
   const meta = [fmtTime(run.created_at), envLabel && `环境：${envLabel}`, accLabel && `账号：${accLabel}`, `${run.total} 条用例`].filter(Boolean).join(' · ');

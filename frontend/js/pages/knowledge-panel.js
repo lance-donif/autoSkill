@@ -50,7 +50,7 @@ function displayTitle(item, content) {
   if (raw(item)) return leaf;
   const heading = markdown(item.name) ? extractLeadingHeading(content) : '';
   if (heading && !isAsciiSlug(heading)) return heading;
-  if (item.title && !isAsciiSlug(item.title)) return item.title;
+  if (item.title && !isAsciiSlug(item.title)) return item.title.replace(/^Replay failed:\s*/i, '回放失败：');
   return KNOWLEDGE_TITLES[leaf.toLowerCase()] || (markdown(leaf) ? leaf.slice(0, -3) : leaf);
 }
 

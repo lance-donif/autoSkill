@@ -738,7 +738,18 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
         let rid = p[10..p.len()]
         for r in state.runs {
             if r.id != rid { continue }
-            let body = std.json.encode(r)
+            let base = run_list_item(r, state.projects)
+            let rp: u64 = if r.status == "passed" { 1 } else { 0 }
+            let rf: u64 = if r.status == "failed" { 1 } else { 0 }
+            let not_run: u64 = 1 - rp - rf
+            let case_title = r.case_id.clone()
+            if find_case_index(state.cases, r.project_id, r.case_id) is .Some(ci) {
+                case_title = state.cases[ci].title.clone()
+            }
+            let rstatus = if rp == 1 { "Pass" } else if rf == 1 { "Fail" } else if r.status == "running" { "Running" }
+                else if r.status == "queued" { "Queued" } else { r.status.clone() }
+            let result_item = "{\"id\":${std.json.encode(r.id)},\"case_id\":${std.json.encode(r.case_id)},\"case_title\":${std.json.encode(case_title)},\"kind\":${std.json.encode(r.kind)},\"status\":${std.json.encode(rstatus)},\"reason\":${std.json.encode(r.reason)},\"duration_ms\":0,\"state\":${run_state_json(r.status)},\"detail\":{}}"
+            let body = "${base[0..base.len() - 1]},\"blocked\":0,\"unverified\":0,\"not_run\":$not_run,\"recording_id\":${std.json.encode(r.recording_id)},\"completed_steps\":${r.completed_steps},\"report_exported\":${r.report_exported},\"results\":[$result_item]}"
             if recording_for_run(state, r) is .Some(idx) {
                 let flow = ui_flow(state, state.recordings[idx], rid)
                 return rr(200, "OK", "${body[0..body.len() - 1]},\"flow\":${std.json.encode(flow)}}", state, false)
