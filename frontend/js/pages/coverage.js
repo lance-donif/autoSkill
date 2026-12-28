@@ -27,8 +27,6 @@ const EXECUTION_LABELS = {
   failed: ['fail', '失败', 'x'],
   blocked: ['blocked', '受阻', 'blocked'],
   unverified: ['idle', '未验证', 'info'],
-  needs_verification: ['blocked', '待核实', 'warn'],
-  unrun: ['idle', '未执行', 'info'],
   stale: ['blocked', '证据过期', 'warn'],
   not_run: ['idle', '未执行', 'info'],
   not_replayed: ['idle', '未冷启回放', 'info'],
@@ -80,7 +78,7 @@ function normalizeSingleTraceRow(row, index) {
     scenario_name: row.scenario_name || '',
     method: row.method || row.technique || row.design_method || '—',
     case_id: row.case_id || row.case || '',
-    execution: String(row.execution || row.execution_status || row.status || 'not_run').toLowerCase(),
+    execution: String(row.execution || row.execution_status || 'not_run').toLowerCase(),
     assertion: String(assertionRaw).toLowerCase(),
     replay: String(row.replay || row.replay_status || 'not_replayed').toLowerCase(),
     evidence_complete: Boolean(row.evidence_complete),
@@ -90,7 +88,7 @@ function normalizeSingleTraceRow(row, index) {
 }
 
 function normalizeRows(matrix) {
-  const list = matrix?.rows || matrix?.matrix || matrix?.traceability || matrix?.items || [];
+  const list = matrix?.rows || matrix?.matrix || matrix?.traceability || [];
   return Array.isArray(list) ? list.map(normalizeSingleTraceRow) : [];
 }
 

@@ -349,13 +349,9 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
     }
     let ui_steps: Vec<RecordedStep> = []
     let recording_id = ""
-    let case_version = ""
     let kind = "ui"
     if api_spec is .Some(_) {
         kind = "api"
-        if find_case_index(state.cases, project_id, case_id) is .Some(vcidx) {
-            case_version = api_spec_version(state.cases[vcidx])
-        }
     } else {
         if target.environment_id != "" { return (2, "{\"error\":\"recorded_url_environment_override_unsupported\"}") }
         let found = false
@@ -381,9 +377,7 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
         status: "running", reason: "", kind: kind.clone()
     })
     if !ok_start { return (2, "{\"error\":${std.json.encode(start_err)}}") }
-    if case_version == "" && recording_id != "" { case_version = recording_id.clone() }
     state.runs[state.runs.len() - 1].recording_id = recording_id
-    state.runs[state.runs.len() - 1].case_version = case_version
     if !save_state(data_dir, mut state) { return (3, "{\"error\":\"db_write_failed\"}") }
     let reason = if api_spec is .Some(spec) {
         run_api_replay(project_base, spec)
