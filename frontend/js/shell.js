@@ -147,7 +147,6 @@ async function jevRows(host, toggle, row) {
 export function runSettings() {
   const trigger = h('button', { class: 'btn sm', title: '回放设置' }, icon('sliders'), '回放设置');
   return menuButton(trigger, (menu, close) => {
-    const browser = state.status?.browser ?? {};
     const toggle = (label, on, onChange) => {
       const button = h('button', { class: 'switch', role: 'switch', 'aria-checked': String(on), 'aria-label': label });
       button.addEventListener('click', async () => {
@@ -173,14 +172,7 @@ export function runSettings() {
     };
     draw();
     menu.append(execution, h('div', { class: 'menu-sep' }),
-      row('显示浏览器窗口', null, toggle('显示浏览器窗口', preferredHeaded(), (on) => setHeaded(on))),
-      row('使用本机 Chrome', browser.mode === 'system' ? (browser.system ? '启动失败时使用随包浏览器' : '没有找到本机 Chrome') : null,
-        toggle('使用本机 Chrome', browser.mode === 'system', async (on) => {
-          const mode = on ? 'system' : 'bundled';
-          const saved = await api('/settings', { method: 'PUT', body: { browser: mode, expected_data_id: preferenceDataId() } });
-          state.status = { ...state.status, browser: saved.browser };
-          return saved;
-        })));
+      row('显示浏览器窗口', null, toggle('显示浏览器窗口', preferredHeaded(), (on) => setHeaded(on))));
     const compaction = h('div', {});
     const advanced = h('details', { class: 'flow-advanced' }, h('summary', {}, '录制与模型'), compaction);
     menu.append(advanced);

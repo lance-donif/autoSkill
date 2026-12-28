@@ -27,7 +27,6 @@ env:
   BLOOD_VERSION: '0.0.25'
   MARROW_COMMIT: 'c2a2aa50c06d362eb791c9b1b33fb9e4efcfec84'
   NODE_VERSION: '24.24.0'
-  CHROME_VERSION: '159.0.8154.112'
   RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
   IS_PRERELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease == false && 'false' || 'true' }}
 
@@ -98,16 +97,14 @@ jobs:
           }
           Get-Item marrow_run.exe | Select-Object Name, Length
 
-      - name: Fetch offline Node.js and Chrome for Testing
+      - name: Fetch offline Node.js
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $assets = Join-Path $env:RUNNER_TEMP 'assets-win'
           New-Item -ItemType Directory -Force -Path $assets | Out-Null
           Invoke-WebRequest -Uri "https://nodejs.org/dist/v$($env:NODE_VERSION)/node-v$($env:NODE_VERSION)-win-x64.zip" -OutFile "$assets/node.zip"
-          Invoke-WebRequest -Uri "https://storage.googleapis.com/chrome-for-testing-public/$($env:CHROME_VERSION)/win64/chrome-win64.zip" -OutFile "$assets/chrome.zip"
           Expand-Archive -Path "$assets/node.zip" -DestinationPath "$assets/node-extract" -Force
-          Expand-Archive -Path "$assets/chrome.zip" -DestinationPath "$assets/chrome-extract" -Force
 
       - name: Assemble and smoke-test autoSkill-Windows-x64-Offline.zip
         shell: pwsh
@@ -116,7 +113,7 @@ jobs:
           $assets = Join-Path $env:RUNNER_TEMP 'assets-win'
           $stageRoot = Join-Path $env:RUNNER_TEMP 'stage-win'
           $bundle = Join-Path $stageRoot 'autoSkill-Windows-x64-Offline'
-          New-Item -ItemType Directory -Force -Path "$bundle\vendor\win-x64\chrome" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$bundle\vendor\win-x64" | Out-Null
 
           Copy-Item autoskill-blood.exe, marrow_run.exe, package.json, cordis.patch.yml, icon.svg, README.md $bundle -Force
           # App-Local deploy vcruntime140.dll so fresh offline Win10/11 machines without VC++ Redist work out of the box
@@ -138,7 +135,6 @@ jobs:
 
           $nodeTop = Get-ChildItem -Path "$assets/node-extract" -Directory | Select-Object -First 1
           Copy-Item $nodeTop.FullName "$bundle\vendor\win-x64\node" -Recurse -Force
-          Copy-Item "$assets/chrome-extract/chrome-win64" "$bundle\vendor\win-x64\chrome\chrome-win64" -Recurse -Force
 
           $zipOut = Join-Path $env:RUNNER_TEMP 'autoSkill-Windows-x64-Offline.zip'
           if (Test-Path $zipOut) { Remove-Item $zipOut -Force }
@@ -161,10 +157,11 @@ jobs:
             $ver = & "$extracted\skills\autoskill\autoskill.ps1" version
             Write-Host "VERSION: $ver"
             $doc = & "$extracted\skills\autoskill\autoskill.ps1" doctor
-            Write-Host "DOCTOR: $doc"
-            if ($LASTEXITCODE -ne 0) { throw "doctor failed with $LASTEXITCODE" }
+            $docExit = $LASTEXITCODE
+            Write-Host "DOCTOR (exit=$docExit): $doc"
+            if ($docExit -ne 0 -and $docExit -ne 3) { throw "doctor failed with $docExit" }
             $docObj = $doc | ConvertFrom-Json
-            if (-not $docObj.ok -or -not $docObj.has_browser -or -not $docObj.has_playwright_cli -or -not $docObj.has_captcha_runtime) {
+            if (-not $docObj.db_writable -or -not $docObj.has_playwright_cli -or -not $docObj.has_captcha_runtime) {
               throw "doctor check incomplete: $doc"
             }
             $samplePng = Join-Path $env:RUNNER_TEMP 'smoke-cap.png'
@@ -200,14 +197,10 @@ jobs:
           - arch: x64
             blood_arch: linux-x86_64
             node_arch: linux-x64
-            chrome_plat: linux64
-            chrome_dir: chrome-linux64
             runner: ubuntu-24.04
           - arch: arm64
             blood_arch: linux-arm64
             node_arch: linux-arm64
-            chrome_plat: linux-arm64
-            chrome_dir: chrome-linux-arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -307,15 +300,13 @@ jobs:
             fi
           done
 
-      - name: Fetch offline Node.js and Chrome for Testing
+      - name: Fetch offline Node.js
         run: |
           set -euo pipefail
           assets="$RUNNER_TEMP/assets-linux"
-          mkdir -p "$assets/node-extract" "$assets/chrome-extract"
+          mkdir -p "$assets/node-extract"
           curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-${{ matrix.node_arch }}.tar.xz" \
             | tar -xJ -C "$assets/node-extract" --strip-components=1
-          curl -fsSL "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/${{ matrix.chrome_plat }}/${{ matrix.chrome_dir }}.zip" -o "$assets/chrome.zip"
-          unzip -q "$assets/chrome.zip" -d "$assets/chrome-extract"
 
       - name: Assemble and smoke-test autoSkill-Linux-${{ matrix.arch }}-Offline.zip
         run: |
@@ -323,14 +314,13 @@ jobs:
           bundle_name="autoSkill-Linux-${{ matrix.arch }}-Offline"
           assets="$RUNNER_TEMP/assets-linux"
           bundle="$RUNNER_TEMP/stage-linux/$bundle_name"
-          mkdir -p "$bundle/vendor/linux-${{ matrix.arch }}/chrome"
+          mkdir -p "$bundle/vendor/linux-${{ matrix.arch }}"
 
           cp autoskill-blood marrow_run package.json cordis.patch.yml icon.svg README.md "$bundle/"
           cp scripts/setup-linux.sh "$bundle/setup-linux.sh"
           cp -r plugin locale frontend skills node_modules "$bundle/"
           rm -f "$bundle/skills/autoskill/models/captcha/captcha-ctc.onnx"
           cp -r "$assets/node-extract" "$bundle/vendor/linux-${{ matrix.arch }}/node"
-          cp -r "$assets/chrome-extract/${{ matrix.chrome_dir }}" "$bundle/vendor/linux-${{ matrix.arch }}/chrome/${{ matrix.chrome_dir }}"
           chmod +x "$bundle/autoskill-blood" "$bundle/marrow_run" "$bundle/setup-linux.sh" "$bundle/skills/autoskill/autoskill"
 
           zip_out="$RUNNER_TEMP/${bundle_name}.zip"
@@ -364,14 +354,21 @@ jobs:
               }
               console.log('DSH_PLUGIN_OK');
             " "$ext"
-            sh "$ext/setup-linux.sh"
+            sh "$ext/setup-linux.sh" version
             ver="$("$ext/skills/autoskill/autoskill" version)"
             echo "HOST VERSION: $ver"
+            set +e
             doc="$("$ext/skills/autoskill/autoskill" doctor)"
-            echo "HOST DOCTOR: $doc"
+            doc_exit=$?
+            set -e
+            echo "HOST DOCTOR (exit=$doc_exit): $doc"
+            if [ "$doc_exit" -ne 0 ] && [ "$doc_exit" -ne 3 ]; then
+              echo "doctor failed with $doc_exit" >&2
+              exit 1
+            fi
             "$ext/vendor/linux-${{ matrix.arch }}/node/bin/node" -e "
               const d = JSON.parse(process.argv[1]);
-              if (!d.ok || !d.has_browser || !d.has_playwright_cli || !d.has_captcha_runtime) {
+              if (!d.db_writable || !d.has_playwright_cli || !d.has_captcha_runtime) {
                 throw new Error('doctor incomplete: ' + process.argv[1]);
               }
             " "$doc"
@@ -401,11 +398,15 @@ jobs:
                 set -eu
                 echo "GLIBC: $(ldd --version | head -n1)"
                 echo "VERSION: $(/bundle/skills/autoskill/autoskill version)"
+                set +e
                 doc=$(/bundle/skills/autoskill/autoskill doctor)
-                echo "DOCTOR: $doc"
+                doc_exit=$?
+                set -e
+                echo "DOCTOR (exit=$doc_exit): $doc"
+                if [ "$doc_exit" -ne 0 ] && [ "$doc_exit" -ne 3 ]; then exit 1; fi
                 /bundle/vendor/linux-${{ matrix.arch }}/node/bin/node -e "
                   const d = JSON.parse(process.argv[1]);
-                  if (!d.ok || !d.has_browser || !d.has_playwright_cli || !d.has_captcha_runtime) process.exit(1);
+                  if (!d.db_writable || !d.has_playwright_cli || !d.has_captcha_runtime) process.exit(1);
                 " "$doc"
                 cap=$(/bundle/skills/autoskill/autoskill captcha /tmp/smoke-cap.png)
                 echo "CAPTCHA: $cap"
@@ -453,11 +454,10 @@ jobs:
           cat > "$notes" <<EOF
           ## autoSkill Blood 测试离线包 (${RELEASE_TAG})
 
-          开箱即用离线包，已内置全部运行时依赖（无需联网安装 Node / Playwright / 浏览器 / OCR）：
+          离线包已内置 Node / Playwright / OCR 运行时；**不内置 Chrome**，默认使用本机 Chrome（或通过 `AUTOSKILL_BROWSER_PATH` 指定）：
           - **\`autoskill-blood\`**（Blood \`${BLOOD_VERSION}\` 原生 \`--release\` 单二进制）
           - **\`marrow_run\`**（\`codepawl/marrow\` 纯 Blood CPU 验证码推理引擎）+ \`captcha-ctc.pt2\` 模型
           - **Node.js \`v${NODE_VERSION}\`**（\`glibc >= 2.28\`）
-          - **Chrome for Testing \`${CHROME_VERSION}\`**（\`glibc >= 2.25\`）
           - **\`node_modules/\`**（扁平无软链接，仅 \`@playwright/cli\` + \`argparse\`，~20 MB）
           - **\`frontend/\`** 纯 HTML/CSS/JS 前端界面
           - **\`skills/autoskill/\`** 技能文档、脚本与启动器

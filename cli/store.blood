@@ -196,7 +196,7 @@ priv struct JevSetting {
 @derive(std.Json)
 priv struct SettingsItem {
     theme: str = "system"
-    browser: str = "chromium"
+    browser: str = "system"
     loopback_only: bool = true
     default_timeout_ms: u64 = 30000
     runner: str = "playwright-cli"

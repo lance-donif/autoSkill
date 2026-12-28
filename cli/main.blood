@@ -33,7 +33,7 @@ priv fn browser_executable() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     if std.sys.Env.var_non_empty("AUTOSKILL_BROWSER_PATH") is .Some(path) {
         return .Some(path)
     }
-    for name in ["chromium", "google-chrome", "chrome", "msedge"] {
+    for name in ["google-chrome", "chrome", "chromium", "msedge"] {
         if std.sys.which(name, .BinaryOnly) is .Some(path) { return .Some(path) }
     }
     if std.os.target() is .Windows {
