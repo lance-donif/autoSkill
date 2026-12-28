@@ -41,3 +41,29 @@ test('connection route, Skill, occupied port and lifecycle', async t => {
   assert.equal(route,null);
   assert.equal(skill,null);
 });
+
+test('falls back to DSH 0.2/0.3 server.get registrar when connection service is absent', () => {
+  let registeredPath = null;
+  let cleaned = false;
+  const cleanup = [];
+  const ctx = {
+    effect(fn) { cleanup.push(fn()); },
+    inject([dep], fn) {
+      if (dep === 'server') {
+        fn({
+          effect: ctx.effect,
+          server: {
+            get(path, _handler) {
+              registeredPath = path;
+              return () => { cleaned = true; };
+            },
+          },
+        });
+      }
+    },
+  };
+  apply(ctx, { autoStart: false, port: 9123 });
+  assert.equal(registeredPath, '/api/autoskill.host');
+  for (const dispose of cleanup.reverse()) dispose();
+  assert.equal(cleaned, true);
+});

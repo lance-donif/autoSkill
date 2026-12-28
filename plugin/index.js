@@ -202,8 +202,21 @@ export function apply(ctx, rawConfig) {
     };
   };
   if (typeof ctx.inject === 'function') {
-    ctx.inject(['connection'], scope => scope.effect(() => registerHostRoute(scope), 'autoskill: host route'));
-    ctx.inject(['skills'], scope => scope.effect(() => registerSkill(scope, cfg), 'autoskill: CLI skill'));
+    for (const dep of ['connection', 'server', 'web']) {
+      try {
+        ctx.inject([dep], (scope) => {
+          const cleanup = registerHostRoute(scope);
+          if (cleanup) scope.effect(() => cleanup, `autoskill: host route (${dep})`);
+        });
+      } catch {
+        // optional host registrar absent on this DSH version
+      }
+    }
+    try {
+      ctx.inject(['skills'], (scope) => scope.effect(() => registerSkill(scope, cfg), 'autoskill: CLI skill'));
+    } catch {
+      // optional skills service absent on older DSH versions
+    }
   } else {
     trackEffect(() => registerHostRoute(ctx), 'autoskill: host route');
     if (ctx.skills) trackEffect(() => registerSkill(ctx, cfg), 'autoskill: CLI skill');

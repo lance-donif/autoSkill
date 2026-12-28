@@ -61,8 +61,9 @@ priv fn prepare_task(mut task: TaskItem, now: i64) -> bool needs { std.sys.Clock
     let .Some(due) = next_task_time(rule, now) else { return false }
     task.rule_text = if rule.kind == "daily" { "每天 ${rule.time}" }
         else if rule.kind == "weekly" {
+            let names = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
             let label = ""
-            for day in rule.days { label.push("周${day + 1} ") }
+            for day in rule.days { label.push("${names[day]} ") }
             "$label${rule.time}"
         }
         else if rule.kind == "interval" { "每 ${rule.minutes} 分钟" }

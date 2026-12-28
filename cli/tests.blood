@@ -256,6 +256,12 @@ priv fn router_contracts() needs { std.sys.Clock } {
     let r_cadd2 = route_request(parse_http_request("POST /api/cases HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"c2\",\"project_id\":\"p1\",\"title\":\"UI2\",\"kind\":\"ui\"}"), r_cdel.state, "", "/tmp/as-test")
     let r_cbdel = route_request(parse_http_request("POST /api/cases/delete HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"items\":[{\"project_id\":\"p1\",\"case_id\":\"c2\"}]}"), r_cadd2.state, "", "/tmp/as-test")
     assert r_cbdel.dirty && r_cbdel.state.cases.len() == 0 && r_cbdel.response.contains("\"deleted\":[\"c2\"]")
+    let wk = TaskItem { id: "wk1", project_id: "p1", title: "Weekly", rule: TaskRule { kind: "weekly", time: "09:00", days: [6], timezone: "UTC" } }
+    assert prepare_task(mut wk, 0) && wk.rule_text.contains("周日") && !wk.rule_text.contains("周7")
+    let st_due = r_cbdel.state.clone()
+    st_due.tasks.push(wk)
+    let r_clr_due = route_request(parse_http_request("POST /api/data/clear HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"expected_data_id\":\"/tmp/as-test\",\"include_projects\":false}"), st_due, "", "/tmp/as-test")
+    assert r_clr_due.dirty && r_clr_due.state.tasks.len() == 1 && !r_clr_due.state.tasks[0].enabled && r_clr_due.state.tasks[0].next_due == ""
 }
 
 test "pbt: scrub_text is idempotent and strips secret tokens" (seed: u64, mut t: std.Tape) {
