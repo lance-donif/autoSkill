@@ -124,3 +124,21 @@ blood test --engine vm --seeds 0:50 -k "pbt:"
 `ProjectApi.lean` 组合 Security、Routes 与 Api，证明访问检查一致性及客户端收到错误时模型保持项目状态。它还生成 36 组预期结果，`scripts/check-project-api.mjs` 经前端 `api()` 请求本地服务，核对 HTTP 状态、项目名称及修订号。该矩阵以已存在的项目和未配置令牌的服务为前提。令牌分支另由 Blood 测试覆盖。
 
 Lean 证明针对各文件中定义的模型及前提。实现检查在有限输入上核对行为，未证明所有实现路径与模型等价。静态接口扫描由 `scripts/check-api-contracts.mjs` 单独执行。
+
+### 按测试任务验证
+
+`bash scripts/check-tasks.sh tools` 查询 npm 最新版本并在项目之外安装实测版本。完整任务使用 Blood 0.0.25、Node 24、Lean 4（TaskLifecycle 已在 4.19.0 和 4.37.1 检查）、Graphviz、Chromium 和项目指定的 Playwright CLI。使用独立的输出目录，脚本会写入开发版二进制、用例草稿和图。
+
+```sh
+export AUTOSKILL_BROWSER_PATH="$(command -v chromium)"
+export TASK_OUT="$(mktemp -d)"
+bash scripts/check-tasks.sh all
+export AUTOSKILL_BLOOD_BIN="$TASK_OUT/autoskill-blood"
+SEED=424242 REPLAY=0:0 bash scripts/check-tasks.sh replay edit
+SEED=424242 REPLAY=0:0 bash scripts/check-tasks.sh replay invalid
+```
+
+- `replay` 可选 `lifecycle`、`edit`、`invalid`、`async`，默认每项 40 轮。失败时用 fast-check 输出的 seed 和 path 重放收缩后的反例。收缩在该生成器范围内进行。上面两条命令在旧版 a2ade70 上分别复现手动任务修改间隔后显示旧文本、接受 0 分钟间隔的问题。修复后应通过。
+- `tasks.svg` 和 `tasks.json` 展示真实 `serve` 入口的任务状态图、最短前缀及各边的请求和返回码。BFS 每次从空数据库重建项目，按空、手动、暂停、启用四种状态合并，只扩展每个状态的首条路径。每步对照前端 API、导出快照、SQLite 和预期状态，导入后应保留任务内容并解除调度。只覆盖一个项目、一个任务及指定的九种动作。
+- Quint 模拟状态轨迹。Z3 和 Lean 检查规则更新、修订号及相关模型性质。异步调度仅控制前端 startOperation 的调用与完成顺序。独立的 `browser` 任务用真实浏览器，先注入预览故障，再正常运行两次，检查中断、提交次数、截图和刷新后结果。
+- `cases.json` 是整数等价类、边界值和 L4 组合的设计样本。可执行 `autoskill context p | node skills/autoskill/scripts/design-cases.mjs scripts/task-check/interval.json --context` 读取项目 p 的知识。只处理 `design-example` 类别中形如 `{"field":"minutes","value":15}` 的结构化示例，跟踪新增草稿的来源。单次采纳率为新增输入对应的知识条数除以本次读到的项目知识条数，空库返回 null。该值无法代表历史使用率、通过率或缺陷检出率。

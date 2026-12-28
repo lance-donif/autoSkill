@@ -1,0 +1,9 @@
+{
+  "project_id": "p",
+  "field": "minutes",
+  "min": 1,
+  "max": 525600,
+  "accept": "任务规则、启用状态与输入一致，暂停时无到期时间",
+  "reject": "返回 400，任务和修订号不变",
+  "factors": { "enabled": [false, true], "headed": [false, true], "edit": [false, true] }
+}

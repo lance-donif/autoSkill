@@ -1232,8 +1232,12 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
             if patch.rule is .Some(v) { task.rule = v.clone() }
             if patch.case_ids is .Some(v) { task.case_ids = v.clone() }
             if patch.rule is .Some(_) || task.enabled != next.tasks[idx].enabled {
-                if !task.enabled { task.next_due = "" }
-                else if task.rule.kind == "manual" || !prepare_task(mut task, std.sys.Clock.wall().ns) { return rr_err(400, "Bad Request", "invalid_task_rule", state) }
+                // A disabled task still needs a valid rule and an up-to-date display label.
+                // Pausing without a rule edit must also work for expired one-shot tasks.
+                if !task.enabled && patch.rule is .None { task.next_due = "" }
+                else if (task.enabled && task.rule.kind == "manual") || !prepare_task(mut task, std.sys.Clock.wall().ns) {
+                    return rr_err(400, "Bad Request", "invalid_task_rule", state)
+                }
             }
             next.tasks[idx] = task
             next.tasks[idx].revision += 1
