@@ -1,0 +1,493 @@
+namespace autoskill_bin
+
+// ============================================================================
+// schedule.blood — Formal property verification via pkg/verify + Fixed Clock
+// ============================================================================
+
+test "mod_schedule: next_task_time strictly advances for interval and at rules" {
+    verify.property(verify.TrialOptions { name: "mod_sched_interval_at", seed: 9001u64, trials: 120u64 }) { mut t =>
+        provide { std.sys.Clock = std.sys.Clock.Fixed } {
+            let start = try { std.time.parse_rfc3339("2026-12-26T23:00:00Z")? } catch { _ => return false }
+            let future = try { std.time.parse_rfc3339("2026-12-27T01:00:00Z")? } catch { _ => return false }
+            let past = try { std.time.parse_rfc3339("2026-12-26T22:59:59Z")? } catch { _ => return false }
+            let mins = [1u64, 5u64, 15u64, 60u64, 1440u64, 525600u64][t.pick(6)]
+            let want = start.ns + mins.to_i64() * 60_000_000_000
+            let interval_ok = match next_task_time(TaskRule { kind: "interval", minutes: mins }, start.ns) {
+                .Some(ns) => ns == want && ns > start.ns,
+                .None => false,
+            }
+            let at_future_ok = match next_task_time(TaskRule { kind: "at", at: "2026-12-27T01:00:00Z" }, start.ns) {
+                .Some(ns) => ns == future.ns && ns > start.ns,
+                .None => false,
+            }
+            let at_eq_rejected = next_task_time(TaskRule { kind: "at", at: "2026-12-26T23:00:00Z" }, start.ns) is .None
+            let at_past_rejected = next_task_time(TaskRule { kind: "at", at: "2026-12-26T22:59:59Z" }, past.ns + 1) is .None
+            interval_ok && at_future_ok && at_eq_rejected && at_past_rejected
+        }
+    }
+}
+
+test "mod_schedule: next_task_time weekly Sunday and daily advance strictly" {
+    verify.property(verify.TrialOptions { name: "mod_sched_weekly_daily", seed: 9002u64, trials: 120u64 }) { mut t =>
+        provide { std.sys.Clock = std.sys.Clock.Fixed } {
+            let start = try { std.time.parse_rfc3339("2026-12-26T23:00:00Z")? } catch { _ => return false }
+            let due = try { std.time.parse_rfc3339("2026-12-27T01:00:00Z")? } catch { _ => return false }
+            let sunday_rule = TaskRule { kind: "weekly", time: "09:00", days: [6] }
+            let sunday_first = next_task_time(sunday_rule.clone(), start.ns) == .Some(due.ns)
+            let sunday_next = next_task_time(sunday_rule, due.ns) == .Some(due.ns + 604_800_000_000_000)
+
+            let daily_local_first = next_task_time(TaskRule { kind: "daily", timezone: "local", time: "01:00" }, start.ns) == .Some(due.ns)
+            let daily_local_next = next_task_time(TaskRule { kind: "daily", timezone: "local", time: "01:00" }, due.ns) == .Some(due.ns + 86_400_000_000_000)
+
+            let tz = ["UTC", "Asia/Shanghai", "local"][t.pick(3)]
+            let tm = ["00:00", "01:00", "12:30", "23:59"][t.pick(4)]
+            let d_rule = TaskRule { kind: "daily", timezone: tz.clone(), time: tm.clone() }
+            let daily_strict = match next_task_time(d_rule.clone(), start.ns) {
+                .Some(n1) => {
+                    n1 > start.ns && match next_task_time(d_rule, n1) {
+                        .Some(n2) => n2 > n1,
+                        .None => false,
+                    }
+                },
+                .None => false,
+            }
+            sunday_first && sunday_next && daily_local_first && daily_local_next && daily_strict
+        }
+    }
+}
+
+test "mod_schedule: next_task_time rejects invalid interval and malformed rules" {
+    verify.property(verify.TrialOptions { name: "mod_sched_invalid_rules", seed: 9003u64, trials: 160u64 }) { mut t =>
+        provide { std.sys.Clock = std.sys.Clock.Fixed } {
+            let start = try { std.time.parse_rfc3339("2026-12-26T23:00:00Z")? } catch { _ => return false }
+            let bad_interval = [0u64, 525601u64, 999999u64][t.pick(3)]
+            let bad_time = ["24:00", "12:60", "9:00", "09:5", "ab:cd", ""][t.pick(6)]
+            let bad_kind = ["", "hourly", "cron", "monthly"][t.pick(4)]
+            let bad_tz = ["", "Mars/Olympus", "America/New_York"][t.pick(3)]
+            let bad_at = ["", "not-a-timestamp", "2026-12-26T22:00:00Z"][t.pick(3)]
+
+            let r_interval = next_task_time(TaskRule { kind: "interval", minutes: bad_interval }, start.ns) is .None
+            let r_time = next_task_time(TaskRule { kind: "daily", time: bad_time.clone() }, start.ns) is .None
+            let r_kind = next_task_time(TaskRule { kind: bad_kind.clone(), time: "09:00" }, start.ns) is .None
+            let r_tz = next_task_time(TaskRule { kind: "daily", time: "09:00", timezone: bad_tz.clone() }, start.ns) is .None
+            let r_at = next_task_time(TaskRule { kind: "at", at: bad_at.clone() }, start.ns) is .None
+            let r_empty_days = next_task_time(TaskRule { kind: "weekly", time: "09:00", days: [] }, start.ns) is .None
+            let r_oob_day = next_task_time(TaskRule { kind: "weekly", time: "09:00", days: [7] }, start.ns) is .None
+            let r_too_many_days = next_task_time(TaskRule { kind: "weekly", time: "09:00", days: [0, 1, 2, 3, 4, 5, 6, 0] }, start.ns) is .None
+            r_interval && r_time && r_kind && r_tz && r_at && r_empty_days && r_oob_day && r_too_many_days
+        }
+    }
+}
+
+test "mod_schedule: prepare_task normalizes manual enabled disabled and invalid tasks" {
+    verify.property(verify.TrialOptions { name: "mod_sched_prepare_norm", seed: 9004u64, trials: 120u64 }) { mut t =>
+        provide { std.sys.Clock = std.sys.Clock.Fixed } {
+            let start = try { std.time.parse_rfc3339("2026-12-26T23:00:00Z")? } catch { _ => return false }
+            let enabled = [true, false][t.pick(2)]
+
+            // manual always forces enabled = false, clears next_due, sets rule_text = "手动"
+            let manual_task = TaskItem {
+                id: "t_manual", project_id: "p1", title: "Manual",
+                rule: TaskRule { kind: "manual" },
+                enabled: true, next_due: "stale-due", rule_text: "old"
+            }
+            let manual_ok = prepare_task(mut manual_task, start.ns)
+                && !manual_task.enabled
+                && manual_task.next_due == ""
+                && manual_task.rule_text == "手动"
+
+            // valid rule normalization for daily, weekly Sunday, interval, at
+            let choice = t.pick(4)
+            let (rule, expected_text) = if choice == 0 {
+                (TaskRule { kind: "daily", time: "09:00" }, "每天 09:00")
+            } else if choice == 1 {
+                (TaskRule { kind: "weekly", time: "09:00", days: [6] }, "周日 09:00")
+            } else if choice == 2 {
+                (TaskRule { kind: "interval", minutes: 30 }, "每 30 分钟")
+            } else {
+                (TaskRule { kind: "at", at: "2026-12-27T01:00:00Z" }, "单次 2026-12-27T01:00:00Z")
+            }
+            let task = TaskItem {
+                id: "t_valid", project_id: "p1", title: "Valid",
+                rule: rule, enabled: enabled, next_due: "stale-due", rule_text: "old"
+            }
+            let valid_ok = prepare_task(mut task, start.ns) && task.rule_text == expected_text
+            let due_ok = if enabled {
+                try { let parsed = std.time.parse_rfc3339(task.next_due)?; parsed.ns > start.ns } catch { _ => false,
+                 }
+            } else {
+                task.next_due == ""
+            }
+
+            // invalid rule returns false and clears stale next_due
+            let bad_task = TaskItem {
+                id: "t_bad", project_id: "p1", title: "Bad",
+                rule: TaskRule { kind: "interval", minutes: 0 },
+                enabled: true, next_due: "stale-due"
+            }
+            let bad_ok = !prepare_task(mut bad_task, start.ns) && bad_task.next_due == ""
+
+            manual_ok && valid_ok && due_ok && bad_ok
+        }
+    }
+}
+
+test "mod_schedule: prepare_task is idempotent across all weekly days" {
+    verify.property(verify.TrialOptions { name: "mod_sched_weekly_idempotent", seed: 9005u64, trials: 100u64 }) { mut t =>
+        provide { std.sys.Clock = std.sys.Clock.Fixed } {
+            let start = try { std.time.parse_rfc3339("2026-12-26T23:00:00Z")? } catch { _ => return false }
+            let day = t.pick(7)
+            let labels = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+            let task = TaskItem {
+                id: "t_wk", project_id: "p1", title: "Weekly",
+                rule: TaskRule { kind: "weekly", time: "08:30", days: [day] },
+                enabled: true, next_due: "stale"
+            }
+            let ok1 = prepare_task(mut task, start.ns)
+            let text1 = task.rule_text.clone()
+            let due1 = task.next_due.clone()
+            let en1 = task.enabled
+            let ok2 = prepare_task(mut task, start.ns)
+            ok1 && ok2
+                && task.rule_text == text1
+                && task.next_due == due1
+                && task.enabled == en1
+                && text1.contains(labels[day])
+                && text1.contains("08:30")
+        }
+    }
+}
+
+// ============================================================================
+// 6. Exhaustive model check: run_batch report deduplication & rc gating
+// ============================================================================
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct BatchDedupState {
+    priv rep_a: bool,
+    priv rep_b: bool,
+    priv failed: bool,
+    priv blocked: bool,
+    priv first_set: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum BatchDedupAct {
+    RunARc0,
+    RunARc1,
+    RunARc2,
+    RunBRc0,
+    RunBRc1,
+    RunBRc2,
+}
+
+@derive(Copy)
+priv struct BatchDedupModel {}
+
+impl verify.Named<BatchDedupAct> for BatchDedupModel {
+    fn action_name(_m: Self, a: BatchDedupAct) -> str {
+        match (a) {
+            BatchDedupAct.RunARc0 => "run_a_rc0",
+            BatchDedupAct.RunARc1 => "run_a_rc1",
+            BatchDedupAct.RunARc2 => "run_a_rc2",
+            BatchDedupAct.RunBRc0 => "run_b_rc0",
+            BatchDedupAct.RunBRc1 => "run_b_rc1",
+            BatchDedupAct.RunBRc2 => "run_b_rc2",
+        }
+    }
+}
+
+priv fn batch_step_apply(s: BatchDedupState, pid: str, rc: u64) -> (BatchDedupState, Vec<str>, u64) {
+    let reported_pids: Vec<str> = []
+    if s.rep_a { reported_pids.push("p_a") }
+    if s.rep_b { reported_pids.push("p_b") }
+    let next_failed = s.failed
+    let next_blocked = s.blocked
+    let next_first_set = s.first_set
+    let added: u64 = 0u64
+
+    if rc > 1u64 {
+        next_blocked = true
+    } else {
+        if !next_first_set { next_first_set = true }
+        if !reported_pids.contains(pid) {
+            reported_pids.push(pid.clone())
+            added = 1u64
+        }
+    }
+    if rc == 1u64 { next_failed = true }
+
+    let next_a = reported_pids.contains("p_a")
+    let next_b = reported_pids.contains("p_b")
+    let next = BatchDedupState {
+        rep_a: next_a,
+        rep_b: next_b,
+        failed: next_failed,
+        blocked: next_blocked,
+        first_set: next_first_set,
+    }
+    (next, reported_pids, added)
+}
+
+impl verify.Model<BatchDedupState, BatchDedupAct> for BatchDedupModel {
+    fn init(_m: Self, mut out: Vec<BatchDedupState>) {
+        out.push(BatchDedupState {
+            rep_a: false,
+            rep_b: false,
+            failed: false,
+            blocked: false,
+            first_set: false,
+        })
+    }
+    fn actions(_m: Self, _s: BatchDedupState, mut out: Vec<BatchDedupAct>) {
+        out.push(BatchDedupAct.RunARc0)
+        out.push(BatchDedupAct.RunARc1)
+        out.push(BatchDedupAct.RunARc2)
+        out.push(BatchDedupAct.RunBRc0)
+        out.push(BatchDedupAct.RunBRc1)
+        out.push(BatchDedupAct.RunBRc2)
+    }
+    fn step(_m: Self, s: BatchDedupState, a: BatchDedupAct) -> Option<BatchDedupState> {
+        let (pid, rc) = match (a) {
+            BatchDedupAct.RunARc0 => ("p_a", 0u64),
+            BatchDedupAct.RunARc1 => ("p_a", 1u64),
+            BatchDedupAct.RunARc2 => ("p_a", 2u64),
+            BatchDedupAct.RunBRc0 => ("p_b", 0u64),
+            BatchDedupAct.RunBRc1 => ("p_b", 1u64),
+            BatchDedupAct.RunBRc2 => ("p_b", 2u64),
+        }
+        let (next, _pids, _added) = batch_step_apply(s, pid.clone(), rc)
+        Option.Some { value: next }
+    }
+    fn check(_m: Self, s: BatchDedupState, mut broken: Vec<verify.FailureId>) {
+        // first run id is populated iff at least one item had rc <= 1
+        if s.first_set != (s.rep_a || s.rep_b) {
+            broken.push(verify.FailureId.invariant("schedule", verify.FailureKind.Custom("batch_first_set_mismatch")))
+        }
+        // rc == 1 implies rc <= 1, so at least one project must have been collected
+        if s.failed && !(s.rep_a || s.rep_b) {
+            broken.push(verify.FailureId.invariant("schedule", verify.FailureKind.Custom("batch_failed_without_report")))
+        }
+        // rc > 1 must never enqueue a project or mutate first_set
+        let (s_blk_a, pids_blk_a, add_blk_a) = batch_step_apply(s, "p_a", 2u64)
+        let (s_blk_b, pids_blk_b, add_blk_b) = batch_step_apply(s, "p_b", 2u64)
+        if add_blk_a != 0u64 || add_blk_b != 0u64
+            || !s_blk_a.blocked || !s_blk_b.blocked
+            || s_blk_a.rep_a != s.rep_a || s_blk_a.rep_b != s.rep_b
+            || s_blk_b.rep_a != s.rep_a || s_blk_b.rep_b != s.rep_b
+            || s_blk_a.first_set != s.first_set || s_blk_b.first_set != s.first_set
+            || pids_blk_a.len() > 2u64 || pids_blk_b.len() > 2u64 {
+            broken.push(verify.FailureId.invariant("schedule", verify.FailureKind.Custom("batch_blocked_leaked_report")))
+        }
+        // Deduplication: re-running an already reported project with rc <= 1 exports at most once
+        if s.rep_a {
+            let (s_dup0, pids_dup0, add_dup0) = batch_step_apply(s, "p_a", 0u64)
+            let (s_dup1, pids_dup1, add_dup1) = batch_step_apply(s, "p_a", 1u64)
+            if add_dup0 != 0u64 || add_dup1 != 0u64
+                || pids_dup0.len() > 2u64 || pids_dup1.len() > 2u64
+                || !s_dup0.rep_a || !s_dup1.rep_a || !s_dup1.failed {
+                broken.push(verify.FailureId.invariant("schedule", verify.FailureKind.Custom("batch_duplicate_export_a")))
+            }
+        }
+        if s.rep_b {
+            let (s_dup0, pids_dup0, add_dup0) = batch_step_apply(s, "p_b", 0u64)
+            let (s_dup1, pids_dup1, add_dup1) = batch_step_apply(s, "p_b", 1u64)
+            if add_dup0 != 0u64 || add_dup1 != 0u64
+                || pids_dup0.len() > 2u64 || pids_dup1.len() > 2u64
+                || !s_dup0.rep_b || !s_dup1.rep_b || !s_dup1.failed {
+                broken.push(verify.FailureId.invariant("schedule", verify.FailureKind.Custom("batch_duplicate_export_b")))
+            }
+        }
+        // Status & HTTP code precedence: blocked (422) > failed (200) > passed (200)
+        let status = if s.blocked { "blocked" } else if s.failed { "failed" } else { "passed" }
+        let code: u64 = if s.blocked { 422u64 } else { 200u64 }
+        let status_ok = (s.blocked && status == "blocked" && code == 422u64)
+            || (!s.blocked && s.failed && status == "failed" && code == 200u64)
+            || (!s.blocked && !s.failed && status == "passed" && code == 200u64)
+        if !status_ok {
+            broken.push(verify.FailureId.invariant("schedule", verify.FailureKind.Custom("batch_status_precedence")))
+        }
+    }
+}
+
+test "mod_schedule: FSM exhaustive proof for run_batch report deduplication" {
+    let sp = verify.spec<BatchDedupModel, BatchDedupState, BatchDedupAct>(BatchDedupModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "sched_batch_dedup_fsm", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 14u64
+}
+
+// ============================================================================
+// 7. Exhaustive model check: kind x time x tz x enabled validity & transitions
+// ============================================================================
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct SchedRuleState {
+    priv kind_idx: u8,   // 0=manual, 1=interval, 2=daily, 3=weekly, 4=at, 5=invalid
+    priv time_ok: bool,  // true="09:00", false="25:99"
+    priv tz_idx: u8,     // 0=UTC, 1=Asia/Shanghai, 2=local, 3=Mars/Olympus
+    priv enabled: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SchedRuleAct {
+    NextKind,
+    ToggleTime,
+    NextTz,
+    ToggleEnabled,
+}
+
+@derive(Copy)
+priv struct SchedRuleModel {}
+
+impl verify.Named<SchedRuleAct> for SchedRuleModel {
+    fn action_name(_m: Self, a: SchedRuleAct) -> str {
+        match (a) {
+            SchedRuleAct.NextKind => "next_kind",
+            SchedRuleAct.ToggleTime => "toggle_time",
+            SchedRuleAct.NextTz => "next_tz",
+            SchedRuleAct.ToggleEnabled => "toggle_enabled",
+        }
+    }
+}
+
+priv fn build_sched_rule(s: SchedRuleState) -> TaskRule {
+    let kind = if s.kind_idx == 0u8 { "manual" }
+        else if s.kind_idx == 1u8 { "interval" }
+        else if s.kind_idx == 2u8 { "daily" }
+        else if s.kind_idx == 3u8 { "weekly" }
+        else if s.kind_idx == 4u8 { "at" }
+        else { "hourly" }
+    let time_str = if s.time_ok { "09:00" } else { "25:99" }
+    let tz = if s.tz_idx == 0u8 { "UTC" }
+        else if s.tz_idx == 1u8 { "Asia/Shanghai" }
+        else if s.tz_idx == 2u8 { "local" }
+        else { "Mars/Olympus" }
+    let days: Vec<u64> = if s.kind_idx == 3u8 { [6u64] } else { [] }
+    let mins: u64 = if s.kind_idx == 1u8 { 30u64 } else { 0u64 }
+    let at_str = if s.kind_idx == 4u8 { "2026-12-27T01:00:00Z" } else { "" }
+    TaskRule {
+        kind: kind.clone(),
+        minutes: mins,
+        time: time_str.clone(),
+        days: days,
+        timezone: tz.clone(),
+        at: at_str.clone(),
+    }
+}
+
+impl verify.Model<SchedRuleState, SchedRuleAct> for SchedRuleModel {
+    fn init(_m: Self, mut out: Vec<SchedRuleState>) {
+        out.push(SchedRuleState {
+            kind_idx: 0u8,
+            time_ok: false,
+            tz_idx: 0u8,
+            enabled: false,
+        })
+    }
+    fn actions(_m: Self, _s: SchedRuleState, mut out: Vec<SchedRuleAct>) {
+        out.push(SchedRuleAct.NextKind)
+        out.push(SchedRuleAct.ToggleTime)
+        out.push(SchedRuleAct.NextTz)
+        out.push(SchedRuleAct.ToggleEnabled)
+    }
+    fn step(_m: Self, s: SchedRuleState, a: SchedRuleAct) -> Option<SchedRuleState> {
+        let next = match (a) {
+            SchedRuleAct.NextKind => SchedRuleState {
+                kind_idx: (s.kind_idx + 1u8) % 6u8,
+                time_ok: s.time_ok,
+                tz_idx: s.tz_idx,
+                enabled: s.enabled,
+            },
+            SchedRuleAct.ToggleTime => SchedRuleState {
+                kind_idx: s.kind_idx,
+                time_ok: !s.time_ok,
+                tz_idx: s.tz_idx,
+                enabled: s.enabled,
+            },
+            SchedRuleAct.NextTz => SchedRuleState {
+                kind_idx: s.kind_idx,
+                time_ok: s.time_ok,
+                tz_idx: (s.tz_idx + 1u8) % 4u8,
+                enabled: s.enabled,
+            },
+            SchedRuleAct.ToggleEnabled => SchedRuleState {
+                kind_idx: s.kind_idx,
+                time_ok: s.time_ok,
+                tz_idx: s.tz_idx,
+                enabled: !s.enabled,
+            },
+        }
+        Option.Some { value: next }
+    }
+    fn check(_m: Self, s: SchedRuleState, mut broken: Vec<verify.FailureId>) {
+        provide { std.sys.Clock = std.sys.Clock.Fixed } {
+            let start = try { std.time.parse_rfc3339("2026-12-26T23:00:00Z")? } catch { _ => return }
+            let rule = build_sched_rule(s)
+            let is_manual = s.kind_idx == 0u8
+            let expect_next_some = if s.kind_idx == 1u8 || s.kind_idx == 4u8 { true }
+                else if s.kind_idx == 2u8 || s.kind_idx == 3u8 { s.time_ok && s.tz_idx < 3u8 }
+                else { false }
+            let expect_prepare_ok = is_manual || expect_next_some
+
+            let due_opt = next_task_time(rule.clone(), start.ns)
+            let due_ok = match due_opt {
+                .Some(ns) => expect_next_some && ns > start.ns,
+                .None => !expect_next_some,
+            }
+            if !due_ok {
+                broken.push(verify.FailureId.invariant("schedule", verify.FailureKind.Custom("sched_next_time_mismatch")))
+            }
+
+            let task = TaskItem {
+                id: "t_model",
+                project_id: "p1",
+                title: "Model",
+                rule: rule.clone(),
+                enabled: s.enabled,
+                next_due: "stale-due",
+                rule_text: "old",
+            }
+            let ok = prepare_task(mut task, start.ns)
+            if ok != expect_prepare_ok {
+                broken.push(verify.FailureId.invariant("schedule", verify.FailureKind.Custom("sched_prepare_result_mismatch")))
+            }
+
+            if is_manual {
+                if task.enabled || task.next_due != "" || task.rule_text != "手动" {
+                    broken.push(verify.FailureId.invariant("schedule", verify.FailureKind.Custom("sched_manual_normalization")))
+                }
+            } else if !expect_prepare_ok {
+                if task.next_due != "" {
+                    broken.push(verify.FailureId.invariant("schedule", verify.FailureKind.Custom("sched_invalid_kept_due")))
+                }
+            } else if s.enabled {
+                let parsed_ns = try { let p = std.time.parse_rfc3339(task.next_due)?; p.ns } catch { _ => 0i64 }
+                if parsed_ns <= start.ns {
+                    broken.push(verify.FailureId.invariant("schedule", verify.FailureKind.Custom("sched_enabled_due_not_future")))
+                }
+            } else {
+                if task.next_due != "" {
+                    broken.push(verify.FailureId.invariant("schedule", verify.FailureKind.Custom("sched_disabled_has_due")))
+                }
+            }
+
+            // Idempotency of prepare_task on valid states
+            if expect_prepare_ok {
+                let text1 = task.rule_text.clone()
+                let due1 = task.next_due.clone()
+                let en1 = task.enabled
+                let ok2 = prepare_task(mut task, start.ns)
+                if !ok2 || task.rule_text != text1 || task.next_due != due1 || task.enabled != en1 {
+                    broken.push(verify.FailureId.invariant("schedule", verify.FailureKind.Custom("sched_prepare_not_idempotent")))
+                }
+            }
+        }
+    }
+}
+
+test "mod_schedule: FSM exhaustive proof for kind time tz enabled transitions" {
+    let sp = verify.spec<SchedRuleModel, SchedRuleState, SchedRuleAct>(SchedRuleModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "sched_rule_matrix_fsm", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 96u64
+}
+

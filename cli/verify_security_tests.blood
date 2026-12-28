@@ -1,0 +1,540 @@
+namespace autoskill_bin
+
+// ============================================================================
+// security.blood — pkg/verify formal property checks (mod_security: *)
+// ============================================================================
+
+test "mod_security: is_valid_id and is_valid_var_name boundaries" {
+    verify.property(verify.TrialOptions { name: "mod_sec_id_var", seed: 10001u64, trials: 160u64 }) { mut t =>
+        let ok_id = [
+            "a",
+            "proj-1",
+            "case_2.0",
+            "A0._-",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ][t.pick(5)]
+        let bad_id = [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "a b",
+            "a;b",
+            "a:b",
+            "a@b",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefx",
+        ][t.pick(10)]
+        let ok_var = ["_", "A", "z", "API_KEY", "_tok_9", "VarName123"][t.pick(6)]
+        let bad_var = ["", "0abc", "9", "-a", "a-b", "a.b", "a b", "a$$b"][t.pick(8)]
+        is_valid_id(ok_id)
+            && !is_valid_id(bad_id)
+            && is_valid_var_name(ok_var)
+            && !is_valid_var_name(bad_var)
+    }
+}
+
+test "mod_security: is_inside and strip_trailing_slash prevent traversal" {
+    verify.property(verify.TrialOptions { name: "mod_sec_is_inside", seed: 10002u64, trials: 160u64 }) { mut t =>
+        let root = ["/tmp/ui", "/app/frontend/", "/srv/static///"][t.pick(3)]
+        let nr = strip_trailing_slash(root)
+        let bad = [
+            "${nr}2/index.html",
+            "$nr/../secret",
+            "$nr/a/../b",
+            "$nr/..",
+            "..",
+            "",
+        ][t.pick(6)]
+        let slash_ok = strip_trailing_slash("/") == "/"
+            && strip_trailing_slash("") == ""
+            && strip_trailing_slash("/a/b///") == "/a/b"
+            && !nr.ends_with("/")
+        slash_ok
+            && is_inside(root, root)
+            && is_inside(root, nr)
+            && is_inside(root, "$nr/index.html")
+            && is_inside(root, "$nr/sub/app.js")
+            && !is_inside(root, bad)
+            && !is_inside("", "/tmp/ui/index.html")
+    }
+}
+
+test "mod_security: is_http_url and url_origin_path validation" {
+    verify.property(verify.TrialOptions { name: "mod_sec_http_url", seed: 10003u64, trials: 160u64 }) { mut t =>
+        let valid_base = [
+            "http://127.0.0.1:8787/api/items",
+            "https://example.com/path",
+            "HTTP://localhost:3000/a",
+            "HTTPS://api.example.org",
+        ][t.pick(4)]
+        let suffix = ["", "?a=1", "#top", "?a=1#top", "#h?x=2"][t.pick(5)]
+        let bad_url = [
+            "",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ftp://example.com/a",
+            "http://",
+            "https:///path",
+            "http://?q=1",
+            "http://#frag",
+            "http://user@example.com/",
+            "http://example.com/a b",
+            "http://example.com/\nfoo",
+            "http://example.com/\rfoo",
+            "http://example.com/\tfoo",
+        ][t.pick(13)]
+        is_http_url("  $valid_base$suffix  ")
+            && url_origin_path("  $valid_base$suffix  ") == valid_base
+            && !url_origin_path("$valid_base$suffix").contains("?")
+            && !url_origin_path("$valid_base$suffix").contains("#")
+            && !is_http_url(bad_url)
+            && url_origin_path(bad_url) == ""
+    }
+}
+
+test "mod_security: is_loopback_host validate_request_boundary and default_csp_header" {
+    verify.property(verify.TrialOptions { name: "mod_sec_boundary_csp", seed: 10004u64, trials: 160u64 }) { mut t =>
+        let good_host = ["127.0.0.1", "127.0.0.1:8787", "localhost", "localhost:3000", "[::1]", "[::1]:9"][t.pick(6)]
+        let bad_host = ["", "evil.example", "127.0.0.1.evil.com", "localhost.evil.com", "0.0.0.0:8787"][t.pick(5)]
+        let csp = default_csp_header()
+        is_loopback_host("  $good_host  ")
+            && !is_loopback_host(bad_host)
+            && validate_request_boundary(good_host, "")
+            && validate_request_boundary(good_host, "http://$good_host")
+            && !validate_request_boundary(good_host, "https://$good_host")
+            && !validate_request_boundary(good_host, "http://evil.example")
+            && !validate_request_boundary(bad_host, "")
+            && !validate_request_boundary(bad_host, "http://$bad_host")
+            && csp.contains("default-src 'self'")
+            && csp.contains("script-src 'self'")
+            && csp.contains("object-src 'none'")
+            && csp.contains("base-uri 'none'")
+            && csp.contains("frame-ancestors 'none'")
+    }
+}
+
+test "mod_security: constant_time_eq and verify_host_bearer auth guards" {
+    verify.property(verify.TrialOptions { name: "mod_sec_bearer_ct", seed: 10005u64, trials: 160u64 }) { mut t =>
+        let good_tok = ["0123456789abcdef", "tok_0123456789abcdef_xyz"][t.pick(2)]
+        let short_tok = ["", "abc", "0123456789abcde"][t.pick(3)]
+        let flipped = if good_tok.len() == 16 { "X123456789abcdef" } else { "tok_0123456789abcdef_xyZ" }
+        let ct_ok = constant_time_eq("", "")
+            && constant_time_eq(good_tok, good_tok)
+            && !constant_time_eq(good_tok, flipped)
+            && !constant_time_eq(good_tok, "$good_tok!")
+            && !constant_time_eq("abc", "ab")
+        ct_ok
+            && verify_host_bearer(good_tok, "Bearer $good_tok")
+            && !verify_host_bearer(good_tok, "bearer $good_tok")
+            && !verify_host_bearer(good_tok, good_tok)
+            && !verify_host_bearer(good_tok, "Bearer $flipped")
+            && !verify_host_bearer(good_tok, "Bearer $good_tok!")
+            && !verify_host_bearer(short_tok, "Bearer $short_tok")
+    }
+}
+
+test "mod_security: redact_span redact_bearer and neutralize_script_tag" {
+    verify.property(verify.TrialOptions { name: "mod_sec_redact_script", seed: 10006u64, trials: 160u64 }) { mut t =>
+        let scheme = ["Bearer ", "bearer ", "BEARER "][t.pick(3)]
+        let delim = [" ", "\t", "\n", "\"", "'", ",", ";"][t.pick(7)]
+        let tag = ["<script>", "<SCRIPT>", "<ScRiPt src=x>"][t.pick(3)]
+        let spanned = redact_span("a {{SECRET:k1}} b {{SECRET:k2}} c", "{{SECRET:", "}}")
+        let unclosed = redact_span("keep {{SECRET:open", "{{SECRET:", "}}")
+        let red_b = redact_bearer("hdr=${scheme}secret_tok_99${delim}tail")
+        let neu = neutralize_script_tag("p1 $tag x </script> $tag y")
+        spanned == "a [REDACTED] b [REDACTED] c"
+            && unclosed == "keep {{SECRET:open"
+            && !red_b.contains("secret_tok_99")
+            && red_b.contains("Bearer [REDACTED]")
+            && red_b.contains("tail")
+            && !std.text.ascii_lower_str(neu).contains("<script")
+            && neu.contains("p1")
+            && neu.contains("y")
+    }
+}
+
+test "mod_security: scrub_text and scrub_multiline idempotence and truncation" {
+    verify.property(verify.TrialOptions { name: "mod_sec_scrub_both", seed: 10007u64, trials: 160u64 }) { mut t =>
+        let secret = ["{{SECRET:A}}", r"${ENV:KEY}", r"${TOTP:SEED}", "Bearer tok_12345"][t.pick(4)]
+        let raw = "ok\t\n  $secret\r\n--> <SCRIPT>x</script>  end\u{0}"
+        let t_once = scrub_text(raw, 256)
+        let t_twice = scrub_text(t_once, 256)
+        let m_once = scrub_multiline(raw, 256)
+        let m_twice = scrub_multiline(m_once, 256)
+        let max_len = [1u64, 3u64, 8u64, 16u64][t.pick(4)]
+        let t_cut = scrub_text(raw, max_len)
+        let m_cut = scrub_multiline(raw, max_len)
+        let t_clean = t_once == t_twice
+            && !t_once.contains("\n")
+            && !t_once.contains("\t")
+            && !t_once.contains("  ")
+            && !t_once.contains("SECRET:A")
+            && !t_once.contains("tok_12345")
+            && !t_once.contains("-->")
+            && !std.text.ascii_lower_str(t_once).contains("<script")
+        let m_clean = m_once == m_twice
+            && m_once.contains("\n")
+            && !m_once.contains("\r")
+            && !m_once.contains("SECRET:A")
+            && !m_once.contains("tok_12345")
+            && !m_once.contains("-->")
+            && !std.text.ascii_lower_str(m_once).contains("<script")
+        t_clean && m_clean && t_cut.len() <= max_len && m_cut.len() <= max_len
+    }
+}
+
+test "mod_security: validate_pw_command blacklists and has_shell_metachar" {
+    verify.property(verify.TrialOptions { name: "mod_sec_pw_blacklist", seed: 10008u64, trials: 200u64 }) { mut t =>
+        let meta = [";", "|", "&", "`", "$", "<", ">", "\n", "\r", "\u{0}"][t.pick(10)]
+        let blocked_cmd = [
+            "install", "uninstall", "upgrade", "update", "doctor",
+            "skills", "connect", "dashboard", "auth", "state",
+            "cookies", "storage", "network", "record", "flow",
+            "mcp", "chat", "batch", "pdf", "har", "download",
+        ][t.pick(21)]
+        let blocked_flag = [
+            "--provider=x", "-p=x", "--proxy=http://p", "--cdp=ws://x",
+            "--auto-connect", "--config=/tmp/c.json", "--executable-path=/bin/x",
+            "--args=--foo", "--allowed-domains=*", "--state=/tmp/s",
+            "--profile=p", "--session=s", "--headers=a:b",
+            "--extension=/e", "--init-script=/i", "--restore=/r",
+            "--capture=/c", "--namespace=n", "--engine=e",
+            "--ignore-https-errors", "--insecure", "-k", "--no-verify",
+            "--config:/tmp/c.json",
+        ][t.pick(24)]
+        let meta_cmd = ["", "click;id", "click|cat", "click&bg"][t.pick(4)]
+        has_shell_metachar("a${meta}b")
+            && !has_shell_metachar("click-btn_1")
+            && !validate_pw_command(meta_cmd, "")
+            && !validate_pw_command(blocked_cmd, "")
+            && !validate_pw_command("C:\\bin\\${blocked_cmd}", "")
+            && !validate_pw_command("/usr/local/bin/$blocked_cmd", "")
+            && !validate_pw_command("click", blocked_flag)
+            && !validate_pw_command("eval", blocked_flag)
+            && !validate_pw_command("click", "a;rm -rf /")
+            && !validate_pw_command("click", "ok\u{0}bad")
+            && !validate_pw_command("open", "file:///etc/passwd")
+            && !validate_pw_command("goto", "javascript:alert(1)")
+            && validate_pw_command("open", "https://127.0.0.1:8787/")
+            && validate_pw_command("eval", "() => { return 1; }")
+            && validate_pw_command("fill", "a;b$$c")
+            && validate_pw_command("click", "ref-1")
+    }
+}
+
+test "mod_security: normalize_run_status is_terminal_status and pass_rate_bps" {
+    verify.property(verify.TrialOptions { name: "mod_sec_status_rate", seed: 10009u64, trials: 180u64 }) { mut t =>
+        let p = t.pick(1000)
+        let f = t.pick(1000)
+        let status_ok = normalize_run_status(" PASS ") == "passed"
+            && normalize_run_status("passed") == "passed"
+            && normalize_run_status("OK") == "passed"
+            && normalize_run_status("fail") == "failed"
+            && normalize_run_status("FAILED") == "failed"
+            && normalize_run_status("error") == "failed"
+            && normalize_run_status("Blocked") == "blocked"
+            && normalize_run_status("cancelled") == "cancelled"
+            && normalize_run_status("canceled") == "cancelled"
+            && normalize_run_status("running") == "running"
+            && normalize_run_status("active") == "running"
+            && normalize_run_status("unknown") == "queued"
+            && is_terminal_status("passed")
+            && is_terminal_status("failed")
+            && is_terminal_status("cancelled")
+            && !is_terminal_status("queued")
+            && !is_terminal_status("running")
+            && !is_terminal_status("blocked")
+        let overflow_none = pass_rate_bps(u64.MAX, 1) is .None
+        let zero_none = pass_rate_bps(0, 0) is .None
+        let full_ok = match pass_rate_bps(p + 1, 0) {
+            .Some(v) => v == 10000,
+            .None => false,
+        }
+        let empty_ok = match pass_rate_bps(0, f + 1) {
+            .Some(v) => v == 0,
+            .None => false,
+        }
+        let rate_ok = match pass_rate_bps(p, f) {
+            .None => p == 0 && f == 0,
+            .Some(v) => {
+                if v > 10000 { return false }
+                match pass_rate_bps(p + 1, f) {
+                    .Some(v2) => v2 >= v,
+                    .None => false,
+                }
+            },
+        }
+        status_ok && overflow_none && zero_none && full_ok && empty_ok && rate_ok
+    }
+}
+
+test "mod_security: hex_nibble sha256_hex_str and json_escape" {
+    verify.property(verify.TrialOptions { name: "mod_sec_hash_json", seed: 10010u64, trials: 120u64 }) { mut t =>
+        let nib = t.pick(16).to_u8()
+        let ch = hex_nibble(nib)
+        let nib_ok = if nib < 10u8 { ch == 48u8 + nib } else { ch == 87u8 + nib }
+        let inp = ["", "autoskill", "case-1", "secret"][t.pick(4)]
+        let h1 = sha256_hex_str(inp)
+        let h2 = sha256_hex_str(inp)
+        let empty_h = sha256_hex_str("")
+        let esc = json_escape("a\\b\"c\nd\re\tf")
+        nib_ok
+            && h1 == h2
+            && h1.len() == 64
+            && empty_h == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            && sha256_hex_str("a") != sha256_hex_str("b")
+            && esc == "a\\\\b\\\"c\\nd\\re\\tf"
+    }
+}
+
+// ============================================================================
+// security.blood — Exhaustive Model Checks (verify.spec + explore)
+//   & Non-Weakening Guard Verification
+// ============================================================================
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct SecBoundaryState {
+    priv host_idx: u8,
+    priv origin_idx: u8,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SecBoundaryAct {
+    NextHost,
+    NextOrigin,
+}
+
+@derive(Copy)
+priv struct SecBoundaryModel {}
+
+impl verify.Named<SecBoundaryAct> for SecBoundaryModel {
+    fn action_name(_m: Self, a: SecBoundaryAct) -> str {
+        match (a) {
+            SecBoundaryAct.NextHost => "next_host",
+            SecBoundaryAct.NextOrigin => "next_origin",
+        }
+    }
+}
+
+priv fn sec_boundary_host(idx: u8) -> str {
+    match (idx) {
+        0u8 => "127.0.0.1",
+        1u8 => "127.0.0.1:8787",
+        2u8 => "localhost:3000",
+        3u8 => "[::1]:8787",
+        4u8 => "127.0.0.1.evil.com",
+        _ => "evil.example",
+    }
+}
+
+priv fn sec_boundary_origin(host: str, idx: u8) -> str {
+    match (idx) {
+        0u8 => "",
+        1u8 => "http://$host",
+        2u8 => "https://$host",
+        3u8 => "http://evil.example",
+        _ => "null",
+    }
+}
+
+impl verify.Model<SecBoundaryState, SecBoundaryAct> for SecBoundaryModel {
+    fn init(_m: Self, mut out: Vec<SecBoundaryState>) {
+        out.push(SecBoundaryState { host_idx: 0u8, origin_idx: 0u8 })
+    }
+    fn actions(_m: Self, _s: SecBoundaryState, mut out: Vec<SecBoundaryAct>) {
+        out.push(SecBoundaryAct.NextHost)
+        out.push(SecBoundaryAct.NextOrigin)
+    }
+    fn step(_m: Self, s: SecBoundaryState, a: SecBoundaryAct) -> Option<SecBoundaryState> {
+        match (a) {
+            SecBoundaryAct.NextHost => {
+                let nh: u8 = if s.host_idx < 5u8 { s.host_idx + 1u8 } else { 0u8 }
+                Option.Some { value: SecBoundaryState { host_idx: nh, origin_idx: s.origin_idx } }
+            },
+            SecBoundaryAct.NextOrigin => {
+                let no: u8 = if s.origin_idx < 4u8 { s.origin_idx + 1u8 } else { 0u8 }
+                Option.Some { value: SecBoundaryState { host_idx: s.host_idx, origin_idx: no } }
+            },
+        }
+    }
+    fn check(_m: Self, s: SecBoundaryState, mut broken: Vec<verify.FailureId>) {
+        let host = sec_boundary_host(s.host_idx)
+        let origin = sec_boundary_origin(host.clone(), s.origin_idx)
+        let is_loop = s.host_idx < 4u8
+        let allow = validate_request_boundary(host.clone(), origin.clone())
+        let expect_same_origin = origin == "" || origin == "http://$host"
+        let expected = is_loop && expect_same_origin
+
+        if is_loopback_host(host.clone()) != is_loop {
+            broken.push(verify.FailureId.invariant("sec_boundary", verify.FailureKind.Custom("loopback_classification_mismatch")))
+        }
+        if !is_loop && allow {
+            broken.push(verify.FailureId.invariant("sec_boundary", verify.FailureKind.Custom("non_loopback_host_allowed")))
+        }
+        if origin != "" && allow && origin != "http://$host" {
+            broken.push(verify.FailureId.invariant("sec_boundary", verify.FailureKind.Custom("cross_origin_allowed")))
+        }
+        if s.origin_idx == 2u8 && allow {
+            broken.push(verify.FailureId.invariant("sec_boundary", verify.FailureKind.Custom("https_scheme_mismatch_allowed")))
+        }
+        if s.origin_idx == 4u8 && allow {
+            broken.push(verify.FailureId.invariant("sec_boundary", verify.FailureKind.Custom("opaque_null_origin_allowed")))
+        }
+        if allow != expected {
+            broken.push(verify.FailureId.invariant("sec_boundary", verify.FailureKind.Custom("boundary_policy_mismatch")))
+        }
+    }
+}
+
+test "mod_security: boundary policy exhaustive proof (Host x Origin)" {
+    let sp = verify.spec<SecBoundaryModel, SecBoundaryState, SecBoundaryAct>(SecBoundaryModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "sec_boundary_fsm", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 30u64
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct SecPwState {
+    priv cmd_idx: u8,
+    priv flag_idx: u8,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SecPwAct {
+    NextCmd,
+    NextFlag,
+}
+
+@derive(Copy)
+priv struct SecPwModel {}
+
+impl verify.Named<SecPwAct> for SecPwModel {
+    fn action_name(_m: Self, a: SecPwAct) -> str {
+        match (a) {
+            SecPwAct.NextCmd => "next_cmd",
+            SecPwAct.NextFlag => "next_flag",
+        }
+    }
+}
+
+priv fn sec_pw_cmd(idx: u8) -> str {
+    match (idx) {
+        0u8 => "click",
+        1u8 => "open",
+        2u8 => "goto",
+        3u8 => "eval",
+        4u8 => "uninstall",
+        5u8 => "/usr/local/bin/uninstall",
+        6u8 => "click;id",
+        _ => "",
+    }
+}
+
+priv fn sec_pw_flag(idx: u8) -> str {
+    match (idx) {
+        0u8 => "",
+        1u8 => "ref-1",
+        2u8 => "https://127.0.0.1:8787/",
+        3u8 => "file:///etc/passwd",
+        4u8 => "--proxy=http://p",
+        5u8 => "a;b$$c",
+        _ => "--config:/tmp/c.json",
+    }
+}
+
+impl verify.Model<SecPwState, SecPwAct> for SecPwModel {
+    fn init(_m: Self, mut out: Vec<SecPwState>) {
+        out.push(SecPwState { cmd_idx: 0u8, flag_idx: 0u8 })
+    }
+    fn actions(_m: Self, _s: SecPwState, mut out: Vec<SecPwAct>) {
+        out.push(SecPwAct.NextCmd)
+        out.push(SecPwAct.NextFlag)
+    }
+    fn step(_m: Self, s: SecPwState, a: SecPwAct) -> Option<SecPwState> {
+        match (a) {
+            SecPwAct.NextCmd => {
+                let nc: u8 = if s.cmd_idx < 7u8 { s.cmd_idx + 1u8 } else { 0u8 }
+                Option.Some { value: SecPwState { cmd_idx: nc, flag_idx: s.flag_idx } }
+            },
+            SecPwAct.NextFlag => {
+                let nf: u8 = if s.flag_idx < 6u8 { s.flag_idx + 1u8 } else { 0u8 }
+                Option.Some { value: SecPwState { cmd_idx: s.cmd_idx, flag_idx: nf } }
+            },
+        }
+    }
+    fn check(_m: Self, s: SecPwState, mut broken: Vec<verify.FailureId>) {
+        let cmd = sec_pw_cmd(s.cmd_idx)
+        let flag = sec_pw_flag(s.flag_idx)
+        let allow = validate_pw_command(cmd.clone(), flag.clone())
+
+        let is_bad_cmd = s.cmd_idx >= 4u8
+        let is_bad_flag = s.flag_idx == 4u8 || s.flag_idx == 6u8
+        let is_nav = s.cmd_idx == 1u8 || s.cmd_idx == 2u8
+        let is_eval = s.cmd_idx == 3u8
+        let is_meta_arg = s.flag_idx == 5u8
+
+        let expected = if is_bad_cmd || is_bad_flag {
+            false
+        } else if is_nav {
+            s.flag_idx == 0u8 || s.flag_idx == 2u8
+        } else if is_eval {
+            true
+        } else {
+            !is_meta_arg
+        }
+
+        if is_bad_cmd && allow {
+            broken.push(verify.FailureId.invariant("sec_pw", verify.FailureKind.Custom("blocked_cmd_allowed")))
+        }
+        if is_bad_flag && allow {
+            broken.push(verify.FailureId.invariant("sec_pw", verify.FailureKind.Custom("blocked_flag_allowed")))
+        }
+        if is_nav && s.flag_idx != 0u8 && s.flag_idx != 2u8 && allow {
+            broken.push(verify.FailureId.invariant("sec_pw", verify.FailureKind.Custom("nav_non_http_url_allowed")))
+        }
+        if !is_bad_cmd && !is_eval && !is_nav && is_meta_arg && allow {
+            broken.push(verify.FailureId.invariant("sec_pw", verify.FailureKind.Custom("non_data_cmd_metachar_allowed")))
+        }
+        if allow != expected {
+            broken.push(verify.FailureId.invariant("sec_pw", verify.FailureKind.Custom("pw_decision_matrix_mismatch")))
+        }
+    }
+}
+
+test "mod_security: validate_pw_command exhaustive proof (Cmd x Flag)" {
+    let sp = verify.spec<SecPwModel, SecPwState, SecPwAct>(SecPwModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "sec_pw_fsm", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 56u64
+}
+
+test "mod_security: bearer and blacklist guards reject weakened conditions" {
+    verify.property(verify.TrialOptions { name: "mod_sec_non_weakening", seed: 10011u64, trials: 160u64 }) { mut t =>
+        let short_tok = ["", "short", "0123456789abcde"][t.pick(3)].clone()
+        let good_tok = ["0123456789abcdef", "tok_0123456789abcdef_xyz"][t.pick(2)].clone()
+        let bad_scheme = ["bearer ", "BEARER ", "Basic ", ""][t.pick(4)].clone()
+        let win_blocked = ["C:\\bin\\UNINSTALL", "C:\\bin\\Auth", "c:/tools/MCP"][t.pick(3)].clone()
+        let crit_flag = ["--provider=x", "--cdp=ws://x", "--ignore-https-errors", "-k", "--no-verify"][t.pick(5)].clone()
+
+        // Mutant without minimum 16-byte secret length would accept short_tok; real guard must reject.
+        let mutant_no_len_ok = constant_time_eq(short_tok.clone(), short_tok.clone())
+        let real_rejects_short = !verify_host_bearer(short_tok.clone(), "Bearer $short_tok")
+
+        // Mutant accepting case-insensitive or missing Bearer prefix would pass; real guard must reject.
+        let real_rejects_scheme = !verify_host_bearer(good_tok.clone(), "${bad_scheme}$good_tok")
+        let real_accepts_exact = verify_host_bearer(good_tok.clone(), "Bearer $good_tok")
+
+        // Mutant dropping path/case normalization would allow win_blocked; real guard must reject both cmd and eval+flag.
+        let real_rejects_win = !validate_pw_command(win_blocked.clone(), "")
+        let real_rejects_flag = !validate_pw_command("eval", crit_flag.clone())
+        let real_rejects_flag_click = !validate_pw_command("click", crit_flag.clone())
+
+        mutant_no_len_ok
+            && real_rejects_short
+            && real_rejects_scheme
+            && real_accepts_exact
+            && real_rejects_win
+            && real_rejects_flag
+            && real_rejects_flag_click
+    }
+}
+

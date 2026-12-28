@@ -1,0 +1,488 @@
+namespace autoskill_bin
+
+// ============================================================================
+// playwright_cli.blood — Pure locator helpers formal property checks (pkg/verify)
+// ============================================================================
+
+test "mod_playwright: pw_target_arg handles testid css ref placeholder and case folding" {
+    verify.property(verify.TrialOptions { name: "mod_pw_target_basic", seed: 1201u64, trials: 120u64 }) { mut t =>
+        let target = ["save", "submit-btn", "a\"b", "dir\\file"][t.pick(4)]
+        let enc = std.json.encode(target)
+        let by_testid = ["testid", "TESTID", " TestId "][t.pick(3)]
+        let by_css = ["css", "CSS", " css "][t.pick(3)]
+        let by_ref = ["ref", "REF", " ref "][t.pick(3)]
+        let by_ph = ["placeholder", "PLACEHOLDER", " Placeholder "][t.pick(3)]
+        let ok_testid = match pw_target_arg(by_testid, target) {
+            .Some(v) => v == "[data-testid=$enc]" && (if target.contains("\"") { !v.contains("[data-testid=\"a\"b\"]") } else { true }),
+            .None => false,
+        }
+        let ok_css = match pw_target_arg(by_css, target) {
+            .Some(v) => v == target,
+            .None => false,
+        }
+        let ok_ref = match pw_target_arg(by_ref, target) {
+            .Some(v) => v == target,
+            .None => false,
+        }
+        let ok_ph = match pw_target_arg(by_ph, target) {
+            .Some(v) => v == "[placeholder=$enc]",
+            .None => false,
+        }
+        ok_testid && ok_css && ok_ref && ok_ph
+    }
+}
+
+test "mod_playwright: pw_target_arg prefixes xpath text role and rejects label frame chains and unknown" {
+    verify.property(verify.TrialOptions { name: "mod_pw_target_prefix_reject", seed: 1202u64, trials: 120u64 }) { mut t =>
+        let any_by = ["ref", "css", "testid", "placeholder", "xpath", "text", "role", "label", "unknown"][t.pick(9)]
+        let chain = ["#outer >> button", "iframe.app >> #inner >> [data-testid=\"ok\"]"][t.pick(2)]
+        let reject_chain = pw_target_arg(any_by, chain) is .None
+        let reject_label = pw_target_arg("label", "Email") is .None
+        let reject_label_ws = pw_target_arg(" LABEL ", "Password") is .None
+        let reject_unknown = pw_target_arg("aria", "Save") is .None
+        let ok_xpath = match (pw_target_arg("xpath", "//button"), pw_target_arg("xpath", "xpath=//button")) {
+            (.Some(a), .Some(b)) => a == "xpath=//button" && b == "xpath=//button",
+            _ => false,
+        }
+        let ok_text = match (pw_target_arg("text", "Save"), pw_target_arg("text", "text=Save")) {
+            (.Some(a), .Some(b)) => a == "text=Save" && b == "text=Save",
+            _ => false,
+        }
+        let ok_role = match (pw_target_arg("role", "button"), pw_target_arg("role", "role=button")) {
+            (.Some(a), .Some(b)) => a == "role=button" && b == "role=button",
+            _ => false,
+        }
+        reject_chain && reject_label && reject_label_ws && reject_unknown && ok_xpath && ok_text && ok_role
+    }
+}
+
+test "mod_playwright: pw_single_query_js generates safe selector JS for all locator kinds" {
+    verify.property(verify.TrialOptions { name: "mod_pw_single_query_js", seed: 1203u64, trials: 140u64 }) { mut t =>
+        let raw = ["submit", "a\"b", "x\\y", "z\nw", "k\");alert(1);//"][t.pick(5)]
+        let enc = std.json.encode(raw)
+        let q_css = pw_single_query_js(" CSS ", raw)
+        let q_tid = pw_single_query_js("testid", raw)
+        let q_xp = pw_single_query_js("xpath", raw)
+        let q_lbl = pw_single_query_js(" LABEL ", raw)
+        let q_ph = pw_single_query_js("placeholder", raw)
+        let q_txt = pw_single_query_js("text", raw)
+        let q_role = pw_single_query_js("role", raw)
+        let q_unk = pw_single_query_js("unknown", raw)
+        let shapes_ok = q_css == "doc.querySelector($enc)"
+            && q_tid == "doc.querySelector('[data-testid=' + JSON.stringify($enc) + ']')"
+            && q_xp == "doc.evaluate($enc, doc, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue"
+            && q_lbl.contains("querySelectorAll('label')") && q_lbl.contains("l.control || doc.getElementById(l.htmlFor)")
+            && q_ph == "doc.querySelector('[placeholder=' + JSON.stringify($enc) + ']')"
+            && q_txt.contains("querySelectorAll('a,button,label,h1,h2,h3,h4,p,span,div,li,td,th')")
+            && q_role == "doc.querySelector('[role=' + JSON.stringify($enc) + ']') || doc.querySelector($enc)"
+            && q_unk == "null"
+        let sample = [q_css, q_tid, q_xp, q_lbl, q_ph, q_txt, q_role][t.pick(7)]
+        let no_danger = !sample.contains("eval(")
+            && !sample.contains("Function(")
+            && !sample.contains("innerHTML")
+            && !sample.contains("outerHTML")
+            && !sample.contains("document.write")
+        let escaped_ok = !sample.contains(raw) || (raw == "submit")
+        shapes_ok && no_danger && escaped_ok
+    }
+}
+
+test "mod_playwright: pw_locator_js direct mode traverses same-origin iframes and shadowRoot" {
+    verify.property(verify.TrialOptions { name: "mod_pw_locator_direct", seed: 1204u64, trials: 120u64 }) { mut t =>
+        let by = ["css", "testid", "xpath", "label", "placeholder", "text", "role"][t.pick(7)]
+        let target = ["save", "#app", "Email \"Primary\"", "row\\n1"][t.pick(4)]
+        let js = pw_locator_js(by, target)
+        let leaf_q = pw_single_query_js(by, target)
+        let traversal_ok = js.contains("function findIn(doc, depth)")
+            && js.contains("depth > 5")
+            && js.contains("iframe,frame")
+            && js.contains("fr.contentDocument")
+            && js.contains("node.shadowRoot")
+            && js.contains("findIn(cd, depth + 1)")
+            && js.contains("findIn(node.shadowRoot, depth + 1)")
+            && js.contains("return { frame_missing: 0, el: findIn(document, 0) }")
+            && js.contains(leaf_q)
+            && js.contains("try {")
+            && !js.contains("const frames = [")
+        let no_danger = !js.contains("eval(")
+            && !js.contains("Function(")
+            && !js.contains("innerHTML")
+            && !js.contains("outerHTML")
+            && !js.contains("document.write")
+        traversal_ok && no_danger
+    }
+}
+
+test "mod_playwright: pw_locator_js frame chain mode encodes segments and guards missing frames" {
+    verify.property(verify.TrialOptions { name: "mod_pw_locator_chain", seed: 1205u64, trials: 120u64 }) { mut t =>
+        let by = ["css", "testid", "label", "placeholder", "text", "role"][t.pick(6)]
+        let f1 = ["#outer", "iframe[name=\"main\"]", "div.bad\"quote"][t.pick(3)]
+        let f2 = ["#inner", "iframe.sub"][t.pick(2)]
+        let leaf = ["button.ok", "save\"btn"][t.pick(2)]
+        let multi = t.pick(2) == 1
+        let target = if multi { " $f1 >> $f2 >> $leaf " } else { " $f1 >> $leaf " }
+        let js = pw_locator_js(by, target)
+        let enc_f1 = std.json.encode(f1)
+        let enc_f2 = std.json.encode(f2)
+        let expected_chain = if multi { "const frames = [$enc_f1,$enc_f2];" } else { "const frames = [$enc_f1];" }
+        let leaf_q = pw_single_query_js(by, leaf)
+        let chain_ok = js.contains(expected_chain)
+            && js.contains("fr.contentDocument || fr.shadowRoot")
+            && js.contains("return { frame_missing: i + 1, el: null };")
+            && js.contains("return { frame_missing: 0, el };")
+            && js.contains("el = $leaf_q;")
+            && js.contains("try {")
+            && !js.contains("function findIn(doc, depth)")
+        let no_danger = !js.contains("eval(")
+            && !js.contains("Function(")
+            && !js.contains("innerHTML")
+            && !js.contains("outerHTML")
+            && !js.contains("document.write")
+        let no_raw_quote_break = !f1.contains("\"") || !js.contains("[$f1")
+        chain_ok && no_danger && no_raw_quote_break
+    }
+}
+
+test "mod_playwright: pw_target_arg and pw_locator_js agree on frame-chain partitioning" {
+    verify.property(verify.TrialOptions { name: "mod_pw_partition_consistency", seed: 1206u64, trials: 100u64 }) { mut t =>
+        let by = ["css", "testid", "label", "placeholder", "xpath", "text", "role"][t.pick(7)]
+        let target = ["btn", "#f1 >> btn", " #a >> #b >> c ", ">>"][t.pick(4)]
+        let js = pw_locator_js(by, target)
+        let arg = pw_target_arg(by, target)
+        if target.contains(">>") {
+            arg is .None && js.contains("const frames = [") && js.contains("frame_missing: i + 1")
+        } else {
+            let label_ok = if by == "label" {
+                arg is .None && pw_single_query_js(by, target) != "null"
+            } else {
+                arg is .Some(_)
+            }
+            label_ok && js.contains("findIn(document, 0)")
+        }
+    }
+}
+
+// ============================================================================
+// Exhaustive model checking (verify.spec().explore) for playwright_cli.blood
+// ============================================================================
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct PwTargetState {
+    priv by_idx: u8,
+    priv target_idx: u8,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum PwTargetAct {
+    NextBy,
+    NextTarget,
+}
+
+@derive(Copy)
+priv struct PwTargetDispatchModel {}
+
+impl verify.Named<PwTargetAct> for PwTargetDispatchModel {
+    fn action_name(_m: Self, a: PwTargetAct) -> str {
+        match (a) {
+            PwTargetAct.NextBy => "next_by",
+            PwTargetAct.NextTarget => "next_target",
+        }
+    }
+}
+
+priv fn pw_model_by(idx: u8) -> str {
+    match (idx) {
+        0u8 => "testid",
+        1u8 => "css",
+        2u8 => "label",
+        3u8 => "role",
+        4u8 => "text",
+        5u8 => "placeholder",
+        6u8 => "xpath",
+        7u8 => "ref",
+        _ => "unknown",
+    }
+}
+
+priv fn pw_model_by_variant(idx: u8) -> str {
+    match (idx) {
+        0u8 => " TESTID ",
+        1u8 => " CSS ",
+        2u8 => " LABEL ",
+        3u8 => " ROLE ",
+        4u8 => " TEXT ",
+        5u8 => " Placeholder ",
+        6u8 => " XPath ",
+        7u8 => " REF ",
+        _ => " UNKNOWN ",
+    }
+}
+
+priv fn pw_model_target(idx: u8) -> str {
+    match (idx) {
+        0u8 => "",
+        1u8 => "save",
+        2u8 => "a\"b",
+        3u8 => "x\\y",
+        4u8 => "#outer >> button",
+        _ => "f1 >> f2 >> leaf",
+    }
+}
+
+impl verify.Model<PwTargetState, PwTargetAct> for PwTargetDispatchModel {
+    fn init(_m: Self, mut out: Vec<PwTargetState>) {
+        out.push(PwTargetState { by_idx: 0u8, target_idx: 0u8 })
+    }
+    fn actions(_m: Self, s: PwTargetState, mut out: Vec<PwTargetAct>) {
+        if s.by_idx < 8u8 { out.push(PwTargetAct.NextBy) }
+        if s.target_idx < 5u8 { out.push(PwTargetAct.NextTarget) }
+    }
+    fn step(_m: Self, s: PwTargetState, a: PwTargetAct) -> Option<PwTargetState> {
+        match (a) {
+            PwTargetAct.NextBy => {
+                if s.by_idx >= 8u8 { return Option.None }
+                Option.Some { value: PwTargetState { by_idx: s.by_idx + 1u8, target_idx: s.target_idx } }
+            },
+            PwTargetAct.NextTarget => {
+                if s.target_idx >= 5u8 { return Option.None }
+                Option.Some { value: PwTargetState { by_idx: s.by_idx, target_idx: s.target_idx + 1u8 } }
+            },
+        }
+    }
+    fn check(_m: Self, s: PwTargetState, mut broken: Vec<verify.FailureId>) {
+        let by = pw_model_by(s.by_idx)
+        let by_var = pw_model_by_variant(s.by_idx)
+        let target = pw_model_target(s.target_idx)
+        let js = pw_locator_js(by, target)
+        let enc = std.json.encode(target)
+
+        // Determinism and case/whitespace folding invariance
+        let eq_r1_r2 = match (pw_target_arg(by, target), pw_target_arg(by, target)) {
+            (.Some(a), .Some(b)) => a == b,
+            (.None, .None) => true,
+            _ => false,
+        }
+        let eq_r1_var = match (pw_target_arg(by, target), pw_target_arg(by_var, target)) {
+            (.Some(a), .Some(b)) => a == b,
+            (.None, .None) => true,
+            _ => false,
+        }
+        if !eq_r1_r2 || !eq_r1_var {
+            broken.push(verify.FailureId.invariant("pw_target", verify.FailureKind.Custom("dispatch_nondeterministic")))
+        }
+
+        // Frame-chain inputs must be rejected by pw_target_arg and routed to chain mode in pw_locator_js
+        if target.contains(">>") {
+            if pw_target_arg(by, target) is .Some(_) {
+                broken.push(verify.FailureId.invariant("pw_target", verify.FailureKind.Custom("chain_not_rejected")))
+            }
+            if !js.contains("const frames = [") || !js.contains("frame_missing: i + 1") {
+                broken.push(verify.FailureId.invariant("pw_target", verify.FailureKind.Custom("chain_not_routed")))
+            }
+            return
+        }
+
+        // Direct mode partition check
+        if !js.contains("findIn(document, 0)") || js.contains("const frames = [") {
+            broken.push(verify.FailureId.invariant("pw_target", verify.FailureKind.Custom("direct_not_routed")))
+        }
+
+        // Unsupported / label selectors must return None
+        if by == "label" || by == "unknown" {
+            if pw_target_arg(by, target) is .Some(_) {
+                broken.push(verify.FailureId.invariant("pw_target", verify.FailureKind.Custom("unsupported_accepted")))
+            }
+            if by == "label" && pw_single_query_js(by, target) == "null" {
+                broken.push(verify.FailureId.invariant("pw_target", verify.FailureKind.Custom("label_query_missing")))
+            }
+            return
+        }
+
+        // Supported non-chain selectors: exact shape, non-emptiness, and escaping safety
+        match (pw_target_arg(by, target)) {
+            .None => {
+                broken.push(verify.FailureId.invariant("pw_target", verify.FailureKind.Custom("supported_rejected")))
+            },
+            .Some(v) => {
+                if by == "testid" {
+                    let want = "[data-testid=$enc]"
+                    let raw_leak = (target.contains("\"") || target.contains("\\")) && v.contains(target)
+                    if v == "" || v != want || raw_leak {
+                        broken.push(verify.FailureId.invariant("pw_target", verify.FailureKind.Custom("testid_escape_broken")))
+                    }
+                } else if by == "placeholder" {
+                    let want = "[placeholder=$enc]"
+                    let raw_leak = (target.contains("\"") || target.contains("\\")) && v.contains(target)
+                    if v == "" || v != want || raw_leak {
+                        broken.push(verify.FailureId.invariant("pw_target", verify.FailureKind.Custom("placeholder_escape_broken")))
+                    }
+                } else if by == "role" {
+                    if v == "" || !v.starts_with("role=") || v.starts_with("role=role=") {
+                        broken.push(verify.FailureId.invariant("pw_target", verify.FailureKind.Custom("role_prefix_broken")))
+                    }
+                } else if by == "text" {
+                    if v == "" || !v.starts_with("text=") || v.starts_with("text=text=") {
+                        broken.push(verify.FailureId.invariant("pw_target", verify.FailureKind.Custom("text_prefix_broken")))
+                    }
+                } else if by == "xpath" {
+                    if v == "" || !v.starts_with("xpath=") || v.starts_with("xpath=xpath=") {
+                        broken.push(verify.FailureId.invariant("pw_target", verify.FailureKind.Custom("xpath_prefix_broken")))
+                    }
+                } else if by == "css" || by == "ref" {
+                    if v != target || (target != "" && v == "") {
+                        broken.push(verify.FailureId.invariant("pw_target", verify.FailureKind.Custom("direct_selector_mismatch")))
+                    }
+                }
+            },
+        }
+    }
+}
+
+test "mod_playwright: exhaustive model proof for pw_target_arg dispatch and frame-chain partitioning" {
+    let sp = verify.spec<PwTargetDispatchModel, PwTargetState, PwTargetAct>(PwTargetDispatchModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "mod_pw_target_dispatch_fsm", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 54u64
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct PwLocatorJsState {
+    priv by_idx: u8,
+    priv payload_idx: u8,
+    priv chained: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum PwLocatorJsAct {
+    NextBy,
+    NextPayload,
+    EnableChain,
+}
+
+@derive(Copy)
+priv struct PwLocatorJsModel {}
+
+impl verify.Named<PwLocatorJsAct> for PwLocatorJsModel {
+    fn action_name(_m: Self, a: PwLocatorJsAct) -> str {
+        match (a) {
+            PwLocatorJsAct.NextBy => "next_by",
+            PwLocatorJsAct.NextPayload => "next_payload",
+            PwLocatorJsAct.EnableChain => "enable_chain",
+        }
+    }
+}
+
+priv fn pw_js_model_by(idx: u8) -> str {
+    match (idx) {
+        0u8 => "css",
+        1u8 => "testid",
+        2u8 => "xpath",
+        3u8 => "label",
+        4u8 => "placeholder",
+        5u8 => "text",
+        6u8 => "role",
+        _ => "unknown",
+    }
+}
+
+priv fn pw_js_model_payload(idx: u8) -> str {
+    match (idx) {
+        0u8 => "btn",
+        1u8 => "a\"b",
+        2u8 => "x\\y",
+        3u8 => "z\nw",
+        4u8 => "k\");alert(1);//",
+        _ => "q\\');alert(1);//",
+    }
+}
+
+impl verify.Model<PwLocatorJsState, PwLocatorJsAct> for PwLocatorJsModel {
+    fn init(_m: Self, mut out: Vec<PwLocatorJsState>) {
+        out.push(PwLocatorJsState { by_idx: 0u8, payload_idx: 0u8, chained: false })
+    }
+    fn actions(_m: Self, s: PwLocatorJsState, mut out: Vec<PwLocatorJsAct>) {
+        if s.by_idx < 7u8 { out.push(PwLocatorJsAct.NextBy) }
+        if s.payload_idx < 5u8 { out.push(PwLocatorJsAct.NextPayload) }
+        if !s.chained { out.push(PwLocatorJsAct.EnableChain) }
+    }
+    fn step(_m: Self, s: PwLocatorJsState, a: PwLocatorJsAct) -> Option<PwLocatorJsState> {
+        match (a) {
+            PwLocatorJsAct.NextBy => {
+                if s.by_idx >= 7u8 { return Option.None }
+                Option.Some { value: PwLocatorJsState { by_idx: s.by_idx + 1u8, payload_idx: s.payload_idx, chained: s.chained } }
+            },
+            PwLocatorJsAct.NextPayload => {
+                if s.payload_idx >= 5u8 { return Option.None }
+                Option.Some { value: PwLocatorJsState { by_idx: s.by_idx, payload_idx: s.payload_idx + 1u8, chained: s.chained } }
+            },
+            PwLocatorJsAct.EnableChain => {
+                if s.chained { return Option.None }
+                Option.Some { value: PwLocatorJsState { by_idx: s.by_idx, payload_idx: s.payload_idx, chained: true } }
+            },
+        }
+    }
+    fn check(_m: Self, s: PwLocatorJsState, mut broken: Vec<verify.FailureId>) {
+        let by = pw_js_model_by(s.by_idx)
+        let payload = pw_js_model_payload(s.payload_idx)
+        let frame_seg = "iframe[name=\"f\"]"
+        let target = if s.chained { "$frame_seg >> $payload" } else { payload.clone() }
+        let js = pw_locator_js(by, target)
+        let js_repeat = pw_locator_js(by, target)
+        let enc_payload = std.json.encode(payload)
+        let enc_frame = std.json.encode(frame_seg)
+        let leaf_q = pw_single_query_js(by, payload)
+
+        // Determinism and IIFE wrapper integrity
+        if js != js_repeat || !js.starts_with("(function(){") || !js.ends_with("})()") {
+            broken.push(verify.FailureId.invariant("pw_locator_js", verify.FailureKind.Custom("wrapper_or_determinism_broken")))
+        }
+
+        // No raw CR/LF breakout inside generated single-line JS
+        if js.contains("\n") || js.contains("\r") {
+            broken.push(verify.FailureId.invariant("pw_locator_js", verify.FailureKind.Custom("raw_newline_escape")))
+        }
+
+        // No dangerous dynamic-execution or raw-HTML sinks
+        if js.contains("eval(")
+            || js.contains("Function(")
+            || js.contains("innerHTML")
+            || js.contains("outerHTML")
+            || js.contains("document.write") {
+            broken.push(verify.FailureId.invariant("pw_locator_js", verify.FailureKind.Custom("dangerous_sink_emitted")))
+        }
+
+        // Adversarial characters (quote, backslash, newline) must never survive unescaped
+        let has_special = payload.contains("\"") || payload.contains("\\") || payload.contains("\n")
+        if has_special && js.contains(payload) {
+            broken.push(verify.FailureId.invariant("pw_locator_js", verify.FailureKind.Custom("unescaped_payload_leak")))
+        }
+
+        // Supported locator kinds must always embed JSON-encoded payload
+        if by != "unknown" && !js.contains(enc_payload) {
+            broken.push(verify.FailureId.invariant("pw_locator_js", verify.FailureKind.Custom("missing_json_encoded_payload")))
+        }
+
+        // Mode-specific structural and segment-escaping checks
+        if s.chained {
+            let expected_chain = "const frames = [$enc_frame];"
+            if !js.contains(expected_chain)
+                || js.contains("[$frame_seg")
+                || !js.contains("el = $leaf_q;")
+                || js.contains("function findIn(doc, depth)") {
+                broken.push(verify.FailureId.invariant("pw_locator_js", verify.FailureKind.Custom("chain_escape_or_shape_broken")))
+            }
+        } else {
+            if !js.contains("function findIn(doc, depth)")
+                || !js.contains(leaf_q)
+                || js.contains("const frames = [") {
+                broken.push(verify.FailureId.invariant("pw_locator_js", verify.FailureKind.Custom("direct_shape_broken")))
+            }
+        }
+    }
+}
+
+test "mod_playwright: exhaustive model proof for pw_locator_js syntax-escape safety" {
+    let sp = verify.spec<PwLocatorJsModel, PwLocatorJsState, PwLocatorJsAct>(PwLocatorJsModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "mod_pw_locator_js_escape_fsm", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 96u64
+}
+

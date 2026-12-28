@@ -1,0 +1,913 @@
+namespace autoskill_bin
+
+// ============================================================================
+// mod_store: Formal verification suite for store.blood (pkg/verify)
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// 1. Two-project / two-case cascading CRUD FSM exhaustive model check
+// ----------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct StoreCascadeState {
+    priv has_p1: bool,
+    priv has_p2: bool,
+    priv has_c1: bool,
+    priv has_c2: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum StoreCascadeAct {
+    UpsertP1,
+    UpsertP2,
+    UpsertC1,
+    UpsertC2,
+    DeleteC1,
+    DeleteC2,
+    DeleteP1,
+    DeleteP2,
+}
+
+@derive(Copy)
+priv struct StoreCascadeModel {}
+
+impl verify.Named<StoreCascadeAct> for StoreCascadeModel {
+    fn action_name(_m: Self, a: StoreCascadeAct) -> str {
+        match (a) {
+            StoreCascadeAct.UpsertP1 => "upsert_p1",
+            StoreCascadeAct.UpsertP2 => "upsert_p2",
+            StoreCascadeAct.UpsertC1 => "upsert_c1",
+            StoreCascadeAct.UpsertC2 => "upsert_c2",
+            StoreCascadeAct.DeleteC1 => "delete_c1",
+            StoreCascadeAct.DeleteC2 => "delete_c2",
+            StoreCascadeAct.DeleteP1 => "delete_p1",
+            StoreCascadeAct.DeleteP2 => "delete_p2",
+        }
+    }
+}
+
+priv fn store_build_cascade_state(s: StoreCascadeState) -> PersistedState {
+    let st = empty_state()
+    if s.has_p1 {
+        let _ = upsert_project(mut st, ProjectItem { id: "sp1", name: "SP1", base_url: "http://127.0.0.1:8787" })
+    }
+    if s.has_p2 {
+        let _ = upsert_project(mut st, ProjectItem { id: "sp2", name: "SP2", base_url: "http://127.0.0.1:8788" })
+    }
+    if s.has_c1 {
+        let _ = upsert_case(mut st, CaseItem { id: "sc1", project_id: "sp1", title: "SC1", kind: "ui" })
+    }
+    if s.has_c2 {
+        let _ = upsert_case(mut st, CaseItem { id: "sc2", project_id: "sp2", title: "SC2", kind: "ui" })
+    }
+    st
+}
+
+impl verify.Model<StoreCascadeState, StoreCascadeAct> for StoreCascadeModel {
+    fn init(_m: Self, mut out: Vec<StoreCascadeState>) {
+        out.push(StoreCascadeState { has_p1: false, has_p2: false, has_c1: false, has_c2: false })
+    }
+    fn actions(_m: Self, s: StoreCascadeState, mut out: Vec<StoreCascadeAct>) {
+        if !s.has_p1 { out.push(StoreCascadeAct.UpsertP1) }
+        if !s.has_p2 { out.push(StoreCascadeAct.UpsertP2) }
+        if s.has_p1 && !s.has_c1 { out.push(StoreCascadeAct.UpsertC1) }
+        if s.has_p2 && !s.has_c2 { out.push(StoreCascadeAct.UpsertC2) }
+        if s.has_c1 { out.push(StoreCascadeAct.DeleteC1) }
+        if s.has_c2 { out.push(StoreCascadeAct.DeleteC2) }
+        if s.has_p1 { out.push(StoreCascadeAct.DeleteP1) }
+        if s.has_p2 { out.push(StoreCascadeAct.DeleteP2) }
+    }
+    fn step(_m: Self, s: StoreCascadeState, a: StoreCascadeAct) -> Option<StoreCascadeState> {
+        let st = store_build_cascade_state(s)
+        let ok = match (a) {
+            StoreCascadeAct.UpsertP1 => upsert_project(mut st, ProjectItem { id: "sp1", name: "SP1", base_url: "http://127.0.0.1:8787" }),
+            StoreCascadeAct.UpsertP2 => upsert_project(mut st, ProjectItem { id: "sp2", name: "SP2", base_url: "http://127.0.0.1:8788" }),
+            StoreCascadeAct.UpsertC1 => {
+                let (r, _) = upsert_case(mut st, CaseItem { id: "sc1", project_id: "sp1", title: "SC1", kind: "ui" })
+                r
+            },
+            StoreCascadeAct.UpsertC2 => {
+                let (r, _) = upsert_case(mut st, CaseItem { id: "sc2", project_id: "sp2", title: "SC2", kind: "ui" })
+                r
+            },
+            StoreCascadeAct.DeleteC1 => delete_case(mut st, "sp1", "sc1"),
+            StoreCascadeAct.DeleteC2 => delete_case(mut st, "sp2", "sc2"),
+            StoreCascadeAct.DeleteP1 => delete_project(mut st, "sp1"),
+            StoreCascadeAct.DeleteP2 => delete_project(mut st, "sp2"),
+        }
+        if !ok { return Option.None }
+        Option.Some { value: StoreCascadeState {
+            has_p1: has_project_id(st.projects, "sp1"),
+            has_p2: has_project_id(st.projects, "sp2"),
+            has_c1: find_case_index(st.cases, "sp1", "sc1") is .Some(_),
+            has_c2: find_case_index(st.cases, "sp2", "sc2") is .Some(_),
+        }}
+    }
+    fn check(_m: Self, s: StoreCascadeState, mut broken: Vec<verify.FailureId>) {
+        let st = store_build_cascade_state(s)
+        let want_p: u64 = (if s.has_p1 { 1 } else { 0 }) + (if s.has_p2 { 1 } else { 0 })
+        let want_c: u64 = (if s.has_c1 { 1 } else { 0 }) + (if s.has_c2 { 1 } else { 0 })
+        if st.projects.len() != want_p || st.cases.len() != want_c {
+            broken.push(verify.FailureId.invariant("mod_store_cascade", verify.FailureKind.Custom("count_mismatch")))
+        }
+        if (s.has_c1 && !s.has_p1) || (s.has_c2 && !s.has_p2) {
+            broken.push(verify.FailureId.invariant("mod_store_cascade", verify.FailureKind.Custom("orphan_case_state")))
+        }
+        if has_project_id(st.projects, "sp1") != s.has_p1 || has_project_id(st.projects, "sp2") != s.has_p2 {
+            broken.push(verify.FailureId.invariant("mod_store_cascade", verify.FailureKind.Custom("project_lookup_mismatch")))
+        }
+        if (find_case_index(st.cases, "sp1", "sc1") is .Some(_)) != s.has_c1
+            || (find_case_index(st.cases, "sp2", "sc2") is .Some(_)) != s.has_c2 {
+            broken.push(verify.FailureId.invariant("mod_store_cascade", verify.FailureKind.Custom("case_lookup_mismatch")))
+        }
+        // Idempotent upsert must not grow counts and must update in place
+        if s.has_p1 {
+            let st_u = store_build_cascade_state(s)
+            let ok_u = upsert_project(mut st_u, ProjectItem { id: "sp1", name: "SP1-v2", base_url: "http://127.0.0.1:9999" })
+            if !ok_u || st_u.projects.len() != want_p {
+                broken.push(verify.FailureId.invariant("mod_store_cascade", verify.FailureKind.Custom("upsert_project_not_idempotent")))
+            }
+        }
+        if s.has_c1 {
+            let st_uc = store_build_cascade_state(s)
+            let (ok_uc, _) = upsert_case(mut st_uc, CaseItem { id: "sc1", project_id: "sp1", title: "SC1-v2", kind: "ui" })
+            if !ok_uc || st_uc.cases.len() != want_c {
+                broken.push(verify.FailureId.invariant("mod_store_cascade", verify.FailureKind.Custom("upsert_case_not_idempotent")))
+            }
+        }
+        // Deleting sp1 cascades sp1's case and preserves sp2 completely
+        if s.has_p1 {
+            let st_d1 = store_build_cascade_state(s)
+            let ok_d1 = delete_project(mut st_d1, "sp1")
+            if !ok_d1
+                || has_project_id(st_d1.projects, "sp1")
+                || (find_case_index(st_d1.cases, "sp1", "sc1") is .Some(_))
+                || has_project_id(st_d1.projects, "sp2") != s.has_p2
+                || (find_case_index(st_d1.cases, "sp2", "sc2") is .Some(_)) != s.has_c2 {
+                broken.push(verify.FailureId.invariant("mod_store_cascade", verify.FailureKind.Custom("delete_p1_cascade_isolation")))
+            }
+        }
+        // Deleting absent records must fail cleanly without mutating state
+        if !s.has_p1 {
+            let st_m = store_build_cascade_state(s)
+            if delete_project(mut st_m, "sp1") || st_m.projects.len() != want_p || st_m.cases.len() != want_c {
+                broken.push(verify.FailureId.invariant("mod_store_cascade", verify.FailureKind.Custom("delete_absent_project_succeeded")))
+            }
+        }
+        if !s.has_c1 {
+            let st_mc = store_build_cascade_state(s)
+            if delete_case(mut st_mc, "sp1", "sc1") || st_mc.cases.len() != want_c {
+                broken.push(verify.FailureId.invariant("mod_store_cascade", verify.FailureKind.Custom("delete_absent_case_succeeded")))
+            }
+        }
+    }
+}
+
+test "mod_store: project and case cascade CRUD FSM exhaustive proof" {
+    let sp = verify.spec<StoreCascadeModel, StoreCascadeState, StoreCascadeAct>(StoreCascadeModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "mod_store_cascade_fsm", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 9u64
+}
+
+// ----------------------------------------------------------------------------
+// 2. delete_project full cascade across all 7 project-scoped collections
+// ----------------------------------------------------------------------------
+
+test "mod_store: delete_project cascades all 7 collections and isolates sibling" {
+    verify.property(verify.TrialOptions { name: "mod_store_delete_cascade", seed: 3101u64, trials: 100u64 }) { mut t =>
+        let p_del = ["proj-a", "proj-b"][t.pick(2)]
+        let p_keep = if p_del == "proj-a" { "proj-b" } else { "proj-a" }
+        let st = empty_state()
+        let _ = upsert_project(mut st, ProjectItem { id: p_del.clone(), name: "Del", base_url: "http://127.0.0.1:8001" })
+        let _ = upsert_project(mut st, ProjectItem { id: p_keep.clone(), name: "Keep", base_url: "http://127.0.0.1:8002" })
+        let n_del = 1 + t.pick(3)
+        let n_keep = 1 + t.pick(2)
+        for i in 0..n_del {
+            st.cases.push(CaseItem { id: "cd-$i", project_id: p_del.clone(), title: "Case D $i" })
+            st.runs.push(RunItem { id: "rd-$i", project_id: p_del.clone(), case_id: "cd-$i", status: "passed", reason: "" })
+            st.recordings.push(RecordingSession { id: "recd-$i", project_id: p_del.clone(), case_id: "cd-$i", title: "Rec", status: "finalized", steps: [], generated_script: "" })
+            st.tasks.push(TaskItem { id: "td-$i", project_id: p_del.clone(), title: "Task D $i" })
+            st.loads.push(LoadResult { id: "ld-$i", plan: LoadPlan { project_id: p_del.clone(), case_id: "cd-$i" }, passed: 1, failed: 0, elapsed_ms: 10, mean_us: 100, p95_us: 100, max_us: 100, first_error: "" })
+            st.inventory.push(InventoryEntry { project_id: p_del.clone(), snapshot: InventorySnapshot { page: InventoryPage { page_id: "pg-$i", url: "http://127.0.0.1/", title: "P" }, controls: [] } })
+            st.folders.push(FolderItem { id: "fd-$i", project_id: p_del.clone(), name: "Folder D $i" })
+        }
+        for i in 0..n_keep {
+            st.cases.push(CaseItem { id: "ck-$i", project_id: p_keep.clone(), title: "Case K $i" })
+            st.runs.push(RunItem { id: "rk-$i", project_id: p_keep.clone(), case_id: "ck-$i", status: "failed", reason: "err" })
+            st.recordings.push(RecordingSession { id: "reck-$i", project_id: p_keep.clone(), case_id: "ck-$i", title: "Rec", status: "finalized", steps: [], generated_script: "" })
+            st.tasks.push(TaskItem { id: "tk-$i", project_id: p_keep.clone(), title: "Task K $i" })
+            st.loads.push(LoadResult { id: "lk-$i", plan: LoadPlan { project_id: p_keep.clone(), case_id: "ck-$i" }, passed: 2, failed: 0, elapsed_ms: 20, mean_us: 200, p95_us: 200, max_us: 200, first_error: "" })
+            st.inventory.push(InventoryEntry { project_id: p_keep.clone(), snapshot: InventorySnapshot { page: InventoryPage { page_id: "pk-$i", url: "http://127.0.0.1/", title: "P" }, controls: [] } })
+            st.folders.push(FolderItem { id: "fk-$i", project_id: p_keep.clone(), name: "Folder K $i" })
+        }
+        let ok1 = delete_project(mut st, p_del)
+        let ok2 = delete_project(mut st, p_del)
+        ok1 && !ok2
+            && st.projects.len() == 1 && st.projects[0].id == p_keep
+            && st.cases.len() == n_keep && st.cases.all { c => c.project_id == p_keep }
+            && st.runs.len() == n_keep && st.runs.all { r => r.project_id == p_keep }
+            && st.recordings.len() == n_keep && st.recordings.all { r => r.project_id == p_keep }
+            && st.tasks.len() == n_keep && st.tasks.all { task => task.project_id == p_keep }
+            && st.loads.len() == n_keep && st.loads.all { l => l.plan.project_id == p_keep }
+            && st.inventory.len() == n_keep && st.inventory.all { inv => inv.project_id == p_keep }
+            && st.folders.len() == n_keep && st.folders.all { f => f.project_id == p_keep }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3. upsert_project and upsert_case validation guards
+// ----------------------------------------------------------------------------
+
+test "mod_store: upsert_project and upsert_case reject invalid inputs without mutation" {
+    verify.property(verify.TrialOptions { name: "mod_store_upsert_guards", seed: 3102u64, trials: 120u64 }) { mut t =>
+        let st = empty_state()
+        let bad_id = ["", ".", "..", "a/b", "bad id"][t.pick(5)]
+        let bad_url = ["file:///etc/passwd", "ftp://example.com", "javascript:alert(1)"][t.pick(3)]
+        let r_id = upsert_project(mut st, ProjectItem { id: bad_id.clone(), name: "Valid", base_url: "http://127.0.0.1/" })
+        let r_name = upsert_project(mut st, ProjectItem { id: "p-ok", name: "   ", base_url: "http://127.0.0.1/" })
+        let r_url = upsert_project(mut st, ProjectItem { id: "p-ok", name: "Valid", base_url: bad_url.clone() })
+        let (rc_id, err_id) = upsert_case(mut st, CaseItem { id: bad_id.clone(), project_id: "p-ok", title: "Title" })
+        let (rc_title, err_title) = upsert_case(mut st, CaseItem { id: "c-ok", project_id: "p-ok", title: "  " })
+        let (rc_weak, err_weak) = upsert_case(mut st, CaseItem {
+            id: "c-api", project_id: "p-ok", title: "Weak API", kind: "api",
+            api: .Some(ApiSpec { method: "GET", url: "http://127.0.0.1/health", expect_status: 200 })
+        })
+        let no_mutation = st.projects.len() == 0 && st.cases.len() == 0
+        let ok_proj = upsert_project(mut st, ProjectItem { id: "p-ok", name: "Valid", base_url: "" })
+        let (ok_case, err_ok) = upsert_case(mut st, CaseItem {
+            id: "c-api", project_id: "p-ok", title: "Strong API", kind: "api",
+            api: .Some(ApiSpec { method: "GET", path: "/health", expect_status: 200, expect_contains: ["ok"] })
+        })
+        !r_id && !r_name && !r_url
+            && !rc_id && err_id == "invalid_case_fields"
+            && !rc_title && err_title == "invalid_case_fields"
+            && !rc_weak && err_weak == "api_oracle_status_only"
+            && no_mutation
+            && ok_proj && ok_case && err_ok == ""
+            && st.projects.len() == 1 && st.cases.len() == 1
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 4. run_counts exact partition and runs.len() invariant
+// ----------------------------------------------------------------------------
+
+test "mod_store: run_counts partitions runs.len accurately across all statuses" {
+    verify.property(verify.TrialOptions { name: "mod_store_run_counts", seed: 3103u64, trials: 150u64 }) { mut t =>
+        let st = empty_state()
+        let count = t.pick(20)
+        let exp_p: u64 = 0
+        let exp_f: u64 = 0
+        let exp_o: u64 = 0
+        let statuses = ["passed", "failed", "running", "cancelled", "error", "skipped"]
+        for i in 0..count {
+            let status = statuses[t.pick(6)]
+            if status == "passed" { exp_p += 1 }
+            else if status == "failed" { exp_f += 1 }
+            else { exp_o += 1 }
+            st.runs.push(RunItem { id: "r-$i", project_id: "p1", case_id: "c1", status: status.clone(), reason: "" })
+        }
+        let (p, f, other) = run_counts(st)
+        p == exp_p && f == exp_f && other == exp_o && (p + f + other == st.runs.len())
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 5. allows_env_account and activate_project_context consistency
+// ----------------------------------------------------------------------------
+
+test "mod_store: allows_env_account and activate_project_context invariants" {
+    verify.property(verify.TrialOptions { name: "mod_store_env_account_ctx", seed: 3104u64, trials: 180u64 }) { mut t =>
+        let accs: Vec<AccountItem> = [AccountItem { id: "a1" }, AccountItem { id: "a2" }]
+        let empty_accs: Vec<AccountItem> = []
+        let env_open = EnvItem { id: "e-open", name: "Open", base_url: "http://open.test", login_required: false }
+        let env_scoped = EnvItem { id: "e-scoped", name: "Scoped", base_url: "http://scoped.test", login_required: true, account_ids: ["a1"], default_account_id: "a1" }
+        let env_all = EnvItem { id: "e-all", name: "All", base_url: "http://all.test", login_required: true, default_account_id: "a2" }
+
+        let pick_id = ["", "a1", "a2", "a3"][t.pick(4)]
+        let open_ok = !allows_env_account(env_open, accs, pick_id)
+        let scoped_want = (pick_id == "a1")
+        let scoped_ok = allows_env_account(env_scoped, accs, pick_id) == scoped_want
+            && allows_env_account(env_scoped, empty_accs, pick_id) == scoped_want
+        let all_want = (pick_id == "a1" || pick_id == "a2")
+        let all_ok = allows_env_account(env_all, accs, pick_id) == all_want
+            && !allows_env_account(env_all, empty_accs, pick_id)
+
+        // Empty environments allow only blank env_id and blank account_id
+        let bare = ProjectItem { id: "bare", name: "Bare", base_url: "http://bare.test" }
+        let bare_ok = activate_project_context(mut bare, "", "")
+            && bare.active_environment_id == "" && bare.active_account_id == ""
+            && !activate_project_context(mut bare, "missing", "")
+            && !activate_project_context(mut bare, "", "a1")
+
+        // Full project context transitions and fallback rules
+        let proj = ProjectItem {
+            id: "ctxp", name: "CtxP", base_url: "http://base.test",
+            accounts: accs,
+            environments: [env_open, env_scoped, env_all],
+            active_environment_id: "e-all",
+            active_account_id: "a1"
+        }
+        let target_env = ["e-open", "e-scoped", "e-all", "missing"][t.pick(4)]
+        let before_env = proj.active_environment_id.clone()
+        let before_acc = proj.active_account_id.clone()
+        let switched = activate_project_context(mut proj, target_env, pick_id)
+        let ctx_ok = if target_env == "missing" {
+            !switched && proj.active_environment_id == before_env && proj.active_account_id == before_acc
+        } else if target_env == "e-open" {
+            if pick_id != "" { !switched && proj.active_environment_id == before_env && proj.active_account_id == before_acc }
+            else { switched && proj.active_environment_id == "e-open" && proj.active_account_id == "" }
+        } else if target_env == "e-scoped" {
+            if pick_id == "" { switched && proj.active_environment_id == "e-scoped" && proj.active_account_id == "a1" }
+            else if pick_id == "a1" { switched && proj.active_environment_id == "e-scoped" && proj.active_account_id == "a1" }
+            else { !switched && proj.active_environment_id == before_env && proj.active_account_id == before_acc }
+        } else {
+            // target_env == "e-all" (same as before_env): retains active_account_id "a1" when pick_id == ""
+            if pick_id == "" { switched && proj.active_environment_id == "e-all" && proj.active_account_id == "a1" }
+            else if pick_id == "a1" || pick_id == "a2" { switched && proj.active_environment_id == "e-all" && proj.active_account_id == pick_id }
+            else { !switched && proj.active_environment_id == before_env && proj.active_account_id == before_acc }
+        }
+
+        open_ok && scoped_ok && all_ok && bare_ok && ctx_ok
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 6. decode_snapshot round-trip and required-key rejection
+// ----------------------------------------------------------------------------
+
+test "mod_store: decode_snapshot round-trips valid state and rejects incomplete json" {
+    verify.property(verify.TrialOptions { name: "mod_store_decode_snapshot", seed: 3105u64, trials: 100u64 }) { mut t =>
+        let rev = t.pick(500)
+        let theme = ["system", "light", "dark"][t.pick(3)]
+        let st = empty_state()
+        st.revision = rev
+        st.settings.theme = theme.clone()
+        st.settings.default_timeout_ms = 5000 + t.pick(25000)
+        let _ = upsert_project(mut st, ProjectItem { id: "snap-p", name: "Snap P", base_url: "http://127.0.0.1:8787" })
+        let _ = upsert_case(mut st, CaseItem { id: "snap-c", project_id: "snap-p", title: "Snap C", kind: "ui" })
+        st.runs.push(RunItem { id: "snap-r", project_id: "snap-p", case_id: "snap-c", status: "passed", reason: "ok" })
+        st.folders.push(FolderItem { id: "snap-f", project_id: "snap-p", name: "Folder" })
+
+        let raw = std.json.encode(st)
+        let .Some(decoded) = decode_snapshot(raw) else { return false }
+        let raw2 = std.json.encode(decoded)
+        let roundtrip_ok = decode_snapshot(raw2) is .Some(_)
+            && decoded.revision == rev
+            && decoded.settings.theme == theme
+            && decoded.settings.default_timeout_ms == st.settings.default_timeout_ms
+            && decoded.projects.len() == 1 && decoded.projects[0].id == "snap-p"
+            && decoded.cases.len() == 1 && decoded.cases[0].id == "snap-c"
+            && decoded.runs.len() == 1 && decoded.runs[0].status == "passed"
+            && decoded.folders.len() == 1 && decoded.folders[0].id == "snap-f"
+
+        let malformed = ["", "{", "[]", "not json"][t.pick(4)]
+        let missing_key = [
+            "{\"projects\":[],\"cases\":[],\"runs\":[],\"knowledge\":[],\"tasks\":[],\"settings\":{},\"recordings\":[],\"inventory\":[],\"folders\":[],\"secrets\":[]}",
+            "{\"revision\":0,\"cases\":[],\"runs\":[],\"knowledge\":[],\"tasks\":[],\"settings\":{},\"recordings\":[],\"inventory\":[],\"folders\":[],\"secrets\":[]}",
+            "{\"revision\":0,\"projects\":[],\"runs\":[],\"knowledge\":[],\"tasks\":[],\"settings\":{},\"recordings\":[],\"inventory\":[],\"folders\":[],\"secrets\":[]}",
+            "{\"revision\":0,\"projects\":[],\"cases\":[],\"runs\":[],\"knowledge\":[],\"tasks\":[],\"recordings\":[],\"inventory\":[],\"folders\":[],\"secrets\":[]}"
+        ][t.pick(4)]
+        roundtrip_ok && (decode_snapshot(malformed) is .None) && (decode_snapshot(missing_key) is .None)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 7. read_preflight_context aggregation consistency FSM exhaustive model check
+// ----------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct PreflightAggState {
+    priv has_p1: bool,
+    priv has_p2: bool,
+    priv has_c1: bool,
+    priv has_c2: bool,
+    priv has_r1: bool,
+    priv has_r2: bool,
+    priv has_k1: bool,
+    priv has_k2: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum PreflightAggAct {
+    UpsertP1,
+    UpsertP2,
+    DeleteP1,
+    DeleteP2,
+    UpsertC1,
+    UpsertC2,
+    DeleteC1,
+    DeleteC2,
+    StartR1,
+    StartR2,
+    UpsertK1,
+    UpsertK2,
+    DeleteK1,
+    DeleteK2,
+}
+
+@derive(Copy)
+priv struct PreflightAggModel {}
+
+impl verify.Named<PreflightAggAct> for PreflightAggModel {
+    fn action_name(_m: Self, a: PreflightAggAct) -> str {
+        match (a) {
+            PreflightAggAct.UpsertP1 => "upsert_p1",
+            PreflightAggAct.UpsertP2 => "upsert_p2",
+            PreflightAggAct.DeleteP1 => "delete_p1",
+            PreflightAggAct.DeleteP2 => "delete_p2",
+            PreflightAggAct.UpsertC1 => "upsert_c1",
+            PreflightAggAct.UpsertC2 => "upsert_c2",
+            PreflightAggAct.DeleteC1 => "delete_c1",
+            PreflightAggAct.DeleteC2 => "delete_c2",
+            PreflightAggAct.StartR1 => "start_r1",
+            PreflightAggAct.StartR2 => "start_r2",
+            PreflightAggAct.UpsertK1 => "upsert_k1",
+            PreflightAggAct.UpsertK2 => "upsert_k2",
+            PreflightAggAct.DeleteK1 => "delete_k1",
+            PreflightAggAct.DeleteK2 => "delete_k2",
+        }
+    }
+}
+
+priv fn store_build_preflight_state(s: PreflightAggState) -> PersistedState {
+    let st = empty_state()
+    if s.has_p1 {
+        let _ = upsert_project(mut st, ProjectItem { id: "pf1", name: "PF1", base_url: "http://127.0.0.1:8101" })
+    }
+    if s.has_p2 {
+        let _ = upsert_project(mut st, ProjectItem { id: "pf2", name: "PF2", base_url: "http://127.0.0.1:8102" })
+    }
+    if s.has_c1 {
+        let _ = upsert_case(mut st, CaseItem { id: "pc1", project_id: "pf1", title: "PC1", kind: "ui" })
+    }
+    if s.has_c2 {
+        let _ = upsert_case(mut st, CaseItem { id: "pc2", project_id: "pf2", title: "PC2", kind: "ui" })
+    }
+    if s.has_r1 {
+        let _ = start_run_record(mut st, RunItem { id: "pr1", project_id: "pf1", case_id: "pc1", status: "running", reason: "" })
+    }
+    if s.has_r2 {
+        let _ = start_run_record(mut st, RunItem { id: "pr2", project_id: "pf2", case_id: "pc2", status: "running", reason: "" })
+    }
+    if s.has_k1 {
+        let _ = kb_upsert(mut st, KnowledgeItem { id: "pk1", project_id: "pf1", category: "failure", title: "K1", content: "c1" })
+    }
+    if s.has_k2 {
+        let _ = kb_upsert(mut st, KnowledgeItem { id: "pk2", project_id: "pf2", category: "failure", title: "K2", content: "c2" })
+    }
+    st
+}
+
+impl verify.Model<PreflightAggState, PreflightAggAct> for PreflightAggModel {
+    fn init(_m: Self, mut out: Vec<PreflightAggState>) {
+        out.push(PreflightAggState {
+            has_p1: false, has_p2: false,
+            has_c1: false, has_c2: false,
+            has_r1: false, has_r2: false,
+            has_k1: false, has_k2: false,
+        })
+    }
+    fn actions(_m: Self, s: PreflightAggState, mut out: Vec<PreflightAggAct>) {
+        if !s.has_p1 { out.push(PreflightAggAct.UpsertP1) }
+        if !s.has_p2 { out.push(PreflightAggAct.UpsertP2) }
+        if s.has_p1 { out.push(PreflightAggAct.DeleteP1) }
+        if s.has_p2 { out.push(PreflightAggAct.DeleteP2) }
+        if s.has_p1 && !s.has_c1 { out.push(PreflightAggAct.UpsertC1) }
+        if s.has_p2 && !s.has_c2 { out.push(PreflightAggAct.UpsertC2) }
+        if s.has_c1 && !s.has_r1 { out.push(PreflightAggAct.DeleteC1) }
+        if s.has_c2 && !s.has_r2 { out.push(PreflightAggAct.DeleteC2) }
+        if s.has_c1 && !s.has_r1 { out.push(PreflightAggAct.StartR1) }
+        if s.has_c2 && !s.has_r2 { out.push(PreflightAggAct.StartR2) }
+        if !s.has_k1 { out.push(PreflightAggAct.UpsertK1) }
+        if !s.has_k2 { out.push(PreflightAggAct.UpsertK2) }
+        if s.has_k1 { out.push(PreflightAggAct.DeleteK1) }
+        if s.has_k2 { out.push(PreflightAggAct.DeleteK2) }
+    }
+    fn step(_m: Self, s: PreflightAggState, a: PreflightAggAct) -> Option<PreflightAggState> {
+        let st = store_build_preflight_state(s)
+        let ok = match (a) {
+            PreflightAggAct.UpsertP1 => upsert_project(mut st, ProjectItem { id: "pf1", name: "PF1", base_url: "http://127.0.0.1:8101" }),
+            PreflightAggAct.UpsertP2 => upsert_project(mut st, ProjectItem { id: "pf2", name: "PF2", base_url: "http://127.0.0.1:8102" }),
+            PreflightAggAct.DeleteP1 => delete_project(mut st, "pf1"),
+            PreflightAggAct.DeleteP2 => delete_project(mut st, "pf2"),
+            PreflightAggAct.UpsertC1 => {
+                let (r, _) = upsert_case(mut st, CaseItem { id: "pc1", project_id: "pf1", title: "PC1", kind: "ui" })
+                r
+            },
+            PreflightAggAct.UpsertC2 => {
+                let (r, _) = upsert_case(mut st, CaseItem { id: "pc2", project_id: "pf2", title: "PC2", kind: "ui" })
+                r
+            },
+            PreflightAggAct.DeleteC1 => delete_case(mut st, "pf1", "pc1"),
+            PreflightAggAct.DeleteC2 => delete_case(mut st, "pf2", "pc2"),
+            PreflightAggAct.StartR1 => {
+                let (r, _) = start_run_record(mut st, RunItem { id: "pr1", project_id: "pf1", case_id: "pc1", status: "running", reason: "" })
+                r
+            },
+            PreflightAggAct.StartR2 => {
+                let (r, _) = start_run_record(mut st, RunItem { id: "pr2", project_id: "pf2", case_id: "pc2", status: "running", reason: "" })
+                r
+            },
+            PreflightAggAct.UpsertK1 => {
+                let _ = kb_upsert(mut st, KnowledgeItem { id: "pk1", project_id: "pf1", category: "failure", title: "K1", content: "c1" })
+                true
+            },
+            PreflightAggAct.UpsertK2 => {
+                let _ = kb_upsert(mut st, KnowledgeItem { id: "pk2", project_id: "pf2", category: "failure", title: "K2", content: "c2" })
+                true
+            },
+            PreflightAggAct.DeleteK1 => kb_delete(mut st, "pk1"),
+            PreflightAggAct.DeleteK2 => kb_delete(mut st, "pk2"),
+        }
+        if !ok { return Option.None }
+        Option.Some { value: PreflightAggState {
+            has_p1: has_project_id(st.projects, "pf1"),
+            has_p2: has_project_id(st.projects, "pf2"),
+            has_c1: find_case_index(st.cases, "pf1", "pc1") is .Some(_),
+            has_c2: find_case_index(st.cases, "pf2", "pc2") is .Some(_),
+            has_r1: st.runs.any({ r => r.id == "pr1" && r.project_id == "pf1" }),
+            has_r2: st.runs.any({ r => r.id == "pr2" && r.project_id == "pf2" }),
+            has_k1: st.knowledge.any({ k => k.id == "pk1" && k.project_id == "pf1" }),
+            has_k2: st.knowledge.any({ k => k.id == "pk2" && k.project_id == "pf2" }),
+        }}
+    }
+    fn check(_m: Self, s: PreflightAggState, mut broken: Vec<verify.FailureId>) {
+        let st = store_build_preflight_state(s)
+        let want_p: u64 = (if s.has_p1 { 1 } else { 0 }) + (if s.has_p2 { 1 } else { 0 })
+        let want_c: u64 = (if s.has_c1 { 1 } else { 0 }) + (if s.has_c2 { 1 } else { 0 })
+        let want_k: u64 = (if s.has_k1 { 1 } else { 0 }) + (if s.has_k2 { 1 } else { 0 })
+
+        // 1. Overview aggregation conservation: PreflightTotals must strictly match backing collections
+        let .Some(ov_raw) = read_preflight_context(st, "") else {
+            broken.push(verify.FailureId.invariant("mod_store_preflight_agg", verify.FailureKind.Custom("overview_missing")))
+            return
+        }
+        let opt_ov: Option<PreflightOverview> = try { Option.Some(std.json.decode<PreflightOverview>(ov_raw)?) } catch { std.json.Bad { .. } => Option.None }
+        let .Some(ov) = opt_ov else {
+            broken.push(verify.FailureId.invariant("mod_store_preflight_agg", verify.FailureKind.Custom("overview_decode_failed")))
+            return
+        }
+        if ov.totals.projects != want_p
+            || ov.totals.cases != want_c
+            || ov.totals.kb != want_k
+            || ov.projects.len() != ov.totals.projects
+            || ov.cases.len() != ov.totals.cases
+            || ov.kb.len() != ov.totals.kb {
+            broken.push(verify.FailureId.invariant("mod_store_preflight_agg", verify.FailureKind.Custom("overview_totals_mismatch")))
+        }
+        if ov.projects.any({ p => p.id == "pf1" }) != s.has_p1
+            || ov.projects.any({ p => p.id == "pf2" }) != s.has_p2
+            || ov.cases.any({ c => c.id == "pc1" && c.project_id == "pf1" }) != s.has_c1
+            || ov.cases.any({ c => c.id == "pc2" && c.project_id == "pf2" }) != s.has_c2
+            || ov.kb.any({ k => k.id == "pk1" && k.project_id == "pf1" }) != s.has_k1
+            || ov.kb.any({ k => k.id == "pk2" && k.project_id == "pf2" }) != s.has_k2 {
+            broken.push(verify.FailureId.invariant("mod_store_preflight_agg", verify.FailureKind.Custom("overview_item_mismatch")))
+        }
+
+        // 2. Per-project preflight isolation: no cross-project case or kb leakage
+        if s.has_p1 {
+            let .Some(p1_raw) = read_preflight_context(st, "pf1") else {
+                broken.push(verify.FailureId.invariant("mod_store_preflight_agg", verify.FailureKind.Custom("p1_ctx_missing")))
+                return
+            }
+            let .Some(p1_ctx) = (try { std.json.decode<PreflightProjectContext>(p1_raw)? } catch { std.json.Bad { .. } => Option.None }) else {
+                broken.push(verify.FailureId.invariant("mod_store_preflight_agg", verify.FailureKind.Custom("p1_ctx_decode_failed")))
+                return
+            }
+            let want_c1: u64 = if s.has_c1 { 1 } else { 0 }
+            let want_k1: u64 = if s.has_k1 { 1 } else { 0 }
+            if p1_ctx.project_id != "pf1"
+                || p1_ctx.projects.len() != want_p
+                || p1_ctx.cases.len() != want_c1
+                || p1_ctx.kb.len() != want_k1
+                || p1_ctx.cases.any({ c => c.project_id != "pf1" })
+                || p1_ctx.kb.any({ k => k.project_id != "pf1" }) {
+                broken.push(verify.FailureId.invariant("mod_store_preflight_agg", verify.FailureKind.Custom("p1_cross_project_leak")))
+            }
+        } else if read_preflight_context(st, "pf1") is .Some(_) {
+            broken.push(verify.FailureId.invariant("mod_store_preflight_agg", verify.FailureKind.Custom("absent_p1_returned_ctx")))
+        }
+
+        if s.has_p2 {
+            let .Some(p2_raw) = read_preflight_context(st, "pf2") else {
+                broken.push(verify.FailureId.invariant("mod_store_preflight_agg", verify.FailureKind.Custom("p2_ctx_missing")))
+                return
+            }
+            let .Some(p2_ctx) = (try { std.json.decode<PreflightProjectContext>(p2_raw)? } catch { std.json.Bad { .. } => Option.None }) else {
+                broken.push(verify.FailureId.invariant("mod_store_preflight_agg", verify.FailureKind.Custom("p2_ctx_decode_failed")))
+                return
+            }
+            let want_c2: u64 = if s.has_c2 { 1 } else { 0 }
+            let want_k2: u64 = if s.has_k2 { 1 } else { 0 }
+            if p2_ctx.project_id != "pf2"
+                || p2_ctx.projects.len() != want_p
+                || p2_ctx.cases.len() != want_c2
+                || p2_ctx.kb.len() != want_k2
+                || p2_ctx.cases.any({ c => c.project_id != "pf2" })
+                || p2_ctx.kb.any({ k => k.project_id != "pf2" }) {
+                broken.push(verify.FailureId.invariant("mod_store_preflight_agg", verify.FailureKind.Custom("p2_cross_project_leak")))
+            }
+        } else if read_preflight_context(st, "pf2") is .Some(_) {
+            broken.push(verify.FailureId.invariant("mod_store_preflight_agg", verify.FailureKind.Custom("absent_p2_returned_ctx")))
+        }
+
+        // 3. Unknown project lookup always returns None
+        if read_preflight_context(st, "missing-proj") is .Some(_) {
+            broken.push(verify.FailureId.invariant("mod_store_preflight_agg", verify.FailureKind.Custom("missing_proj_returned_ctx")))
+        }
+    }
+}
+
+test "mod_store: read_preflight_context aggregation and isolation FSM exhaustive proof" {
+    let sp = verify.spec<PreflightAggModel, PreflightAggState, PreflightAggAct>(PreflightAggModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "mod_store_preflight_agg_fsm", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 64u64
+}
+
+// ----------------------------------------------------------------------------
+// 8. AccountItem / EnvItem CRUD idempotency, deletion & isolation FSM proof
+// ----------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct EnvCtxState {
+    priv has_a1: bool,
+    priv has_a2: bool,
+    priv has_e1: bool,
+    priv has_e2: bool,
+    priv active_env: u8,
+    priv active_acc: u8,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum EnvCtxAct {
+    AddA1,
+    RemoveA1,
+    AddA2,
+    RemoveA2,
+    AddE1,
+    RemoveE1,
+    AddE2,
+    RemoveE2,
+    ActivateE1,
+    ActivateE2None,
+    ActivateE2A1,
+    ActivateE2A2,
+}
+
+@derive(Copy)
+priv struct EnvCtxModel {}
+
+impl verify.Named<EnvCtxAct> for EnvCtxModel {
+    fn action_name(_m: Self, a: EnvCtxAct) -> str {
+        match (a) {
+            EnvCtxAct.AddA1 => "add_a1",
+            EnvCtxAct.RemoveA1 => "remove_a1",
+            EnvCtxAct.AddA2 => "add_a2",
+            EnvCtxAct.RemoveA2 => "remove_a2",
+            EnvCtxAct.AddE1 => "add_e1",
+            EnvCtxAct.RemoveE1 => "remove_e1",
+            EnvCtxAct.AddE2 => "add_e2",
+            EnvCtxAct.RemoveE2 => "remove_e2",
+            EnvCtxAct.ActivateE1 => "activate_e1",
+            EnvCtxAct.ActivateE2None => "activate_e2_none",
+            EnvCtxAct.ActivateE2A1 => "activate_e2_a1",
+            EnvCtxAct.ActivateE2A2 => "activate_e2_a2",
+        }
+    }
+}
+
+priv fn store_env_code_to_id(code: u8) -> str {
+    if code == 1 { "e1" } else if code == 2 { "e2" } else { "" }
+}
+
+priv fn store_acc_code_to_id(code: u8) -> str {
+    if code == 1 { "a1" } else if code == 2 { "a2" } else { "" }
+}
+
+priv fn store_env_id_to_code(id: str) -> u8 {
+    if id == "e1" { 1 } else if id == "e2" { 2 } else { 0 }
+}
+
+priv fn store_acc_id_to_code(id: str) -> u8 {
+    if id == "a1" { 1 } else if id == "a2" { 2 } else { 0 }
+}
+
+priv fn store_build_env_ctx_project(s: EnvCtxState) -> ProjectItem {
+    let accs: Vec<AccountItem> = []
+    if s.has_a1 { accs.push(AccountItem { id: "a1", label: "A1", username: "u1" }) }
+    if s.has_a2 { accs.push(AccountItem { id: "a2", label: "A2", username: "u2" }) }
+    let envs: Vec<EnvItem> = []
+    if s.has_e1 {
+        envs.push(EnvItem { id: "e1", name: "Open", base_url: "http://open.local", login_required: false })
+    }
+    if s.has_e2 {
+        envs.push(EnvItem { id: "e2", name: "Auth", base_url: "http://auth.local", login_required: true, default_account_id: "a1" })
+    }
+    ProjectItem {
+        id: "ctx-p",
+        name: "CtxProject",
+        base_url: "http://base.local",
+        environments: envs,
+        active_environment_id: store_env_code_to_id(s.active_env),
+        active_account_id: store_acc_code_to_id(s.active_acc),
+        accounts: accs,
+    }
+}
+
+priv fn store_build_env_ctx_state(s: EnvCtxState) -> PersistedState {
+    let st = empty_state()
+    let _ = upsert_project(mut st, store_build_env_ctx_project(s))
+    let _ = upsert_project(mut st, ProjectItem {
+        id: "other-p",
+        name: "OtherProject",
+        base_url: "http://other.local",
+        accounts: [AccountItem { id: "oa1", label: "OA1", username: "ou1" }],
+        environments: [EnvItem { id: "oe1", name: "OE1", base_url: "http://oe1.local", login_required: true, default_account_id: "oa1" }],
+        active_environment_id: "oe1",
+        active_account_id: "oa1",
+    })
+    st
+}
+
+impl verify.Model<EnvCtxState, EnvCtxAct> for EnvCtxModel {
+    fn init(_m: Self, mut out: Vec<EnvCtxState>) {
+        out.push(EnvCtxState {
+            has_a1: false, has_a2: false,
+            has_e1: false, has_e2: false,
+            active_env: 0, active_acc: 0,
+        })
+    }
+    fn actions(_m: Self, s: EnvCtxState, mut out: Vec<EnvCtxAct>) {
+        if !s.has_a1 { out.push(EnvCtxAct.AddA1) }
+        if s.has_a1 { out.push(EnvCtxAct.RemoveA1) }
+        if !s.has_a2 { out.push(EnvCtxAct.AddA2) }
+        if s.has_a2 { out.push(EnvCtxAct.RemoveA2) }
+        if !s.has_e1 { out.push(EnvCtxAct.AddE1) }
+        if s.has_e1 { out.push(EnvCtxAct.RemoveE1) }
+        if !s.has_e2 { out.push(EnvCtxAct.AddE2) }
+        if s.has_e2 { out.push(EnvCtxAct.RemoveE2) }
+        if s.has_e1 && (s.active_env != 1 || s.active_acc != 0) { out.push(EnvCtxAct.ActivateE1) }
+        if s.has_e2 && s.active_env != 2 { out.push(EnvCtxAct.ActivateE2None) }
+        if s.has_e2 && s.has_a1 && (s.active_env != 2 || s.active_acc != 1) { out.push(EnvCtxAct.ActivateE2A1) }
+        if s.has_e2 && s.has_a2 && (s.active_env != 2 || s.active_acc != 2) { out.push(EnvCtxAct.ActivateE2A2) }
+    }
+    fn step(_m: Self, s: EnvCtxState, a: EnvCtxAct) -> Option<EnvCtxState> {
+        let next = s
+        match (a) {
+            EnvCtxAct.AddA1 => { next.has_a1 = true },
+            EnvCtxAct.RemoveA1 => {
+                next.has_a1 = false
+                if next.active_acc == 1 { next.active_acc = 0 }
+            },
+            EnvCtxAct.AddA2 => { next.has_a2 = true },
+            EnvCtxAct.RemoveA2 => {
+                next.has_a2 = false
+                if next.active_acc == 2 { next.active_acc = 0 }
+            },
+            EnvCtxAct.AddE1 => { next.has_e1 = true },
+            EnvCtxAct.RemoveE1 => {
+                next.has_e1 = false
+                if next.active_env == 1 { next.active_env = 0; next.active_acc = 0 }
+            },
+            EnvCtxAct.AddE2 => { next.has_e2 = true },
+            EnvCtxAct.RemoveE2 => {
+                next.has_e2 = false
+                if next.active_env == 2 { next.active_env = 0; next.active_acc = 0 }
+            },
+            EnvCtxAct.ActivateE1 => {
+                let p = store_build_env_ctx_project(s)
+                if !activate_project_context(mut p, "e1", "") { return Option.None }
+                next.active_env = store_env_id_to_code(p.active_environment_id)
+                next.active_acc = store_acc_id_to_code(p.active_account_id)
+            },
+            EnvCtxAct.ActivateE2None => {
+                let p = store_build_env_ctx_project(s)
+                if !activate_project_context(mut p, "e2", "") { return Option.None }
+                next.active_env = store_env_id_to_code(p.active_environment_id)
+                next.active_acc = store_acc_id_to_code(p.active_account_id)
+            },
+            EnvCtxAct.ActivateE2A1 => {
+                let p = store_build_env_ctx_project(s)
+                if !activate_project_context(mut p, "e2", "a1") { return Option.None }
+                next.active_env = store_env_id_to_code(p.active_environment_id)
+                next.active_acc = store_acc_id_to_code(p.active_account_id)
+            },
+            EnvCtxAct.ActivateE2A2 => {
+                let p = store_build_env_ctx_project(s)
+                if !activate_project_context(mut p, "e2", "a2") { return Option.None }
+                next.active_env = store_env_id_to_code(p.active_environment_id)
+                next.active_acc = store_acc_id_to_code(p.active_account_id)
+            },
+        }
+        Option.Some { value: next }
+    }
+    fn check(_m: Self, s: EnvCtxState, mut broken: Vec<verify.FailureId>) {
+        let st = store_build_env_ctx_state(s)
+        let want_a: u64 = (if s.has_a1 { 1 } else { 0 }) + (if s.has_a2 { 1 } else { 0 })
+        let want_e: u64 = (if s.has_e1 { 1 } else { 0 }) + (if s.has_e2 { 1 } else { 0 })
+        let .Some(idx) = find_project_index(st.projects, "ctx-p") else {
+            broken.push(verify.FailureId.invariant("mod_store_env_ctx", verify.FailureKind.Custom("project_missing")))
+            return
+        }
+        let proj = st.projects[idx]
+        if proj.accounts.len() != want_a || proj.environments.len() != want_e {
+            broken.push(verify.FailureId.invariant("mod_store_env_ctx", verify.FailureKind.Custom("collection_count_mismatch")))
+        }
+
+        // 1. Upsert idempotency must preserve counts and sibling project
+        let st_u = store_build_env_ctx_state(s)
+        let ok_u = upsert_project(mut st_u, store_build_env_ctx_project(s))
+        if !ok_u
+            || st_u.projects.len() != 2
+            || st_u.projects[0].accounts.len() != want_a
+            || st_u.projects[0].environments.len() != want_e {
+            broken.push(verify.FailureId.invariant("mod_store_env_ctx", verify.FailureKind.Custom("upsert_not_idempotent")))
+        }
+
+        // 2. allows_env_account strict membership & login_required isolation
+        let env_open = EnvItem { id: "e1", name: "Open", base_url: "http://open.local", login_required: false }
+        let env_auth = EnvItem { id: "e2", name: "Auth", base_url: "http://auth.local", login_required: true, default_account_id: "a1" }
+        if allows_env_account(env_open, proj.accounts, "")
+            || allows_env_account(env_open, proj.accounts, "a1")
+            || allows_env_account(env_open, proj.accounts, "a2")
+            || allows_env_account(env_open, proj.accounts, "a3") {
+            broken.push(verify.FailureId.invariant("mod_store_env_ctx", verify.FailureKind.Custom("open_env_allowed_account")))
+        }
+        if allows_env_account(env_auth, proj.accounts, "")
+            || allows_env_account(env_auth, proj.accounts, "a3")
+            || allows_env_account(env_auth, proj.accounts, "a1") != s.has_a1
+            || allows_env_account(env_auth, proj.accounts, "a2") != s.has_a2 {
+            broken.push(verify.FailureId.invariant("mod_store_env_ctx", verify.FailureKind.Custom("auth_env_account_mismatch")))
+        }
+
+        // 3. Activation idempotency and invalid-target non-mutation
+        let before_env = proj.active_environment_id.clone()
+        let before_acc = proj.active_account_id.clone()
+        let p_bad = proj.clone()
+        if activate_project_context(mut p_bad, "missing", "")
+            || p_bad.active_environment_id != before_env
+            || p_bad.active_account_id != before_acc {
+            broken.push(verify.FailureId.invariant("mod_store_env_ctx", verify.FailureKind.Custom("missing_env_mutated_state")))
+        }
+        if s.active_env == 1 {
+            let p_idem = proj.clone()
+            if !activate_project_context(mut p_idem, "e1", "")
+                || p_idem.active_environment_id != "e1"
+                || p_idem.active_account_id != ""
+                || activate_project_context(mut p_idem, "e1", "a1")
+                || p_idem.active_environment_id != "e1"
+                || p_idem.active_account_id != "" {
+                broken.push(verify.FailureId.invariant("mod_store_env_ctx", verify.FailureKind.Custom("e1_activation_invariant")))
+            }
+        }
+        if s.active_env == 2 && s.active_acc > 0 {
+            let acc_id = store_acc_code_to_id(s.active_acc)
+            let p_idem2 = proj.clone()
+            if !activate_project_context(mut p_idem2, "e2", acc_id)
+                || p_idem2.active_environment_id != "e2"
+                || p_idem2.active_account_id != acc_id
+                || activate_project_context(mut p_idem2, "e2", "a3")
+                || p_idem2.active_environment_id != "e2"
+                || p_idem2.active_account_id != acc_id {
+                broken.push(verify.FailureId.invariant("mod_store_env_ctx", verify.FailureKind.Custom("e2_activation_invariant")))
+            }
+        }
+
+        // 4. read_project_context reflects active env base_url or project fallback
+        let want_url = if s.active_env == 1 { "http://open.local" }
+            else if s.active_env == 2 { "http://auth.local" }
+            else { "http://base.local" }
+        let .Some(ctx_raw) = read_project_context(st, "ctx-p") else {
+            broken.push(verify.FailureId.invariant("mod_store_env_ctx", verify.FailureKind.Custom("read_ctx_missing")))
+            return
+        }
+        let want_env_str = store_env_code_to_id(s.active_env)
+        let want_acc_str = store_acc_code_to_id(s.active_acc)
+        if !ctx_raw.contains("\"base_url\":\"$want_url\"")
+            || !ctx_raw.contains("\"environment_id\":\"$want_env_str\"")
+            || !ctx_raw.contains("\"account_id\":\"$want_acc_str\"") {
+            broken.push(verify.FailureId.invariant("mod_store_env_ctx", verify.FailureKind.Custom("read_ctx_field_mismatch")))
+        }
+
+        // 5. Deleting ctx-p removes its accounts/envs cleanly and isolates sibling other-p
+        let st_del = store_build_env_ctx_state(s)
+        if !delete_project(mut st_del, "ctx-p")
+            || st_del.projects.len() != 1
+            || read_project_context(st_del, "ctx-p") is .Some(_)
+            || st_del.projects[0].id != "other-p"
+            || st_del.projects[0].accounts.len() != 1
+            || st_del.projects[0].environments.len() != 1
+            || st_del.projects[0].active_environment_id != "oe1"
+            || st_del.projects[0].active_account_id != "oa1" {
+            broken.push(verify.FailureId.invariant("mod_store_env_ctx", verify.FailureKind.Custom("delete_ctx_isolation_failed")))
+        }
+    }
+}
+
+test "mod_store: account and env CRUD idempotency and isolation FSM exhaustive proof" {
+    let sp = verify.spec<EnvCtxModel, EnvCtxState, EnvCtxAct>(EnvCtxModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "mod_store_env_ctx_fsm", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 40u64
+}
+

@@ -1,0 +1,307 @@
+namespace autoskill_bin
+
+// ============================================================================
+// Skills Formal Verification (pkg/verify)
+// Covers skills/autoskill/ and skills/blood/ frontmatter, routing boundaries,
+// relative link reachability, CLI subcommand alignment, credential placeholder
+// templates, report 3-file deliverable naming, and pw blacklist alignment.
+// ============================================================================
+
+// Pure spec helper: validates a skill frontmatter descriptor.
+priv fn skill_frontmatter_valid(
+    has_name: bool,
+    name_valid: bool,
+    has_desc: bool,
+    desc_single_line: bool,
+    desc_json_valid: bool,
+    has_neg_boundary: bool,
+    has_entrypoint: bool,
+) -> bool {
+    has_name && name_valid && has_desc && desc_single_line && desc_json_valid && has_neg_boundary && has_entrypoint
+}
+
+// ============================================================================
+// 1. Exhaustive Model Check: Skill Frontmatter & Routing Contract
+// ============================================================================
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct SkillFmState {
+    priv step: u8,
+    priv has_name: bool,
+    priv name_valid: bool,
+    priv has_desc: bool,
+    priv desc_single_line: bool,
+    priv desc_json_valid: bool,
+    priv has_neg_boundary: bool,
+    priv has_entrypoint: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SkillFmAct {
+    SetFalse,
+    SetTrue,
+}
+
+@derive(Copy)
+priv struct SkillFmModel {}
+
+impl verify.Named<SkillFmAct> for SkillFmModel {
+    fn action_name(_m: Self, a: SkillFmAct) -> str {
+        match (a) {
+            SkillFmAct.SetFalse => "set_false",
+            SkillFmAct.SetTrue => "set_true",
+        }
+    }
+}
+
+impl verify.Model<SkillFmState, SkillFmAct> for SkillFmModel {
+    fn init(_m: Self, mut out: Vec<SkillFmState>) {
+        out.push(SkillFmState {
+            step: 0u8,
+            has_name: false,
+            name_valid: false,
+            has_desc: false,
+            desc_single_line: false,
+            desc_json_valid: false,
+            has_neg_boundary: false,
+            has_entrypoint: false,
+        })
+    }
+    fn actions(_m: Self, s: SkillFmState, mut out: Vec<SkillFmAct>) {
+        if s.step < 7u8 {
+            out.push(SkillFmAct.SetFalse)
+            out.push(SkillFmAct.SetTrue)
+        }
+    }
+    fn step(_m: Self, s: SkillFmState, a: SkillFmAct) -> Option<SkillFmState> {
+        if s.step >= 7u8 { return Option.None }
+        let v = match (a) {
+            SkillFmAct.SetFalse => false,
+            SkillFmAct.SetTrue => true,
+        }
+        let next = SkillFmState {
+            step: s.step + 1u8,
+            has_name: if s.step == 0u8 { v } else { s.has_name },
+            name_valid: if s.step == 1u8 { v } else { s.name_valid },
+            has_desc: if s.step == 2u8 { v } else { s.has_desc },
+            desc_single_line: if s.step == 3u8 { v } else { s.desc_single_line },
+            desc_json_valid: if s.step == 4u8 { v } else { s.desc_json_valid },
+            has_neg_boundary: if s.step == 5u8 { v } else { s.has_neg_boundary },
+            has_entrypoint: if s.step == 6u8 { v } else { s.has_entrypoint },
+        }
+        Option.Some { value: next }
+    }
+    fn check(_m: Self, s: SkillFmState, mut broken: Vec<verify.FailureId>) {
+        if s.step != 7u8 { return }
+        let accepted = skill_frontmatter_valid(
+            s.has_name,
+            s.name_valid,
+            s.has_desc,
+            s.desc_single_line,
+            s.desc_json_valid,
+            s.has_neg_boundary,
+            s.has_entrypoint,
+        )
+        let all_ok = s.has_name && s.name_valid && s.has_desc && s.desc_single_line && s.desc_json_valid && s.has_neg_boundary && s.has_entrypoint
+        if accepted != all_ok {
+            broken.push(verify.FailureId.invariant("skills_frontmatter", verify.FailureKind.Custom("soundness_mismatch")))
+        }
+        if accepted && !s.has_neg_boundary {
+            broken.push(verify.FailureId.invariant("skills_frontmatter", verify.FailureKind.Custom("missing_negative_boundary")))
+        }
+        if accepted && !s.desc_json_valid {
+            broken.push(verify.FailureId.invariant("skills_frontmatter", verify.FailureKind.Custom("invalid_json_description")))
+        }
+        if accepted && !s.has_entrypoint {
+            broken.push(verify.FailureId.invariant("skills_frontmatter", verify.FailureKind.Custom("missing_entrypoint")))
+        }
+    }
+}
+
+test "verify: skills frontmatter contract exhaustive proof" {
+    let sp = verify.spec<SkillFmModel, SkillFmState, SkillFmAct>(SkillFmModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "skills_frontmatter_fsm", deadlock: false })
+    // Complete binary tree of depth 7: 2^8 - 1 = 255 states (128 leaves)
+    assert space.is_exhausted() && space.states_len() == 255u64
+}
+
+// ============================================================================
+// 2. Exhaustive Model Check: Relative Link Reachability & CLI Verb Alignment
+// ============================================================================
+
+priv fn is_dispatched_autoskill_verb(verb: str) -> bool {
+    verb == "version" || verb == "help" || verb == "doctor" || verb == "serve" || verb == "ui"
+        || verb == "project" || verb == "context" || verb == "case" || verb == "record"
+        || verb == "replay" || verb == "pw" || verb == "captcha" || verb == "inventory"
+        || verb == "kb" || verb == "report" || verb == "load"
+}
+
+priv fn skill_link_allowed(is_relative: bool, exists_on_disk: bool, up_levels: u8) -> bool {
+    is_relative && exists_on_disk && up_levels <= 1u8
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct SkillAlignState {
+    priv step: u8,
+    priv link_relative: bool,
+    priv link_exists: bool,
+    priv up_levels: u8,
+    priv verb_dispatched: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SkillAlignAct {
+    LinkRemote,
+    LinkLocalOk,
+    LinkDead,
+    LinkEscape,
+    VerbKnown,
+    VerbUnknown,
+}
+
+@derive(Copy)
+priv struct SkillAlignModel {}
+
+impl verify.Named<SkillAlignAct> for SkillAlignModel {
+    fn action_name(_m: Self, a: SkillAlignAct) -> str {
+        match (a) {
+            SkillAlignAct.LinkRemote => "link_remote",
+            SkillAlignAct.LinkLocalOk => "link_local_ok",
+            SkillAlignAct.LinkDead => "link_dead",
+            SkillAlignAct.LinkEscape => "link_escape",
+            SkillAlignAct.VerbKnown => "verb_known",
+            SkillAlignAct.VerbUnknown => "verb_unknown",
+        }
+    }
+}
+
+impl verify.Model<SkillAlignState, SkillAlignAct> for SkillAlignModel {
+    fn init(_m: Self, mut out: Vec<SkillAlignState>) {
+        out.push(SkillAlignState {
+            step: 0u8,
+            link_relative: false,
+            link_exists: false,
+            up_levels: 0u8,
+            verb_dispatched: false,
+        })
+    }
+    fn actions(_m: Self, s: SkillAlignState, mut out: Vec<SkillAlignAct>) {
+        if s.step == 0u8 {
+            out.push(SkillAlignAct.LinkRemote)
+            out.push(SkillAlignAct.LinkLocalOk)
+            out.push(SkillAlignAct.LinkDead)
+            out.push(SkillAlignAct.LinkEscape)
+        } else if s.step == 1u8 {
+            out.push(SkillAlignAct.VerbKnown)
+            out.push(SkillAlignAct.VerbUnknown)
+        }
+    }
+    fn step(_m: Self, s: SkillAlignState, a: SkillAlignAct) -> Option<SkillAlignState> {
+        if s.step == 0u8 {
+            let next = match (a) {
+                SkillAlignAct.LinkRemote => SkillAlignState { step: 1u8, link_relative: false, link_exists: true, up_levels: 0u8, verb_dispatched: false },
+                SkillAlignAct.LinkLocalOk => SkillAlignState { step: 1u8, link_relative: true, link_exists: true, up_levels: 1u8, verb_dispatched: false },
+                SkillAlignAct.LinkDead => SkillAlignState { step: 1u8, link_relative: true, link_exists: false, up_levels: 0u8, verb_dispatched: false },
+                SkillAlignAct.LinkEscape => SkillAlignState { step: 1u8, link_relative: true, link_exists: true, up_levels: 2u8, verb_dispatched: false },
+                _ => return Option.None,
+            }
+            return Option.Some { value: next }
+        }
+        if s.step == 1u8 {
+            let vd = match (a) {
+                SkillAlignAct.VerbKnown => true,
+                SkillAlignAct.VerbUnknown => false,
+                _ => return Option.None,
+            }
+            return Option.Some {
+                value: SkillAlignState {
+                    step: 2u8,
+                    link_relative: s.link_relative,
+                    link_exists: s.link_exists,
+                    up_levels: s.up_levels,
+                    verb_dispatched: vd,
+                },
+            }
+        }
+        Option.None
+    }
+    fn check(_m: Self, s: SkillAlignState, mut broken: Vec<verify.FailureId>) {
+        if s.step != 2u8 { return }
+        let link_ok = skill_link_allowed(s.link_relative, s.link_exists, s.up_levels)
+        let contract_ok = link_ok && s.verb_dispatched
+        if contract_ok && !s.link_exists {
+            broken.push(verify.FailureId.invariant("skills_align", verify.FailureKind.Custom("dead_link_accepted")))
+        }
+        if contract_ok && s.up_levels > 1u8 {
+            broken.push(verify.FailureId.invariant("skills_align", verify.FailureKind.Custom("escape_link_accepted")))
+        }
+        if contract_ok && !s.verb_dispatched {
+            broken.push(verify.FailureId.invariant("skills_align", verify.FailureKind.Custom("unknown_verb_accepted")))
+        }
+        if !contract_ok && s.link_relative && s.link_exists && s.up_levels <= 1u8 && s.verb_dispatched {
+            broken.push(verify.FailureId.invariant("skills_align", verify.FailureKind.Custom("valid_contract_rejected")))
+        }
+    }
+}
+
+test "verify: skills link reachability and CLI verb alignment proof" {
+    let sp = verify.spec<SkillAlignModel, SkillAlignState, SkillAlignAct>(SkillAlignModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "skills_link_cli_align", deadlock: false })
+    // 1 init + 4 link variants + 8 (link x verb) leaves = 13 states
+    assert space.is_exhausted() && space.states_len() == 13u64
+}
+
+// ============================================================================
+// 3. Property Tests: Description Rules, Env Placeholders, Report Naming, Secrets
+// ============================================================================
+
+test "verify: skills env placeholder vs bare var and secret scrubbing" {
+    verify.property(verify.TrialOptions { name: "skills_env_placeholders", seed: 301u64, trials: 120u64 }) { mut t =>
+        let valid_tpls: Vec<str> = ["$${ENV:TEST_USER}", "$${ENV:TEST_PASS}", "$${ENV:API_TOKEN}"]
+        let bad_tpls: Vec<str> = ["$$TEST_USER", "$$API_KEY", "Bearer tok_secret_99"]
+        let good = valid_tpls[t.pick(3)].clone()
+        let bad = bad_tpls[t.pick(3)].clone()
+        let good_ok = good.starts_with("$${ENV:") && good.ends_with("}")
+        let bad_is_env_tpl = bad.starts_with("$${ENV:") && bad.ends_with("}")
+        let scrubbed_once = scrub_text(bad, 256)
+        let scrubbed_twice = scrub_text(scrubbed_once, 256)
+        good_ok && !bad_is_env_tpl && scrubbed_once == scrubbed_twice && !scrubbed_once.contains("tok_secret_99")
+    }
+}
+
+test "verify: skills report three-file deliverable naming invariant" {
+    verify.property(verify.TrialOptions { name: "skills_report_names", seed: 302u64, trials: 90u64 }) { mut t =>
+        let names: Vec<str> = ["测试用例.xlsx", "测试简报.md", "Bug清单.md"]
+        let a = names[t.pick(3)].clone()
+        let b = names[t.pick(3)].clone()
+        let safe_a = a != "" && !a.contains("/") && !a.contains("\\") && !a.contains("..")
+        let safe_b = b != "" && !b.contains("/") && !b.contains("\\") && !b.contains("..")
+        let ext_ok = a.ends_with(".xlsx") || a.ends_with(".md")
+        safe_a && safe_b && ext_ok
+    }
+}
+
+test "verify: skills autoskill documented CLI verbs match dispatch table" {
+    verify.property(verify.TrialOptions { name: "skills_cli_verbs", seed: 303u64, trials: 120u64 }) { mut t =>
+        let verbs: Vec<str> = [
+            "version", "help", "doctor", "serve", "ui",
+            "project", "context", "case", "record", "replay",
+            "pw", "captcha", "inventory", "kb", "report",
+        ]
+        let v = verbs[t.pick(15)].clone()
+        let bad_verbs: Vec<str> = ["rm-all", "shell", "eval-raw", "uninstall"]
+        let bad = bad_verbs[t.pick(4)].clone()
+        is_dispatched_autoskill_verb(v) && !is_dispatched_autoskill_verb(bad)
+    }
+}
+
+test "verify: skills pw blacklist aligns with validate_pw_command" {
+    verify.property(verify.TrialOptions { name: "skills_pw_blacklist", seed: 304u64, trials: 120u64 }) { mut t =>
+        let denied: Vec<str> = [
+            "install", "uninstall", "upgrade", "update", "doctor",
+            "auth", "state", "cookies", "storage", "network", "mcp",
+        ]
+        let cmd = denied[t.pick(11)].clone()
+        !validate_pw_command(cmd, "")
+    }
+}

@@ -1,0 +1,727 @@
+namespace autoskill_bin
+
+// ============================================================================
+// 1. record.blood — Recording FSM exhaustive model check (pkg/verify)
+// ============================================================================
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct RecModelState {
+    /// 0 = none, 1 = recording, 2 = cancelled, 3 = finalized
+    priv phase: u8,
+    priv steps: u8,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum RecAct {
+    Start,
+    Step,
+    Undo,
+    Cancel,
+    Finish,
+}
+
+@derive(Copy)
+priv struct RecModel {
+    priv max_steps: u8,
+}
+
+impl verify.Named<RecAct> for RecModel {
+    fn action_name(_m: Self, a: RecAct) -> str {
+        match (a) {
+            RecAct.Start => "start",
+            RecAct.Step => "step",
+            RecAct.Undo => "undo",
+            RecAct.Cancel => "cancel",
+            RecAct.Finish => "finish",
+        }
+    }
+}
+
+priv fn rec_model_apply_real(mut st: PersistedState, before: RecModelState, a: RecAct) -> (u64, bool, u8) {
+    match (a) {
+        RecAct.Start => {
+            let (c, _, d) = rec_start(mut st, StartRecBody { id: "vr1", project_id: "vp1", case_id: "vc1", title: "Verify Rec" })
+            let next_phase = if c == 200 { 1u8 } else { before.phase }
+            (c, d, next_phase)
+        },
+        RecAct.Step => {
+            let (c, _, d) = rec_step(mut st, "vr1", RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1/" })
+            (c, d, before.phase)
+        },
+        RecAct.Undo => {
+            let (c, _, d) = rec_undo(mut st, "vr1")
+            (c, d, before.phase)
+        },
+        RecAct.Cancel => {
+            let (c, _, d) = rec_cancel(mut st, "vr1")
+            let next_phase = if c == 200 { 2u8 } else { before.phase }
+            (c, d, next_phase)
+        },
+        RecAct.Finish => {
+            let (c, _, d) = rec_finish(mut st, "vr1")
+            let next_phase = if c == 200 { 3u8 } else { before.phase }
+            (c, d, next_phase)
+        },
+    }
+}
+
+impl verify.Model<RecModelState, RecAct> for RecModel {
+    fn init(_m: Self, mut out: Vec<RecModelState>) {
+        out.push(RecModelState { phase: 0u8, steps: 0u8 })
+    }
+    fn actions(m: Self, s: RecModelState, mut out: Vec<RecAct>) {
+        if s.phase == 0u8 {
+            out.push(RecAct.Start)
+        } else if s.phase == 1u8 {
+            if s.steps < m.max_steps { out.push(RecAct.Step) }
+            if s.steps > 0u8 { out.push(RecAct.Undo) }
+            out.push(RecAct.Cancel)
+            out.push(RecAct.Finish)
+        }
+    }
+    fn step(m: Self, s: RecModelState, a: RecAct) -> Option<RecModelState> {
+        let st = empty_state()
+        if s.phase != 0u8 {
+            let (c0, _, _) = rec_start(mut st, StartRecBody { id: "vr1", project_id: "vp1", case_id: "vc1", title: "Verify Rec" })
+            if c0 != 200 { return Option.None }
+            for _i in 0..s.steps.to_u64() {
+                let (cs, _, _) = rec_step(mut st, "vr1", RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1/" })
+                if cs != 200 { return Option.None }
+            }
+            if s.phase == 2u8 {
+                let (cc, _, _) = rec_cancel(mut st, "vr1")
+                if cc != 200 { return Option.None }
+            } else if s.phase == 3u8 {
+                let (cf, _, _) = rec_finish(mut st, "vr1")
+                if cf != 200 { return Option.None }
+            }
+        }
+        let (code, dirty, next_phase) = rec_model_apply_real(mut st, s, a)
+        if code != 200 || !dirty { return Option.None }
+        let next_steps: u8 = if st.recordings.len() == 1 { st.recordings[0].steps.len().to_u8() } else { 0u8 }
+        if next_steps > m.max_steps { return Option.None }
+        Option.Some { value: RecModelState { phase: next_phase, steps: next_steps } }
+    }
+    fn check(_m: Self, s: RecModelState, mut broken: Vec<verify.FailureId>) {
+        // Reconstruct real PersistedState and assert state machine invariants
+        let st = empty_state()
+        if s.phase != 0u8 {
+            let _ = rec_start(mut st, StartRecBody { id: "vr1", project_id: "vp1", case_id: "vc1", title: "Verify Rec" })
+            for _i in 0..s.steps.to_u64() {
+                let _ = rec_step(mut st, "vr1", RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1/" })
+            }
+            if s.phase == 2u8 { let _ = rec_cancel(mut st, "vr1") }
+            if s.phase == 3u8 { let _ = rec_finish(mut st, "vr1") }
+        }
+        if s.phase == 0u8 && st.recordings.len() != 0 {
+            broken.push(verify.FailureId.invariant("record", verify.FailureKind.Custom("ghost_recording")))
+        }
+        if s.phase != 0u8 && st.recordings.len() != 1 {
+            broken.push(verify.FailureId.invariant("record", verify.FailureKind.Custom("missing_recording")))
+        }
+        if s.phase == 3u8 && st.cases.len() != 1 {
+            broken.push(verify.FailureId.invariant("record", verify.FailureKind.Custom("finalized_case_count")))
+        }
+        if s.phase != 3u8 && st.cases.len() != 0 {
+            broken.push(verify.FailureId.invariant("record", verify.FailureKind.Custom("non_finalized_has_case")))
+        }
+        if s.phase != 0u8 && st.recordings[0].steps.len() != s.steps.to_u64() {
+            broken.push(verify.FailureId.invariant("record", verify.FailureKind.Custom("steps_len_mismatch")))
+        }
+        // Cancelled/finalized must reject step/undo mutations
+        if s.phase == 2u8 || s.phase == 3u8 {
+            let (cs, _, ds) = rec_step(mut st, "vr1", RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1/" })
+            let (cu, _, du) = rec_undo(mut st, "vr1")
+            if cs != 409 || ds || cu != 409 || du {
+                broken.push(verify.FailureId.invariant("record", verify.FailureKind.Custom("terminal_mutable")))
+            }
+        }
+    }
+}
+
+test "verify: record FSM exhaustive proof" {
+    let sp = verify.spec<RecModel, RecModelState, RecAct>(RecModel { max_steps: 3u8 })
+    let space = sp.explore(verify.ExploreOptions { name: "record_fsm", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 13u64
+}
+
+// ============================================================================
+// 2. store.blood — Run lifecycle FSM exhaustive check + context isolation
+// ============================================================================
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct RunModelState {
+    /// 0 = absent, 1 = running, 2 = passed, 3 = failed, 4 = cancelled
+    priv phase: u8,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum RunAct {
+    Start,
+    Pass,
+    Fail,
+    Cancel,
+}
+
+@derive(Copy)
+priv struct RunModel {}
+
+impl verify.Named<RunAct> for RunModel {
+    fn action_name(_m: Self, a: RunAct) -> str {
+        match (a) {
+            RunAct.Start => "start",
+            RunAct.Pass => "pass",
+            RunAct.Fail => "fail",
+            RunAct.Cancel => "cancel",
+        }
+    }
+}
+
+priv fn build_run_state(phase: u8) -> PersistedState {
+    let st = empty_state()
+    if phase != 0u8 {
+        let _ = start_run_record(mut st, RunItem { id: "run1", project_id: "p1", case_id: "c1", status: "running", reason: "", kind: "api" })
+        if phase == 2u8 { let _ = finish_run_record(mut st, "run1", "passed", "ok") }
+        else if phase == 3u8 { let _ = finish_run_record(mut st, "run1", "failed", "boom") }
+        else if phase == 4u8 { let _ = cancel_run_record(mut st, "run1") }
+    }
+    st
+}
+
+impl verify.Model<RunModelState, RunAct> for RunModel {
+    fn init(_m: Self, mut out: Vec<RunModelState>) {
+        out.push(RunModelState { phase: 0u8 })
+    }
+    fn actions(_m: Self, s: RunModelState, mut out: Vec<RunAct>) {
+        if s.phase == 0u8 {
+            out.push(RunAct.Start)
+        } else if s.phase == 1u8 {
+            out.push(RunAct.Pass)
+            out.push(RunAct.Fail)
+            out.push(RunAct.Cancel)
+        }
+    }
+    fn step(_m: Self, s: RunModelState, a: RunAct) -> Option<RunModelState> {
+        let st = build_run_state(s.phase)
+        let (ok, next_phase) = match (a) {
+            RunAct.Start => {
+                let (r, _) = start_run_record(mut st, RunItem { id: "run1", project_id: "p1", case_id: "c1", status: "running", reason: "", kind: "api" })
+                (r, 1u8)
+            },
+            RunAct.Pass => {
+                let (r, _) = finish_run_record(mut st, "run1", "passed", "ok")
+                (r, 2u8)
+            },
+            RunAct.Fail => {
+                let (r, _) = finish_run_record(mut st, "run1", "failed", "boom")
+                (r, 3u8)
+            },
+            RunAct.Cancel => {
+                let (r, _) = cancel_run_record(mut st, "run1")
+                (r, 4u8)
+            },
+        }
+        if !ok { return Option.None }
+        Option.Some { value: RunModelState { phase: next_phase } }
+    }
+    fn check(_m: Self, s: RunModelState, mut broken: Vec<verify.FailureId>) {
+        let st = build_run_state(s.phase)
+        let (p, f, other) = run_counts(st)
+        if p + f + other != st.runs.len() {
+            broken.push(verify.FailureId.invariant("store", verify.FailureKind.Custom("run_counts_sum")))
+        }
+        if s.phase != 0u8 {
+            let (dup, _) = start_run_record(mut st, RunItem { id: "run1", project_id: "p1", case_id: "c1", status: "running", reason: "", kind: "api" })
+            if dup {
+                broken.push(verify.FailureId.invariant("store", verify.FailureKind.Custom("duplicate_run_allowed")))
+            }
+        }
+        if s.phase >= 2u8 {
+            let (re1, _) = finish_run_record(mut st, "run1", "passed", "retry")
+            let (re2, _) = cancel_run_record(mut st, "run1")
+            if re1 || re2 {
+                broken.push(verify.FailureId.invariant("store", verify.FailureKind.Custom("terminal_run_mutated")))
+            }
+        }
+    }
+}
+
+test "verify: store run lifecycle FSM exhaustive proof" {
+    let sp = verify.spec<RunModel, RunModelState, RunAct>(RunModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "run_lifecycle", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 5u64
+}
+
+test "verify: activate_project_context never leaks accounts across envs" {
+    verify.property(verify.TrialOptions { name: "ctx_zero_leak", seed: 101u64, trials: 120u64 }) { mut t =>
+        let p = ProjectItem {
+            id: "p", name: "P", base_url: "http://a.test",
+            accounts: [AccountItem { id: "acc_a" }, AccountItem { id: "acc_b" }],
+            environments: [
+                EnvItem { id: "e1", name: "E1", base_url: "http://a.test", is_default: true, login_required: true, account_ids: ["acc_a"], default_account_id: "acc_a" },
+                EnvItem { id: "e2", name: "E2", base_url: "http://b.test", login_required: true, account_ids: ["acc_b"], default_account_id: "acc_b" },
+                EnvItem { id: "e3", name: "E3", base_url: "http://c.test", login_required: false }
+            ]
+        }
+        let env_id = ["e1", "e2", "e3"][t.pick(3)]
+        let acc_id = ["", "acc_a", "acc_b"][t.pick(3)]
+        let ok = activate_project_context(mut p, env_id, acc_id)
+        if env_id == "e1" && acc_id == "acc_b" { !ok }
+        else if env_id == "e2" && acc_id == "acc_a" { !ok }
+        else if env_id == "e3" && acc_id != "" { !ok }
+        else if env_id == "e1" && acc_id == "" { ok && p.active_account_id == "acc_a" }
+        else if env_id == "e2" && acc_id == "" { ok && p.active_account_id == "acc_b" }
+        else if env_id == "e3" && acc_id == "" { ok && p.active_account_id == "" }
+        else { ok && p.active_account_id == acc_id }
+    }
+}
+
+// ============================================================================
+// 3. security.blood — pass_rate_bps, scrub_text, is_inside, validate_pw_command
+// ============================================================================
+
+test "verify: security pass_rate_bps bounds and monotonicity" {
+    verify.property(verify.TrialOptions { name: "sec_pass_rate", seed: 202u64, trials: 200u64 }) { mut t =>
+        let p = t.pick(1000)
+        let f = t.pick(1000)
+        match pass_rate_bps(p, f) {
+            .None => p == 0 && f == 0,
+            .Some(v) => {
+                if v > 10000 { return false }
+                match pass_rate_bps(p + 1, f) {
+                    .Some(v2) => v2 >= v,
+                    .None => false,
+                }
+            },
+        }
+    }
+}
+
+test "verify: security scrub_text idempotent and removes secrets" {
+    verify.property(verify.TrialOptions { name: "sec_scrub", seed: 203u64, trials: 160u64 }) { mut t =>
+        let prefix = ["ok ", "msg=", "hdr "][t.pick(3)]
+        let secret = ["{{SECRET:A}}", r"${ENV:KEY}", r"${TOTP:SEED}", "Bearer tok_12345"][t.pick(4)]
+        let suffix = [" end", " --> <script>x</script>", " \t\n"][t.pick(3)]
+        let raw = "$prefix$secret$suffix"
+        let once = scrub_text(raw, 256)
+        let twice = scrub_text(once, 256)
+        once == twice && !once.contains("SECRET:A") && !once.contains("tok_12345") && !once.contains("-->") && !once.contains("<script")
+    }
+}
+
+test "verify: security is_inside blocks traversal and sibling prefix" {
+    verify.property(verify.TrialOptions { name: "sec_is_inside", seed: 204u64, trials: 120u64 }) { mut t =>
+        let root = ["/tmp/ui", "/app/frontend/"][t.pick(2)]
+        let bad = [
+            "/tmp/ui2/index.html",
+            "/tmp/ui/../secret",
+            "/app/frontend/../package.json",
+            "..",
+            ""
+        ][t.pick(5)]
+        !is_inside(root, bad) && is_inside(root, "${strip_trailing_slash(root)}/index.html")
+    }
+}
+
+test "verify: security validate_pw_command blocks dangerous commands and flags" {
+    verify.property(verify.TrialOptions { name: "sec_pw_cmd", seed: 205u64, trials: 120u64 }) { mut t =>
+        let cmd = ["install", "uninstall", "upgrade", "update", "auth", "mcp", "eval", "click", "open"][t.pick(9)]
+        if cmd == "install" || cmd == "uninstall" || cmd == "upgrade" || cmd == "update" || cmd == "auth" || cmd == "mcp" {
+            !validate_pw_command(cmd, "")
+        } else if cmd == "open" {
+            !validate_pw_command(cmd, "file:///etc/passwd") && !validate_pw_command(cmd, "javascript:alert(1)")
+        } else if cmd == "eval" {
+            !validate_pw_command(cmd, "--config=/tmp/evil.json") && validate_pw_command(cmd, "() => { return 1; }")
+        } else {
+            !validate_pw_command(cmd, "--config=/tmp/evil.json") && !validate_pw_command(cmd, "a;rm -rf /")
+        }
+    }
+}
+
+// ============================================================================
+// 4. kb.blood — upsert -> search -> delete closed loop & project isolation
+// ============================================================================
+
+test "verify: kb upsert search delete loop and project isolation" {
+    verify.property(verify.TrialOptions { name: "kb_closed_loop", seed: 301u64, trials: 100u64 }) { mut t =>
+        let st = empty_state()
+        let pid = ["proj_a", "proj_b"][t.pick(2)]
+        let other = if pid == "proj_a" { "proj_b" } else { "proj_a" }
+        let title = ["Login Flow", "Checkout Rule", "Export Bug"][t.pick(3)]
+        let needle = if title == "Login Flow" { "login" } else if title == "Checkout Rule" { "checkout" } else { "export" }
+        let saved = kb_upsert(mut st, KnowledgeItem { id: "", project_id: pid.clone(), category: "rule", title: title.clone(), content: "Bearer secret_xyz" })
+        let found_own = kb_search(st, pid, needle).len() == 1
+        let found_other = kb_search(st, other, needle).len() == 0
+        let scrubbed = !saved.content.contains("secret_xyz")
+        let deleted = kb_delete(mut st, saved.id)
+        let after_del = kb_search(st, pid, needle).len() == 0
+        found_own && found_other && scrubbed && deleted && after_del
+    }
+}
+
+// ============================================================================
+// 5. replay.blood — oracle rejection, valid steps bounds, failure redaction
+// ============================================================================
+
+test "verify: replay oracle rejects status-only weak api assertions" {
+    verify.property(verify.TrialOptions { name: "replay_weak_oracle", seed: 401u64, trials: 80u64 }) { mut t =>
+        let code = [200u64, 201u64, 204u64, 404u64][t.pick(4)]
+        let weak = CaseItem { id: "w", project_id: "p", title: "Weak", kind: "api", oracle_status: code }
+        let weak_spec = CaseItem {
+            id: "ws", project_id: "p", title: "WeakSpec", kind: "api",
+            api: .Some(ApiSpec { method: "GET", url: "http://127.0.0.1/ok", expect_status: code })
+        }
+        let strong = CaseItem {
+            id: "s", project_id: "p", title: "Strong", kind: "api",
+            api: .Some(ApiSpec { method: "GET", url: "http://127.0.0.1/ok", expect_status: code, expect_contains: ["ok"] })
+        }
+        !validate_api_case_oracle(weak) && !validate_api_case_oracle(weak_spec) && validate_api_case_oracle(strong)
+    }
+}
+
+test "verify: replay_valid_steps enforces head/tail constraints" {
+    verify.property(verify.TrialOptions { name: "replay_steps_bounds", seed: 402u64, trials: 80u64 }) { mut t =>
+        let goto_ok = RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1/" }
+        let shot = RecordedStep { action: "screenshot", by: "css", target: "#app", label: "snap", value: "" }
+        let oracle = RecordedStep { action: "assert_visible", by: "css", target: "#app", value: "" }
+        let bad_tail = RecordingSession { id: "r1", project_id: "p", case_id: "c", title: "T", status: "finalized", steps: [goto_ok.clone(), shot.clone()], generated_script: "" }
+        let good = RecordingSession { id: "r2", project_id: "p", case_id: "c", title: "T", status: "finalized", steps: [goto_ok, shot, oracle], generated_script: "" }
+        let bad_head = RecordingSession { id: "r3", project_id: "p", case_id: "c", title: "T", status: "finalized", steps: [RecordedStep { action: "goto", by: "", target: "", value: "file:///etc/passwd" }], generated_script: "" }
+        !replay_valid_steps(bad_tail) && replay_valid_steps(good) && !replay_valid_steps(bad_head)
+    }
+}
+
+test "verify: replay format_ui_failure redacts secret tokens" {
+    verify.property(verify.TrialOptions { name: "replay_failure_redact", seed: 403u64, trials: 80u64 }) { mut t =>
+        let idx = t.pick(20)
+        let secret = ["tok_alpha", "tok_beta", "tok_gamma"][t.pick(3)]
+        let diag = format_ui_failure(
+            idx,
+            RecordedStep { action: "click", by: "css", target: "button.save", value: "" },
+            "step_click_failed",
+            "### Error\nError: element missing\nBearer $secret"
+        )
+        diag.contains("step_click_failed") && diag.contains("step ${idx + 1}") && !diag.contains(secret)
+    }
+}
+
+// ============================================================================
+// 6. serve.blood — static asset traversal guard & Host/Origin boundary
+// ============================================================================
+
+test "verify: serve resolve_ui_asset_path blocks traversal" {
+    verify.property(verify.TrialOptions { name: "serve_static_guard", seed: 501u64, trials: 100u64 }) { mut t =>
+        let bad = ["/../package.json", "/../../etc/passwd", "/a/../../secret"][t.pick(3)]
+        resolve_ui_asset_path("frontend", bad) == "" && resolve_ui_asset_path("frontend", "/") == "frontend/index.html"
+    }
+}
+
+test "verify: serve validate_request_boundary enforces loopback host and origin" {
+    verify.property(verify.TrialOptions { name: "serve_host_origin", seed: 502u64, trials: 120u64 }) { mut t =>
+        let host = ["127.0.0.1:8787", "localhost:8787", "[::1]:9", "evil.example"][t.pick(4)]
+        let origin = ["", "http://127.0.0.1:8787", "https://evil.example"][t.pick(3)]
+        let got = validate_request_boundary(host, origin)
+        let want = (host != "evil.example") && (origin == "" || origin == "http://$host")
+        got == want
+    }
+}
+
+// ============================================================================
+// 7. store.blood — Project/Case/Run CRUD cascade exhaustive model check
+// ============================================================================
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct CrudModelState {
+    priv has_proj: bool,
+    priv has_case: bool,
+    priv has_run: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum CrudAct {
+    UpsertProj,
+    UpsertCase,
+    StartRun,
+    DeleteCase,
+    DeleteProj,
+}
+
+@derive(Copy)
+priv struct CrudModel {}
+
+impl verify.Named<CrudAct> for CrudModel {
+    fn action_name(_m: Self, a: CrudAct) -> str {
+        match (a) {
+            CrudAct.UpsertProj => "upsert_proj",
+            CrudAct.UpsertCase => "upsert_case",
+            CrudAct.StartRun => "start_run",
+            CrudAct.DeleteCase => "delete_case",
+            CrudAct.DeleteProj => "delete_proj",
+        }
+    }
+}
+
+priv fn build_crud_state(s: CrudModelState) -> PersistedState {
+    let st = empty_state()
+    if s.has_proj {
+        let _ = upsert_project(mut st, ProjectItem { id: "cp1", name: "CP1", base_url: "http://127.0.0.1:8787" })
+    }
+    if s.has_case {
+        let _ = upsert_case(mut st, CaseItem { id: "cc1", project_id: "cp1", title: "CC1", kind: "ui" })
+    }
+    if s.has_run {
+        let _ = start_run_record(mut st, RunItem { id: "cr1", project_id: "cp1", case_id: "cc1", status: "running", reason: "", kind: "ui" })
+    }
+    st
+}
+
+impl verify.Model<CrudModelState, CrudAct> for CrudModel {
+    fn init(_m: Self, mut out: Vec<CrudModelState>) {
+        out.push(CrudModelState { has_proj: false, has_case: false, has_run: false })
+    }
+    fn actions(_m: Self, s: CrudModelState, mut out: Vec<CrudAct>) {
+        if !s.has_proj {
+            out.push(CrudAct.UpsertProj)
+        } else {
+            if !s.has_case { out.push(CrudAct.UpsertCase) }
+            if s.has_case && !s.has_run { out.push(CrudAct.StartRun) }
+            if s.has_case { out.push(CrudAct.DeleteCase) }
+            out.push(CrudAct.DeleteProj)
+        }
+    }
+    fn step(_m: Self, s: CrudModelState, a: CrudAct) -> Option<CrudModelState> {
+        let st = build_crud_state(s)
+        match (a) {
+            CrudAct.UpsertProj => {
+                if !upsert_project(mut st, ProjectItem { id: "cp1", name: "CP1", base_url: "http://127.0.0.1:8787" }) {
+                    return Option.None
+                }
+            },
+            CrudAct.UpsertCase => {
+                let (ok, _) = upsert_case(mut st, CaseItem { id: "cc1", project_id: "cp1", title: "CC1", kind: "ui" })
+                if !ok { return Option.None }
+            },
+            CrudAct.StartRun => {
+                let (ok, _) = start_run_record(mut st, RunItem { id: "cr1", project_id: "cp1", case_id: "cc1", status: "running", reason: "", kind: "ui" })
+                if !ok { return Option.None }
+            },
+            CrudAct.DeleteCase => {
+                if !delete_case(mut st, "cp1", "cc1") { return Option.None }
+            },
+            CrudAct.DeleteProj => {
+                if !delete_project(mut st, "cp1") { return Option.None }
+            },
+        }
+        Option.Some { value: CrudModelState {
+            has_proj: st.projects.len() == 1,
+            has_case: st.cases.len() == 1,
+            has_run: st.runs.len() == 1,
+        }}
+    }
+    fn check(_m: Self, s: CrudModelState, mut broken: Vec<verify.FailureId>) {
+        let st = build_crud_state(s)
+        let want_p: u64 = if s.has_proj { 1 } else { 0 }
+        let want_c: u64 = if s.has_case { 1 } else { 0 }
+        let want_r: u64 = if s.has_run { 1 } else { 0 }
+        if st.projects.len() != want_p || st.cases.len() != want_c || st.runs.len() != want_r {
+            broken.push(verify.FailureId.invariant("crud", verify.FailureKind.Custom("count_mismatch")))
+        }
+        // Idempotent upsert never increases row counts
+        if s.has_proj {
+            let ok_p = upsert_project(mut st, ProjectItem { id: "cp1", name: "CP1 v2", base_url: "http://127.0.0.1:8787" })
+            if !ok_p || st.projects.len() != 1 {
+                broken.push(verify.FailureId.invariant("crud", verify.FailureKind.Custom("upsert_proj_not_idempotent")))
+            }
+        }
+        if s.has_case {
+            let (ok_c, _) = upsert_case(mut st, CaseItem { id: "cc1", project_id: "cp1", title: "CC1 v2", kind: "ui" })
+            if !ok_c || st.cases.len() != 1 {
+                broken.push(verify.FailureId.invariant("crud", verify.FailureKind.Custom("upsert_case_not_idempotent")))
+            }
+        }
+        // Delete project cascades and leaves zero orphan cases/runs
+        if s.has_proj {
+            let st2 = build_crud_state(s)
+            if !delete_project(mut st2, "cp1") || st2.projects.len() != 0 || st2.cases.len() != 0 || st2.runs.len() != 0 {
+                broken.push(verify.FailureId.invariant("crud", verify.FailureKind.Custom("cascade_orphan")))
+            }
+        }
+    }
+}
+
+test "verify: store CRUD cascade and idempotence exhaustive proof" {
+    let sp = verify.spec<CrudModel, CrudModelState, CrudAct>(CrudModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "store_crud_cascade", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 5u64
+}
+
+// ============================================================================
+// 8. record.blood — step validation, script compilation, sensitive uploads
+// ============================================================================
+
+test "verify: record is_sensitive_upload blocks secret paths" {
+    verify.property(verify.TrialOptions { name: "rec_sensitive_upload", seed: 601u64, trials: 100u64 }) { mut t =>
+        let bad = [
+            "/app/.env",
+            "/home/u/.ssh/id_rsa",
+            "/etc/shadow",
+            "C:\\keys\\prod.pem",
+            "../secret.key",
+            "/repo/.aws/credentials",
+            "/repo/.npmrc"
+        ][t.pick(7)]
+        let good = ["/tmp/avatar.png", "/tmp/report.csv", "/tmp/doc.txt"][t.pick(3)]
+        is_sensitive_upload(bad) && !is_sensitive_upload(good)
+    }
+}
+
+test "verify: record validate_recorded_step and compile_recording_script" {
+    verify.property(verify.TrialOptions { name: "rec_validate_compile", seed: 602u64, trials: 100u64 }) { mut t =>
+        let bad_action = ["drop_db", "exec", "shell", ""][t.pick(4)]
+        let bad_step = RecordedStep { action: bad_action.clone(), by: "css", target: "#a", value: "v" }
+        let bad_goto = RecordedStep { action: "goto", by: "", target: "", value: "" }
+        let bad_upload = RecordedStep { action: "fill", by: "css", target: "/home/u/.env", value: "x" }
+        let s_goto = RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1:8787/" }
+        let s_assert = RecordedStep { action: "assert_visible", by: "testid", target: "done", value: "" }
+        let script = compile_recording_script("Demo\nFlow", [s_goto.clone(), s_assert.clone()])
+        !validate_recorded_step(bad_step)
+            && !validate_recorded_step(bad_goto)
+            && !validate_recorded_step(bad_upload)
+            && validate_recorded_step(s_goto)
+            && validate_recorded_step(s_assert)
+            && script.contains("playwright-cli open")
+            && script.contains("done")
+            && !script.contains("Demo\nFlow")
+    }
+}
+
+// ============================================================================
+// 9. security.blood — bearer, script neutralization, url_origin_path, is_valid_id
+// ============================================================================
+
+test "verify: security verify_host_bearer enforces length and exact match" {
+    verify.property(verify.TrialOptions { name: "sec_bearer", seed: 701u64, trials: 100u64 }) { mut t =>
+        let good = ["0123456789abcdef", "tok_0123456789abcdef_xyz"][t.pick(2)]
+        let short = ["", "abc", "0123456789abcde"][t.pick(3)]
+        verify_host_bearer(good, "Bearer $good")
+            && !verify_host_bearer(good, "Bearer wrong_0123456789abcdef")
+            && !verify_host_bearer(good, good)
+            && !verify_host_bearer(short, "Bearer $short")
+    }
+}
+
+test "verify: security neutralize_script_tag removes case-insensitive script tags" {
+    verify.property(verify.TrialOptions { name: "sec_script_tag", seed: 702u64, trials: 100u64 }) { mut t =>
+        let tag = ["<script>", "<SCRIPT>", "<ScRiPt src=x>"][t.pick(3)]
+        let out = neutralize_script_tag("before $tag alert(1) </script> after")
+        !std.text.ascii_lower_str(out).contains("<script") && out.contains("before") && out.contains("after")
+    }
+}
+
+test "verify: security url_origin_path strips query and hash" {
+    verify.property(verify.TrialOptions { name: "sec_url_origin_path", seed: 703u64, trials: 100u64 }) { mut t =>
+        let suffix = ["?a=1", "#top", "?a=1#top", "#h?x=2"][t.pick(4)]
+        let got = url_origin_path("http://127.0.0.1:8787/api/items$suffix")
+        got == "http://127.0.0.1:8787/api/items"
+            && !got.contains("?")
+            && !got.contains("#")
+            && url_origin_path("file:///etc/passwd") == ""
+    }
+}
+
+test "verify: security is_valid_id boundary checks" {
+    verify.property(verify.TrialOptions { name: "sec_valid_id", seed: 704u64, trials: 100u64 }) { mut t =>
+        let bad = ["", ".", "..", "a/b", "a\\b", "a b", "a;b", "a:b"][t.pick(8)]
+        let good = ["proj-1", "case_2.0", "A0"][t.pick(3)]
+        !is_valid_id(bad) && is_valid_id(good)
+    }
+}
+
+// ============================================================================
+// 10. inventory.blood — control_id idempotence & snapshot isolation
+// ============================================================================
+
+test "verify: inventory control_id idempotent and snapshot isolated per project" {
+    verify.property(verify.TrialOptions { name: "inv_isolation", seed: 801u64, trials: 80u64 }) { mut t =>
+        let sel = ["button.save", "#login", "input[name='email']"][t.pick(3)]
+        let ctrl = InvControlInput { control_id: "", page_id: "", selector: sel.clone(), label: "Act", control_kind: "button" }
+        let id1 = inventory_control_id("home", ctrl.clone())
+        let id2 = inventory_control_id("home", ctrl.clone())
+        let st = empty_state()
+        let _ = upsert_project(mut st, ProjectItem { id: "ip1", name: "IP1", base_url: "http://127.0.0.1:8787" })
+        let _ = upsert_project(mut st, ProjectItem { id: "ip2", name: "IP2", base_url: "http://127.0.0.1:8787" })
+        let snap = InventorySnapshot {
+            page: InventoryPage { page_id: "home", url: "http://127.0.0.1:8787/home", title: "Home" },
+            controls: [ctrl]
+        }
+        let (code_put, _, changed) = put_inventory_snapshot(mut st, "ip1", snap)
+        let (code_g1, body_g1) = get_project_inventory_json(st, "ip1")
+        let (code_g2, body_g2) = get_project_inventory_json(st, "ip2")
+        id1 == id2 && id1.starts_with("ctrl_") && id1.len() == 29
+            && code_put == 200 && changed
+            && code_g1 == 200 && body_g1.contains("\"total_controls\":1")
+            && code_g2 == 200 && body_g2.contains("\"total_controls\":0")
+    }
+}
+
+// ============================================================================
+// 11. replay.blood — resolve_api_url & check_api_json_assertion
+// ============================================================================
+
+test "verify: replay resolve_api_url and check_api_json_assertion" {
+    verify.property(verify.TrialOptions { name: "replay_url_json", seed: 901u64, trials: 100u64 }) { mut t =>
+        let base = ["http://127.0.0.1:8787", "http://127.0.0.1:8787/"][t.pick(2)]
+        let path = ["/api/health", "api/health"][t.pick(2)]
+        let u = resolve_api_url(base, ApiSpec { method: "GET", path: path.clone() })
+        let u_abs = resolve_api_url(base, ApiSpec { method: "GET", url: "http://10.0.0.1/x", path: "/ignored" })
+        u == "http://127.0.0.1:8787/api/health"
+            && u_abs == "http://10.0.0.1/x"
+            && check_api_json_assertion("{\"ok\":true,\"name\":\"demo\"}", "ok", "true")
+            && check_api_json_assertion("{\"ok\":true,\"name\":\"demo\"}", "name", "demo")
+            && !check_api_json_assertion("{\"ok\":false}", "ok", "true")
+            && !check_api_json_assertion("{\"other\":1}", "ok", "")
+    }
+}
+
+// ============================================================================
+// 12. serve.blood — HTTP parser, query_param, static types, subpath extractor
+// ============================================================================
+
+test "verify: serve parse_http_request query_param static helpers and subpath" {
+    verify.property(verify.TrialOptions { name: "serve_pure_helpers", seed: 1001u64, trials: 100u64 }) { mut t =>
+        let k = ["page", "sort"][t.pick(2)]
+        let req = parse_http_request("GET /api/projects/demo/cases?page=2&sort=asc HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nOrigin: http://127.0.0.1:8787\r\n\r\n")
+        let want_q = if k == "page" { "2" } else { "asc" }
+        let ext = [".html", ".css", ".js", ".json", ".svg", ".txt"][t.pick(6)]
+        let ct = static_content_type("/app/file$ext")
+        req.method == "GET"
+            && req.path == "/api/projects/demo/cases"
+            && query_param(req.query, k) == want_q
+            && req.host == "127.0.0.1:8787"
+            && extract_project_subpath("/api/projects/demo/cases", "/cases") == "demo"
+            && extract_project_subpath("/api/projects/a/b/cases", "/cases") == ""
+            && is_static_ui_path("/")
+            && is_static_ui_path("/css/app.css")
+            && !is_static_ui_path("/api/status")
+            && ct != ""
+    }
+}
+
+// ============================================================================
+// 13. playwright_cli.blood — pw_target_arg & pw_locator_js invariants
+// ============================================================================
+
+test "verify: playwright_cli target_arg and locator_js invariants" {
+    verify.property(verify.TrialOptions { name: "pw_locator_invariants", seed: 1101u64, trials: 100u64 }) { mut t =>
+        let simple_by = ["testid", "css", "ref", "placeholder"][t.pick(4)]
+        let chain_js = pw_locator_js("css", "#outer >> #inner >> button.ok")
+        let direct_js = pw_locator_js("testid", "submit")
+        pw_target_arg(simple_by, "save") is .Some(_)
+            && pw_target_arg("label", "Email") is .None
+            && pw_target_arg("css", "#outer >> button") is .None
+            && chain_js.contains("frame_missing")
+            && chain_js.contains("contentDocument")
+            && direct_js.contains("findIn")
+            && direct_js.contains("iframe,frame")
+    }
+}

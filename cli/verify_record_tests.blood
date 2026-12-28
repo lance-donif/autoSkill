@@ -1,0 +1,836 @@
+namespace autoskill_bin
+
+// ============================================================================
+// record.blood — Formal verification suite (pkg/verify)
+// ============================================================================
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct ModRecModelState {
+    /// 0 = none, 1 = recording, 2 = cancelled, 3 = finalized
+    priv phase: u8,
+    priv steps: u8,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ModRecAct {
+    Start,
+    Step,
+    Undo,
+    Cancel,
+    Finish,
+}
+
+@derive(Copy)
+priv struct ModRecModel {
+    priv max_steps: u8,
+}
+
+impl verify.Named<ModRecAct> for ModRecModel {
+    fn action_name(_m: Self, a: ModRecAct) -> str {
+        match (a) {
+            ModRecAct.Start => "start",
+            ModRecAct.Step => "step",
+            ModRecAct.Undo => "undo",
+            ModRecAct.Cancel => "cancel",
+            ModRecAct.Finish => "finish",
+        }
+    }
+}
+
+priv fn mod_rec_build_state(s: ModRecModelState) -> PersistedState {
+    let st = empty_state()
+    if s.phase != 0u8 {
+        let _ = rec_start(mut st, StartRecBody { id: "mr1", project_id: "mp1", case_id: "mc1", title: "Mod Verify Rec" })
+        for _i in 0..s.steps.to_u64() {
+            let _ = rec_step(mut st, "mr1", RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1/" })
+        }
+        if s.phase == 2u8 {
+            let _ = rec_cancel(mut st, "mr1")
+        } else if s.phase == 3u8 {
+            let _ = rec_finish(mut st, "mr1")
+        }
+    }
+    st
+}
+
+priv fn mod_rec_apply_real(mut st: PersistedState, before: ModRecModelState, a: ModRecAct) -> (u64, bool, u8) {
+    match (a) {
+        ModRecAct.Start => {
+            let (c, _, d) = rec_start(mut st, StartRecBody { id: "mr1", project_id: "mp1", case_id: "mc1", title: "Mod Verify Rec" })
+            let next_phase = if c == 200 { 1u8 } else { before.phase }
+            (c, d, next_phase)
+        },
+        ModRecAct.Step => {
+            let (c, _, d) = rec_step(mut st, "mr1", RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1/" })
+            (c, d, before.phase)
+        },
+        ModRecAct.Undo => {
+            let (c, _, d) = rec_undo(mut st, "mr1")
+            (c, d, before.phase)
+        },
+        ModRecAct.Cancel => {
+            let (c, _, d) = rec_cancel(mut st, "mr1")
+            let next_phase = if c == 200 { 2u8 } else { before.phase }
+            (c, d, next_phase)
+        },
+        ModRecAct.Finish => {
+            let (c, _, d) = rec_finish(mut st, "mr1")
+            let next_phase = if c == 200 { 3u8 } else { before.phase }
+            (c, d, next_phase)
+        },
+    }
+}
+
+impl verify.Model<ModRecModelState, ModRecAct> for ModRecModel {
+    fn init(_m: Self, mut out: Vec<ModRecModelState>) {
+        out.push(ModRecModelState { phase: 0u8, steps: 0u8 })
+    }
+    fn actions(m: Self, s: ModRecModelState, mut out: Vec<ModRecAct>) {
+        if s.phase == 0u8 {
+            out.push(ModRecAct.Start)
+        } else if s.phase == 1u8 {
+            if s.steps < m.max_steps { out.push(ModRecAct.Step) }
+            if s.steps > 0u8 { out.push(ModRecAct.Undo) }
+            out.push(ModRecAct.Cancel)
+            out.push(ModRecAct.Finish)
+        }
+    }
+    fn step(m: Self, s: ModRecModelState, a: ModRecAct) -> Option<ModRecModelState> {
+        let st = mod_rec_build_state(s)
+        let (code, dirty, next_phase) = mod_rec_apply_real(mut st, s, a)
+        if code != 200 || !dirty { return Option.None }
+        let next_steps: u8 = if st.recordings.len() == 1 { st.recordings[0].steps.len().to_u8() } else { 0u8 }
+        if next_steps > m.max_steps { return Option.None }
+        Option.Some { value: ModRecModelState { phase: next_phase, steps: next_steps } }
+    }
+    fn check(_m: Self, s: ModRecModelState, mut broken: Vec<verify.FailureId>) {
+        let st = mod_rec_build_state(s)
+        if s.phase == 0u8 {
+            if st.recordings.len() != 0 || st.cases.len() != 0 {
+                broken.push(verify.FailureId.invariant("mod_record", verify.FailureKind.Custom("initial_not_empty")))
+            }
+            return
+        }
+        if st.recordings.len() != 1 || st.recordings[0].steps.len() != s.steps.to_u64() {
+            broken.push(verify.FailureId.invariant("mod_record", verify.FailureKind.Custom("recording_count_or_steps_mismatch")))
+            return
+        }
+        // Duplicate start must always be rejected with 409 and dirty == false
+        let (c_dup, _, d_dup) = rec_start(mut st, StartRecBody { id: "mr1", project_id: "mp1", case_id: "mc1", title: "Dup" })
+        if c_dup != 409 || d_dup {
+            broken.push(verify.FailureId.invariant("mod_record", verify.FailureKind.Custom("duplicate_start_allowed")))
+        }
+        if s.phase == 1u8 {
+            if st.recordings[0].status != "recording" || st.recordings[0].generated_script != "" || st.cases.len() != 0 {
+                broken.push(verify.FailureId.invariant("mod_record", verify.FailureKind.Custom("active_state_corrupted")))
+            }
+            // Invalid step must return 422 without mutating state
+            let (c_bad, _, d_bad) = rec_step(mut st, "mr1", RecordedStep { action: "exec", by: "css", target: "#x", value: "1" })
+            if c_bad != 422 || d_bad || st.recordings[0].steps.len() != s.steps.to_u64() {
+                broken.push(verify.FailureId.invariant("mod_record", verify.FailureKind.Custom("invalid_step_mutated")))
+            }
+            // Undo on zero steps is an idempotent no-op (200, dirty == false)
+            if s.steps == 0u8 {
+                let (c_u0, _, d_u0) = rec_undo(mut st, "mr1")
+                if c_u0 != 200 || d_u0 || st.recordings[0].steps.len() != 0 {
+                    broken.push(verify.FailureId.invariant("mod_record", verify.FailureKind.Custom("empty_undo_dirty")))
+                }
+            }
+        } else if s.phase == 2u8 {
+            if st.recordings[0].status != "cancelled" || st.cases.len() != 0 {
+                broken.push(verify.FailureId.invariant("mod_record", verify.FailureKind.Custom("cancelled_state_corrupted")))
+            }
+            // Cancel is idempotent (200, dirty == false); step/undo/finish must be 409
+            let (c_ca, _, d_ca) = rec_cancel(mut st, "mr1")
+            let (c_st, _, d_st) = rec_step(mut st, "mr1", RecordedStep { action: "reload", by: "", target: "", value: "" })
+            let (c_un, _, d_un) = rec_undo(mut st, "mr1")
+            let (c_fi, _, d_fi) = rec_finish(mut st, "mr1")
+            if c_ca != 200 || d_ca || c_st != 409 || d_st || c_un != 409 || d_un || c_fi != 409 || d_fi {
+                broken.push(verify.FailureId.invariant("mod_record", verify.FailureKind.Custom("cancelled_transition_invalid")))
+            }
+        } else if s.phase == 3u8 {
+            let script = st.recordings[0].generated_script
+            if st.recordings[0].status != "finalized"
+                || st.cases.len() != 1
+                || !script.starts_with("# playwright-cli replay script:")
+                || !script.ends_with("playwright-cli close\n") {
+                broken.push(verify.FailureId.invariant("mod_record", verify.FailureKind.Custom("finalized_state_corrupted")))
+            }
+            // Finish is idempotent (200, dirty == false); step/undo/cancel must be 409
+            let (c_fi, _, d_fi) = rec_finish(mut st, "mr1")
+            let (c_st, _, d_st) = rec_step(mut st, "mr1", RecordedStep { action: "reload", by: "", target: "", value: "" })
+            let (c_un, _, d_un) = rec_undo(mut st, "mr1")
+            let (c_ca, _, d_ca) = rec_cancel(mut st, "mr1")
+            if c_fi != 200 || d_fi || c_st != 409 || d_st || c_un != 409 || d_un || c_ca != 409 || d_ca {
+                broken.push(verify.FailureId.invariant("mod_record", verify.FailureKind.Custom("finalized_transition_invalid")))
+            }
+        }
+    }
+}
+
+test "mod_record: FSM exhaustive lifecycle and terminal immutability" {
+    let sp = verify.spec<ModRecModel, ModRecModelState, ModRecAct>(ModRecModel { max_steps: 3u8 })
+    let space = sp.explore(verify.ExploreOptions { name: "mod_record_fsm", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 13u64
+}
+
+test "mod_record: rec_start validation and cross-project case conflict" {
+    verify.property(verify.TrialOptions { name: "mod_rec_start_guards", seed: 1201u64, trials: 120u64 }) { mut t =>
+        let st = empty_state()
+        let _ = upsert_project(mut st, ProjectItem { id: "proj_a", name: "A", base_url: "http://127.0.0.1:8787" })
+        let _ = upsert_project(mut st, ProjectItem { id: "proj_b", name: "B", base_url: "http://127.0.0.1:8787" })
+        let _ = upsert_case(mut st, CaseItem { id: "case_a", project_id: "proj_a", title: "CA", kind: "ui" })
+
+        let bad_id = ["", ".", "..", "a/b", "a b"][t.pick(5)]
+        let (c_bad_id, _, d_bad_id) = rec_start(mut st, StartRecBody { id: bad_id.clone(), project_id: "proj_a", case_id: "case_x", title: "T" })
+        let (c_bad_title, _, d_bad_title) = rec_start(mut st, StartRecBody { id: "rec_t", project_id: "proj_a", case_id: "case_x", title: "   \t  " })
+        let (c_bad_sess, _, d_bad_sess) = rec_start(mut st, StartRecBody { id: "rec_s", project_id: "proj_a", case_id: "case_x", title: "T", browser_session: "bad/sess" })
+        let (c_cross, _, d_cross) = rec_start(mut st, StartRecBody { id: "rec_c", project_id: "proj_b", case_id: "case_a", title: "Cross" })
+        let (c_ok, _, d_ok) = rec_start(mut st, StartRecBody { id: "rec_ok", project_id: "proj_new", case_id: "case_new", title: "  OK  ", browser_session: "sess_1" })
+
+        c_bad_id == 400 && !d_bad_id
+            && c_bad_title == 400 && !d_bad_title
+            && c_bad_sess == 400 && !d_bad_sess
+            && c_cross == 409 && !d_cross
+            && c_ok == 200 && d_ok
+            && has_project_id(st.projects, "proj_new")
+            && st.recordings.len() == 1
+            && st.recordings[0].title == "OK"
+            && st.recordings[0].browser_session == "sess_1"
+            && st.recordings[0].status == "recording"
+    }
+}
+
+test "mod_record: missing recording id returns 404 across mutations" {
+    verify.property(verify.TrialOptions { name: "mod_rec_missing_404", seed: 1202u64, trials: 80u64 }) { mut t =>
+        let st = empty_state()
+        let rid = ["missing_1", "nope", "rec_404"][t.pick(3)]
+        let (c1, _, d1) = rec_step(mut st, rid, RecordedStep { action: "reload", by: "", target: "", value: "" })
+        let (c2, _, d2) = rec_undo(mut st, rid)
+        let (c3, _, d3) = rec_cancel(mut st, rid)
+        let (c4, _, d4) = rec_finish(mut st, rid)
+        c1 == 404 && !d1 && c2 == 404 && !d2 && c3 == 404 && !d3 && c4 == 404 && !d4 && st.recordings.len() == 0
+    }
+}
+
+test "mod_record: is_sensitive_upload blocks secret and traversal paths" {
+    verify.property(verify.TrialOptions { name: "mod_rec_sensitive_upload", seed: 1203u64, trials: 160u64 }) { mut t =>
+        let bad = [
+            "/app/.env",
+            "C:\\app\\.ENV",
+            "/home/u/.ssh/id_rsa",
+            "C:\\users\\u\\.SSH\\config",
+            "/etc/shadow",
+            "/ETC/SHADOW",
+            "C:\\keys\\prod.PEM",
+            "a\\..\\b.txt",
+            "a/../b.txt",
+            "/repo/.aws/credentials",
+            "/repo/.NPMRC",
+            "/tmp/private.KEY"
+        ][t.pick(12)]
+        let good = [
+            "/tmp/avatar.png",
+            "/tmp/report.csv",
+            "C:\\uploads\\doc.txt",
+            "/assets/logo.svg"
+        ][t.pick(4)]
+        is_sensitive_upload(bad) && !is_sensitive_upload(good)
+    }
+}
+
+test "mod_record: validate_recorded_step enforces per-action constraints" {
+    verify.property(verify.TrialOptions { name: "mod_rec_validate_step", seed: 1204u64, trials: 200u64 }) { mut t =>
+        let by = ["ref", "css", "xpath", "testid", "role", "label", "placeholder", "text"][t.pick(8)]
+        let bad_by = ["id", "name", "", "selector"][t.pick(4)]
+        let loc_act = ["click", "assert_visible"][t.pick(2)]
+        let val_act = ["fill", "select", "assert_text"][t.pick(3)]
+        let bad_key = ["Enter;rm", "a|b", "x&y", "k$1", "`id`", "a\nb"][t.pick(6)]
+        let bad_shot_sel = ["", "-flag", "#a >> #b", "/home/u/.env", "a\u{0}b"][t.pick(5)]
+
+        let goto_ok = validate_recorded_step(RecordedStep { action: "GOTO", by: "", target: "", value: "https://example.com/ok" })
+        let goto_bad_scheme = !validate_recorded_step(RecordedStep { action: "goto", by: "", target: "", value: "file:///etc/passwd" })
+        let goto_bad_sens = !validate_recorded_step(RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1/a/../.env" })
+        let reload_ok = validate_recorded_step(RecordedStep { action: "reload", by: "", target: "", value: "" })
+
+        let shot_ok = validate_recorded_step(RecordedStep { action: "screenshot", by: "CSS", target: "#panel", value: "" })
+        let shot_bad_by = !validate_recorded_step(RecordedStep { action: "screenshot", by: "xpath", target: "//div", value: "" })
+        let shot_bad_val = !validate_recorded_step(RecordedStep { action: "screenshot", by: "css", target: "#panel", value: "extra" })
+        let shot_bad_sel = !validate_recorded_step(RecordedStep { action: "screenshot", by: "css", target: bad_shot_sel.clone(), value: "" })
+
+        let dlg_ok = validate_recorded_step(RecordedStep { action: "dialog", by: "", target: "", value: "ACCEPT" })
+            && validate_recorded_step(RecordedStep { action: "dialog", by: "", target: "", value: "dismiss" })
+        let dlg_bad = !validate_recorded_step(RecordedStep { action: "dialog", by: "", target: "", value: "ignore" })
+
+        let press_ok = validate_recorded_step(RecordedStep { action: "press", by: "", target: "", value: "Enter" })
+        let press_bad = !validate_recorded_step(RecordedStep { action: "press", by: "", target: "", value: bad_key.clone() })
+            && !validate_recorded_step(RecordedStep { action: "press", by: "", target: "", value: "   " })
+
+        let modal_empty_ok = validate_recorded_step(RecordedStep { action: "dismiss_modal", by: "", target: "", value: "" })
+        let modal_ok = validate_recorded_step(RecordedStep { action: "dismiss_modal", by: by.clone(), target: "Close", value: "" })
+        let modal_bad = !validate_recorded_step(RecordedStep { action: "dismiss_modal", by: bad_by.clone(), target: "Close", value: "" })
+            && !validate_recorded_step(RecordedStep { action: "dismiss_modal", by: "css", target: "/app/.env", value: "" })
+
+        let loc_ok = validate_recorded_step(RecordedStep { action: loc_act.clone(), by: by.clone(), target: "btn", value: "" })
+        let loc_bad = !validate_recorded_step(RecordedStep { action: loc_act.clone(), by: bad_by.clone(), target: "btn", value: "" })
+        let val_ok = validate_recorded_step(RecordedStep { action: val_act.clone(), by: by.clone(), target: "inp", value: "abc" })
+        let val_empty_bad = !validate_recorded_step(RecordedStep { action: val_act.clone(), by: "css", target: "inp", value: "" })
+        let unknown_bad = !validate_recorded_step(RecordedStep { action: "shell", by: "css", target: "#a", value: "ls" })
+
+        goto_ok && goto_bad_scheme && goto_bad_sens && reload_ok
+            && shot_ok && shot_bad_by && shot_bad_val && shot_bad_sel
+            && dlg_ok && dlg_bad
+            && press_ok && press_bad
+            && modal_empty_ok && modal_ok && modal_bad
+            && loc_ok && loc_bad && val_ok && val_empty_bad && unknown_bad
+    }
+}
+
+test "mod_record: compile_recording_script enforces header, open/goto, and close tail" {
+    verify.property(verify.TrialOptions { name: "mod_rec_compile_script", seed: 1205u64, trials: 120u64 }) { mut t =>
+        let raw_title = ["Demo\nFlow", "Line1\r\nLine2", "Plain Title"][t.pick(3)]
+        let empty_script = compile_recording_script(raw_title.clone(), [])
+        let empty_ok = empty_script.starts_with("# playwright-cli replay script: ")
+            && empty_script.ends_with("playwright-cli close\n")
+            && !empty_script.contains("\r")
+
+        let steps: Vec<RecordedStep> = [
+            RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1:8787/" },
+            RecordedStep { action: "reload", by: "", target: "", value: "" },
+            RecordedStep { action: "screenshot", by: "css", target: "#app", value: "" },
+            RecordedStep { action: "dialog", by: "", target: "ok-prompt", value: "accept" },
+            RecordedStep { action: "dialog", by: "", target: "", value: "dismiss" },
+            RecordedStep { action: "press", by: "", target: "", value: "Enter" },
+            RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1:8787/next" }
+        ]
+        let script = compile_recording_script(raw_title, steps)
+        let lines_ok = script.starts_with("# playwright-cli replay script: ")
+            && script.ends_with("playwright-cli close\n")
+            && script.contains("playwright-cli open \"http://127.0.0.1:8787/\"\n")
+            && script.contains("playwright-cli goto \"http://127.0.0.1:8787/next\"\n")
+            && script.contains("playwright-cli reload\n")
+            && script.contains("--filename=step-3.png\n")
+            && script.contains("playwright-cli dialog-accept \"ok-prompt\"\n")
+            && script.contains("playwright-cli dialog-dismiss\n")
+            && script.contains("playwright-cli press \"Enter\"\n")
+            && !script.contains("\r")
+
+        empty_ok && lines_ok
+    }
+}
+
+test "mod_record: command_arg quotes shell metacharacters safely" {
+    verify.property(verify.TrialOptions { name: "mod_rec_command_arg", seed: 1206u64, trials: 100u64 }) { mut t =>
+        let plain = ["http://127.0.0.1:8787/", "Enter", "btn.save"][t.pick(3)]
+        let meta = [r"a$b", "x`y`z", "p\\q", "hi!", "it's$1"][t.pick(5)]
+        let q_plain = command_arg(plain.clone())
+        let q_meta = command_arg(meta.clone())
+        let plain_ok = q_plain == std.json.encode(plain)
+        let meta_ok = q_meta.starts_with("'") && q_meta.ends_with("'")
+        let sq_ok = command_arg("it's$1") == "'it'\"'\"'s$1'"
+        plain_ok && meta_ok && sq_ok
+    }
+}
+
+test "mod_record: latest_case_script returns latest finalized script only" {
+    verify.property(verify.TrialOptions { name: "mod_rec_latest_script", seed: 1207u64, trials: 80u64 }) { mut t =>
+        let st = empty_state()
+        let url1 = ["http://127.0.0.1/v1", "http://127.0.0.1/a"][t.pick(2)]
+        let url2 = ["http://127.0.0.1/v2", "http://127.0.0.1/b"][t.pick(2)]
+
+        let _ = rec_start(mut st, StartRecBody { id: "lr1", project_id: "lp1", case_id: "lc1", title: "Old" })
+        let _ = rec_step(mut st, "lr1", RecordedStep { action: "goto", by: "", target: "", value: url1.clone() })
+        let _ = rec_finish(mut st, "lr1")
+
+        let _ = rec_start(mut st, StartRecBody { id: "lr2", project_id: "lp1", case_id: "lc1", title: "New" })
+        let _ = rec_step(mut st, "lr2", RecordedStep { action: "goto", by: "", target: "", value: url2.clone() })
+        let _ = rec_finish(mut st, "lr2")
+
+        // Cancelled and active recordings must never shadow finalized script
+        let _ = rec_start(mut st, StartRecBody { id: "lr3", project_id: "lp1", case_id: "lc1", title: "Cancelled" })
+        let _ = rec_cancel(mut st, "lr3")
+        let _ = rec_start(mut st, StartRecBody { id: "lr4", project_id: "lp1", case_id: "lc1", title: "Active" })
+
+        let own = latest_case_script(st, "lp1", "lc1")
+        let other = latest_case_script(st, "lp2", "lc1")
+        let own_ok = match own {
+            .Some(s) => s.contains(url2) && s.ends_with("playwright-cli close\n"),
+            .None => false,
+        }
+        own_ok && (other is .None)
+    }
+}
+
+// ============================================================================
+// Additional exhaustive model checks (.Proved):
+// 1. ModRecPipeModel: step validation -> script compilation pipeline
+// 2. ModRecLivenessModel: session recovery / abort / save with terminal reachability
+// ============================================================================
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct ModRecPipeState {
+    /// 0 = empty, 1 = opened (goto), 2 = middle action added, 3 = closed with assert_text & finalized
+    priv stage: u8,
+    /// 0 = none, 1 = click, 2 = fill, 3 = select, 4 = press, 5 = screenshot
+    priv mid_kind: u8,
+    priv len: u8,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ModRecPipeAct {
+    Goto,
+    Click,
+    Fill,
+    Select,
+    Press,
+    UploadSens,
+    AssertText,
+    Screenshot,
+    Illegal,
+}
+
+@derive(Copy)
+priv struct ModRecPipeModel {}
+
+impl verify.Named<ModRecPipeAct> for ModRecPipeModel {
+    fn action_name(_m: Self, a: ModRecPipeAct) -> str {
+        match (a) {
+            ModRecPipeAct.Goto => "goto",
+            ModRecPipeAct.Click => "click",
+            ModRecPipeAct.Fill => "fill",
+            ModRecPipeAct.Select => "select",
+            ModRecPipeAct.Press => "press",
+            ModRecPipeAct.UploadSens => "upload_sensitive",
+            ModRecPipeAct.AssertText => "assert_text",
+            ModRecPipeAct.Screenshot => "screenshot",
+            ModRecPipeAct.Illegal => "illegal_exec",
+        }
+    }
+}
+
+priv fn mod_rec_pipe_step(a: ModRecPipeAct) -> RecordedStep {
+    match (a) {
+        ModRecPipeAct.Goto => RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1:8787/" },
+        ModRecPipeAct.Click => RecordedStep { action: "click", by: "css", target: "#btn", value: "" },
+        ModRecPipeAct.Fill => RecordedStep { action: "fill", by: "css", target: "#inp", value: "hello" },
+        ModRecPipeAct.Select => RecordedStep { action: "select", by: "css", target: "#sel", value: "opt1" },
+        ModRecPipeAct.Press => RecordedStep { action: "press", by: "", target: "", value: "Enter" },
+        ModRecPipeAct.UploadSens => RecordedStep { action: "upload", by: "css", target: "/home/u/.ssh/id_rsa", value: "/home/u/.ssh/id_rsa" },
+        ModRecPipeAct.AssertText => RecordedStep { action: "assert_text", by: "css", target: "#out", value: "ok" },
+        ModRecPipeAct.Screenshot => RecordedStep { action: "screenshot", by: "css", target: "#panel", value: "" },
+        ModRecPipeAct.Illegal => RecordedStep { action: "exec", by: "css", target: "#x", value: "rm" },
+    }
+}
+
+priv fn mod_rec_pipe_mid_step(mid_kind: u8) -> RecordedStep {
+    if mid_kind == 1u8 {
+        mod_rec_pipe_step(ModRecPipeAct.Click)
+    } else if mid_kind == 2u8 {
+        mod_rec_pipe_step(ModRecPipeAct.Fill)
+    } else if mid_kind == 3u8 {
+        mod_rec_pipe_step(ModRecPipeAct.Select)
+    } else if mid_kind == 4u8 {
+        mod_rec_pipe_step(ModRecPipeAct.Press)
+    } else {
+        mod_rec_pipe_step(ModRecPipeAct.Screenshot)
+    }
+}
+
+priv fn mod_rec_pipe_steps(s: ModRecPipeState) -> Vec<RecordedStep> {
+    let steps: Vec<RecordedStep> = []
+    if s.stage >= 1u8 {
+        steps.push(mod_rec_pipe_step(ModRecPipeAct.Goto))
+    }
+    if s.stage >= 2u8 {
+        steps.push(mod_rec_pipe_mid_step(s.mid_kind))
+    }
+    if s.stage >= 3u8 {
+        steps.push(mod_rec_pipe_step(ModRecPipeAct.AssertText))
+    }
+    steps
+}
+
+priv fn mod_rec_pipe_build_state(s: ModRecPipeState) -> PersistedState {
+    let st = empty_state()
+    let _ = rec_start(mut st, StartRecBody { id: "pr1", project_id: "pp1", case_id: "pc1", title: "Pipe Verify" })
+    let steps: Vec<RecordedStep> = mod_rec_pipe_steps(s)
+    let i: u64 = 0
+    while i < steps.len() {
+        let _ = rec_step(mut st, "pr1", steps[i].clone())
+        i += 1
+    }
+    if s.stage == 3u8 {
+        let _ = rec_finish(mut st, "pr1")
+    }
+    st
+}
+
+impl verify.Model<ModRecPipeState, ModRecPipeAct> for ModRecPipeModel {
+    fn init(_m: Self, mut out: Vec<ModRecPipeState>) {
+        out.push(ModRecPipeState { stage: 0u8, mid_kind: 0u8, len: 0u8 })
+    }
+    fn actions(_m: Self, s: ModRecPipeState, mut out: Vec<ModRecPipeAct>) {
+        if s.stage == 0u8 {
+            out.push(ModRecPipeAct.Goto)
+            out.push(ModRecPipeAct.UploadSens)
+            out.push(ModRecPipeAct.Illegal)
+        } else if s.stage == 1u8 {
+            out.push(ModRecPipeAct.Click)
+            out.push(ModRecPipeAct.Fill)
+            out.push(ModRecPipeAct.Select)
+            out.push(ModRecPipeAct.Press)
+            out.push(ModRecPipeAct.Screenshot)
+            out.push(ModRecPipeAct.UploadSens)
+            out.push(ModRecPipeAct.Illegal)
+        } else if s.stage == 2u8 {
+            out.push(ModRecPipeAct.AssertText)
+            out.push(ModRecPipeAct.UploadSens)
+            out.push(ModRecPipeAct.Illegal)
+        }
+    }
+    fn step(_m: Self, s: ModRecPipeState, a: ModRecPipeAct) -> Option<ModRecPipeState> {
+        let st = mod_rec_pipe_build_state(s)
+        let candidate = mod_rec_pipe_step(a)
+        let (code, _, dirty) = rec_step(mut st, "pr1", candidate)
+        if code != 200 || !dirty {
+            return Option.None
+        }
+        match (a) {
+            ModRecPipeAct.Goto => {
+                if s.stage == 0u8 {
+                    Option.Some { value: ModRecPipeState { stage: 1u8, mid_kind: 0u8, len: 1u8 } }
+                } else {
+                    Option.None
+                }
+            },
+            ModRecPipeAct.Click => {
+                if s.stage == 1u8 { Option.Some { value: ModRecPipeState { stage: 2u8, mid_kind: 1u8, len: 2u8 } } } else { Option.None }
+            },
+            ModRecPipeAct.Fill => {
+                if s.stage == 1u8 { Option.Some { value: ModRecPipeState { stage: 2u8, mid_kind: 2u8, len: 2u8 } } } else { Option.None }
+            },
+            ModRecPipeAct.Select => {
+                if s.stage == 1u8 { Option.Some { value: ModRecPipeState { stage: 2u8, mid_kind: 3u8, len: 2u8 } } } else { Option.None }
+            },
+            ModRecPipeAct.Press => {
+                if s.stage == 1u8 { Option.Some { value: ModRecPipeState { stage: 2u8, mid_kind: 4u8, len: 2u8 } } } else { Option.None }
+            },
+            ModRecPipeAct.Screenshot => {
+                if s.stage == 1u8 { Option.Some { value: ModRecPipeState { stage: 2u8, mid_kind: 5u8, len: 2u8 } } } else { Option.None }
+            },
+            ModRecPipeAct.AssertText => {
+                if s.stage == 2u8 {
+                    let (cf, _, df) = rec_finish(mut st, "pr1")
+                    if cf == 200 && df {
+                        Option.Some { value: ModRecPipeState { stage: 3u8, mid_kind: s.mid_kind, len: 3u8 } }
+                    } else {
+                        Option.None
+                    }
+                } else {
+                    Option.None
+                }
+            },
+            ModRecPipeAct.UploadSens => Option.None,
+            ModRecPipeAct.Illegal => Option.None,
+        }
+    }
+    fn check(_m: Self, s: ModRecPipeState, mut broken: Vec<verify.FailureId>) {
+        let st = mod_rec_pipe_build_state(s)
+        if st.recordings.len() != 1 || st.recordings[0].steps.len() != s.len.to_u64() {
+            broken.push(verify.FailureId.invariant("mod_record_pipe", verify.FailureKind.Custom("pipe_len_mismatch")))
+            return
+        }
+        // Sensitive uploads and illegal actions must never pass validate_recorded_step or mutate active recording
+        if s.stage < 3u8 {
+            let (c_up, _, d_up) = rec_step(mut st, "pr1", mod_rec_pipe_step(ModRecPipeAct.UploadSens))
+            let (c_env, _, d_env) = rec_step(mut st, "pr1", RecordedStep { action: "fill", by: "css", target: "/app/.env", value: "secret" })
+            let (c_shd, _, d_shd) = rec_step(mut st, "pr1", RecordedStep { action: "screenshot", by: "css", target: "/etc/shadow", value: "" })
+            let (c_pem, _, d_pem) = rec_step(mut st, "pr1", RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1/a/../.pem" })
+            let (c_ill, _, d_ill) = rec_step(mut st, "pr1", mod_rec_pipe_step(ModRecPipeAct.Illegal))
+            let (c_met, _, d_met) = rec_step(mut st, "pr1", RecordedStep { action: "press", by: "", target: "", value: "Enter;ls" })
+            if c_up != 422 || d_up || c_env != 422 || d_env || c_shd != 422 || d_shd
+                || c_pem != 422 || d_pem || c_ill != 422 || d_ill || c_met != 422 || d_met
+                || st.recordings[0].steps.len() != s.len.to_u64() {
+                broken.push(verify.FailureId.invariant("mod_record_pipe", verify.FailureKind.Custom("sensitive_or_illegal_escaped")))
+            }
+        }
+        let compiled_steps: Vec<RecordedStep> = st.recordings[0].steps.clone()
+        let script = compile_recording_script("Pipe Verify", compiled_steps)
+        if !script.starts_with("# playwright-cli replay script: Pipe Verify\n")
+            || !script.ends_with("playwright-cli close\n")
+            || script.contains("\r")
+            || script.contains(".ssh")
+            || script.contains(".env")
+            || script.contains("/etc/shadow")
+            || script.contains(".pem") {
+            broken.push(verify.FailureId.invariant("mod_record_pipe", verify.FailureKind.Custom("script_envelope_or_leak")))
+        }
+        // First step must compile to navigation (`playwright-cli open ...`)
+        if s.stage >= 1u8 {
+            if !script.starts_with("# playwright-cli replay script: Pipe Verify\nplaywright-cli open \"http://127.0.0.1:8787/\"\n") {
+                broken.push(verify.FailureId.invariant("mod_record_pipe", verify.FailureKind.Custom("first_step_not_open_nav")))
+            }
+        }
+        // Middle step must preserve exact action compilation
+        if s.stage >= 2u8 {
+            let mid_ok = if s.mid_kind == 1u8 {
+                script.contains("playwright-cli click \"#btn\"\n")
+            } else if s.mid_kind == 2u8 {
+                script.contains("playwright-cli fill \"#inp\" \"hello\"\n")
+            } else if s.mid_kind == 3u8 {
+                script.contains("playwright-cli select \"#sel\" \"opt1\"\n")
+            } else if s.mid_kind == 4u8 {
+                script.contains("playwright-cli press \"Enter\"\n")
+            } else {
+                script.contains("playwright-cli screenshot \"css=#panel\" --filename=step-2.png\n")
+            }
+            if !mid_ok {
+                broken.push(verify.FailureId.invariant("mod_record_pipe", verify.FailureKind.Custom("middle_step_compile_mismatch")))
+            }
+        }
+        // Last step assertion must be compiled into finalized script and rejected for further steps
+        if s.stage == 3u8 {
+            let gen = st.recordings[0].generated_script
+            let saved = latest_case_script(st, "pp1", "pc1")
+            let saved_ok = match saved {
+                .Some(sv) => sv == gen,
+                .None => false,
+            }
+            if st.recordings[0].status != "finalized"
+                || st.cases.len() != 1
+                || !gen.contains("playwright-cli --raw eval --format=json ")
+                || !gen.contains("assert_text: ")
+                || !gen.ends_with("playwright-cli close\n")
+                || !saved_ok {
+                broken.push(verify.FailureId.invariant("mod_record_pipe", verify.FailureKind.Custom("final_assert_missing_or_unsaved")))
+            }
+            let (c_after, _, d_after) = rec_step(mut st, "pr1", mod_rec_pipe_step(ModRecPipeAct.Goto))
+            if c_after != 409 || d_after {
+                broken.push(verify.FailureId.invariant("mod_record_pipe", verify.FailureKind.Custom("step_accepted_after_finalize")))
+            }
+        }
+    }
+}
+
+test "mod_record: pipeline model exhaustive validation, nav/assert framing, zero leak" {
+    let sp = verify.spec<ModRecPipeModel, ModRecPipeState, ModRecPipeAct>(ModRecPipeModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "mod_record_pipeline", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 12u64
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct ModRecLivenessState {
+    /// 0 = empty, 1 = s1_active, 2 = s1_cancelled, 3 = s1_finalized,
+    /// 4 = s1_finalized_s2_active, 5 = s1_finalized_s2_cancelled, 6 = s1_finalized_s2_finalized
+    priv phase: u8,
+    /// 0 or 1 step in the current/latest session
+    priv has_step: u8,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ModRecLivenessAct {
+    StartFirst,
+    RecordStep,
+    UndoStep,
+    Abort,
+    Save,
+    StartSecond,
+}
+
+@derive(Copy)
+priv struct ModRecLivenessModel {}
+
+impl verify.Named<ModRecLivenessAct> for ModRecLivenessModel {
+    fn action_name(_m: Self, a: ModRecLivenessAct) -> str {
+        match (a) {
+            ModRecLivenessAct.StartFirst => "start_s1",
+            ModRecLivenessAct.RecordStep => "record_step",
+            ModRecLivenessAct.UndoStep => "undo_step",
+            ModRecLivenessAct.Abort => "abort_cancel",
+            ModRecLivenessAct.Save => "save_finish",
+            ModRecLivenessAct.StartSecond => "start_s2_recovery",
+        }
+    }
+}
+
+priv fn mod_rec_live_build_state(s: ModRecLivenessState) -> PersistedState {
+    let st = empty_state()
+    if s.phase == 0u8 {
+        return st
+    }
+    let _ = rec_start(mut st, StartRecBody { id: "lr_s1", project_id: "lp_rec", case_id: "lc_rec", title: "Session 1" })
+    if s.phase <= 3u8 {
+        if s.has_step == 1u8 {
+            let _ = rec_step(mut st, "lr_s1", RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1/s1" })
+        }
+        if s.phase == 2u8 {
+            let _ = rec_cancel(mut st, "lr_s1")
+        } else if s.phase == 3u8 {
+            let _ = rec_finish(mut st, "lr_s1")
+        }
+        return st
+    }
+    // phase >= 4: s1 is finalized with its marker URL so recovery/non-clobber can be checked
+    let _ = rec_step(mut st, "lr_s1", RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1/s1" })
+    let _ = rec_finish(mut st, "lr_s1")
+    let _ = rec_start(mut st, StartRecBody { id: "lr_s2", project_id: "lp_rec", case_id: "lc_rec", title: "Session 2" })
+    if s.has_step == 1u8 {
+        let _ = rec_step(mut st, "lr_s2", RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1/s2" })
+    }
+    if s.phase == 5u8 {
+        let _ = rec_cancel(mut st, "lr_s2")
+    } else if s.phase == 6u8 {
+        let _ = rec_finish(mut st, "lr_s2")
+    }
+    st
+}
+
+impl verify.Model<ModRecLivenessState, ModRecLivenessAct> for ModRecLivenessModel {
+    fn init(_m: Self, mut out: Vec<ModRecLivenessState>) {
+        out.push(ModRecLivenessState { phase: 0u8, has_step: 0u8 })
+    }
+    fn actions(_m: Self, s: ModRecLivenessState, mut out: Vec<ModRecLivenessAct>) {
+        if s.phase == 0u8 {
+            out.push(ModRecLivenessAct.StartFirst)
+        } else if s.phase == 1u8 || s.phase == 4u8 {
+            if s.has_step == 0u8 {
+                out.push(ModRecLivenessAct.RecordStep)
+            } else {
+                out.push(ModRecLivenessAct.UndoStep)
+            }
+            out.push(ModRecLivenessAct.Abort)
+            out.push(ModRecLivenessAct.Save)
+        } else if s.phase == 3u8 {
+            out.push(ModRecLivenessAct.StartSecond)
+        }
+    }
+    fn step(_m: Self, s: ModRecLivenessState, a: ModRecLivenessAct) -> Option<ModRecLivenessState> {
+        let st = mod_rec_live_build_state(s)
+        let cur_id = if s.phase >= 4u8 { "lr_s2" } else { "lr_s1" }
+        let cur_url = if s.phase >= 4u8 { "http://127.0.0.1/s2" } else { "http://127.0.0.1/s1" }
+        match (a) {
+            ModRecLivenessAct.StartFirst => {
+                let (c, _, d) = rec_start(mut st, StartRecBody { id: "lr_s1", project_id: "lp_rec", case_id: "lc_rec", title: "Session 1" })
+                if c == 200 && d {
+                    Option.Some { value: ModRecLivenessState { phase: 1u8, has_step: 0u8 } }
+                } else {
+                    Option.None
+                }
+            },
+            ModRecLivenessAct.RecordStep => {
+                let (c, _, d) = rec_step(mut st, cur_id, RecordedStep { action: "goto", by: "", target: "", value: cur_url.clone() })
+                if c == 200 && d {
+                    Option.Some { value: ModRecLivenessState { phase: s.phase, has_step: 1u8 } }
+                } else {
+                    Option.None
+                }
+            },
+            ModRecLivenessAct.UndoStep => {
+                let (c, _, d) = rec_undo(mut st, cur_id)
+                if c == 200 && d {
+                    Option.Some { value: ModRecLivenessState { phase: s.phase, has_step: 0u8 } }
+                } else {
+                    Option.None
+                }
+            },
+            ModRecLivenessAct.Abort => {
+                let (c, _, d) = rec_cancel(mut st, cur_id)
+                let next_phase = if s.phase == 1u8 { 2u8 } else { 5u8 }
+                if c == 200 && d {
+                    Option.Some { value: ModRecLivenessState { phase: next_phase, has_step: s.has_step } }
+                } else {
+                    Option.None
+                }
+            },
+            ModRecLivenessAct.Save => {
+                let (c, _, d) = rec_finish(mut st, cur_id)
+                let next_phase = if s.phase == 1u8 { 3u8 } else { 6u8 }
+                if c == 200 && d {
+                    Option.Some { value: ModRecLivenessState { phase: next_phase, has_step: s.has_step } }
+                } else {
+                    Option.None
+                }
+            },
+            ModRecLivenessAct.StartSecond => {
+                let (c, _, d) = rec_start(mut st, StartRecBody { id: "lr_s2", project_id: "lp_rec", case_id: "lc_rec", title: "Session 2" })
+                if c == 200 && d {
+                    Option.Some { value: ModRecLivenessState { phase: 4u8, has_step: 0u8 } }
+                } else {
+                    Option.None
+                }
+            },
+        }
+    }
+    fn check(_m: Self, s: ModRecLivenessState, mut broken: Vec<verify.FailureId>) {
+        let st = mod_rec_live_build_state(s)
+        let latest = latest_case_script(st, "lp_rec", "lc_rec")
+        // Recovery invariant: before any save, no script; during s2 active/aborted, s1 script is preserved
+        if s.phase <= 2u8 {
+            if !(latest is .None) {
+                broken.push(verify.FailureId.invariant("mod_record_liveness", verify.FailureKind.Custom("premature_saved_script")))
+            }
+        } else if s.phase == 3u8 {
+            let ok = match latest {
+                .Some(sc) => sc.starts_with("# playwright-cli replay script:") && sc.ends_with("playwright-cli close\n"),
+                .None => false,
+            }
+            if !ok {
+                broken.push(verify.FailureId.invariant("mod_record_liveness", verify.FailureKind.Custom("saved_s1_missing")))
+            }
+        } else if s.phase == 4u8 || s.phase == 5u8 {
+            let ok = match latest {
+                .Some(sc) => sc.contains("http://127.0.0.1/s1") && sc.ends_with("playwright-cli close\n"),
+                .None => false,
+            }
+            if !ok {
+                broken.push(verify.FailureId.invariant("mod_record_liveness", verify.FailureKind.Custom("s2_clobbered_s1_recovery")))
+            }
+        } else if s.phase == 6u8 {
+            let ok = match latest {
+                .Some(sc) => {
+                    let has_s2 = if s.has_step == 1u8 { sc.contains("http://127.0.0.1/s2") } else { true }
+                    !sc.contains("http://127.0.0.1/s1") && has_s2 && sc.ends_with("playwright-cli close\n")
+                },
+                .None => false,
+            }
+            if !ok {
+                broken.push(verify.FailureId.invariant("mod_record_liveness", verify.FailureKind.Custom("s2_finalize_did_not_advance")))
+            }
+        }
+        // Liveness / terminal reachability: every active session can immediately abort or save in 1 step
+        if s.phase == 1u8 || s.phase == 4u8 {
+            let cur_id = if s.phase == 4u8 { "lr_s2" } else { "lr_s1" }
+            let st_abort = mod_rec_live_build_state(s)
+            let (ca, _, da) = rec_cancel(mut st_abort, cur_id)
+            let st_save = mod_rec_live_build_state(s)
+            let (cs, _, ds) = rec_finish(mut st_save, cur_id)
+            if ca != 200 || !da || cs != 200 || !ds {
+                broken.push(verify.FailureId.invariant("mod_record_liveness", verify.FailureKind.Custom("active_cannot_reach_terminal")))
+            }
+        }
+        // Terminal immutability & idempotency
+        if s.phase == 2u8 || s.phase == 5u8 {
+            let cur_id = if s.phase == 5u8 { "lr_s2" } else { "lr_s1" }
+            let (ca, _, da) = rec_cancel(mut st, cur_id)
+            let (cf, _, df) = rec_finish(mut st, cur_id)
+            let (cu, _, du) = rec_undo(mut st, cur_id)
+            if ca != 200 || da || cf != 409 || df || cu != 409 || du {
+                broken.push(verify.FailureId.invariant("mod_record_liveness", verify.FailureKind.Custom("aborted_terminal_violation")))
+            }
+        } else if s.phase == 6u8 {
+            let (cf, _, df) = rec_finish(mut st, "lr_s2")
+            let (ca, _, da) = rec_cancel(mut st, "lr_s2")
+            let (cu, _, du) = rec_undo(mut st, "lr_s2")
+            if cf != 200 || df || ca != 409 || da || cu != 409 || du {
+                broken.push(verify.FailureId.invariant("mod_record_liveness", verify.FailureKind.Custom("saved_terminal_violation")))
+            }
+        }
+    }
+}
+
+test "mod_record: session recovery, abort, save liveness and terminal reachability" {
+    let sp = verify.spec<ModRecLivenessModel, ModRecLivenessState, ModRecLivenessAct>(ModRecLivenessModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "mod_record_liveness", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 13u64
+}
+

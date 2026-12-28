@@ -27,7 +27,7 @@ window.__ModuleLoader__.load({
 
     async function resolveHost(signal) {
       try {
-        const res = await fetch('api/autoskill.host', { credentials: 'same-origin', cache: 'no-store', signal });
+        const res = await fetch('/api/autoskill.host', { credentials: 'same-origin', cache: 'no-store', signal });
         if (res.ok) {
           const data = await res.json();
           if (data?.status === 'starting') return { starting: true, origin: null };

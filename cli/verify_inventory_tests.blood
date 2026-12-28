@@ -1,0 +1,578 @@
+namespace autoskill_bin
+
+// ============================================================================
+// mod_inventory — inventory.blood pure function verification (pkg/verify)
+// ============================================================================
+
+test "mod_inventory: inventory_control_id determinism non-empty and sensitivity" {
+    verify.property(verify.TrialOptions { name: "mod_inv_control_id", seed: 1201u64, trials: 120u64 }) { mut t =>
+        let page = ["home", "login", "checkout"][t.pick(3)]
+        let other_page = if page == "home" { "settings" } else { "home" }
+        let sel = ["button.save", "#submit", "input[name='email']", "a.nav-link"][t.pick(4)]
+        let other_sel = if sel == "button.save" { "button.cancel" } else { "button.save" }
+        let frame_path: Vec<str> = if t.pick(2) == 0 { [] } else { ["iframe#app"] }
+        let shadow_path: Vec<str> = if t.pick(2) == 0 { [] } else { ["my-widget"] }
+
+        let c1 = InvControlInput {
+            control_id: "",
+            page_id: "",
+            selector: sel.clone(),
+            label: "Act",
+            control_kind: "button",
+            frame_path: frame_path.clone(),
+            shadow_path: shadow_path.clone()
+        }
+        let c_diff_sel = InvControlInput {
+            control_id: "",
+            page_id: "",
+            selector: other_sel,
+            label: "Act",
+            control_kind: "button",
+            frame_path: frame_path.clone(),
+            shadow_path: shadow_path.clone()
+        }
+        let c_diff_frame = InvControlInput {
+            control_id: "",
+            page_id: "",
+            selector: sel.clone(),
+            label: "Act",
+            control_kind: "button",
+            frame_path: if frame_path.len() == 0 { ["iframe#alt"] } else { [] },
+            shadow_path: shadow_path
+        }
+
+        let id1 = inventory_control_id(page, c1.clone())
+        let id2 = inventory_control_id(page, c1.clone())
+        let id_other_page = inventory_control_id(other_page, c1.clone())
+        let id_other_sel = inventory_control_id(page, c_diff_sel)
+        let id_other_frame = inventory_control_id(page, c_diff_frame)
+
+        id1 != ""
+            && id1 == id2
+            && id1.starts_with("ctrl_")
+            && id1.len() == 29
+            && is_valid_id(id1)
+            && id1 != id_other_page
+            && id1 != id_other_sel
+            && id1 != id_other_frame
+    }
+}
+
+test "mod_inventory: put_inventory_snapshot write update idempotence and dedup" {
+    verify.property(verify.TrialOptions { name: "mod_inv_put_dedup", seed: 1202u64, trials: 100u64 }) { mut t =>
+        let page_id = ["home", "form", "admin"][t.pick(3)]
+        let sel = ["button.save", "#login", "input[name='q']"][t.pick(3)]
+        let st = empty_state()
+        let _ = upsert_project(mut st, ProjectItem { id: "inv_p1", name: "Inv P1", base_url: "http://127.0.0.1:8787" })
+
+        let c_first = InvControlInput { control_id: "", page_id: "", selector: sel.clone(), label: "First", control_kind: "button" }
+        let c_dup = InvControlInput { control_id: "", page_id: "", selector: sel.clone(), label: "Second", control_kind: "button" }
+        let c_updated = InvControlInput { control_id: "", page_id: "", selector: sel.clone(), label: "Updated", control_kind: "button" }
+
+        let page = InventoryPage { page_id: page_id.clone(), url: "http://127.0.0.1:8787/$page_id", title: "Page" }
+        let snap_dup = InventorySnapshot { page: page.clone(), controls: [c_first.clone(), c_dup] }
+        let snap_upd = InventorySnapshot { page: page, controls: [c_updated] }
+
+        // First write deduplicates the two controls with identical derived control_id
+        let (code1, body1, changed1) = put_inventory_snapshot(mut st, "inv_p1", snap_dup.clone())
+        // Re-writing identical snapshot is idempotent (changed == false)
+        let (code2, body2, changed2) = put_inventory_snapshot(mut st, "inv_p1", snap_dup)
+        // Updating snapshot replaces in-place without duplicating page entry
+        let (code3, body3, changed3) = put_inventory_snapshot(mut st, "inv_p1", snap_upd)
+
+        code1 == 200 && changed1
+            && body1.contains("\"total_controls\":1")
+            && body1.contains("\"merged\":1")
+            && body1.contains("\"changed\":true")
+            && code2 == 200 && !changed2
+            && body2.contains("\"changed\":false")
+            && code3 == 200 && changed3
+            && body3.contains("\"total_controls\":1")
+            && body3.contains("\"merged\":0")
+            && body3.contains("\"changed\":true")
+            && st.inventory.len() == 1
+            && st.inventory[0].snapshot.controls.len() == 1
+            && st.inventory[0].snapshot.controls[0].label == "Updated"
+    }
+}
+
+test "mod_inventory: put_inventory_snapshot cross-project isolation and validation" {
+    verify.property(verify.TrialOptions { name: "mod_inv_put_isolation", seed: 1203u64, trials: 100u64 }) { mut t =>
+        let page_id = ["home", "orders"][t.pick(2)]
+        let bad_url = [
+            "http://127.0.0.1:8787/p?q=1",
+            "http://127.0.0.1:8787/p#frag",
+            "file:///etc/passwd",
+            "javascript:alert(1)"
+        ][t.pick(4)]
+
+        let st = empty_state()
+        let _ = upsert_project(mut st, ProjectItem { id: "proj_a", name: "A", base_url: "http://127.0.0.1:8787" })
+        let _ = upsert_project(mut st, ProjectItem { id: "proj_b", name: "B", base_url: "http://127.0.0.1:8787" })
+
+        let ctrl = InvControlInput { control_id: "", page_id: "", selector: "#ok", label: "OK", control_kind: "button" }
+        let good_snap = InventorySnapshot {
+            page: InventoryPage { page_id: page_id.clone(), url: "http://127.0.0.1:8787/$page_id", title: "Good" },
+            controls: [ctrl.clone()]
+        }
+        let bad_url_snap = InventorySnapshot {
+            page: InventoryPage { page_id: page_id.clone(), url: bad_url.clone(), title: "Bad" },
+            controls: [ctrl.clone()]
+        }
+        let bad_ctrl_snap = InventorySnapshot {
+            page: InventoryPage { page_id: page_id.clone(), url: "http://127.0.0.1:8787/ok", title: "BadCtrl" },
+            controls: [InvControlInput { control_id: "", page_id: "other_page", selector: "#ok", label: "OK", control_kind: "button" }]
+        }
+
+        let (c_bad_pid, _, d_bad_pid) = put_inventory_snapshot(mut st, "a/b", good_snap.clone())
+        let (c_missing, _, d_missing) = put_inventory_snapshot(mut st, "ghost", good_snap.clone())
+        let (c_bad_url, _, d_bad_url) = put_inventory_snapshot(mut st, "proj_a", bad_url_snap)
+        let (c_bad_ctrl, _, d_bad_ctrl) = put_inventory_snapshot(mut st, "proj_a", bad_ctrl_snap)
+        let (c_ok, _, d_ok) = put_inventory_snapshot(mut st, "proj_a", good_snap)
+
+        let (_, body_a) = get_project_inventory_json(st, "proj_a")
+        let (_, body_b) = get_project_inventory_json(st, "proj_b")
+
+        c_bad_pid == 400 && !d_bad_pid
+            && c_missing == 404 && !d_missing
+            && c_bad_url == 400 && !d_bad_url
+            && c_bad_ctrl == 400 && !d_bad_ctrl
+            && c_ok == 200 && d_ok
+            && body_a.contains("\"total_pages\":1")
+            && body_a.contains("\"total_controls\":1")
+            && body_b.contains("\"total_pages\":0")
+            && body_b.contains("\"total_controls\":0")
+    }
+}
+
+test "mod_inventory: get_project_inventory_json empty non-empty and error JSON" {
+    verify.property(verify.TrialOptions { name: "mod_inv_get_json", seed: 1204u64, trials: 100u64 }) { mut t =>
+        let n_controls = [0u64, 1u64, 2u64][t.pick(3)]
+        let st = empty_state()
+        let _ = upsert_project(mut st, ProjectItem { id: "gp1", name: "GP1", base_url: "http://127.0.0.1:8787" })
+
+        let (code_bad, body_bad) = get_project_inventory_json(st, "bad id")
+        let (code_404, body_404) = get_project_inventory_json(st, "unknown_proj")
+
+        let (code_empty, body_empty) = get_project_inventory_json(st, "gp1")
+        let empty_ok = code_empty == 200
+            && body_empty.starts_with("{")
+            && body_empty.ends_with("}")
+            && body_empty.contains("\"ok\":true")
+            && body_empty.contains("\"project_id\":\"gp1\"")
+            && body_empty.contains("\"pages\":[]")
+            && body_empty.contains("\"controls\":[]")
+            && body_empty.contains("\"total_pages\":0")
+            && body_empty.contains("\"total_controls\":0")
+
+        let ctrls: Vec<InvControlInput> = []
+        for i in 0..n_controls {
+            ctrls.push(InvControlInput {
+                control_id: "",
+                page_id: "",
+                selector: "#btn_$i",
+                label: "Btn $i",
+                control_kind: "button"
+            })
+        }
+        let snap = InventorySnapshot {
+            page: InventoryPage { page_id: "dash", url: "http://127.0.0.1:8787/dash", title: "Dashboard" },
+            controls: ctrls
+        }
+        let (c_put, _, _) = put_inventory_snapshot(mut st, "gp1", snap)
+        let (code_filled, body_filled) = get_project_inventory_json(st, "gp1")
+        let filled_ok = c_put == 200
+            && code_filled == 200
+            && body_filled.starts_with("{")
+            && body_filled.ends_with("}")
+            && body_filled.contains("\"ok\":true")
+            && body_filled.contains("\"project_id\":\"gp1\"")
+            && body_filled.contains("\"total_pages\":1")
+            && body_filled.contains("\"total_controls\":$n_controls")
+            && body_filled.contains("\"page_id\":\"dash\"")
+
+        code_bad == 400 && body_bad == "{\"error\":\"invalid_project_id\"}"
+            && code_404 == 404 && body_404 == "{\"error\":\"project_not_found\"}"
+            && empty_ok
+            && filled_ok
+    }
+}
+
+test "mod_inventory: inventory_eval_js structure and safe page_id encoding" {
+    verify.property(verify.TrialOptions { name: "mod_inv_eval_js", seed: 1205u64, trials: 80u64 }) { mut t =>
+        let page_id = ["home", "settings-2", "a\"b;alert(1)"][t.pick(3)]
+        let js = inventory_eval_js(page_id)
+        let encoded = std.json.encode(page_id)
+        js.starts_with("() => {")
+            && js.ends_with("}")
+            && js.contains("const page_id = $encoded;")
+            && js.contains("querySelectorAll")
+            && js.contains("shadowRoot")
+            && js.contains("dest.origin + dest.pathname")
+            && js.contains("controls.push(")
+            && js.contains("return {page: {page_id")
+    }
+}
+
+// ============================================================================
+// 6. Exhaustive FSM: multi-project / multi-page snapshot store (InvStoreModel)
+//    Proves: latest-snapshot overwrite semantics, cross-project isolation,
+//    normalized control ID determinism/idempotency/non-emptiness, and
+//    unchanged state on invalid project ID or unknown project.
+// ============================================================================
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct InvStoreState {
+    priv p1_home: u8, // 0 = absent, 1 = v1, 2 = v2
+    priv p1_form: u8, // 0 = absent, 1 = v1
+    priv p2_home: u8, // 0 = absent, 1 = v1, 2 = v2
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum InvStoreAct {
+    PutP1HomeV1,
+    PutP1HomeV2,
+    PutP1FormV1,
+    PutP2HomeV1,
+    PutP2HomeV2,
+}
+
+@derive(Copy)
+priv struct InvStoreModel {}
+
+impl verify.Named<InvStoreAct> for InvStoreModel {
+    fn action_name(_m: Self, a: InvStoreAct) -> str {
+        match (a) {
+            InvStoreAct.PutP1HomeV1 => "put_p1_home_v1",
+            InvStoreAct.PutP1HomeV2 => "put_p1_home_v2",
+            InvStoreAct.PutP1FormV1 => "put_p1_form_v1",
+            InvStoreAct.PutP2HomeV1 => "put_p2_home_v1",
+            InvStoreAct.PutP2HomeV2 => "put_p2_home_v2",
+        }
+    }
+}
+
+priv fn make_inv_store_snap(page_id: str, url: str, sel: str, label: str) -> InventorySnapshot {
+    InventorySnapshot {
+        page: InventoryPage { page_id: page_id.clone(), url: url.clone(), title: label.clone() },
+        controls: [InvControlInput {
+            control_id: "",
+            page_id: "",
+            selector: sel.clone(),
+            label: label.clone(),
+            control_kind: "button"
+        }]
+    }
+}
+
+priv fn build_inv_store_state(s: InvStoreState) -> PersistedState {
+    let st = empty_state()
+    let _ = upsert_project(mut st, ProjectItem { id: "proj_a", name: "Proj A", base_url: "http://127.0.0.1:8787" })
+    let _ = upsert_project(mut st, ProjectItem { id: "proj_b", name: "Proj B", base_url: "http://127.0.0.1:8788" })
+    if s.p1_home == 1u8 {
+        let _ = put_inventory_snapshot(mut st, "proj_a", make_inv_store_snap("home", "http://127.0.0.1:8787/home", "#save", "AHomeV1"))
+    } else if s.p1_home == 2u8 {
+        let _ = put_inventory_snapshot(mut st, "proj_a", make_inv_store_snap("home", "http://127.0.0.1:8787/home", "#save", "AHomeV2"))
+    }
+    if s.p1_form == 1u8 {
+        let _ = put_inventory_snapshot(mut st, "proj_a", make_inv_store_snap("form", "http://127.0.0.1:8787/form", "#submit", "AFormV1"))
+    }
+    if s.p2_home == 1u8 {
+        let _ = put_inventory_snapshot(mut st, "proj_b", make_inv_store_snap("home", "http://127.0.0.1:8788/home", "#save", "BHomeV1"))
+    } else if s.p2_home == 2u8 {
+        let _ = put_inventory_snapshot(mut st, "proj_b", make_inv_store_snap("home", "http://127.0.0.1:8788/home", "#save", "BHomeV2"))
+    }
+    st
+}
+
+priv fn inv_store_label_for(st: PersistedState, pid: str, page_id: str) -> str {
+    for item in st.inventory {
+        if item.project_id == pid && item.snapshot.page.page_id == page_id && item.snapshot.controls.len() == 1 {
+            return item.snapshot.controls[0].label.clone()
+        }
+    }
+    ""
+}
+
+impl verify.Model<InvStoreState, InvStoreAct> for InvStoreModel {
+    fn init(_m: Self, mut out: Vec<InvStoreState>) {
+        out.push(InvStoreState { p1_home: 0u8, p1_form: 0u8, p2_home: 0u8 })
+    }
+    fn actions(_m: Self, _s: InvStoreState, mut out: Vec<InvStoreAct>) {
+        out.push(InvStoreAct.PutP1HomeV1)
+        out.push(InvStoreAct.PutP1HomeV2)
+        out.push(InvStoreAct.PutP1FormV1)
+        out.push(InvStoreAct.PutP2HomeV1)
+        out.push(InvStoreAct.PutP2HomeV2)
+    }
+    fn step(_m: Self, s: InvStoreState, a: InvStoreAct) -> Option<InvStoreState> {
+        let st = build_inv_store_state(s)
+        let next = s
+        let want_changed = false
+        let (code, _, changed) = match (a) {
+            InvStoreAct.PutP1HomeV1 => {
+                next.p1_home = 1u8
+                want_changed = s.p1_home != 1u8
+                put_inventory_snapshot(mut st, "proj_a", make_inv_store_snap("home", "http://127.0.0.1:8787/home", "#save", "AHomeV1"))
+            },
+            InvStoreAct.PutP1HomeV2 => {
+                next.p1_home = 2u8
+                want_changed = s.p1_home != 2u8
+                put_inventory_snapshot(mut st, "proj_a", make_inv_store_snap("home", "http://127.0.0.1:8787/home", "#save", "AHomeV2"))
+            },
+            InvStoreAct.PutP1FormV1 => {
+                next.p1_form = 1u8
+                want_changed = s.p1_form != 1u8
+                put_inventory_snapshot(mut st, "proj_a", make_inv_store_snap("form", "http://127.0.0.1:8787/form", "#submit", "AFormV1"))
+            },
+            InvStoreAct.PutP2HomeV1 => {
+                next.p2_home = 1u8
+                want_changed = s.p2_home != 1u8
+                put_inventory_snapshot(mut st, "proj_b", make_inv_store_snap("home", "http://127.0.0.1:8788/home", "#save", "BHomeV1"))
+            },
+            InvStoreAct.PutP2HomeV2 => {
+                next.p2_home = 2u8
+                want_changed = s.p2_home != 2u8
+                put_inventory_snapshot(mut st, "proj_b", make_inv_store_snap("home", "http://127.0.0.1:8788/home", "#save", "BHomeV2"))
+            },
+        }
+        if code != 200 || changed != want_changed { return Option.None }
+        Option.Some { value: next }
+    }
+    fn check(_m: Self, s: InvStoreState, mut broken: Vec<verify.FailureId>) {
+        let st = build_inv_store_state(s)
+        let want_a: u64 = (if s.p1_home != 0u8 { 1 } else { 0 }) + (if s.p1_form != 0u8 { 1 } else { 0 })
+        let want_b: u64 = if s.p2_home != 0u8 { 1 } else { 0 }
+        let want_total = want_a + want_b
+
+        if st.inventory.len() != want_total {
+            broken.push(verify.FailureId.invariant("inv_store", verify.FailureKind.Custom("entry_count_mismatch")))
+        }
+
+        // Latest-snapshot overwrite semantics
+        let want_a_home = if s.p1_home == 1u8 { "AHomeV1" } else if s.p1_home == 2u8 { "AHomeV2" } else { "" }
+        let want_a_form = if s.p1_form == 1u8 { "AFormV1" } else { "" }
+        let want_b_home = if s.p2_home == 1u8 { "BHomeV1" } else if s.p2_home == 2u8 { "BHomeV2" } else { "" }
+        if inv_store_label_for(st, "proj_a", "home") != want_a_home
+            || inv_store_label_for(st, "proj_a", "form") != want_a_form
+            || inv_store_label_for(st, "proj_b", "home") != want_b_home {
+            broken.push(verify.FailureId.invariant("inv_store", verify.FailureKind.Custom("overwrite_semantics_mismatch")))
+        }
+
+        // Cross-project isolation on read API
+        let (code_a, body_a) = get_project_inventory_json(st, "proj_a")
+        let (code_b, body_b) = get_project_inventory_json(st, "proj_b")
+        if code_a != 200 || code_b != 200
+            || !body_a.contains("\"total_pages\":$want_a")
+            || !body_a.contains("\"total_controls\":$want_a")
+            || !body_b.contains("\"total_pages\":$want_b")
+            || !body_b.contains("\"total_controls\":$want_b")
+            || body_a.contains("BHome")
+            || body_b.contains("AHome")
+            || body_b.contains("AForm") {
+            broken.push(verify.FailureId.invariant("inv_store", verify.FailureKind.Custom("cross_project_isolation_broken")))
+        }
+
+        // Control ID normalization, non-emptiness, validity, and idempotency
+        for entry in st.inventory {
+            let pid_page = entry.snapshot.page.page_id.clone()
+            for c in entry.snapshot.controls {
+                let re_id = inventory_control_id(pid_page, c.clone())
+                if c.page_id != pid_page
+                    || c.control_id == ""
+                    || !c.control_id.starts_with("ctrl_")
+                    || c.control_id.len() != 29
+                    || !is_valid_id(c.control_id)
+                    || c.control_id != re_id {
+                    broken.push(verify.FailureId.invariant("inv_store", verify.FailureKind.Custom("control_id_invariant_broken")))
+                }
+            }
+        }
+
+        // Invalid project_id and unknown project must fail without mutating state
+        let probe = make_inv_store_snap("probe", "http://127.0.0.1:8787/probe", "#p", "Probe")
+        let (c_bad, _, d_bad) = put_inventory_snapshot(mut st, "a/b", probe.clone())
+        let (c_miss, _, d_miss) = put_inventory_snapshot(mut st, "ghost", probe)
+        if c_bad != 400 || d_bad || c_miss != 404 || d_miss || st.inventory.len() != want_total {
+            broken.push(verify.FailureId.invariant("inv_store", verify.FailureKind.Custom("invalid_project_mutated")))
+        }
+    }
+}
+
+test "mod_inventory: snapshot store multi-project overwrite and ID FSM exhaustive proof" {
+    let sp = verify.spec<InvStoreModel, InvStoreState, InvStoreAct>(InvStoreModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "mod_inv_store_fsm", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 18u64
+}
+
+// ============================================================================
+// 7. Exhaustive FSM: element set boundary & deduplication (InvControlSetModel)
+//    Proves: empty/single/duplicate/distinct/mixed element sets maintain
+//    exact total_controls, merged count, unique control IDs, latest-write-wins
+//    merge, idempotent rewrite, and safe rejection of invalid control inputs.
+// ============================================================================
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct InvControlSetState {
+    priv mode: u8, // 0=none, 1=empty, 2=single_v1, 3=dup_v2, 4=two_v1, 5=two_plus_dup_v2
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum InvControlSetAct {
+    PutEmpty,
+    PutSingle,
+    PutDupSame,
+    PutTwoDistinct,
+    PutTwoPlusDup,
+}
+
+@derive(Copy)
+priv struct InvControlSetModel {}
+
+impl verify.Named<InvControlSetAct> for InvControlSetModel {
+    fn action_name(_m: Self, a: InvControlSetAct) -> str {
+        match (a) {
+            InvControlSetAct.PutEmpty => "put_empty",
+            InvControlSetAct.PutSingle => "put_single",
+            InvControlSetAct.PutDupSame => "put_dup_same",
+            InvControlSetAct.PutTwoDistinct => "put_two_distinct",
+            InvControlSetAct.PutTwoPlusDup => "put_two_plus_dup",
+        }
+    }
+}
+
+priv fn make_inv_set_snap(mode: u8) -> InventorySnapshot {
+    let page = InventoryPage { page_id: "dash", url: "http://127.0.0.1:8787/dash", title: "Dash" }
+    let controls: Vec<InvControlInput> = []
+    if mode == 2u8 {
+        controls.push(InvControlInput { control_id: "", page_id: "", selector: "#a", label: "A1", control_kind: "button" })
+    } else if mode == 3u8 {
+        controls.push(InvControlInput { control_id: "", page_id: "", selector: "#a", label: "A1", control_kind: "button" })
+        controls.push(InvControlInput { control_id: "", page_id: "", selector: "#a", label: "A2", control_kind: "button" })
+    } else if mode == 4u8 {
+        controls.push(InvControlInput { control_id: "", page_id: "", selector: "#a", label: "A1", control_kind: "button" })
+        controls.push(InvControlInput { control_id: "", page_id: "", selector: "#b", label: "B1", control_kind: "button" })
+    } else if mode == 5u8 {
+        controls.push(InvControlInput { control_id: "", page_id: "", selector: "#a", label: "A1", control_kind: "button" })
+        controls.push(InvControlInput { control_id: "", page_id: "", selector: "#b", label: "B1", control_kind: "button" })
+        controls.push(InvControlInput { control_id: "", page_id: "", selector: "#a", label: "A2", control_kind: "button" })
+    }
+    InventorySnapshot { page: page, controls: controls }
+}
+
+priv fn build_inv_set_state(s: InvControlSetState) -> PersistedState {
+    let st = empty_state()
+    let _ = upsert_project(mut st, ProjectItem { id: "set_p1", name: "Set P1", base_url: "http://127.0.0.1:8787" })
+    if s.mode != 0u8 {
+        let _ = put_inventory_snapshot(mut st, "set_p1", make_inv_set_snap(s.mode))
+    }
+    st
+}
+
+priv fn inv_set_expected_counts(mode: u8) -> (u64, u64) {
+    if mode == 1u8 { return (0u64, 0u64) }
+    if mode == 2u8 { return (1u64, 0u64) }
+    if mode == 3u8 { return (1u64, 1u64) }
+    if mode == 4u8 { return (2u64, 0u64) }
+    if mode == 5u8 { return (2u64, 1u64) }
+    (0u64, 0u64)
+}
+
+impl verify.Model<InvControlSetState, InvControlSetAct> for InvControlSetModel {
+    fn init(_m: Self, mut out: Vec<InvControlSetState>) {
+        out.push(InvControlSetState { mode: 0u8 })
+    }
+    fn actions(_m: Self, _s: InvControlSetState, mut out: Vec<InvControlSetAct>) {
+        out.push(InvControlSetAct.PutEmpty)
+        out.push(InvControlSetAct.PutSingle)
+        out.push(InvControlSetAct.PutDupSame)
+        out.push(InvControlSetAct.PutTwoDistinct)
+        out.push(InvControlSetAct.PutTwoPlusDup)
+    }
+    fn step(_m: Self, s: InvControlSetState, a: InvControlSetAct) -> Option<InvControlSetState> {
+        let next_mode: u8 = match (a) {
+            InvControlSetAct.PutEmpty => 1u8,
+            InvControlSetAct.PutSingle => 2u8,
+            InvControlSetAct.PutDupSame => 3u8,
+            InvControlSetAct.PutTwoDistinct => 4u8,
+            InvControlSetAct.PutTwoPlusDup => 5u8,
+        }
+        let st = build_inv_set_state(s)
+        let (code, body, changed) = put_inventory_snapshot(mut st, "set_p1", make_inv_set_snap(next_mode))
+        let (want_total, want_merged) = inv_set_expected_counts(next_mode)
+        let want_changed = next_mode != s.mode
+        if code != 200
+            || changed != want_changed
+            || !body.contains("\"total_controls\":$want_total")
+            || !body.contains("\"merged\":$want_merged") {
+            return Option.None
+        }
+        Option.Some { value: InvControlSetState { mode: next_mode } }
+    }
+    fn check(_m: Self, s: InvControlSetState, mut broken: Vec<verify.FailureId>) {
+        let st = build_inv_set_state(s)
+        let want_pages: u64 = if s.mode == 0u8 { 0 } else { 1 }
+        let (want_total, _) = inv_set_expected_counts(s.mode)
+
+        if st.inventory.len() != want_pages {
+            broken.push(verify.FailureId.invariant("inv_set", verify.FailureKind.Custom("page_entry_count_mismatch")))
+        }
+
+        let (code_get, body_get) = get_project_inventory_json(st, "set_p1")
+        if code_get != 200
+            || !body_get.contains("\"total_pages\":$want_pages")
+            || !body_get.contains("\"total_controls\":$want_total") {
+            broken.push(verify.FailureId.invariant("inv_set", verify.FailureKind.Custom("get_json_count_mismatch")))
+        }
+
+        if s.mode != 0u8 {
+            let ctrls = st.inventory[0].snapshot.controls
+            if ctrls.len() != want_total {
+                broken.push(verify.FailureId.invariant("inv_set", verify.FailureKind.Custom("stored_control_count_mismatch")))
+            }
+            // Control ID uniqueness and deterministic normalization
+            let seen: Vec<str> = []
+            for c in ctrls {
+                let re_id = inventory_control_id("dash", c.clone())
+                if c.control_id == "" || c.control_id != re_id || seen.any({ id => id == c.control_id }) {
+                    broken.push(verify.FailureId.invariant("inv_set", verify.FailureKind.Custom("control_id_not_unique_or_norm")))
+                }
+                seen.push(c.control_id.clone())
+            }
+            // Latest-write-wins label check for merged duplicate cases
+            if (s.mode == 3u8 || s.mode == 5u8) && ctrls[0].label != "A2" {
+                broken.push(verify.FailureId.invariant("inv_set", verify.FailureKind.Custom("dup_merge_lost_latest")))
+            }
+            if (s.mode == 4u8 || s.mode == 5u8) && ctrls[1].label != "B1" {
+                broken.push(verify.FailureId.invariant("inv_set", verify.FailureKind.Custom("distinct_control_corrupted")))
+            }
+            // Idempotent re-write of current snapshot returns changed == false
+            let (code_idem, _, changed_idem) = put_inventory_snapshot(mut st, "set_p1", make_inv_set_snap(s.mode))
+            if code_idem != 200 || changed_idem {
+                broken.push(verify.FailureId.invariant("inv_set", verify.FailureKind.Custom("rewrite_not_idempotent")))
+            }
+        }
+
+        // Invalid control boundaries (blank selector, mismatched page_id) rejected without mutation
+        let bad_sel = InventorySnapshot {
+            page: InventoryPage { page_id: "dash", url: "http://127.0.0.1:8787/dash", title: "Dash" },
+            controls: [InvControlInput { control_id: "", page_id: "", selector: "   ", label: "Bad", control_kind: "button" }]
+        }
+        let bad_page = InventorySnapshot {
+            page: InventoryPage { page_id: "dash", url: "http://127.0.0.1:8787/dash", title: "Dash" },
+            controls: [InvControlInput { control_id: "", page_id: "other", selector: "#a", label: "Bad", control_kind: "button" }]
+        }
+        let (c_sel, _, d_sel) = put_inventory_snapshot(mut st, "set_p1", bad_sel)
+        let (c_pg, _, d_pg) = put_inventory_snapshot(mut st, "set_p1", bad_page)
+        if c_sel != 400 || d_sel || c_pg != 400 || d_pg || st.inventory.len() != want_pages {
+            broken.push(verify.FailureId.invariant("inv_set", verify.FailureKind.Custom("invalid_control_mutated")))
+        }
+    }
+}
+
+test "mod_inventory: control element set boundary and dedup FSM exhaustive proof" {
+    let sp = verify.spec<InvControlSetModel, InvControlSetState, InvControlSetAct>(InvControlSetModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "mod_inv_control_set_fsm", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 6u64
+}
+

@@ -1,0 +1,468 @@
+namespace autoskill_bin
+
+// ============================================================================
+// replay.blood — Pure function formal verification tests (pkg/verify)
+// ============================================================================
+
+test "mod_replay: replay_valid_steps enforces finalized status, length, head/tail, and step validity" {
+    verify.property(verify.TrialOptions { name: "mod_replay_valid_steps", seed: 1601u64, trials: 120u64 }) { mut t =>
+        let goto_http = RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1:8787/" }
+        let goto_https = RecordedStep { action: "goto", by: "", target: "", value: "https://example.test/app" }
+        let goto_bad = RecordedStep { action: "goto", by: "", target: "", value: "file:///etc/passwd" }
+        let click_ok = RecordedStep { action: "click", by: "css", target: "#submit", value: "" }
+        let bad_action = RecordedStep { action: "shell", by: "css", target: "#x", value: "ls" }
+        let tail_vis = RecordedStep { action: "assert_visible", by: "css", target: "#done", value: "" }
+        let tail_txt = RecordedStep { action: "assert_text", by: "testid", target: "status", value: "ok" }
+        let tail_ok = if t.pick(2) == 0 { tail_vis.clone() } else { tail_txt.clone() }
+        let head_ok = if t.pick(2) == 0 { goto_http.clone() } else { goto_https.clone() }
+        let bad_status = ["draft", "recording", "cancelled", ""][t.pick(4)]
+
+        let valid_min = RecordingSession {
+            id: "r1", project_id: "p", case_id: "c", title: "T", status: "finalized",
+            steps: [head_ok.clone(), tail_ok.clone()], generated_script: ""
+        }
+        let valid_mid = RecordingSession {
+            id: "r2", project_id: "p", case_id: "c", title: "T", status: "finalized",
+            steps: [head_ok.clone(), click_ok.clone(), goto_https.clone(), tail_ok.clone()], generated_script: ""
+        }
+        let non_finalized = RecordingSession {
+            id: "r3", project_id: "p", case_id: "c", title: "T", status: bad_status.clone(),
+            steps: [head_ok.clone(), tail_ok.clone()], generated_script: ""
+        }
+        let too_short_0 = RecordingSession {
+            id: "r4", project_id: "p", case_id: "c", title: "T", status: "finalized",
+            steps: [], generated_script: ""
+        }
+        let too_short_1 = RecordingSession {
+            id: "r5", project_id: "p", case_id: "c", title: "T", status: "finalized",
+            steps: [head_ok.clone()], generated_script: ""
+        }
+        let bad_head_action = RecordingSession {
+            id: "r6", project_id: "p", case_id: "c", title: "T", status: "finalized",
+            steps: [click_ok.clone(), tail_ok.clone()], generated_script: ""
+        }
+        let bad_head_url = RecordingSession {
+            id: "r7", project_id: "p", case_id: "c", title: "T", status: "finalized",
+            steps: [goto_bad.clone(), tail_ok.clone()], generated_script: ""
+        }
+        let bad_mid_url = RecordingSession {
+            id: "r8", project_id: "p", case_id: "c", title: "T", status: "finalized",
+            steps: [head_ok.clone(), goto_bad, tail_ok.clone()], generated_script: ""
+        }
+        let bad_mid_step = RecordingSession {
+            id: "r9", project_id: "p", case_id: "c", title: "T", status: "finalized",
+            steps: [head_ok.clone(), bad_action, tail_ok], generated_script: ""
+        }
+        let bad_tail = RecordingSession {
+            id: "r10", project_id: "p", case_id: "c", title: "T", status: "finalized",
+            steps: [head_ok, click_ok], generated_script: ""
+        }
+
+        replay_valid_steps(valid_min)
+            && replay_valid_steps(valid_mid)
+            && !replay_valid_steps(non_finalized)
+            && !replay_valid_steps(too_short_0)
+            && !replay_valid_steps(too_short_1)
+            && !replay_valid_steps(bad_head_action)
+            && !replay_valid_steps(bad_head_url)
+            && !replay_valid_steps(bad_mid_url)
+            && !replay_valid_steps(bad_mid_step)
+            && !replay_valid_steps(bad_tail)
+    }
+}
+
+test "mod_replay: extract_pw_error_line prioritizes error lines, skips headers, and scrubs secrets" {
+    verify.property(verify.TrialOptions { name: "mod_replay_extract_err", seed: 1602u64, trials: 120u64 }) { mut t =>
+        let prio = [
+            "Error: locator resolved to hidden element",
+            "strict mode violation: locator('button') resolved to 2 elements",
+            "Timeout 4000ms exceeded"
+        ][t.pick(3)]
+        let secret = ["tok_err_1", "tok_err_2", "tok_err_3"][t.pick(3)]
+        let picked = extract_pw_error_line("### Error\n### Snapshot\n  \n  $prio  \ntrailing noise")
+        let fallback = extract_pw_error_line("### Error\n### Page\nfirst note\nlast detail line")
+        let only_headers = extract_pw_error_line("### Error\n### Section\n   \n\t")
+        let scrubbed = extract_pw_error_line("Error: auth failed Bearer $secret")
+        let long_in = "Error: "
+        let k: u64 = 0
+        while k < 26 {
+            long_in = "${long_in}0123456789"
+            k += 1
+        }
+        let capped = extract_pw_error_line(long_in)
+
+        picked == prio
+            && fallback == "last detail line"
+            && only_headers == ""
+            && !scrubbed.contains(secret)
+            && scrubbed.contains("Error: auth failed")
+            && capped.len() <= 180
+    }
+}
+
+test "mod_replay: format_ui_failure uses 1-based step index, redacts target and detail, and omits empty detail" {
+    verify.property(verify.TrialOptions { name: "mod_replay_fmt_fail", seed: 1603u64, trials: 120u64 }) { mut t =>
+        let idx = t.pick(25)
+        let secret = ["tok_tgt_a", "tok_tgt_b", "tok_det_c"][t.pick(3)]
+        let code = ["step_click_failed", "locator_not_found", "replay_timeout"][t.pick(3)]
+        let step_full = RecordedStep { action: "click", by: "css", target: "Bearer $secret #save", value: "" }
+        let step_empty = RecordedStep { action: "reload", by: "", target: "", value: "" }
+        let step_by_only = RecordedStep { action: "assert_visible", by: "testid", target: "", value: "" }
+
+        let d_full = format_ui_failure(idx, step_full, code, "### Error\nError: denied Bearer $secret")
+        let d_no_err = format_ui_failure(idx, step_empty, code, "### Error\n   ")
+        let d_by_only = format_ui_failure(idx, step_by_only, code, "timeout hit")
+
+        d_full.starts_with("$code: step ${idx + 1} (click ")
+            && !d_full.contains(secret)
+            && d_full.contains("Error: denied")
+            && d_no_err == "$code: step ${idx + 1} (reload)"
+            && d_by_only == "$code: step ${idx + 1} (assert_visible testid): timeout hit"
+    }
+}
+
+test "mod_replay: resolve_api_url enforces clean join without double slashes and preserves explicit url" {
+    verify.property(verify.TrialOptions { name: "mod_replay_resolve_url", seed: 1604u64, trials: 120u64 }) { mut t =>
+        let base = ["http://127.0.0.1:8787", "http://127.0.0.1:8787/", "  http://127.0.0.1:8787/  "][t.pick(3)]
+        let rel = ["/api/items", "api/items", "  /api/items  ", "  api/items  "][t.pick(4)]
+        let joined = resolve_api_url(base, ApiSpec { method: "GET", url: "", path: rel.clone() })
+        let explicit = resolve_api_url(base, ApiSpec { method: "GET", url: "  https://api.example.test/v1/ok  ", path: "/ignored" })
+        let empty_path = resolve_api_url(base, ApiSpec { method: "GET", url: "", path: "   " })
+
+        joined == "http://127.0.0.1:8787/api/items"
+            && !joined.contains("8787//")
+            && explicit == "https://api.example.test/v1/ok"
+            && empty_path == ""
+    }
+}
+
+test "mod_replay: check_api_json_assertion validates key presence, colon syntax, strings, and primitives" {
+    verify.property(verify.TrialOptions { name: "mod_replay_json_assert", seed: 1605u64, trials: 120u64 }) { mut t =>
+        let k = ["status", "count", "ok", "msg"][t.pick(4)]
+        let body = "{\"status\":\"ready\",\"count\":42,\"ok\":true,\"msg\":\"hello \\\"world\\\"\"}"
+        let expected_match = if k == "status" { "ready" } else if k == "count" { "42" } else if k == "ok" { "true" } else { "hello \"world\"" }
+        let expected_miss = if k == "status" { "pending" } else if k == "count" { "99" } else if k == "ok" { "false" } else { "bye" }
+
+        let key_only = check_api_json_assertion(body, k, "   ")
+        let match_ok = check_api_json_assertion(body, k, expected_match)
+        let miss_ok = !check_api_json_assertion(body, k, expected_miss)
+        let missing_key = !check_api_json_assertion(body, "nonexistent", "")
+        let no_colon = !check_api_json_assertion("{\"flag\" \"yes\"}", "flag", "yes")
+        let escaped_key = check_api_json_assertion("{\"a\\\"b\":1}", "a\"b", "1")
+
+        key_only && match_ok && miss_ok && missing_key && no_colon && escaped_key
+    }
+}
+
+test "mod_replay: dismiss_modal_js enforces visible dialog and safe control guards" {
+    verify.property(verify.TrialOptions { name: "mod_replay_dismiss_js", seed: 1606u64, trials: 100u64 }) { mut t =>
+        let empty_tgt = ["", "   ", "\t"][t.pick(3)]
+        let js_scan = dismiss_modal_js(RecordedStep { action: "dismiss_modal", by: "css", target: empty_tgt.clone(), value: "" })
+        let js_explicit = dismiss_modal_js(RecordedStep { action: "dismiss_modal", by: "css", target: "button.close-btn", value: "" })
+
+        js_scan.contains("const target = null;")
+            && js_scan.contains("scan(document, 0)")
+            && js_scan.contains("depth > 4")
+            && js_scan.contains(":disabled,[aria-disabled=true]")
+            && js_scan.contains("el.form && el.type === 'submit'")
+            && js_scan.contains("a[href]:not([href=\"#\"])")
+            && !js_explicit.contains("const target = null;")
+            && js_explicit.contains("button.close-btn")
+            && js_explicit.contains("unsafe_or_missing_control")
+    }
+}
+
+test "mod_replay: interaction_js emits action-specific events and safely JSON-encodes values" {
+    verify.property(verify.TrialOptions { name: "mod_replay_interact_js", seed: 1607u64, trials: 100u64 }) { mut t =>
+        let tricky = ["a\"b", "x\ny", "O'Brien", "val;alert(1)"][t.pick(4)]
+        let encoded = std.json.encode(tricky)
+        let js_click = interaction_js(RecordedStep { action: "click", by: "testid", target: "btn", value: "" }, tricky)
+        let js_fill = interaction_js(RecordedStep { action: "fill", by: "css", target: "input#q", value: "" }, tricky)
+        let js_select = interaction_js(RecordedStep { action: "select", by: "css", target: "select#role", value: "" }, tricky)
+
+        js_click.contains("el.click(); return 'ok';")
+            && !js_click.contains("el.value =")
+            && js_fill.contains("el.value = $encoded;")
+            && js_fill.contains("new Event('input',{bubbles:true})")
+            && js_fill.contains("new Event('change',{bubbles:true})")
+            && js_select.contains("el.value = $encoded;")
+            && !js_select.contains("new Event('input'")
+            && js_select.contains("new Event('change',{bubbles:true})")
+            && js_fill.contains("frame_not_ready:")
+            && js_fill.contains("element_not_found")
+    }
+}
+
+test "mod_replay: visible_js and text_js embed locator, verification sentinel, and JSON-encoded expectation" {
+    verify.property(verify.TrialOptions { name: "mod_replay_assert_js", seed: 1608u64, trials: 100u64 }) { mut t =>
+        let by = ["css", "testid"][t.pick(2)]
+        let expect_txt = ["Saved \"OK\"", "Line 1\nLine 2", "Success"][t.pick(3)]
+        let encoded = std.json.encode(expect_txt)
+        let js_vis = visible_js(RecordedStep { action: "assert_visible", by: by.clone(), target: "panel", value: "" })
+        let js_txt = text_js(RecordedStep { action: "assert_text", by: by.clone(), target: "banner", value: expect_txt.clone() })
+
+        js_vis.contains("autoskill:verified")
+            && js_vis.contains("getBoundingClientRect()")
+            && js_vis.contains("cs.visibility !== 'hidden'")
+            && js_vis.contains("cs.display !== 'none'")
+            && js_vis.contains("frame_not_ready:")
+            && js_vis.contains("assert_visible_failed")
+            && js_txt.contains("autoskill:verified")
+            && js_txt.contains("t.includes($encoded)")
+            && js_txt.contains("text_mismatch")
+            && js_txt.contains("frame_not_ready:")
+            && js_txt.contains("element_not_found")
+    }
+}
+
+// ============================================================================
+// Exhaustive FSM / state-combination model checks (verify.spec + explore)
+// ============================================================================
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct ReplayExitState {
+    priv code: u8,
+    priv exported: bool,
+    priv body_kind: u8,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ReplayExitAct {
+    SetCode0,
+    SetCode1,
+    SetCode2,
+    SetCode3,
+    ToggleExported,
+    NextBodyKind,
+}
+
+@derive(Copy)
+priv struct ReplayExitModel {}
+
+impl verify.Named<ReplayExitAct> for ReplayExitModel {
+    fn action_name(_m: Self, a: ReplayExitAct) -> str {
+        match (a) {
+            ReplayExitAct.SetCode0 => "set_code_0",
+            ReplayExitAct.SetCode1 => "set_code_1",
+            ReplayExitAct.SetCode2 => "set_code_2",
+            ReplayExitAct.SetCode3 => "set_code_3",
+            ReplayExitAct.ToggleExported => "toggle_exported",
+            ReplayExitAct.NextBodyKind => "next_body_kind",
+        }
+    }
+}
+
+priv fn replay_exit_sample_body(body_kind: u8) -> str {
+    if body_kind == 0u8 {
+        "{\"id\":\"r1\",\"status\":\"passed\"}"
+    } else if body_kind == 1u8 {
+        "  {\"error\":\"run_missing\"}  "
+    } else {
+        "plain_error"
+    }
+}
+
+// Mirrors replay_cli (cli/replay.blood:421-433) report export trigger and JSON injection.
+priv fn replay_exit_apply_report(code: u8, body: str, exported: bool) -> (u8, bool, str) {
+    let triggered = code <= 1u8
+    let out_body = if triggered {
+        let trimmed = body.trim()
+        if trimmed.len() > 1 && trimmed.ends_with("}") {
+            "${trimmed[0..trimmed.len() - 1]},\"report_exported\":$exported}"
+        } else {
+            body.clone()
+        }
+    } else {
+        body.clone()
+    }
+    (code, triggered, out_body)
+}
+
+impl verify.Model<ReplayExitState, ReplayExitAct> for ReplayExitModel {
+    fn init(_m: Self, mut out: Vec<ReplayExitState>) {
+        out.push(ReplayExitState { code: 0u8, exported: false, body_kind: 0u8 })
+    }
+    fn actions(_m: Self, _s: ReplayExitState, mut out: Vec<ReplayExitAct>) {
+        out.push(ReplayExitAct.SetCode0)
+        out.push(ReplayExitAct.SetCode1)
+        out.push(ReplayExitAct.SetCode2)
+        out.push(ReplayExitAct.SetCode3)
+        out.push(ReplayExitAct.ToggleExported)
+        out.push(ReplayExitAct.NextBodyKind)
+    }
+    fn step(_m: Self, s: ReplayExitState, a: ReplayExitAct) -> Option<ReplayExitState> {
+        let next = match (a) {
+            ReplayExitAct.SetCode0 => ReplayExitState { code: 0u8, exported: s.exported, body_kind: s.body_kind },
+            ReplayExitAct.SetCode1 => ReplayExitState { code: 1u8, exported: s.exported, body_kind: s.body_kind },
+            ReplayExitAct.SetCode2 => ReplayExitState { code: 2u8, exported: s.exported, body_kind: s.body_kind },
+            ReplayExitAct.SetCode3 => ReplayExitState { code: 3u8, exported: s.exported, body_kind: s.body_kind },
+            ReplayExitAct.ToggleExported => ReplayExitState { code: s.code, exported: !s.exported, body_kind: s.body_kind },
+            ReplayExitAct.NextBodyKind => ReplayExitState {
+                code: s.code,
+                exported: s.exported,
+                body_kind: if s.body_kind >= 2u8 { 0u8 } else { s.body_kind + 1u8 },
+            },
+        }
+        Option.Some { value: next }
+    }
+    fn check(_m: Self, s: ReplayExitState, mut broken: Vec<verify.FailureId>) {
+        let body = replay_exit_sample_body(s.body_kind)
+        let (out_code, triggered, out_body) = replay_exit_apply_report(s.code, body.clone(), s.exported)
+        let (alt_code, alt_triggered, _) = replay_exit_apply_report(s.code, body.clone(), !s.exported)
+
+        if out_code != s.code || alt_code != s.code {
+            broken.push(verify.FailureId.invariant("mod_replay_exit", verify.FailureKind.Custom("exit_code_mutated")))
+        }
+        if triggered != (s.code <= 1u8) || alt_triggered != triggered {
+            broken.push(verify.FailureId.invariant("mod_replay_exit", verify.FailureKind.Custom("export_trigger_mismatch")))
+        }
+        if out_body.contains("\n") || out_body.contains("\r") {
+            broken.push(verify.FailureId.invariant("mod_replay_exit", verify.FailureKind.Custom("multiline_json_line")))
+        }
+        if triggered {
+            let trimmed = body.trim()
+            if s.body_kind <= 1u8 {
+                let want_suffix = ",\"report_exported\":${s.exported}}"
+                if !out_body.starts_with("{") || !out_body.ends_with(want_suffix) || out_body.len() <= trimmed.len() {
+                    broken.push(verify.FailureId.invariant("mod_replay_exit", verify.FailureKind.Custom("report_field_injection_invalid")))
+                }
+            } else if out_body != body {
+                broken.push(verify.FailureId.invariant("mod_replay_exit", verify.FailureKind.Custom("non_object_body_mutated")))
+            }
+        } else if out_body != body || out_body.contains("report_exported") {
+            broken.push(verify.FailureId.invariant("mod_replay_exit", verify.FailureKind.Custom("unexpected_export_injection")))
+        }
+    }
+}
+
+test "mod_replay: FSM exhaustive exit code, export trigger, and single-line JSON injection" {
+    let sp = verify.spec<ReplayExitModel, ReplayExitState, ReplayExitAct>(ReplayExitModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "mod_replay_exit_fsm", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 24u64
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct ReplayAssertState {
+    priv url_mode: u8,
+    priv json_mode: u8,
+    priv ui_mode: u8,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ReplayAssertAct {
+    NextUrlMode,
+    NextJsonMode,
+    NextUiMode,
+}
+
+@derive(Copy)
+priv struct ReplayAssertModel {}
+
+impl verify.Named<ReplayAssertAct> for ReplayAssertModel {
+    fn action_name(_m: Self, a: ReplayAssertAct) -> str {
+        match (a) {
+            ReplayAssertAct.NextUrlMode => "next_url_mode",
+            ReplayAssertAct.NextJsonMode => "next_json_mode",
+            ReplayAssertAct.NextUiMode => "next_ui_mode",
+        }
+    }
+}
+
+impl verify.Model<ReplayAssertState, ReplayAssertAct> for ReplayAssertModel {
+    fn init(_m: Self, mut out: Vec<ReplayAssertState>) {
+        out.push(ReplayAssertState { url_mode: 0u8, json_mode: 0u8, ui_mode: 0u8 })
+    }
+    fn actions(_m: Self, _s: ReplayAssertState, mut out: Vec<ReplayAssertAct>) {
+        out.push(ReplayAssertAct.NextUrlMode)
+        out.push(ReplayAssertAct.NextJsonMode)
+        out.push(ReplayAssertAct.NextUiMode)
+    }
+    fn step(_m: Self, s: ReplayAssertState, a: ReplayAssertAct) -> Option<ReplayAssertState> {
+        let next = match (a) {
+            ReplayAssertAct.NextUrlMode => ReplayAssertState {
+                url_mode: if s.url_mode >= 3u8 { 0u8 } else { s.url_mode + 1u8 },
+                json_mode: s.json_mode,
+                ui_mode: s.ui_mode,
+            },
+            ReplayAssertAct.NextJsonMode => ReplayAssertState {
+                url_mode: s.url_mode,
+                json_mode: if s.json_mode >= 2u8 { 0u8 } else { s.json_mode + 1u8 },
+                ui_mode: s.ui_mode,
+            },
+            ReplayAssertAct.NextUiMode => ReplayAssertState {
+                url_mode: s.url_mode,
+                json_mode: s.json_mode,
+                ui_mode: if s.ui_mode >= 2u8 { 0u8 } else { s.ui_mode + 1u8 },
+            },
+        }
+        Option.Some { value: next }
+    }
+    fn check(_m: Self, s: ReplayAssertState, mut broken: Vec<verify.FailureId>) {
+        // 1. resolve_api_url boundary consistency
+        let url_ok = if s.url_mode == 0u8 {
+            resolve_api_url("http://127.0.0.1:8787/", ApiSpec { method: "GET", url: "  https://api.example.test/v1  ", path: "/ignored" }) == "https://api.example.test/v1"
+        } else if s.url_mode == 1u8 {
+            let joined = resolve_api_url("http://127.0.0.1:8787/", ApiSpec { method: "GET", url: "", path: "  /items  " })
+            joined == "http://127.0.0.1:8787/items" && !joined.contains("8787//")
+        } else if s.url_mode == 2u8 {
+            resolve_api_url("http://127.0.0.1:8787", ApiSpec { method: "GET", url: "", path: "items" }) == "http://127.0.0.1:8787/items"
+        } else {
+            resolve_api_url("http://127.0.0.1:8787/", ApiSpec { method: "GET", url: "", path: "   " }) == ""
+        }
+        if !url_ok {
+            broken.push(verify.FailureId.invariant("mod_replay_assert", verify.FailureKind.Custom("resolve_api_url_boundary_mismatch")))
+        }
+
+        // 2. check_api_json_assertion boundary consistency
+        let json_ok = if s.json_mode == 0u8 {
+            check_api_json_assertion("{\"status\":\"ready\",\"count\":42}", "status", "ready")
+                && check_api_json_assertion("{\"status\":\"ready\",\"count\":42}", "status", "   ")
+        } else if s.json_mode == 1u8 {
+            !check_api_json_assertion("{\"status\":\"ready\"}", "status", "pending")
+                && !check_api_json_assertion("{\"flag\" \"yes\"}", "flag", "yes")
+        } else {
+            !check_api_json_assertion("{\"status\":\"ready\"}", "absent", "")
+                && check_api_json_assertion("{\"a\\\"b\":1}", "a\"b", "1")
+        }
+        if !json_ok {
+            broken.push(verify.FailureId.invariant("mod_replay_assert", verify.FailureKind.Custom("json_assertion_boundary_mismatch")))
+        }
+
+        // 3. format_ui_failure boundary consistency
+        let ui_ok = if s.ui_mode == 0u8 {
+            let msg = format_ui_failure(
+                0u64,
+                RecordedStep { action: "click", by: "css", target: "Bearer tok_m2_sec #ok", value: "" },
+                "locator_not_found",
+                "### Error\nError: denied Bearer tok_m2_sec"
+            )
+            msg.starts_with("locator_not_found: step 1 (click ")
+                && !msg.contains("tok_m2_sec")
+                && msg.contains("Error: denied")
+        } else if s.ui_mode == 1u8 {
+            format_ui_failure(
+                1u64,
+                RecordedStep { action: "reload", by: "", target: "", value: "" },
+                "step_reload_failed",
+                "### Error\n### Page\n   \t"
+            ) == "step_reload_failed: step 2 (reload)"
+        } else {
+            format_ui_failure(
+                2u64,
+                RecordedStep { action: "assert_visible", by: "testid", target: "", value: "" },
+                "replay_timeout",
+                "### Error\nnoise\nError: timed out\nmore"
+            ) == "replay_timeout: step 3 (assert_visible testid): Error: timed out"
+        }
+        if !ui_ok {
+            broken.push(verify.FailureId.invariant("mod_replay_assert", verify.FailureKind.Custom("format_ui_failure_boundary_mismatch")))
+        }
+    }
+}
+
+test "mod_replay: FSM exhaustive API assertion, URL resolution, and UI failure formatting" {
+    let sp = verify.spec<ReplayAssertModel, ReplayAssertState, ReplayAssertAct>(ReplayAssertModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "mod_replay_assert_fsm", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 36u64
+}
+

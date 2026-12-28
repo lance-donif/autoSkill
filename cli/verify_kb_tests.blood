@@ -1,0 +1,693 @@
+namespace autoskill_bin
+
+// ============================================================================
+// kb.blood — Formal verification suite (pkg/verify)
+// Covers:
+//   1. Small state-space exhaustive Model + explore (upsert/list/search/delete)
+//   2. kb_upsert idempotency, auto-id uniqueness, and default category
+//   3. kb_upsert secret redaction and script/comment neutralization (scrub_text)
+//   4. kb_list and kb_search cross-project isolation and case-insensitive match
+//   5. kb_delete target removal, repeat-delete rejection, non-target retention
+// ============================================================================
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct KbModelState {
+    priv has_a: bool,
+    priv has_b: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum KbAct {
+    UpsertA,
+    UpsertB,
+    DeleteA,
+    DeleteB,
+}
+
+@derive(Copy)
+priv struct KbModel {}
+
+impl verify.Named<KbAct> for KbModel {
+    fn action_name(_m: Self, a: KbAct) -> str {
+        match (a) {
+            KbAct.UpsertA => "upsert_a",
+            KbAct.UpsertB => "upsert_b",
+            KbAct.DeleteA => "delete_a",
+            KbAct.DeleteB => "delete_b",
+        }
+    }
+}
+
+priv fn build_kb_model_state(s: KbModelState) -> PersistedState {
+    let st = empty_state()
+    if s.has_a {
+        let _ = kb_upsert(mut st, KnowledgeItem {
+            id: "kb_a",
+            project_id: "proj_a",
+            category: "rule",
+            title: "Alpha Login",
+            content: "Check token Bearer tok_alpha_1",
+        })
+    }
+    if s.has_b {
+        let _ = kb_upsert(mut st, KnowledgeItem {
+            id: "kb_b",
+            project_id: "proj_b",
+            category: "bug",
+            title: "Beta Export",
+            content: "Avoid leak {{SECRET:BETA}}",
+        })
+    }
+    st
+}
+
+impl verify.Model<KbModelState, KbAct> for KbModel {
+    fn init(_m: Self, mut out: Vec<KbModelState>) {
+        out.push(KbModelState { has_a: false, has_b: false })
+    }
+    fn actions(_m: Self, s: KbModelState, mut out: Vec<KbAct>) {
+        // Always allow upsert so idempotent re-upsert is explored in every state.
+        out.push(KbAct.UpsertA)
+        out.push(KbAct.UpsertB)
+        if s.has_a { out.push(KbAct.DeleteA) }
+        if s.has_b { out.push(KbAct.DeleteB) }
+    }
+    fn step(_m: Self, s: KbModelState, a: KbAct) -> Option<KbModelState> {
+        let st = build_kb_model_state(s)
+        match (a) {
+            KbAct.UpsertA => {
+                let saved = kb_upsert(mut st, KnowledgeItem {
+                    id: "kb_a",
+                    project_id: "proj_a",
+                    category: "rule",
+                    title: "Alpha Login",
+                    content: "Check token Bearer tok_alpha_1",
+                })
+                if saved.id != "kb_a" { return Option.None }
+            },
+            KbAct.UpsertB => {
+                let saved = kb_upsert(mut st, KnowledgeItem {
+                    id: "kb_b",
+                    project_id: "proj_b",
+                    category: "bug",
+                    title: "Beta Export",
+                    content: "Avoid leak {{SECRET:BETA}}",
+                })
+                if saved.id != "kb_b" { return Option.None }
+            },
+            KbAct.DeleteA => {
+                if !kb_delete(mut st, "kb_a") { return Option.None }
+            },
+            KbAct.DeleteB => {
+                if !kb_delete(mut st, "kb_b") { return Option.None }
+            },
+        }
+        let next_a = st.knowledge.any({ k => k.id == "kb_a" })
+        let next_b = st.knowledge.any({ k => k.id == "kb_b" })
+        Option.Some { value: KbModelState { has_a: next_a, has_b: next_b } }
+    }
+    fn check(_m: Self, s: KbModelState, mut broken: Vec<verify.FailureId>) {
+        let st = build_kb_model_state(s)
+        let want_a: u64 = if s.has_a { 1 } else { 0 }
+        let want_b: u64 = if s.has_b { 1 } else { 0 }
+
+        if st.knowledge.len() != want_a + want_b {
+            broken.push(verify.FailureId.invariant("kb", verify.FailureKind.Custom("row_count_mismatch")))
+        }
+
+        // Cross-project list isolation and wildcard total
+        let list_a = kb_list(st, "proj_a")
+        let list_b = kb_list(st, "proj_b")
+        let list_all = kb_list(st, "")
+        if list_a.len() != want_a || list_b.len() != want_b || list_all.len() != want_a + want_b {
+            broken.push(verify.FailureId.invariant("kb", verify.FailureKind.Custom("list_isolation_mismatch")))
+        }
+
+        // Cross-project search isolation
+        if kb_search(st, "proj_a", "beta").len() != 0 || kb_search(st, "proj_b", "alpha").len() != 0 {
+            broken.push(verify.FailureId.invariant("kb", verify.FailureKind.Custom("search_cross_project_leak")))
+        }
+        if kb_search(st, "proj_a", "alpha").len() != want_a || kb_search(st, "proj_b", "beta").len() != want_b {
+            broken.push(verify.FailureId.invariant("kb", verify.FailureKind.Custom("search_own_project_mismatch")))
+        }
+
+        // Secrets must never survive kb_upsert in stored state
+        for item in st.knowledge {
+            if item.content.contains("tok_alpha_1") || item.content.contains("SECRET:BETA") {
+                broken.push(verify.FailureId.invariant("kb", verify.FailureKind.Custom("unscrubbed_secret_stored")))
+            }
+        }
+
+        // Deleting a non-existent id must return false and leave state intact
+        if kb_delete(mut st, "kb_missing") || st.knowledge.len() != want_a + want_b {
+            broken.push(verify.FailureId.invariant("kb", verify.FailureKind.Custom("delete_missing_mutated")))
+        }
+
+        // Idempotent re-upsert preserves row count and scrubbed fields
+        if s.has_a {
+            let st_idem = build_kb_model_state(s)
+            let before_len = st_idem.knowledge.len()
+            let r1 = kb_upsert(mut st_idem, KnowledgeItem {
+                id: "kb_a",
+                project_id: "proj_a",
+                category: "rule",
+                title: "Alpha Login",
+                content: "Check token Bearer tok_alpha_1",
+            })
+            let r2 = kb_upsert(mut st_idem, KnowledgeItem {
+                id: "kb_a",
+                project_id: "proj_a",
+                category: "rule",
+                title: "Alpha Login",
+                content: "Check token Bearer tok_alpha_1",
+            })
+            if st_idem.knowledge.len() != before_len || r1.content != r2.content || r1.title != r2.title {
+                broken.push(verify.FailureId.invariant("kb", verify.FailureKind.Custom("upsert_not_idempotent")))
+            }
+        }
+
+        // Delete target removes target while preserving non-target record
+        if s.has_a && s.has_b {
+            let st_del = build_kb_model_state(s)
+            if !kb_delete(mut st_del, "kb_a")
+                || st_del.knowledge.len() != 1
+                || kb_list(st_del, "proj_a").len() != 0
+                || kb_list(st_del, "proj_b").len() != 1
+                || kb_search(st_del, "", "alpha").len() != 0
+                || kb_search(st_del, "proj_b", "beta").len() != 1 {
+                broken.push(verify.FailureId.invariant("kb", verify.FailureKind.Custom("delete_isolation_broken")))
+            }
+        }
+    }
+}
+
+test "mod_kb: FSM exhaustive proof for upsert list search delete" {
+    let sp = verify.spec<KbModel, KbModelState, KbAct>(KbModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "kb_fsm", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 4u64
+}
+
+test "mod_kb: kb_upsert idempotency default category and auto id" {
+    verify.property(verify.TrialOptions { name: "mod_kb_upsert_idem", seed: 4101u64, trials: 120u64 }) { mut t =>
+        let st = empty_state()
+        let key = ["kb_fixed", "kb_alt"][t.pick(2)]
+        let cat_raw = ["", "   ", "rule"][t.pick(3)]
+        let want_cat = if cat_raw.trim() == "" { "general" } else { "rule" }
+        let title = ["Login Flow", "Checkout Rule", "Export Note"][t.pick(3)]
+        let first = kb_upsert(mut st, KnowledgeItem {
+            id: key.clone(),
+            project_id: " proj_a ",
+            category: cat_raw.clone(),
+            title: title.clone(),
+            content: "body text",
+        })
+        let second = kb_upsert(mut st, KnowledgeItem {
+            id: key.clone(),
+            project_id: " proj_a ",
+            category: cat_raw.clone(),
+            title: title.clone(),
+            content: "body text",
+        })
+        let auto = kb_upsert(mut st, KnowledgeItem {
+            id: "",
+            project_id: "proj_a",
+            category: "tip",
+            title: "Auto ID Entry",
+            content: "generated",
+        })
+        first.id == key
+            && second.id == key
+            && first.project_id == "proj_a"
+            && first.category == want_cat
+            && second.category == want_cat
+            && first.title == second.title
+            && first.content == second.content
+            && auto.id != ""
+            && auto.id != key
+            && st.knowledge.len() == 2
+    }
+}
+
+test "mod_kb: kb_upsert redacts secrets and neutralizes scripts" {
+    verify.property(verify.TrialOptions { name: "mod_kb_upsert_scrub", seed: 4102u64, trials: 160u64 }) { mut t =>
+        let st = empty_state()
+        let secret = ["{{SECRET:A}}", r"${ENV:API_KEY}", r"${TOTP:SEED}", "Bearer tok_secret_42"][t.pick(4)]
+        let tail = [" --> <script>alert(1)</script>", " <SCRIPT>x</SCRIPT>"][t.pick(2)]
+        let once = kb_upsert(mut st, KnowledgeItem {
+            id: "kb_sec",
+            project_id: "proj_sec",
+            category: "ops $secret",
+            title: "Hdr $secret",
+            content: "Msg $secret$tail",
+        })
+        let twice = kb_upsert(mut st, once.clone())
+        let clean_ok = !once.title.contains("SECRET:A")
+            && !once.title.contains("tok_secret_42")
+            && !once.category.contains("SECRET:A")
+            && !once.category.contains("tok_secret_42")
+            && !once.content.contains("SECRET:A")
+            && !once.content.contains("tok_secret_42")
+            && !once.content.contains("-->")
+            && !std.text.ascii_lower_str(once.content).contains("<script")
+        let idem_ok = once.title == twice.title
+            && once.category == twice.category
+            && once.content == twice.content
+            && st.knowledge.len() == 1
+        clean_ok && idem_ok
+    }
+}
+
+test "mod_kb: kb_list and kb_search enforce cross-project isolation" {
+    verify.property(verify.TrialOptions { name: "mod_kb_cross_project", seed: 4103u64, trials: 120u64 }) { mut t =>
+        let st = empty_state()
+        let _ = kb_upsert(mut st, KnowledgeItem {
+            id: "a1",
+            project_id: "proj_a",
+            category: "AuthRule",
+            title: "Shared Keyword Alpha",
+            content: "OnlyInA token check",
+        })
+        let _ = kb_upsert(mut st, KnowledgeItem {
+            id: "b1",
+            project_id: "proj_b",
+            category: "PayRule",
+            title: "Shared Keyword Beta",
+            content: "OnlyInB invoice check",
+        })
+        let q = ["shared", "AUTH", "onlyina", "ONLYINB", "   "][t.pick(5)]
+        let list_a = kb_list(st, "proj_a")
+        let list_b = kb_list(st, "proj_b")
+        let list_all = kb_list(st, "")
+        let list_none = kb_list(st, "proj_unknown")
+        let search_a = kb_search(st, "proj_a", q)
+        let search_b = kb_search(st, "proj_b", q)
+        let search_all = kb_search(st, "", q)
+
+        let lists_ok = list_a.len() == 1
+            && list_a[0].project_id == "proj_a"
+            && list_b.len() == 1
+            && list_b[0].project_id == "proj_b"
+            && list_all.len() == 2
+            && list_none.len() == 0
+
+        let isolation_ok = !search_a.any({ k => k.project_id != "proj_a" })
+            && !search_b.any({ k => k.project_id != "proj_b" })
+
+        let match_ok = if q == "shared" || q == "   " {
+            search_a.len() == 1 && search_b.len() == 1 && search_all.len() == 2
+        } else if q == "AUTH" || q == "onlyina" {
+            search_a.len() == 1 && search_b.len() == 0 && search_all.len() == 1
+        } else {
+            search_a.len() == 0 && search_b.len() == 1 && search_all.len() == 1
+        }
+
+        lists_ok && isolation_ok && match_ok
+    }
+}
+
+test "mod_kb: kb_delete removes target and preserves other records" {
+    verify.property(verify.TrialOptions { name: "mod_kb_delete_retain", seed: 4104u64, trials: 120u64 }) { mut t =>
+        let st = empty_state()
+        let _ = kb_upsert(mut st, KnowledgeItem {
+            id: "k1",
+            project_id: "proj_a",
+            category: "rule",
+            title: "Keep Or Drop One",
+            content: "needle_one",
+        })
+        let _ = kb_upsert(mut st, KnowledgeItem {
+            id: "k2",
+            project_id: "proj_a",
+            category: "rule",
+            title: "Keep Or Drop Two",
+            content: "needle_two",
+        })
+        let _ = kb_upsert(mut st, KnowledgeItem {
+            id: "k3",
+            project_id: "proj_b",
+            category: "rule",
+            title: "Other Project Entry",
+            content: "needle_three",
+        })
+        let target = ["k1", "k2", "k3"][t.pick(3)]
+        let target_needle = if target == "k1" { "needle_one" } else if target == "k2" { "needle_two" } else { "needle_three" }
+
+        let bad_del = kb_delete(mut st, "nonexistent")
+        let first_del = kb_delete(mut st, target)
+        let second_del = kb_delete(mut st, target)
+        let gone_everywhere = kb_search(st, "", target_needle).len() == 0
+            && !kb_list(st, "").any({ k => k.id == target })
+        let others_kept = st.knowledge.len() == 2
+            && (target == "k1" || st.knowledge.any({ k => k.id == "k1" && k.content == "needle_one" }))
+            && (target == "k2" || st.knowledge.any({ k => k.id == "k2" && k.content == "needle_two" }))
+            && (target == "k3" || st.knowledge.any({ k => k.id == "k3" && k.content == "needle_three" }))
+
+        !bad_del && first_del && !second_del && gone_everywhere && others_kept
+    }
+}
+
+// ============================================================================
+// Extended Formal Verification Suite:
+//   6. Exhaustive Model + explore: multi-project, duplicate vs distinct titles,
+//      failure vs rule category upsert/search/delete (2^4 = 16 states)
+//   7. Property test: failure-category search accuracy and duplicate-title
+//      cross-project isolation with idempotent re-upsert
+// ============================================================================
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct KbFailureState {
+    priv has_a_fail: bool,
+    priv has_a_rule: bool,
+    priv has_b_fail: bool,
+    priv has_b_rule: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum KbFailureAct {
+    UpsertAFail,
+    UpsertARule,
+    UpsertBFail,
+    UpsertBRule,
+    DeleteAFail,
+    DeleteBFail,
+    SearchCheck,
+}
+
+@derive(Copy)
+priv struct KbFailureModel {}
+
+impl verify.Named<KbFailureAct> for KbFailureModel {
+    fn action_name(_m: Self, a: KbFailureAct) -> str {
+        match (a) {
+            KbFailureAct.UpsertAFail => "upsert_alpha_failure",
+            KbFailureAct.UpsertARule => "upsert_alpha_rule",
+            KbFailureAct.UpsertBFail => "upsert_beta_failure",
+            KbFailureAct.UpsertBRule => "upsert_beta_rule",
+            KbFailureAct.DeleteAFail => "delete_alpha_failure",
+            KbFailureAct.DeleteBFail => "delete_beta_failure",
+            KbFailureAct.SearchCheck => "search_check",
+        }
+    }
+}
+
+priv fn build_kb_failure_state(s: KbFailureState) -> PersistedState {
+    let st = empty_state()
+    if s.has_a_fail {
+        let _ = kb_upsert(mut st, KnowledgeItem {
+            id: "kb_a_fail",
+            project_id: "proj_alpha",
+            category: "failure",
+            title: "Timeout Error",
+            content: "retry_backoff_alpha",
+        })
+    }
+    if s.has_a_rule {
+        let _ = kb_upsert(mut st, KnowledgeItem {
+            id: "kb_a_rule",
+            project_id: "proj_alpha",
+            category: "rule",
+            title: "Auth Retry",
+            content: "refresh_token_alpha",
+        })
+    }
+    if s.has_b_fail {
+        let _ = kb_upsert(mut st, KnowledgeItem {
+            id: "kb_b_fail",
+            project_id: "proj_beta",
+            category: "failure",
+            title: "Timeout Error",
+            content: "circuit_breaker_beta",
+        })
+    }
+    if s.has_b_rule {
+        let _ = kb_upsert(mut st, KnowledgeItem {
+            id: "kb_b_rule",
+            project_id: "proj_beta",
+            category: "rule",
+            title: "Auth Retry",
+            content: "cache_guard_beta",
+        })
+    }
+    st
+}
+
+priv fn kb_has_duplicate_id(items: Vec<KnowledgeItem>) -> bool {
+    let n: u64 = items.len()
+    let i: u64 = 0
+    while i < n {
+        let j: u64 = i + 1
+        while j < n {
+            if items[i].id == items[j].id {
+                return true
+            }
+            j += 1
+        }
+        i += 1
+    }
+    false
+}
+
+impl verify.Model<KbFailureState, KbFailureAct> for KbFailureModel {
+    fn init(_m: Self, mut out: Vec<KbFailureState>) {
+        out.push(KbFailureState {
+            has_a_fail: false,
+            has_a_rule: false,
+            has_b_fail: false,
+            has_b_rule: false,
+        })
+    }
+    fn actions(_m: Self, s: KbFailureState, mut out: Vec<KbFailureAct>) {
+        // Always allow upsert so duplicate writes are explored in every state.
+        out.push(KbFailureAct.UpsertAFail)
+        out.push(KbFailureAct.UpsertARule)
+        out.push(KbFailureAct.UpsertBFail)
+        out.push(KbFailureAct.UpsertBRule)
+        if s.has_a_fail { out.push(KbFailureAct.DeleteAFail) }
+        if s.has_b_fail { out.push(KbFailureAct.DeleteBFail) }
+        out.push(KbFailureAct.SearchCheck)
+    }
+    fn step(_m: Self, s: KbFailureState, a: KbFailureAct) -> Option<KbFailureState> {
+        let st = build_kb_failure_state(s)
+        match (a) {
+            KbFailureAct.UpsertAFail => {
+                let saved = kb_upsert(mut st, KnowledgeItem {
+                    id: "kb_a_fail",
+                    project_id: "proj_alpha",
+                    category: "failure",
+                    title: "Timeout Error",
+                    content: "retry_backoff_alpha",
+                })
+                if saved.id != "kb_a_fail" { return Option.None }
+            },
+            KbFailureAct.UpsertARule => {
+                let saved = kb_upsert(mut st, KnowledgeItem {
+                    id: "kb_a_rule",
+                    project_id: "proj_alpha",
+                    category: "rule",
+                    title: "Auth Retry",
+                    content: "refresh_token_alpha",
+                })
+                if saved.id != "kb_a_rule" { return Option.None }
+            },
+            KbFailureAct.UpsertBFail => {
+                let saved = kb_upsert(mut st, KnowledgeItem {
+                    id: "kb_b_fail",
+                    project_id: "proj_beta",
+                    category: "failure",
+                    title: "Timeout Error",
+                    content: "circuit_breaker_beta",
+                })
+                if saved.id != "kb_b_fail" { return Option.None }
+            },
+            KbFailureAct.UpsertBRule => {
+                let saved = kb_upsert(mut st, KnowledgeItem {
+                    id: "kb_b_rule",
+                    project_id: "proj_beta",
+                    category: "rule",
+                    title: "Auth Retry",
+                    content: "cache_guard_beta",
+                })
+                if saved.id != "kb_b_rule" { return Option.None }
+            },
+            KbFailureAct.DeleteAFail => {
+                if !kb_delete(mut st, "kb_a_fail") { return Option.None }
+            },
+            KbFailureAct.DeleteBFail => {
+                if !kb_delete(mut st, "kb_b_fail") { return Option.None }
+            },
+            KbFailureAct.SearchCheck => {
+                // Search must be read-only and never alter stored entries.
+                let _ = kb_search(st, "proj_alpha", "failure")
+                let _ = kb_search(st, "proj_beta", "Timeout Error")
+                let _ = kb_search(st, "", "rule")
+            },
+        }
+        let next_state = KbFailureState {
+            has_a_fail: st.knowledge.any({ k => k.id == "kb_a_fail" }),
+            has_a_rule: st.knowledge.any({ k => k.id == "kb_a_rule" }),
+            has_b_fail: st.knowledge.any({ k => k.id == "kb_b_fail" }),
+            has_b_rule: st.knowledge.any({ k => k.id == "kb_b_rule" }),
+        }
+        Option.Some { value: next_state }
+    }
+    fn check(_m: Self, s: KbFailureState, mut broken: Vec<verify.FailureId>) {
+        let st = build_kb_failure_state(s)
+        let w_af: u64 = if s.has_a_fail { 1 } else { 0 }
+        let w_ar: u64 = if s.has_a_rule { 1 } else { 0 }
+        let w_bf: u64 = if s.has_b_fail { 1 } else { 0 }
+        let w_br: u64 = if s.has_b_rule { 1 } else { 0 }
+        let want_total: u64 = w_af + w_ar + w_bf + w_br
+
+        // 1. Exact cardinality and strict ID uniqueness (no duplicate entries).
+        if st.knowledge.len() != want_total || kb_has_duplicate_id(st.knowledge) {
+            broken.push(verify.FailureId.invariant("kb_failure", verify.FailureKind.Custom("duplicate_id_or_count_mismatch")))
+        }
+
+        // 2. Duplicate upsert by existing ID must not create duplicate rows.
+        if s.has_a_fail {
+            let st_dup = build_kb_failure_state(s)
+            let before_len = st_dup.knowledge.len()
+            let r1 = kb_upsert(mut st_dup, KnowledgeItem {
+                id: "kb_a_fail",
+                project_id: "proj_alpha",
+                category: "failure",
+                title: "Timeout Error",
+                content: "retry_backoff_alpha",
+            })
+            let r2 = kb_upsert(mut st_dup, KnowledgeItem {
+                id: "kb_a_fail",
+                project_id: "proj_alpha",
+                category: "failure",
+                title: "Timeout Error",
+                content: "retry_backoff_alpha",
+            })
+            if st_dup.knowledge.len() != before_len
+                || kb_has_duplicate_id(st_dup.knowledge)
+                || r1.id != r2.id
+                || r1.title != r2.title
+                || r1.category != r2.category
+                || r1.content != r2.content {
+                broken.push(verify.FailureId.invariant("kb_failure", verify.FailureKind.Custom("duplicate_upsert_created_extra_row")))
+            }
+        }
+
+        // 3. Absolute cross-project isolation across list and search queries.
+        let list_a = kb_list(st, "proj_alpha")
+        let list_b = kb_list(st, "proj_beta")
+        if list_a.len() != w_af + w_ar
+            || list_b.len() != w_bf + w_br
+            || list_a.any({ k => k.project_id != "proj_alpha" })
+            || list_b.any({ k => k.project_id != "proj_beta" }) {
+            broken.push(verify.FailureId.invariant("kb_failure", verify.FailureKind.Custom("project_list_isolation_broken")))
+        }
+
+        let queries: Vec<str> = ["", "failure", "rule", "timeout error", "auth retry", "retry_backoff_alpha", "circuit_breaker_beta"]
+        for q in queries {
+            let sa = kb_search(st, "proj_alpha", q)
+            let sb = kb_search(st, "proj_beta", q)
+            if sa.any({ k => k.project_id != "proj_alpha" }) || sb.any({ k => k.project_id != "proj_beta" }) {
+                broken.push(verify.FailureId.invariant("kb_failure", verify.FailureKind.Custom("project_search_isolation_leak")))
+            }
+        }
+
+        // 4. Category search returns only matching category items in scope.
+        let a_fail = kb_search(st, "proj_alpha", "failure")
+        let a_rule = kb_search(st, "proj_alpha", "rule")
+        let b_fail = kb_search(st, "proj_beta", "failure")
+        let b_rule = kb_search(st, "proj_beta", "rule")
+        let all_fail = kb_search(st, "", "failure")
+        let all_rule = kb_search(st, "", "rule")
+
+        if a_fail.len() != w_af
+            || a_fail.any({ k => k.category != "failure" || k.project_id != "proj_alpha" })
+            || a_rule.len() != w_ar
+            || a_rule.any({ k => k.category != "rule" || k.project_id != "proj_alpha" })
+            || b_fail.len() != w_bf
+            || b_fail.any({ k => k.category != "failure" || k.project_id != "proj_beta" })
+            || b_rule.len() != w_br
+            || b_rule.any({ k => k.category != "rule" || k.project_id != "proj_beta" })
+            || all_fail.len() != w_af + w_bf
+            || all_fail.any({ k => k.category != "failure" })
+            || all_rule.len() != w_ar + w_br
+            || all_rule.any({ k => k.category != "rule" }) {
+            broken.push(verify.FailureId.invariant("kb_failure", verify.FailureKind.Custom("category_search_mismatch")))
+        }
+
+        // 5. Duplicate-title and content searches return only matching entries.
+        let a_timeout = kb_search(st, "proj_alpha", "Timeout Error")
+        let b_timeout = kb_search(st, "proj_beta", "Timeout Error")
+        let all_timeout = kb_search(st, "", "Timeout Error")
+        let all_auth = kb_search(st, "", "Auth Retry")
+        if a_timeout.len() != w_af
+            || b_timeout.len() != w_bf
+            || all_timeout.len() != w_af + w_bf
+            || all_timeout.any({ k => k.title != "Timeout Error" })
+            || all_auth.len() != w_ar + w_br
+            || all_auth.any({ k => k.title != "Auth Retry" }) {
+            broken.push(verify.FailureId.invariant("kb_failure", verify.FailureKind.Custom("title_search_mismatch")))
+        }
+
+        if kb_search(st, "proj_alpha", "circuit_breaker_beta").len() != 0
+            || kb_search(st, "proj_beta", "retry_backoff_alpha").len() != 0
+            || kb_search(st, "", "nonexistent_needle_xyz").len() != 0 {
+            broken.push(verify.FailureId.invariant("kb_failure", verify.FailureKind.Custom("search_returned_non_matching_item")))
+        }
+    }
+}
+
+test "mod_kb: FSM exhaustive proof for failure dedup category search and project isolation" {
+    let sp = verify.spec<KbFailureModel, KbFailureState, KbFailureAct>(KbFailureModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "kb_failure_fsm", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 16u64
+}
+
+test "mod_kb: failure category search and duplicate-title isolation property" {
+    verify.property(verify.TrialOptions { name: "mod_kb_failure_cat_dedup", seed: 4105u64, trials: 120u64 }) { mut t =>
+        let st = empty_state()
+        let pid = ["proj_alpha", "proj_beta"][t.pick(2)]
+        let other_pid = if pid == "proj_alpha" { "proj_beta" } else { "proj_alpha" }
+        let cat = ["failure", "rule", ""][t.pick(3)]
+        let want_cat = if cat == "" { "general" } else { cat.clone() }
+        let title = ["Timeout Error", "Auth Retry"][t.pick(2)]
+
+        let first = kb_upsert(mut st, KnowledgeItem {
+            id: "kb_main",
+            project_id: pid.clone(),
+            category: cat.clone(),
+            title: title.clone(),
+            content: "needle_main_only",
+        })
+        let second = kb_upsert(mut st, KnowledgeItem {
+            id: "kb_main",
+            project_id: pid.clone(),
+            category: cat.clone(),
+            title: title.clone(),
+            content: "needle_main_only",
+        })
+        let _ = kb_upsert(mut st, KnowledgeItem {
+            id: "kb_other",
+            project_id: other_pid.clone(),
+            category: "failure",
+            title: title.clone(),
+            content: "needle_other_only",
+        })
+
+        let hit_own = kb_search(st, pid, title)
+        let hit_other = kb_search(st, other_pid, "needle_main_only")
+        let hit_cat = kb_search(st, pid, want_cat)
+
+        st.knowledge.len() == 2
+            && !kb_has_duplicate_id(st.knowledge)
+            && first.id == "kb_main"
+            && second.id == "kb_main"
+            && first.category == want_cat
+            && second.category == want_cat
+            && hit_own.len() == 1
+            && hit_own[0].id == "kb_main"
+            && hit_own[0].project_id == pid
+            && hit_other.len() == 0
+            && hit_cat.len() == 1
+            && hit_cat[0].category == want_cat
+    }
+}
+

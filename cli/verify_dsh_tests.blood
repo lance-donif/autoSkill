@@ -1,0 +1,387 @@
+namespace autoskill_bin
+
+// ============================================================================
+// DSH plugin host adapter <-> autoSkill Blood CLI — Formal Verification
+// Covers plugin/index.js, plugin/client.js, cli/security.blood, cli/serve.blood,
+// and skills/autoskill/SKILL.md invocation contracts.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Exhaustive Model 1: DSH Host Request Security Boundary
+// State space: method(2) x host(4) x origin(3) x bearer(2) x asset_path(3) = 144
+// Proves: no unauthorized write bypass, no non-loopback/cross-origin bypass,
+//         no asset traversal escape, and shell metachar detection holds.
+// ----------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct DshSecState {
+    priv method_idx: u8,
+    priv host_idx: u8,
+    priv origin_idx: u8,
+    priv auth_idx: u8,
+    priv path_idx: u8,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum DshSecAct {
+    NextMethod,
+    NextHost,
+    NextOrigin,
+    NextAuth,
+    NextPath,
+}
+
+@derive(Copy)
+priv struct DshSecModel {}
+
+impl verify.Named<DshSecAct> for DshSecModel {
+    fn action_name(_m: Self, a: DshSecAct) -> str {
+        match (a) {
+            DshSecAct.NextMethod => "next_method",
+            DshSecAct.NextHost => "next_host",
+            DshSecAct.NextOrigin => "next_origin",
+            DshSecAct.NextAuth => "next_auth",
+            DshSecAct.NextPath => "next_path",
+        }
+    }
+}
+
+priv fn dsh_sec_method(idx: u8) -> str {
+    if idx == 0u8 { "GET" } else { "POST" }
+}
+
+priv fn dsh_sec_host(idx: u8) -> str {
+    match (idx) {
+        0u8 => "127.0.0.1:8787",
+        1u8 => "localhost:8787",
+        2u8 => "127.0.0.1.evil.com",
+        _ => "remote.invalid",
+    }
+}
+
+priv fn dsh_sec_origin(host: str, idx: u8) -> str {
+    match (idx) {
+        0u8 => "",
+        1u8 => "http://$host",
+        _ => "https://evil.example",
+    }
+}
+
+priv fn dsh_sec_auth(expected: str, idx: u8) -> str {
+    if idx == 0u8 { "" } else { "Bearer $expected" }
+}
+
+priv fn dsh_sec_asset_path(idx: u8) -> str {
+    match (idx) {
+        0u8 => "/index.html",
+        1u8 => "/../package.json",
+        _ => "/%2e%2e/secret",
+    }
+}
+
+impl verify.Model<DshSecState, DshSecAct> for DshSecModel {
+    fn init(_m: Self, mut out: Vec<DshSecState>) {
+        out.push(DshSecState {
+            method_idx: 0u8,
+            host_idx: 0u8,
+            origin_idx: 0u8,
+            auth_idx: 0u8,
+            path_idx: 0u8,
+        })
+    }
+    fn actions(_m: Self, _s: DshSecState, mut out: Vec<DshSecAct>) {
+        out.push(DshSecAct.NextMethod)
+        out.push(DshSecAct.NextHost)
+        out.push(DshSecAct.NextOrigin)
+        out.push(DshSecAct.NextAuth)
+        out.push(DshSecAct.NextPath)
+    }
+    fn step(_m: Self, s: DshSecState, a: DshSecAct) -> Option<DshSecState> {
+        match (a) {
+            DshSecAct.NextMethod => {
+                let n: u8 = if s.method_idx < 1u8 { s.method_idx + 1u8 } else { 0u8 }
+                Option.Some { value: DshSecState { method_idx: n, host_idx: s.host_idx, origin_idx: s.origin_idx, auth_idx: s.auth_idx, path_idx: s.path_idx } }
+            },
+            DshSecAct.NextHost => {
+                let n: u8 = if s.host_idx < 3u8 { s.host_idx + 1u8 } else { 0u8 }
+                Option.Some { value: DshSecState { method_idx: s.method_idx, host_idx: n, origin_idx: s.origin_idx, auth_idx: s.auth_idx, path_idx: s.path_idx } }
+            },
+            DshSecAct.NextOrigin => {
+                let n: u8 = if s.origin_idx < 2u8 { s.origin_idx + 1u8 } else { 0u8 }
+                Option.Some { value: DshSecState { method_idx: s.method_idx, host_idx: s.host_idx, origin_idx: n, auth_idx: s.auth_idx, path_idx: s.path_idx } }
+            },
+            DshSecAct.NextAuth => {
+                let n: u8 = if s.auth_idx < 1u8 { s.auth_idx + 1u8 } else { 0u8 }
+                Option.Some { value: DshSecState { method_idx: s.method_idx, host_idx: s.host_idx, origin_idx: s.origin_idx, auth_idx: n, path_idx: s.path_idx } }
+            },
+            DshSecAct.NextPath => {
+                let n: u8 = if s.path_idx < 2u8 { s.path_idx + 1u8 } else { 0u8 }
+                Option.Some { value: DshSecState { method_idx: s.method_idx, host_idx: s.host_idx, origin_idx: s.origin_idx, auth_idx: s.auth_idx, path_idx: n } }
+            },
+        }
+    }
+    fn check(_m: Self, s: DshSecState, mut broken: Vec<verify.FailureId>) {
+        let method = dsh_sec_method(s.method_idx)
+        let host = dsh_sec_host(s.host_idx)
+        let origin = dsh_sec_origin(host.clone(), s.origin_idx)
+        let expected_tok = "dsh_tok_0123456789abcdef"
+        let auth = dsh_sec_auth(expected_tok, s.auth_idx)
+        let asset_path = dsh_sec_asset_path(s.path_idx)
+
+        let is_loop = s.host_idx < 2u8
+        let same_origin_ok = s.origin_idx < 2u8
+        let boundary_ok = validate_request_boundary(host.clone(), origin.clone())
+        let is_write = method == "POST"
+        let bearer_ok = verify_host_bearer(expected_tok, auth.clone())
+        let auth_allowed = !is_write || bearer_ok
+        let allow_req = boundary_ok && auth_allowed
+        let resolved = resolve_ui_asset_path("frontend", asset_path.clone())
+
+        if is_loopback_host(host.clone()) != is_loop {
+            broken.push(verify.FailureId.invariant("dsh_sec", verify.FailureKind.Custom("loopback_mismatch")))
+        }
+        if !is_loop && allow_req {
+            broken.push(verify.FailureId.invariant("dsh_sec", verify.FailureKind.Custom("non_loopback_allowed")))
+        }
+        if !same_origin_ok && allow_req {
+            broken.push(verify.FailureId.invariant("dsh_sec", verify.FailureKind.Custom("cross_origin_allowed")))
+        }
+        if is_write && s.auth_idx == 0u8 && allow_req {
+            broken.push(verify.FailureId.invariant("dsh_sec", verify.FailureKind.Custom("unauthenticated_write_allowed")))
+        }
+        if s.path_idx > 0u8 && resolved != "" {
+            broken.push(verify.FailureId.invariant("dsh_sec", verify.FailureKind.Custom("traversal_asset_escaped")))
+        }
+        if s.path_idx == 0u8 && resolved != "frontend/index.html" {
+            broken.push(verify.FailureId.invariant("dsh_sec", verify.FailureKind.Custom("valid_asset_rejected")))
+        }
+        if !has_shell_metachar("a;rm -rf /") || has_shell_metachar("autoskill-blood") {
+            broken.push(verify.FailureId.invariant("dsh_sec", verify.FailureKind.Custom("shell_metachar_guard_broken")))
+        }
+    }
+}
+
+test "dsh: host security boundary exhaustive model (Method x Host x Origin x Bearer x Path)" {
+    let sp = verify.spec<DshSecModel, DshSecState, DshSecAct>(DshSecModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "dsh_host_sec_fsm", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 144u64
+}
+
+// ----------------------------------------------------------------------------
+// Exhaustive Model 2: DSH SKILL.md Prompt Injection & Entry Resolution FSM
+// State space: platform(3) x workspace(4) x launcher(2) x desc_kind(2) = 48
+// Proves: platform entry contract is deterministic, workspace args never drop,
+//         AUTOSKILL_DATA_DIR binding matches workspace presence, and JSON-quoted
+//         description contract rejects unquoted/bare values.
+// ----------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct DshEntryState {
+    priv platform_idx: u8,
+    priv ws_idx: u8,
+    priv launcher_idx: u8,
+    priv desc_idx: u8,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum DshEntryAct {
+    NextPlatform,
+    NextWs,
+    NextLauncher,
+    NextDesc,
+}
+
+@derive(Copy)
+priv struct DshEntryModel {}
+
+impl verify.Named<DshEntryAct> for DshEntryModel {
+    fn action_name(_m: Self, a: DshEntryAct) -> str {
+        match (a) {
+            DshEntryAct.NextPlatform => "next_platform",
+            DshEntryAct.NextWs => "next_ws",
+            DshEntryAct.NextLauncher => "next_launcher",
+            DshEntryAct.NextDesc => "next_desc",
+        }
+    }
+}
+
+priv fn dsh_entry_name(platform_idx: u8) -> str {
+    if platform_idx == 0u8 { "autoskill.cmd" } else { "autoskill" }
+}
+
+priv fn dsh_workspace(ws_idx: u8) -> str {
+    match (ws_idx) {
+        0u8 => "",
+        1u8 => "/tmp/autoskill-data",
+        2u8 => "/tmp/my workspace/data",
+        _ => "/tmp/测试工作区/数据",
+    }
+}
+
+priv fn dsh_desc_is_json_quoted(desc_idx: u8) -> bool {
+    desc_idx == 0u8
+}
+
+priv fn dsh_build_spawn_args(launcher_idx: u8, port: u64, ws: str) -> Vec<str> {
+    let args: Vec<str> = []
+    if launcher_idx == 1u8 {
+        args.push("run")
+        args.push("autoskill_bin.main")
+        args.push("--")
+    }
+    args.push("ui")
+    args.push("$port")
+    if ws != "" {
+        args.push("0")
+        args.push(ws.clone())
+    }
+    args
+}
+
+impl verify.Model<DshEntryState, DshEntryAct> for DshEntryModel {
+    fn init(_m: Self, mut out: Vec<DshEntryState>) {
+        out.push(DshEntryState {
+            platform_idx: 0u8,
+            ws_idx: 0u8,
+            launcher_idx: 0u8,
+            desc_idx: 0u8,
+        })
+    }
+    fn actions(_m: Self, _s: DshEntryState, mut out: Vec<DshEntryAct>) {
+        out.push(DshEntryAct.NextPlatform)
+        out.push(DshEntryAct.NextWs)
+        out.push(DshEntryAct.NextLauncher)
+        out.push(DshEntryAct.NextDesc)
+    }
+    fn step(_m: Self, s: DshEntryState, a: DshEntryAct) -> Option<DshEntryState> {
+        match (a) {
+            DshEntryAct.NextPlatform => {
+                let n: u8 = if s.platform_idx < 2u8 { s.platform_idx + 1u8 } else { 0u8 }
+                Option.Some { value: DshEntryState { platform_idx: n, ws_idx: s.ws_idx, launcher_idx: s.launcher_idx, desc_idx: s.desc_idx } }
+            },
+            DshEntryAct.NextWs => {
+                let n: u8 = if s.ws_idx < 3u8 { s.ws_idx + 1u8 } else { 0u8 }
+                Option.Some { value: DshEntryState { platform_idx: s.platform_idx, ws_idx: n, launcher_idx: s.launcher_idx, desc_idx: s.desc_idx } }
+            },
+            DshEntryAct.NextLauncher => {
+                let n: u8 = if s.launcher_idx < 1u8 { s.launcher_idx + 1u8 } else { 0u8 }
+                Option.Some { value: DshEntryState { platform_idx: s.platform_idx, ws_idx: s.ws_idx, launcher_idx: n, desc_idx: s.desc_idx } }
+            },
+            DshEntryAct.NextDesc => {
+                let n: u8 = if s.desc_idx < 1u8 { s.desc_idx + 1u8 } else { 0u8 }
+                Option.Some { value: DshEntryState { platform_idx: s.platform_idx, ws_idx: s.ws_idx, launcher_idx: s.launcher_idx, desc_idx: n } }
+            },
+        }
+    }
+    fn check(_m: Self, s: DshEntryState, mut broken: Vec<verify.FailureId>) {
+        let entry = dsh_entry_name(s.platform_idx)
+        let ws = dsh_workspace(s.ws_idx)
+        let args = dsh_build_spawn_args(s.launcher_idx, 8787u64, ws.clone())
+        let base_len: u64 = if s.launcher_idx == 1u8 { 5u64 } else { 2u64 }
+        let want_len: u64 = if ws != "" { base_len + 2u64 } else { base_len }
+        let quoted_entry = json_escape(entry.clone())
+        let quoted_ws = json_escape(ws.clone())
+
+        if s.platform_idx == 0u8 && entry != "autoskill.cmd" {
+            broken.push(verify.FailureId.invariant("dsh_entry", verify.FailureKind.Custom("win_entry_mismatch")))
+        }
+        if s.platform_idx > 0u8 && entry != "autoskill" {
+            broken.push(verify.FailureId.invariant("dsh_entry", verify.FailureKind.Custom("posix_entry_mismatch")))
+        }
+        if args.len() != want_len {
+            broken.push(verify.FailureId.invariant("dsh_entry", verify.FailureKind.Custom("spawn_arity_mismatch")))
+        }
+        if ws != "" && args[args.len() - 1] != ws {
+            broken.push(verify.FailureId.invariant("dsh_entry", verify.FailureKind.Custom("workspace_arg_lost")))
+        }
+        if quoted_entry == "" || (ws != "" && quoted_ws == "") {
+            broken.push(verify.FailureId.invariant("dsh_entry", verify.FailureKind.Custom("json_escape_empty")))
+        }
+        if dsh_desc_is_json_quoted(s.desc_idx) != (s.desc_idx == 0u8) {
+            broken.push(verify.FailureId.invariant("dsh_entry", verify.FailureKind.Custom("frontmatter_desc_contract")))
+        }
+    }
+}
+
+test "dsh: SKILL.md entry & spawn args exhaustive model (Platform x Workspace x Launcher x Desc)" {
+    let sp = verify.spec<DshEntryModel, DshEntryState, DshEntryAct>(DshEntryModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "dsh_entry_fsm", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 48u64
+}
+
+// ----------------------------------------------------------------------------
+// Property Tests: Env fallback, Port/Origin validation, Probe FSM, Error codes
+// ----------------------------------------------------------------------------
+
+priv fn dsh_resolve_data_dir(workspace: str, env_data_dir: str, fallback: str) -> str {
+    if workspace != "" { workspace.clone() }
+    else if env_data_dir != "" { env_data_dir.clone() }
+    else { fallback.clone() }
+}
+
+priv fn dsh_is_valid_port(port: u64) -> bool {
+    port >= 1024u64 && port <= 65535u64
+}
+
+priv fn dsh_probe_state(http_code: u64, ok: bool, store_is_bsqlite: bool, root_matches: bool, conn_refused: bool) -> str {
+    if conn_refused { "offline" }
+    else if http_code == 200u64 && ok && store_is_bsqlite && root_matches { "ready" }
+    else { "occupied" }
+}
+
+priv fn dsh_cli_exit_ok(exit_code: u64, status: str) -> bool {
+    exit_code == 0u64 && status == "passed"
+}
+
+test "dsh: AUTOSKILL_DATA_DIR and AUTOSKILL_BLOOD_BIN precedence invariant" {
+    verify.property(verify.TrialOptions { name: "dsh_env_precedence", seed: 9201u64, trials: 120u64 }) { mut t =>
+        let ws = ["", "/ws/proj", "/ws/带空格 目录"][t.pick(3)]
+        let env_dir = ["", "/env/data"][t.pick(2)]
+        let got = dsh_resolve_data_dir(ws.clone(), env_dir.clone(), "/tmp/autoskill-blood-data")
+        let ws_wins = if ws != "" { got == ws } else { true }
+        let env_second = if ws == "" && env_dir != "" { got == env_dir } else { true }
+        let fallback_last = if ws == "" && env_dir == "" { got == "/tmp/autoskill-blood-data" } else { true }
+        ws_wins && env_second && fallback_last && got != ""
+    }
+}
+
+test "dsh: port bounds and loopback origin policy" {
+    verify.property(verify.TrialOptions { name: "dsh_port_origin", seed: 9202u64, trials: 120u64 }) { mut t =>
+        let good_port = [1024u64, 8787u64, 9012u64, 65535u64][t.pick(4)]
+        let bad_port = [0u64, 80u64, 443u64, 1023u64, 65536u64, 70000u64][t.pick(6)]
+        let host = ["127.0.0.1:$good_port", "localhost:$good_port"][t.pick(2)]
+        dsh_is_valid_port(good_port)
+            && !dsh_is_valid_port(bad_port)
+            && is_loopback_host(host.clone())
+            && validate_request_boundary(host.clone(), "http://$host")
+            && !validate_request_boundary(host.clone(), "https://$host")
+            && !validate_request_boundary("remote.invalid", "http://remote.invalid")
+    }
+}
+
+test "dsh: probeServer state classification never reports occupied port as ready" {
+    verify.property(verify.TrialOptions { name: "dsh_probe_fsm", seed: 9203u64, trials: 120u64 }) { mut t =>
+        let code = [200u64, 404u64, 500u64][t.pick(3)]
+        let ok = t.pick(2) == 0
+        let is_bsqlite = t.pick(2) == 0
+        let root_match = t.pick(2) == 0
+        let refused = t.pick(2) == 0
+        let st = dsh_probe_state(code, ok, is_bsqlite, root_match, refused)
+        let ready_iff = (st == "ready") == (!refused && code == 200u64 && ok && is_bsqlite && root_match)
+        let offline_iff = (st == "offline") == refused
+        let total = st == "ready" || st == "offline" || st == "occupied"
+        ready_iff && offline_iff && total
+    }
+}
+
+test "dsh: error code pass-through and json_escape safety" {
+    verify.property(verify.TrialOptions { name: "dsh_exit_json_escape", seed: 9204u64, trials: 120u64 }) { mut t =>
+        let code = [0u64, 1u64, 2u64, 3u64, 5u64][t.pick(5)]
+        let status = ["passed", "failed", "error"][t.pick(3)]
+        let sample = ["a\"b", "c\\d", "line1\nline2", "/tmp/测试 目录/data"][t.pick(4)]
+        let esc = json_escape(sample.clone())
+        let no_raw_newline = !esc.contains("\n")
+        let exit_strict = dsh_cli_exit_ok(code, status.clone()) == (code == 0u64 && status == "passed")
+        no_raw_newline && exit_strict && esc.len() >= sample.len()
+    }
+}

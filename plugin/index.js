@@ -10,6 +10,7 @@ const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url));
 const PACKAGE_ROOT = resolve(PLUGIN_DIR, '..');
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 8787;
+const NO_STORE_HEADERS = { 'Cache-Control': 'no-store' };
 
 export const name = 'dsh-plugin-autoskill';
 
@@ -153,17 +154,26 @@ function registerSkill(ctx, cfg) {
   const parts = text.split(/^---\r?$/m);
   const description = parts[1]?.match(/^description:\s*(.+)$/m)?.[1]?.trim();
   if (!description || !parts[2]) throw new Error('Invalid autoSkill metadata');
+  let parsedDescription;
+  try {
+    parsedDescription = JSON.parse(description);
+  } catch (err) {
+    throw new Error(
+      `Invalid autoSkill metadata: ${path} frontmatter "description" must be a single-line JSON double-quoted string (${err instanceof Error ? err.message : String(err)})`,
+    );
+  }
   const entry = join(directory, process.platform === 'win32' ? 'autoskill.cmd' : 'autoskill');
   const workspace = cfg.workspace || process.env.AUTOSKILL_DATA_DIR;
   const binding = workspace ? '调用前将 AUTOSKILL_DATA_DIR 设置为 ' + JSON.stringify(workspace) + '。' : '';
   return ctx.skills.register({
-    name: 'autoskill', path, source: 'bundled', description: JSON.parse(description),
+    name: 'autoskill', path, source: 'bundled', description: parsedDescription,
     content: '本机 CLI 入口为 ' + JSON.stringify(entry) + '。' + binding + '\n' + parts.slice(2).join('---'),
     resourceBase: { kind: 'directory', path: directory },
   });
 }
 
 function sendJson(res, statusCode, payload) {
+  res?.setHeader?.('Cache-Control', 'no-store');
   if (typeof res?.json === 'function') {
     res.status?.(statusCode);
     res.json(payload);
@@ -215,7 +225,7 @@ export function apply(ctx, rawConfig) {
     const cleanup = connection?.register
       ? connection.register({
           path: '/api/autoskill.host', methods: ['GET'], requestBody: 'buffered',
-          fetch: async () => Response.json(await status(), {headers: {'Cache-Control':'no-store'}}),
+          fetch: async () => Response.json(await status(), { headers: NO_STORE_HEADERS }),
         })
       : registrar.get('/api/autoskill.host', async (_req, res) => sendJson(res, 200, await status()));
     routeRegistered = true;

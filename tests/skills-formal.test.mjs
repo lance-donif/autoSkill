@@ -1,0 +1,230 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const SKILLS_DIR = join(ROOT, 'skills');
+const SKILL_NAMES = ['autoskill', 'blood'];
+
+function parseFrontmatter(content) {
+  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/);
+  assert.ok(match, 'SKILL.md must start with YAML frontmatter block');
+  const fields = new Map();
+  for (const line of match[1].split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const colon = line.indexOf(':');
+    assert.ok(colon > 0, `Invalid frontmatter line: ${line}`);
+    const key = line.slice(0, colon).trim();
+    const val = line.slice(colon + 1).trim();
+    assert.ok(!fields.has(key), `Duplicate frontmatter key: ${key}`);
+    fields.set(key, val);
+  }
+  return fields;
+}
+
+function stripFencedCodeBlocks(md) {
+  const out = [];
+  let inFence = false;
+  for (const line of md.split(/\r?\n/)) {
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence) out.push(line);
+  }
+  return out.join('\n');
+}
+
+function collectMarkdownLinks(md) {
+  const clean = stripFencedCodeBlocks(md);
+  const links = [];
+  const re = /\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+  let m;
+  while ((m = re.exec(clean)) !== null) {
+    links.push(m[1]);
+  }
+  return links;
+}
+
+function walkFiles(dir) {
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...walkFiles(full));
+    } else if (entry.isFile()) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+test('skills formal: frontmatter name, single-line JSON description, and negative boundary', () => {
+  for (const skill of SKILL_NAMES) {
+    const skillMd = join(SKILLS_DIR, skill, 'SKILL.md');
+    assert.ok(existsSync(skillMd), `Missing ${skillMd}`);
+    const content = readFileSync(skillMd, 'utf8');
+    const fm = parseFrontmatter(content);
+
+    const name = fm.get('name');
+    assert.equal(name, skill, `Frontmatter name must match directory name ${skill}`);
+    assert.match(name, /^[a-z][a-z0-9-]*$/);
+
+    const rawDesc = fm.get('description');
+    assert.ok(rawDesc, `${skill}: missing description`);
+    assert.ok(!rawDesc.includes('\n') && !rawDesc.includes('\r'), `${skill}: description must be single-line`);
+    assert.ok(rawDesc.startsWith('"') && rawDesc.endsWith('"'), `${skill}: description must be double-quoted`);
+
+    const parsedDesc = JSON.parse(rawDesc);
+    assert.equal(typeof parsedDesc, 'string');
+    assert.ok(parsedDesc.length >= 20, `${skill}: description too short`);
+    assert.match(parsedDesc, /Do NOT use for\b/i, `${skill}: description must include negative boundary`);
+  }
+});
+
+test('skills formal: all relative markdown links resolve on disk without out-of-bounds traversal', () => {
+  let totalChecked = 0;
+  for (const skill of SKILL_NAMES) {
+    const skillRoot = join(SKILLS_DIR, skill);
+    const mdFiles = [join(skillRoot, 'SKILL.md')];
+    const refsDir = join(skillRoot, 'references');
+    if (existsSync(refsDir)) {
+      for (const f of readdirSync(refsDir)) {
+        if (f.endsWith('.md')) mdFiles.push(join(refsDir, f));
+      }
+    }
+
+    for (const mdFile of mdFiles) {
+      const content = readFileSync(mdFile, 'utf8');
+      for (const rawTarget of collectMarkdownLinks(content)) {
+        if (/^(?:https?:|mailto:|#)/i.test(rawTarget)) continue;
+        const targetPath = rawTarget.split('#')[0];
+        if (!targetPath) continue;
+
+        const upMatches = targetPath.match(/\.\.\//g) || [];
+        assert.ok(
+          upMatches.length <= 1,
+          `Relative link exceeds max upward depth (1): ${rawTarget} in ${relative(ROOT, mdFile)}`,
+        );
+
+        const resolved = resolve(dirname(mdFile), targetPath);
+        const relToSkill = relative(skillRoot, resolved);
+        assert.ok(
+          !relToSkill.startsWith('..'),
+          `Relative link escapes skill root ${skill}: ${rawTarget} in ${relative(ROOT, mdFile)}`,
+        );
+        assert.ok(
+          existsSync(resolved),
+          `Dead relative link: ${rawTarget} in ${relative(ROOT, mdFile)}`,
+        );
+        totalChecked += 1;
+      }
+    }
+  }
+  assert.ok(totalChecked > 0, 'Expected at least one relative markdown link checked across skills');
+});
+
+test('skills formal: every autoskill CLI subcommand in SKILL.md is dispatched in cli/main.blood', () => {
+  const skillMd = readFileSync(join(SKILLS_DIR, 'autoskill', 'SKILL.md'), 'utf8');
+  const mainBlood = readFileSync(join(ROOT, 'cli', 'main.blood'), 'utf8');
+
+  const section5 = skillMd.match(/## 5\. 命令速查([\s\S]*?)## 6\./);
+  assert.ok(section5, 'Expected section 5 in skills/autoskill/SKILL.md');
+
+  const verbs = new Set();
+  for (const m of section5[1].matchAll(/^autoskill\s+([a-z][a-z0-9-]*)\b/gm)) {
+    verbs.add(m[1]);
+  }
+  assert.ok(verbs.size >= 15, `Expected >=15 documented CLI verbs, got ${verbs.size}`);
+
+  for (const verb of verbs) {
+    const dispatched = new RegExp(`verb\\s*==\\s*"${verb}"`).test(mainBlood);
+    assert.ok(dispatched, `Documented autoskill verb "${verb}" missing dispatch in cli/main.blood`);
+  }
+});
+
+test('skills formal: validate_pw_command blacklist matches SKILL.md documentation', () => {
+  const secBlood = readFileSync(join(ROOT, 'cli', 'security.blood'), 'utf8');
+  const skillMd = readFileSync(join(SKILLS_DIR, 'autoskill', 'SKILL.md'), 'utf8');
+
+  const fnMatch = secBlood.match(/if\s+base\s*==\s*"install"[\s\S]*?return false\s*\}/);
+  assert.ok(fnMatch, 'Expected validate_pw_command blacklist block in cli/security.blood');
+
+  const denied = [...fnMatch[0].matchAll(/base\s*==\s*"([a-z0-9-]+)"/g)].map((m) => m[1]);
+  assert.ok(denied.length >= 20, `Expected >=20 blacklisted pw commands, got ${denied.length}`);
+
+  const lineMatch = skillMd.match(/validate_pw_command`[^\n]+/);
+  assert.ok(lineMatch, 'Expected validate_pw_command description line in skills/autoskill/SKILL.md');
+
+  for (const cmd of denied) {
+    assert.ok(
+      lineMatch[0].includes(`\`${cmd}\``),
+      `Blacklisted pw command "${cmd}" in cli/security.blood is missing from skills/autoskill/SKILL.md`,
+    );
+  }
+});
+
+test('skills formal: cross-platform entrypoints and scripts exist and .mjs pass node --check', () => {
+  const autoskillRoot = join(SKILLS_DIR, 'autoskill');
+  const requiredFiles = [
+    'autoskill',
+    'autoskill.cmd',
+    'autoskill.ps1',
+    'scripts/export-report.mjs',
+    'scripts/captcha-marrow.mjs',
+  ];
+  for (const rel of requiredFiles) {
+    const full = join(autoskillRoot, rel);
+    assert.ok(existsSync(full), `Missing required entrypoint/script: ${rel}`);
+    assert.ok(statSync(full).size > 0, `Empty required entrypoint/script: ${rel}`);
+  }
+
+  for (const scriptRel of ['scripts/export-report.mjs', 'scripts/captcha-marrow.mjs']) {
+    const full = join(autoskillRoot, scriptRel);
+    execFileSync(process.execPath, ['--check', full], { stdio: 'pipe' });
+  }
+
+  const exportSrc = readFileSync(join(autoskillRoot, 'scripts/export-report.mjs'), 'utf8');
+  for (const artifact of ['测试用例.xlsx', '测试简报.md', 'Bug清单.md']) {
+    assert.ok(exportSrc.includes(artifact), `export-report.mjs missing deliverable name ${artifact}`);
+  }
+});
+
+test('skills formal: zero plaintext secrets or hardcoded personal home paths', () => {
+  const textExts = new Set(['.md', '.mjs', '.js', '.ps1', '.cmd', '.blood', '.py', '.json', '.css', '.html']);
+  const secretPatterns = [
+    { name: 'OpenAI-style key', re: /\bsk-[A-Za-z0-9]{20,}\b/ },
+    { name: 'GitHub PAT', re: /\bghp_[A-Za-z0-9]{20,}\b/ },
+    { name: 'AWS Access Key', re: /\bAKIA[0-9A-Z]{16}\b/ },
+    { name: 'Slack bot token', re: /\bxoxb-[A-Za-z0-9-]{20,}\b/ },
+    { name: 'Hardcoded macOS user path', re: /\/Users\/(?!<|\$)[A-Za-z0-9._-]+\// },
+    { name: 'Hardcoded Linux home path', re: /\/home\/(?!<|\$)[A-Za-z0-9._-]+\// },
+    { name: 'Hardcoded Windows user path', re: /C:\\Users\\(?!<|\$|%)[A-Za-z0-9._-]+\\/ },
+  ];
+
+  const files = [];
+  for (const skill of SKILL_NAMES) {
+    files.push(...walkFiles(join(SKILLS_DIR, skill)));
+  }
+
+  let scanned = 0;
+  for (const file of files) {
+    const name = file.slice(file.lastIndexOf('/') + 1);
+    const dot = name.lastIndexOf('.');
+    const ext = dot >= 0 ? name.slice(dot) : '';
+    if (name !== 'autoskill' && !textExts.has(ext)) continue;
+
+    const content = readFileSync(file, 'utf8');
+    scanned += 1;
+    for (const { name: patName, re } of secretPatterns) {
+      assert.ok(
+        !re.test(content),
+        `Found ${patName} in ${relative(ROOT, file)}`,
+      );
+    }
+  }
+  assert.ok(scanned >= 15, `Expected >=15 skill files scanned, got ${scanned}`);
+});

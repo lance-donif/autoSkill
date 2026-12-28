@@ -217,7 +217,7 @@ priv fn validate_pw_command(cmd: str, flag_arg: str) -> bool {
     let norm = std.text.ascii_lower_str(cmd.trim().replace("\\", "/"))
     let parts = norm.split("/")
     let base = if parts.len() == 0 { "" } else { parts[parts.len() - 1] }
-    if base == "install" || base == "upgrade" || base == "update" || base == "doctor"
+    if base == "install" || base == "uninstall" || base == "upgrade" || base == "update" || base == "doctor"
         || base == "skills" || base == "connect" || base == "dashboard" || base == "auth"
         || base == "state" || base == "cookies" || base == "storage" || base == "network"
         || base == "record" || base == "flow" || base == "mcp" || base == "chat"
