@@ -1,18 +1,39 @@
-# Blood 单 CLI 命令速查
+# 按任务选择命令
 
-统一入口：`skills/autoskill/autoskill`（Windows 使用 `skills/autoskill/autoskill.cmd` / `autoskill.ps1`）、`AUTOSKILL_BLOOD_BIN`，或在仓库根执行 `blood run autoskill_bin.main -- <cmd>`。默认数据库：`${AUTOSKILL_DATA_DIR:-<tmp>/autoskill-blood-data}/autoskill.db`。
+ID 用 1 到 64 位英文字母、数字、点、下划线或连字符，不能是单独的点或双点。网址和含空格的参数用引号包住。
 
-- `version` / `help`：输出版本、能力摘要与命令列表
-- `doctor [data_dir]`：检查浏览器可执行文件、数据库目录可写性、`playwright-cli` 可用性
-- `project list` / `project add <id> <name> <base_url>` / `project delete <id>`
-- `case list [project]` / `case show <project> <case_id>` / `case add-api <project> <case_id> <title> <method> <url> <expect_status> <expect_contains> [body_json]` / `case delete <project> <case_id>`
-- `record start <id> <project> <case> <title> [browser_session]` / `record step ...`（`goto|reload|click|fill|select|screenshot|assert_visible|assert_text|dialog|press|dismiss_modal`）/ `record steps <id> <steps.json>` / `record undo <id>` / `record cancel <id>` / `record stop|finish <id>` / `record status [project]` / `record help`
-- `replay <project> <case> <run_id>`：自动按用例类型分派（UI 录制 → `playwright-cli`；`kind: "api"` → Blood `http` 客户端）
-- `load <project> <case> [requests] [concurrency]`：对已保存的 GET 用例执行受控压测（requests 1–100，默认 10；concurrency 1–4，默认 1）
-- `inventory list <project>` / `inventory scan <project> <page_id> <url>`
-- `kb list [project]` / `kb upsert <project> <category> <title> <content>` / `kb search <project> <query>` / `kb delete <id>` / `kb scrub <text>`
-- `pw | run-pw <subcommand> [args...]`：经安全校验后转发给 `@playwright/cli`
-- `captcha <image.png>`：调用本地 `marrow_run` + `.pt2` 模型识别自有测试靶场验证码
-- `report <project> [out_dir] [meta.json]`：导出 `测试用例.xlsx`、`测试简报.md`、`Bug清单.md`
-- `context <project_id> [data_dir]`：输出当前激活环境与账号上下文（不跨环境泄露账号）
-- `serve | ui [port] [max_reqs] [data_dir]`：启动极薄回环服务托管 `frontend/`（默认 `127.0.0.1:8787`），与 CLI 共用数据目录
+查项目、用例和录制
+
+```text
+autoskill project list
+autoskill context 项目ID
+autoskill case list 项目ID
+autoskill case show 项目ID 用例ID
+autoskill record status 项目ID
+```
+
+全站回归按范围逐页盘点，优先验证关键状态变化，补充边界值、非法输入和异常恢复。单页任务直接录制。
+
+```text
+autoskill inventory scan 项目ID 页面ID 网址
+autoskill inventory list 项目ID
+```
+
+查询和记录测试经验
+
+```text
+autoskill kb list 项目ID
+autoskill kb search 项目ID 关键词
+autoskill kb scrub "待脱敏文本"
+autoskill kb upsert 项目ID 分类 "标题" "脱敏内容"
+```
+
+仅在明确要求删除并核对范围后执行。删除项目会同时删除关联的用例和运行。
+
+```text
+autoskill kb delete 条目ID
+autoskill case delete 项目ID 用例ID
+autoskill project delete 项目ID
+```
+
+仅导出用 `autoskill report 项目ID 输出目录`。查其他参数用 `autoskill help` 或 `autoskill record help`。

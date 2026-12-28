@@ -1,33 +1,31 @@
-# 从打开页面到交付截图
+# 从首页点击进入文章并截图
 
-以下命令以文档页为例。替换真实网址、项目、唯一录制 ID、用例 ID 和运行 ID。宿主已有仪表盘时直接复用，独立使用时在另一终端以同一数据目录启动 `autoskill serve 8787 0`。
+示例使用新项目。按实际页面替换地址和定位，重跑时更换运行 ID。
 
 ```sh
 autoskill project list
-# 仅在项目尚不存在时添加
-autoskill project add docs "文档站" https://docs.example.org
-autoskill record start rec1 docs diagram "查看请求流程图"
-autoskill record step rec1 goto https://docs.example.org/guide
-autoskill pw open https://docs.example.org/guide
-autoskill pw snapshot
+autoskill project add docs "知识库" https://docs.example.org
+autoskill record start rec1 docs diagram "核对在线检索流程"
+autoskill record step rec1 goto https://docs.example.org/
+autoskill pw open https://docs.example.org/
+autoskill pw snapshot --raw
+autoskill pw eval 'document.querySelector("a").getAttribute("href")'
+autoskill pw click 'a[href="/guide"]'
+autoskill record step rec1 click css 'a[href="/guide"]'
+autoskill pw snapshot --raw
+autoskill pw eval 'document.querySelectorAll("figure#online").length'
 ```
 
-从实际页面确定标题、图和断言。以下是追加文件 `steps.json` 的示例，已录入的首步不重复写。
-
-```json
-[
-  {"action":"assert_text","by":"css","target":"main h1","value":"请求流程","label":"核对文章标题"},
-  {"action":"screenshot","by":"css","target":"main figure","value":"","label":"保存含图注的流程图"},
-  {"action":"assert_visible","by":"css","target":"main figure svg","value":"","label":"确认流程图可见"}
-]
-```
+确认只匹配一个元素且包含目标图文后继续。
 
 ```sh
-autoskill record steps rec1 steps.json
+autoskill record step rec1 assert_text css "figure#online figcaption" "在线检索流程"
+autoskill record step rec1 screenshot css "figure#online"
+autoskill record step rec1 assert_visible css "figure#online svg"
 autoskill record stop rec1
 autoskill pw close
 autoskill replay docs diagram run1
-autoskill report docs ./report
+autoskill report docs /tmp/docs-report
 ```
 
-检查仪表盘中的 4 步及第 3 步原图，确认图文完整、字号可读。报告是项目级汇总，交付时标明本次用例和运行 ID。回放失败也要导出结果。
+核对第 4 步的 PNG 包含图注、图形和完整文字。

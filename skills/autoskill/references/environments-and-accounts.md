@@ -1,5 +1,7 @@
-# 多环境与凭据约定
+# 测试环境
 
-- 使用 `autoskill context <项目ID> [数据目录]` 查看当前环境、站点地址和账号。录制前核对目标环境，回放会访问录制的实际网址。
-- 凭据与令牌严禁写入仓库、用例、知识库或回复；使用 `${ENV:NAME}` 占位（API 回放发请求及 UI `fill`/`select` 回放时按环境变量临时展开），其余占位（`{{SECRET:...}}`、`${TOTP:...}`、`Bearer`）由 `scrub_text` 自动脱敏。
-- `AUTOSKILL_BROWSER_PATH` 可指定本机 Chrome/Edge/Chromium 可执行文件路径（经临时 `--config` JSON 传入 `playwright-cli` 并自动清理）；`AUTOSKILL_PW_BIN` 可覆盖 `playwright-cli` 路径。
+`autoskill context 项目ID` 只读取环境和账号。核对实际网址，回放沿用保存的地址。多组浏览器操作分别设置 `AUTOSKILL_PW_SESSION`，同一组保持不变。
+
+在录制的输入、选择和接口请求体中保留字面量 `${ENV:NAME}`。变量缺失会展开为空串，缺凭据时暂停依赖步骤。敏感值不进入命令明文、截图、日志或报告。
+
+`autoskill captcha 图片路径` 仅用于自有测试样本。遇到第三方验证或需要本人授权时停止该步骤，说明未验证范围。
