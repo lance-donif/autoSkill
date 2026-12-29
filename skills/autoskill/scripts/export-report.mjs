@@ -481,24 +481,46 @@ if (args.viewJsonPath) {
   const dbPath = join(dataDir, 'autoskill.db');
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    const readRows = (tbl, order = 'rowid ASC') =>
-      db.prepare(`SELECT payload_json FROM ${tbl} ORDER BY ${order}`).all().map((r) => JSON.parse(String(r.payload_json)));
-    const revRow = db.prepare('SELECT revision FROM autoskill_revisions ORDER BY revision DESC LIMIT 1').get();
-    const setRow = db.prepare("SELECT value FROM autoskill_meta WHERE key='settings' LIMIT 1").get();
-    state = {
-      revision: revRow ? Number(revRow.revision) : 0,
-      settings: setRow ? JSON.parse(String(setRow.value)) : {},
-      projects: readRows('autoskill_projects'),
-      cases: readRows('autoskill_cases'),
-      runs: readRows('autoskill_runs'),
-      knowledge: readRows('autoskill_knowledge'),
-      recordings: readRows('autoskill_recordings'),
-      inventory: readRows('autoskill_inventory'),
-      folders: readRows('autoskill_folders'),
-      tasks: readRows('autoskill_tasks'),
-      secrets: readRows('autoskill_secrets'),
-      loads: readRows('autoskill_loads', 'seq ASC'),
-    };
+    db.exec('PRAGMA busy_timeout = 5000');
+    const hasTable = (name) => Boolean(
+      db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=? LIMIT 1").get(name)
+    );
+    if (!hasTable('autoskill_projects') && hasTable('autoskill_kv')) {
+      const kvRow = db.prepare("SELECT value FROM autoskill_kv WHERE key='state' LIMIT 1").get();
+      if (!kvRow) {
+        console.log(JSON.stringify({ ok: false, error: 'legacy_kv_empty' }));
+        process.exit(3);
+      }
+      const parsed = JSON.parse(String(kvRow.value));
+      state = { ...parsed, _source_format: 'legacy_kv' };
+    } else {
+      const readRows = (tbl, order = 'rowid ASC') =>
+        hasTable(tbl)
+          ? db.prepare(`SELECT payload_json FROM ${tbl} ORDER BY ${order}`).all().map((r) => JSON.parse(String(r.payload_json)))
+          : [];
+      const revRow = hasTable('autoskill_revisions')
+        ? db.prepare('SELECT revision FROM autoskill_revisions ORDER BY revision DESC LIMIT 1').get()
+        : null;
+      const setRow = hasTable('autoskill_meta')
+        ? db.prepare("SELECT value FROM autoskill_meta WHERE key='settings' LIMIT 1").get()
+        : null;
+      const sourceFormat = hasTable('autoskill_schema_meta') ? 'v2' : 'v1_normalized';
+      state = {
+        revision: revRow ? Number(revRow.revision) : 0,
+        settings: setRow ? JSON.parse(String(setRow.value)) : {},
+        projects: readRows('autoskill_projects'),
+        cases: readRows('autoskill_cases'),
+        runs: readRows('autoskill_runs'),
+        knowledge: readRows('autoskill_knowledge'),
+        recordings: readRows('autoskill_recordings'),
+        inventory: readRows('autoskill_inventory'),
+        folders: readRows('autoskill_folders'),
+        tasks: readRows('autoskill_tasks'),
+        secrets: readRows('autoskill_secrets'),
+        loads: readRows('autoskill_loads', 'seq ASC'),
+        _source_format: sourceFormat,
+      };
+    }
   } finally {
     db.close();
   }
@@ -718,5 +740,6 @@ console.log(JSON.stringify({
   reported_runs: finalReportedRuns,
   bugs: finalBugs,
   locator_issues: finalLocatorIssues,
+  source_format: state?._source_format || 'view_json',
   files: { xlsx: xlsxPath, summary: summaryPath, bugs: bugPath },
 }));

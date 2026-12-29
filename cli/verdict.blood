@@ -594,6 +594,17 @@ priv fn canon_config_version(settings: SettingsItem, proj: ProjectItem) -> str {
     canon_digest("cfg1", "config:v1", fields)
 }
 
+priv fn canon_knowledge_version(kb: KnowledgeItem) -> str {
+    let fields: Vec<str> = [
+        kb.project_id.clone(),
+        kb.id.clone(),
+        kb.category.clone(),
+        kb.title.clone(),
+        kb.content.clone()
+    ]
+    canon_digest("kb1", "kb:v1", fields)
+}
+
 priv fn canon_latest_finalized_recording(
     recordings: Vec<RecordingSession>,
     project_id: str,

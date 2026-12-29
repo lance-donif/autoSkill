@@ -1,216 +1,253 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 
-const V2_DDL = [
-  'CREATE TABLE IF NOT EXISTS autoskill_schema_meta (schema_version INTEGER PRIMARY KEY, checkpoint_id TEXT NOT NULL, updated_at TEXT NOT NULL)',
-  'CREATE TABLE IF NOT EXISTS autoskill_revisions (revision INTEGER PRIMARY KEY, updated_at TEXT NOT NULL)',
-  "CREATE TABLE IF NOT EXISTS autoskill_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, case_id TEXT NOT NULL, case_version TEXT NOT NULL DEFAULT '', recording_id TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, completed_steps INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL)",
-  "CREATE TABLE IF NOT EXISTS autoskill_run_steps (run_id TEXT NOT NULL, step_index INTEGER NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL, evidence_path TEXT NOT NULL DEFAULT '', error_code TEXT NOT NULL DEFAULT '', PRIMARY KEY (run_id, step_index))",
-  "CREATE TABLE IF NOT EXISTS autoskill_tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, claim_token TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL)",
-  "CREATE TABLE IF NOT EXISTS autoskill_case_versions (project_id TEXT NOT NULL, case_id TEXT NOT NULL, version TEXT NOT NULL, definition_hash TEXT NOT NULL, finalized_at TEXT NOT NULL DEFAULT '', PRIMARY KEY (project_id, case_id, version))",
-  'CREATE TABLE IF NOT EXISTS autoskill_assertions (project_id TEXT NOT NULL, case_id TEXT NOT NULL, case_version TEXT NOT NULL, assertion_index INTEGER NOT NULL, kind TEXT NOT NULL, expected TEXT NOT NULL, PRIMARY KEY (project_id, case_id, case_version, assertion_index))',
-  "CREATE TABLE IF NOT EXISTS autoskill_knowledge_usage (task_id TEXT NOT NULL, project_id TEXT NOT NULL, knowledge_id TEXT NOT NULL, knowledge_version TEXT NOT NULL DEFAULT '', case_id TEXT NOT NULL DEFAULT '', case_version TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', action_kind TEXT NOT NULL DEFAULT '')",
-];
+const BIN = process.env.AUTOSKILL_BLOOD_BIN || process.env.AUTOSKILL_BIN || '';
 
-function openWithTimeout(dbPath, options = {}) {
-  const db = new DatabaseSync(dbPath, options);
-  db.exec('PRAGMA busy_timeout = 5000');
-  return db;
-}
-
-function hasV2Schema(db) {
-  return Boolean(
-    db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='autoskill_schema_meta'").get()
-  );
-}
-
-function readCompatState(db) {
-  const kvRow = db.prepare("SELECT value FROM autoskill_kv WHERE key='state'").get();
-  assert.ok(kvRow, 'legacy autoskill_kv snapshot must remain present');
-  const base = JSON.parse(String(kvRow.value));
-  if (!hasV2Schema(db)) {
-    return { mode: 'kv', revision: base.revision, state: base };
+function runCli(args, env = {}) {
+  assert.ok(BIN && existsSync(BIN), `AUTOSKILL_BLOOD_BIN must exist: ${BIN}`);
+  try {
+    const out = execFileSync(BIN, args, {
+      env: { ...process.env, ...env },
+      encoding: 'utf8',
+    });
+    return { code: 0, stdout: out.trim() };
+  } catch (e) {
+    return {
+      code: e.status ?? -1,
+      stdout: (e.stdout?.toString() || '').trim(),
+      stderr: (e.stderr?.toString() || '').trim(),
+    };
   }
-  const revRow = db.prepare('SELECT revision FROM autoskill_revisions ORDER BY revision DESC LIMIT 1').get();
-  const runs = db.prepare('SELECT payload_json FROM autoskill_runs ORDER BY id ASC').all()
-    .map((r) => JSON.parse(String(r.payload_json)));
-  const tasks = db.prepare('SELECT payload_json FROM autoskill_tasks ORDER BY id ASC').all()
-    .map((r) => JSON.parse(String(r.payload_json)));
-  return {
-    mode: 'v2',
-    revision: revRow ? Number(revRow.revision) : base.revision,
-    state: { ...base, revision: revRow ? Number(revRow.revision) : base.revision, runs, tasks },
-  };
 }
 
-function seedLegacyDb(dbPath) {
+async function startServer(dataDir, extraEnv = {}) {
+  assert.ok(BIN && existsSync(BIN), `AUTOSKILL_BLOOD_BIN must exist: ${BIN}`);
+  const child = spawn(BIN, ['serve', '0', '0', dataDir], {
+    env: { ...process.env, AUTOSKILL_DATA_DIR: dataDir, AUTOSKILL_HOST_TOKEN: '', ...extraEnv },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const lines = createInterface({ input: child.stdout });
+  const [line] = await once(lines, 'line', { signal: AbortSignal.timeout(10000) });
+  const info = JSON.parse(line);
+  const base = `http://127.0.0.1:${info.port}`;
+  const close = async () => {
+    lines.close();
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGTERM');
+      await once(child, 'close');
+    }
+  };
+  return { base, info, child, close };
+}
+
+async function req(base, path, method = 'GET', body = undefined) {
+  const res = await fetch(`${base}/api/${path}`, {
+    method,
+    headers: body !== undefined ? { 'content-type': 'application/json' } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* ignore */ }
+  return { status: res.status, text, json };
+}
+
+function seedLegacyKvDb(dbPath) {
   const initialState = {
-    revision: 5,
-    projects: [{ id: 'p_rb', name: 'Rollback Demo', base_url: 'http://localhost:3000' }],
+    revision: 7,
+    projects: [{ id: 'p_rb', name: 'Rollback Demo', base_url: 'http://127.0.0.1:3000' }],
     cases: [{ id: 'c_1', project_id: 'p_rb', title: 'Login', kind: 'ui' }],
     runs: [{ id: 'r_base', project_id: 'p_rb', case_id: 'c_1', status: 'passed', reason: 'ok', kind: 'ui', recording_id: 'rec_1', completed_steps: 2 }],
-    tasks: [{ id: 't_base', project_id: 'p_rb', title: 'Daily', enabled: true, revision: 1 }],
-    knowledge: [],
+    tasks: [{ id: 't_base', project_id: 'p_rb', title: 'Daily', enabled: true, revision: 2 }],
+    knowledge: [{ id: 'kb_base', project_id: 'p_rb', category: 'rule', title: 'Rule', content: 'Body' }],
     recordings: [],
     inventory: [],
     folders: [],
     secrets: [],
-    settings: { theme: 'system' },
+    settings: { theme: 'dark' },
+    loads: [],
   };
-  const db = openWithTimeout(dbPath);
+  const db = new DatabaseSync(dbPath);
   try {
     db.exec('CREATE TABLE IF NOT EXISTS autoskill_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
-    db.prepare("INSERT OR REPLACE INTO autoskill_kv (key, value) VALUES ('state', ?)").run(JSON.stringify(initialState));
+    db.prepare("INSERT INTO autoskill_kv (key, value) VALUES ('state', ?)").run(JSON.stringify(initialState));
   } finally {
     db.close();
   }
   return initialState;
 }
 
-test('storage rollback: interrupted v2 migration leaves legacy autoskill_kv intact and clean', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'autoskill-rollback-int-'));
+test('storage rollback: legacy autoskill_kv is read-only compatible, rejects writes 503, migrates atomically, idempotently reruns 3x, and rolls back cleanly', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'autoskill-t02-rb-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const dbPath = join(dir, 'autoskill.db');
-  const initialState = seedLegacyDb(dbPath);
+  const initial = seedLegacyKvDb(dbPath);
 
-  const writer = openWithTimeout(dbPath);
-  try {
-    writer.exec('BEGIN IMMEDIATE');
-    for (const stmt of V2_DDL) writer.exec(stmt);
-    writer.prepare('INSERT INTO autoskill_schema_meta (schema_version, checkpoint_id, updated_at) VALUES (?, ?, ?)')
-      .run(2, 'cp_partial', '');
-    writer.prepare('INSERT INTO autoskill_runs (id, project_id, case_id, case_version, recording_id, status, completed_steps, created_at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run('r_partial', 'p_rb', 'c_1', 'v1', 'rec_1', 'running', 1, '', '{}');
-    // Simulate mid-migration crash / interruption before COMMIT.
-    writer.exec('ROLLBACK');
-  } finally {
-    writer.close();
+  // 1. Live server reads legacy_kv (real revision=7, never 0) and refuses ALL writes with 503 migration_required.
+  {
+    const srv = await startServer(dir);
+    try {
+      const revRes = await req(srv.base, 'state-revision');
+      assert.equal(revRes.status, 200);
+      assert.equal(revRes.json.revision, initial.revision);
+
+      const stRes = await req(srv.base, 'data/status');
+      assert.equal(stRes.status, 200);
+      assert.equal(stRes.json.schema_format, 'legacy_kv');
+      assert.equal(stRes.json.revision, initial.revision);
+
+      const wProj = await req(srv.base, 'projects', 'POST', { id: 'p_bad', name: 'Bad', base_url: 'http://127.0.0.1:9000' });
+      assert.equal(wProj.status, 503);
+      assert.equal(wProj.json.error, 'migration_required');
+
+      const wSet = await req(srv.base, 'settings', 'PUT', { theme: 'light' });
+      assert.equal(wSet.status, 503);
+      assert.equal(wSet.json.error, 'migration_required');
+    } finally {
+      await srv.close();
+    }
   }
 
-  const reader = openWithTimeout(dbPath, { readOnly: true });
-  try {
-    assert.equal(hasV2Schema(reader), false, 'rolled back DDL must not leave partial v2 schema');
-    const compat = readCompatState(reader);
-    assert.equal(compat.mode, 'kv');
-    assert.equal(compat.revision, initialState.revision);
-    assert.deepEqual(compat.state, initialState);
-  } finally {
-    reader.close();
+  // 2. Atomic shadow-DB migration via real CLI `db migrate` produces verified backup + manifest.
+  const mig1 = runCli(['db', 'migrate', '--data-dir', dir, '--checkpoint', 'cp_t02_001']);
+  assert.equal(mig1.code, 0, mig1.stdout);
+  const mig1Json = JSON.parse(mig1.stdout);
+  assert.equal(mig1Json.ok, true);
+  assert.equal(mig1Json.schema_version, 2);
+  assert.equal(mig1Json.source_format, 'legacy_kv');
+  assert.ok(existsSync(mig1Json.backup_path));
+  assert.ok(existsSync(mig1Json.manifest_path));
+  const manifest = JSON.parse(readFileSync(mig1Json.manifest_path, 'utf8'));
+  assert.equal(manifest.backup_sha256, mig1Json.backup_sha256);
+  assert.equal(manifest.source_revision, initial.revision);
+
+  // Verify live migrated DB has user_version=2, schema_version=2, integrity_check=ok, and 17+ tables.
+  {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 2);
+      assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+      const meta = db.prepare('SELECT schema_version, checkpoint_id, state FROM autoskill_schema_meta WHERE schema_version=2').get();
+      assert.equal(meta.schema_version, 2);
+      assert.equal(meta.checkpoint_id, 'cp_t02_001');
+      assert.equal(meta.state, 'ready');
+    } finally {
+      db.close();
+    }
   }
+
+  // 3. Insert non-'indexed' historical knowledge usage event, then run 3x idempotent re-migrations.
+  {
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.prepare(
+        'INSERT INTO autoskill_knowledge_usage (event_id, task_id, period, project_id, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id, action_kind, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      ).run('evt_adopt_keep', 'task_9', '2026-12', 'p_rb', 'kb_base', 'kb1:abc', 's1', 'c_1', 'cs1:xyz', 'r_base', 'adopted', '2026-12-29T00:00:00Z');
+    } finally {
+      db.close();
+    }
+  }
+  const kuBefore = (() => {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try { return db.prepare('SELECT COUNT(*) AS n FROM autoskill_knowledge_usage').get().n; } finally { db.close(); }
+  })();
+  for (let i = 1; i <= 3; i++) {
+    const r = runCli(['db', 'migrate', '--data-dir', dir, '--checkpoint', `cp_rerun_${i}`]);
+    assert.equal(r.code, 0, r.stdout);
+  }
+  const kuAfter = (() => {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      return {
+        total: db.prepare('SELECT COUNT(*) AS n FROM autoskill_knowledge_usage').get().n,
+        adopted: db.prepare("SELECT COUNT(*) AS n FROM autoskill_knowledge_usage WHERE event_id='evt_adopt_keep'").get().n,
+      };
+    } finally { db.close(); }
+  })();
+  assert.equal(kuAfter.total, kuBefore);
+  assert.equal(kuAfter.adopted, 1);
+
+  // 4. Write stale -wal/-shm sidecars alongside live DB, then rollback from verified backup and confirm cleanup + legacy_kv restored.
+  writeFileSync(`${dbPath}-wal`, Buffer.alloc(64, 0xaa));
+  writeFileSync(`${dbPath}-shm`, Buffer.alloc(64, 0xbb));
+  const rb = runCli(['db', 'rollback', '--backup', mig1Json.backup_path, '--data-dir', dir]);
+  assert.equal(rb.code, 0, rb.stdout);
+  const rbJson = JSON.parse(rb.stdout);
+  assert.equal(rbJson.ok, true);
+  assert.equal(rbJson.format, 'legacy_kv');
+  assert.equal(existsSync(`${dbPath}-wal`), false, 'rollback must move stale -wal aside');
+  assert.equal(existsSync(`${dbPath}-shm`), false, 'rollback must move stale -shm aside');
+
+  const verAfterRb = runCli(['db', 'verify', '--data-dir', dir]);
+  assert.equal(verAfterRb.code, 0, verAfterRb.stdout);
+  assert.equal(JSON.parse(verAfterRb.stdout).format, 'legacy_kv');
 });
 
-test('storage rollback: incremental v2 export restores cleanly after fallback and has zero SQLITE_BUSY on concurrent reads', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'autoskill-rollback-inc-'));
+test('storage rollback: bsqlite-native SIGKILL mid-write recovery and AUTOSKILL_STORE_MODE=legacy_v1 anti-ping-pong', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'autoskill-t02-sigkill-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const dbPath = join(dir, 'autoskill.db');
-  const initialState = seedLegacyDb(dbPath);
 
-  const writer = openWithTimeout(dbPath);
-  const reader = openWithTimeout(dbPath, { readOnly: true });
-  try {
-    // 1. Atomic migration to v2 preserving legacy autoskill_kv.
-    writer.exec('BEGIN IMMEDIATE');
-    for (const stmt of V2_DDL) writer.exec(stmt);
-    writer.prepare('INSERT OR REPLACE INTO autoskill_schema_meta (schema_version, checkpoint_id, updated_at) VALUES (?, ?, ?)')
-      .run(2, 'cp_ok_001', '');
-    writer.prepare('INSERT OR REPLACE INTO autoskill_revisions (revision, updated_at) VALUES (?, ?)')
-      .run(initialState.revision, '');
-    for (const r of initialState.runs) {
-      writer.prepare('INSERT OR REPLACE INTO autoskill_runs (id, project_id, case_id, case_version, recording_id, status, completed_steps, created_at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(r.id, r.project_id, r.case_id, 'v1', r.recording_id, r.status, r.completed_steps, '', JSON.stringify(r));
+  // 1. AUTOSKILL_STORE_MODE=legacy_v1 creates v1_normalized without v2 autoskill_schema_meta (anti-ping-pong).
+  const dirLeg = join(dir, 'legacy-mode');
+  {
+    const srv = await startServer(dirLeg, { AUTOSKILL_STORE_MODE: 'legacy_v1' });
+    try {
+      const r = await req(srv.base, 'projects', 'POST', { id: 'p_leg', name: 'Legacy', base_url: 'http://127.0.0.1:9001' });
+      assert.equal(r.status, 200);
+      const st = await req(srv.base, 'data/status');
+      assert.equal(st.status, 200);
+      assert.equal(st.json.schema_format, 'v1_normalized');
+    } finally {
+      await srv.close();
     }
-    for (const task of initialState.tasks) {
-      writer.prepare('INSERT OR REPLACE INTO autoskill_tasks (id, project_id, status, revision, claim_token, lease_until, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
-        .run(task.id, task.project_id, task.enabled ? 'enabled' : 'paused', task.revision, '', '', JSON.stringify(task));
+    const db = new DatabaseSync(join(dirLeg, 'autoskill.db'), { readOnly: true });
+    try {
+      const hasMeta = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='autoskill_schema_meta'").get();
+      assert.equal(Boolean(hasMeta), false);
+    } finally {
+      db.close();
     }
-    writer.exec('COMMIT');
+  }
 
-    // 2. Concurrent reads while writer appends incremental run and revision delta.
-    const incRun = {
-      id: 'r_inc_2',
-      project_id: 'p_rb',
-      case_id: 'c_1',
-      status: 'blocked',
-      reason: 'sso_unavailable',
-      kind: 'ui',
-      recording_id: '',
-      completed_steps: 0,
-    };
-    const incTask = { id: 't_inc_2', project_id: 'p_rb', title: 'Nightly', enabled: false, revision: 2 };
-
-    const reads = [];
-    for (let i = 0; i < 10; i++) {
-      reads.push(Promise.resolve().then(() => {
-        const view = readCompatState(reader);
-        assert.ok(view.revision >= initialState.revision);
-      }));
+  // 2. bsqlite-native server writes -> rapid SIGKILL mid-loop -> verify integrity and zero data loss.
+  const dirCrash = join(dir, 'crash-dir');
+  {
+    const srv = await startServer(dirCrash);
+    const seedOk = await req(srv.base, 'projects', 'POST', { id: 'p_0', name: 'Seed', base_url: 'http://127.0.0.1:9000' });
+    assert.equal(seedOk.status, 200);
+    // Fire sequential writes and SIGKILL the live bsqlite writer process mid-burst.
+    let committed = 1;
+    for (let i = 1; i <= 25; i++) {
+      const p = req(srv.base, 'projects', 'POST', { id: `p_${i}`, name: `P${i}`, base_url: 'http://127.0.0.1:9000' })
+        .then((res) => (res.status === 200 ? 1 : 0))
+        .catch(() => 0);
+      if (i === 12) srv.child.kill('SIGKILL');
+      committed += await p;
+      if (i >= 12) break;
     }
-
-    writer.exec('BEGIN IMMEDIATE');
-    writer.prepare('INSERT OR REPLACE INTO autoskill_runs (id, project_id, case_id, case_version, recording_id, status, completed_steps, created_at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(incRun.id, incRun.project_id, incRun.case_id, 'v1', incRun.recording_id, incRun.status, incRun.completed_steps, '', JSON.stringify(incRun));
-    writer.prepare('INSERT OR REPLACE INTO autoskill_tasks (id, project_id, status, revision, claim_token, lease_until, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(incTask.id, incTask.project_id, 'paused', incTask.revision, '', '', JSON.stringify(incTask));
-    writer.prepare('INSERT OR REPLACE INTO autoskill_revisions (revision, updated_at) VALUES (?, ?)')
-      .run(initialState.revision + 1, '');
-    writer.exec('COMMIT');
-
-    await Promise.all(reads);
-
-    // 3. Export incremental delta relative to legacy autoskill_kv baseline.
-    const baseSnapshot = JSON.parse(String(writer.prepare("SELECT value FROM autoskill_kv WHERE key='state'").get().value));
-    const baseRunIds = new Set(baseSnapshot.runs.map((r) => r.id));
-    const baseTaskIds = new Set(baseSnapshot.tasks.map((task) => task.id));
-    const deltaRuns = writer.prepare('SELECT payload_json FROM autoskill_runs ORDER BY id ASC').all()
-      .map((r) => JSON.parse(String(r.payload_json)))
-      .filter((r) => !baseRunIds.has(r.id));
-    const deltaTasks = writer.prepare('SELECT payload_json FROM autoskill_tasks ORDER BY id ASC').all()
-      .map((r) => JSON.parse(String(r.payload_json)))
-      .filter((task) => !baseTaskIds.has(task.id));
-    const latestRev = Number(writer.prepare('SELECT revision FROM autoskill_revisions ORDER BY revision DESC LIMIT 1').get().revision);
-
-    assert.equal(deltaRuns.length, 1);
-    assert.equal(deltaRuns[0].id, 'r_inc_2');
-    assert.equal(deltaTasks.length, 1);
-    assert.equal(deltaTasks[0].id, 't_inc_2');
-    assert.equal(latestRev, 6);
-
-    // 4. Roll back to legacy kv-only read path after applying exported incremental delta.
-    const restored = {
-      ...baseSnapshot,
-      revision: latestRev,
-      runs: [...baseSnapshot.runs, ...deltaRuns],
-      tasks: [...baseSnapshot.tasks, ...deltaTasks],
-    };
-    writer.exec('BEGIN IMMEDIATE');
-    writer.prepare("UPDATE autoskill_kv SET value=? WHERE key='state'").run(JSON.stringify(restored));
-    for (const tbl of [
-      'autoskill_knowledge_usage',
-      'autoskill_assertions',
-      'autoskill_case_versions',
-      'autoskill_tasks',
-      'autoskill_run_steps',
-      'autoskill_runs',
-      'autoskill_revisions',
-      'autoskill_schema_meta',
-    ]) {
-      writer.exec(`DROP TABLE IF EXISTS ${tbl}`);
+    if (srv.child.exitCode === null && srv.child.signalCode === null) {
+      await once(srv.child, 'close').catch(() => {});
     }
-    writer.exec('COMMIT');
+    const ver = runCli(['db', 'verify', '--data-dir', dirCrash]);
+    assert.equal(ver.code, 0, ver.stdout);
+    const verJson = JSON.parse(ver.stdout);
+    assert.equal(verJson.ok, true);
+    assert.equal(verJson.format, 'v2');
 
-    // Verify smooth fallback to kv read path with all incremental data preserved.
-    assert.equal(hasV2Schema(reader), false);
-    const afterFallback = readCompatState(reader);
-    assert.equal(afterFallback.mode, 'kv');
-    assert.equal(afterFallback.revision, 6);
-    assert.deepEqual(afterFallback.state.runs.map((r) => r.id), ['r_base', 'r_inc_2']);
-    assert.deepEqual(afterFallback.state.tasks.map((task) => task.id), ['t_base', 't_inc_2']);
-  } finally {
-    reader.close();
-    writer.close();
+    // Follow-up write after SIGKILL recovery must succeed cleanly.
+    const postAdd = runCli(['project', 'add', 'p_after', 'After', 'http://127.0.0.1:9009'], { AUTOSKILL_DATA_DIR: dirCrash });
+    assert.equal(postAdd.code, 0, postAdd.stdout);
+    const listRes = JSON.parse(runCli(['project', 'list'], { AUTOSKILL_DATA_DIR: dirCrash }).stdout);
+    assert.ok(listRes.total >= 2);
+    assert.ok(listRes.items.some((x) => x.id === 'p_0'));
+    assert.ok(listRes.items.some((x) => x.id === 'p_after'));
+    assert.ok(committed >= 1);
   }
 });

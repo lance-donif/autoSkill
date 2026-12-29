@@ -1,5 +1,15 @@
 namespace autoskill_bin
 
+// ============================================================================
+// store.blood — Single authoritative 17-table Schema v2, format state machine,
+// WAL/busy_timeout/foreign_keys connections, atomic diff-upsert save_state,
+// backup + shadow-DB migration, integrity verification, and rollback.
+// ============================================================================
+
+priv const STORE_SCHEMA_VERSION: u64 = 2
+priv const STORE_BUSY_TIMEOUT_MS: i64 = 5000
+priv const STORE_WAL_FRAME_WARN_THRESHOLD: i64 = 200000
+
 @derive(std.Json)
 priv struct AccountItem {
     id: str
@@ -228,6 +238,185 @@ priv struct PersistedState {
     settings: SettingsItem = SettingsItem {}
 }
 
+// ============================================================================
+// Typed store errors, formats, and modes
+// ============================================================================
+
+@derive(Copy, std.Eq, std.Show)
+priv enum StoreError {
+    None,
+    Busy,
+    MigrationRequired,
+    FutureVersion,
+    Conflict,
+    Validation,
+    Corrupt,
+    Io,
+    Limit,
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum StoreFormat {
+    EmptyNew,
+    V2,
+    FutureUnsupported,
+    V1Normalized,
+    LegacyKv,
+    CorruptOrUnknown,
+}
+
+@derive(std.Json)
+priv struct StoreStatus {
+    format: str = "empty_new"
+    schema_version: u64 = 0
+    user_version: u64 = 0
+    checkpoint_id: str = ""
+    journal_mode: str = ""
+    revision: u64 = 0
+}
+
+@derive(std.Json)
+priv struct StoreManifestTableCounts {
+    projects: u64 = 0
+    cases: u64 = 0
+    runs: u64 = 0
+    knowledge: u64 = 0
+    recordings: u64 = 0
+    inventory: u64 = 0
+    folders: u64 = 0
+    tasks: u64 = 0
+    secrets: u64 = 0
+    loads: u64 = 0
+}
+
+@derive(std.Json)
+priv struct StoreBackupManifest {
+    checkpoint_id: str = ""
+    source_format: str = ""
+    source_revision: u64 = 0
+    source_sha256: str = ""
+    backup_path: str = ""
+    backup_sha256: str = ""
+    pre_state_digest: str = ""
+    created_at: str = ""
+    table_counts: StoreManifestTableCounts = StoreManifestTableCounts {}
+}
+
+priv struct StoreKuRow {
+    event_id: str
+    task_id: str
+    period: str
+    project_id: str
+    knowledge_id: str
+    knowledge_version: str
+    snippet_id: str
+    case_id: str
+    case_version: str
+    run_id: str
+    action_kind: str
+    recorded_at: str
+}
+
+priv struct StoreRunStepRow {
+    run_id: str
+    step_index: i64
+    parent_step_index: i64
+    role: str
+    action: str
+    status: str
+    evidence_path: str
+    error_code: str
+    recorded_at: str
+}
+
+priv struct StoreTaskExtraRow {
+    id: str
+    enabled: i64
+    last_status: str
+    status: str
+    worker_status: str
+    revision: i64
+    claim_token: str
+    worker_id: str
+    lease_until: str
+    lease_until_ms: i64
+    last_heartbeat_ms: i64
+    completed_steps: i64
+    write_in_flight: i64
+    cleanup_pending: i64
+    priority: i64
+    issued_actions: i64
+}
+
+priv struct StoreRunExtraRow {
+    id: str
+    case_version: str
+    recording_id: str
+    recording_version: str
+    api_version: str
+    config_version: str
+    version_scheme: str
+    created_at: str
+}
+
+priv fn store_format_name(fmt: StoreFormat) -> str {
+    match fmt {
+        .EmptyNew => "empty_new"
+        .V2 => "v2"
+        .FutureUnsupported => "future_unsupported"
+        .V1Normalized => "v1_normalized"
+        .LegacyKv => "legacy_kv"
+        .CorruptOrUnknown => "corrupt_or_unknown"
+    }
+}
+
+priv fn normalize_store_mode(raw: str) -> str {
+    let clean = std.text.ascii_lower_str(raw.trim())
+    if clean == "legacy_v1" || clean == "readonly_legacy" || clean == "require_v2" {
+        return clean
+    }
+    "auto"
+}
+
+priv fn store_err_code(err: StoreError) -> str {
+    match err {
+        .None => ""
+        .Busy => "db_busy"
+        .MigrationRequired => "migration_required"
+        .FutureVersion => "future_schema_version"
+        .Conflict => "revision_conflict"
+        .Validation => "invalid_input"
+        .Corrupt => "db_corrupt"
+        .Io => "db_io_error"
+        .Limit => "db_resource_limit"
+    }
+}
+
+priv fn store_err_http_status(err: StoreError) -> (u64, str) {
+    match err {
+        .None => (200, "OK")
+        .Busy => (503, "Service Unavailable")
+        .MigrationRequired => (503, "Service Unavailable")
+        .FutureVersion => (503, "Service Unavailable")
+        .Conflict => (409, "Conflict")
+        .Validation => (400, "Bad Request")
+        .Corrupt => (500, "Internal Server Error")
+        .Io => (500, "Internal Server Error")
+        .Limit => (500, "Internal Server Error")
+    }
+}
+
+priv fn store_map_bsqlite_err(e: bsqlite.Error) -> StoreError {
+    match e {
+        .Busy => .Busy
+        .Corrupt | .InvalidHeader | .Truncated => .Corrupt
+        .Constraint => .Conflict
+        .ResourceLimit | .Full => .Limit
+        .Usage | .Mismatch => .Validation
+        _ => .Io
+    }
+}
+
 priv fn empty_state() -> PersistedState {
     PersistedState {}
 }
@@ -242,6 +431,253 @@ priv fn decode_snapshot(raw: str) -> Option<PersistedState> {
     .Some(decoded)
 }
 
+// ============================================================================
+// Crypto & durable filesystem helpers
+// ============================================================================
+
+priv fn store_sha256_hex_bytes(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < 32 {
+        let b = digest[i]
+        out.push(hex_nibble((b >> 4) & 15u8))
+        out.push(hex_nibble(b & 15u8))
+        i += 1
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn store_sha256_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) ?? return .None
+    .Some(store_sha256_hex_bytes(bytes.view_of()))
+}
+
+priv fn store_remove_if_exists(path: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return true }
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn store_sync_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let target = if dir.trim() == "" { "." } else { dir }
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(target))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn store_write_bytes_durable(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    if !store_remove_if_exists(path) { return false }
+    let fd = try { std.sys.Fs.open(path, .CreateNew)? } catch { std.sys.IoError { .. } => return false }
+    let ok = try {
+        std.sys.Fs.write_all(fd, data)?
+        std.sys.Fs.sync(fd, .Stable)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+priv fn store_copy_file_durable(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(src) ?? return false
+    store_write_bytes_durable(dst, bytes.view_of())
+}
+
+priv fn store_sync_file_path(path: str) -> bool needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { std.sys.IoError { .. } => return false }
+    let ok = try {
+        std.sys.Fs.sync(fd, .Stable)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+// ============================================================================
+// Canonical digest helpers for v2 tables and round-trip conservation
+// ============================================================================
+
+priv fn store_compute_case_def_hash(version: str, edit_revision: str) -> str {
+    sha256_hex_str(canon_frame("case_def:v1", [version.clone(), edit_revision.clone()]))
+}
+
+priv fn store_is_hex64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    let b = std.bytes.of_str(s).view_of()
+    let i: u64 = 0
+    while i < 64 {
+        let ch = b[i]
+        let ok = (ch >= 48u8 && ch <= 57u8) || (ch >= 97u8 && ch <= 102u8)
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn store_compute_ku_event_id(
+    project_id: str,
+    period: str,
+    task_id: str,
+    action_kind: str,
+    knowledge_id: str,
+    knowledge_version: str,
+    snippet_id: str,
+    case_id: str,
+    case_version: str,
+    run_id: str
+) -> str {
+    sha256_hex_str(canon_frame("ku_evt:v1", [
+        project_id.clone(),
+        period.clone(),
+        task_id.clone(),
+        action_kind.clone(),
+        knowledge_id.clone(),
+        knowledge_version.clone(),
+        snippet_id.clone(),
+        case_id.clone(),
+        case_version.clone(),
+        run_id.clone()
+    ]))
+}
+
+priv fn store_sort_and_hash_records(domain: str, items: Vec<str>) -> str {
+    let sorted = canon_sort_strs_dedup(items)
+    canon_digest("st1", domain, sorted)
+}
+
+priv fn store_state_digest(state: PersistedState) -> str {
+    let p_items: Vec<str> = []
+    for p in state.projects { p_items.push("${p.id}=${std.json.encode(p)}") }
+    let c_items: Vec<str> = []
+    for c in state.cases { c_items.push("${c.project_id}/${c.id}=${std.json.encode(c)}") }
+    let r_items: Vec<str> = []
+    for r in state.runs { r_items.push("${r.id}=${std.json.encode(r)}") }
+    let k_items: Vec<str> = []
+    for k in state.knowledge { k_items.push("${k.id}=${std.json.encode(k)}") }
+    let rc_items: Vec<str> = []
+    for rc in state.recordings { rc_items.push("${rc.id}=${std.json.encode(rc)}") }
+    let inv_items: Vec<str> = []
+    for inv in state.inventory { inv_items.push("${inv.project_id}/${inv.snapshot.page.page_id}=${std.json.encode(inv)}") }
+    let fl_items: Vec<str> = []
+    for fl in state.folders { fl_items.push("${fl.id}=${std.json.encode(fl)}") }
+    let t_items: Vec<str> = []
+    for t in state.tasks { t_items.push("${t.id}=${std.json.encode(t)}") }
+    let s_items: Vec<str> = []
+    for s in state.secrets { s_items.push("${s.project_id}/${s.name}=${std.json.encode(s)}") }
+    let l_items: Vec<str> = []
+    let li: u64 = 0
+    for ld in state.loads { l_items.push("$li=${std.json.encode(ld)}"); li += 1 }
+    let fields: Vec<str> = [
+        "${state.revision}",
+        std.json.encode(state.settings),
+        store_sort_and_hash_records("projects:v2", p_items),
+        store_sort_and_hash_records("cases:v2", c_items),
+        store_sort_and_hash_records("runs:v2", r_items),
+        store_sort_and_hash_records("knowledge:v2", k_items),
+        store_sort_and_hash_records("recordings:v2", rc_items),
+        store_sort_and_hash_records("inventory:v2", inv_items),
+        store_sort_and_hash_records("folders:v2", fl_items),
+        store_sort_and_hash_records("tasks:v2", t_items),
+        store_sort_and_hash_records("secrets:v2", s_items),
+        store_sort_and_hash_records("loads:v2", l_items)
+    ]
+    canon_digest("sd1", "state_digest:v2", fields)
+}
+
+priv fn store_default_settings_json() -> str {
+    std.json.encode(SettingsItem {})
+}
+
+// ============================================================================
+// Unified 17-table Schema v2 DDL + 9 indexes (single authoritative definition)
+// ============================================================================
+
+priv fn store_v2_table_ddl() -> Vec<str> {
+    [
+        // 12 core tables
+        "CREATE TABLE IF NOT EXISTS autoskill_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS autoskill_revisions (revision INTEGER PRIMARY KEY, updated_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS autoskill_projects (id TEXT PRIMARY KEY, payload_json TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS autoskill_cases (project_id TEXT NOT NULL, id TEXT NOT NULL, payload_json TEXT NOT NULL, PRIMARY KEY (project_id, id))",
+        "CREATE TABLE IF NOT EXISTS autoskill_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, case_id TEXT NOT NULL, case_version TEXT NOT NULL DEFAULT '', recording_id TEXT NOT NULL DEFAULT '', recording_version TEXT NOT NULL DEFAULT '', api_version TEXT NOT NULL DEFAULT '', config_version TEXT NOT NULL DEFAULT '', version_scheme TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, completed_steps INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS autoskill_knowledge (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, payload_json TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS autoskill_recordings (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, case_id TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS autoskill_inventory (project_id TEXT NOT NULL, page_id TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL, PRIMARY KEY (project_id, page_id))",
+        "CREATE TABLE IF NOT EXISTS autoskill_folders (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, payload_json TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS autoskill_tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, last_status TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '', worker_status TEXT NOT NULL DEFAULT 'queued' CHECK(worker_status IN ('queued','claimed','running','passed','failed','blocked','cancelled','interrupted')), revision INTEGER NOT NULL DEFAULT 1, claim_token TEXT NOT NULL DEFAULT '', worker_id TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '', lease_until_ms INTEGER NOT NULL DEFAULT 0, last_heartbeat_ms INTEGER NOT NULL DEFAULT 0, completed_steps INTEGER NOT NULL DEFAULT 0, write_in_flight INTEGER NOT NULL DEFAULT 0, cleanup_pending INTEGER NOT NULL DEFAULT 0, priority INTEGER NOT NULL DEFAULT 0, issued_actions INTEGER NOT NULL DEFAULT 0, payload_json TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS autoskill_secrets (project_id TEXT NOT NULL DEFAULT '', name TEXT NOT NULL, payload_json TEXT NOT NULL, PRIMARY KEY (project_id, name))",
+        "CREATE TABLE IF NOT EXISTS autoskill_loads (seq INTEGER PRIMARY KEY, project_id TEXT NOT NULL, payload_json TEXT NOT NULL)",
+        // 5 v2 tables
+        "CREATE TABLE IF NOT EXISTS autoskill_schema_meta (schema_version INTEGER PRIMARY KEY CHECK(schema_version >= 1), checkpoint_id TEXT NOT NULL CHECK(length(trim(checkpoint_id)) > 0), source_format TEXT NOT NULL DEFAULT '', source_rev INTEGER NOT NULL DEFAULT 0, backup_path TEXT NOT NULL DEFAULT '', backup_sha256 TEXT NOT NULL DEFAULT '', state_digest TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'ready' CHECK(state IN ('ready','migrating','failed')), updated_at TEXT NOT NULL DEFAULT '')",
+        "CREATE TABLE IF NOT EXISTS autoskill_run_steps (run_id TEXT NOT NULL, step_index INTEGER NOT NULL, parent_step_index INTEGER NOT NULL DEFAULT -1, role TEXT NOT NULL DEFAULT '', action TEXT NOT NULL, status TEXT NOT NULL, evidence_path TEXT NOT NULL DEFAULT '', error_code TEXT NOT NULL DEFAULT '', recorded_at TEXT NOT NULL DEFAULT '', PRIMARY KEY (run_id, step_index), FOREIGN KEY (run_id) REFERENCES autoskill_runs(id) ON DELETE RESTRICT)",
+        "CREATE TABLE IF NOT EXISTS autoskill_case_versions (project_id TEXT NOT NULL, case_id TEXT NOT NULL, version TEXT NOT NULL, edit_revision TEXT NOT NULL DEFAULT '', definition_hash TEXT NOT NULL, api_version TEXT NOT NULL DEFAULT '', finalized_at TEXT NOT NULL DEFAULT '', PRIMARY KEY (project_id, case_id, version))",
+        "CREATE TABLE IF NOT EXISTS autoskill_assertions (project_id TEXT NOT NULL, case_id TEXT NOT NULL, case_version TEXT NOT NULL, assertion_index INTEGER NOT NULL, kind TEXT NOT NULL, expected TEXT NOT NULL, PRIMARY KEY (project_id, case_id, case_version, assertion_index), FOREIGN KEY (project_id, case_id, case_version) REFERENCES autoskill_case_versions(project_id, case_id, version) ON DELETE RESTRICT)",
+        "CREATE TABLE IF NOT EXISTS autoskill_knowledge_usage (event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL DEFAULT '', period TEXT NOT NULL DEFAULT '', project_id TEXT NOT NULL DEFAULT '', knowledge_id TEXT NOT NULL DEFAULT '', knowledge_version TEXT NOT NULL DEFAULT '', snippet_id TEXT NOT NULL DEFAULT '', case_id TEXT NOT NULL DEFAULT '', case_version TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', action_kind TEXT NOT NULL DEFAULT 'indexed' CHECK(action_kind IN ('indexed','retrieved','hit','adopted','rejected','unreferenced')), recorded_at TEXT NOT NULL DEFAULT '', UNIQUE (project_id, period, task_id, action_kind, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id))"
+    ]
+}
+
+priv fn store_v2_index_ddl() -> Vec<str> {
+    [
+        "CREATE INDEX IF NOT EXISTS idx_cases_project ON autoskill_cases(project_id)",
+        "CREATE INDEX IF NOT EXISTS idx_runs_project_case_status ON autoskill_runs(project_id, case_id, status)",
+        "CREATE INDEX IF NOT EXISTS idx_runs_case_version ON autoskill_runs(project_id, case_id, case_version)",
+        "CREATE INDEX IF NOT EXISTS idx_run_steps_run_status ON autoskill_run_steps(run_id, status)",
+        "CREATE INDEX IF NOT EXISTS idx_tasks_project_status_lease ON autoskill_tasks(project_id, status, lease_until_ms)",
+        "CREATE INDEX IF NOT EXISTS idx_recordings_project_case_status ON autoskill_recordings(project_id, case_id, status)",
+        "CREATE INDEX IF NOT EXISTS idx_case_versions_lookup ON autoskill_case_versions(project_id, case_id, edit_revision)",
+        "CREATE INDEX IF NOT EXISTS idx_ku_project_task_action ON autoskill_knowledge_usage(project_id, task_id, action_kind)",
+        "CREATE INDEX IF NOT EXISTS idx_ku_knowledge_ver ON autoskill_knowledge_usage(knowledge_id, knowledge_version)"
+    ]
+}
+
+priv fn store_v2_ddl() -> Vec<str> {
+    let out: Vec<str> = []
+    for s in store_v2_table_ddl() { out.push(s.clone()) }
+    for s in store_v2_index_ddl() { out.push(s.clone()) }
+    out
+}
+
+priv fn store_init_v2_schema(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    for ddl in store_v2_table_ddl() {
+        let _ = db.exec(ddl) ?? return false
+    }
+    for idx in store_v2_index_ddl() {
+        let _ = db.exec(idx) ?? return false
+    }
+    let set_params = [bsqlite.OwnedVal.text("settings"), bsqlite.OwnedVal.text(store_default_settings_json())]
+    let _ = db.exec_params("INSERT OR IGNORE INTO autoskill_meta (key, value) VALUES (?, ?)", set_params) ?? return false
+    true
+}
+
+priv fn store_ensure_v2_meta_and_user_ver(mut db: bsqlite.Database, checkpoint_id: str, source_format: str, source_rev: u64, backup_path: str, backup_sha256: str, state_digest: str, now_iso: str) -> bool needs { std.sys.Fs } {
+    let cp = checkpoint_id.trim()
+    if cp == "" { return false }
+    let params = [
+        bsqlite.OwnedVal.Int(STORE_SCHEMA_VERSION.to_i64()),
+        bsqlite.OwnedVal.text(cp),
+        bsqlite.OwnedVal.text(source_format),
+        bsqlite.OwnedVal.Int(source_rev.to_i64()),
+        bsqlite.OwnedVal.text(backup_path),
+        bsqlite.OwnedVal.text(backup_sha256),
+        bsqlite.OwnedVal.text(state_digest),
+        bsqlite.OwnedVal.text("ready"),
+        bsqlite.OwnedVal.text(now_iso)
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO autoskill_schema_meta (schema_version, checkpoint_id, source_format, source_rev, backup_path, backup_sha256, state_digest, state, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(schema_version) DO UPDATE SET checkpoint_id = excluded.checkpoint_id, source_format = excluded.source_format, source_rev = excluded.source_rev, backup_path = excluded.backup_path, backup_sha256 = excluded.backup_sha256, state_digest = excluded.state_digest, state = excluded.state, updated_at = excluded.updated_at",
+        params
+    ) ?? return false
+    let _ = db.exec("PRAGMA user_version = 2") ?? return false
+    true
+}
+
+// Legacy 12-table initializer used ONLY when AUTOSKILL_STORE_MODE=legacy_v1 on EmptyNew.
 priv fn store_init_normalized(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
     let ddls: Vec<str> = [
         "CREATE TABLE IF NOT EXISTS autoskill_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
@@ -260,25 +696,84 @@ priv fn store_init_normalized(mut db: bsqlite.Database) -> bool needs { std.sys.
     for ddl in ddls {
         let _ = db.exec(ddl) ?? return false
     }
+    let set_params = [bsqlite.OwnedVal.text("settings"), bsqlite.OwnedVal.text(store_default_settings_json())]
+    let _ = db.exec_params("INSERT OR IGNORE INTO autoskill_meta (key, value) VALUES (?, ?)", set_params) ?? return false
     true
 }
 
-priv struct StoreRunCols {
-    id: str
-    case_version: str
-    recording_id: str
-    created_at: str
+// ============================================================================
+// Connection factory & PRAGMA helpers
+// ============================================================================
+
+priv fn store_exec_err(mut db: bsqlite.Database, sql: str) -> StoreError needs { std.sys.Fs } {
+    try { let _ = db.exec(sql)?; StoreError.None } catch { e => store_map_bsqlite_err(e) }
 }
 
-priv struct StoreTaskCols {
-    id: str
-    revision: i64
-    claim_token: str
-    lease_until: str
+priv fn store_open_reader(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { StoreError } {
+    let db = try { bsqlite.Database.open(db_path)? } catch { e => fail store_map_bsqlite_err(e) }
+    db.set_busy_timeout(std.time.millis(STORE_BUSY_TIMEOUT_MS))
+    let fk_err = store_exec_err(mut db, "PRAGMA foreign_keys = ON")
+    if !(fk_err is .None) {
+        db.close()
+        fail fk_err
+    }
+    db
+}
+
+priv fn store_open_writer_ex(db_path: str, enable_wal: bool) -> bsqlite.Database needs { std.sys.Fs } fails { StoreError } {
+    // Non-trusted open_rw ensures full B-tree/freelist admission verification.
+    let db = try { bsqlite.Database.open_rw(db_path)? } catch { e => fail store_map_bsqlite_err(e) }
+    db.set_busy_timeout(std.time.millis(STORE_BUSY_TIMEOUT_MS))
+    let fk_err = store_exec_err(mut db, "PRAGMA foreign_keys = ON")
+    if !(fk_err is .None) {
+        db.close()
+        fail fk_err
+    }
+    if enable_wal {
+        let jm_err = store_exec_err(mut db, "PRAGMA journal_mode = WAL")
+        if !(jm_err is .None) {
+            db.close()
+            fail jm_err
+        }
+        let sy_err = store_exec_err(mut db, "PRAGMA synchronous = FULL")
+        if !(sy_err is .None) {
+            db.close()
+            fail sy_err
+        }
+    }
+    db
+}
+
+priv fn store_open_writer(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { StoreError } {
+    store_open_writer_ex(db_path, true)?
+}
+
+priv fn store_rollback_and_close(move db: bsqlite.Database) needs { std.sys.Fs } {
+    if db.is_in_transaction() && !db.is_poisoned() {
+        let _rb_err = store_exec_err(mut db, "ROLLBACK")
+    }
+    db.close()
+}
+
+priv fn store_table_exists(mut db: bsqlite.Database, table_name: str) -> bool needs { std.sys.Fs } {
+    let params = [bsqlite.OwnedVal.text(table_name)]
+    let rs = db.query_params("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1", params) ?? return false
+    rs.len() > 0
 }
 
 priv fn store_table_has_column(mut db: bsqlite.Database, table: str, col: str) -> bool needs { std.sys.Fs } {
-    let rs = db.query("PRAGMA table_info($table)") ?? return false
+    let sql = if table == "autoskill_runs" { "PRAGMA table_info(autoskill_runs)" }
+        else if table == "autoskill_tasks" { "PRAGMA table_info(autoskill_tasks)" }
+        else if table == "autoskill_cases" { "PRAGMA table_info(autoskill_cases)" }
+        else if table == "autoskill_secrets" { "PRAGMA table_info(autoskill_secrets)" }
+        else if table == "autoskill_inventory" { "PRAGMA table_info(autoskill_inventory)" }
+        else if table == "autoskill_recordings" { "PRAGMA table_info(autoskill_recordings)" }
+        else if table == "autoskill_knowledge_usage" { "PRAGMA table_info(autoskill_knowledge_usage)" }
+        else if table == "autoskill_case_versions" { "PRAGMA table_info(autoskill_case_versions)" }
+        else if table == "autoskill_run_steps" { "PRAGMA table_info(autoskill_run_steps)" }
+        else if table == "autoskill_schema_meta" { "PRAGMA table_info(autoskill_schema_meta)" }
+        else { return false }
+    let rs = db.query(sql) ?? return false
     let i: u64 = 0
     while i < rs.len() {
         if rs.cell(i, 1) is .Some(c) {
@@ -289,27 +784,70 @@ priv fn store_table_has_column(mut db: bsqlite.Database, table: str, col: str) -
     false
 }
 
-priv fn store_find_run_cols(rows: Vec<StoreRunCols>, id: str) -> Option<u64> {
-    let i: u64 = 0
-    while i < rows.len() {
-        if rows[i].id == id { return .Some(i) }
-        i += 1
-    }
-    .None
+priv fn store_query_u64(mut db: bsqlite.Database, sql: str) -> Option<u64> needs { std.sys.Fs } {
+    let rs = db.query(sql) ?? return .None
+    if rs.len() == 0 { return .None }
+    let .Some(cell) = rs.cell(0, 0) else { return .None }
+    let n = cell.as_i64() ?? return .None
+    if n < 0 { return .None }
+    .Some(n.to_u64())
 }
 
-priv fn store_find_task_cols(rows: Vec<StoreTaskCols>, id: str) -> Option<u64> {
-    let i: u64 = 0
-    while i < rows.len() {
-        if rows[i].id == id { return .Some(i) }
-        i += 1
+priv fn store_query_str(mut db: bsqlite.Database, sql: str) -> str needs { std.sys.Fs } {
+    let rs = db.query(sql) ?? return ""
+    if rs.len() == 0 { return "" }
+    let .Some(cell) = rs.cell(0, 0) else { return "" }
+    cell.as_str() ?? ""
+}
+
+priv fn store_read_user_version(mut db: bsqlite.Database) -> Option<u64> needs { std.sys.Fs } {
+    store_query_u64(mut db, "PRAGMA user_version")
+}
+
+priv fn store_detect_format_db(mut db: bsqlite.Database) -> (StoreFormat, u64, u64, str) needs { std.sys.Fs } {
+    let uv = store_read_user_version(mut db) ?? return (.CorruptOrUnknown, 0, 0, "")
+    if uv > STORE_SCHEMA_VERSION {
+        return (.FutureUnsupported, uv, uv, "")
     }
-    .None
+    let has_schema_meta = store_table_exists(mut db, "autoskill_schema_meta")
+    if has_schema_meta {
+        let sv_rs = db.query("SELECT schema_version, checkpoint_id FROM autoskill_schema_meta ORDER BY schema_version DESC LIMIT 1") ?? return (.CorruptOrUnknown, 0, uv, "")
+        if sv_rs.len() > 0 {
+            let sv_i64 = (sv_rs.cell(0, 0) ?? { return (.CorruptOrUnknown, 0, uv, "") }).as_i64() ?? return (.CorruptOrUnknown, 0, uv, "")
+            if sv_i64 < 0 { return (.CorruptOrUnknown, 0, uv, "") }
+            let sv = sv_i64.to_u64()
+            let cp = (sv_rs.cell(0, 1) ?? { return (.CorruptOrUnknown, 0, uv, "") }).as_str() ?? ""
+            if sv > STORE_SCHEMA_VERSION {
+                return (.FutureUnsupported, sv, uv, cp)
+            }
+            if sv == STORE_SCHEMA_VERSION {
+                if !store_table_exists(mut db, "autoskill_meta") {
+                    return (.CorruptOrUnknown, sv, uv, cp)
+                }
+                return (.V2, sv, uv, cp)
+            }
+            return (.V1Normalized, sv, uv, cp)
+        }
+        return (.CorruptOrUnknown, 0, uv, "")
+    }
+    let has_meta = store_table_exists(mut db, "autoskill_meta")
+    let has_proj = store_table_exists(mut db, "autoskill_projects")
+    let has_revs = store_table_exists(mut db, "autoskill_revisions")
+    if has_meta || (has_proj && has_revs) {
+        return (.V1Normalized, 1, uv, "")
+    }
+    if store_table_exists(mut db, "autoskill_kv") {
+        return (.LegacyKv, 0, uv, "")
+    }
+    let tbl_n = store_query_u64(mut db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'") ?? return (.CorruptOrUnknown, 0, uv, "")
+    if tbl_n == 0 {
+        return (.EmptyNew, 0, uv, "")
+    }
+    (.CorruptOrUnknown, 0, uv, "")
 }
 
 priv fn store_read_rev_tx(mut db: bsqlite.Database) -> Option<u64> needs { std.sys.Fs } {
-    let tbl = db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='autoskill_revisions' LIMIT 1") ?? return .None
-    if tbl.len() == 0 { return .Some(0) }
+    if !store_table_exists(mut db, "autoskill_revisions") { return .Some(0) }
     let rs = db.query("SELECT revision FROM autoskill_revisions ORDER BY revision DESC LIMIT 1") ?? return .None
     if rs.len() == 0 { return .Some(0) }
     let .Some(cell) = rs.cell(0, 0) else { return .None }
@@ -318,406 +856,1783 @@ priv fn store_read_rev_tx(mut db: bsqlite.Database) -> Option<u64> needs { std.s
     .Some(v.to_u64())
 }
 
-priv fn load_state_revision(data_dir: str) -> Option<u64> needs { std.sys.Fs } {
-    let db_path = std.path.join(data_dir, "autoskill.db")
-    let exists = std.sys.Fs.exists(db_path) ?? return .None
-    if !exists { return .Some(0) }
-    let db = bsqlite.Database.open(db_path) ?? return .None
-    defer db.close()
-    store_read_rev_tx(mut db)
+priv fn store_read_legacy_kv_state(mut db: bsqlite.Database) -> Option<PersistedState> needs { std.sys.Fs } {
+    let rs = db.query("SELECT value FROM autoskill_kv WHERE key = 'state' LIMIT 1") ?? return .None
+    if rs.len() == 0 { return .None }
+    let .Some(cell) = rs.cell(0, 0) else { return .None }
+    let raw = cell.as_str() ?? return .None
+    decode_snapshot(raw)
 }
 
-priv fn load_state(data_dir: str) -> Option<PersistedState> needs { std.sys.Fs } {
+priv fn store_verify_db_integrity(mut db: bsqlite.Database) -> (bool, str) needs { std.sys.Fs } {
+    // Note: bsqlite v0.0.26 does NOT support PRAGMA quick_check; always use integrity_check + foreign_key_check.
+    let ic = db.query("PRAGMA integrity_check") ?? return (false, "integrity_check_failed")
+    if ic.len() != 1 { return (false, "integrity_check_rows") }
+    let ic_msg = (ic.cell(0, 0) ?? { return (false, "integrity_check_null") }).as_str() ?? ""
+    if ic_msg != "ok" { return (false, "integrity_check:$ic_msg") }
+    let fk = db.query("PRAGMA foreign_key_check") ?? return (false, "foreign_key_check_failed")
+    if fk.len() != 0 { return (false, "foreign_key_violations:${fk.len()}") }
+    (true, "")
+}
+
+priv fn store_inspect_status(data_dir: str) -> StoreStatus needs { std.sys.Fs } {
     let db_path = std.path.join(data_dir, "autoskill.db")
-    let exists = std.sys.Fs.exists(db_path) ?? return .None
-    if !exists { return .Some(empty_state()) }
-    let db = bsqlite.Database.open(db_path) ?? return .None
+    let exists = std.sys.Fs.exists(db_path) ?? false
+    if !exists {
+        return StoreStatus { format: "empty_new", schema_version: 0, user_version: 0, checkpoint_id: "", journal_mode: "", revision: 0 }
+    }
+    let db = try { store_open_reader(db_path)? } catch { StoreError.Busy => return StoreStatus { format: "corrupt_or_unknown", schema_version: 0, user_version: 0, checkpoint_id: "", journal_mode: "", revision: 0 }, StoreError.Corrupt | StoreError.Io | StoreError.Limit | StoreError.Conflict | StoreError.Validation | StoreError.MigrationRequired | StoreError.FutureVersion | StoreError.None => return StoreStatus { format: "corrupt_or_unknown", schema_version: 0, user_version: 0, checkpoint_id: "", journal_mode: "", revision: 0 } }
     defer db.close()
-    let meta_tbl = db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='autoskill_meta' LIMIT 1") ?? return .None
-    if meta_tbl.len() == 0 { return .None }
+    let (fmt, sv, uv, cp) = store_detect_format_db(mut db)
+    let jm = store_query_str(mut db, "PRAGMA journal_mode")
+    let rev: u64 = match fmt {
+        .EmptyNew => 0
+        .LegacyKv => {
+            if store_read_legacy_kv_state(mut db) is .Some(st) { st.revision } else { 0 }
+        }
+        .V1Normalized | .V2 => store_read_rev_tx(mut db) ?? 0
+        _ => 0
+    }
+    StoreStatus {
+        format: store_format_name(fmt),
+        schema_version: sv,
+        user_version: uv,
+        checkpoint_id: cp,
+        journal_mode: jm,
+        revision: rev
+    }
+}
+
+// ============================================================================
+// Single-snapshot transactional load_state & load_state_revision
+// ============================================================================
+
+priv fn store_load_state_from_normalized(mut db: bsqlite.Database) -> Option<PersistedState> needs { std.sys.Fs } {
     let st = empty_state()
     let rev = store_read_rev_tx(mut db) ?? return .None
     st.revision = rev
 
-    let rs_meta = db.query("SELECT value FROM autoskill_meta WHERE key = 'settings' LIMIT 1") ?? return .None
-    if rs_meta.len() > 0 {
-        let .Some(cell) = rs_meta.cell(0, 0) else { return .None }
-        let raw = cell.as_str() ?? return .None
-        st.settings = std.json.decode<SettingsItem>(raw) ?? return .None
+    if store_table_exists(mut db, "autoskill_meta") {
+        let rs_meta = db.query("SELECT value FROM autoskill_meta WHERE key = 'settings' LIMIT 1") ?? return .None
+        if rs_meta.len() > 0 {
+            let .Some(cell) = rs_meta.cell(0, 0) else { return .None }
+            let raw = cell.as_str() ?? return .None
+            st.settings = std.json.decode<SettingsItem>(raw) ?? return .None
+        }
     }
 
-    let rs_proj = db.query("SELECT payload_json FROM autoskill_projects ORDER BY rowid ASC") ?? return .None
-    let pi: u64 = 0
-    while pi < rs_proj.len() {
-        let .Some(c) = rs_proj.cell(pi, 0) else { return .None }
-        let raw = c.as_str() ?? return .None
-        let item = std.json.decode<ProjectItem>(raw) ?? return .None
-        st.projects.push(item)
-        pi += 1
+    if store_table_exists(mut db, "autoskill_projects") {
+        let rs_proj = db.query("SELECT payload_json FROM autoskill_projects ORDER BY rowid ASC") ?? return .None
+        let pi: u64 = 0
+        while pi < rs_proj.len() {
+            let raw = (rs_proj.cell(pi, 0) ?? { return .None }).as_str() ?? return .None
+            st.projects.push(std.json.decode<ProjectItem>(raw) ?? return .None)
+            pi += 1
+        }
     }
 
-    let rs_case = db.query("SELECT payload_json FROM autoskill_cases ORDER BY rowid ASC") ?? return .None
-    let ci: u64 = 0
-    while ci < rs_case.len() {
-        let .Some(c) = rs_case.cell(ci, 0) else { return .None }
-        let raw = c.as_str() ?? return .None
-        let item = std.json.decode<CaseItem>(raw) ?? return .None
-        st.cases.push(item)
-        ci += 1
+    if store_table_exists(mut db, "autoskill_cases") {
+        let rs_case = db.query("SELECT payload_json FROM autoskill_cases ORDER BY rowid ASC") ?? return .None
+        let ci: u64 = 0
+        while ci < rs_case.len() {
+            let raw = (rs_case.cell(ci, 0) ?? { return .None }).as_str() ?? return .None
+            st.cases.push(std.json.decode<CaseItem>(raw) ?? return .None)
+            ci += 1
+        }
     }
 
-    let run_has_cv = store_table_has_column(mut db, "autoskill_runs", "case_version")
-    let run_has_rid = store_table_has_column(mut db, "autoskill_runs", "recording_id")
-    let run_sql = "SELECT payload_json"
-    if run_has_cv { run_sql.push(", case_version") }
-    if run_has_rid { run_sql.push(", recording_id") }
-    run_sql.push(" FROM autoskill_runs ORDER BY rowid ASC")
-    let rs_run = db.query(run_sql) ?? return .None
-    let ri: u64 = 0
-    while ri < rs_run.len() {
-        let .Some(c) = rs_run.cell(ri, 0) else { return .None }
-        let raw = c.as_str() ?? return .None
-        let item = std.json.decode<RunItem>(raw) ?? return .None
-        let next_col: u64 = 1
-        if run_has_cv {
-            if item.case_version == "" {
-                if rs_run.cell(ri, next_col) is .Some(cv_cell) {
-                    let col_cv = cv_cell.as_str() ?? ""
-                    if col_cv != "" { item.case_version = col_cv }
+    if store_table_exists(mut db, "autoskill_runs") {
+        let has_cv = store_table_has_column(mut db, "autoskill_runs", "case_version")
+        let has_rid = store_table_has_column(mut db, "autoskill_runs", "recording_id")
+        let has_rv = store_table_has_column(mut db, "autoskill_runs", "recording_version")
+        let has_av = store_table_has_column(mut db, "autoskill_runs", "api_version")
+        let has_cfgv = store_table_has_column(mut db, "autoskill_runs", "config_version")
+        let has_vs = store_table_has_column(mut db, "autoskill_runs", "version_scheme")
+        let run_sql = "SELECT payload_json"
+        if has_cv { run_sql.push(", case_version") }
+        if has_rid { run_sql.push(", recording_id") }
+        if has_rv { run_sql.push(", recording_version") }
+        if has_av { run_sql.push(", api_version") }
+        if has_cfgv { run_sql.push(", config_version") }
+        if has_vs { run_sql.push(", version_scheme") }
+        run_sql.push(" FROM autoskill_runs ORDER BY rowid ASC")
+        let rs_run = db.query(run_sql) ?? return .None
+        let ri: u64 = 0
+        while ri < rs_run.len() {
+            let raw = (rs_run.cell(ri, 0) ?? { return .None }).as_str() ?? return .None
+            let item = std.json.decode<RunItem>(raw) ?? return .None
+            let next_col: u64 = 1
+            if has_cv {
+                if item.case_version == "" {
+                    if rs_run.cell(ri, next_col) is .Some(cc) {
+                        let v = cc.as_str() ?? ""
+                        if v != "" { item.case_version = v }
+                    }
+                }
+                next_col += 1
+            }
+            if has_rid {
+                if item.recording_id == "" {
+                    if rs_run.cell(ri, next_col) is .Some(cc) {
+                        let v = cc.as_str() ?? ""
+                        if v != "" { item.recording_id = v }
+                    }
+                }
+                next_col += 1
+            }
+            if has_rv {
+                if item.recording_version == "" {
+                    if rs_run.cell(ri, next_col) is .Some(cc) {
+                        let v = cc.as_str() ?? ""
+                        if v != "" { item.recording_version = v }
+                    }
+                }
+                next_col += 1
+            }
+            if has_av {
+                if item.api_version == "" {
+                    if rs_run.cell(ri, next_col) is .Some(cc) {
+                        let v = cc.as_str() ?? ""
+                        if v != "" { item.api_version = v }
+                    }
+                }
+                next_col += 1
+            }
+            if has_cfgv {
+                if item.config_version == "" {
+                    if rs_run.cell(ri, next_col) is .Some(cc) {
+                        let v = cc.as_str() ?? ""
+                        if v != "" { item.config_version = v }
+                    }
+                }
+                next_col += 1
+            }
+            if has_vs {
+                if item.version_scheme == "" {
+                    if rs_run.cell(ri, next_col) is .Some(cc) {
+                        let v = cc.as_str() ?? ""
+                        if v != "" { item.version_scheme = v }
+                    }
                 }
             }
-            next_col += 1
+            st.runs.push(item)
+            ri += 1
         }
-        if run_has_rid {
-            if item.recording_id == "" {
-                if rs_run.cell(ri, next_col) is .Some(rid_cell) {
-                    let col_rid = rid_cell.as_str() ?? ""
-                    if col_rid != "" { item.recording_id = col_rid }
+    }
+
+    if store_table_exists(mut db, "autoskill_knowledge") {
+        let rs_kb = db.query("SELECT payload_json FROM autoskill_knowledge ORDER BY rowid ASC") ?? return .None
+        let ki: u64 = 0
+        while ki < rs_kb.len() {
+            let raw = (rs_kb.cell(ki, 0) ?? { return .None }).as_str() ?? return .None
+            st.knowledge.push(std.json.decode<KnowledgeItem>(raw) ?? return .None)
+            ki += 1
+        }
+    }
+
+    if store_table_exists(mut db, "autoskill_recordings") {
+        let rs_rec = db.query("SELECT payload_json FROM autoskill_recordings ORDER BY rowid ASC") ?? return .None
+        let rci: u64 = 0
+        while rci < rs_rec.len() {
+            let raw = (rs_rec.cell(rci, 0) ?? { return .None }).as_str() ?? return .None
+            st.recordings.push(std.json.decode<RecordingSession>(raw) ?? return .None)
+            rci += 1
+        }
+    }
+
+    if store_table_exists(mut db, "autoskill_inventory") {
+        let rs_inv = db.query("SELECT payload_json FROM autoskill_inventory ORDER BY rowid ASC") ?? return .None
+        let ii: u64 = 0
+        while ii < rs_inv.len() {
+            let raw = (rs_inv.cell(ii, 0) ?? { return .None }).as_str() ?? return .None
+            st.inventory.push(std.json.decode<InventoryEntry>(raw) ?? return .None)
+            ii += 1
+        }
+    }
+
+    if store_table_exists(mut db, "autoskill_folders") {
+        let rs_fld = db.query("SELECT payload_json FROM autoskill_folders ORDER BY rowid ASC") ?? return .None
+        let fi: u64 = 0
+        while fi < rs_fld.len() {
+            let raw = (rs_fld.cell(fi, 0) ?? { return .None }).as_str() ?? return .None
+            st.folders.push(std.json.decode<FolderItem>(raw) ?? return .None)
+            fi += 1
+        }
+    }
+
+    if store_table_exists(mut db, "autoskill_tasks") {
+        let has_rev = store_table_has_column(mut db, "autoskill_tasks", "revision")
+        let t_sql = if has_rev {
+            "SELECT payload_json, revision FROM autoskill_tasks ORDER BY rowid ASC"
+        } else {
+            "SELECT payload_json FROM autoskill_tasks ORDER BY rowid ASC"
+        }
+        let rs_tsk = db.query(t_sql) ?? return .None
+        let ti: u64 = 0
+        while ti < rs_tsk.len() {
+            let raw = (rs_tsk.cell(ti, 0) ?? { return .None }).as_str() ?? return .None
+            let item = std.json.decode<TaskItem>(raw) ?? return .None
+            if has_rev {
+                if rs_tsk.cell(ti, 1) is .Some(rc) {
+                    let sql_rev_i64 = rc.as_i64() ?? 0
+                    if sql_rev_i64 > 0 && sql_rev_i64.to_u64() > item.revision {
+                        item.revision = sql_rev_i64.to_u64()
+                    }
                 }
             }
+            st.tasks.push(item)
+            ti += 1
         }
-        st.runs.push(item)
-        ri += 1
     }
 
-    let rs_kb = db.query("SELECT payload_json FROM autoskill_knowledge ORDER BY rowid ASC") ?? return .None
-    let ki: u64 = 0
-    while ki < rs_kb.len() {
-        let .Some(c) = rs_kb.cell(ki, 0) else { return .None }
-        let raw = c.as_str() ?? return .None
-        let item = std.json.decode<KnowledgeItem>(raw) ?? return .None
-        st.knowledge.push(item)
-        ki += 1
+    if store_table_exists(mut db, "autoskill_secrets") {
+        let rs_sec = db.query("SELECT payload_json FROM autoskill_secrets ORDER BY rowid ASC") ?? return .None
+        let si: u64 = 0
+        while si < rs_sec.len() {
+            let raw = (rs_sec.cell(si, 0) ?? { return .None }).as_str() ?? return .None
+            st.secrets.push(std.json.decode<SecretMetaItem>(raw) ?? return .None)
+            si += 1
+        }
     }
 
-    let rs_rec = db.query("SELECT payload_json FROM autoskill_recordings ORDER BY rowid ASC") ?? return .None
-    let rci: u64 = 0
-    while rci < rs_rec.len() {
-        let .Some(c) = rs_rec.cell(rci, 0) else { return .None }
-        let raw = c.as_str() ?? return .None
-        let item = std.json.decode<RecordingSession>(raw) ?? return .None
-        st.recordings.push(item)
-        rci += 1
-    }
-
-    let rs_inv = db.query("SELECT payload_json FROM autoskill_inventory ORDER BY rowid ASC") ?? return .None
-    let ii: u64 = 0
-    while ii < rs_inv.len() {
-        let .Some(c) = rs_inv.cell(ii, 0) else { return .None }
-        let raw = c.as_str() ?? return .None
-        let item = std.json.decode<InventoryEntry>(raw) ?? return .None
-        st.inventory.push(item)
-        ii += 1
-    }
-
-    let rs_fld = db.query("SELECT payload_json FROM autoskill_folders ORDER BY rowid ASC") ?? return .None
-    let fi: u64 = 0
-    while fi < rs_fld.len() {
-        let .Some(c) = rs_fld.cell(fi, 0) else { return .None }
-        let raw = c.as_str() ?? return .None
-        let item = std.json.decode<FolderItem>(raw) ?? return .None
-        st.folders.push(item)
-        fi += 1
-    }
-
-    let rs_tsk = db.query("SELECT payload_json FROM autoskill_tasks ORDER BY rowid ASC") ?? return .None
-    let ti: u64 = 0
-    while ti < rs_tsk.len() {
-        let .Some(c) = rs_tsk.cell(ti, 0) else { return .None }
-        let raw = c.as_str() ?? return .None
-        let item = std.json.decode<TaskItem>(raw) ?? return .None
-        st.tasks.push(item)
-        ti += 1
-    }
-
-    let rs_sec = db.query("SELECT payload_json FROM autoskill_secrets ORDER BY rowid ASC") ?? return .None
-    let si: u64 = 0
-    while si < rs_sec.len() {
-        let .Some(c) = rs_sec.cell(si, 0) else { return .None }
-        let raw = c.as_str() ?? return .None
-        let item = std.json.decode<SecretMetaItem>(raw) ?? return .None
-        st.secrets.push(item)
-        si += 1
-    }
-
-    let rs_ld = db.query("SELECT payload_json FROM autoskill_loads ORDER BY seq ASC") ?? return .None
-    let li: u64 = 0
-    while li < rs_ld.len() {
-        let .Some(c) = rs_ld.cell(li, 0) else { return .None }
-        let raw = c.as_str() ?? return .None
-        let item = std.json.decode<LoadResult>(raw) ?? return .None
-        st.loads.push(item)
-        li += 1
+    if store_table_exists(mut db, "autoskill_loads") {
+        let rs_ld = db.query("SELECT payload_json FROM autoskill_loads ORDER BY seq ASC") ?? return .None
+        let li: u64 = 0
+        while li < rs_ld.len() {
+            let raw = (rs_ld.cell(li, 0) ?? { return .None }).as_str() ?? return .None
+            st.loads.push(std.json.decode<LoadResult>(raw) ?? return .None)
+            li += 1
+        }
     }
 
     .Some(st)
 }
 
-priv fn store_upsert_project_fast(data_dir: str, item: ProjectItem) -> bool needs { std.sys.Fs } {
-    if !is_valid_id(item.id) || item.name.trim() == "" { return false }
-    if item.base_url.trim() != "" && !is_http_url(item.base_url) { return false }
-    std.sys.Fs.make_dir_all(data_dir) ?? return false
-    let db = bsqlite.Database.open_rw(std.path.join(data_dir, "autoskill.db")) ?? return false
+priv fn store_load_state_revision_ex(data_dir: str, store_mode: str) -> (bool, u64, StoreError, str) needs { std.sys.Fs } {
+    let mode = normalize_store_mode(store_mode)
+    let db_path = std.path.join(data_dir, "autoskill.db")
+    let exists = std.sys.Fs.exists(db_path) ?? return (false, 0, .Io, "db_stat_failed")
+    if !exists { return (true, 0, .None, "") }
+    let db = try { store_open_reader(db_path)? } catch { open_err => return (false, 0, open_err, store_err_code(open_err)) }
     defer db.close()
-    let _ = db.exec("BEGIN IMMEDIATE") ?? return false
-    if !store_init_normalized(mut db) { return false }
-    let cur_rev = store_read_rev_tx(mut db) ?? return false
-    if cur_rev == 18446744073709551615 { return false }
-    let next_rev = cur_rev + 1
-    let p_params = [bsqlite.OwnedVal.text(item.id), bsqlite.OwnedVal.text(std.json.encode(item))]
-    let _ = db.exec_params("INSERT OR REPLACE INTO autoskill_projects (id, payload_json) VALUES (?, ?)", p_params) ?? return false
-    let r_params = [bsqlite.OwnedVal.Int(next_rev.to_i64()), bsqlite.OwnedVal.text("")]
-    let _ = db.exec_params("INSERT OR REPLACE INTO autoskill_revisions (revision, updated_at) VALUES (?, ?)", r_params) ?? return false
-    let _ = db.exec("COMMIT") ?? return false
+    let (fmt, _, _, _) = store_detect_format_db(mut db)
+    match fmt {
+        .EmptyNew => (true, 0, .None, "")
+        .FutureUnsupported => (false, 0, .FutureVersion, "future_schema_version")
+        .CorruptOrUnknown => (false, 0, .Corrupt, "db_corrupt_or_unknown")
+        .LegacyKv => {
+            if mode == "require_v2" { return (false, 0, .MigrationRequired, "migration_required") }
+            let .Some(st) = store_read_legacy_kv_state(mut db) else {
+                return (false, 0, .Corrupt, "legacy_kv_corrupt")
+            }
+            (true, st.revision, .None, "")
+        }
+        .V1Normalized => {
+            if mode == "require_v2" { return (false, 0, .MigrationRequired, "migration_required") }
+            let .Some(rev) = store_read_rev_tx(mut db) else { return (false, 0, .Corrupt, "db_read_failed") }
+            (true, rev, .None, "")
+        }
+        .V2 => {
+            let .Some(rev) = store_read_rev_tx(mut db) else { return (false, 0, .Corrupt, "db_read_failed") }
+            (true, rev, .None, "")
+        }
+    }
+}
+
+priv fn load_state_revision(data_dir: str) -> Option<u64> needs { std.sys.Fs } {
+    let (ok, rev, _, _) = store_load_state_revision_ex(data_dir, "auto")
+    if ok { .Some(rev) } else { .None }
+}
+
+priv fn store_load_state_ex(data_dir: str, store_mode: str) -> (bool, PersistedState, StoreError, str) needs { std.sys.Fs } {
+    let mode = normalize_store_mode(store_mode)
+    let db_path = std.path.join(data_dir, "autoskill.db")
+    let exists = std.sys.Fs.exists(db_path) ?? return (false, empty_state(), .Io, "db_stat_failed")
+    if !exists { return (true, empty_state(), .None, "") }
+    let db = try { store_open_reader(db_path)? } catch { open_err => return (false, empty_state(), open_err, store_err_code(open_err)) }
+    let beg_err = store_exec_err(mut db, "BEGIN")
+    if !(beg_err is .None) {
+        db.close()
+        return (false, empty_state(), beg_err, store_err_code(beg_err))
+    }
+    let (fmt, _, _, _) = store_detect_format_db(mut db)
+    let res: (bool, PersistedState, StoreError, str) = match fmt {
+        .EmptyNew => (true, empty_state(), .None, "")
+        .FutureUnsupported => (false, empty_state(), .FutureVersion, "future_schema_version")
+        .CorruptOrUnknown => (false, empty_state(), .Corrupt, "db_corrupt_or_unknown")
+        .LegacyKv => {
+            if mode == "require_v2" {
+                (false, empty_state(), .MigrationRequired, "migration_required")
+            } else if store_read_legacy_kv_state(mut db) is .Some(st) {
+                (true, st, .None, "")
+            } else {
+                (false, empty_state(), .Corrupt, "legacy_kv_corrupt")
+            }
+        }
+        .V1Normalized => {
+            if mode == "require_v2" {
+                (false, empty_state(), .MigrationRequired, "migration_required")
+            } else if store_load_state_from_normalized(mut db) is .Some(st) {
+                (true, st, .None, "")
+            } else {
+                (false, empty_state(), .Corrupt, "db_read_failed")
+            }
+        }
+        .V2 => {
+            if store_load_state_from_normalized(mut db) is .Some(st) {
+                (true, st, .None, "")
+            } else {
+                (false, empty_state(), .Corrupt, "db_read_failed")
+            }
+        }
+    }
+    if db.is_in_transaction() && !db.is_poisoned() {
+        let _cm_err = store_exec_err(mut db, "COMMIT")
+    }
+    db.close()
+    res
+}
+
+priv fn load_state(data_dir: str) -> Option<PersistedState> needs { std.sys.Fs } {
+    let (ok, st, _, _) = store_load_state_ex(data_dir, "auto")
+    if ok { .Some(st) } else { .None }
+}
+
+// ============================================================================
+// Internal row upsert helpers (NEVER use INSERT OR REPLACE!)
+// ============================================================================
+
+priv fn store_write_revision_watermark(mut db: bsqlite.Database, next_rev: u64, cur_rev: u64, now_iso: str) -> bool needs { std.sys.Fs } {
+    if next_rev < cur_rev { return false }
+    let r_params = [bsqlite.OwnedVal.Int(next_rev.to_i64()), bsqlite.OwnedVal.text(now_iso)]
+    let _ = db.exec_params(
+        "INSERT INTO autoskill_revisions (revision, updated_at) VALUES (?, ?) ON CONFLICT(revision) DO UPDATE SET updated_at = CASE WHEN excluded.updated_at != '' THEN excluded.updated_at ELSE autoskill_revisions.updated_at END",
+        r_params
+    ) ?? return false
+    let prune_params = [bsqlite.OwnedVal.Int(next_rev.to_i64())]
+    let _ = db.exec_params("DELETE FROM autoskill_revisions WHERE revision < ?", prune_params) ?? return false
     true
 }
 
-priv fn save_state(data_dir: str, mut state: PersistedState) -> bool needs { std.sys.Fs } {
-    std.sys.Fs.make_dir_all(data_dir) ?? return false
-    let db = bsqlite.Database.open_rw(std.path.join(data_dir, "autoskill.db")) ?? return false
-    defer db.close()
-    let _ = db.exec("BEGIN IMMEDIATE") ?? return false
-    // Closing an uncommitted connection rolls back the transaction.
-    if !store_init_normalized(mut db) { return false }
-    let cur_rev = store_read_rev_tx(mut db) ?? return false
-    if cur_rev != state.revision { return false }
-    if state.revision == 18446744073709551615 { return false }
-    let next_rev = state.revision + 1
+priv fn store_worker_status_from_last(last_status: str) -> str {
+    let norm = std.text.ascii_lower_str(last_status.trim())
+    if norm == "queued" || norm == "claimed" || norm == "running" || norm == "passed"
+        || norm == "failed" || norm == "blocked" || norm == "cancelled" || norm == "interrupted" {
+        return norm
+    }
+    "queued"
+}
 
-    let tables: Vec<str> = [
-        "autoskill_projects", "autoskill_cases",
-        "autoskill_knowledge", "autoskill_recordings", "autoskill_inventory",
-        "autoskill_folders", "autoskill_secrets", "autoskill_loads"
+priv fn store_upsert_case_v2_meta(mut db: bsqlite.Database, c: CaseItem, finalized_at: str) -> bool needs { std.sys.Fs } {
+    let cv = canon_case_version(c)
+    let cr = canon_case_edit_revision(c)
+    let av = canon_api_version(c.api)
+    let def_hash = store_compute_case_def_hash(cv, cr)
+    let cv_params = [
+        bsqlite.OwnedVal.text(c.project_id),
+        bsqlite.OwnedVal.text(c.id),
+        bsqlite.OwnedVal.text(cv),
+        bsqlite.OwnedVal.text(cr),
+        bsqlite.OwnedVal.text(def_hash),
+        bsqlite.OwnedVal.text(av),
+        bsqlite.OwnedVal.text(finalized_at)
     ]
-    for tbl in tables {
-        let _ = db.exec("DELETE FROM $tbl") ?? return false
-    }
+    let _ = db.exec_params(
+        "INSERT INTO autoskill_case_versions (project_id, case_id, version, edit_revision, definition_hash, api_version, finalized_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(project_id, case_id, version) DO UPDATE SET edit_revision = excluded.edit_revision, definition_hash = excluded.definition_hash, api_version = excluded.api_version, finalized_at = CASE WHEN excluded.finalized_at != '' THEN excluded.finalized_at ELSE autoskill_case_versions.finalized_at END",
+        cv_params
+    ) ?? return false
 
+    if c.api is .Some(spec) {
+        let a_idx: i64 = 0
+        let status_params = [
+            bsqlite.OwnedVal.text(c.project_id),
+            bsqlite.OwnedVal.text(c.id),
+            bsqlite.OwnedVal.text(cv),
+            bsqlite.OwnedVal.Int(a_idx),
+            bsqlite.OwnedVal.text("api_status"),
+            bsqlite.OwnedVal.text("${spec.expect_status}")
+        ]
+        let _ = db.exec_params(
+            "INSERT INTO autoskill_assertions (project_id, case_id, case_version, assertion_index, kind, expected) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(project_id, case_id, case_version, assertion_index) DO UPDATE SET kind = excluded.kind, expected = excluded.expected",
+            status_params
+        ) ?? return false
+        a_idx += 1
+
+        for item in spec.expect_contains {
+            let c_params = [
+                bsqlite.OwnedVal.text(c.project_id),
+                bsqlite.OwnedVal.text(c.id),
+                bsqlite.OwnedVal.text(cv),
+                bsqlite.OwnedVal.Int(a_idx),
+                bsqlite.OwnedVal.text("body_contains"),
+                bsqlite.OwnedVal.text(item)
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO autoskill_assertions (project_id, case_id, case_version, assertion_index, kind, expected) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(project_id, case_id, case_version, assertion_index) DO UPDATE SET kind = excluded.kind, expected = excluded.expected",
+                c_params
+            ) ?? return false
+            a_idx += 1
+        }
+
+        if spec.expect_json_key.trim() != "" {
+            let j_params = [
+                bsqlite.OwnedVal.text(c.project_id),
+                bsqlite.OwnedVal.text(c.id),
+                bsqlite.OwnedVal.text(cv),
+                bsqlite.OwnedVal.Int(a_idx),
+                bsqlite.OwnedVal.text("json_eq"),
+                bsqlite.OwnedVal.text("${spec.expect_json_key}=${spec.expect_json_value}")
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO autoskill_assertions (project_id, case_id, case_version, assertion_index, kind, expected) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(project_id, case_id, case_version, assertion_index) DO UPDATE SET kind = excluded.kind, expected = excluded.expected",
+                j_params
+            ) ?? return false
+            a_idx += 1
+        }
+        // Remove stale trailing assertion indices for this exact immutable version if spec shrank.
+        let del_tail = [
+            bsqlite.OwnedVal.text(c.project_id),
+            bsqlite.OwnedVal.text(c.id),
+            bsqlite.OwnedVal.text(cv),
+            bsqlite.OwnedVal.Int(a_idx)
+        ]
+        let _ = db.exec_params(
+            "DELETE FROM autoskill_assertions WHERE project_id = ? AND case_id = ? AND case_version = ? AND assertion_index >= ?",
+            del_tail
+        ) ?? return false
+    }
+    true
+}
+
+priv fn store_insert_ku_indexed_ignore(mut db: bsqlite.Database, kb: KnowledgeItem, recorded_at: str) -> bool needs { std.sys.Fs } {
+    let kb_ver = canon_knowledge_version(kb)
+    let evt_id = store_compute_ku_event_id(kb.project_id, "", "", "indexed", kb.id, kb_ver, "", "", "", "")
+    let params = [
+        bsqlite.OwnedVal.text(evt_id),
+        bsqlite.OwnedVal.text(""),
+        bsqlite.OwnedVal.text(""),
+        bsqlite.OwnedVal.text(kb.project_id),
+        bsqlite.OwnedVal.text(kb.id),
+        bsqlite.OwnedVal.text(kb_ver),
+        bsqlite.OwnedVal.text(""),
+        bsqlite.OwnedVal.text(""),
+        bsqlite.OwnedVal.text(""),
+        bsqlite.OwnedVal.text(""),
+        bsqlite.OwnedVal.text("indexed"),
+        bsqlite.OwnedVal.text(recorded_at)
+    ]
+    let _ = db.exec_params(
+        "INSERT OR IGNORE INTO autoskill_knowledge_usage (event_id, task_id, period, project_id, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id, action_kind, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params
+    ) ?? return false
+    true
+}
+
+priv fn store_read_existing_str_ids(mut db: bsqlite.Database, sql: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let rs = db.query(sql) ?? return .None
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < rs.len() {
+        let id = (rs.cell(i, 0) ?? { return .None }).as_str() ?? return .None
+        out.push(id)
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn store_read_existing_pairs(mut db: bsqlite.Database, sql: str) -> Option<Vec<(str, str)>> needs { std.sys.Fs } {
+    let rs = db.query(sql) ?? return .None
+    let out: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < rs.len() {
+        let a = (rs.cell(i, 0) ?? { return .None }).as_str() ?? return .None
+        let b = (rs.cell(i, 1) ?? { return .None }).as_str() ?? return .None
+        out.push((a, b))
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn store_vec_has_pair(items: Vec<(str, str)>, a: str, b: str) -> bool {
+    for (x, y) in items {
+        if x == a && y == b { return true }
+    }
+    false
+}
+
+priv fn store_read_task_existing_rev(mut db: bsqlite.Database, task_id: str) -> i64 needs { std.sys.Fs } {
+    let params = [bsqlite.OwnedVal.text(task_id)]
+    let rs = db.query_params("SELECT revision FROM autoskill_tasks WHERE id = ? LIMIT 1", params) ?? return 0
+    if rs.len() == 0 { return 0 }
+    (rs.cell(0, 0) ?? { return 0 }).as_i64() ?? 0
+}
+
+// ============================================================================
+// Fast project upsert (honors StoreFormat + StoreMode + V2 initialization)
+// ============================================================================
+
+priv fn store_upsert_project_fast_ex(data_dir: str, item: ProjectItem, store_mode: str, now_iso: str) -> (bool, StoreError, str) needs { std.sys.Fs } {
+    if !is_valid_id(item.id) || item.name.trim() == "" { return (false, .Validation, "invalid_project") }
+    if item.base_url.trim() != "" && !is_http_url(item.base_url) { return (false, .Validation, "invalid_project") }
+    let mode = normalize_store_mode(store_mode)
+    if mode == "readonly_legacy" { return (false, .MigrationRequired, "readonly_legacy") }
+    std.sys.Fs.make_dir_all(data_dir) ?? return (false, .Io, "db_dir_failed")
+    let db_path = std.path.join(data_dir, "autoskill.db")
+    let enable_wal = mode != "legacy_v1"
+    let db = try { store_open_writer_ex(db_path, enable_wal)? } catch { open_err => return (false, open_err, store_err_code(open_err)) }
+    let beg_err = store_exec_err(mut db, "BEGIN IMMEDIATE")
+    if !(beg_err is .None) {
+        db.close()
+        return (false, beg_err, store_err_code(beg_err))
+    }
+    let (fmt, _, _, _) = store_detect_format_db(mut db)
+    if fmt is .FutureUnsupported {
+        store_rollback_and_close(move db)
+        return (false, .FutureVersion, "future_schema_version")
+    }
+    if fmt is .LegacyKv {
+        store_rollback_and_close(move db)
+        return (false, .MigrationRequired, "migration_required")
+    }
+    if fmt is .CorruptOrUnknown {
+        store_rollback_and_close(move db)
+        return (false, .Corrupt, "db_corrupt_or_unknown")
+    }
+    if fmt is .V1Normalized && mode == "require_v2" {
+        store_rollback_and_close(move db)
+        return (false, .MigrationRequired, "migration_required")
+    }
+    if fmt is .EmptyNew {
+        if mode == "legacy_v1" {
+            if !store_init_normalized(mut db) {
+                store_rollback_and_close(move db)
+                return (false, .Io, "db_init_failed")
+            }
+        } else {
+            if !store_init_v2_schema(mut db) {
+                store_rollback_and_close(move db)
+                return (false, .Io, "db_init_failed")
+            }
+        }
+    }
+    let cur_rev = store_read_rev_tx(mut db) ?? {
+        store_rollback_and_close(move db)
+        return (false, .Corrupt, "db_read_failed")
+    }
+    if cur_rev == 18446744073709551615 || cur_rev >= 9223372036854775807 {
+        store_rollback_and_close(move db)
+        return (false, .Limit, "revision_overflow")
+    }
+    let next_rev = cur_rev + 1
+    let p_params = [bsqlite.OwnedVal.text(item.id), bsqlite.OwnedVal.text(std.json.encode(item))]
+    let up_err = try {
+        let _ = db.exec_params(
+            "INSERT INTO autoskill_projects (id, payload_json) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json",
+            p_params
+        )?
+        StoreError.None
+    } catch { e => store_map_bsqlite_err(e) }
+    if !(up_err is .None) {
+        store_rollback_and_close(move db)
+        return (false, up_err, store_err_code(up_err))
+    }
+    if !store_write_revision_watermark(mut db, next_rev, cur_rev, now_iso) {
+        store_rollback_and_close(move db)
+        return (false, .Io, "db_revision_write_failed")
+    }
+    if fmt is .EmptyNew && mode != "legacy_v1" {
+        if !store_ensure_v2_meta_and_user_ver(mut db, "init", "empty_new", 0, "", "", "", now_iso) {
+            store_rollback_and_close(move db)
+            return (false, .Io, "db_meta_write_failed")
+        }
+    }
+    let com_err = store_exec_err(mut db, "COMMIT")
+    if !(com_err is .None) {
+        store_rollback_and_close(move db)
+        return (false, com_err, store_err_code(com_err))
+    }
+    db.close()
+    (true, .None, "")
+}
+
+priv fn store_upsert_project_fast(data_dir: str, item: ProjectItem) -> bool needs { std.sys.Fs } {
+    let (ok, _, _) = store_upsert_project_fast_ex(data_dir, item, "auto", "")
+    ok
+}
+
+// ============================================================================
+// Lossless atomic diff-upsert save_state (V2 + V1Normalized safe compat)
+// ============================================================================
+
+priv fn store_save_v2_contents(mut db: bsqlite.Database, state: PersistedState, is_v2: bool, now_iso: str) -> (bool, StoreError, str) needs { std.sys.Fs } {
     let set_params = [bsqlite.OwnedVal.text("settings"), bsqlite.OwnedVal.text(std.json.encode(state.settings))]
-    let _ = db.exec_params("INSERT OR REPLACE INTO autoskill_meta (key, value) VALUES (?, ?)", set_params) ?? return false
+    let _ = db.exec_params(
+        "INSERT INTO autoskill_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        set_params
+    ) ?? return (false, .Io, "settings_write_failed")
 
+    // Projects (diff-upsert)
+    let ex_proj = store_read_existing_str_ids(mut db, "SELECT id FROM autoskill_projects") ?? return (false, .Io, "projects_read_failed")
+    let kept_proj: Vec<str> = []
     for pr in state.projects {
+        kept_proj.push(pr.id.clone())
         let params = [bsqlite.OwnedVal.text(pr.id), bsqlite.OwnedVal.text(std.json.encode(pr))]
-        let _ = db.exec_params("INSERT OR REPLACE INTO autoskill_projects (id, payload_json) VALUES (?, ?)", params) ?? return false
+        let _ = db.exec_params(
+            "INSERT INTO autoskill_projects (id, payload_json) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json",
+            params
+        ) ?? return (false, .Io, "projects_write_failed")
     }
-    for c in state.cases {
-        let params = [bsqlite.OwnedVal.text(c.id), bsqlite.OwnedVal.text(c.project_id), bsqlite.OwnedVal.text(std.json.encode(c))]
-        let _ = db.exec_params("INSERT OR REPLACE INTO autoskill_cases (id, project_id, payload_json) VALUES (?, ?, ?)", params) ?? return false
+    for eid in ex_proj {
+        if !kept_proj.contains(eid) {
+            let _ = db.exec_params("DELETE FROM autoskill_projects WHERE id = ?", [bsqlite.OwnedVal.text(eid)]) ?? return (false, .Io, "projects_delete_failed")
+        }
     }
 
-    // Preserve extra v2 columns on autoskill_runs and diff-delete only removed IDs.
-    let run_has_cv = store_table_has_column(mut db, "autoskill_runs", "case_version")
-    let run_has_rid = store_table_has_column(mut db, "autoskill_runs", "recording_id")
-    let run_has_ca = store_table_has_column(mut db, "autoskill_runs", "created_at")
-    let existing_runs: Vec<StoreRunCols> = []
-    let ex_run_sql = "SELECT id"
-    if run_has_cv { ex_run_sql.push(", case_version") }
-    if run_has_rid { ex_run_sql.push(", recording_id") }
-    if run_has_ca { ex_run_sql.push(", created_at") }
-    ex_run_sql.push(" FROM autoskill_runs")
-    let rs_ex_runs = db.query(ex_run_sql) ?? return false
-    let eri: u64 = 0
-    while eri < rs_ex_runs.len() {
-        let ex_id = (rs_ex_runs.cell(eri, 0) ?? { return false }).as_str() ?? return false
-        let ex_cv = ""
-        let ex_rid = ""
-        let ex_ca = ""
-        let ci_col: u64 = 1
-        if run_has_cv {
-            if rs_ex_runs.cell(eri, ci_col) is .Some(cc) { ex_cv = cc.as_str() ?? "" }
-            ci_col += 1
+    // Cases (composite PK (project_id, id) on v2; id on v1_normalized)
+    if is_v2 {
+        let ex_cases = store_read_existing_pairs(mut db, "SELECT project_id, id FROM autoskill_cases") ?? return (false, .Io, "cases_read_failed")
+        let kept_cases: Vec<(str, str)> = []
+        for c in state.cases {
+            kept_cases.push((c.project_id.clone(), c.id.clone()))
+            let params = [bsqlite.OwnedVal.text(c.project_id), bsqlite.OwnedVal.text(c.id), bsqlite.OwnedVal.text(std.json.encode(c))]
+            let _ = db.exec_params(
+                "INSERT INTO autoskill_cases (project_id, id, payload_json) VALUES (?, ?, ?) ON CONFLICT(project_id, id) DO UPDATE SET payload_json = excluded.payload_json",
+                params
+            ) ?? return (false, .Io, "cases_write_failed")
+            if !store_upsert_case_v2_meta(mut db, c, now_iso) {
+                return (false, .Io, "case_versions_write_failed")
+            }
         }
-        if run_has_rid {
-            if rs_ex_runs.cell(eri, ci_col) is .Some(cc) { ex_rid = cc.as_str() ?? "" }
-            ci_col += 1
+        for (epid, ecid) in ex_cases {
+            if !store_vec_has_pair(kept_cases, epid, ecid) {
+                // Explicit child-before-parent deletes satisfy ON DELETE RESTRICT.
+                let dp = [bsqlite.OwnedVal.text(epid), bsqlite.OwnedVal.text(ecid)]
+                let _ = db.exec_params("DELETE FROM autoskill_assertions WHERE project_id = ? AND case_id = ?", dp) ?? return (false, .Io, "assertions_delete_failed")
+                let _ = db.exec_params("DELETE FROM autoskill_case_versions WHERE project_id = ? AND case_id = ?", dp) ?? return (false, .Io, "case_versions_delete_failed")
+                let _ = db.exec_params("DELETE FROM autoskill_cases WHERE project_id = ? AND id = ?", dp) ?? return (false, .Io, "cases_delete_failed")
+            }
         }
-        if run_has_ca {
-            if rs_ex_runs.cell(eri, ci_col) is .Some(cc) { ex_ca = cc.as_str() ?? "" }
+    } else {
+        let ex_cases_v1 = store_read_existing_str_ids(mut db, "SELECT id FROM autoskill_cases") ?? return (false, .Io, "cases_read_failed")
+        let kept_cases_v1: Vec<str> = []
+        for c in state.cases {
+            kept_cases_v1.push(c.id.clone())
+            let params = [bsqlite.OwnedVal.text(c.id), bsqlite.OwnedVal.text(c.project_id), bsqlite.OwnedVal.text(std.json.encode(c))]
+            let _ = db.exec_params(
+                "INSERT INTO autoskill_cases (id, project_id, payload_json) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, payload_json = excluded.payload_json",
+                params
+            ) ?? return (false, .Io, "cases_write_failed")
         }
-        existing_runs.push(StoreRunCols { id: ex_id, case_version: ex_cv, recording_id: ex_rid, created_at: ex_ca })
-        eri += 1
+        for eid in ex_cases_v1 {
+            if !kept_cases_v1.contains(eid) {
+                let _ = db.exec_params("DELETE FROM autoskill_cases WHERE id = ?", [bsqlite.OwnedVal.text(eid)]) ?? return (false, .Io, "cases_delete_failed")
+            }
+        }
     }
-    let kept_run_ids: Vec<str> = []
+
+    // Runs (ON CONFLICT(id) DO UPDATE preserving non-empty T01 cols & created_at; child-first delete)
+    let has_run_steps = store_table_exists(mut db, "autoskill_run_steps")
+    let run_has_rv = store_table_has_column(mut db, "autoskill_runs", "recording_version")
+    let run_has_av = store_table_has_column(mut db, "autoskill_runs", "api_version")
+    let run_has_cfgv = store_table_has_column(mut db, "autoskill_runs", "config_version")
+    let run_has_vs = store_table_has_column(mut db, "autoskill_runs", "version_scheme")
+    let run_all_v2 = run_has_rv && run_has_av && run_has_cfgv && run_has_vs
+    let ex_runs = store_read_existing_str_ids(mut db, "SELECT id FROM autoskill_runs") ?? return (false, .Io, "runs_read_failed")
+    let kept_runs: Vec<str> = []
     for r in state.runs {
-        kept_run_ids.push(r.id.clone())
-        let prev_cv = ""
-        let prev_rid = ""
-        let prev_ca = ""
-        if store_find_run_cols(existing_runs, r.id) is .Some(eidx) {
-            prev_cv = existing_runs[eidx].case_version.clone()
-            prev_rid = existing_runs[eidx].recording_id.clone()
-            prev_ca = existing_runs[eidx].created_at.clone()
+        kept_runs.push(r.id.clone())
+        if run_all_v2 {
+            let params = [
+                bsqlite.OwnedVal.text(r.id),
+                bsqlite.OwnedVal.text(r.project_id),
+                bsqlite.OwnedVal.text(r.case_id),
+                bsqlite.OwnedVal.text(r.case_version),
+                bsqlite.OwnedVal.text(r.recording_id),
+                bsqlite.OwnedVal.text(r.recording_version),
+                bsqlite.OwnedVal.text(r.api_version),
+                bsqlite.OwnedVal.text(r.config_version),
+                bsqlite.OwnedVal.text(r.version_scheme),
+                bsqlite.OwnedVal.text(r.status),
+                bsqlite.OwnedVal.Int(r.completed_steps.to_i64()),
+                bsqlite.OwnedVal.text(now_iso),
+                bsqlite.OwnedVal.text(std.json.encode(r))
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO autoskill_runs (id, project_id, case_id, case_version, recording_id, recording_version, api_version, config_version, version_scheme, status, completed_steps, created_at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, case_id = excluded.case_id, case_version = CASE WHEN excluded.case_version != '' THEN excluded.case_version ELSE autoskill_runs.case_version END, recording_id = CASE WHEN excluded.recording_id != '' THEN excluded.recording_id ELSE autoskill_runs.recording_id END, recording_version = CASE WHEN excluded.recording_version != '' THEN excluded.recording_version ELSE autoskill_runs.recording_version END, api_version = CASE WHEN excluded.api_version != '' THEN excluded.api_version ELSE autoskill_runs.api_version END, config_version = CASE WHEN excluded.config_version != '' THEN excluded.config_version ELSE autoskill_runs.config_version END, version_scheme = CASE WHEN excluded.version_scheme != '' THEN excluded.version_scheme ELSE autoskill_runs.version_scheme END, status = excluded.status, completed_steps = excluded.completed_steps, created_at = CASE WHEN autoskill_runs.created_at != '' THEN autoskill_runs.created_at ELSE excluded.created_at END, payload_json = excluded.payload_json",
+                params
+            ) ?? return (false, .Io, "runs_write_failed")
+        } else {
+            let params = [
+                bsqlite.OwnedVal.text(r.id),
+                bsqlite.OwnedVal.text(r.project_id),
+                bsqlite.OwnedVal.text(r.case_id),
+                bsqlite.OwnedVal.text(r.case_version),
+                bsqlite.OwnedVal.text(r.recording_id),
+                bsqlite.OwnedVal.text(r.status),
+                bsqlite.OwnedVal.Int(r.completed_steps.to_i64()),
+                bsqlite.OwnedVal.text(now_iso),
+                bsqlite.OwnedVal.text(std.json.encode(r))
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO autoskill_runs (id, project_id, case_id, case_version, recording_id, status, completed_steps, created_at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, case_id = excluded.case_id, case_version = CASE WHEN excluded.case_version != '' THEN excluded.case_version ELSE autoskill_runs.case_version END, recording_id = CASE WHEN excluded.recording_id != '' THEN excluded.recording_id ELSE autoskill_runs.recording_id END, status = excluded.status, completed_steps = excluded.completed_steps, created_at = CASE WHEN autoskill_runs.created_at != '' THEN autoskill_runs.created_at ELSE excluded.created_at END, payload_json = excluded.payload_json",
+                params
+            ) ?? return (false, .Io, "runs_write_failed")
         }
-        let eff_cv = if r.case_version != "" { r.case_version.clone() } else { prev_cv }
-        let eff_rid = if r.recording_id != "" { r.recording_id.clone() } else { prev_rid }
-        let cols_sql = "id, project_id, case_id"
-        let vals_sql = "?, ?, ?"
-        let params: Vec<bsqlite.OwnedVal> = [
-            bsqlite.OwnedVal.text(r.id),
-            bsqlite.OwnedVal.text(r.project_id),
-            bsqlite.OwnedVal.text(r.case_id)
-        ]
-        if run_has_cv {
-            cols_sql.push(", case_version")
-            vals_sql.push(", ?")
-            params.push(bsqlite.OwnedVal.text(eff_cv))
-        }
-        if run_has_rid {
-            cols_sql.push(", recording_id")
-            vals_sql.push(", ?")
-            params.push(bsqlite.OwnedVal.text(eff_rid))
-        }
-        cols_sql.push(", status, completed_steps")
-        vals_sql.push(", ?, ?")
-        params.push(bsqlite.OwnedVal.text(r.status))
-        params.push(bsqlite.OwnedVal.Int(r.completed_steps.to_i64()))
-        if run_has_ca {
-            cols_sql.push(", created_at")
-            vals_sql.push(", ?")
-            params.push(bsqlite.OwnedVal.text(prev_ca))
-        }
-        cols_sql.push(", payload_json")
-        vals_sql.push(", ?")
-        params.push(bsqlite.OwnedVal.text(std.json.encode(r)))
-        let _ = db.exec_params("INSERT OR REPLACE INTO autoskill_runs ($cols_sql) VALUES ($vals_sql)", params) ?? return false
     }
-    for ex in existing_runs {
-        if !kept_run_ids.contains(ex.id) {
-            let del_params = [bsqlite.OwnedVal.text(ex.id)]
-            let _ = db.exec_params("DELETE FROM autoskill_runs WHERE id = ?", del_params) ?? return false
+    for eid in ex_runs {
+        if !kept_runs.contains(eid) {
+            let dp = [bsqlite.OwnedVal.text(eid)]
+            if has_run_steps {
+                let _ = db.exec_params("DELETE FROM autoskill_run_steps WHERE run_id = ?", dp) ?? return (false, .Io, "run_steps_delete_failed")
+            }
+            let _ = db.exec_params("DELETE FROM autoskill_runs WHERE id = ?", dp) ?? return (false, .Io, "runs_delete_failed")
         }
     }
 
+    // Knowledge (diff-upsert; NEVER DELETE FROM autoskill_knowledge_usage!)
+    let ex_kb = store_read_existing_str_ids(mut db, "SELECT id FROM autoskill_knowledge") ?? return (false, .Io, "kb_read_failed")
+    let kept_kb: Vec<str> = []
     for k in state.knowledge {
+        kept_kb.push(k.id.clone())
         let params = [bsqlite.OwnedVal.text(k.id), bsqlite.OwnedVal.text(k.project_id), bsqlite.OwnedVal.text(std.json.encode(k))]
-        let _ = db.exec_params("INSERT OR REPLACE INTO autoskill_knowledge (id, project_id, payload_json) VALUES (?, ?, ?)", params) ?? return false
+        let _ = db.exec_params(
+            "INSERT INTO autoskill_knowledge (id, project_id, payload_json) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, payload_json = excluded.payload_json",
+            params
+        ) ?? return (false, .Io, "kb_write_failed")
+        if is_v2 {
+            if !store_insert_ku_indexed_ignore(mut db, k, now_iso) {
+                return (false, .Io, "ku_write_failed")
+            }
+        }
     }
+    for eid in ex_kb {
+        if !kept_kb.contains(eid) {
+            let _ = db.exec_params("DELETE FROM autoskill_knowledge WHERE id = ?", [bsqlite.OwnedVal.text(eid)]) ?? return (false, .Io, "kb_delete_failed")
+        }
+    }
+
+    // Recordings (diff-upsert)
+    let rec_has_cols = store_table_has_column(mut db, "autoskill_recordings", "case_id") && store_table_has_column(mut db, "autoskill_recordings", "status")
+    let ex_recs = store_read_existing_str_ids(mut db, "SELECT id FROM autoskill_recordings") ?? return (false, .Io, "recordings_read_failed")
+    let kept_recs: Vec<str> = []
     for rec in state.recordings {
-        let params = [bsqlite.OwnedVal.text(rec.id), bsqlite.OwnedVal.text(rec.project_id), bsqlite.OwnedVal.text(std.json.encode(rec))]
-        let _ = db.exec_params("INSERT OR REPLACE INTO autoskill_recordings (id, project_id, payload_json) VALUES (?, ?, ?)", params) ?? return false
+        kept_recs.push(rec.id.clone())
+        if rec_has_cols {
+            let params = [
+                bsqlite.OwnedVal.text(rec.id),
+                bsqlite.OwnedVal.text(rec.project_id),
+                bsqlite.OwnedVal.text(rec.case_id),
+                bsqlite.OwnedVal.text(rec.status),
+                bsqlite.OwnedVal.text(std.json.encode(rec))
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO autoskill_recordings (id, project_id, case_id, status, payload_json) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, case_id = excluded.case_id, status = excluded.status, payload_json = excluded.payload_json",
+                params
+            ) ?? return (false, .Io, "recordings_write_failed")
+        } else {
+            let params = [
+                bsqlite.OwnedVal.text(rec.id),
+                bsqlite.OwnedVal.text(rec.project_id),
+                bsqlite.OwnedVal.text(std.json.encode(rec))
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO autoskill_recordings (id, project_id, payload_json) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, payload_json = excluded.payload_json",
+                params
+            ) ?? return (false, .Io, "recordings_write_failed")
+        }
     }
-    for inv in state.inventory {
-        let params = [bsqlite.OwnedVal.text(inv.project_id), bsqlite.OwnedVal.text(std.json.encode(inv))]
-        let _ = db.exec_params("INSERT OR REPLACE INTO autoskill_inventory (project_id, payload_json) VALUES (?, ?)", params) ?? return false
+    for eid in ex_recs {
+        if !kept_recs.contains(eid) {
+            let _ = db.exec_params("DELETE FROM autoskill_recordings WHERE id = ?", [bsqlite.OwnedVal.text(eid)]) ?? return (false, .Io, "recordings_delete_failed")
+        }
     }
+
+    // Inventory (composite PK (project_id, page_id) on v2; project_id on v1)
+    if is_v2 {
+        let ex_inv = store_read_existing_pairs(mut db, "SELECT project_id, page_id FROM autoskill_inventory") ?? return (false, .Io, "inventory_read_failed")
+        let kept_inv: Vec<(str, str)> = []
+        for inv in state.inventory {
+            let pg_id = inv.snapshot.page.page_id.clone()
+            kept_inv.push((inv.project_id.clone(), pg_id.clone()))
+            let params = [bsqlite.OwnedVal.text(inv.project_id), bsqlite.OwnedVal.text(pg_id), bsqlite.OwnedVal.text(std.json.encode(inv))]
+            let _ = db.exec_params(
+                "INSERT INTO autoskill_inventory (project_id, page_id, payload_json) VALUES (?, ?, ?) ON CONFLICT(project_id, page_id) DO UPDATE SET payload_json = excluded.payload_json",
+                params
+            ) ?? return (false, .Io, "inventory_write_failed")
+        }
+        for (epid, epg) in ex_inv {
+            if !store_vec_has_pair(kept_inv, epid, epg) {
+                let _ = db.exec_params("DELETE FROM autoskill_inventory WHERE project_id = ? AND page_id = ?", [bsqlite.OwnedVal.text(epid), bsqlite.OwnedVal.text(epg)]) ?? return (false, .Io, "inventory_delete_failed")
+            }
+        }
+    } else {
+        let ex_inv_v1 = store_read_existing_str_ids(mut db, "SELECT project_id FROM autoskill_inventory") ?? return (false, .Io, "inventory_read_failed")
+        let kept_inv_v1: Vec<str> = []
+        for inv in state.inventory {
+            kept_inv_v1.push(inv.project_id.clone())
+            let params = [bsqlite.OwnedVal.text(inv.project_id), bsqlite.OwnedVal.text(std.json.encode(inv))]
+            let _ = db.exec_params(
+                "INSERT INTO autoskill_inventory (project_id, payload_json) VALUES (?, ?) ON CONFLICT(project_id) DO UPDATE SET payload_json = excluded.payload_json",
+                params
+            ) ?? return (false, .Io, "inventory_write_failed")
+        }
+        for eid in ex_inv_v1 {
+            if !kept_inv_v1.contains(eid) {
+                let _ = db.exec_params("DELETE FROM autoskill_inventory WHERE project_id = ?", [bsqlite.OwnedVal.text(eid)]) ?? return (false, .Io, "inventory_delete_failed")
+            }
+        }
+    }
+
+    // Folders (diff-upsert)
+    let ex_fld = store_read_existing_str_ids(mut db, "SELECT id FROM autoskill_folders") ?? return (false, .Io, "folders_read_failed")
+    let kept_fld: Vec<str> = []
     for fld in state.folders {
+        kept_fld.push(fld.id.clone())
         let params = [bsqlite.OwnedVal.text(fld.id), bsqlite.OwnedVal.text(fld.project_id), bsqlite.OwnedVal.text(std.json.encode(fld))]
-        let _ = db.exec_params("INSERT OR REPLACE INTO autoskill_folders (id, project_id, payload_json) VALUES (?, ?, ?)", params) ?? return false
+        let _ = db.exec_params(
+            "INSERT INTO autoskill_folders (id, project_id, payload_json) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, payload_json = excluded.payload_json",
+            params
+        ) ?? return (false, .Io, "folders_write_failed")
+    }
+    for eid in ex_fld {
+        if !kept_fld.contains(eid) {
+            let _ = db.exec_params("DELETE FROM autoskill_folders WHERE id = ?", [bsqlite.OwnedVal.text(eid)]) ?? return (false, .Io, "folders_delete_failed")
+        }
     }
 
-    // Preserve lease and revision columns on autoskill_tasks and diff-delete only removed IDs.
-    let task_has_rev = store_table_has_column(mut db, "autoskill_tasks", "revision")
-    let task_has_ct = store_table_has_column(mut db, "autoskill_tasks", "claim_token")
-    let task_has_lu = store_table_has_column(mut db, "autoskill_tasks", "lease_until")
-    let existing_tasks: Vec<StoreTaskCols> = []
-    let ex_task_sql = "SELECT id"
-    if task_has_rev { ex_task_sql.push(", revision") }
-    if task_has_ct { ex_task_sql.push(", claim_token") }
-    if task_has_lu { ex_task_sql.push(", lease_until") }
-    ex_task_sql.push(" FROM autoskill_tasks")
-    let rs_ex_tasks = db.query(ex_task_sql) ?? return false
-    let eti: u64 = 0
-    while eti < rs_ex_tasks.len() {
-        let ex_id = (rs_ex_tasks.cell(eti, 0) ?? { return false }).as_str() ?? return false
-        let ex_rev: i64 = 1
-        let ex_ct = ""
-        let ex_lu = ""
-        let tc_col: u64 = 1
-        if task_has_rev {
-            if rs_ex_tasks.cell(eti, tc_col) is .Some(cc) { ex_rev = cc.as_i64() ?? 1 }
-            tc_col += 1
-        }
-        if task_has_ct {
-            if rs_ex_tasks.cell(eti, tc_col) is .Some(cc) { ex_ct = cc.as_str() ?? "" }
-            tc_col += 1
-        }
-        if task_has_lu {
-            if rs_ex_tasks.cell(eti, tc_col) is .Some(cc) { ex_lu = cc.as_str() ?? "" }
-        }
-        existing_tasks.push(StoreTaskCols { id: ex_id, revision: ex_rev, claim_token: ex_ct, lease_until: ex_lu })
-        eti += 1
-    }
-    let kept_task_ids: Vec<str> = []
+    // Tasks (fix revision freeze: eff_rev = max(tsk.revision, existing_rev) written to BOTH SQL col & payload_json;
+    // preserve active status ('claimed'/'running') when excluded.last_status == '' and NEVER overwrite worker lease cols!)
+    let task_has_v2_cols = store_table_has_column(mut db, "autoskill_tasks", "worker_status") && store_table_has_column(mut db, "autoskill_tasks", "enabled") && store_table_has_column(mut db, "autoskill_tasks", "last_status")
+    let ex_tasks = store_read_existing_str_ids(mut db, "SELECT id FROM autoskill_tasks") ?? return (false, .Io, "tasks_read_failed")
+    let kept_tasks: Vec<str> = []
     for tsk in state.tasks {
-        kept_task_ids.push(tsk.id.clone())
-        let eff_rev: i64 = tsk.revision.to_i64()
-        let eff_ct = ""
-        let eff_lu = ""
-        if store_find_task_cols(existing_tasks, tsk.id) is .Some(tidx) {
-            eff_rev = existing_tasks[tidx].revision
-            eff_ct = existing_tasks[tidx].claim_token.clone()
-            eff_lu = existing_tasks[tidx].lease_until.clone()
+        kept_tasks.push(tsk.id.clone())
+        let ex_rev_i64 = store_read_task_existing_rev(mut db, tsk.id)
+        let ex_rev_u64: u64 = if ex_rev_i64 > 0 { ex_rev_i64.to_u64() } else { 0 }
+        let eff_rev: u64 = if tsk.revision >= ex_rev_u64 { tsk.revision } else { ex_rev_u64 }
+        let patched_tsk = tsk.clone()
+        patched_tsk.revision = eff_rev
+        let enabled_i64: i64 = if patched_tsk.enabled { 1 } else { 0 }
+        let ws = store_worker_status_from_last(patched_tsk.last_status)
+        if task_has_v2_cols {
+            let params = [
+                bsqlite.OwnedVal.text(patched_tsk.id),
+                bsqlite.OwnedVal.text(patched_tsk.project_id),
+                bsqlite.OwnedVal.Int(enabled_i64),
+                bsqlite.OwnedVal.text(patched_tsk.last_status),
+                bsqlite.OwnedVal.text(patched_tsk.last_status),
+                bsqlite.OwnedVal.text(ws),
+                bsqlite.OwnedVal.Int(eff_rev.to_i64()),
+                bsqlite.OwnedVal.text(std.json.encode(patched_tsk))
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO autoskill_tasks (id, project_id, enabled, last_status, status, worker_status, revision, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, enabled = excluded.enabled, last_status = excluded.last_status, status = CASE WHEN excluded.last_status = '' AND autoskill_tasks.status IN ('claimed','running') THEN autoskill_tasks.status ELSE excluded.last_status END, revision = CASE WHEN excluded.revision >= autoskill_tasks.revision THEN excluded.revision ELSE autoskill_tasks.revision END, payload_json = excluded.payload_json",
+                params
+            ) ?? return (false, .Io, "tasks_write_failed")
+        } else {
+            let params = [
+                bsqlite.OwnedVal.text(patched_tsk.id),
+                bsqlite.OwnedVal.text(patched_tsk.project_id),
+                bsqlite.OwnedVal.text(patched_tsk.last_status),
+                bsqlite.OwnedVal.Int(eff_rev.to_i64()),
+                bsqlite.OwnedVal.text(std.json.encode(patched_tsk))
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO autoskill_tasks (id, project_id, status, revision, payload_json) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, status = CASE WHEN excluded.status = '' AND autoskill_tasks.status IN ('claimed','running') THEN autoskill_tasks.status ELSE excluded.status END, revision = CASE WHEN excluded.revision >= autoskill_tasks.revision THEN excluded.revision ELSE autoskill_tasks.revision END, payload_json = excluded.payload_json",
+                params
+            ) ?? return (false, .Io, "tasks_write_failed")
         }
-        let tcols = "id, project_id, status"
-        let tvals = "?, ?, ?"
-        let params: Vec<bsqlite.OwnedVal> = [
-            bsqlite.OwnedVal.text(tsk.id),
-            bsqlite.OwnedVal.text(tsk.project_id),
-            bsqlite.OwnedVal.text(tsk.last_status)
-        ]
-        if task_has_rev {
-            tcols.push(", revision")
-            tvals.push(", ?")
-            params.push(bsqlite.OwnedVal.Int(eff_rev))
-        }
-        if task_has_ct {
-            tcols.push(", claim_token")
-            tvals.push(", ?")
-            params.push(bsqlite.OwnedVal.text(eff_ct))
-        }
-        if task_has_lu {
-            tcols.push(", lease_until")
-            tvals.push(", ?")
-            params.push(bsqlite.OwnedVal.text(eff_lu))
-        }
-        tcols.push(", payload_json")
-        tvals.push(", ?")
-        params.push(bsqlite.OwnedVal.text(std.json.encode(tsk)))
-        let _ = db.exec_params("INSERT OR REPLACE INTO autoskill_tasks ($tcols) VALUES ($tvals)", params) ?? return false
     }
-    for ex in existing_tasks {
-        if !kept_task_ids.contains(ex.id) {
-            let del_params = [bsqlite.OwnedVal.text(ex.id)]
-            let _ = db.exec_params("DELETE FROM autoskill_tasks WHERE id = ?", del_params) ?? return false
+    for eid in ex_tasks {
+        if !kept_tasks.contains(eid) {
+            let _ = db.exec_params("DELETE FROM autoskill_tasks WHERE id = ?", [bsqlite.OwnedVal.text(eid)]) ?? return (false, .Io, "tasks_delete_failed")
         }
     }
 
-    for sec in state.secrets {
-        let params = [bsqlite.OwnedVal.text(sec.name), bsqlite.OwnedVal.text(sec.project_id), bsqlite.OwnedVal.text(std.json.encode(sec))]
-        let _ = db.exec_params("INSERT OR REPLACE INTO autoskill_secrets (name, project_id, payload_json) VALUES (?, ?, ?)", params) ?? return false
+    // Secrets (composite PK (project_id, name) on v2; name on v1)
+    if is_v2 {
+        let ex_sec = store_read_existing_pairs(mut db, "SELECT project_id, name FROM autoskill_secrets") ?? return (false, .Io, "secrets_read_failed")
+        let kept_sec: Vec<(str, str)> = []
+        for sec in state.secrets {
+            kept_sec.push((sec.project_id.clone(), sec.name.clone()))
+            let params = [bsqlite.OwnedVal.text(sec.project_id), bsqlite.OwnedVal.text(sec.name), bsqlite.OwnedVal.text(std.json.encode(sec))]
+            let _ = db.exec_params(
+                "INSERT INTO autoskill_secrets (project_id, name, payload_json) VALUES (?, ?, ?) ON CONFLICT(project_id, name) DO UPDATE SET payload_json = excluded.payload_json",
+                params
+            ) ?? return (false, .Io, "secrets_write_failed")
+        }
+        for (epid, ename) in ex_sec {
+            if !store_vec_has_pair(kept_sec, epid, ename) {
+                let _ = db.exec_params("DELETE FROM autoskill_secrets WHERE project_id = ? AND name = ?", [bsqlite.OwnedVal.text(epid), bsqlite.OwnedVal.text(ename)]) ?? return (false, .Io, "secrets_delete_failed")
+            }
+        }
+    } else {
+        let ex_sec_v1 = store_read_existing_str_ids(mut db, "SELECT name FROM autoskill_secrets") ?? return (false, .Io, "secrets_read_failed")
+        let kept_sec_v1: Vec<str> = []
+        for sec in state.secrets {
+            kept_sec_v1.push(sec.name.clone())
+            let params = [bsqlite.OwnedVal.text(sec.name), bsqlite.OwnedVal.text(sec.project_id), bsqlite.OwnedVal.text(std.json.encode(sec))]
+            let _ = db.exec_params(
+                "INSERT INTO autoskill_secrets (name, project_id, payload_json) VALUES (?, ?, ?) ON CONFLICT(name) DO UPDATE SET project_id = excluded.project_id, payload_json = excluded.payload_json",
+                params
+            ) ?? return (false, .Io, "secrets_write_failed")
+        }
+        for eid in ex_sec_v1 {
+            if !kept_sec_v1.contains(eid) {
+                let _ = db.exec_params("DELETE FROM autoskill_secrets WHERE name = ?", [bsqlite.OwnedVal.text(eid)]) ?? return (false, .Io, "secrets_delete_failed")
+            }
+        }
     }
+
+    // Loads (seq INTEGER PRIMARY KEY; diff-upsert + trim tail)
     let li: u64 = 0
     for ld in state.loads {
         let params = [bsqlite.OwnedVal.Int(li.to_i64()), bsqlite.OwnedVal.text(ld.plan.project_id), bsqlite.OwnedVal.text(std.json.encode(ld))]
-        let _ = db.exec_params("INSERT OR REPLACE INTO autoskill_loads (seq, project_id, payload_json) VALUES (?, ?, ?)", params) ?? return false
+        let _ = db.exec_params(
+            "INSERT INTO autoskill_loads (seq, project_id, payload_json) VALUES (?, ?, ?) ON CONFLICT(seq) DO UPDATE SET project_id = excluded.project_id, payload_json = excluded.payload_json",
+            params
+        ) ?? return (false, .Io, "loads_write_failed")
         li += 1
     }
-    let rev_params = [bsqlite.OwnedVal.Int(next_rev.to_i64()), bsqlite.OwnedVal.text("")]
-    let _ = db.exec_params("INSERT OR REPLACE INTO autoskill_revisions (revision, updated_at) VALUES (?, ?)", rev_params) ?? return false
-    let _ = db.exec("COMMIT") ?? return false
+    let _ = db.exec_params("DELETE FROM autoskill_loads WHERE seq >= ?", [bsqlite.OwnedVal.Int(li.to_i64())]) ?? return (false, .Io, "loads_trim_failed")
+
+    (true, .None, "")
+}
+
+priv fn store_save_state_ex(data_dir: str, mut state: PersistedState, store_mode: str, now_iso: str) -> (bool, StoreError, str) needs { std.sys.Fs } {
+    let mode = normalize_store_mode(store_mode)
+    if mode == "readonly_legacy" { return (false, .MigrationRequired, "readonly_legacy") }
+    std.sys.Fs.make_dir_all(data_dir) ?? return (false, .Io, "db_dir_failed")
+    let db_path = std.path.join(data_dir, "autoskill.db")
+    let enable_wal = mode != "legacy_v1"
+    let db = try { store_open_writer_ex(db_path, enable_wal)? } catch { open_err => return (false, open_err, store_err_code(open_err)) }
+    let beg_err = store_exec_err(mut db, "BEGIN IMMEDIATE")
+    if !(beg_err is .None) {
+        db.close()
+        return (false, beg_err, store_err_code(beg_err))
+    }
+    let (fmt, _, _, _) = store_detect_format_db(mut db)
+    if fmt is .FutureUnsupported {
+        store_rollback_and_close(move db)
+        return (false, .FutureVersion, "future_schema_version")
+    }
+    if fmt is .LegacyKv {
+        store_rollback_and_close(move db)
+        return (false, .MigrationRequired, "migration_required")
+    }
+    if fmt is .CorruptOrUnknown {
+        store_rollback_and_close(move db)
+        return (false, .Corrupt, "db_corrupt_or_unknown")
+    }
+    if fmt is .V1Normalized && mode == "require_v2" {
+        store_rollback_and_close(move db)
+        return (false, .MigrationRequired, "migration_required")
+    }
+    let is_v2 = false
+    if fmt is .EmptyNew {
+        if mode == "legacy_v1" {
+            if !store_init_normalized(mut db) {
+                store_rollback_and_close(move db)
+                return (false, .Io, "db_init_failed")
+            }
+            is_v2 = false
+        } else {
+            if !store_init_v2_schema(mut db) {
+                store_rollback_and_close(move db)
+                return (false, .Io, "db_init_failed")
+            }
+            is_v2 = true
+        }
+    } else if fmt is .V2 {
+        is_v2 = true
+    } else {
+        is_v2 = false
+    }
+
+    let cur_rev = store_read_rev_tx(mut db) ?? {
+        store_rollback_and_close(move db)
+        return (false, .Corrupt, "db_read_failed")
+    }
+    if cur_rev != state.revision {
+        store_rollback_and_close(move db)
+        return (false, .Conflict, "revision_conflict")
+    }
+    if state.revision == 18446744073709551615 || state.revision >= 9223372036854775807 {
+        store_rollback_and_close(move db)
+        return (false, .Limit, "revision_overflow")
+    }
+    let next_rev = state.revision + 1
+
+    let (w_ok, w_err, w_msg) = store_save_v2_contents(mut db, state, is_v2, now_iso)
+    if !w_ok {
+        store_rollback_and_close(move db)
+        return (false, w_err, w_msg)
+    }
+    if !store_write_revision_watermark(mut db, next_rev, cur_rev, now_iso) {
+        store_rollback_and_close(move db)
+        return (false, .Io, "revision_write_failed")
+    }
+    if fmt is .EmptyNew && is_v2 {
+        let next_snap = state.clone()
+        next_snap.revision = next_rev
+        if !store_ensure_v2_meta_and_user_ver(mut db, "init", "empty_new", 0, "", "", store_state_digest(next_snap), now_iso) {
+            store_rollback_and_close(move db)
+            return (false, .Io, "schema_meta_write_failed")
+        }
+    }
+    let com_err = store_exec_err(mut db, "COMMIT")
+    if !(com_err is .None) {
+        store_rollback_and_close(move db)
+        return (false, com_err, store_err_code(com_err))
+    }
+    db.close()
     state.revision = next_rev
+    (true, .None, "")
+}
+
+priv fn save_state(data_dir: str, mut state: PersistedState) -> bool needs { std.sys.Fs } {
+    let (ok, _, _) = store_save_state_ex(data_dir, mut state, "auto", "")
+    ok
+}
+
+// ============================================================================
+// Migration extra-row readers & shadow-DB atomic migration + rollback
+// ============================================================================
+
+priv fn store_read_all_ku_rows(mut db: bsqlite.Database) -> Vec<StoreKuRow> needs { std.sys.Fs } {
+    let out: Vec<StoreKuRow> = []
+    if !store_table_exists(mut db, "autoskill_knowledge_usage") { return out }
+    let has_eid = store_table_has_column(mut db, "autoskill_knowledge_usage", "event_id")
+    let has_per = store_table_has_column(mut db, "autoskill_knowledge_usage", "period")
+    let has_snip = store_table_has_column(mut db, "autoskill_knowledge_usage", "snippet_id")
+    let has_rec = store_table_has_column(mut db, "autoskill_knowledge_usage", "recorded_at")
+    let sql = if has_eid && has_per && has_snip && has_rec {
+        "SELECT event_id, task_id, period, project_id, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id, action_kind, recorded_at FROM autoskill_knowledge_usage"
+    } else {
+        "SELECT task_id, project_id, knowledge_id, knowledge_version, case_id, case_version, run_id, action_kind FROM autoskill_knowledge_usage"
+    }
+    let rs = db.query(sql) ?? return out
+    let i: u64 = 0
+    while i < rs.len() {
+        if has_eid && has_per && has_snip && has_rec {
+            let eid = (rs.cell(i, 0) ?? { i += 1; continue }).as_str() ?? ""
+            let tid = (rs.cell(i, 1) ?? { i += 1; continue }).as_str() ?? ""
+            let per = (rs.cell(i, 2) ?? { i += 1; continue }).as_str() ?? ""
+            let pid = (rs.cell(i, 3) ?? { i += 1; continue }).as_str() ?? ""
+            let kid = (rs.cell(i, 4) ?? { i += 1; continue }).as_str() ?? ""
+            let kver = (rs.cell(i, 5) ?? { i += 1; continue }).as_str() ?? ""
+            let snip = (rs.cell(i, 6) ?? { i += 1; continue }).as_str() ?? ""
+            let cid = (rs.cell(i, 7) ?? { i += 1; continue }).as_str() ?? ""
+            let cver = (rs.cell(i, 8) ?? { i += 1; continue }).as_str() ?? ""
+            let rid = (rs.cell(i, 9) ?? { i += 1; continue }).as_str() ?? ""
+            let ak = (rs.cell(i, 10) ?? { i += 1; continue }).as_str() ?? "indexed"
+            let rat = (rs.cell(i, 11) ?? { i += 1; continue }).as_str() ?? ""
+            let eff_eid = if eid != "" { eid } else { store_compute_ku_event_id(pid, per, tid, ak, kid, kver, snip, cid, cver, rid) }
+            out.push(StoreKuRow { event_id: eff_eid, task_id: tid, period: per, project_id: pid, knowledge_id: kid, knowledge_version: kver, snippet_id: snip, case_id: cid, case_version: cver, run_id: rid, action_kind: ak, recorded_at: rat })
+        } else {
+            let tid = (rs.cell(i, 0) ?? { i += 1; continue }).as_str() ?? ""
+            let pid = (rs.cell(i, 1) ?? { i += 1; continue }).as_str() ?? ""
+            let kid = (rs.cell(i, 2) ?? { i += 1; continue }).as_str() ?? ""
+            let kver = (rs.cell(i, 3) ?? { i += 1; continue }).as_str() ?? ""
+            let cid = (rs.cell(i, 4) ?? { i += 1; continue }).as_str() ?? ""
+            let cver = (rs.cell(i, 5) ?? { i += 1; continue }).as_str() ?? ""
+            let rid = (rs.cell(i, 6) ?? { i += 1; continue }).as_str() ?? ""
+            let ak = (rs.cell(i, 7) ?? { i += 1; continue }).as_str() ?? "indexed"
+            let eff_eid = store_compute_ku_event_id(pid, "", tid, ak, kid, kver, "", cid, cver, rid)
+            out.push(StoreKuRow { event_id: eff_eid, task_id: tid, period: "", project_id: pid, knowledge_id: kid, knowledge_version: kver, snippet_id: "", case_id: cid, case_version: cver, run_id: rid, action_kind: ak, recorded_at: "" })
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn store_read_all_run_steps(mut db: bsqlite.Database) -> Vec<StoreRunStepRow> needs { std.sys.Fs } {
+    let out: Vec<StoreRunStepRow> = []
+    if !store_table_exists(mut db, "autoskill_run_steps") { return out }
+    let has_extra = store_table_has_column(mut db, "autoskill_run_steps", "parent_step_index")
+        && store_table_has_column(mut db, "autoskill_run_steps", "role")
+        && store_table_has_column(mut db, "autoskill_run_steps", "recorded_at")
+    let sql = if has_extra {
+        "SELECT run_id, step_index, parent_step_index, role, action, status, evidence_path, error_code, recorded_at FROM autoskill_run_steps"
+    } else {
+        "SELECT run_id, step_index, action, status, evidence_path, error_code FROM autoskill_run_steps"
+    }
+    let rs = db.query(sql) ?? return out
+    let i: u64 = 0
+    while i < rs.len() {
+        if has_extra {
+            out.push(StoreRunStepRow {
+                run_id: (rs.cell(i, 0) ?? { i += 1; continue }).as_str() ?? "",
+                step_index: (rs.cell(i, 1) ?? { i += 1; continue }).as_i64() ?? 0,
+                parent_step_index: (rs.cell(i, 2) ?? { i += 1; continue }).as_i64() ?? -1,
+                role: (rs.cell(i, 3) ?? { i += 1; continue }).as_str() ?? "",
+                action: (rs.cell(i, 4) ?? { i += 1; continue }).as_str() ?? "",
+                status: (rs.cell(i, 5) ?? { i += 1; continue }).as_str() ?? "",
+                evidence_path: (rs.cell(i, 6) ?? { i += 1; continue }).as_str() ?? "",
+                error_code: (rs.cell(i, 7) ?? { i += 1; continue }).as_str() ?? "",
+                recorded_at: (rs.cell(i, 8) ?? { i += 1; continue }).as_str() ?? ""
+            })
+        } else {
+            out.push(StoreRunStepRow {
+                run_id: (rs.cell(i, 0) ?? { i += 1; continue }).as_str() ?? "",
+                step_index: (rs.cell(i, 1) ?? { i += 1; continue }).as_i64() ?? 0,
+                parent_step_index: -1,
+                role: "",
+                action: (rs.cell(i, 2) ?? { i += 1; continue }).as_str() ?? "",
+                status: (rs.cell(i, 3) ?? { i += 1; continue }).as_str() ?? "",
+                evidence_path: (rs.cell(i, 4) ?? { i += 1; continue }).as_str() ?? "",
+                error_code: (rs.cell(i, 5) ?? { i += 1; continue }).as_str() ?? "",
+                recorded_at: ""
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn store_read_all_task_extras(mut db: bsqlite.Database) -> Vec<StoreTaskExtraRow> needs { std.sys.Fs } {
+    let out: Vec<StoreTaskExtraRow> = []
+    if !store_table_exists(mut db, "autoskill_tasks") { return out }
+    let has_v2 = store_table_has_column(mut db, "autoskill_tasks", "worker_status") && store_table_has_column(mut db, "autoskill_tasks", "lease_until_ms")
+    let sql = if has_v2 {
+        "SELECT id, enabled, last_status, status, worker_status, revision, claim_token, worker_id, lease_until, lease_until_ms, last_heartbeat_ms, completed_steps, write_in_flight, cleanup_pending, priority, issued_actions FROM autoskill_tasks"
+    } else {
+        "SELECT id, status, revision, claim_token, lease_until FROM autoskill_tasks"
+    }
+    let rs = db.query(sql) ?? return out
+    let i: u64 = 0
+    while i < rs.len() {
+        if has_v2 {
+            out.push(StoreTaskExtraRow {
+                id: (rs.cell(i, 0) ?? { i += 1; continue }).as_str() ?? "",
+                enabled: (rs.cell(i, 1) ?? { i += 1; continue }).as_i64() ?? 1,
+                last_status: (rs.cell(i, 2) ?? { i += 1; continue }).as_str() ?? "",
+                status: (rs.cell(i, 3) ?? { i += 1; continue }).as_str() ?? "",
+                worker_status: (rs.cell(i, 4) ?? { i += 1; continue }).as_str() ?? "queued",
+                revision: (rs.cell(i, 5) ?? { i += 1; continue }).as_i64() ?? 1,
+                claim_token: (rs.cell(i, 6) ?? { i += 1; continue }).as_str() ?? "",
+                worker_id: (rs.cell(i, 7) ?? { i += 1; continue }).as_str() ?? "",
+                lease_until: (rs.cell(i, 8) ?? { i += 1; continue }).as_str() ?? "",
+                lease_until_ms: (rs.cell(i, 9) ?? { i += 1; continue }).as_i64() ?? 0,
+                last_heartbeat_ms: (rs.cell(i, 10) ?? { i += 1; continue }).as_i64() ?? 0,
+                completed_steps: (rs.cell(i, 11) ?? { i += 1; continue }).as_i64() ?? 0,
+                write_in_flight: (rs.cell(i, 12) ?? { i += 1; continue }).as_i64() ?? 0,
+                cleanup_pending: (rs.cell(i, 13) ?? { i += 1; continue }).as_i64() ?? 0,
+                priority: (rs.cell(i, 14) ?? { i += 1; continue }).as_i64() ?? 0,
+                issued_actions: (rs.cell(i, 15) ?? { i += 1; continue }).as_i64() ?? 0
+            })
+        } else {
+            let st_s = (rs.cell(i, 1) ?? { i += 1; continue }).as_str() ?? ""
+            out.push(StoreTaskExtraRow {
+                id: (rs.cell(i, 0) ?? { i += 1; continue }).as_str() ?? "",
+                enabled: 1,
+                last_status: st_s.clone(),
+                status: st_s.clone(),
+                worker_status: store_worker_status_from_last(st_s),
+                revision: (rs.cell(i, 2) ?? { i += 1; continue }).as_i64() ?? 1,
+                claim_token: (rs.cell(i, 3) ?? { i += 1; continue }).as_str() ?? "",
+                worker_id: "",
+                lease_until: (rs.cell(i, 4) ?? { i += 1; continue }).as_str() ?? "",
+                lease_until_ms: 0,
+                last_heartbeat_ms: 0,
+                completed_steps: 0,
+                write_in_flight: 0,
+                cleanup_pending: 0,
+                priority: 0,
+                issued_actions: 0
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn store_read_all_run_extras(mut db: bsqlite.Database) -> Vec<StoreRunExtraRow> needs { std.sys.Fs } {
+    let out: Vec<StoreRunExtraRow> = []
+    if !store_table_exists(mut db, "autoskill_runs") { return out }
+    let has_v2 = store_table_has_column(mut db, "autoskill_runs", "recording_version") && store_table_has_column(mut db, "autoskill_runs", "api_version") && store_table_has_column(mut db, "autoskill_runs", "config_version") && store_table_has_column(mut db, "autoskill_runs", "version_scheme")
+    let sql = if has_v2 {
+        "SELECT id, case_version, recording_id, recording_version, api_version, config_version, version_scheme, created_at FROM autoskill_runs"
+    } else {
+        "SELECT id, case_version, recording_id, created_at FROM autoskill_runs"
+    }
+    let rs = db.query(sql) ?? return out
+    let i: u64 = 0
+    while i < rs.len() {
+        if has_v2 {
+            out.push(StoreRunExtraRow {
+                id: (rs.cell(i, 0) ?? { i += 1; continue }).as_str() ?? "",
+                case_version: (rs.cell(i, 1) ?? { i += 1; continue }).as_str() ?? "",
+                recording_id: (rs.cell(i, 2) ?? { i += 1; continue }).as_str() ?? "",
+                recording_version: (rs.cell(i, 3) ?? { i += 1; continue }).as_str() ?? "",
+                api_version: (rs.cell(i, 4) ?? { i += 1; continue }).as_str() ?? "",
+                config_version: (rs.cell(i, 5) ?? { i += 1; continue }).as_str() ?? "",
+                version_scheme: (rs.cell(i, 6) ?? { i += 1; continue }).as_str() ?? "",
+                created_at: (rs.cell(i, 7) ?? { i += 1; continue }).as_str() ?? ""
+            })
+        } else {
+            out.push(StoreRunExtraRow {
+                id: (rs.cell(i, 0) ?? { i += 1; continue }).as_str() ?? "",
+                case_version: (rs.cell(i, 1) ?? { i += 1; continue }).as_str() ?? "",
+                recording_id: (rs.cell(i, 2) ?? { i += 1; continue }).as_str() ?? "",
+                recording_version: "",
+                api_version: "",
+                config_version: "",
+                version_scheme: "",
+                created_at: (rs.cell(i, 3) ?? { i += 1; continue }).as_str() ?? ""
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn store_find_run_extra(rows: Vec<StoreRunExtraRow>, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn store_find_task_extra(rows: Vec<StoreTaskExtraRow>, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn store_checkpoint_truncate(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    store_exec_err(mut db, "PRAGMA wal_checkpoint(TRUNCATE)") is .None
+}
+
+priv fn store_move_sidecars_aside(base_path: str, prefix_dst: str) -> bool needs { std.sys.Fs } {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let src = "$base_path$suffix"
+        if std.sys.Fs.exists(src) ?? false {
+            let dst = "$prefix_dst$suffix"
+            let _ = store_remove_if_exists(dst)
+            let ok = try { std.sys.Fs.rename(src, dst)?; true } catch { std.sys.IoError { .. } => false }
+            if !ok { return false }
+        }
+    }
     true
 }
+
+priv fn store_migrate_shadow(data_dir: str, checkpoint_id: str, now_iso: str) -> (bool, str) needs { std.sys.Fs } {
+    let cp = checkpoint_id.trim()
+    if cp == "" { return (false, "{\"ok\":false,\"error\":\"invalid_checkpoint_id\"}") }
+    let db_path = std.path.join(data_dir, "autoskill.db")
+    if !(std.sys.Fs.exists(db_path) ?? false) {
+        return (false, "{\"ok\":false,\"error\":\"db_not_found\"}")
+    }
+    let src_db = try { store_open_writer(db_path)? } catch { open_err => return (false, "{\"ok\":false,\"error\":${std.json.encode(store_err_code(open_err))}}") }
+
+    let (src_fmt, src_sv, src_uv, src_cp) = store_detect_format_db(mut src_db)
+    if src_fmt is .FutureUnsupported {
+        src_db.close()
+        return (false, "{\"ok\":false,\"error\":\"future_schema_version\",\"schema_version\":$src_sv,\"user_version\":$src_uv}")
+    }
+    if src_fmt is .CorruptOrUnknown || src_fmt is .EmptyNew {
+        src_db.close()
+        return (false, "{\"ok\":false,\"error\":\"unsupported_source_format\",\"format\":${std.json.encode(store_format_name(src_fmt))}}")
+    }
+    let (ic_ok, ic_err) = store_verify_db_integrity(mut src_db)
+    if !ic_ok {
+        src_db.close()
+        return (false, "{\"ok\":false,\"error\":\"source_integrity_failed\",\"detail\":${std.json.encode(ic_err)}}")
+    }
+
+    // Read consistent snapshot of source state + extra v2 rows.
+    let src_state_opt: Option<PersistedState> = match src_fmt {
+        .LegacyKv => store_read_legacy_kv_state(mut src_db)
+        .V1Normalized | .V2 => store_load_state_from_normalized(mut src_db)
+        _ => .None
+    }
+    let .Some(src_state) = src_state_opt else {
+        src_db.close()
+        return (false, "{\"ok\":false,\"error\":\"source_state_decode_failed\"}")
+    }
+    let pre_digest = store_state_digest(src_state)
+
+    // Idempotent no-op when already V2 with matching checkpoint_id and digest and full columns.
+    if src_fmt is .V2 && src_cp == cp && src_uv == STORE_SCHEMA_VERSION {
+        let cur_digest = store_query_str(mut src_db, "SELECT state_digest FROM autoskill_schema_meta WHERE schema_version = 2 LIMIT 1")
+        let full_ku = store_table_has_column(mut src_db, "autoskill_knowledge_usage", "event_id")
+            && store_table_has_column(mut src_db, "autoskill_knowledge_usage", "period")
+            && store_table_has_column(mut src_db, "autoskill_tasks", "worker_status")
+            && store_table_has_column(mut src_db, "autoskill_runs", "version_scheme")
+        if full_ku && cur_digest == pre_digest {
+            src_db.close()
+            return (true, "{\"ok\":true,\"idempotent\":true,\"schema_version\":2,\"checkpoint_id\":${std.json.encode(cp)},\"state_digest\":${std.json.encode(pre_digest)}}")
+        }
+    }
+
+    let ku_rows = store_read_all_ku_rows(mut src_db)
+    let step_rows = store_read_all_run_steps(mut src_db)
+    let task_extras = store_read_all_task_extras(mut src_db)
+    let run_extras = store_read_all_run_extras(mut src_db)
+    let src_fmt_name = store_format_name(src_fmt)
+
+    // Quiesce WAL into main db before taking file backup copy (bsqlite does not support VACUUM INTO).
+    let _ = store_checkpoint_truncate(mut src_db)
+    src_db.close()
+
+    // Check composite-PK uniqueness before writing shadow DB.
+    let seen_cases: Vec<(str, str)> = []
+    for c in src_state.cases {
+        if store_vec_has_pair(seen_cases, c.project_id, c.id) {
+            return (false, "{\"ok\":false,\"error\":\"duplicate_case_pk\",\"project_id\":${std.json.encode(c.project_id)},\"case_id\":${std.json.encode(c.id)}}")
+        }
+        seen_cases.push((c.project_id.clone(), c.id.clone()))
+    }
+    let seen_sec: Vec<(str, str)> = []
+    for s in src_state.secrets {
+        if store_vec_has_pair(seen_sec, s.project_id, s.name) {
+            return (false, "{\"ok\":false,\"error\":\"duplicate_secret_pk\",\"project_id\":${std.json.encode(s.project_id)},\"name\":${std.json.encode(s.name)}}")
+        }
+        seen_sec.push((s.project_id.clone(), s.name.clone()))
+    }
+    let seen_inv: Vec<(str, str)> = []
+    for inv in src_state.inventory {
+        let pg = inv.snapshot.page.page_id.clone()
+        if store_vec_has_pair(seen_inv, inv.project_id, pg) {
+            return (false, "{\"ok\":false,\"error\":\"duplicate_inventory_pk\",\"project_id\":${std.json.encode(inv.project_id)},\"page_id\":${std.json.encode(pg)}}")
+        }
+        seen_inv.push((inv.project_id.clone(), pg))
+    }
+
+    // Create durable verified backup + manifest.
+    let backup_dir = std.path.join(data_dir, "backups")
+    std.sys.Fs.make_dir_all(backup_dir) ?? return (false, "{\"ok\":false,\"error\":\"backup_dir_failed\"}")
+    let safe_cp = cp.replace("/", "_").replace("\\", "_").replace(" ", "_")
+    let backup_path = std.path.join(backup_dir, "autoskill.pre-v2.$safe_cp.db")
+    let manifest_path = "$backup_path.manifest.json"
+    let .Some(src_sha) = store_sha256_file(db_path) else {
+        return (false, "{\"ok\":false,\"error\":\"source_hash_failed\"}")
+    }
+    if !store_copy_file_durable(db_path, backup_path) {
+        return (false, "{\"ok\":false,\"error\":\"backup_copy_failed\"}")
+    }
+    let .Some(bak_sha) = store_sha256_file(backup_path) else {
+        return (false, "{\"ok\":false,\"error\":\"backup_hash_failed\"}")
+    }
+    if src_sha != bak_sha {
+        return (false, "{\"ok\":false,\"error\":\"backup_sha_mismatch\"}")
+    }
+    let manifest = StoreBackupManifest {
+        checkpoint_id: cp.clone(),
+        source_format: src_fmt_name.clone(),
+        source_revision: src_state.revision,
+        source_sha256: src_sha.clone(),
+        backup_path: backup_path.clone(),
+        backup_sha256: bak_sha.clone(),
+        pre_state_digest: pre_digest.clone(),
+        created_at: now_iso.clone(),
+        table_counts: StoreManifestTableCounts {
+            projects: src_state.projects.len(),
+            cases: src_state.cases.len(),
+            runs: src_state.runs.len(),
+            knowledge: src_state.knowledge.len(),
+            recordings: src_state.recordings.len(),
+            inventory: src_state.inventory.len(),
+            folders: src_state.folders.len(),
+            tasks: src_state.tasks.len(),
+            secrets: src_state.secrets.len(),
+            loads: src_state.loads.len()
+        }
+    }
+    std.sys.Fs.write_atomic(manifest_path, std.json.encode(manifest)) ?? return (false, "{\"ok\":false,\"error\":\"manifest_write_failed\"}")
+    let _ = store_sync_dir(backup_dir)
+
+    // Build shadow v2 DB in same directory (atomic cutover).
+    let tmp_path = std.path.join(data_dir, "autoskill.db.v2.tmp")
+    let _ = store_remove_if_exists(tmp_path)
+    let _ = store_remove_if_exists("$tmp_path-wal")
+    let _ = store_remove_if_exists("$tmp_path-shm")
+    let _ = store_remove_if_exists("$tmp_path-journal")
+
+    let tmp_db = try { store_open_writer(tmp_path)? } catch { tmp_err => {
+        let _ = store_remove_if_exists(tmp_path)
+        return (false, "{\"ok\":false,\"error\":${std.json.encode(store_err_code(tmp_err))}}")
+    } }
+    let tb_err = store_exec_err(mut tmp_db, "BEGIN IMMEDIATE")
+    if !(tb_err is .None) {
+        tmp_db.close()
+        let _ = store_remove_if_exists(tmp_path)
+        return (false, "{\"ok\":false,\"error\":${std.json.encode(store_err_code(tb_err))}}")
+    }
+    if !store_init_v2_schema(mut tmp_db) {
+        store_rollback_and_close(move tmp_db)
+        let _ = store_remove_if_exists(tmp_path)
+        return (false, "{\"ok\":false,\"error\":\"shadow_init_failed\"}")
+    }
+    let (sw_ok, _, sw_msg) = store_save_v2_contents(mut tmp_db, src_state, true, now_iso)
+    if !sw_ok {
+        store_rollback_and_close(move tmp_db)
+        let _ = store_remove_if_exists(tmp_path)
+        return (false, "{\"ok\":false,\"error\":${std.json.encode(sw_msg)}}")
+    }
+    // Restore preserved run extra cols & created_at.
+    for re in run_extras {
+        let params = [
+            bsqlite.OwnedVal.text(re.case_version),
+            bsqlite.OwnedVal.text(re.recording_id),
+            bsqlite.OwnedVal.text(re.recording_version),
+            bsqlite.OwnedVal.text(re.api_version),
+            bsqlite.OwnedVal.text(re.config_version),
+            bsqlite.OwnedVal.text(re.version_scheme),
+            bsqlite.OwnedVal.text(re.created_at),
+            bsqlite.OwnedVal.text(re.id)
+        ]
+        let _ = tmp_db.exec_params(
+            "UPDATE autoskill_runs SET case_version = CASE WHEN case_version = '' THEN ? ELSE case_version END, recording_id = CASE WHEN recording_id = '' THEN ? ELSE recording_id END, recording_version = CASE WHEN recording_version = '' THEN ? ELSE recording_version END, api_version = CASE WHEN api_version = '' THEN ? ELSE api_version END, config_version = CASE WHEN config_version = '' THEN ? ELSE config_version END, version_scheme = CASE WHEN version_scheme = '' THEN ? ELSE version_scheme END, created_at = CASE WHEN created_at = '' THEN ? ELSE created_at END WHERE id = ?",
+            params
+        ) ?? {
+            store_rollback_and_close(move tmp_db)
+            let _ = store_remove_if_exists(tmp_path)
+            return (false, "{\"ok\":false,\"error\":\"shadow_run_extras_failed\"}")
+        }
+    }
+    // Restore preserved task worker/lease cols.
+    for te in task_extras {
+        let ws = if te.worker_status != "" { te.worker_status.clone() } else { "queued" }
+        let _ = tmp_db.exec_params(
+            "UPDATE autoskill_tasks SET enabled = ?, last_status = CASE WHEN ? != '' THEN ? ELSE last_status END, status = CASE WHEN ? != '' THEN ? ELSE status END, worker_status = ?, revision = CASE WHEN ? > revision THEN ? ELSE revision END, claim_token = ?, worker_id = ?, lease_until = ?, lease_until_ms = ?, last_heartbeat_ms = ?, completed_steps = ?, write_in_flight = ?, cleanup_pending = ?, priority = ?, issued_actions = ? WHERE id = ?",
+            [
+                bsqlite.OwnedVal.Int(te.enabled),
+                bsqlite.OwnedVal.text(te.last_status),
+                bsqlite.OwnedVal.text(te.last_status),
+                bsqlite.OwnedVal.text(te.status),
+                bsqlite.OwnedVal.text(te.status),
+                bsqlite.OwnedVal.text(ws),
+                bsqlite.OwnedVal.Int(te.revision),
+                bsqlite.OwnedVal.Int(te.revision),
+                bsqlite.OwnedVal.text(te.claim_token),
+                bsqlite.OwnedVal.text(te.worker_id),
+                bsqlite.OwnedVal.text(te.lease_until),
+                bsqlite.OwnedVal.Int(te.lease_until_ms),
+                bsqlite.OwnedVal.Int(te.last_heartbeat_ms),
+                bsqlite.OwnedVal.Int(te.completed_steps),
+                bsqlite.OwnedVal.Int(te.write_in_flight),
+                bsqlite.OwnedVal.Int(te.cleanup_pending),
+                bsqlite.OwnedVal.Int(te.priority),
+                bsqlite.OwnedVal.Int(te.issued_actions),
+                bsqlite.OwnedVal.text(te.id)
+            ]
+        ) ?? {
+            store_rollback_and_close(move tmp_db)
+            let _ = store_remove_if_exists(tmp_path)
+            return (false, "{\"ok\":false,\"error\":\"shadow_task_extras_failed\"}")
+        }
+    }
+    // Restore preserved run_steps.
+    for stp in step_rows {
+        let params = [
+            bsqlite.OwnedVal.text(stp.run_id),
+            bsqlite.OwnedVal.Int(stp.step_index),
+            bsqlite.OwnedVal.Int(stp.parent_step_index),
+            bsqlite.OwnedVal.text(stp.role),
+            bsqlite.OwnedVal.text(stp.action),
+            bsqlite.OwnedVal.text(stp.status),
+            bsqlite.OwnedVal.text(stp.evidence_path),
+            bsqlite.OwnedVal.text(stp.error_code),
+            bsqlite.OwnedVal.text(stp.recorded_at)
+        ]
+        let _ = tmp_db.exec_params(
+            "INSERT OR IGNORE INTO autoskill_run_steps (run_id, step_index, parent_step_index, role, action, status, evidence_path, error_code, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params
+        ) ?? {
+            store_rollback_and_close(move tmp_db)
+            let _ = store_remove_if_exists(tmp_path)
+            return (false, "{\"ok\":false,\"error\":\"shadow_steps_copy_failed\"}")
+        }
+    }
+    // Preserve ALL pre-existing knowledge usage rows (including non-'indexed' events!).
+    for ku in ku_rows {
+        let params = [
+            bsqlite.OwnedVal.text(ku.event_id),
+            bsqlite.OwnedVal.text(ku.task_id),
+            bsqlite.OwnedVal.text(ku.period),
+            bsqlite.OwnedVal.text(ku.project_id),
+            bsqlite.OwnedVal.text(ku.knowledge_id),
+            bsqlite.OwnedVal.text(ku.knowledge_version),
+            bsqlite.OwnedVal.text(ku.snippet_id),
+            bsqlite.OwnedVal.text(ku.case_id),
+            bsqlite.OwnedVal.text(ku.case_version),
+            bsqlite.OwnedVal.text(ku.run_id),
+            bsqlite.OwnedVal.text(ku.action_kind),
+            bsqlite.OwnedVal.text(ku.recorded_at)
+        ]
+        let _ = tmp_db.exec_params(
+            "INSERT OR IGNORE INTO autoskill_knowledge_usage (event_id, task_id, period, project_id, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id, action_kind, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params
+        ) ?? {
+            store_rollback_and_close(move tmp_db)
+            let _ = store_remove_if_exists(tmp_path)
+            return (false, "{\"ok\":false,\"error\":\"shadow_ku_copy_failed\"}")
+        }
+    }
+    if !store_write_revision_watermark(mut tmp_db, src_state.revision, src_state.revision, now_iso) {
+        store_rollback_and_close(move tmp_db)
+        let _ = store_remove_if_exists(tmp_path)
+        return (false, "{\"ok\":false,\"error\":\"shadow_revision_failed\"}")
+    }
+    if !store_ensure_v2_meta_and_user_ver(mut tmp_db, cp, src_fmt_name, src_state.revision, backup_path, bak_sha, pre_digest, now_iso) {
+        store_rollback_and_close(move tmp_db)
+        let _ = store_remove_if_exists(tmp_path)
+        return (false, "{\"ok\":false,\"error\":\"shadow_meta_failed\"}")
+    }
+    let tc_err = store_exec_err(mut tmp_db, "COMMIT")
+    if !(tc_err is .None) {
+        store_rollback_and_close(move tmp_db)
+        let _ = store_remove_if_exists(tmp_path)
+        return (false, "{\"ok\":false,\"error\":${std.json.encode(store_err_code(tc_err))}}")
+    }
+    let _ = store_checkpoint_truncate(mut tmp_db)
+    tmp_db.close()
+
+    // Verify shadow DB with non-trusted open_writer + integrity_check + foreign_key_check + roundtrip conservation.
+    let v_db = try { store_open_writer(tmp_path)? } catch { v_err => {
+        let _ = store_remove_if_exists(tmp_path)
+        return (false, "{\"ok\":false,\"error\":\"shadow_reopen_failed\",\"detail\":${std.json.encode(store_err_code(v_err))}}")
+    } }
+    let (vic_ok, vic_msg) = store_verify_db_integrity(mut v_db)
+    if !vic_ok {
+        v_db.close()
+        let _ = store_remove_if_exists(tmp_path)
+        return (false, "{\"ok\":false,\"error\":\"shadow_integrity_failed\",\"detail\":${std.json.encode(vic_msg)}}")
+    }
+    let post_state_opt = store_load_state_from_normalized(mut v_db)
+    let .Some(post_state) = post_state_opt else {
+        v_db.close()
+        let _ = store_remove_if_exists(tmp_path)
+        return (false, "{\"ok\":false,\"error\":\"shadow_readback_failed\"}")
+    }
+    let post_digest = store_state_digest(post_state)
+    // Verify pre_ids subset post_ids for knowledge_usage events.
+    let post_ku_ids = store_read_existing_str_ids(mut v_db, "SELECT event_id FROM autoskill_knowledge_usage") ?? []
+    for ku in ku_rows {
+        if !post_ku_ids.contains(ku.event_id) {
+            v_db.close()
+            let _ = store_remove_if_exists(tmp_path)
+            return (false, "{\"ok\":false,\"error\":\"ku_event_lost\",\"event_id\":${std.json.encode(ku.event_id)}}")
+        }
+    }
+    v_db.close()
+
+    if post_digest != pre_digest {
+        let _ = store_remove_if_exists(tmp_path)
+        return (false, "{\"ok\":false,\"error\":\"state_digest_mismatch\"}")
+    }
+    if !store_v2_verify_roundtrip(tmp_path, src_state) {
+        let _ = store_remove_if_exists(tmp_path)
+        return (false, "{\"ok\":false,\"error\":\"roundtrip_verify_failed\"}")
+    }
+
+    // fsync shadow DB before cutover.
+    if !store_sync_file_path(tmp_path) {
+        let _ = store_remove_if_exists(tmp_path)
+        return (false, "{\"ok\":false,\"error\":\"shadow_fsync_failed\"}")
+    }
+
+    // Atomic cutover: move old DB + sidecars aside, rename shadow DB -> live, fsync dir.
+    let aside_base = "$db_path.prev.$safe_cp"
+    let _ = store_remove_if_exists(aside_base)
+    if !store_move_sidecars_aside(db_path, aside_base) {
+        let _ = store_remove_if_exists(tmp_path)
+        return (false, "{\"ok\":false,\"error\":\"sidecar_move_failed\"}")
+    }
+    let mv_old = try { std.sys.Fs.rename(db_path, aside_base)?; true } catch { std.sys.IoError { .. } => false }
+    if !mv_old {
+        let _ = store_remove_if_exists(tmp_path)
+        return (false, "{\"ok\":false,\"error\":\"live_move_aside_failed\"}")
+    }
+    let mv_new = try { std.sys.Fs.rename(tmp_path, db_path)?; true } catch { std.sys.IoError { .. } => false }
+    if !mv_new {
+        let _ = try { std.sys.Fs.rename(aside_base, db_path)?; true } catch { std.sys.IoError { .. } => false }
+        return (false, "{\"ok\":false,\"error\":\"shadow_cutover_rename_failed\"}")
+    }
+    let _ = store_sync_dir(data_dir)
+    (true, "{\"ok\":true,\"idempotent\":false,\"schema_version\":2,\"checkpoint_id\":${std.json.encode(cp)},\"source_format\":${std.json.encode(src_fmt_name)},\"backup_path\":${std.json.encode(backup_path)},\"manifest_path\":${std.json.encode(manifest_path)},\"backup_sha256\":${std.json.encode(bak_sha)},\"state_digest\":${std.json.encode(pre_digest)}}")
+}
+
+priv fn store_verify_db_cli(data_dir: str) -> (bool, str) needs { std.sys.Fs } {
+    let db_path = std.path.join(data_dir, "autoskill.db")
+    if !(std.sys.Fs.exists(db_path) ?? false) {
+        return (false, "{\"ok\":false,\"error\":\"db_not_found\"}")
+    }
+    let db = try { store_open_writer(db_path)? } catch { err => return (false, "{\"ok\":false,\"error\":${std.json.encode(store_err_code(err))}}") }
+    let (fmt, sv, uv, cp) = store_detect_format_db(mut db)
+    if fmt is .FutureUnsupported {
+        db.close()
+        return (false, "{\"ok\":false,\"error\":\"future_schema_version\",\"schema_version\":$sv,\"user_version\":$uv}")
+    }
+    let (ic_ok, ic_msg) = store_verify_db_integrity(mut db)
+    if !ic_ok {
+        db.close()
+        return (false, "{\"ok\":false,\"error\":\"integrity_failed\",\"detail\":${std.json.encode(ic_msg)}}")
+    }
+    let jm = store_query_str(mut db, "PRAGMA journal_mode")
+    let st_opt: Option<PersistedState> = match fmt {
+        .LegacyKv => store_read_legacy_kv_state(mut db)
+        .V1Normalized | .V2 => store_load_state_from_normalized(mut db)
+        _ => .None
+    }
+    db.close()
+    let .Some(st) = st_opt else {
+        return (false, "{\"ok\":false,\"error\":\"state_read_failed\",\"format\":${std.json.encode(store_format_name(fmt))}}")
+    }
+    if fmt is .V2 && !store_v2_verify_roundtrip(db_path, st) {
+        return (false, "{\"ok\":false,\"error\":\"roundtrip_verify_failed\"}")
+    }
+    let digest = store_state_digest(st)
+    (true, "{\"ok\":true,\"format\":${std.json.encode(store_format_name(fmt))},\"schema_version\":$sv,\"user_version\":$uv,\"checkpoint_id\":${std.json.encode(cp)},\"journal_mode\":${std.json.encode(jm)},\"revision\":${st.revision},\"state_digest\":${std.json.encode(digest)}}")
+}
+
+priv fn store_rollback_from_backup(data_dir: str, backup_path: str, stamp: str) -> (bool, str) needs { std.sys.Fs } {
+    if backup_path.trim() == "" || !(std.sys.Fs.exists(backup_path) ?? false) {
+        return (false, "{\"ok\":false,\"error\":\"backup_not_found\"}")
+    }
+    let manifest_path = "$backup_path.manifest.json"
+    let expected_sha = ""
+    let expected_digest = ""
+    if std.sys.Fs.exists(manifest_path) ?? false {
+        let m_raw = std.sys.Fs.read_text(manifest_path) ?? return (false, "{\"ok\":false,\"error\":\"manifest_read_failed\"}")
+        let m = std.json.decode<StoreBackupManifest>(m_raw) ?? return (false, "{\"ok\":false,\"error\":\"manifest_decode_failed\"}")
+        expected_sha = m.backup_sha256.clone()
+        expected_digest = m.pre_state_digest.clone()
+    }
+    let .Some(actual_sha) = store_sha256_file(backup_path) else {
+        return (false, "{\"ok\":false,\"error\":\"backup_hash_failed\"}")
+    }
+    if expected_sha != "" && actual_sha != expected_sha {
+        return (false, "{\"ok\":false,\"error\":\"backup_sha_mismatch\"}")
+    }
+    let bdb = try { store_open_writer(backup_path)? } catch { berr => return (false, "{\"ok\":false,\"error\":\"backup_open_failed\",\"detail\":${std.json.encode(store_err_code(berr))}}") }
+    let (bic_ok, bic_msg) = store_verify_db_integrity(mut bdb)
+    bdb.close()
+    if !bic_ok {
+        return (false, "{\"ok\":false,\"error\":\"backup_integrity_failed\",\"detail\":${std.json.encode(bic_msg)}}")
+    }
+
+    let db_path = std.path.join(data_dir, "autoskill.db")
+    let tmp_restore = std.path.join(data_dir, "autoskill.db.restore.tmp")
+    let _ = store_remove_if_exists(tmp_restore)
+    if !store_copy_file_durable(backup_path, tmp_restore) {
+        return (false, "{\"ok\":false,\"error\":\"restore_copy_failed\"}")
+    }
+    let .Some(tmp_sha) = store_sha256_file(tmp_restore) else {
+        let _ = store_remove_if_exists(tmp_restore)
+        return (false, "{\"ok\":false,\"error\":\"restore_hash_failed\"}")
+    }
+    if tmp_sha != actual_sha {
+        let _ = store_remove_if_exists(tmp_restore)
+        return (false, "{\"ok\":false,\"error\":\"restore_copy_sha_mismatch\"}")
+    }
+
+    // Move live DB + sidecars (-wal/-shm/-journal) to .failed.<stamp>*
+    let safe_stamp = stamp.replace(":", "-").replace("/", "_").replace(" ", "_")
+    let failed_base = "$db_path.failed.$safe_stamp"
+    if std.sys.Fs.exists(db_path) ?? false {
+        if !store_move_sidecars_aside(db_path, failed_base) {
+            let _ = store_remove_if_exists(tmp_restore)
+            return (false, "{\"ok\":false,\"error\":\"failed_sidecar_move_failed\"}")
+        }
+        let mv_live = try { std.sys.Fs.rename(db_path, failed_base)?; true } catch { std.sys.IoError { .. } => false }
+        if !mv_live {
+            let _ = store_remove_if_exists(tmp_restore)
+            return (false, "{\"ok\":false,\"error\":\"failed_live_move_failed\"}")
+        }
+    }
+    let mv_rst = try { std.sys.Fs.rename(tmp_restore, db_path)?; true } catch { std.sys.IoError { .. } => false }
+    if !mv_rst {
+        return (false, "{\"ok\":false,\"error\":\"restore_rename_failed\"}")
+    }
+    let _ = store_sync_dir(data_dir)
+
+    // Verify restored live DB hash, integrity, and digest.
+    let .Some(final_sha) = store_sha256_file(db_path) else {
+        return (false, "{\"ok\":false,\"error\":\"restored_hash_failed\"}")
+    }
+    if final_sha != actual_sha {
+        return (false, "{\"ok\":false,\"error\":\"restored_sha_mismatch\"}")
+    }
+    let rdb = try { store_open_reader(db_path)? } catch { rerr => return (false, "{\"ok\":false,\"error\":\"restored_open_failed\",\"detail\":${std.json.encode(store_err_code(rerr))}}") }
+    let (ric_ok, ric_msg) = store_verify_db_integrity(mut rdb)
+    let (rfmt, rsv, _, _) = store_detect_format_db(mut rdb)
+    let rst_opt: Option<PersistedState> = match rfmt {
+        .LegacyKv => store_read_legacy_kv_state(mut rdb)
+        .V1Normalized | .V2 => store_load_state_from_normalized(mut rdb)
+        _ => .None
+    }
+    rdb.close()
+    if !ric_ok {
+        return (false, "{\"ok\":false,\"error\":\"restored_integrity_failed\",\"detail\":${std.json.encode(ric_msg)}}")
+    }
+    if expected_digest != "" {
+        let .Some(rst) = rst_opt else { return (false, "{\"ok\":false,\"error\":\"restored_read_failed\"}") }
+        if store_state_digest(rst) != expected_digest {
+            return (false, "{\"ok\":false,\"error\":\"restored_digest_mismatch\"}")
+        }
+    }
+    (true, "{\"ok\":true,\"restored_from\":${std.json.encode(backup_path)},\"format\":${std.json.encode(store_format_name(rfmt))},\"schema_version\":$rsv,\"sha256\":${std.json.encode(final_sha)},\"failed_aside\":${std.json.encode(failed_base)}}")
+}
+
+priv fn db_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 || args[1] == "help" {
+        let _ = write_json_line("usage: autoskill-blood db migrate [--data-dir <dir>] [--checkpoint <id>] | verify [--data-dir <dir>] | rollback --backup <path> [--data-dir <dir>]")
+        return if args.len() < 2 { 2 } else { 0 }
+    }
+    let target_dir = default_dir.clone()
+    let checkpoint = "cp_cli_${std.sys.Clock.wall().ns}"
+    let backup_path = ""
+    let i: u64 = 2
+    while i < args.len() {
+        if args[i] == "--data-dir" && i + 1 < args.len() {
+            target_dir = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--checkpoint" && i + 1 < args.len() {
+            checkpoint = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--backup" && i + 1 < args.len() {
+            backup_path = args[i + 1].clone()
+            i += 2
+        } else {
+            let _ = write_json_line("{\"ok\":false,\"error\":\"invalid_db_args\"}")
+            return 2
+        }
+    }
+    let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+    if args[1] == "migrate" {
+        let (ok, body) = store_migrate_shadow(target_dir, checkpoint, now_iso)
+        let _ = write_json_line(body)
+        return if ok { 0 } else { 3 }
+    }
+    if args[1] == "verify" {
+        let (ok, body) = store_verify_db_cli(target_dir)
+        let _ = write_json_line(body)
+        return if ok { 0 } else { 3 }
+    }
+    if args[1] == "rollback" {
+        if backup_path == "" {
+            let _ = write_json_line("{\"ok\":false,\"error\":\"missing_backup_path\"}")
+            return 2
+        }
+        let (ok, body) = store_rollback_from_backup(target_dir, backup_path, "${std.sys.Clock.wall().ns}")
+        let _ = write_json_line(body)
+        return if ok { 0 } else { 3 }
+    }
+    let _ = write_json_line("{\"ok\":false,\"error\":\"invalid_db_command\"}")
+    2
+}
+
+// ============================================================================
+// Pure domain helpers (preserved intact)
+// ============================================================================
 
 priv fn is_valid_api_method(m: str) -> bool {
     let up = std.text.ascii_upper_str(m.trim())

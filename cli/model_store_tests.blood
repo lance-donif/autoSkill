@@ -21,9 +21,11 @@ priv fn model_store_append(mut st: PersistedState, pid: str, id: str) {
         }
     })
     st.folders.push(FolderItem { id: id.clone(), project_id: pid.clone(), name: "folder" })
+    st.knowledge.push(KnowledgeItem { id: id.clone(), project_id: pid.clone(), category: "general", title: "kb", content: "body" })
+    st.secrets.push(SecretMetaItem { name: id.clone(), project_id: pid.clone(), has_value: true })
 }
 
-test "model: project deletion is a stable filter and commutes across seven collections" {
+test "model: project deletion is a stable filter and commutes across nine collections" {
     // All 3^4 ownership sequences with overlapping project names, including
     // adjacent removals, interleaved siblings and no rows for a project.
     let ids = ["p", "p1", "p10"]

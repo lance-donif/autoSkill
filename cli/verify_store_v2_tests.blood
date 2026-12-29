@@ -1,17 +1,11 @@
 namespace autoskill_bin
 
 // ============================================================================
-// verify_store_v2_tests.blood — Unit tests for store_v2.blood
+// verify_store_v2_tests.blood — Unit & invariant tests for unified Schema v2
+// (cli/store.blood + cli/store_v2.blood)
 //
-// Covers:
-//   1. DDL completeness for all 8 sharded v2 tables and key columns.
-//   2. StoreV2Checkpoint JSON encode/decode round-trip and invalid payload guard.
-//   3. store_v2_export_report_view_json output:
-//      - top-level project, cases, runs, summary fields
-//      - blocked counted independently (never folded into unrun)
-//      - old recording version passed run excluded from current coverage
-//      - explicit test_type passthrough (and "unspecified" default when omitted)
-//      - missing project error payload
+// Absorbs all 8 t02_probe checks plus downgrade refusal, FK ON DELETE RESTRICT,
+// ON CONFLICT child survival, composite PK isolation, and fast-path rollback.
 // ============================================================================
 
 priv fn store_v2_test_ddl_has(ddl: Vec<str>, needle: str) -> bool {
@@ -21,45 +15,65 @@ priv fn store_v2_test_ddl_has(ddl: Vec<str>, needle: str) -> bool {
     false
 }
 
-test "store_v2: schema ddl covers all 8 tables and required columns" {
+test "store_v2: unified schema ddl covers 17 tables and 9 indexes" {
     assert STORE_V2_SCHEMA_VERSION == 2
+    assert STORE_SCHEMA_VERSION == 2
+    let tbls = store_v2_table_ddl()
+    let idxs = store_v2_index_ddl()
     let ddl = store_v2_schema_ddl()
-    assert ddl.len() == 8
+    assert tbls.len() == 17
+    assert idxs.len() == 9
+    assert ddl.len() == 26
 
-    assert store_v2_test_ddl_has(ddl, "CREATE TABLE IF NOT EXISTS autoskill_schema_meta")
-    assert store_v2_test_ddl_has(ddl, "schema_version")
-    assert store_v2_test_ddl_has(ddl, "checkpoint_id")
-    assert store_v2_test_ddl_has(ddl, "updated_at")
+    // Core + v2 tables
+    for needle in [
+        "CREATE TABLE IF NOT EXISTS autoskill_meta",
+        "CREATE TABLE IF NOT EXISTS autoskill_revisions",
+        "CREATE TABLE IF NOT EXISTS autoskill_projects",
+        "CREATE TABLE IF NOT EXISTS autoskill_cases",
+        "CREATE TABLE IF NOT EXISTS autoskill_runs",
+        "CREATE TABLE IF NOT EXISTS autoskill_knowledge",
+        "CREATE TABLE IF NOT EXISTS autoskill_recordings",
+        "CREATE TABLE IF NOT EXISTS autoskill_inventory",
+        "CREATE TABLE IF NOT EXISTS autoskill_folders",
+        "CREATE TABLE IF NOT EXISTS autoskill_tasks",
+        "CREATE TABLE IF NOT EXISTS autoskill_secrets",
+        "CREATE TABLE IF NOT EXISTS autoskill_loads",
+        "CREATE TABLE IF NOT EXISTS autoskill_schema_meta",
+        "CREATE TABLE IF NOT EXISTS autoskill_run_steps",
+        "CREATE TABLE IF NOT EXISTS autoskill_case_versions",
+        "CREATE TABLE IF NOT EXISTS autoskill_assertions",
+        "CREATE TABLE IF NOT EXISTS autoskill_knowledge_usage"
+    ] {
+        assert store_v2_test_ddl_has(ddl, needle)
+    }
 
-    assert store_v2_test_ddl_has(ddl, "CREATE TABLE IF NOT EXISTS autoskill_revisions")
-    assert store_v2_test_ddl_has(ddl, "revision")
+    // Critical constraints & columns
+    assert store_v2_test_ddl_has(ddl, "PRIMARY KEY (project_id, id)")
+    assert store_v2_test_ddl_has(ddl, "PRIMARY KEY (project_id, name)")
+    assert store_v2_test_ddl_has(ddl, "PRIMARY KEY (project_id, page_id)")
+    assert store_v2_test_ddl_has(ddl, "ON DELETE RESTRICT")
+    assert !store_v2_test_ddl_has(ddl, "ON DELETE CASCADE")
+    assert store_v2_test_ddl_has(ddl, "event_id TEXT PRIMARY KEY")
+    assert store_v2_test_ddl_has(ddl, "worker_status")
+    assert store_v2_test_ddl_has(ddl, "lease_until_ms")
+    assert store_v2_test_ddl_has(ddl, "version_scheme")
+    assert store_v2_test_ddl_has(ddl, "parent_step_index")
 
-    assert store_v2_test_ddl_has(ddl, "CREATE TABLE IF NOT EXISTS autoskill_runs")
-    assert store_v2_test_ddl_has(ddl, "completed_steps")
-    assert store_v2_test_ddl_has(ddl, "created_at")
-    assert store_v2_test_ddl_has(ddl, "payload_json")
-
-    assert store_v2_test_ddl_has(ddl, "CREATE TABLE IF NOT EXISTS autoskill_run_steps")
-    assert store_v2_test_ddl_has(ddl, "step_index")
-    assert store_v2_test_ddl_has(ddl, "evidence_path")
-    assert store_v2_test_ddl_has(ddl, "error_code")
-
-    assert store_v2_test_ddl_has(ddl, "CREATE TABLE IF NOT EXISTS autoskill_tasks")
-    assert store_v2_test_ddl_has(ddl, "claim_token")
-    assert store_v2_test_ddl_has(ddl, "lease_until")
-
-    assert store_v2_test_ddl_has(ddl, "CREATE TABLE IF NOT EXISTS autoskill_case_versions")
-    assert store_v2_test_ddl_has(ddl, "definition_hash")
-    assert store_v2_test_ddl_has(ddl, "finalized_at")
-
-    assert store_v2_test_ddl_has(ddl, "CREATE TABLE IF NOT EXISTS autoskill_assertions")
-    assert store_v2_test_ddl_has(ddl, "assertion_index")
-    assert store_v2_test_ddl_has(ddl, "expected")
-
-    assert store_v2_test_ddl_has(ddl, "CREATE TABLE IF NOT EXISTS autoskill_knowledge_usage")
-    assert store_v2_test_ddl_has(ddl, "knowledge_id")
-    assert store_v2_test_ddl_has(ddl, "knowledge_version")
-    assert store_v2_test_ddl_has(ddl, "action_kind")
+    // All 9 indexes
+    for idx in [
+        "idx_cases_project",
+        "idx_runs_project_case_status",
+        "idx_runs_case_version",
+        "idx_run_steps_run_status",
+        "idx_tasks_project_status_lease",
+        "idx_recordings_project_case_status",
+        "idx_case_versions_lookup",
+        "idx_ku_project_task_action",
+        "idx_ku_knowledge_ver"
+    ] {
+        assert store_v2_test_ddl_has(ddl, idx)
+    }
 }
 
 test "store_v2: checkpoint encode/decode round-trip and validation" {
@@ -85,175 +99,8 @@ test "store_v2: checkpoint encode/decode round-trip and validation" {
     assert decoded.case_versions_count == 7
     assert decoded.updated_at == "2026-12-29T05:00:00Z"
 
-    // Missing required fields must fail decode cleanly.
     let bad = "{\"schema_version\":2,\"checkpoint_id\":\"cp_bad\"}"
     assert store_v2_decode_checkpoint(bad) is .None
-}
-
-test "store_v2: report view json counts blocked independently and excludes old recordings" {
-    let state = empty_state()
-    state.projects.push(ProjectItem {
-        id: "p_v2",
-        name: "Demo V2",
-        base_url: "http://localhost:3000"
-    })
-    state.cases.push(CaseItem {
-        id: "c_stale",
-        project_id: "p_v2",
-        title: "Login flow",
-        kind: "ui"
-    })
-    state.cases.push(CaseItem {
-        id: "c_blocked",
-        project_id: "p_v2",
-        title: "SSO login blocked",
-        kind: "ui"
-    })
-    state.cases.push(CaseItem {
-        id: "c_passed",
-        project_id: "p_v2",
-        title: "Dashboard check",
-        kind: "ui"
-    })
-
-    // Old recording finalized earlier, new recording finalized later for c_stale.
-    state.recordings.push(RecordingSession {
-        id: "rec_old",
-        project_id: "p_v2",
-        case_id: "c_stale",
-        title: "Login v1",
-        status: "finalized",
-        steps: [],
-        generated_script: ""
-    })
-    state.recordings.push(RecordingSession {
-        id: "rec_new",
-        project_id: "p_v2",
-        case_id: "c_stale",
-        title: "Login v2",
-        status: "finalized",
-        steps: [],
-        generated_script: ""
-    })
-    state.recordings.push(RecordingSession {
-        id: "rec_dash",
-        project_id: "p_v2",
-        case_id: "c_passed",
-        title: "Dash v1",
-        status: "finalized",
-        steps: [],
-        generated_script: ""
-    })
-
-    // Runs: stale passed run on rec_old, blocked run without recording, valid passed run on rec_dash.
-    state.runs.push(RunItem {
-        id: "run_old",
-        project_id: "p_v2",
-        case_id: "c_stale",
-        status: "passed",
-        reason: "ok",
-        kind: "ui",
-        recording_id: "rec_old"
-    })
-    state.runs.push(RunItem {
-        id: "run_blocked",
-        project_id: "p_v2",
-        case_id: "c_blocked",
-        status: "blocked",
-        reason: "env_missing_sso",
-        kind: "ui",
-        recording_id: ""
-    })
-    state.runs.push(RunItem {
-        id: "run_dash",
-        project_id: "p_v2",
-        case_id: "c_passed",
-        status: "passed",
-        reason: "ok",
-        kind: "ui",
-        recording_id: "rec_dash"
-    })
-
-    let raw = store_v2_export_report_view_json(state, "p_v2")
-    let doc = std.json.Cursor.new(raw)
-    let _ = doc.field("project")?
-    let _ = doc.field("cases")?
-    let _ = doc.field("runs")?
-    let _ = doc.field("summary")?
-
-    let view = std.json.decode<StoreV2ReportView>(raw)?
-    assert view.schema_version == 2
-    assert view.project.id == "p_v2"
-    assert view.summary.total_cases == 3
-    assert view.summary.passed == 1
-    assert view.summary.failed == 0
-    assert view.summary.blocked == 1
-    assert view.summary.unrun == 1
-    assert view.summary.stale_evidence == 1
-    assert view.summary.verified_evidence == 1
-    assert view.summary.historical_passed_runs == 2
-    assert view.summary.historical_blocked_runs == 1
-
-    // Verify per-case verdicts
-    assert view.cases.len() == 3
-    assert view.cases[0].id == "c_stale"
-    assert view.cases[0].current_version_verdict == "unrun"
-    assert view.cases[0].evidence_status == "stale_evidence"
-    assert view.cases[0].stale_run_count == 1
-    assert view.cases[0].historical_passed_count == 1
-    assert view.cases[0].test_type == "unspecified"
-
-    assert view.cases[1].id == "c_blocked"
-    assert view.cases[1].current_version_verdict == "blocked"
-    assert view.cases[1].matched_run_id == "run_blocked"
-
-    assert view.cases[2].id == "c_passed"
-    assert view.cases[2].current_version_verdict == "passed"
-    assert view.cases[2].evidence_status == "verified"
-    assert view.cases[2].matched_recording_id == "rec_dash"
-}
-
-test "store_v2: report view json passes through explicit test_type and handles missing project" {
-    let state = empty_state()
-    state.projects.push(ProjectItem {
-        id: "p_tt",
-        name: "Test Type Project",
-        base_url: "http://localhost:4000"
-    })
-    state.cases.push(CaseItem {
-        id: "c_sec",
-        project_id: "p_tt",
-        title: "Login page",
-        kind: "ui"
-    })
-    state.cases.push(CaseItem {
-        id: "c_plain",
-        project_id: "p_tt",
-        title: "Security wording in title must not infer",
-        kind: "ui"
-    })
-
-    let case_metas: Vec<StoreV2CaseVersionMeta> = [
-        StoreV2CaseVersionMeta {
-            project_id: "p_tt",
-            case_id: "c_sec",
-            case_version: "v2",
-            recording_version: "r2",
-            test_type: "security"
-        }
-    ]
-    let run_metas: Vec<StoreV2RunVersionMeta> = []
-    let raw = store_v2_export_report_view_json_with_meta(state, "p_tt", case_metas, run_metas)
-    let view = std.json.decode<StoreV2ReportView>(raw)?
-    assert view.cases.len() == 2
-    assert view.cases[0].id == "c_sec"
-    assert view.cases[0].test_type == "security"
-    assert view.cases[0].case_version == "v2"
-    assert view.cases[1].id == "c_plain"
-    assert view.cases[1].test_type == "unspecified"
-
-    let missing_raw = store_v2_export_report_view_json(state, "p_nonexistent")
-    assert missing_raw.contains("project_not_found")
 }
 
 test "store_v2: real sqlite migrate, idempotent rerun, roundtrip verify, and rollback check" {
@@ -307,15 +154,15 @@ test "store_v2: real sqlite migrate, idempotent rerun, roundtrip verify, and rol
             content: "Retry after 1s"
         })
 
-        // Save legacy autoskill_kv snapshot first (simulating existing v1 DB).
+        // Save unified normalized v2 snapshot first.
         assert save_state(dir.path(), mut state)
         assert store_v2_rollback_check(db_path)
 
-        // Rejected migration with empty checkpoint_id must fail without damaging autoskill_kv.
+        // Rejected migration with empty checkpoint_id must fail without damaging normalized tables.
         assert !store_v2_migrate_state(db_path, state, "   ")
         assert store_v2_rollback_check(db_path)
 
-        // First migration into v2 sharded tables.
+        // First explicit migration checkpoint into v2 tables.
         assert store_v2_migrate_state(db_path, state, "cp_mig_001")
         assert store_v2_verify_roundtrip(db_path, state)
 
@@ -328,8 +175,302 @@ test "store_v2: real sqlite migrate, idempotent rerun, roundtrip verify, and rol
         wrong.revision += 99
         assert !store_v2_verify_roundtrip(db_path, wrong)
 
-        // Legacy autoskill_kv snapshot must still be intact and readable after v2 migration.
+        // Normalized store tables must remain intact and readable after v2 migration.
         assert store_v2_rollback_check(db_path)
     }
 }
 
+test "t02_probe: store_v2 re-migration preserves historical autoskill_knowledge_usage" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("t02-d-ku")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "autoskill.db")
+
+        let state = empty_state()
+        state.projects.push(ProjectItem { id: "p_ku", name: "KU", base_url: "http://127.0.0.1:9000" })
+        state.knowledge.push(KnowledgeItem { id: "kb_1", project_id: "p_ku", category: "failure", title: "T", content: "C" })
+        assert save_state(dir.path(), mut state)
+        assert store_v2_migrate_state(db_path, state, "cp_ku_001")
+
+        let db = try { store_open_writer(db_path)? } catch { _ => { assert false; return } }
+        let evt_id = store_compute_ku_event_id("p_ku", "2026-12", "task_hist_1", "adopted", "kb_1", "sha256:real", "snip_1", "c_1", "cs1:real", "r_1")
+        let params = [
+            bsqlite.OwnedVal.text(evt_id),
+            bsqlite.OwnedVal.text("task_hist_1"),
+            bsqlite.OwnedVal.text("2026-12"),
+            bsqlite.OwnedVal.text("p_ku"),
+            bsqlite.OwnedVal.text("kb_1"),
+            bsqlite.OwnedVal.text("sha256:real"),
+            bsqlite.OwnedVal.text("snip_1"),
+            bsqlite.OwnedVal.text("c_1"),
+            bsqlite.OwnedVal.text("cs1:real"),
+            bsqlite.OwnedVal.text("r_1"),
+            bsqlite.OwnedVal.text("adopted"),
+            bsqlite.OwnedVal.text("2026-12-29T00:00:00Z")
+        ]
+        let _ = db.exec_params(
+            "INSERT INTO autoskill_knowledge_usage (event_id, task_id, period, project_id, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id, action_kind, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params
+        ) ?? { db.close(); assert false; return }
+        db.close()
+
+        let db2 = try { store_open_reader(db_path)? } catch { _ => { assert false; return } }
+        let before_n = store_v2_query_count(mut db2, "SELECT COUNT(*) FROM autoskill_knowledge_usage") ?? 0
+        let before_hist = store_v2_query_count(mut db2, "SELECT COUNT(*) FROM autoskill_knowledge_usage WHERE task_id = 'task_hist_1' AND action_kind = 'adopted'") ?? 0
+        db2.close()
+        assert before_n == 2
+        assert before_hist == 1
+
+        // Re-migrate (idempotent retry / restart simulation)
+        assert store_v2_migrate_state(db_path, state, "cp_ku_002")
+
+        let db3 = try { store_open_reader(db_path)? } catch { _ => { assert false; return } }
+        let after_n = store_v2_query_count(mut db3, "SELECT COUNT(*) FROM autoskill_knowledge_usage") ?? 0
+        let after_hist = store_v2_query_count(mut db3, "SELECT COUNT(*) FROM autoskill_knowledge_usage WHERE task_id = 'task_hist_1' AND action_kind = 'adopted'") ?? 0
+        db3.close()
+
+        assert after_hist == 1
+        assert after_n == 2
+    }
+}
+
+test "t02_probe: store_v2 definition_hash is canonical digest not raw JSON and preserves real case_version" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("t02-d-hash")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "autoskill.db")
+
+        let state = empty_state()
+        state.projects.push(ProjectItem { id: "p_h", name: "H", base_url: "http://127.0.0.1:9000" })
+        let case_item = CaseItem {
+            id: "c_h", project_id: "p_h", title: "SecretTitleShouldNotBeHash", kind: "api",
+            api: .Some(ApiSpec { method: "GET", url: "http://127.0.0.1:9000/h", expect_status: 200, expect_contains: ["ok"] })
+        }
+        let real_cv = canon_case_version(case_item)
+        state.cases.push(case_item)
+        state.runs.push(RunItem {
+            id: "r_h", project_id: "p_h", case_id: "c_h", status: "passed", reason: "ok",
+            kind: "api", case_version: real_cv.clone(), completed_steps: 1
+        })
+        assert save_state(dir.path(), mut state)
+        assert store_v2_migrate_state(db_path, state, "cp_h_001")
+
+        let db = try { store_open_reader(db_path)? } catch { _ => { assert false; return } }
+        let rs = db.query("SELECT version, definition_hash FROM autoskill_case_versions WHERE case_id = 'c_h' LIMIT 1") ?? { db.close(); assert false; return }
+        let ver_s = (rs.cell(0, 0) ?? { db.close(); assert false; return }).as_str() ?? ""
+        let hash_s = (rs.cell(0, 1) ?? { db.close(); assert false; return }).as_str() ?? ""
+        let rs_r = db.query("SELECT case_version FROM autoskill_runs WHERE id = 'r_h' LIMIT 1") ?? { db.close(); assert false; return }
+        let run_cv_s = (rs_r.cell(0, 0) ?? { db.close(); assert false; return }).as_str() ?? ""
+        db.close()
+
+        assert !hash_s.starts_with("{")
+        assert store_is_hex64(hash_s)
+        assert ver_s == real_cv
+        assert run_cv_s == real_cv
+    }
+}
+
+test "t02_probe: store_v2 preserves real case_version instead of hardcoded v1" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("t02-d-v1")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "autoskill.db")
+
+        let state = empty_state()
+        state.projects.push(ProjectItem { id: "p_v1", name: "V1", base_url: "http://127.0.0.1:9000" })
+        let case_item = CaseItem { id: "c_v1", project_id: "p_v1", title: "V1", kind: "ui" }
+        let real_cv = canon_case_version(case_item)
+        state.cases.push(case_item)
+        state.runs.push(RunItem { id: "r_v1", project_id: "p_v1", case_id: "c_v1", status: "passed", reason: "ok", kind: "ui", case_version: real_cv.clone() })
+        assert save_state(dir.path(), mut state)
+        assert store_v2_migrate_state(db_path, state, "cp_v1_001")
+
+        let db = try { store_open_reader(db_path)? } catch { _ => { assert false; return } }
+        let rs_r = db.query("SELECT case_version FROM autoskill_runs WHERE id = 'r_v1' LIMIT 1") ?? { db.close(); assert false; return }
+        let run_cv_s = (rs_r.cell(0, 0) ?? { db.close(); assert false; return }).as_str() ?? ""
+        db.close()
+        assert run_cv_s == real_cv
+    }
+}
+
+test "t02_probe: store_v2_verify_roundtrip rejects corrupted assertions, hash, and payload_json" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("t02-d-rt")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "autoskill.db")
+
+        let state = empty_state()
+        state.projects.push(ProjectItem { id: "p_rt", name: "RT", base_url: "http://127.0.0.1:9000" })
+        state.cases.push(CaseItem {
+            id: "c_rt", project_id: "p_rt", title: "RT Case", kind: "api",
+            api: .Some(ApiSpec { method: "GET", url: "http://127.0.0.1:9000/rt", expect_status: 200, expect_contains: ["ok"], expect_json_key: "k", expect_json_value: "v" })
+        })
+        state.runs.push(RunItem { id: "r_rt", project_id: "p_rt", case_id: "c_rt", status: "passed", reason: "ok", kind: "api", completed_steps: 1 })
+        assert save_state(dir.path(), mut state)
+        assert store_v2_migrate_state(db_path, state, "cp_rt_001")
+
+        // Corrupt assertions alone -> rejected
+        let d1 = try { store_open_writer(db_path)? } catch { _ => { assert false; return } }
+        let _ = d1.exec("DELETE FROM autoskill_assertions") ?? { d1.close(); assert false; return }
+        d1.close()
+        assert !store_v2_verify_roundtrip(db_path, state)
+
+        // Restore and corrupt definition_hash -> rejected
+        assert store_v2_migrate_state(db_path, state, "cp_rt_002")
+        let d2 = try { store_open_writer(db_path)? } catch { _ => { assert false; return } }
+        let _ = d2.exec("UPDATE autoskill_case_versions SET definition_hash = 'CORRUPT'") ?? { d2.close(); assert false; return }
+        d2.close()
+        assert !store_v2_verify_roundtrip(db_path, state)
+
+        // Restore and corrupt payload_json -> rejected
+        assert store_v2_migrate_state(db_path, state, "cp_rt_003")
+        let d3 = try { store_open_writer(db_path)? } catch { _ => { assert false; return } }
+        let _ = d3.exec("UPDATE autoskill_runs SET payload_json = '{}'") ?? { d3.close(); assert false; return }
+        d3.close()
+        assert !store_v2_verify_roundtrip(db_path, state)
+    }
+}
+
+test "t02_probe: store_v2_rollback_check succeeds on fast-path initialized db" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("t02-d-rb")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "autoskill.db")
+
+        assert store_upsert_project_fast(dir.path(), ProjectItem { id: "p_fp", name: "FP", base_url: "http://127.0.0.1:9000" })
+        assert load_state(dir.path()) is .Some(_)
+        assert store_v2_rollback_check(db_path)
+    }
+}
+
+test "t02_probe: store_v2_migrate_state alone remains readable by load_state" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("t02-d-compat")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "autoskill.db")
+
+        let state = empty_state()
+        state.revision = 3
+        state.projects.push(ProjectItem { id: "p_c", name: "Compat", base_url: "http://127.0.0.1:9000" })
+        assert store_v2_migrate_state(db_path, state, "cp_c_001")
+        let .Some(loaded) = load_state(dir.path()) else { assert false; return }
+        assert loaded.revision == 3
+        assert loaded.projects.len() == 1
+        assert loaded.projects[0].id == "p_c"
+    }
+}
+
+test "t02_probe: store_v2 task status matches store.blood task status" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("t02-d-ts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "autoskill.db")
+
+        let state = empty_state()
+        state.projects.push(ProjectItem { id: "p_t", name: "T", base_url: "http://127.0.0.1:9000" })
+        state.tasks.push(TaskItem { id: "t_1", project_id: "p_t", title: "Job", enabled: true, last_status: "failed", revision: 2 })
+        assert save_state(dir.path(), mut state)
+
+        let db1 = try { store_open_reader(db_path)? } catch { _ => { assert false; return } }
+        let rs1 = db1.query("SELECT status FROM autoskill_tasks WHERE id = 't_1' LIMIT 1") ?? { db1.close(); assert false; return }
+        let st_v1 = (rs1.cell(0, 0) ?? { db1.close(); assert false; return }).as_str() ?? ""
+        db1.close()
+
+        assert store_v2_migrate_state(db_path, state, "cp_t_001")
+
+        let db2 = try { store_open_reader(db_path)? } catch { _ => { assert false; return } }
+        let rs2 = db2.query("SELECT status FROM autoskill_tasks WHERE id = 't_1' LIMIT 1") ?? { db2.close(); assert false; return }
+        let st_v2 = (rs2.cell(0, 0) ?? { db2.close(); assert false; return }).as_str() ?? ""
+        db2.close()
+
+        assert st_v1 == st_v2
+        assert st_v1 == "failed"
+    }
+}
+
+test "t02_probe: autoskill_knowledge_usage has a primary key" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("t02-d-pk")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "autoskill.db")
+        assert store_v2_init_schema(db_path)
+        let db = try { store_open_reader(db_path)? } catch { _ => { assert false; return } }
+        let rs = db.query("PRAGMA table_info(autoskill_knowledge_usage)") ?? { db.close(); assert false; return }
+        let pk_count: u64 = 0
+        let i: u64 = 0
+        while i < rs.len() {
+            if rs.cell(i, 5) is .Some(c) {
+                if (c.as_i64() ?? 0) > 0 { pk_count += 1 }
+            }
+            i += 1
+        }
+        db.close()
+        assert pk_count > 0
+    }
+}
+
+test "store_v2: composite PK isolation, ON DELETE RESTRICT, ON CONFLICT survival, and downgrade refusal" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("t02-inv")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "autoskill.db")
+
+        // 1. Composite PK isolation for cases, secrets, and inventory across projects/pages.
+        let st = empty_state()
+        st.projects.push(ProjectItem { id: "p1", name: "P1", base_url: "http://127.0.0.1:9001" })
+        st.projects.push(ProjectItem { id: "p2", name: "P2", base_url: "http://127.0.0.1:9002" })
+        st.cases.push(CaseItem { id: "shared", project_id: "p1", title: "C-P1", kind: "ui" })
+        st.cases.push(CaseItem { id: "shared", project_id: "p2", title: "C-P2", kind: "ui" })
+        st.secrets.push(SecretMetaItem { name: "TOKEN", project_id: "p1", has_value: true })
+        st.secrets.push(SecretMetaItem { name: "TOKEN", project_id: "p2", has_value: true })
+        st.inventory.push(InventoryEntry { project_id: "p1", snapshot: InventorySnapshot { page: InventoryPage { page_id: "home", url: "http://127.0.0.1/home", title: "Home" }, controls: [] } })
+        st.inventory.push(InventoryEntry { project_id: "p1", snapshot: InventorySnapshot { page: InventoryPage { page_id: "login", url: "http://127.0.0.1/login", title: "Login" }, controls: [] } })
+        st.runs.push(RunItem { id: "r_fk", project_id: "p1", case_id: "shared", status: "running", reason: "", kind: "ui", completed_steps: 0 })
+        assert save_state(dir.path(), mut st)
+
+        let .Some(loaded) = load_state(dir.path()) else { assert false; return }
+        assert loaded.cases.len() == 2
+        assert loaded.secrets.len() == 2
+        assert loaded.inventory.len() == 2
+
+        // 2. Insert child run_step, verify ON CONFLICT update keeps it, and ON DELETE RESTRICT blocks raw parent DELETE.
+        let db = try { store_open_writer(db_path)? } catch { _ => { assert false; return } }
+        let _ = db.exec("INSERT INTO autoskill_run_steps (run_id, step_index, parent_step_index, role, action, status, evidence_path, error_code, recorded_at) VALUES ('r_fk', 0, -1, 'user', 'open', 'passed', '', '', '2026-12-29T00:00:00Z')") ?? { db.close(); assert false; return }
+        let raw_del_err = store_exec_err(mut db, "DELETE FROM autoskill_runs WHERE id = 'r_fk'")
+        let raw_del_blocked = raw_del_err is .Conflict
+        db.close()
+        assert raw_del_blocked
+
+        // Update parent run via save_state -> child run_step MUST survive (ON CONFLICT DO UPDATE, not REPLACE).
+        loaded.runs[0].status = "passed"
+        loaded.runs[0].completed_steps = 1
+        assert save_state(dir.path(), mut loaded)
+        let db2 = try { store_open_reader(db_path)? } catch { _ => { assert false; return } }
+        let step_n = store_v2_query_count(mut db2, "SELECT COUNT(*) FROM autoskill_run_steps WHERE run_id = 'r_fk'") ?? 0
+        db2.close()
+        assert step_n == 1
+
+        // 3. Downgrade refusal for future schema_version=3 and user_version=3.
+        let dir_f1 = std.test.TempDir.with_prefix("t02-fut1")?
+        defer std.test.TempDir.close_quiet(move dir_f1)
+        let f1_path = std.path.join(dir_f1.path(), "autoskill.db")
+        assert save_state(dir_f1.path(), mut empty_state())
+        let f1_db = try { store_open_writer(f1_path)? } catch { _ => { assert false; return } }
+        let _ = f1_db.exec("INSERT INTO autoskill_schema_meta (schema_version, checkpoint_id, state) VALUES (3, 'future', 'ready')") ?? { f1_db.close(); assert false; return }
+        f1_db.close()
+        let (l_f1_ok, _, l_f1_err, _) = store_load_state_ex(dir_f1.path(), "auto")
+        assert !l_f1_ok && l_f1_err is .FutureVersion
+        assert !store_v2_migrate_state(f1_path, empty_state(), "cp_bad")
+
+        let dir_f2 = std.test.TempDir.with_prefix("t02-fut2")?
+        defer std.test.TempDir.close_quiet(move dir_f2)
+        let f2_path = std.path.join(dir_f2.path(), "autoskill.db")
+        assert save_state(dir_f2.path(), mut empty_state())
+        let f2_db = try { store_open_writer(f2_path)? } catch { _ => { assert false; return } }
+        let _ = f2_db.exec("PRAGMA user_version = 3") ?? { f2_db.close(); assert false; return }
+        f2_db.close()
+        let (l_f2_ok, _, l_f2_err, _) = store_load_state_ex(dir_f2.path(), "auto")
+        assert !l_f2_ok && l_f2_err is .FutureVersion
+        assert !store_v2_migrate_state(f2_path, empty_state(), "cp_bad2")
+    }
+}

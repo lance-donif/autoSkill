@@ -1166,27 +1166,60 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
         if !is_valid_var_name(s.name) { return rr_err(400, "Bad Request", "invalid_secret_name", state) }
         let next = state.clone()
         let meta = SecretMetaItem { name: s.name.clone(), kind: s.kind.clone(), description: scrub_text(s.description, 200), project_id: s.project_id.clone(), updated_at: s.updated_at.clone(), has_value: s.value != "" }
-        if next.secrets.find_index({ x => x.name == s.name }) is .Some(idx) { next.secrets[idx] = meta.clone() } else { next.secrets.push(meta.clone()) }
+        if next.secrets.find_index({ x => x.project_id == s.project_id && x.name == s.name }) is .Some(idx) { next.secrets[idx] = meta.clone() } else { next.secrets.push(meta.clone()) }
         return rr(200, "OK", std.json.encode(meta), next, true)
     }
     if p.starts_with("/api/secrets/") && p.len() > 13 {
         let sname = p[13..p.len()]
+        let spid = query_param(req.query, "project_id")
         if m == "DELETE" {
             let next = state.clone()
-            let .Some(idx) = next.secrets.find_index({ x => x.name == sname }) else { return rr_err(404, "Not Found", "secret_not_found", state) }
-            let _ = next.secrets.remove(idx) ?? return rr_err(500, "Internal Server Error", "delete_failed", state)
+            let match_idxs: Vec<u64> = []
+            let si: u64 = 0
+            while si < next.secrets.len() {
+                if next.secrets[si].name == sname && (spid == "" || next.secrets[si].project_id == spid) {
+                    match_idxs.push(si)
+                }
+                si += 1
+            }
+            if match_idxs.len() > 1 { return rr_err(409, "Conflict", "ambiguous_secret_name", state) }
+            if match_idxs.len() == 0 { return rr_err(404, "Not Found", "secret_not_found", state) }
+            let _ = next.secrets.remove(match_idxs[0]) ?? return rr_err(500, "Internal Server Error", "delete_failed", state)
             return rr(200, "OK", "{\"ok\":true,\"deleted\":${std.json.encode(sname)}}", next, true)
         }
         if m == "GET" {
-            for x in state.secrets { if x.name == sname { return rr(200, "OK", std.json.encode(x), state, false) } }
-            return rr_err(404, "Not Found", "secret_not_found", state)
+            let found_idxs: Vec<u64> = []
+            let si: u64 = 0
+            while si < state.secrets.len() {
+                if state.secrets[si].name == sname && (spid == "" || state.secrets[si].project_id == spid) {
+                    found_idxs.push(si)
+                }
+                si += 1
+            }
+            if found_idxs.len() > 1 { return rr_err(409, "Conflict", "ambiguous_secret_name", state) }
+            if found_idxs.len() == 0 { return rr_err(404, "Not Found", "secret_not_found", state) }
+            return rr(200, "OK", std.json.encode(state.secrets[found_idxs[0]]), state, false)
         }
         if m == "PUT" {
             if !is_valid_var_name(sname) { return rr_err(400, "Bad Request", "invalid_secret_name", state) }
             let s = std.json.decode<SecretUpsertBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+            let eff_pid = if s.project_id != "" { s.project_id.clone() } else { spid.clone() }
             let next = state.clone()
-            let meta = SecretMetaItem { name: sname.clone(), kind: s.kind.clone(), description: scrub_text(s.description, 200), project_id: s.project_id.clone(), updated_at: s.updated_at.clone(), has_value: s.value != "" }
-            if next.secrets.find_index({ x => x.name == sname }) is .Some(idx) { next.secrets[idx] = meta.clone() } else { next.secrets.push(meta.clone()) }
+            let meta = SecretMetaItem { name: sname.clone(), kind: s.kind.clone(), description: scrub_text(s.description, 200), project_id: eff_pid.clone(), updated_at: s.updated_at.clone(), has_value: s.value != "" }
+            if eff_pid == "" {
+                let match_idxs: Vec<u64> = []
+                let si: u64 = 0
+                while si < next.secrets.len() {
+                    if next.secrets[si].name == sname { match_idxs.push(si) }
+                    si += 1
+                }
+                if match_idxs.len() > 1 { return rr_err(409, "Conflict", "ambiguous_secret_name", state) }
+                if match_idxs.len() == 1 { next.secrets[match_idxs[0]] = meta.clone() }
+                else { next.secrets.push(meta.clone()) }
+            } else {
+                if next.secrets.find_index({ x => x.project_id == eff_pid && x.name == sname }) is .Some(idx) { next.secrets[idx] = meta.clone() }
+                else { next.secrets.push(meta.clone()) }
+            }
             return rr(200, "OK", std.json.encode(meta), next, true)
         }
     }
@@ -1775,6 +1808,12 @@ priv fn workbook_response(data_dir: str, pid: str) -> str needs { std.sys.Proces
     http_json_response(500, "Error", "{\"error\":\"report_export_failed\"}")
 }
 
+priv fn store_err_http_response(err: StoreError, msg: str) -> str {
+    let (status, reason) = store_err_http_status(err)
+    let code = if msg.trim() != "" { msg.clone() } else { store_err_code(err) }
+    http_json_response(status, reason, "{\"error\":${std.json.encode(code)}}")
+}
+
 priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client } {
     let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port: port }
     let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 }) catch {
@@ -1784,8 +1823,9 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
     let token = std.sys.Env.var("AUTOSKILL_HOST_TOKEN") ?? ""
     let ui_dir = std.sys.Env.var("AUTOSKILL_UI_DIR") ?? "frontend"
     let version_mode = normalize_version_mode(std.sys.Env.var("AUTOSKILL_VERSION_READ_MODE") ?? "")
+    let store_mode = normalize_store_mode(std.sys.Env.var("AUTOSKILL_STORE_MODE") ?? "")
     let bound_port = std.sys.Net.local_port(listener) ?? port
-    let _ = write_json_line("{\"event\":\"listening\",\"port\":$bound_port,\"store\":\"bsqlite\",\"ui_dir\":${std.json.encode(ui_dir)},\"version_mode\":${std.json.encode(version_mode)}}")
+    let _ = write_json_line("{\"event\":\"listening\",\"port\":$bound_port,\"store\":\"bsqlite\",\"ui_dir\":${std.json.encode(ui_dir)},\"version_mode\":${std.json.encode(version_mode)},\"store_mode\":${std.json.encode(store_mode)}}")
     let served: u64 = 0
     let tick: u64 = 0
     let pending = false
@@ -1865,12 +1905,17 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                 })
                                 resp_out = http_json_response(if rc == 0 || rc == 1 { 200 } else { 400 }, "OK", rb)
                             } else if b.id != "" {
-                                if load_state(data_dir) is .Some(fresh) {
+                                let (l_ok, fresh, l_err, l_msg) = store_load_state_ex(data_dir, store_mode)
+                                if l_ok {
                                     let (ok, err) = start_run_record(mut fresh, RunItem { id: b.id, project_id: b.project_id, case_id: b.case_id, status: "running", reason: "", kind: b.kind })
                                     if !ok { resp_out = http_json_response(400, "Bad Request", "{\"error\":${std.json.encode(err)}}") }
-                                    else if !save_state(data_dir, mut fresh) { resp_out = http_json_response(500, "Internal Server Error", "{\"error\":\"db_write_failed\"}") }
-                                    else { resp_out = http_json_response(200, "OK", "{\"ok\":true,\"status\":\"running\"}") }
-                                } else { resp_out = http_json_response(500, "Internal Server Error", "{\"error\":\"db_read_failed\"}") }
+                                    else {
+                                        let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+                                        let (s_ok, s_err, s_msg) = store_save_state_ex(data_dir, mut fresh, store_mode, now_iso)
+                                        if !s_ok { resp_out = store_err_http_response(s_err, s_msg) }
+                                        else { resp_out = http_json_response(200, "OK", "{\"ok\":true,\"status\":\"running\"}") }
+                                    }
+                                } else { resp_out = store_err_http_response(l_err, l_msg) }
                             } else {
                                 resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_run_payload\"}")
                             }
@@ -1936,14 +1981,15 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
                         } else {
                             let tid = req.path[11..req.path.len() - 4].clone()
-                            if load_state(data_dir) is .Some(fresh) {
+                            let (l_ok, fresh, l_err, l_msg) = store_load_state_ex(data_dir, store_mode)
+                            if l_ok {
                                 if fresh.tasks.find_index({ t => t.id == tid }) is .Some(tidx) {
                                     let (code, result) = run_task(data_dir, fresh, fresh.tasks[tidx])
                                     resp_out = http_json_response(code, if code == 200 { "OK" } else { "Error" }, result)
                                 } else {
                                     resp_out = http_json_response(404, "Not Found", "{\"error\":\"task_not_found\"}")
                                 }
-                            } else { resp_out = http_json_response(500, "Internal Server Error", "{\"error\":\"db_read_failed\"}") }
+                            } else { resp_out = store_err_http_response(l_err, l_msg) }
                         }
                     } else if req.method == "POST" && req.path == "/api/projects" {
                         if !validate_request_boundary(req.host, req.origin) {
@@ -1953,8 +1999,10 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                         } else {
                             let parsed_proj: Option<ProjectItem> = try { .Some(std.json.decode<ProjectItem>(req.body)?) } catch { std.json.Bad { .. } => { .None } }
                             if parsed_proj is .Some(item) {
-                                if !store_upsert_project_fast(data_dir, item) {
-                                    resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_project\"}")
+                                let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+                                let (p_ok, p_err, p_msg) = store_upsert_project_fast_ex(data_dir, item, store_mode, now_iso)
+                                if !p_ok {
+                                    resp_out = store_err_http_response(p_err, p_msg)
                                 } else {
                                     resp_out = http_json_response(200, "OK", "{\"ok\":true,\"id\":${std.json.encode(item.id)}}")
                                 }
@@ -1962,30 +2010,52 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                 resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
                             }
                         }
+                    } else if req.method == "GET" && req.path == "/api/data/status" {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else if token != "" && !verify_host_bearer(token, req.auth) {
+                            resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
+                        } else {
+                            let (l_ok, fresh, l_err, l_msg) = store_load_state_ex(data_dir, store_mode)
+                            if l_ok {
+                                let st_info = store_inspect_status(data_dir)
+                                let data_id = std.path.normalize(data_dir)
+                                let suggested = "$data_dir-imported"
+                                resp_out = http_json_response(200, "OK", "{\"ok\":true,\"root\":${std.json.encode(data_dir)},\"suggested_import_target\":${std.json.encode(suggested)},\"data_id\":${std.json.encode(data_id)},\"store\":\"bsqlite\",\"schema_version\":${st_info.schema_version},\"schema_format\":${std.json.encode(st_info.format)},\"checkpoint_id\":${std.json.encode(st_info.checkpoint_id)},\"journal_mode\":${std.json.encode(st_info.journal_mode)},\"user_version\":${st_info.user_version},\"revision\":${fresh.revision},\"projects\":${fresh.projects.len()},\"cases\":${fresh.cases.len()},\"runs\":${fresh.runs.len()}}")
+                            } else {
+                                resp_out = store_err_http_response(l_err, l_msg)
+                            }
+                        }
                     } else if req.method == "GET" && req.path == "/api/state-revision" {
                         if !validate_request_boundary(req.host, req.origin) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
-                        } else if load_state_revision(data_dir) is .Some(rev) {
-                            resp_out = http_json_response(200, "OK", "{\"revision\":$rev}")
                         } else {
-                            resp_out = http_json_response(500, "Internal Server Error", "{\"error\":\"db_read_failed\"}")
+                            let (r_ok, rev, r_err, r_msg) = store_load_state_revision_ex(data_dir, store_mode)
+                            if r_ok {
+                                resp_out = http_json_response(200, "OK", "{\"revision\":$rev}")
+                            } else {
+                                resp_out = store_err_http_response(r_err, r_msg)
+                            }
                         }
                     } else {
-                        if load_state(data_dir) is .Some(fresh) {
+                        let (l_ok, fresh, l_err, l_msg) = store_load_state_ex(data_dir, store_mode)
+                        if l_ok {
                             let res = route_request_with_mode(req, fresh, token, data_dir, version_mode)
                             if res.dirty {
                                 let next_st = res.state.clone()
-                                if !save_state(data_dir, mut next_st) {
-                                    resp_out = http_json_response(500, "Internal Server Error", "{\"error\":\"persistence_write_failed\"}")
+                                let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+                                let (s_ok, s_err, s_msg) = store_save_state_ex(data_dir, mut next_st, store_mode, now_iso)
+                                if !s_ok {
+                                    resp_out = store_err_http_response(s_err, s_msg)
                                 } else {
                                     resp_out = res.response
                                 }
                             } else {
                                 resp_out = res.response
                             }
-                        } else { resp_out = http_json_response(500, "Internal Server Error", "{\"error\":\"db_read_failed\"}") }
+                        } else { resp_out = store_err_http_response(l_err, l_msg) }
                     }
                     // Single-threaded loopback server: always close after one request so concurrent browser sockets never deadlock.
                     keep_alive = false

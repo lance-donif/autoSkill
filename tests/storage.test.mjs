@@ -47,7 +47,10 @@ test('invalid stored state cannot be overwritten by settings', async t=>{
     db.prepare("INSERT OR REPLACE INTO autoskill_meta (key, value) VALUES ('settings', ?)").run(bad);
     await api('settings',{theme:'dark'},500,'PUT');
     assert.equal(read(),bad);
-    if (hasV2()) assert.equal(readMeta()?.schema_version, 2);
+    assert.equal(hasV2(), true, 'new store must initialize unified schema v2');
+    assert.equal(readMeta()?.schema_version, 2);
+    const uv = db.prepare('PRAGMA user_version').get();
+    assert.equal(Number(uv?.user_version), 2);
   } finally {db.close()}
 });
 

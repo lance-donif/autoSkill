@@ -1,11 +1,12 @@
 namespace autoskill_bin
 
 // ============================================================================
-// store_v2.blood — Sharded SQLite storage schema (v2), checkpoints, and
-// report view JSON projection consuming cli/verdict.blood.
+// store_v2.blood — Schema v2 checkpoint codec, migration wrapper, strict
+// round-trip conservation verification, and rollback health check.
 //
-// All structs use the StoreV2 prefix and all functions use the store_v2_ prefix.
-// Does NOT modify cli/store.blood or autoskill_kv.
+// Shares the single authoritative 17-table DDL, connection factory, and
+// canonical digest helpers in cli/store.blood (zero independent open_rw,
+// zero DELETE FROM autoskill_knowledge_usage, zero hardcoded "v1" literals).
 // ============================================================================
 
 priv const STORE_V2_SCHEMA_VERSION: u64 = 2
@@ -21,103 +22,27 @@ priv struct StoreV2Checkpoint {
     updated_at: str = ""
 }
 
-@derive(std.Json)
-priv struct StoreV2CaseVersionMeta {
-    project_id: str
-    case_id: str
-    case_version: str = ""
-    recording_version: str = ""
-    api_version: str = ""
-    test_type: str = ""
-}
-
-@derive(std.Json)
-priv struct StoreV2RunVersionMeta {
-    run_id: str
-    case_version: str = ""
-    recording_version: str = ""
-    api_version: str = ""
-}
-
-@derive(std.Json)
-priv struct StoreV2ReportViewCase {
-    id: str
-    project_id: str
-    title: str
-    kind: str = "ui"
-    test_type: str = "unspecified"
-    folder_id: str = ""
-    api: Option<ApiSpec> = .None
-    case_version: str = ""
-    recording_version: str = ""
-    api_version: str = ""
-    current_version_verdict: str = "unrun"
-    evidence_status: str = "missing_recording"
-    matched_run_id: str = ""
-    matched_recording_id: str = ""
-    historical_passed_count: u64 = 0
-    historical_failed_count: u64 = 0
-    historical_blocked_count: u64 = 0
-    stale_run_count: u64 = 0
-    unattributed_run_count: u64 = 0
-    reason: str = ""
-}
-
-@derive(std.Json)
-priv struct StoreV2ReportViewSummary {
-    project_id: str
-    schema_version: u64 = 2
-    total_cases: u64 = 0
-    passed: u64 = 0
-    failed: u64 = 0
-    blocked: u64 = 0
-    unrun: u64 = 0
-    unverified: u64 = 0
-    verified_evidence: u64 = 0
-    stale_evidence: u64 = 0
-    missing_recording: u64 = 0
-    unattributed: u64 = 0
-    historical_passed_runs: u64 = 0
-    historical_failed_runs: u64 = 0
-    historical_blocked_runs: u64 = 0
-}
-
-@derive(std.Json)
-priv struct StoreV2ReportView {
-    schema_version: u64 = 2
-    project: ProjectItem
-    cases: Vec<StoreV2ReportViewCase> = []
-    runs: Vec<RunItem> = []
-    recordings: Vec<RecordingSession> = []
-    inventory: Vec<InventoryEntry> = []
-    knowledge: Vec<KnowledgeItem> = []
-    summary: StoreV2ReportViewSummary
-}
-
-// Ordered DDL statements for the sharded v2 SQLite schema.
+// Single authoritative DDL list (17 tables + 9 indexes) shared with cli/store.blood.
 priv fn store_v2_schema_ddl() -> Vec<str> {
-    [
-        "CREATE TABLE IF NOT EXISTS autoskill_schema_meta (schema_version INTEGER PRIMARY KEY, checkpoint_id TEXT NOT NULL, updated_at TEXT NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS autoskill_revisions (revision INTEGER PRIMARY KEY, updated_at TEXT NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS autoskill_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, case_id TEXT NOT NULL, case_version TEXT NOT NULL DEFAULT '', recording_id TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, completed_steps INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS autoskill_run_steps (run_id TEXT NOT NULL, step_index INTEGER NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL, evidence_path TEXT NOT NULL DEFAULT '', error_code TEXT NOT NULL DEFAULT '', PRIMARY KEY (run_id, step_index))",
-        "CREATE TABLE IF NOT EXISTS autoskill_tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, claim_token TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS autoskill_case_versions (project_id TEXT NOT NULL, case_id TEXT NOT NULL, version TEXT NOT NULL, definition_hash TEXT NOT NULL, finalized_at TEXT NOT NULL DEFAULT '', PRIMARY KEY (project_id, case_id, version))",
-        "CREATE TABLE IF NOT EXISTS autoskill_assertions (project_id TEXT NOT NULL, case_id TEXT NOT NULL, case_version TEXT NOT NULL, assertion_index INTEGER NOT NULL, kind TEXT NOT NULL, expected TEXT NOT NULL, PRIMARY KEY (project_id, case_id, case_version, assertion_index))",
-        "CREATE TABLE IF NOT EXISTS autoskill_knowledge_usage (task_id TEXT NOT NULL, project_id TEXT NOT NULL, knowledge_id TEXT NOT NULL, knowledge_version TEXT NOT NULL DEFAULT '', case_id TEXT NOT NULL DEFAULT '', case_version TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', action_kind TEXT NOT NULL DEFAULT '')"
-    ]
+    store_v2_ddl()
 }
 
-// Initialize all v2 sharded tables in the target SQLite database file.
+// Initialize all v2 tables and indexes via the unified WAL/busy_timeout/FK writer.
 priv fn store_v2_init_schema(db_path: str) -> bool needs { std.sys.Fs } {
-    let db = bsqlite.Database.open_rw(db_path) ?? return false
-    defer db.close()
-    let _ = db.exec("BEGIN IMMEDIATE") ?? return false
-    let ddl = store_v2_schema_ddl()
-    for stmt in ddl {
-        let _ = db.exec(stmt) ?? return false
+    let db = store_open_writer(db_path) ?? return false
+    if !(store_exec_err(mut db, "BEGIN IMMEDIATE") is .None) {
+        db.close()
+        return false
     }
-    let _ = db.exec("COMMIT") ?? return false
+    if !store_init_v2_schema(mut db) {
+        store_rollback_and_close(move db)
+        return false
+    }
+    if !(store_exec_err(mut db, "COMMIT") is .None) {
+        store_rollback_and_close(move db)
+        return false
+    }
+    db.close()
     true
 }
 
@@ -134,441 +59,258 @@ priv fn store_v2_decode_checkpoint(raw: str) -> Option<StoreV2Checkpoint> {
     .Some(decoded)
 }
 
-priv fn store_v2_find_case_meta(
-    metas: Vec<StoreV2CaseVersionMeta>,
-    project_id: str,
-    case_id: str
-) -> Option<StoreV2CaseVersionMeta> {
-    for m in metas {
-        if m.project_id == project_id && m.case_id == case_id {
-            return .Some(m.clone())
-        }
-    }
-    .None
-}
-
-priv fn store_v2_find_run_meta(
-    metas: Vec<StoreV2RunVersionMeta>,
-    run_id: str
-) -> Option<StoreV2RunVersionMeta> {
-    for m in metas {
-        if m.run_id == run_id {
-            return .Some(m.clone())
-        }
-    }
-    .None
-}
-
-priv fn store_v2_latest_finalized_recording_id(
-    recordings: Vec<RecordingSession>,
-    project_id: str,
-    case_id: str
-) -> str {
-    let i = recordings.len()
-    while i > 0 {
-        i -= 1
-        let rec = recordings[i]
-        if rec.project_id == project_id && rec.case_id == case_id && rec.status == "finalized" {
-            return rec.id.clone()
-        }
-    }
-    ""
-}
-
-priv fn store_v2_resolve_test_type(explicit: str) -> str {
-    let trimmed = explicit.trim()
-    if trimmed != "" { trimmed.clone() } else { "unspecified" }
-}
-
-priv fn store_v2_find_verdict_result(
-    results: Vec<VerdictResult>,
-    project_id: str,
-    case_id: str
-) -> Option<VerdictResult> {
-    for r in results {
-        if r.project_id == project_id && r.case_id == case_id {
-            return .Some(r.clone())
-        }
-    }
-    .None
-}
-
-priv fn store_v2_export_report_view_json_with_meta(
-    state: PersistedState,
-    project_id: str,
-    case_metas: Vec<StoreV2CaseVersionMeta>,
-    run_metas: Vec<StoreV2RunVersionMeta>
-) -> str {
-    let .Some(p_idx) = find_project_index(state.projects, project_id) else {
-        return "{\"ok\":false,\"error\":\"project_not_found\",\"project_id\":${std.json.encode(project_id)}}"
-    }
-    let project = state.projects[p_idx].clone()
-
-    let proj_cases: Vec<CaseItem> = []
-    for c in state.cases {
-        if c.project_id == project_id { proj_cases.push(c.clone()) }
-    }
-    let proj_runs: Vec<RunItem> = []
-    for r in state.runs {
-        if r.project_id == project_id { proj_runs.push(r.clone()) }
-    }
-    let proj_recs: Vec<RecordingSession> = []
-    for rec in state.recordings {
-        if rec.project_id == project_id { proj_recs.push(rec.clone()) }
-    }
-    let proj_inv: Vec<InventoryEntry> = []
-    for inv in state.inventory {
-        if inv.project_id == "" || inv.project_id == project_id { proj_inv.push(inv.clone()) }
-    }
-    let proj_kb: Vec<KnowledgeItem> = []
-    for kb in state.knowledge {
-        if kb.project_id == "" || kb.project_id == project_id { proj_kb.push(kb.clone()) }
-    }
-
-    let verdict_recs: Vec<VerdictRecordingMeta> = []
-    for rec in proj_recs {
-        verdict_recs.push(VerdictRecordingMeta {
-            recording_id: rec.id.clone(),
-            project_id: rec.project_id.clone(),
-            case_id: rec.case_id.clone(),
-            recording_version: rec.id.clone(),
-            status: rec.status.clone()
-        })
-    }
-
-    let verdict_cases: Vec<VerdictCaseSnapshot> = []
-    for c in proj_cases {
-        let latest_rec_id = store_v2_latest_finalized_recording_id(proj_recs, project_id, c.id)
-        let case_ver = "v1"
-        let rec_ver = latest_rec_id.clone()
-        let api_ver = ""
-        if store_v2_find_case_meta(case_metas, project_id, c.id) is .Some(cm) {
-            if cm.case_version.trim() != "" { case_ver = cm.case_version.trim().clone() }
-            if cm.recording_version.trim() != "" { rec_ver = cm.recording_version.trim().clone() }
-            api_ver = cm.api_version.trim().clone()
-        }
-        verdict_cases.push(verdict_case_from_store(c, case_ver, rec_ver, api_ver))
-    }
-
-    let verdict_runs: Vec<VerdictRunEvidence> = []
-    for r in proj_runs {
-        let run_case_ver = "v1"
-        let run_rec_ver = r.recording_id.trim().clone()
-        let run_api_ver = ""
-        if store_v2_find_run_meta(run_metas, r.id) is .Some(rm) {
-            if rm.case_version.trim() != "" { run_case_ver = rm.case_version.trim().clone() }
-            if rm.recording_version.trim() != "" { run_rec_ver = rm.recording_version.trim().clone() }
-            run_api_ver = rm.api_version.trim().clone()
-        }
-        verdict_runs.push(verdict_run_from_store(r, run_case_ver, run_rec_ver, run_api_ver))
-    }
-
-    let v_summary = verdict_summarize_cases(project_id, verdict_cases, verdict_runs, verdict_recs)
-
-    let view_cases: Vec<StoreV2ReportViewCase> = []
-    for c in proj_cases {
-        let explicit_tt = ""
-        if store_v2_find_case_meta(case_metas, project_id, c.id) is .Some(cm) {
-            explicit_tt = cm.test_type.clone()
-        }
-        let vr = store_v2_find_verdict_result(v_summary.results, project_id, c.id) ?? VerdictResult {
-            case_id: c.id.clone(),
-            project_id: c.project_id.clone(),
-            kind: c.kind.clone()
-        }
-        view_cases.push(StoreV2ReportViewCase {
-            id: c.id.clone(),
-            project_id: c.project_id.clone(),
-            title: c.title.clone(),
-            kind: c.kind.clone(),
-            test_type: store_v2_resolve_test_type(explicit_tt),
-            folder_id: c.folder_id.clone(),
-            api: c.api.clone(),
-            case_version: vr.case_version.clone(),
-            recording_version: vr.recording_version.clone(),
-            api_version: vr.api_version.clone(),
-            current_version_verdict: vr.current_version_verdict.clone(),
-            evidence_status: vr.evidence_status.clone(),
-            matched_run_id: vr.matched_run_id.clone(),
-            matched_recording_id: vr.matched_recording_id.clone(),
-            historical_passed_count: vr.historical_passed_count,
-            historical_failed_count: vr.historical_failed_count,
-            historical_blocked_count: vr.historical_blocked_count,
-            stale_run_count: vr.stale_run_count,
-            unattributed_run_count: vr.unattributed_run_count,
-            reason: vr.reason.clone()
-        })
-    }
-
-    let view = StoreV2ReportView {
-        schema_version: STORE_V2_SCHEMA_VERSION,
-        project: project,
-        cases: view_cases,
-        runs: proj_runs,
-        recordings: proj_recs,
-        inventory: proj_inv,
-        knowledge: proj_kb,
-        summary: StoreV2ReportViewSummary {
-            project_id: v_summary.project_id.clone(),
-            schema_version: STORE_V2_SCHEMA_VERSION,
-            total_cases: v_summary.total_cases,
-            passed: v_summary.passed,
-            failed: v_summary.failed,
-            blocked: v_summary.blocked,
-            unrun: v_summary.unrun,
-            unverified: v_summary.unverified,
-            verified_evidence: v_summary.verified_evidence,
-            stale_evidence: v_summary.stale_evidence,
-            missing_recording: v_summary.missing_recording,
-            unattributed: v_summary.unattributed,
-            historical_passed_runs: v_summary.historical_passed_runs,
-            historical_failed_runs: v_summary.historical_failed_runs,
-            historical_blocked_runs: v_summary.historical_blocked_runs
-        }
-    }
-    std.json.encode(view)
-}
-
-// Export a report view JSON directly consumable by export-report.mjs --view-json.
-priv fn store_v2_export_report_view_json(state: PersistedState, project_id: str) -> str {
-    let empty_cases: Vec<StoreV2CaseVersionMeta> = []
-    let empty_runs: Vec<StoreV2RunVersionMeta> = []
-    store_v2_export_report_view_json_with_meta(state, project_id, empty_cases, empty_runs)
-}
-
 priv fn store_v2_query_count(mut db: bsqlite.Database, sql: str) -> Option<u64> needs { std.sys.Fs } {
-    let rs = db.query(sql) ?? return .None
-    if rs.len() == 0 { return .None }
-    let .Some(cell) = rs.cell(0, 0) else { return .None }
-    let n = cell.as_i64() ?? return .None
-    if n < 0 { return .None }
-    .Some(n.to_u64())
+    store_query_u64(mut db, sql)
 }
 
-// Migrate a PersistedState into the sharded v2 SQLite tables inside one atomic transaction.
-// Never modifies or drops legacy autoskill_kv.
+// Upgrade an older draft autoskill_knowledge_usage table (missing event_id/period/snippet_id/recorded_at)
+// in-place without dropping any existing rows.
+priv fn store_v2_upgrade_ku_table_if_draft(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    if !store_table_exists(mut db, "autoskill_knowledge_usage") { return true }
+    let has_eid = store_table_has_column(mut db, "autoskill_knowledge_usage", "event_id")
+    let has_per = store_table_has_column(mut db, "autoskill_knowledge_usage", "period")
+    let has_snip = store_table_has_column(mut db, "autoskill_knowledge_usage", "snippet_id")
+    let has_rec = store_table_has_column(mut db, "autoskill_knowledge_usage", "recorded_at")
+    if has_eid && has_per && has_snip && has_rec { return true }
+    let preserved = store_read_all_ku_rows(mut db)
+    let _ = db.exec("ALTER TABLE autoskill_knowledge_usage RENAME TO autoskill_knowledge_usage_draft_old") ?? return false
+    let create_ku = "CREATE TABLE IF NOT EXISTS autoskill_knowledge_usage (event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL DEFAULT '', period TEXT NOT NULL DEFAULT '', project_id TEXT NOT NULL DEFAULT '', knowledge_id TEXT NOT NULL DEFAULT '', knowledge_version TEXT NOT NULL DEFAULT '', snippet_id TEXT NOT NULL DEFAULT '', case_id TEXT NOT NULL DEFAULT '', case_version TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', action_kind TEXT NOT NULL DEFAULT 'indexed' CHECK(action_kind IN ('indexed','retrieved','hit','adopted','rejected','unreferenced')), recorded_at TEXT NOT NULL DEFAULT '', UNIQUE (project_id, period, task_id, action_kind, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id))"
+    let _ = db.exec(create_ku) ?? return false
+    for ku in preserved {
+        let params = [
+            bsqlite.OwnedVal.text(ku.event_id),
+            bsqlite.OwnedVal.text(ku.task_id),
+            bsqlite.OwnedVal.text(ku.period),
+            bsqlite.OwnedVal.text(ku.project_id),
+            bsqlite.OwnedVal.text(ku.knowledge_id),
+            bsqlite.OwnedVal.text(ku.knowledge_version),
+            bsqlite.OwnedVal.text(ku.snippet_id),
+            bsqlite.OwnedVal.text(ku.case_id),
+            bsqlite.OwnedVal.text(ku.case_version),
+            bsqlite.OwnedVal.text(ku.run_id),
+            bsqlite.OwnedVal.text(ku.action_kind),
+            bsqlite.OwnedVal.text(ku.recorded_at)
+        ]
+        let _ = db.exec_params(
+            "INSERT OR IGNORE INTO autoskill_knowledge_usage (event_id, task_id, period, project_id, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id, action_kind, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params
+        ) ?? return false
+    }
+    let _ = db.exec("DROP TABLE autoskill_knowledge_usage_draft_old") ?? return false
+    true
+}
+
+// Migrate a PersistedState into the unified 17-table v2 schema inside one atomic transaction.
+// Rejects empty checkpoint_id and future/downgrade schema versions.
+// NEVER runs DELETE FROM autoskill_knowledge_usage and NEVER clobbers non-empty T01/lease columns.
 priv fn store_v2_migrate_state(db_path: str, state: PersistedState, checkpoint_id: str) -> bool needs { std.sys.Fs } {
     let cp_id = checkpoint_id.trim()
     if cp_id == "" { return false }
-    let db = bsqlite.Database.open_rw(db_path) ?? return false
-    defer db.close()
-    let _ = db.exec("BEGIN IMMEDIATE") ?? return false
-    // Closing an uncommitted connection rolls back the transaction on any failure.
-    let ddl = store_v2_schema_ddl()
-    for stmt in ddl {
-        let _ = db.exec(stmt) ?? return false
+    let db = store_open_writer(db_path) ?? return false
+    if !(store_exec_err(mut db, "BEGIN IMMEDIATE") is .None) {
+        db.close()
+        return false
     }
 
-    let meta_params = [
-        bsqlite.OwnedVal.Int(STORE_V2_SCHEMA_VERSION.to_i64()),
-        bsqlite.OwnedVal.text(cp_id),
-        bsqlite.OwnedVal.text("")
-    ]
-    let _ = db.exec_params(
-        "INSERT OR REPLACE INTO autoskill_schema_meta (schema_version, checkpoint_id, updated_at) VALUES (?, ?, ?)",
-        meta_params
-    ) ?? return false
-
-    let rev_params = [
-        bsqlite.OwnedVal.Int(state.revision.to_i64()),
-        bsqlite.OwnedVal.text("")
-    ]
-    let _ = db.exec_params(
-        "INSERT OR REPLACE INTO autoskill_revisions (revision, updated_at) VALUES (?, ?)",
-        rev_params
-    ) ?? return false
-
-    for r in state.runs {
-        let params = [
-            bsqlite.OwnedVal.text(r.id),
-            bsqlite.OwnedVal.text(r.project_id),
-            bsqlite.OwnedVal.text(r.case_id),
-            bsqlite.OwnedVal.text("v1"),
-            bsqlite.OwnedVal.text(r.recording_id),
-            bsqlite.OwnedVal.text(r.status),
-            bsqlite.OwnedVal.Int(r.completed_steps.to_i64()),
-            bsqlite.OwnedVal.text(""),
-            bsqlite.OwnedVal.text(std.json.encode(r))
-        ]
-        let _ = db.exec_params(
-            "INSERT OR REPLACE INTO autoskill_runs (id, project_id, case_id, case_version, recording_id, status, completed_steps, created_at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params
-        ) ?? return false
+    // Refuse future/downgrade versions.
+    let uv = store_read_user_version(mut db) ?? {
+        store_rollback_and_close(move db)
+        return false
     }
-
-    for t in state.tasks {
-        let t_status = if t.enabled { "enabled" } else { "paused" }
-        let params = [
-            bsqlite.OwnedVal.text(t.id),
-            bsqlite.OwnedVal.text(t.project_id),
-            bsqlite.OwnedVal.text(t_status),
-            bsqlite.OwnedVal.Int(t.revision.to_i64()),
-            bsqlite.OwnedVal.text(""),
-            bsqlite.OwnedVal.text(""),
-            bsqlite.OwnedVal.text(std.json.encode(t))
-        ]
-        let _ = db.exec_params(
-            "INSERT OR REPLACE INTO autoskill_tasks (id, project_id, status, revision, claim_token, lease_until, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            params
-        ) ?? return false
+    if uv > STORE_V2_SCHEMA_VERSION {
+        store_rollback_and_close(move db)
+        return false
     }
-
-    for c in state.cases {
-        let cv_params = [
-            bsqlite.OwnedVal.text(c.project_id),
-            bsqlite.OwnedVal.text(c.id),
-            bsqlite.OwnedVal.text("v1"),
-            bsqlite.OwnedVal.text(std.json.encode(c)),
-            bsqlite.OwnedVal.text("")
-        ]
-        let _ = db.exec_params(
-            "INSERT OR REPLACE INTO autoskill_case_versions (project_id, case_id, version, definition_hash, finalized_at) VALUES (?, ?, ?, ?, ?)",
-            cv_params
-        ) ?? return false
-
-        if c.api is .Some(spec) {
-            let a_idx: i64 = 0
-            let status_params = [
-                bsqlite.OwnedVal.text(c.project_id),
-                bsqlite.OwnedVal.text(c.id),
-                bsqlite.OwnedVal.text("v1"),
-                bsqlite.OwnedVal.Int(a_idx),
-                bsqlite.OwnedVal.text("api_status"),
-                bsqlite.OwnedVal.text("${spec.expect_status}")
-            ]
-            let _ = db.exec_params(
-                "INSERT OR REPLACE INTO autoskill_assertions (project_id, case_id, case_version, assertion_index, kind, expected) VALUES (?, ?, ?, ?, ?, ?)",
-                status_params
-            ) ?? return false
-            a_idx += 1
-
-            for item in spec.expect_contains {
-                let c_params = [
-                    bsqlite.OwnedVal.text(c.project_id),
-                    bsqlite.OwnedVal.text(c.id),
-                    bsqlite.OwnedVal.text("v1"),
-                    bsqlite.OwnedVal.Int(a_idx),
-                    bsqlite.OwnedVal.text("body_contains"),
-                    bsqlite.OwnedVal.text(item)
-                ]
-                let _ = db.exec_params(
-                    "INSERT OR REPLACE INTO autoskill_assertions (project_id, case_id, case_version, assertion_index, kind, expected) VALUES (?, ?, ?, ?, ?, ?)",
-                    c_params
-                ) ?? return false
-                a_idx += 1
-            }
-
-            if spec.expect_json_key.trim() != "" {
-                let j_params = [
-                    bsqlite.OwnedVal.text(c.project_id),
-                    bsqlite.OwnedVal.text(c.id),
-                    bsqlite.OwnedVal.text("v1"),
-                    bsqlite.OwnedVal.Int(a_idx),
-                    bsqlite.OwnedVal.text("json_eq"),
-                    bsqlite.OwnedVal.text("${spec.expect_json_key}=${spec.expect_json_value}")
-                ]
-                let _ = db.exec_params(
-                    "INSERT OR REPLACE INTO autoskill_assertions (project_id, case_id, case_version, assertion_index, kind, expected) VALUES (?, ?, ?, ?, ?, ?)",
-                    j_params
-                ) ?? return false
-            }
+    if store_table_exists(mut db, "autoskill_schema_meta") {
+        let max_sv = store_query_u64(mut db, "SELECT COALESCE(MAX(schema_version), 0) FROM autoskill_schema_meta") ?? 0
+        if max_sv > STORE_V2_SCHEMA_VERSION {
+            store_rollback_and_close(move db)
+            return false
         }
     }
 
-    // Clear and re-insert baseline knowledge usage entries so repeated migrations stay idempotent.
-    let _ = db.exec("DELETE FROM autoskill_knowledge_usage") ?? return false
-    for kb in state.knowledge {
-        let ku_params = [
-            bsqlite.OwnedVal.text(""),
-            bsqlite.OwnedVal.text(kb.project_id),
-            bsqlite.OwnedVal.text(kb.id),
-            bsqlite.OwnedVal.text("v1"),
-            bsqlite.OwnedVal.text(""),
-            bsqlite.OwnedVal.text(""),
-            bsqlite.OwnedVal.text(""),
-            bsqlite.OwnedVal.text("indexed")
-        ]
-        let _ = db.exec_params(
-            "INSERT INTO autoskill_knowledge_usage (task_id, project_id, knowledge_id, knowledge_version, case_id, case_version, run_id, action_kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            ku_params
-        ) ?? return false
+    // Reject revision downgrade against existing high-water mark.
+    let cur_rev = store_read_rev_tx(mut db) ?? 0
+    if state.revision < cur_rev {
+        store_rollback_and_close(move db)
+        return false
     }
 
-    let _ = db.exec("COMMIT") ?? return false
+    // Upgrade draft autoskill_knowledge_usage in-place before ensuring full v2 schema/indexes.
+    if !store_v2_upgrade_ku_table_if_draft(mut db) {
+        store_rollback_and_close(move db)
+        return false
+    }
+    if !store_init_v2_schema(mut db) {
+        store_rollback_and_close(move db)
+        return false
+    }
+
+    // Snapshot pre-existing knowledge_usage event_ids so we can assert pre_ids subset post_ids.
+    let pre_ku_ids = store_read_existing_str_ids(mut db, "SELECT event_id FROM autoskill_knowledge_usage") ?? []
+
+    let (w_ok, _, _) = store_save_v2_contents(mut db, state, true, "")
+    if !w_ok {
+        store_rollback_and_close(move db)
+        return false
+    }
+
+    // Verify all pre-existing knowledge usage events survived.
+    let post_ku_ids = store_read_existing_str_ids(mut db, "SELECT event_id FROM autoskill_knowledge_usage") ?? []
+    for eid in pre_ku_ids {
+        if !post_ku_ids.contains(eid) {
+            store_rollback_and_close(move db)
+            return false
+        }
+    }
+
+    if !store_write_revision_watermark(mut db, state.revision, cur_rev, "") {
+        store_rollback_and_close(move db)
+        return false
+    }
+    let digest = store_state_digest(state)
+    if !store_ensure_v2_meta_and_user_ver(mut db, cp_id, "v2_migrate_state", cur_rev, "", "", digest, "") {
+        store_rollback_and_close(move db)
+        return false
+    }
+    if !(store_exec_err(mut db, "COMMIT") is .None) {
+        store_rollback_and_close(move db)
+        return false
+    }
+    db.close()
     true
 }
 
-// Verify migrated v2 tables match the source PersistedState in row counts, revision, and key fields.
+// Strict round-trip verification of migrated v2 database:
+// integrity_check + foreign_key_check + schema/user_version + revision +
+// all collection counts + run payload/version fields + task fields +
+// case_versions (cs1:, 64-hex definition_hash) + assertions + ku indexed coverage.
 priv fn store_v2_verify_roundtrip(db_path: str, state: PersistedState) -> bool needs { std.sys.Fs } {
-    let db = bsqlite.Database.open(db_path) ?? return false
+    let db = store_open_reader(db_path) ?? return false
     defer db.close()
 
-    // Schema version check.
-    let meta_rs = db.query("SELECT schema_version FROM autoskill_schema_meta WHERE schema_version = 2 LIMIT 1") ?? return false
+    let (ic_ok, _) = store_verify_db_integrity(mut db)
+    if !ic_ok { return false }
+
+    let uv = store_read_user_version(mut db) ?? return false
+    if uv != STORE_V2_SCHEMA_VERSION { return false }
+
+    let meta_rs = db.query("SELECT schema_version, state FROM autoskill_schema_meta WHERE schema_version = 2 LIMIT 1") ?? return false
     if meta_rs.len() != 1 { return false }
+    let meta_state = (meta_rs.cell(0, 1) ?? { return false }).as_str() ?? ""
+    if meta_state != "ready" { return false }
 
-    // Revision check.
-    let rev_params = [bsqlite.OwnedVal.Int(state.revision.to_i64())]
-    let rev_rs = db.query_params("SELECT revision FROM autoskill_revisions WHERE revision = ? LIMIT 1", rev_params) ?? return false
-    if rev_rs.len() != 1 { return false }
+    // Revision check (exact high-water mark).
+    let rev = store_read_rev_tx(mut db) ?? return false
+    if rev != state.revision { return false }
 
-    // Row count checks.
-    let runs_n = store_v2_query_count(mut db, "SELECT COUNT(*) FROM autoskill_runs") ?? return false
-    if runs_n != state.runs.len() { return false }
+    // Row count checks across core tables.
+    if (store_v2_query_count(mut db, "SELECT COUNT(*) FROM autoskill_projects") ?? return false) != state.projects.len() { return false }
+    if (store_v2_query_count(mut db, "SELECT COUNT(*) FROM autoskill_cases") ?? return false) != state.cases.len() { return false }
+    if (store_v2_query_count(mut db, "SELECT COUNT(*) FROM autoskill_runs") ?? return false) != state.runs.len() { return false }
+    if (store_v2_query_count(mut db, "SELECT COUNT(*) FROM autoskill_tasks") ?? return false) != state.tasks.len() { return false }
+    if (store_v2_query_count(mut db, "SELECT COUNT(*) FROM autoskill_knowledge") ?? return false) != state.knowledge.len() { return false }
+    if (store_v2_query_count(mut db, "SELECT COUNT(*) FROM autoskill_recordings") ?? return false) != state.recordings.len() { return false }
+    if (store_v2_query_count(mut db, "SELECT COUNT(*) FROM autoskill_inventory") ?? return false) != state.inventory.len() { return false }
+    if (store_v2_query_count(mut db, "SELECT COUNT(*) FROM autoskill_folders") ?? return false) != state.folders.len() { return false }
+    if (store_v2_query_count(mut db, "SELECT COUNT(*) FROM autoskill_secrets") ?? return false) != state.secrets.len() { return false }
+    if (store_v2_query_count(mut db, "SELECT COUNT(*) FROM autoskill_loads") ?? return false) != state.loads.len() { return false }
 
-    let tasks_n = store_v2_query_count(mut db, "SELECT COUNT(*) FROM autoskill_tasks") ?? return false
-    if tasks_n != state.tasks.len() { return false }
+    // Knowledge usage must contain AT LEAST the indexed event for every knowledge item (may also contain historical adopted/hit/retrieved events).
+    for kb in state.knowledge {
+        let kb_ver = canon_knowledge_version(kb)
+        let evt_id = store_compute_ku_event_id(kb.project_id, "", "", "indexed", kb.id, kb_ver, "", "", "", "")
+        let ku_rs = db.query_params("SELECT event_id FROM autoskill_knowledge_usage WHERE event_id = ? LIMIT 1", [bsqlite.OwnedVal.text(evt_id)]) ?? return false
+        if ku_rs.len() != 1 { return false }
+    }
 
-    let cv_n = store_v2_query_count(mut db, "SELECT COUNT(*) FROM autoskill_case_versions") ?? return false
-    if cv_n != state.cases.len() { return false }
+    // Verify every case version & definition_hash & API assertions.
+    for c in state.cases {
+        let cv = canon_case_version(c)
+        let cr = canon_case_edit_revision(c)
+        let want_hash = store_compute_case_def_hash(cv, cr)
+        let cv_params = [bsqlite.OwnedVal.text(c.project_id), bsqlite.OwnedVal.text(c.id), bsqlite.OwnedVal.text(cv)]
+        let rs = db.query_params(
+            "SELECT definition_hash, edit_revision, api_version FROM autoskill_case_versions WHERE project_id = ? AND case_id = ? AND version = ? LIMIT 1",
+            cv_params
+        ) ?? return false
+        if rs.len() != 1 { return false }
+        let got_hash = (rs.cell(0, 0) ?? { return false }).as_str() ?? ""
+        let got_er = (rs.cell(0, 1) ?? { return false }).as_str() ?? ""
+        let got_av = (rs.cell(0, 2) ?? { return false }).as_str() ?? ""
+        if !store_is_hex64(got_hash) || got_hash != want_hash { return false }
+        if got_er != cr { return false }
+        if got_av != canon_api_version(c.api) { return false }
 
-    let ku_n = store_v2_query_count(mut db, "SELECT COUNT(*) FROM autoskill_knowledge_usage") ?? return false
-    if ku_n != state.knowledge.len() { return false }
+        if c.api is .Some(spec) {
+            let expected_a: u64 = 1 + spec.expect_contains.len() + (if spec.expect_json_key.trim() != "" { 1 } else { 0 })
+            let a_rs = db.query_params(
+                "SELECT COUNT(*) FROM autoskill_assertions WHERE project_id = ? AND case_id = ? AND case_version = ?",
+                cv_params
+            ) ?? return false
+            let got_a = (a_rs.cell(0, 0) ?? { return false }).as_i64() ?? -1
+            if got_a != expected_a.to_i64() { return false }
+        }
+    }
 
-    // Spot-check key fields of every run.
+    // Verify every run's key fields, T01 version cols, and payload_json round-trip.
     for r in state.runs {
         let params = [bsqlite.OwnedVal.text(r.id)]
         let rs = db.query_params(
-            "SELECT project_id, case_id, recording_id, status, completed_steps FROM autoskill_runs WHERE id = ? LIMIT 1",
+            "SELECT project_id, case_id, recording_id, status, completed_steps, case_version, recording_version, api_version, config_version, version_scheme, payload_json FROM autoskill_runs WHERE id = ? LIMIT 1",
             params
         ) ?? return false
         if rs.len() != 1 { return false }
-        let .Some(c_pid) = rs.cell(0, 0) else { return false }
-        let .Some(c_cid) = rs.cell(0, 1) else { return false }
-        let .Some(c_rec) = rs.cell(0, 2) else { return false }
-        let .Some(c_st) = rs.cell(0, 3) else { return false }
-        let .Some(c_steps) = rs.cell(0, 4) else { return false }
-        if (c_pid.as_str() ?? "") != r.project_id { return false }
-        if (c_cid.as_str() ?? "") != r.case_id { return false }
-        if (c_rec.as_str() ?? "") != r.recording_id { return false }
-        if (c_st.as_str() ?? "") != r.status { return false }
-        if (c_steps.as_i64() ?? -1) != r.completed_steps.to_i64() { return false }
+        if ((rs.cell(0, 0) ?? { return false }).as_str() ?? "") != r.project_id { return false }
+        if ((rs.cell(0, 1) ?? { return false }).as_str() ?? "") != r.case_id { return false }
+        if ((rs.cell(0, 2) ?? { return false }).as_str() ?? "") != r.recording_id { return false }
+        if ((rs.cell(0, 3) ?? { return false }).as_str() ?? "") != r.status { return false }
+        if ((rs.cell(0, 4) ?? { return false }).as_i64() ?? -1) != r.completed_steps.to_i64() { return false }
+        if ((rs.cell(0, 5) ?? { return false }).as_str() ?? "") != r.case_version { return false }
+        if ((rs.cell(0, 6) ?? { return false }).as_str() ?? "") != r.recording_version { return false }
+        if ((rs.cell(0, 7) ?? { return false }).as_str() ?? "") != r.api_version { return false }
+        if ((rs.cell(0, 8) ?? { return false }).as_str() ?? "") != r.config_version { return false }
+        if ((rs.cell(0, 9) ?? { return false }).as_str() ?? "") != r.version_scheme { return false }
+        let raw_payload = (rs.cell(0, 10) ?? { return false }).as_str() ?? ""
+        let decoded = std.json.decode<RunItem>(raw_payload) ?? return false
+        if decoded.id != r.id || decoded.status != r.status || decoded.project_id != r.project_id || decoded.case_id != r.case_id || decoded.case_version != r.case_version {
+            return false
+        }
     }
 
-    // Spot-check key fields of every task.
+    // Verify every task's key fields & payload_json round-trip.
     for t in state.tasks {
         let params = [bsqlite.OwnedVal.text(t.id)]
         let rs = db.query_params(
-            "SELECT project_id, revision FROM autoskill_tasks WHERE id = ? LIMIT 1",
+            "SELECT project_id, revision, payload_json FROM autoskill_tasks WHERE id = ? LIMIT 1",
             params
         ) ?? return false
         if rs.len() != 1 { return false }
-        let .Some(c_pid) = rs.cell(0, 0) else { return false }
-        let .Some(c_rev) = rs.cell(0, 1) else { return false }
-        if (c_pid.as_str() ?? "") != t.project_id { return false }
-        if (c_rev.as_i64() ?? -1) != t.revision.to_i64() { return false }
+        if ((rs.cell(0, 0) ?? { return false }).as_str() ?? "") != t.project_id { return false }
+        if ((rs.cell(0, 1) ?? { return false }).as_i64() ?? -1) < t.revision.to_i64() { return false }
+        let raw_payload = (rs.cell(0, 2) ?? { return false }).as_str() ?? ""
+        let decoded = std.json.decode<TaskItem>(raw_payload) ?? return false
+        if decoded.id != t.id || decoded.project_id != t.project_id { return false }
     }
 
     true
 }
 
-// Verify normalized store tables remain intact and readable after migration or rejected write.
+// Verify store tables remain intact, readable, and pass integrity checks after migration or rejected write.
 priv fn store_v2_rollback_check(db_path: str) -> bool needs { std.sys.Fs } {
-    let db = bsqlite.Database.open(db_path) ?? return false
+    let db = store_open_reader(db_path) ?? return false
     defer db.close()
+    let (ic_ok, _) = store_verify_db_integrity(mut db)
+    if !ic_ok { return false }
+    let (fmt, _, _, _) = store_detect_format_db(mut db)
+    if fmt is .FutureUnsupported || fmt is .CorruptOrUnknown || fmt is .EmptyNew {
+        return false
+    }
+    if fmt is .LegacyKv {
+        return store_read_legacy_kv_state(mut db) is .Some(_)
+    }
     let rs = db.query("SELECT revision FROM autoskill_revisions ORDER BY revision DESC LIMIT 1") ?? return false
     if rs.len() != 1 { return false }
     let ms = db.query("SELECT value FROM autoskill_meta WHERE key = 'settings' LIMIT 1") ?? return false
     ms.len() == 1
 }
-
