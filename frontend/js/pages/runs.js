@@ -360,7 +360,6 @@ function HistoryRow({ run, params, update }) {
   const note = run.deletion_error || (active(run) ? (run.current || '准备中') : `${run.total} 条用例`);
   const page = run.family === 'load' ? 'load-tests' : 'runs';
   const destination = href(`${page}/${run.id}`, { ...Object.fromEntries(params), return: location.hash });
-  const errorPack = hasErrorPack(run);
   const label = [run.project_name, run.family === 'load' && v('span', { class: 'tag' }, '压测')];
   return v('tr', {
     class: checked ? 'selected' : '', 'data-history-verdict': run.history_status || '', 'data-history-raw-status': run.status,
@@ -379,17 +378,7 @@ function HistoryRow({ run, params, update }) {
   })),
   v('td', { class: 'sub num' }, fmtTime(run.created_at)),
   v('td', { class: 'sub num' }, run.finished_at && run.started_at ? fmtDuration(new Date(run.finished_at) - new Date(run.started_at)) : '—'),
-  v('td', { class: 'actions' },
-    errorPack && v('a', { class: 'btn sm', href: `/api/runs/${encodeURIComponent(run.id)}/error-pack`, download: '',
-      title: '下载错误包 ZIP' }, '下载错误包'),
-    errorPack ? v(NativeRegion, { class: 'native-inline',
-      version: JSON.stringify([run.id, run.status, run.delete_requested, run.deletion_error, run.workspace_identity]),
-      build: () => moreMenu(`更多操作 ${run.id}`, (menu, close) => {
-        const remove = menuItem(deleteRunLabel([run], false), { glyph: 'trash',
-          onPick: () => { close(); deleteRuns([run], null, false); } });
-        remove.disabled = deleting(run);
-        menu.append(remove);
-      }, true) }) : v(DeleteRun, { runs: [run], small: true })));
+  v('td', { class: 'actions' }, v(DeleteRun, { runs: [run], small: true })));
 }
 
 function deleteRunLabel(runs, bulk) {
@@ -594,7 +583,6 @@ class Summary extends Component {
 
   render({ run, coverage }, { exporting, includeCoverage }) {
     const { spent, meta } = summaryFacts(run);
-    const errorPack = hasErrorPack(run) ? `/api/runs/${encodeURIComponent(run.id)}/error-pack` : '';
     const statsVersion = JSON.stringify([spent, run.total, run.done, run.executed, run.passed, run.failed, run.blocked, run.unverified, run.not_run]);
     const coverageVersion = JSON.stringify([includeCoverage, coverage?.summary]);
     return v('section', { class: 'card run-summary' },
@@ -614,7 +602,6 @@ class Summary extends Component {
         includeCoverage && coverage && v(NativeRegion, { class: 'native-inline', version: coverageVersion, build: () => renderCoverageMiniStrip(coverage) }),
         v('section', { class: 'row wrap', 'aria-label': '本次报告' },
           v('button', { class: 'btn', disabled: exporting, onClick: this.export }, v(Glyph, { name: 'globe' }), '下载 HTML 报告'),
-          errorPack && v('a', { class: 'btn', href: errorPack, download: '' }, v(Glyph, { name: 'folder' }), '下载错误包 ZIP'),
           v(NativeRegion, {
             class: 'native-inline',
             version: `${run.project_id || ''}:${includeCoverage}`,

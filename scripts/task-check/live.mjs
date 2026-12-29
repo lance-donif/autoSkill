@@ -60,23 +60,17 @@ export async function session(run) {
     const dataId = (await raw('tasks')).data_id;
     db = new DatabaseSync(join(dir, 'autoskill.db'), { readOnly: true });
     db.exec('PRAGMA busy_timeout = 5000');
-    const hasV2 = () => Boolean(
-      db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='autoskill_schema_meta'").get()
-    );
-    const readKv = db.prepare("SELECT value FROM autoskill_kv WHERE key='state'");
     function assertDbMatchesSnapshot(snapshot) {
-      if (hasV2()) {
-        const revRow = db.prepare('SELECT revision FROM autoskill_revisions ORDER BY revision DESC LIMIT 1').get();
-        const taskRows = db.prepare('SELECT payload_json FROM autoskill_tasks ORDER BY id ASC').all();
-        if (revRow) assert.equal(revRow.revision, snapshot.revision);
-        if (taskRows.length || snapshot.tasks.length === 0) {
-          const v2Tasks = taskRows.map(r => JSON.parse(String(r.payload_json)));
-          const sortedSnap = [...snapshot.tasks].sort((a, b) => a.id.localeCompare(b.id));
-          assert.deepEqual(v2Tasks, sortedSnap);
-          return;
-        }
-      }
-      assert.deepEqual(JSON.parse(readKv.get().value), snapshot);
+      const revRow = db.prepare('SELECT revision FROM autoskill_revisions ORDER BY revision DESC LIMIT 1').get();
+      assert.equal(revRow ? Number(revRow.revision) : 0, snapshot.revision);
+      const taskRows = db.prepare('SELECT payload_json FROM autoskill_tasks ORDER BY id ASC').all();
+      const dbTasks = taskRows.map(r => JSON.parse(String(r.payload_json)));
+      const sortedSnap = [...snapshot.tasks].sort((a, b) => a.id.localeCompare(b.id));
+      assert.deepEqual(dbTasks, sortedSnap);
+      const projRows = db.prepare('SELECT payload_json FROM autoskill_projects ORDER BY id ASC').all();
+      const dbProjs = projRows.map(r => JSON.parse(String(r.payload_json)));
+      const sortedProjs = [...snapshot.projects].sort((a, b) => a.id.localeCompare(b.id));
+      assert.deepEqual(dbProjs, sortedProjs);
     }
     let observedStatus;
     globalThis.fetch = async (url, options) => {

@@ -203,11 +203,11 @@ pub fn main() -> u8 {
         if verb == "doctor" {
             let has_browser = browser_installed()
             let db_ok = writable_directory(data_directory(args, 1))
-            let has_pw = (match std.sys.Env.var_non_empty("AUTOSKILL_PW_BIN") { .Some(p) => std.sys.Fs.exists(p) ?? false, .None => false })
-                || (std.sys.Fs.exists(bundle_path("node_modules/@playwright/cli/playwright-cli.js")) ?? false)
-                || (std.sys.Fs.exists(bundle_path("node_modules/.bin/playwright-cli")) ?? false)
-                || (std.sys.Fs.exists(bundle_path("node_modules/.bin/playwright-cli.cmd")) ?? false)
-                || (std.sys.which("playwright-cli", .BinaryOnly) is .Some(_))
+            let ab_res = ab_resolve_bin()
+            let has_ab = (ab_res.source == "env" && (std.sys.Fs.exists(ab_res.bin) ?? false))
+                || ab_res.source == "bundle"
+                || ab_res.source == "path"
+            let has_pw = has_ab
             let has_marrow = (match std.sys.Env.var_non_empty("AUTOSKILL_MARROW_BIN") { .Some(p) => std.sys.Fs.exists(p) ?? false, .None => false })
                 || (std.sys.Fs.exists(bundle_path("marrow_run")) ?? false)
                 || (std.sys.Fs.exists(bundle_path("marrow_run.exe")) ?? false)
@@ -217,7 +217,7 @@ pub fn main() -> u8 {
             let has_pt2 = std.sys.Fs.exists(pt2_path) ?? false
             let has_captcha = has_marrow && has_pt2
             let code: u8 = if !has_browser { 3 } else if !db_ok { 4 } else if !has_pw { 5 } else { 0 }
-            let _ = write_json_line("{\"ok\":${code == 0},\"has_browser\":$has_browser,\"db_writable\":$db_ok,\"has_playwright_cli\":$has_pw,\"has_captcha_runtime\":$has_captcha,\"exit\":$code}")
+            let _ = write_json_line("{\"ok\":${code == 0},\"has_browser\":$has_browser,\"db_writable\":$db_ok,\"has_agent_browser\":$has_ab,\"has_captcha_runtime\":$has_captcha,\"exit\":$code}")
             return code
         }
         let _ = write_json_line("{\"error\":\"unknown_command\",\"command\":${std.json.encode(verb)}}")

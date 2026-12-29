@@ -1768,16 +1768,18 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                         } else {
                             let has_browser = browser_installed()
                             let db_ok = writable_directory(data_dir)
-                            let has_pw = (std.sys.Fs.exists(bundle_path("node_modules/@playwright/cli/playwright-cli.js")) ?? false)
-                                || (std.sys.Fs.exists(bundle_path("node_modules/.bin/playwright-cli")) ?? false)
-                                || (std.sys.which("playwright-cli", .BinaryOnly) is .Some(_))
+                            let ab_res = ab_resolve_bin()
+                            let has_ab = (ab_res.source == "env" && (std.sys.Fs.exists(ab_res.bin) ?? false))
+                                || ab_res.source == "bundle"
+                                || ab_res.source == "path"
+                            let has_pw = has_ab
                             let has_marrow = (match std.sys.Env.var_non_empty("AUTOSKILL_MARROW_BIN") { .Some(mp) => std.sys.Fs.exists(mp) ?? false, .None => false })
                                 || (std.sys.Fs.exists(bundle_path("marrow_run")) ?? false)
                                 || (std.sys.Fs.exists(bundle_path("marrow_run.exe")) ?? false)
                                 || (std.sys.Fs.exists("/tmp/autoskill-marrow-run") ?? false)
                                 || (std.sys.which("marrow_run", .BinaryOnly) is .Some(_))
                             let ok_all = has_browser && db_ok && has_pw
-                            let body = "{\"id\":\"diag-$served\",\"status\":\"Completed\",\"result\":{\"ok\":$ok_all,\"bundled_runtime\":true,\"workspace\":${std.json.encode(data_dir)},\"modules\":{\"browser\":$has_browser,\"db_writable\":$db_ok,\"playwright_cli\":$has_pw,\"marrow_captcha\":$has_marrow}}}"
+                            let body = "{\"id\":\"diag-$served\",\"status\":\"Completed\",\"result\":{\"ok\":$ok_all,\"bundled_runtime\":true,\"workspace\":${std.json.encode(data_dir)},\"modules\":{\"browser\":$has_browser,\"db_writable\":$db_ok,\"agent_browser\":$has_ab,\"marrow_captcha\":$has_marrow}}}"
                             resp_out = http_json_response(200, "OK", body)
                         }
                     } else if req.method == "POST" && req.path.starts_with("/api/tasks/") && req.path.ends_with("/run") {

@@ -54,8 +54,26 @@ test('skill report counts only current evidence and partitions failures', t => {
 
   const db = new DatabaseSync(join(dir, 'autoskill.db'));
   try {
-    db.exec('CREATE TABLE autoskill_kv (key TEXT PRIMARY KEY, value TEXT)');
-    db.prepare("INSERT INTO autoskill_kv VALUES ('state', ?)").run(JSON.stringify(state));
+    for (const ddl of [
+      'CREATE TABLE IF NOT EXISTS autoskill_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
+      'CREATE TABLE IF NOT EXISTS autoskill_revisions (revision INTEGER PRIMARY KEY, updated_at TEXT NOT NULL)',
+      'CREATE TABLE IF NOT EXISTS autoskill_projects (id TEXT PRIMARY KEY, payload_json TEXT NOT NULL)',
+      'CREATE TABLE IF NOT EXISTS autoskill_cases (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, payload_json TEXT NOT NULL)',
+      'CREATE TABLE IF NOT EXISTS autoskill_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, case_id TEXT NOT NULL, case_version TEXT NOT NULL DEFAULT \'\', recording_id TEXT NOT NULL DEFAULT \'\', status TEXT NOT NULL, completed_steps INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT \'\', payload_json TEXT NOT NULL)',
+      'CREATE TABLE IF NOT EXISTS autoskill_knowledge (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, payload_json TEXT NOT NULL)',
+      'CREATE TABLE IF NOT EXISTS autoskill_recordings (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, payload_json TEXT NOT NULL)',
+      'CREATE TABLE IF NOT EXISTS autoskill_inventory (project_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL)',
+      'CREATE TABLE IF NOT EXISTS autoskill_folders (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, payload_json TEXT NOT NULL)',
+      'CREATE TABLE IF NOT EXISTS autoskill_tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, claim_token TEXT NOT NULL DEFAULT \'\', lease_until TEXT NOT NULL DEFAULT \'\', payload_json TEXT NOT NULL)',
+      'CREATE TABLE IF NOT EXISTS autoskill_secrets (name TEXT PRIMARY KEY, project_id TEXT NOT NULL, payload_json TEXT NOT NULL)',
+      'CREATE TABLE IF NOT EXISTS autoskill_loads (seq INTEGER PRIMARY KEY, project_id TEXT NOT NULL, payload_json TEXT NOT NULL)',
+    ]) db.exec(ddl);
+    db.prepare("INSERT OR REPLACE INTO autoskill_meta (key, value) VALUES ('settings', '{}')").run();
+    db.prepare("INSERT OR REPLACE INTO autoskill_revisions (revision, updated_at) VALUES (1, '')").run();
+    for (const p of state.projects || []) db.prepare('INSERT OR REPLACE INTO autoskill_projects (id, payload_json) VALUES (?, ?)').run(p.id, JSON.stringify(p));
+    for (const c of state.cases || []) db.prepare('INSERT OR REPLACE INTO autoskill_cases (id, project_id, payload_json) VALUES (?, ?, ?)').run(c.id, c.project_id || '', JSON.stringify(c));
+    for (const r of state.runs || []) db.prepare('INSERT OR REPLACE INTO autoskill_runs (id, project_id, case_id, status, completed_steps, payload_json) VALUES (?, ?, ?, ?, ?, ?)').run(r.id, r.project_id || '', r.case_id || '', r.status || '', Number(r.completed_steps || 0), JSON.stringify(r));
+    for (const rc of state.recordings || []) db.prepare('INSERT OR REPLACE INTO autoskill_recordings (id, project_id, payload_json) VALUES (?, ?, ?)').run(rc.id, rc.project_id || '', JSON.stringify(rc));
   } finally {
     db.close();
   }

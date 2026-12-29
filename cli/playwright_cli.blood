@@ -34,26 +34,7 @@ priv fn pw_command_for_path(path: str) -> std.sys.Command needs { std.sys.Env } 
 }
 
 priv fn pw_command() -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var_non_empty("AUTOSKILL_PW_BIN") is .Some(v) {
-        return pw_command_for_path(v)
-    }
-    let js_entry = bundle_path("node_modules/@playwright/cli/playwright-cli.js")
-    if std.sys.Fs.exists(js_entry) ?? false {
-        let cmd = std.sys.command(node_bin())
-        cmd.args.push(js_entry)
-        return cmd
-    }
-    if std.os.target() is .Windows {
-        let local_cmd = bundle_path("node_modules/.bin/playwright-cli.cmd")
-        if std.sys.Fs.exists(local_cmd) ?? false { return pw_command_for_path(local_cmd) }
-    } else {
-        let local = bundle_path("node_modules/.bin/playwright-cli")
-        if std.sys.Fs.exists(local) ?? false { return pw_command_for_path(local) }
-    }
-    if std.sys.which("playwright-cli", .BinaryOnly) is .Some(found) {
-        return pw_command_for_path(found)
-    }
-    std.sys.command("playwright-cli")
+    ab_command_for_resolution(ab_resolve_bin())
 }
 
 priv fn pw_write_config(session: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
