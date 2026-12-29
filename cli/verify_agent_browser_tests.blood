@@ -111,7 +111,7 @@ test "mod_agent_browser: ab_step_to_args covers all 11 actions and rejects @e1" 
 
     let s_at_global = RecordedStep { action: "assert_text", by: "", target: "", value: "Welcome" }
     let a_at_global = ab_step_to_args(s_at_global, "", false, false)
-    assert(a_at_global.len() == 3 && a_at_global[0] == "wait" && a_at_global[1] == "--text" && a_at_global[2] == "Welcome")
+    assert(a_at_global.len() == 3 && a_at_global[0] == "get" && a_at_global[1] == "text" && a_at_global[2] == "body")
 
     let s_at_sel = RecordedStep { action: "assert_text", by: "css", target: "#toast", value: "Saved" }
     let a_at_sel = ab_step_to_args(s_at_sel, "", false, false)
@@ -185,7 +185,7 @@ test "mod_agent_browser: ab_build_batch_json serializes valid flows and rejects 
         RecordedStep { action: "assert_text", by: "", target: "", value: "Done" },
     ]
     let json = ab_build_batch_json(steps)
-    let expected = "[[\"open\",\"http://127.0.0.1:9000/app\"],[\"frame\",\"iframe#f1\"],[\"click\",\"#btn\"],[\"frame\",\"main\"],[\"wait\",\"--text\",\"Done\"]]"
+    let expected = "[[\"open\",\"http://127.0.0.1:9000/app\"],[\"frame\",\"iframe#f1\"],[\"click\",\"#btn\"],[\"frame\",\"main\"],[\"get\",\"text\",\"body\"]]"
     assert(json == expected)
 
     let bad_steps: Vec<RecordedStep> = [

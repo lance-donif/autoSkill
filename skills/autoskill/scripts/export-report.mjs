@@ -226,28 +226,34 @@ function buildXlsx(sheetName, headers, rows) {
 
 // ---------- Human-readable prose sanitizer (ZERO xpath/css/testid/@ref/secrets) ----------
 const SECRET_PATTERNS = [
-  /\{\{SECRET:[^}]*\}\}/g,
-  /\$\{ENV:[^}]*\}/g,
-  /\$\{TOTP:[^}]*\}/g,
+  /\{\{SECRET:[^}\r\n]*(?:\}\}|$)/g,
+  /\$\{ENV:[^}\r\n]*(?:\}|$)/g,
+  /\$\{TOTP:[^}\r\n]*(?:\}|$)/g,
   /Bearer\s+[^\s"'`,;&)\]}\\]+/gi,
   /Authorization:\s*Basic\s+[^\s"'`,;&)\]}\\]+/gi,
-  /(Set-Cookie|Cookie):\s*[^;\r\n"',}\])]+/gi,
-  /\b(client_secret|password|passwd|pwd|api_key|apikey|access_token|refresh_token|token|secret)=([^\s"'`,;&)\]}\\]+)/gi,
-  /"(password|passwd|pwd|token|access_token|refresh_token|api_key|apikey|secret|client_secret|authorization|cookie|set-cookie)"\s*:\s*"(?:\\.|[^"\\])*"/gi,
-  /"(password|passwd|pwd|token|access_token|refresh_token|api_key|apikey|secret|client_secret|authorization|cookie|set-cookie)"\s*:\s*([^\s"',}\])]+)/gi,
+  /(?:^|[\s:"'`,;(\[{=])Basic\s+[^\s"'`,;&)\]}\\]+/g,
+  /(Set-Cookie|Cookie):\s*[^\r\n"'}\]]+/gi,
+  /(X-API-Key):\s*[^\s"'`,;&)\]}\\]+/gi,
+  /\b(client_secret|password|passwd|pwd|api_key|apikey|x-api-key|x_api_key|access_token|refresh_token|token|secret)=([^\s"'`,;&)\]}\\]+)/gi,
+  /"(password|passwd|pwd|token|access_token|refresh_token|api_key|apikey|x-api-key|x_api_key|secret|client_secret|authorization|cookie|set-cookie)"\s*:\s*"(?:\\.|[^"\\])*"/gi,
+  /"(password|passwd|pwd|token|access_token|refresh_token|api_key|apikey|x-api-key|x_api_key|secret|client_secret|authorization|cookie|set-cookie)"\s*:\s*([^\s"',}\])]+)/gi,
+  /\\"(password|passwd|pwd|token|access_token|refresh_token|api_key|apikey|x-api-key|x_api_key|secret|client_secret|authorization|cookie|set-cookie)\\"\s*:\s*\\"(?:\\\\.|\\(?!\\")|[^\\])*\\"/gi,
 ];
 
 function scrubSecrets(s) {
   let out = String(s ?? '');
-  out = out.replace(/\{\{SECRET:[^}]*\}\}/g, '[已脱敏]');
-  out = out.replace(/\$\{ENV:[^}]*\}/g, '[已脱敏]');
-  out = out.replace(/\$\{TOTP:[^}]*\}/g, '[已脱敏]');
+  out = out.replace(/\{\{SECRET:[^}\r\n]*(?:\}\}|$)/gm, '[已脱敏]');
+  out = out.replace(/\$\{ENV:[^}\r\n]*(?:\}|$)/gm, '[已脱敏]');
+  out = out.replace(/\$\{TOTP:[^}\r\n]*(?:\}|$)/gm, '[已脱敏]');
   out = out.replace(/Bearer\s+[^\s"'`,;&)\]}\\]+/gi, 'Bearer [已脱敏]');
   out = out.replace(/Authorization:\s*Basic\s+[^\s"'`,;&)\]}\\]+/gi, 'Authorization: Basic [已脱敏]');
-  out = out.replace(/(Set-Cookie|Cookie):\s*[^;\r\n"',}\])]+/gi, '$1: [已脱敏]');
-  out = out.replace(/\b(client_secret|password|passwd|pwd|api_key|apikey|access_token|refresh_token|token|secret)=([^\s"'`,;&)\]}\\]+)/gi, '$1=[已脱敏]');
-  out = out.replace(/"(password|passwd|pwd|token|access_token|refresh_token|api_key|apikey|secret|client_secret|authorization|cookie|set-cookie)"\s*:\s*"(?:\\.|[^"\\])*"/gi, '"$1":"[已脱敏]"');
-  out = out.replace(/"(password|passwd|pwd|token|access_token|refresh_token|api_key|apikey|secret|client_secret|authorization|cookie|set-cookie)"\s*:\s*([^\s"',}\])]+)/gi, (m, k, v) => (v.startsWith('"') ? m : `"${k}":[已脱敏]`));
+  out = out.replace(/(^|[\s:"'`,;(\[{=])Basic\s+(?!\[已脱敏\])[^\s"'`,;&)\]}\\]+/g, '$1Basic [已脱敏]');
+  out = out.replace(/(Set-Cookie|Cookie):\s*[^\r\n"'}\]]+/gi, '$1: [已脱敏]');
+  out = out.replace(/(X-API-Key):\s*[^\s"'`,;&)\]}\\]+/gi, '$1: [已脱敏]');
+  out = out.replace(/\b(client_secret|password|passwd|pwd|api_key|apikey|x-api-key|x_api_key|access_token|refresh_token|token|secret)=([^\s"'`,;&)\]}\\]+)/gi, '$1=[已脱敏]');
+  out = out.replace(/"(password|passwd|pwd|token|access_token|refresh_token|api_key|apikey|x-api-key|x_api_key|secret|client_secret|authorization|cookie|set-cookie)"\s*:\s*"(?:\\.|[^"\\])*"/gi, '"$1":"[已脱敏]"');
+  out = out.replace(/"(password|passwd|pwd|token|access_token|refresh_token|api_key|apikey|x-api-key|x_api_key|secret|client_secret|authorization|cookie|set-cookie)"\s*:\s*([^\s"',}\])]+)/gi, (m, k, v) => (v.startsWith('"') ? m : `"${k}":[已脱敏]`));
+  out = out.replace(/\\"(password|passwd|pwd|token|access_token|refresh_token|api_key|apikey|x-api-key|x_api_key|secret|client_secret|authorization|cookie|set-cookie)\\"\s*:\s*\\"(?:\\(?!\\")|[^\\\r\n])*\\"/gi, '\\"$1\\":\\"[已脱敏]\\"');
   return out;
 }
 
@@ -660,10 +666,11 @@ cases.forEach((c, idx) => {
       const apiPath = (() => {
         try { return new URL(c.api.url).pathname + new URL(c.api.url).search; } catch { return c.api.path || c.api.url; }
       })();
-      stepsText = `1. 发送 ${c.api.method} 请求至 ${apiPath}\n2. 检查响应状态码及业务字段`;
+      const safeApiPath = scrubSecrets(apiPath);
+      stepsText = `1. 发送 ${c.api.method} 请求至 ${safeApiPath}\n2. 检查响应状态码及业务字段`;
       const checks = [`状态码为 ${c.api.expect_status}`];
-      if ((c.api.expect_contains || []).length) checks.push(`响应包含「${c.api.expect_contains.join('、')}」`);
-      if (c.api.expect_json_key) checks.push(`字段「${c.api.expect_json_key}」等于「${c.api.expect_json_value}」`);
+      if ((c.api.expect_contains || []).length) checks.push(`响应包含「${scrubSecrets(c.api.expect_contains.join('、'))}」`);
+      if (c.api.expect_json_key) checks.push(`字段「${scrubSecrets(c.api.expect_json_key)}」等于「${scrubSecrets(c.api.expect_json_value)}」`);
       expectedText = expectedText || checks.join('；');
       testData = testData || (c.api.body ? scrubSecrets(c.api.body).slice(0, 120) : '无请求体');
     } else if (rec) {
@@ -676,19 +683,24 @@ cases.forEach((c, idx) => {
   }
 
   const rawReason = scrubSecrets(String(preItem?.reason ?? run?.reason ?? c.reason ?? ''));
-  const isLocatorIssue = /^(iframe_context_timeout|locator_not_found|replay_timeout|playwright_cli_)/.test(rawReason);
-  let bugId = cm.bug_id || '';
+  const isLocatorIssue = /^(iframe_context_timeout|locator_not_found|replay_timeout|playwright_cli_|agent_browser_)/.test(rawReason);
+  let bugId = scrubSecrets(cm.bug_id || '');
   if (st === '失败' && !isLocatorIssue && !bugId) {
     bugId = `BUG-${String(bugs.length + 1).padStart(3, '0')}`;
   }
   const actualText = scrubSecrets(cm.actual || (c.actual ? String(c.actual) : (run ? humanizeReason(run.reason) : (hasPrecomputedVerdict ? (rawReason ? humanizeReason(rawReason) : st) : '尚未执行'))));
+  const displayCaseId = scrubSecrets(cm.display_id || `TC-${String(idx + 1).padStart(3, '0')}`);
+  const displayModule = scrubSecrets(cm.module || (c.kind === 'api' ? '核心接口' : '页面流程'));
+  const displayFeature = scrubSecrets(cm.feature || stripTechnicalLocators(c.title).slice(0, 18));
+  const displaySeverity = isLocatorIssue ? '脚本/定位' : scrubSecrets(cm.severity || '高');
+  const displayPrecond = scrubSecrets(cm.precondition || `目标系统已可访问（${project.base_url}）`);
   if (st === '失败') {
     const entry = {
       id: isLocatorIssue ? `LOC-${String(locatorIssues.length + 1).padStart(3, '0')}` : bugId,
-      caseId: cm.display_id || `TC-${String(idx + 1).padStart(3, '0')}`,
-      title: cm.bug_title || stripTechnicalLocators(c.title),
-      severity: isLocatorIssue ? '脚本/定位' : (cm.severity || '高'),
-      module: cm.module || (c.kind === 'api' ? '核心接口' : '核心流程'),
+      caseId: displayCaseId,
+      title: scrubSecrets(cm.bug_title || stripTechnicalLocators(c.title)),
+      severity: displaySeverity,
+      module: scrubSecrets(cm.module || (c.kind === 'api' ? '核心接口' : '核心流程')),
       steps: stripTechnicalLocators(stepsText),
       expected: stripTechnicalLocators(expectedText),
       actual: stripTechnicalLocators(actualText),
@@ -701,13 +713,13 @@ cases.forEach((c, idx) => {
   const defaultNote = [rec ? `共 ${rec.steps.length} 步自动校验` : '', evidenceNote].filter(Boolean).join(' · ');
 
   xlsxRows.push([
-    cm.display_id || `TC-${String(idx + 1).padStart(3, '0')}`,
-    cm.module || (c.kind === 'api' ? '核心接口' : '页面流程'),
-    cm.feature || stripTechnicalLocators(c.title).slice(0, 18),
+    displayCaseId,
+    displayModule,
+    displayFeature,
     resolveTestType(cm, c),
     stripTechnicalLocators(cm.title || c.title),
     cm.priority || (st === '失败' ? 'P0' : 'P1'),
-    cm.precondition || `目标系统已可访问（${project.base_url}）`,
+    displayPrecond,
     stripTechnicalLocators(testData || '见操作步骤'),
     stripTechnicalLocators(stepsText),
     stripTechnicalLocators(expectedText),
@@ -741,9 +753,12 @@ const finalBugs = precomputedSummary?.bugs ?? bugs.length;
 const finalLocatorIssues = precomputedSummary?.locator_issues ?? locatorIssues.length;
 const finalReportedRuns = Array.isArray(precomputedSummary?.reported_runs) ? precomputedSummary.reported_runs : reportedRuns;
 
-const summaryMd = `# ${project.name} 测试简报
+const safeProjectName = scrubSecrets(project.name);
+const safeProjectBaseUrl = scrubSecrets(project.base_url);
 
-- **目标地址**：${project.base_url}
+const summaryMd = `# ${safeProjectName} 测试简报
+
+- **目标地址**：${safeProjectBaseUrl}
 - **用例总数**：${finalCases}（通过 **${finalPassed}** / 失败 **${finalFailed}** / 阻塞 **${finalBlocked}** / 待核实 **${finalUnverified}** / 未执行 **${finalUnrun}**）
 - **UI 自动化总步数**：${finalTotalUiSteps} 步
 - **产品缺陷候选数**：${finalBugs}
@@ -761,7 +776,7 @@ writeFileSync(summaryPath, summaryMd, 'utf8');
 
 const fmtEntry = (b) =>
   `## ${b.id}：${b.title}\n\n- **分类/级别**：${b.severity}\n- **所属模块**：${b.module}\n- **关联用例**：${b.caseId}\n- **复现步骤**：\n${b.steps.split('\n').map((l) => `  ${l}`).join('\n')}\n- **预期结果**：${b.expected}\n- **实际结果**：${b.actual}\n`;
-const parts = [`# ${project.name} Bug 清单\n`];
+const parts = [`# ${safeProjectName} Bug 清单\n`];
 parts.push(bugs.length === 0
   ? `## 产品缺陷候选（0 条）\n\n本次执行未发现确认或疑似产品缺陷。\n`
   : `## 产品缺陷候选（${bugs.length} 条）\n\n` + bugs.map(fmtEntry).join('\n---\n\n'));

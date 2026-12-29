@@ -144,7 +144,7 @@ test "mod_security: redact_span redact_bearer and neutralize_script_tag" {
         let red_b = redact_bearer("hdr=${scheme}secret_tok_99${delim}tail")
         let neu = neutralize_script_tag("p1 $tag x </script> $tag y")
         spanned == "a [REDACTED] b [REDACTED] c"
-            && unclosed == "keep {{SECRET:open"
+            && unclosed == "keep [REDACTED]"
             && !red_b.contains("secret_tok_99")
             && red_b.contains("Bearer [REDACTED]")
             && red_b.contains("tail")

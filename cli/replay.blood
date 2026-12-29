@@ -37,7 +37,7 @@ priv fn dismiss_modal_js(st: RecordedStep) -> str {
     let target = if st.target.trim() == "" { "null" } else { pw_locator_js(st.by, st.target) }
     // Even explicit selectors must resolve to a dismiss control inside a visible dialog.
     """
-    () => {
+    (() => {
         const target = $target;
         const dialog = 'dialog[open],[role=dialog],[role=alertdialog],[aria-modal=true],.layui-layer,.el-dialog,.ant-modal,.modal.show';
         const visible = el => {
@@ -74,7 +74,7 @@ priv fn dismiss_modal_js(st: RecordedStep) -> str {
         }
         if (target) return dismiss(target.el) ? 'dismissed' : 'unsafe_or_missing_control';
         return scan(document, 0) ? 'dismissed' : 'noop';
-    }
+    })()
     """
 }
 
@@ -101,6 +101,84 @@ priv fn text_js(st: RecordedStep) -> str {
     let loc = pw_locator_js(st.by, st.target)
     let expected = std.json.encode(st.value)
     "async () => { const deadline = Date.now() + 4000; let last = 'element_not_found'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (res && res.el) { const el = res.el; const t = (el.innerText || el.textContent || ''); if (t.includes($expected)) return 'autoskill:verified'; last = 'text_mismatch'; } else { last = 'element_not_found'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
+}
+
+priv fn classify_ui_error_code(act: str, timed_out: bool, r_out: str, r_err: str) -> str {
+    if timed_out { return "agent_browser_timeout" }
+    if r_err == "agent_browser_spawn_failed" { return "agent_browser_spawn_failed" }
+    if r_err == "invalid_browser_session" { return "invalid_role_session" }
+    let combined = std.text.ascii_lower_str("$r_err\n$r_out")
+    if combined.contains("frame_not_ready") || combined.contains("iframe_context_timeout")
+        || combined.contains("frame not found") || combined.contains("no frame") {
+        return "iframe_context_timeout"
+    }
+    if combined.contains("element_not_found") || combined.contains("element not found")
+        || combined.contains("not found") || combined.contains("no element")
+        || combined.contains("did not match") || combined.contains("locator_not_found") {
+        return "locator_not_found"
+    }
+    if act == "assert_visible" { return "assert_visible_failed" }
+    if act == "assert_text" { return "assert_text_failed" }
+    "step_${act}_failed"
+}
+
+priv fn ui_unquote_eval_text(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        let dec = try { std.json.decode<str>(t)? } catch { std.json.Bad { .. } => t.clone() }
+        return dec
+    }
+    t.clone()
+}
+
+priv fn ui_check_cancel_or_deadline(data_dir: str, run_id: str, deadline_ms: u64, start_ns: u64) -> str needs { std.sys.Clock, std.sys.Fs } {
+    if deadline_ms > 0 {
+        let now_ns = std.sys.Clock.now()
+        let elapsed_ns = if now_ns >= start_ns { now_ns - start_ns } else { 0 }
+        let limit_ns = if deadline_ms > u64.MAX / 1_000_000 { u64.MAX } else { deadline_ms * 1_000_000 }
+        if elapsed_ns >= limit_ns {
+            return "replay_timeout"
+        }
+    }
+    if load_state(data_dir) is .Some(st) {
+        if st.runs.find_index({ r => r.id == run_id }) is .Some(idx) {
+            if st.runs[idx].status != "running" {
+                return "replay_cancelled"
+            }
+        }
+    }
+    ""
+}
+
+priv fn expand_env_placeholders_tracking(raw: str, mut ctx: ab_FlowContext) -> str needs { std.sys.Env } {
+    let out = ""
+    let rest = raw.clone()
+    let open = r"${ENV:"
+    let guard: u64 = 0
+    while guard < 64 {
+        let start = rest.find(open) ?? { out.push(rest); return out }
+        out.push(rest[0..start])
+        let after = rest[start + open.len()..rest.len()]
+        let end = after.find("}") ?? { out.push(rest[start..rest.len()]); return out }
+        let name = after[0..end].trim()
+        if is_valid_var_name(name) {
+            let val = std.sys.Env.var(name) ?? ""
+            ab_ctx_record_secret(mut ctx, val)
+            out.push(val)
+        }
+        rest = after[end + 1..after.len()].clone()
+        guard += 1
+    }
+    out.push(rest)
+    out
+}
+
+priv fn replay_deadline_ms() -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("AUTOSKILL_REPLAY_DEADLINE_MS") is .Some(raw) {
+        let parsed = std.num.parse_u64(raw.trim()) ?? 0
+        if parsed > 0 { return parsed }
+    }
+    180_000
 }
 
 priv fn screenshot_path(data_dir: str, run_id: str, number: u64, create: bool) -> Option<str> needs { std.sys.Fs } {
@@ -139,15 +217,25 @@ priv fn run_ui_replay(data_dir: str, run_id: str, steps: Vec<RecordedStep>, head
     let state_dir = std.path.join(data_dir, "browser-states")
     let ctx = ab_ctx_new(base_session, state_dir, 16)
     defer { let _ = ab_run_cleanup(mut ctx) }
+    let deadline_ms = replay_deadline_ms()
+    let start_ns = std.sys.Clock.now()
     let saw_goto = false
     let current_role = "default"
     let active_parent: i64 = -1
     let emitted_steps: u64 = 0
     let i: u64 = 0
     while i < steps.len() {
+        let abort_reason = ui_check_cancel_or_deadline(data_dir, run_id, deadline_ms, start_ns)
+        if abort_reason != "" {
+            return (abort_reason, emitted_steps)
+        }
         let st = steps[i]
         let act = std.text.ascii_lower_str(st.action.trim())
-        let step_val_raw = if act == "fill" || act == "select" { expand_env_placeholders(st.value) } else { st.value.clone() }
+        let step_val_raw = if act == "fill" || act == "select" || act == "setup" || act == "assert_text" {
+            expand_env_placeholders_tracking(st.value, mut ctx)
+        } else {
+            st.value.clone()
+        }
         let step_val = ab_ctx_expand_vars(ctx, step_val_raw)
         let step_target = ab_ctx_expand_vars(ctx, st.target)
         let expanded_step = RecordedStep {
@@ -210,7 +298,7 @@ priv fn run_ui_replay(data_dir: str, run_id: str, steps: Vec<RecordedStep>, head
                 if !r_ok {
                     fail_code = if timed_out { "replay_timeout" } else if r_err == "agent_browser_spawn_failed" { "agent_browser_spawn_failed" } else { "extract_var_failed" }
                     fail_msg = format_ui_failure(i, st, fail_code, if r_err.trim() != "" { r_err } else { r_out })
-                } else if !ab_apply_extracted_var(mut ctx, step_val, r_out) {
+                } else if !ab_apply_extracted_var(mut ctx, step_val, ui_unquote_eval_text(r_out)) {
                     fail_code = "extract_var_invalid_name"
                     fail_msg = format_ui_failure(i, st, fail_code, step_val)
                 } else {
@@ -257,13 +345,14 @@ priv fn run_ui_replay(data_dir: str, run_id: str, steps: Vec<RecordedStep>, head
             let timeout_ns: u64 = 15_000_000_000
             let cmds = ab_step_to_commands(expanded_step, ctx.session, false, false)
             let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
-            step_ok = r_ok && (r_out == "\"dismissed\"" || r_out == "\"noop\"" || r_out == "dismissed" || r_out == "noop")
+            let out_clean = ui_unquote_eval_text(r_out)
+            step_ok = r_ok && (out_clean == "dismissed" || out_clean == "noop")
             if !step_ok {
                 fail_code = if r_to { "agent_browser_timeout" } else if r_err == "agent_browser_spawn_failed" { r_err.clone() } else { "step_dismiss_modal_failed" }
                 let detail = if r_err.trim() != "" { r_err } else { r_out }
                 fail_msg = format_ui_failure(i, st, fail_code, detail)
             }
-        } else if act == "assert_visible" || act == "assert_text" {
+        } else if act == "assert_visible" {
             let timeout_ns: u64 = 15_000_000_000
             let cmds = ab_step_to_commands(expanded_step, ctx.session, false, false)
             if cmds.len() == 0 {
@@ -272,16 +361,44 @@ priv fn run_ui_replay(data_dir: str, run_id: str, steps: Vec<RecordedStep>, head
             } else {
                 let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
                 if !r_ok {
-                    fail_code = if r_to { "replay_timeout" }
-                        else if r_err == "agent_browser_spawn_failed" { "agent_browser_spawn_failed" }
-                        else if r_out.contains("frame") { "iframe_context_timeout" }
-                        else if r_out.contains("not found") { "locator_not_found" }
-                        else if act == "assert_visible" { "assert_visible_failed" }
-                        else { "assert_text_failed" }
+                    fail_code = classify_ui_error_code(act, r_to, r_out, r_err)
                     let detail = if r_err.trim() != "" { r_err } else { r_out }
                     fail_msg = format_ui_failure(i, st, fail_code, detail)
                 } else {
-                    step_ok = true
+                    let vis_val = ui_unquote_eval_text(r_out).trim()
+                    if vis_val == "true" {
+                        step_ok = true
+                    } else {
+                        fail_code = "assert_visible_failed"
+                        fail_msg = format_ui_failure(i, st, fail_code, "element not visible: $vis_val")
+                    }
+                }
+            }
+        } else if act == "assert_text" {
+            let timeout_ns: u64 = 15_000_000_000
+            if step_val.trim() == "" {
+                fail_code = "assert_text_failed"
+                fail_msg = format_ui_failure(i, st, fail_code, "expected text is empty after expansion")
+            } else {
+                let cmds = ab_step_to_commands(expanded_step, ctx.session, false, false)
+                if cmds.len() == 0 {
+                    fail_code = "unstable_or_invalid_locator"
+                    fail_msg = format_ui_failure(i, st, fail_code, step_target)
+                } else {
+                    let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
+                    if !r_ok {
+                        fail_code = classify_ui_error_code(act, r_to, r_out, r_err)
+                        let detail = if r_err.trim() != "" { r_err } else { r_out }
+                        fail_msg = format_ui_failure(i, st, fail_code, detail)
+                    } else {
+                        let actual_text = ui_unquote_eval_text(r_out)
+                        if actual_text.contains(step_val) {
+                            step_ok = true
+                        } else {
+                            fail_code = "assert_text_failed"
+                            fail_msg = format_ui_failure(i, st, fail_code, "expected text not found")
+                        }
+                    }
                 }
             }
         } else {
@@ -295,17 +412,25 @@ priv fn run_ui_replay(data_dir: str, run_id: str, steps: Vec<RecordedStep>, head
             } else {
                 let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
                 if !r_ok {
-                    fail_code = if r_to { "agent_browser_timeout" }
-                        else if r_err == "agent_browser_spawn_failed" { r_err.clone() }
-                        else if r_out.contains("frame_not_ready") { "iframe_context_timeout" }
-                        else if r_out.contains("element_not_found") { "locator_not_found" }
-                        else { "step_${act}_failed" }
+                    fail_code = classify_ui_error_code(act, r_to, r_out, r_err)
                     let detail = if r_err.trim() != "" && r_err != "step_${act}_failed" { r_err } else { r_out }
                     fail_msg = format_ui_failure(i, st, fail_code, detail)
                 } else {
-                    step_ok = true
+                    let out_clean = ui_unquote_eval_text(r_out)
+                    if out_clean == "element_not_found" || out_clean.starts_with("frame_not_ready") {
+                        fail_code = classify_ui_error_code(act, false, out_clean, "")
+                        fail_msg = format_ui_failure(i, st, fail_code, out_clean)
+                    } else {
+                        step_ok = true
+                    }
                 }
             }
+        }
+
+        // Retroactively redact any expanded runtime secret values before persisting or returning.
+        if !step_ok {
+            fail_code = ab_redact_runtime_secrets(ctx, fail_code)
+            fail_msg = ab_redact_runtime_secrets(ctx, fail_msg)
         }
 
         // Persist step immediately after execution (NEVER hold a DB tx while browser runs).

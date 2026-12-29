@@ -607,6 +607,7 @@ priv fn is_locator_or_timing_reason(reason: str) -> bool {
         || reason.starts_with("locator_not_found")
         || reason.starts_with("replay_timeout")
         || reason.starts_with("playwright_cli_")
+        || reason.starts_with("agent_browser_")
 }
 
 priv fn build_report(state: PersistedState, pid: str, part: str) -> (str, str) {
@@ -954,7 +955,7 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
             let not_run: u64 = if rp + rf + rb > 0 { 0 } else { 1 }
             let case_title = r.case_id.clone()
             if find_case_index(state.cases, r.project_id, r.case_id) is .Some(ci) {
-                case_title = state.cases[ci].title.clone()
+                case_title = scrub_text(state.cases[ci].title, 200)
             }
             let rstatus = if rp == 1 { "Pass" } else if rf == 1 { "Fail" } else if rb == 1 { "Blocked" } else if norm == "running" { "Running" }
                 else if norm == "queued" { "Queued" } else { r.status.clone() }
