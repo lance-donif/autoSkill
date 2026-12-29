@@ -547,8 +547,20 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
         return (2, "{\"error\":\"invalid_replay_args\"}")
     }
     let .Some(state) = load_state(data_dir) else { return (3, "{\"error\":\"db_read_failed\"}") }
-    for r in state.runs {
-        if r.id == run_id { return (2, "{\"error\":\"duplicate_run_id\"}") }
+    let claiming_queued = false
+    let queued_idx: u64 = 0
+    let ri_chk: u64 = 0
+    while ri_chk < state.runs.len() {
+        let r = state.runs[ri_chk]
+        if r.id == run_id {
+            if r.status == "queued" && r.project_id == project_id && r.case_id == case_id {
+                claiming_queued = true
+                queued_idx = ri_chk
+            } else {
+                return (2, "{\"error\":\"duplicate_run_id\"}")
+            }
+        }
+        ri_chk += 1
     }
     let project_base = ""
     let selected_proj = ProjectItem { id: project_id.clone(), name: "", base_url: "" }
@@ -607,17 +619,29 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
         if !found { return (2, "{\"error\":\"no_finalized_recording\"}") }
     }
     let snap_cfg_ver = canon_config_version(state.settings, selected_proj)
-    let (ok_start, start_err) = start_run_record(mut state, RunItem {
-        id: run_id.clone(), project_id: project_id.clone(), case_id: case_id.clone(),
-        status: "running", reason: "", kind: kind.clone(),
-        recording_id: recording_id.clone(),
-        case_version: snap_case_ver,
-        recording_version: snap_rec_ver,
-        api_version: snap_api_ver,
-        config_version: snap_cfg_ver,
-        version_scheme: "AUTOSKILL_CANON_V1"
-    })
-    if !ok_start { return (2, "{\"error\":${std.json.encode(start_err)}}") }
+    if claiming_queued {
+        state.runs[queued_idx].status = "running"
+        state.runs[queued_idx].reason = ""
+        state.runs[queued_idx].kind = kind.clone()
+        state.runs[queued_idx].recording_id = recording_id.clone()
+        state.runs[queued_idx].case_version = snap_case_ver
+        state.runs[queued_idx].recording_version = snap_rec_ver
+        state.runs[queued_idx].api_version = snap_api_ver
+        state.runs[queued_idx].config_version = snap_cfg_ver
+        state.runs[queued_idx].version_scheme = "AUTOSKILL_CANON_V1"
+    } else {
+        let (ok_start, start_err) = start_run_record(mut state, RunItem {
+            id: run_id.clone(), project_id: project_id.clone(), case_id: case_id.clone(),
+            status: "running", reason: "", kind: kind.clone(),
+            recording_id: recording_id.clone(),
+            case_version: snap_case_ver,
+            recording_version: snap_rec_ver,
+            api_version: snap_api_ver,
+            config_version: snap_cfg_ver,
+            version_scheme: "AUTOSKILL_CANON_V1"
+        })
+        if !ok_start { return (2, "{\"error\":${std.json.encode(start_err)}}") }
+    }
     if !save_state(data_dir, mut state) { return (3, "{\"error\":\"db_write_failed\"}") }
     let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
     let reason = ""

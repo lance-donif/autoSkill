@@ -4,22 +4,43 @@ namespace autoskill_bin
 // task_worker.blood — Canonical 8-state task lifecycle & worker lease protocol
 //
 // Pure state-machine and idempotency primitives for task scheduling, worker
-// claiming, heartbeats, result commits, cancellation, and crash recovery.
+// claiming, heartbeats, result commits, cancellation, crash recovery,
+// reconciliation, and linked retry attempts.
 // Never mutates persisted state or performs I/O.
+//
+// Safety invariants (aligned with formal/TaskWorker.qnt):
+//   - NoDirectRunningToClaimed: commit rejects running->claimed/queued
+//   - InterruptedIsStrictlyTerminal: interrupted is absorbing per attempt
+//   - NoCommitAfterLeaseExpiry: commit checks now_ms < lease_until_ms & !cancel
+//   - FencingExclusivity: token != old_tok on claim/reclaim, lease overflow guard
+//   - WriteInFlightPreserved: failed/blocked/cancelled/interrupted keep flag + cleanup
+//   - IdempotentRetrySpawn: retries create a new linked attempt transferring idem key
 // ============================================================================
+
+priv const WORKER_I64_MAX: i64 = 9223372036854775807
 
 @derive(std.Json)
 priv struct WorkerTaskRecord {
     id: str
+    project_id: str = ""
+    idempotency_key: str = ""
+    parent_id: str = ""
     status: str = "queued"
     revision: u64 = 0
     claim_token: str = ""
     worker_id: str = ""
     lease_until_ms: i64 = 0
     last_heartbeat_ms: i64 = 0
+    deadline_ms: i64 = 0
     completed_steps: u64 = 0
     write_in_flight: bool = false
     cleanup_pending: bool = false
+    cancel_requested: bool = false
+    effect_applied: bool = false
+    recon_state: str = "unknown"
+    is_final_step: bool = false
+    attempt: u64 = 0
+    max_attempts: u64 = 1
     priority: u64 = 0
     evidence_paths: Vec<str> = []
     issued_actions: u64 = 0
@@ -97,6 +118,12 @@ priv struct WorkerCancelAuditResult {
     event: WorkerEvent
 }
 
+priv fn worker_checked_add_ms(base: i64, delta: i64) -> Option<i64> {
+    if delta <= 0 { return .None }
+    if base > WORKER_I64_MAX - delta { return .None }
+    .Some(base + delta)
+}
+
 priv fn worker_clone_str_vec(items: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     for item in items {
@@ -122,15 +149,25 @@ priv fn worker_clone_event(ev: WorkerEvent) -> WorkerEvent {
 priv fn worker_clone_record(task: WorkerTaskRecord) -> WorkerTaskRecord {
     WorkerTaskRecord {
         id: task.id.clone(),
+        project_id: task.project_id.clone(),
+        idempotency_key: task.idempotency_key.clone(),
+        parent_id: task.parent_id.clone(),
         status: task.status.clone(),
         revision: task.revision,
         claim_token: task.claim_token.clone(),
         worker_id: task.worker_id.clone(),
         lease_until_ms: task.lease_until_ms,
         last_heartbeat_ms: task.last_heartbeat_ms,
+        deadline_ms: task.deadline_ms,
         completed_steps: task.completed_steps,
         write_in_flight: task.write_in_flight,
         cleanup_pending: task.cleanup_pending,
+        cancel_requested: task.cancel_requested,
+        effect_applied: task.effect_applied,
+        recon_state: task.recon_state.clone(),
+        is_final_step: task.is_final_step,
+        attempt: task.attempt,
+        max_attempts: task.max_attempts,
         priority: task.priority,
         evidence_paths: worker_clone_str_vec(task.evidence_paths),
         issued_actions: task.issued_actions
@@ -179,6 +216,13 @@ priv fn worker_is_terminal_status(status: str) -> bool {
         || status == "interrupted"
 }
 
+priv fn worker_is_valid_recon_state(rs: str) -> bool {
+    rs == "unknown" || rs == "observed_applied" || rs == "observed_not_applied"
+}
+
+// Strict lifecycle transition matrix aligned with formal/TaskWorker.qnt.
+// Note: expired-lease reclaim uses worker_claim_task explicitly rather than
+// permitting direct running->claimed commits.
 priv fn worker_can_transition(from_status: str, to_status: str) -> bool {
     if !worker_is_valid_status(from_status) || !worker_is_valid_status(to_status) {
         return false
@@ -187,15 +231,38 @@ priv fn worker_can_transition(from_status: str, to_status: str) -> bool {
         return to_status == "claimed" || to_status == "cancelled" || to_status == "blocked"
     }
     if from_status == "claimed" {
-        return to_status == "claimed"
-            || to_status == "running"
+        return to_status == "running"
             || to_status == "failed"
             || to_status == "blocked"
             || to_status == "cancelled"
             || to_status == "interrupted"
     }
     if from_status == "running" {
-        return to_status == "claimed"
+        return to_status == "passed"
+            || to_status == "failed"
+            || to_status == "blocked"
+            || to_status == "cancelled"
+            || to_status == "interrupted"
+    }
+    false
+}
+
+// Commit-only transition check (NoDirectRunningToClaimed):
+// worker_commit_result may keep running->running for step progress, or move
+// to a terminal status, but NEVER backward to claimed or queued.
+priv fn worker_can_commit_transition(from_status: str, to_status: str) -> bool {
+    if !worker_is_valid_status(from_status) || !worker_is_valid_status(to_status) {
+        return false
+    }
+    if from_status == "claimed" {
+        return to_status == "running"
+            || to_status == "failed"
+            || to_status == "blocked"
+            || to_status == "cancelled"
+            || to_status == "interrupted"
+    }
+    if from_status == "running" {
+        return to_status == "running"
             || to_status == "passed"
             || to_status == "failed"
             || to_status == "blocked"
@@ -210,6 +277,10 @@ priv fn worker_is_lease_expired(task: WorkerTaskRecord, now_ms: i64) -> bool {
         return false
     }
     now_ms >= task.lease_until_ms
+}
+
+priv fn worker_is_deadline_expired(task: WorkerTaskRecord, now_ms: i64) -> bool {
+    task.deadline_ms > 0 && now_ms >= task.deadline_ms
 }
 
 priv fn worker_claim_task(
@@ -231,23 +302,24 @@ priv fn worker_claim_task(
     if lease_ms <= 0 {
         return worker_reject(task, "invalid_lease", false, false)
     }
+    if task.cancel_requested {
+        return worker_reject(task, "task_cancelled", task.write_in_flight, false)
+    }
+    let .Some(lease_until) = worker_checked_add_ms(now_ms, lease_ms) else {
+        return worker_reject(task, "lease_overflow", task.write_in_flight, false)
+    }
 
     if task.status == "queued" {
-        let next = WorkerTaskRecord {
-            id: task.id.clone(),
-            status: "claimed",
-            revision: task.revision + 1,
-            claim_token: token.clone(),
-            worker_id: worker_id.clone(),
-            lease_until_ms: now_ms + lease_ms,
-            last_heartbeat_ms: now_ms,
-            completed_steps: task.completed_steps,
-            write_in_flight: task.write_in_flight,
-            cleanup_pending: task.cleanup_pending,
-            priority: task.priority,
-            evidence_paths: worker_clone_str_vec(task.evidence_paths),
-            issued_actions: task.issued_actions
+        if worker_is_deadline_expired(task, now_ms) {
+            return worker_reject(task, "deadline_expired", task.write_in_flight, false)
         }
+        let next = worker_clone_record(task)
+        next.status = "claimed"
+        next.revision = task.revision + 1
+        next.claim_token = token.clone()
+        next.worker_id = worker_id.clone()
+        next.lease_until_ms = lease_until
+        next.last_heartbeat_ms = now_ms
         return WorkerTransitionResult {
             ok: true,
             idempotent: false,
@@ -262,24 +334,22 @@ priv fn worker_claim_task(
         if !worker_is_lease_expired(task, now_ms) {
             return worker_reject(task, "lease_active", task.write_in_flight, false)
         }
+        if worker_is_deadline_expired(task, now_ms) {
+            return worker_reject(task, "deadline_expired", task.write_in_flight, false)
+        }
         if task.write_in_flight {
             return worker_reject(task, "write_in_flight_needs_reconciliation", true, false)
         }
-        let next = WorkerTaskRecord {
-            id: task.id.clone(),
-            status: "claimed",
-            revision: task.revision + 1,
-            claim_token: token.clone(),
-            worker_id: worker_id.clone(),
-            lease_until_ms: now_ms + lease_ms,
-            last_heartbeat_ms: now_ms,
-            completed_steps: task.completed_steps,
-            write_in_flight: task.write_in_flight,
-            cleanup_pending: task.cleanup_pending,
-            priority: task.priority,
-            evidence_paths: worker_clone_str_vec(task.evidence_paths),
-            issued_actions: task.issued_actions
+        if token == task.claim_token {
+            return worker_reject(task, "token_reused", task.write_in_flight, false)
         }
+        let next = worker_clone_record(task)
+        next.status = "claimed"
+        next.revision = task.revision + 1
+        next.claim_token = token.clone()
+        next.worker_id = worker_id.clone()
+        next.lease_until_ms = lease_until
+        next.last_heartbeat_ms = now_ms
         return WorkerTransitionResult {
             ok: true,
             idempotent: false,
@@ -291,7 +361,7 @@ priv fn worker_claim_task(
     }
 
     let needs_reconcile = task.status == "interrupted" && task.write_in_flight
-    let can_retry = task.status == "interrupted" && !task.write_in_flight
+    let can_retry = task.status == "interrupted" && !task.write_in_flight && !task.effect_applied
     worker_reject(task, "not_claimable", needs_reconcile, can_retry)
 }
 
@@ -307,6 +377,9 @@ priv fn worker_heartbeat(
     if worker_is_terminal_status(task.status) {
         return worker_reject(task, "task_terminal", task.write_in_flight, false)
     }
+    if task.cancel_requested {
+        return worker_reject(task, "task_cancelled", task.write_in_flight, false)
+    }
     if task.status != "claimed" && task.status != "running" {
         return worker_reject(task, "not_active", false, false)
     }
@@ -319,21 +392,15 @@ priv fn worker_heartbeat(
     if worker_is_lease_expired(task, now_ms) {
         return worker_reject(task, "lease_expired", task.write_in_flight, !task.write_in_flight)
     }
-    let next = WorkerTaskRecord {
-        id: task.id.clone(),
-        status: task.status.clone(),
-        revision: task.revision,
-        claim_token: task.claim_token.clone(),
-        worker_id: task.worker_id.clone(),
-        lease_until_ms: now_ms + lease_ms,
-        last_heartbeat_ms: now_ms,
-        completed_steps: task.completed_steps,
-        write_in_flight: task.write_in_flight,
-        cleanup_pending: task.cleanup_pending,
-        priority: task.priority,
-        evidence_paths: worker_clone_str_vec(task.evidence_paths),
-        issued_actions: task.issued_actions
+    if worker_is_deadline_expired(task, now_ms) {
+        return worker_reject(task, "deadline_expired", task.write_in_flight, !task.write_in_flight)
     }
+    let .Some(lease_until) = worker_checked_add_ms(now_ms, lease_ms) else {
+        return worker_reject(task, "lease_overflow", task.write_in_flight, false)
+    }
+    let next = worker_clone_record(task)
+    next.lease_until_ms = lease_until
+    next.last_heartbeat_ms = now_ms
     WorkerTransitionResult {
         ok: true,
         idempotent: false,
@@ -349,7 +416,8 @@ priv fn worker_commit_result(
     token: str,
     expected_revision: u64,
     new_status: str,
-    completed_steps: u64
+    completed_steps: u64,
+    now_ms: i64
 ) -> WorkerTransitionResult {
     if !worker_is_valid_status(task.status) || !worker_is_valid_status(new_status) {
         return worker_reject(task, "invalid_status", false, false)
@@ -362,44 +430,54 @@ priv fn worker_commit_result(
         return WorkerTransitionResult {
             ok: true,
             idempotent: true,
-            needs_reconciliation: task.write_in_flight && (task.status == "interrupted" || task.status == "cancelled"),
+            needs_reconciliation: task.write_in_flight && (task.status == "interrupted" || task.status == "cancelled" || task.status == "failed" || task.status == "blocked"),
             allow_retry: false,
             reason: "already_terminal",
             task: worker_clone_record(task)
         }
     }
+    if task.cancel_requested {
+        return worker_reject(task, "task_cancelled", task.write_in_flight, false)
+    }
     if expected_revision != task.revision {
         return worker_reject(task, "stale_revision", task.write_in_flight, false)
     }
-    if !worker_can_transition(task.status, new_status) {
+    // NoCommitAfterLeaseExpiry
+    if worker_is_lease_expired(task, now_ms) {
+        return worker_reject(task, "lease_expired", task.write_in_flight, !task.write_in_flight)
+    }
+    // NoDirectRunningToClaimed (also forbids claimed/queued commits)
+    if !worker_can_commit_transition(task.status, new_status) {
         return worker_reject(task, "invalid_transition", task.write_in_flight, false)
+    }
+    if new_status == "passed" && task.write_in_flight {
+        return worker_reject(task, "write_in_flight_unresolved", true, false)
     }
 
     let next_steps = if completed_steps > task.completed_steps { completed_steps } else { task.completed_steps }
     let terminal = worker_is_terminal_status(new_status)
     let next_write_in_flight = if new_status == "passed" { false } else { task.write_in_flight }
-    let next_cleanup = if new_status == "cancelled" || (new_status == "interrupted" && task.write_in_flight) {
+    let next_cleanup = if new_status == "cancelled" || ((new_status == "interrupted" || new_status == "failed" || new_status == "blocked") && task.write_in_flight) {
         true
     } else {
         task.cleanup_pending
     }
-    let next = WorkerTaskRecord {
-        id: task.id.clone(),
-        status: new_status.clone(),
-        revision: task.revision + 1,
-        claim_token: task.claim_token.clone(),
-        worker_id: task.worker_id.clone(),
-        lease_until_ms: if terminal { 0 } else { task.lease_until_ms },
-        last_heartbeat_ms: task.last_heartbeat_ms,
-        completed_steps: next_steps,
-        write_in_flight: next_write_in_flight,
-        cleanup_pending: next_cleanup,
-        priority: task.priority,
-        evidence_paths: worker_clone_str_vec(task.evidence_paths),
-        issued_actions: task.issued_actions
+    let next = worker_clone_record(task)
+    next.status = new_status.clone()
+    next.revision = task.revision + 1
+    next.lease_until_ms = if terminal { 0 } else { task.lease_until_ms }
+    if new_status == "cancelled" || new_status == "interrupted" {
+        next.claim_token = ""
     }
-    let needs_reconcile = next_write_in_flight && (new_status == "interrupted" || new_status == "cancelled")
-    let can_retry = !next_write_in_flight && new_status != "cancelled" && new_status != "passed" && terminal
+    if new_status == "cancelled" {
+        next.cancel_requested = true
+    }
+    next.completed_steps = next_steps
+    next.write_in_flight = next_write_in_flight
+    next.cleanup_pending = next_cleanup
+
+    let needs_reconcile = next_write_in_flight && (new_status == "interrupted" || new_status == "cancelled" || new_status == "failed" || new_status == "blocked")
+    let can_retry = !next_write_in_flight && !next.effect_applied && new_status != "cancelled" && new_status != "passed" && terminal
     WorkerTransitionResult {
         ok: true,
         idempotent: false,
@@ -434,21 +512,14 @@ priv fn worker_cancel_task(
         return worker_reject(task, "already_terminal", task.write_in_flight, false)
     }
     let next_cleanup = if task.write_in_flight { true } else { task.cleanup_pending }
-    let next = WorkerTaskRecord {
-        id: task.id.clone(),
-        status: "cancelled",
-        revision: task.revision + 1,
-        claim_token: "",
-        worker_id: task.worker_id.clone(),
-        lease_until_ms: 0,
-        last_heartbeat_ms: task.last_heartbeat_ms,
-        completed_steps: task.completed_steps,
-        write_in_flight: task.write_in_flight,
-        cleanup_pending: next_cleanup,
-        priority: task.priority,
-        evidence_paths: worker_clone_str_vec(task.evidence_paths),
-        issued_actions: task.issued_actions
-    }
+    let next = worker_clone_record(task)
+    next.status = "cancelled"
+    next.revision = task.revision + 1
+    next.claim_token = ""
+    next.worker_id = ""
+    next.lease_until_ms = 0
+    next.cancel_requested = true
+    next.cleanup_pending = next_cleanup
     WorkerTransitionResult {
         ok: true,
         idempotent: false,
@@ -471,7 +542,7 @@ priv fn worker_mark_interrupted(
             ok: true,
             idempotent: true,
             needs_reconciliation: task.write_in_flight,
-            allow_retry: !task.write_in_flight,
+            allow_retry: !task.write_in_flight && !task.effect_applied,
             reason: "already_interrupted",
             task: worker_clone_record(task)
         }
@@ -481,57 +552,382 @@ priv fn worker_mark_interrupted(
     }
     let next_cleanup = if task.write_in_flight { true } else { task.cleanup_pending }
     let next_heartbeat = if task.last_heartbeat_ms == 0 { now_ms } else { task.last_heartbeat_ms }
-    let next = WorkerTaskRecord {
-        id: task.id.clone(),
-        status: "interrupted",
-        revision: task.revision + 1,
-        claim_token: "",
-        worker_id: task.worker_id.clone(),
-        lease_until_ms: 0,
-        last_heartbeat_ms: next_heartbeat,
-        completed_steps: task.completed_steps,
-        write_in_flight: task.write_in_flight,
-        cleanup_pending: next_cleanup,
-        priority: task.priority,
-        evidence_paths: worker_clone_str_vec(task.evidence_paths),
-        issued_actions: task.issued_actions
-    }
+    let next = worker_clone_record(task)
+    next.status = "interrupted"
+    next.revision = task.revision + 1
+    next.claim_token = ""
+    next.worker_id = ""
+    next.lease_until_ms = 0
+    next.last_heartbeat_ms = next_heartbeat
+    next.cleanup_pending = next_cleanup
     let reason = if task.write_in_flight { "interrupted_needs_reconciliation" } else { "interrupted" }
     WorkerTransitionResult {
         ok: true,
         idempotent: false,
         needs_reconciliation: task.write_in_flight,
-        allow_retry: !task.write_in_flight,
+        allow_retry: !task.write_in_flight && !task.effect_applied,
         reason: reason,
         task: next
     }
 }
 
+// Reconcile an interrupted task WITHOUT mutating its terminal status off "interrupted"
+// (InterruptedIsStrictlyTerminal). Records recon_state, clears write_in_flight &
+// cleanup_pending once external state is known, and advances completed_steps only
+// when observed_applied (respecting is_final_step vs intermediate step).
+priv fn worker_reconcile_interrupted(
+    task: WorkerTaskRecord,
+    now_ms: i64,
+    observed_state_known: bool,
+    observed_applied: bool,
+    is_final_step: bool
+) -> WorkerRecoveryResult {
+    if !worker_is_valid_status(task.status) {
+        let ev = WorkerEvent {
+            task_id: task.id.clone(),
+            kind: "recovery_rejected",
+            worker_id: task.worker_id.clone(),
+            token: "",
+            revision: task.revision,
+            status: task.status.clone(),
+            reason: "invalid_status",
+            mutated: false,
+            at_ms: now_ms
+        }
+        return WorkerRecoveryResult {
+            ok: false,
+            reconcile_required: false,
+            allow_retry: false,
+            duplicate_write_avoided: false,
+            reason: "invalid_status",
+            task: worker_clone_record(task),
+            event: ev
+        }
+    }
+    if task.status != "claimed" && task.status != "running" && task.status != "interrupted" {
+        let ev = WorkerEvent {
+            task_id: task.id.clone(),
+            kind: "recovery_rejected",
+            worker_id: task.worker_id.clone(),
+            token: "",
+            revision: task.revision,
+            status: task.status.clone(),
+            reason: "not_recoverable",
+            mutated: false,
+            at_ms: now_ms
+        }
+        return WorkerRecoveryResult {
+            ok: false,
+            reconcile_required: false,
+            allow_retry: false,
+            duplicate_write_avoided: false,
+            reason: "not_recoverable",
+            task: worker_clone_record(task),
+            event: ev
+        }
+    }
+
+    if task.write_in_flight {
+        if !observed_state_known {
+            let needs_rev_bump = task.status != "interrupted"
+            let next = worker_clone_record(task)
+            next.status = "interrupted"
+            next.revision = if needs_rev_bump { task.revision + 1 } else { task.revision }
+            next.claim_token = ""
+            next.worker_id = ""
+            next.lease_until_ms = 0
+            next.last_heartbeat_ms = if task.last_heartbeat_ms == 0 { now_ms } else { task.last_heartbeat_ms }
+            next.write_in_flight = true
+            next.cleanup_pending = true
+            next.recon_state = "unknown"
+            let ev = WorkerEvent {
+                task_id: next.id.clone(),
+                kind: "recovery_blocked",
+                worker_id: "",
+                token: "",
+                revision: next.revision,
+                status: next.status.clone(),
+                reason: "reconcile_required",
+                mutated: needs_rev_bump,
+                at_ms: now_ms
+            }
+            return WorkerRecoveryResult {
+                ok: false,
+                reconcile_required: true,
+                allow_retry: false,
+                duplicate_write_avoided: false,
+                reason: "reconcile_required",
+                task: next,
+                event: ev
+            }
+        }
+        if observed_applied {
+            // Write already took effect externally: stay strictly "interrupted",
+            // mark observed_applied, clear write_in_flight & cleanup_pending,
+            // advance completed_steps without re-running the side effect.
+            let next = worker_clone_record(task)
+            next.status = "interrupted"
+            next.revision = task.revision + 1
+            next.claim_token = ""
+            next.worker_id = ""
+            next.lease_until_ms = 0
+            next.last_heartbeat_ms = if task.last_heartbeat_ms == 0 { now_ms } else { task.last_heartbeat_ms }
+            if is_final_step || task.completed_steps < task.issued_actions || task.issued_actions == 0 {
+                next.completed_steps = task.completed_steps + 1
+            }
+            next.write_in_flight = false
+            next.cleanup_pending = false
+            next.effect_applied = true
+            next.recon_state = "observed_applied"
+            next.is_final_step = is_final_step
+            let ev = WorkerEvent {
+                task_id: next.id.clone(),
+                kind: "recovery_reconciled",
+                worker_id: "",
+                token: "",
+                revision: next.revision,
+                status: next.status.clone(),
+                reason: "reconciled_applied",
+                mutated: true,
+                at_ms: now_ms
+            }
+            return WorkerRecoveryResult {
+                ok: true,
+                reconcile_required: false,
+                allow_retry: false,
+                duplicate_write_avoided: true,
+                reason: "reconciled_applied",
+                task: next,
+                event: ev
+            }
+        }
+        // Confirmed NOT applied: stay strictly "interrupted" and authorize
+        // a linked retry attempt via worker_spawn_retry_attempt.
+        let next = worker_clone_record(task)
+        next.status = "interrupted"
+        next.revision = task.revision + 1
+        next.claim_token = ""
+        next.worker_id = ""
+        next.lease_until_ms = 0
+        next.last_heartbeat_ms = if task.last_heartbeat_ms == 0 { now_ms } else { task.last_heartbeat_ms }
+        next.write_in_flight = false
+        next.cleanup_pending = false
+        next.effect_applied = false
+        next.recon_state = "observed_not_applied"
+        next.is_final_step = is_final_step
+        let ev = WorkerEvent {
+            task_id: next.id.clone(),
+            kind: "recovery_reconciled",
+            worker_id: "",
+            token: "",
+            revision: next.revision,
+            status: next.status.clone(),
+            reason: "reconciled_not_applied_retryable",
+            mutated: true,
+            at_ms: now_ms
+        }
+        return WorkerRecoveryResult {
+            ok: true,
+            reconcile_required: false,
+            allow_retry: true,
+            duplicate_write_avoided: false,
+            reason: "reconciled_not_applied_retryable",
+            task: next,
+            event: ev
+        }
+    }
+
+    // Non-write task: keep status strictly "interrupted" (if already interrupted,
+    // idempotent without spurious revision bump); authorize linked retry attempt.
+    let needs_rev_bump = task.status != "interrupted"
+    let next = worker_clone_record(task)
+    next.status = "interrupted"
+    next.revision = if needs_rev_bump { task.revision + 1 } else { task.revision }
+    next.claim_token = ""
+    next.worker_id = ""
+    next.lease_until_ms = 0
+    next.last_heartbeat_ms = if task.last_heartbeat_ms == 0 { now_ms } else { task.last_heartbeat_ms }
+    next.write_in_flight = false
+    next.cleanup_pending = false
+    let ev = WorkerEvent {
+        task_id: next.id.clone(),
+        kind: if needs_rev_bump { "recovery_interrupted" } else { "recovery_retryable" },
+        worker_id: "",
+        token: "",
+        revision: next.revision,
+        status: next.status.clone(),
+        reason: "recovered_retryable",
+        mutated: needs_rev_bump,
+        at_ms: now_ms
+    }
+    WorkerRecoveryResult {
+        ok: true,
+        reconcile_required: false,
+        allow_retry: !next.effect_applied,
+        duplicate_write_avoided: false,
+        reason: "recovered_retryable",
+        task: next,
+        event: ev
+    }
+}
+
+priv fn worker_recover_after_crash(
+    task: WorkerTaskRecord,
+    now_ms: i64,
+    observed_state_known: bool,
+    observed_applied: bool
+) -> WorkerRecoveryResult {
+    worker_reconcile_interrupted(task, now_ms, observed_state_known, observed_applied, task.is_final_step)
+}
+
+// Create a linked retry attempt after interruption/failure/block without ever
+// mutating the old terminal attempt off its terminal state. Transfers ownership
+// of (project_id, idempotency_key) to the new attempt.
+priv fn worker_spawn_retry_attempt(
+    old_task: WorkerTaskRecord,
+    new_id: str,
+    now_ms: i64,
+    timeout_ms: i64,
+    paused: bool
+) -> WorkerTransitionResult {
+    if paused {
+        return worker_reject(old_task, "enqueue_paused", old_task.write_in_flight, false)
+    }
+    if new_id == "" || new_id == old_task.id {
+        return worker_reject(old_task, "invalid_retry_id", old_task.write_in_flight, false)
+    }
+    if old_task.status != "interrupted" && old_task.status != "failed" && old_task.status != "blocked" {
+        return worker_reject(old_task, "not_retryable", old_task.write_in_flight, false)
+    }
+    if old_task.write_in_flight {
+        return worker_reject(old_task, "write_in_flight_needs_reconciliation", true, false)
+    }
+    if old_task.effect_applied {
+        return worker_reject(old_task, "effect_already_applied", false, false)
+    }
+    if old_task.max_attempts > 0 && old_task.attempt + 1 >= old_task.max_attempts {
+        return worker_reject(old_task, "max_attempts_exceeded", false, false)
+    }
+    let deadline = if timeout_ms > 0 {
+        worker_checked_add_ms(now_ms, timeout_ms) ?? return worker_reject(old_task, "deadline_overflow", false, false)
+    } else {
+        0
+    }
+    let next = WorkerTaskRecord {
+        id: new_id.clone(),
+        project_id: old_task.project_id.clone(),
+        idempotency_key: old_task.idempotency_key.clone(),
+        parent_id: old_task.id.clone(),
+        status: "queued",
+        revision: 1,
+        claim_token: "",
+        worker_id: "",
+        lease_until_ms: 0,
+        last_heartbeat_ms: 0,
+        deadline_ms: deadline,
+        completed_steps: old_task.completed_steps,
+        write_in_flight: false,
+        cleanup_pending: false,
+        cancel_requested: false,
+        effect_applied: false,
+        recon_state: "unknown",
+        is_final_step: false,
+        attempt: old_task.attempt + 1,
+        max_attempts: old_task.max_attempts,
+        priority: old_task.priority,
+        evidence_paths: worker_clone_str_vec(old_task.evidence_paths),
+        issued_actions: old_task.issued_actions
+    }
+    WorkerTransitionResult {
+        ok: true,
+        idempotent: false,
+        needs_reconciliation: false,
+        allow_retry: false,
+        reason: "retry_spawned",
+        task: next
+    }
+}
+
 // ============================================================================
-// D2 + D3: WorkerQueue scheduler, crash recovery, cancel audit & event log
+// WorkerQueue scheduler, crash recovery, cancel audit & event log
 // ============================================================================
 
 priv fn worker_queue_new() -> WorkerQueue {
     WorkerQueue { tasks: [], events: [] }
 }
 
-priv fn worker_queue_enqueue(queue: WorkerQueue, task: WorkerTaskRecord, now_ms: i64) -> WorkerQueue {
+priv fn worker_queue_enqueue_checked(
+    queue: WorkerQueue,
+    task: WorkerTaskRecord,
+    now_ms: i64,
+    paused: bool
+) -> WorkerQueueOpResult {
     let next = worker_clone_queue(queue)
+    if paused {
+        next.events.push(WorkerEvent {
+            task_id: task.id.clone(),
+            kind: "enqueue_rejected",
+            worker_id: "",
+            token: "",
+            revision: task.revision,
+            status: task.status.clone(),
+            reason: "enqueue_paused",
+            mutated: false,
+            at_ms: now_ms
+        })
+        return WorkerQueueOpResult {
+            ok: false,
+            idempotent: false,
+            mutated: false,
+            reason: "enqueue_paused",
+            task: .None,
+            queue: next
+        }
+    }
     let i: u64 = 0
     while i < next.tasks.len() {
-        if next.tasks[i].id == task.id {
+        let cur = next.tasks[i].clone()
+        if cur.id == task.id {
             next.events.push(WorkerEvent {
                 task_id: task.id.clone(),
                 kind: "enqueue_rejected",
                 worker_id: task.worker_id.clone(),
                 token: task.claim_token.clone(),
-                revision: next.tasks[i].revision,
-                status: next.tasks[i].status.clone(),
+                revision: cur.revision,
+                status: cur.status.clone(),
                 reason: "duplicate_task_id",
                 mutated: false,
                 at_ms: now_ms
             })
-            return next
+            return WorkerQueueOpResult {
+                ok: false,
+                idempotent: true,
+                mutated: false,
+                reason: "duplicate_task_id",
+                task: .Some(cur),
+                queue: next
+            }
+        }
+        if task.idempotency_key != "" && cur.project_id == task.project_id && cur.idempotency_key == task.idempotency_key {
+            next.events.push(WorkerEvent {
+                task_id: cur.id.clone(),
+                kind: "enqueue_idempotent",
+                worker_id: "",
+                token: "",
+                revision: cur.revision,
+                status: cur.status.clone(),
+                reason: "idempotency_key_exists",
+                mutated: false,
+                at_ms: now_ms
+            })
+            return WorkerQueueOpResult {
+                ok: true,
+                idempotent: true,
+                mutated: false,
+                reason: "idempotency_key_exists",
+                task: .Some(cur),
+                queue: next
+            }
         }
         i += 1
     }
@@ -548,7 +944,19 @@ priv fn worker_queue_enqueue(queue: WorkerQueue, task: WorkerTaskRecord, now_ms:
         mutated: true,
         at_ms: now_ms
     })
-    next
+    WorkerQueueOpResult {
+        ok: true,
+        idempotent: false,
+        mutated: true,
+        reason: "enqueued",
+        task: .Some(cloned),
+        queue: next
+    }
+}
+
+priv fn worker_queue_enqueue(queue: WorkerQueue, task: WorkerTaskRecord, now_ms: i64) -> WorkerQueue {
+    let res = worker_queue_enqueue_checked(queue, task, now_ms, false)
+    res.queue
 }
 
 priv fn worker_queue_claim_next(
@@ -584,10 +992,13 @@ priv fn worker_queue_claim_next(
     let i: u64 = 0
     while i < next.tasks.len() {
         let t = next.tasks[i].clone()
-        let claimable = t.status == "queued"
-            || ((t.status == "claimed" || t.status == "running")
-                && worker_is_lease_expired(t, now_ms)
-                && !t.write_in_flight)
+        let claimable = !t.cancel_requested
+            && !worker_is_deadline_expired(t, now_ms)
+            && (t.status == "queued"
+                || ((t.status == "claimed" || t.status == "running")
+                    && worker_is_lease_expired(t, now_ms)
+                    && !t.write_in_flight
+                    && token != t.claim_token))
         if claimable {
             if !found || t.priority > best_priority {
                 found = true
@@ -655,14 +1066,14 @@ priv fn worker_queue_reclaim_expired(queue: WorkerQueue, now_ms: i64) -> WorkerQ
     let i: u64 = 0
     while i < next.tasks.len() {
         let t = next.tasks[i].clone()
-        if (t.status == "claimed" || t.status == "running") && worker_is_lease_expired(t, now_ms) {
+        if (t.status == "claimed" || t.status == "running") && (worker_is_lease_expired(t, now_ms) || worker_is_deadline_expired(t, now_ms)) {
             let res = worker_mark_interrupted(t, now_ms)
             if res.ok && !res.idempotent {
                 next.tasks[i] = worker_clone_record(res.task)
                 next.events.push(WorkerEvent {
                     task_id: res.task.id.clone(),
                     kind: "lease_reclaim",
-                    worker_id: res.task.worker_id.clone(),
+                    worker_id: "",
                     token: "",
                     revision: res.task.revision,
                     status: res.task.status.clone(),
@@ -690,7 +1101,7 @@ priv fn worker_queue_commit(
     let i: u64 = 0
     while i < next.tasks.len() {
         if next.tasks[i].id == task_id {
-            let res = worker_commit_result(next.tasks[i].clone(), token, expected_revision, new_status, completed_steps)
+            let res = worker_commit_result(next.tasks[i].clone(), token, expected_revision, new_status, completed_steps, now_ms)
             let did_mutate = res.ok && !res.idempotent
             if did_mutate {
                 next.tasks[i] = worker_clone_record(res.task)
@@ -739,211 +1150,6 @@ priv fn worker_queue_committed_mutations(queue: WorkerQueue, task_id: str) -> u6
         }
     }
     count
-}
-
-priv fn worker_recover_after_crash(
-    task: WorkerTaskRecord,
-    now_ms: i64,
-    observed_state_known: bool,
-    observed_applied: bool
-) -> WorkerRecoveryResult {
-    if !worker_is_valid_status(task.status) {
-        let ev = WorkerEvent {
-            task_id: task.id.clone(),
-            kind: "recovery_rejected",
-            worker_id: task.worker_id.clone(),
-            token: "",
-            revision: task.revision,
-            status: task.status.clone(),
-            reason: "invalid_status",
-            mutated: false,
-            at_ms: now_ms
-        }
-        return WorkerRecoveryResult {
-            ok: false,
-            reconcile_required: false,
-            allow_retry: false,
-            duplicate_write_avoided: false,
-            reason: "invalid_status",
-            task: worker_clone_record(task),
-            event: ev
-        }
-    }
-    if task.status != "claimed" && task.status != "running" && task.status != "interrupted" {
-        let ev = WorkerEvent {
-            task_id: task.id.clone(),
-            kind: "recovery_rejected",
-            worker_id: task.worker_id.clone(),
-            token: "",
-            revision: task.revision,
-            status: task.status.clone(),
-            reason: "not_recoverable",
-            mutated: false,
-            at_ms: now_ms
-        }
-        return WorkerRecoveryResult {
-            ok: false,
-            reconcile_required: false,
-            allow_retry: false,
-            duplicate_write_avoided: false,
-            reason: "not_recoverable",
-            task: worker_clone_record(task),
-            event: ev
-        }
-    }
-
-    if task.write_in_flight {
-        if !observed_state_known {
-            let needs_rev_bump = task.status != "interrupted"
-            let next_rev = if needs_rev_bump { task.revision + 1 } else { task.revision }
-            let next = WorkerTaskRecord {
-                id: task.id.clone(),
-                status: "interrupted",
-                revision: next_rev,
-                claim_token: "",
-                worker_id: task.worker_id.clone(),
-                lease_until_ms: 0,
-                last_heartbeat_ms: if task.last_heartbeat_ms == 0 { now_ms } else { task.last_heartbeat_ms },
-                completed_steps: task.completed_steps,
-                write_in_flight: true,
-                cleanup_pending: true,
-                priority: task.priority,
-                evidence_paths: worker_clone_str_vec(task.evidence_paths),
-                issued_actions: task.issued_actions
-            }
-            let ev = WorkerEvent {
-                task_id: next.id.clone(),
-                kind: "recovery_blocked",
-                worker_id: next.worker_id.clone(),
-                token: "",
-                revision: next.revision,
-                status: next.status.clone(),
-                reason: "reconcile_required",
-                mutated: needs_rev_bump,
-                at_ms: now_ms
-            }
-            return WorkerRecoveryResult {
-                ok: false,
-                reconcile_required: true,
-                allow_retry: false,
-                duplicate_write_avoided: false,
-                reason: "reconcile_required",
-                task: next,
-                event: ev
-            }
-        }
-        if observed_applied {
-            // Write already took effect externally: advance completed_steps to avoid duplicate write.
-            let next = WorkerTaskRecord {
-                id: task.id.clone(),
-                status: "passed",
-                revision: task.revision + 1,
-                claim_token: "",
-                worker_id: task.worker_id.clone(),
-                lease_until_ms: 0,
-                last_heartbeat_ms: if task.last_heartbeat_ms == 0 { now_ms } else { task.last_heartbeat_ms },
-                completed_steps: task.completed_steps + 1,
-                write_in_flight: false,
-                cleanup_pending: false,
-                priority: task.priority,
-                evidence_paths: worker_clone_str_vec(task.evidence_paths),
-                issued_actions: task.issued_actions
-            }
-            let ev = WorkerEvent {
-                task_id: next.id.clone(),
-                kind: "recovery_reconciled",
-                worker_id: next.worker_id.clone(),
-                token: "",
-                revision: next.revision,
-                status: next.status.clone(),
-                reason: "reconciled_applied",
-                mutated: true,
-                at_ms: now_ms
-            }
-            return WorkerRecoveryResult {
-                ok: true,
-                reconcile_required: false,
-                allow_retry: false,
-                duplicate_write_avoided: true,
-                reason: "reconciled_applied",
-                task: next,
-                event: ev
-            }
-        }
-        // Confirmed not applied: safe to requeue for retry.
-        let next = WorkerTaskRecord {
-            id: task.id.clone(),
-            status: "queued",
-            revision: task.revision + 1,
-            claim_token: "",
-            worker_id: "",
-            lease_until_ms: 0,
-            last_heartbeat_ms: if task.last_heartbeat_ms == 0 { now_ms } else { task.last_heartbeat_ms },
-            completed_steps: task.completed_steps,
-            write_in_flight: false,
-            cleanup_pending: task.cleanup_pending,
-            priority: task.priority,
-            evidence_paths: worker_clone_str_vec(task.evidence_paths),
-            issued_actions: task.issued_actions
-        }
-        let ev = WorkerEvent {
-            task_id: next.id.clone(),
-            kind: "recovery_requeued",
-            worker_id: "",
-            token: "",
-            revision: next.revision,
-            status: next.status.clone(),
-            reason: "reconciled_not_applied_requeued",
-            mutated: true,
-            at_ms: now_ms
-        }
-        return WorkerRecoveryResult {
-            ok: true,
-            reconcile_required: false,
-            allow_retry: true,
-            duplicate_write_avoided: false,
-            reason: "reconciled_not_applied_requeued",
-            task: next,
-            event: ev
-        }
-    }
-
-    // Non-write task: safe to requeue while preserving completed steps and evidence paths.
-    let next = WorkerTaskRecord {
-        id: task.id.clone(),
-        status: "queued",
-        revision: task.revision + 1,
-        claim_token: "",
-        worker_id: "",
-        lease_until_ms: 0,
-        last_heartbeat_ms: if task.last_heartbeat_ms == 0 { now_ms } else { task.last_heartbeat_ms },
-        completed_steps: task.completed_steps,
-        write_in_flight: false,
-        cleanup_pending: task.cleanup_pending,
-        priority: task.priority,
-        evidence_paths: worker_clone_str_vec(task.evidence_paths),
-        issued_actions: task.issued_actions
-    }
-    let ev = WorkerEvent {
-        task_id: next.id.clone(),
-        kind: "recovery_requeued",
-        worker_id: "",
-        token: "",
-        revision: next.revision,
-        status: next.status.clone(),
-        reason: "recovered_requeued",
-        mutated: true,
-        at_ms: now_ms
-    }
-    WorkerRecoveryResult {
-        ok: true,
-        reconcile_required: false,
-        allow_retry: true,
-        duplicate_write_avoided: false,
-        reason: "recovered_requeued",
-        task: next,
-        event: ev
-    }
 }
 
 priv fn worker_cancel_with_audit(

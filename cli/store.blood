@@ -640,7 +640,12 @@ priv fn store_v2_table_ddl() -> Vec<str> {
         "CREATE TABLE IF NOT EXISTS autoskill_case_versions (project_id TEXT NOT NULL, case_id TEXT NOT NULL, version TEXT NOT NULL, edit_revision TEXT NOT NULL DEFAULT '', definition_hash TEXT NOT NULL, api_version TEXT NOT NULL DEFAULT '', finalized_at TEXT NOT NULL DEFAULT '', PRIMARY KEY (project_id, case_id, version))",
         "CREATE TABLE IF NOT EXISTS autoskill_assertions (project_id TEXT NOT NULL, case_id TEXT NOT NULL, case_version TEXT NOT NULL, assertion_index INTEGER NOT NULL, kind TEXT NOT NULL, expected TEXT NOT NULL, PRIMARY KEY (project_id, case_id, case_version, assertion_index), FOREIGN KEY (project_id, case_id, case_version) REFERENCES autoskill_case_versions(project_id, case_id, version) ON DELETE RESTRICT)",
         "CREATE TABLE IF NOT EXISTS autoskill_knowledge_usage (event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL DEFAULT '', period TEXT NOT NULL DEFAULT '', project_id TEXT NOT NULL DEFAULT '', knowledge_id TEXT NOT NULL DEFAULT '', knowledge_version TEXT NOT NULL DEFAULT '', snippet_id TEXT NOT NULL DEFAULT '', case_id TEXT NOT NULL DEFAULT '', case_version TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', action_kind TEXT NOT NULL DEFAULT 'indexed' CHECK(action_kind IN ('indexed','retrieved','hit','adopted','rejected','unreferenced','executed')), run_status TEXT NOT NULL DEFAULT '', recorded_at TEXT NOT NULL DEFAULT '', UNIQUE (project_id, period, task_id, action_kind, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id))",
-        "CREATE TABLE IF NOT EXISTS autoskill_design_tasks (project_id TEXT NOT NULL, period TEXT NOT NULL, design_task_id TEXT NOT NULL, idempotency_key TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '', kb_query_present INTEGER NOT NULL DEFAULT 0, kb_result_count INTEGER NOT NULL DEFAULT 0, recorded_at TEXT NOT NULL DEFAULT '', PRIMARY KEY (project_id, period, design_task_id))"
+        "CREATE TABLE IF NOT EXISTS autoskill_design_tasks (project_id TEXT NOT NULL, period TEXT NOT NULL, design_task_id TEXT NOT NULL, idempotency_key TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '', kb_query_present INTEGER NOT NULL DEFAULT 0, kb_result_count INTEGER NOT NULL DEFAULT 0, recorded_at TEXT NOT NULL DEFAULT '', PRIMARY KEY (project_id, period, design_task_id))",
+        // 4 T07 async worker tables (Schema v3 additive; no partial UNIQUE, no RETURNING, no AUTOINCREMENT)
+        "CREATE TABLE IF NOT EXISTS autoskill_task_jobs (job_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, project_id TEXT NOT NULL, idempotency_key TEXT NOT NULL DEFAULT '', parent_id TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'manual', status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN ('queued','claimed','running','passed','failed','blocked','cancelled','interrupted')), revision INTEGER NOT NULL DEFAULT 1, claim_token TEXT NOT NULL DEFAULT '', worker_id TEXT NOT NULL DEFAULT '', lease_until_ms INTEGER NOT NULL DEFAULT 0, last_heartbeat_ms INTEGER NOT NULL DEFAULT 0, deadline_ms INTEGER NOT NULL DEFAULT 0, timeout_ms INTEGER NOT NULL DEFAULT 300000, attempt INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 1, completed_steps INTEGER NOT NULL DEFAULT 0, issued_actions INTEGER NOT NULL DEFAULT 0, write_in_flight INTEGER NOT NULL DEFAULT 0, cleanup_pending INTEGER NOT NULL DEFAULT 0, cancel_requested INTEGER NOT NULL DEFAULT 0, effect_applied INTEGER NOT NULL DEFAULT 0, recon_state TEXT NOT NULL DEFAULT 'unknown' CHECK(recon_state IN ('unknown','observed_applied','observed_not_applied')), is_final_step INTEGER NOT NULL DEFAULT 0, priority INTEGER NOT NULL DEFAULT 0, evidence_paths_json TEXT NOT NULL DEFAULT '[]', result_json TEXT NOT NULL DEFAULT '', error_code TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL DEFAULT 0, started_at_ms INTEGER NOT NULL DEFAULT 0, finished_at_ms INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS autoskill_task_idempotency (project_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, task_id TEXT NOT NULL, job_id TEXT NOT NULL, request_hash TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (project_id, idempotency_key))",
+        "CREATE TABLE IF NOT EXISTS autoskill_task_job_events (seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL, project_id TEXT NOT NULL, kind TEXT NOT NULL, worker_id TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', mutated INTEGER NOT NULL DEFAULT 0, at_ms INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS task_worker_state (id INTEGER PRIMARY KEY CHECK(id = 1), paused INTEGER NOT NULL DEFAULT 0, paused_at TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', updated_by TEXT NOT NULL DEFAULT '', updated_at_ms INTEGER NOT NULL DEFAULT 0)"
     ]
 }
 
@@ -656,7 +661,13 @@ priv fn store_v2_index_ddl() -> Vec<str> {
         "CREATE INDEX IF NOT EXISTS idx_ku_project_task_action ON autoskill_knowledge_usage(project_id, task_id, action_kind)",
         "CREATE INDEX IF NOT EXISTS idx_ku_knowledge_ver ON autoskill_knowledge_usage(knowledge_id, knowledge_version)",
         "CREATE INDEX IF NOT EXISTS idx_ku_project_case_ver ON autoskill_knowledge_usage(project_id, case_id, case_version)",
-        "CREATE INDEX IF NOT EXISTS idx_ku_run_id ON autoskill_knowledge_usage(run_id)"
+        "CREATE INDEX IF NOT EXISTS idx_ku_run_id ON autoskill_knowledge_usage(run_id)",
+        // 5 T07 aligned indexes
+        "CREATE INDEX IF NOT EXISTS idx_tasks_proj_ws_prio_lease ON autoskill_tasks(project_id, worker_status, priority, lease_until_ms)",
+        "CREATE INDEX IF NOT EXISTS idx_tasks_ws_lease ON autoskill_tasks(worker_status, lease_until_ms)",
+        "CREATE INDEX IF NOT EXISTS idx_task_jobs_proj_status_prio_lease ON autoskill_task_jobs(project_id, status, priority, lease_until_ms)",
+        "CREATE INDEX IF NOT EXISTS idx_task_jobs_task_id ON autoskill_task_jobs(task_id)",
+        "CREATE INDEX IF NOT EXISTS idx_task_job_events_job_seq ON autoskill_task_job_events(job_id, seq)"
     ]
 }
 
@@ -1174,13 +1185,28 @@ priv fn store_load_state_ex(data_dir: str, store_mode: str) -> (bool, PersistedS
     let db_path = std.path.join(data_dir, "autoskill.db")
     let exists = std.sys.Fs.exists(db_path) ?? return (false, empty_state(), .Io, "db_stat_failed")
     if !exists { return (true, empty_state(), .None, "") }
-    let db = try { store_open_reader(db_path)? } catch { open_err => return (false, empty_state(), open_err, store_err_code(open_err)) }
-    let beg_err = store_exec_err(mut db, "BEGIN")
-    if !(beg_err is .None) {
-        db.close()
-        return (false, empty_state(), beg_err, store_err_code(beg_err))
-    }
-    let (fmt, _, _, _) = store_detect_format_db(mut db)
+    let attempts: u64 = 0
+    while attempts < 15 {
+        let open_res: Result<bsqlite.Database, StoreError> = try { .Ok(store_open_reader(db_path)?) } catch { open_err => .Err(open_err) }
+        match open_res {
+            .Err(open_err) => {
+                if open_err is .Busy && attempts + 1 < 15 {
+                    attempts += 1
+                    continue
+                }
+                return (false, empty_state(), open_err, store_err_code(open_err))
+            }
+            .Ok(db) => {
+                let beg_err = store_exec_err(mut db, "BEGIN")
+                if !(beg_err is .None) {
+                    db.close()
+                    if beg_err is .Busy && attempts + 1 < 15 {
+                        attempts += 1
+                        continue
+                    }
+                    return (false, empty_state(), beg_err, store_err_code(beg_err))
+                }
+                let (fmt, _, _, _) = store_detect_format_db(mut db)
     let res: (bool, PersistedState, StoreError, str) = match fmt {
         .EmptyNew => (true, empty_state(), .None, "")
         .FutureUnsupported => (false, empty_state(), .FutureVersion, "future_schema_version")
@@ -1211,11 +1237,15 @@ priv fn store_load_state_ex(data_dir: str, store_mode: str) -> (bool, PersistedS
             }
         }
     }
-    if db.is_in_transaction() && !db.is_poisoned() {
-        let _cm_err = store_exec_err(mut db, "COMMIT")
+                if db.is_in_transaction() && !db.is_poisoned() {
+                    let _cm_err = store_exec_err(mut db, "COMMIT")
+                }
+                db.close()
+                return res
+            }
+        }
     }
-    db.close()
-    res
+    (false, empty_state(), .Busy, "db_busy")
 }
 
 priv fn load_state(data_dir: str) -> Option<PersistedState> needs { std.sys.Fs } {
@@ -1239,10 +1269,12 @@ priv fn store_write_revision_watermark(mut db: bsqlite.Database, next_rev: u64, 
     true
 }
 
+// S7: Unleased claimed/running strings map conservatively to "queued" so a
+// snapshot load/insert never fabricates an active lease without a claim_token.
 priv fn store_worker_status_from_last(last_status: str) -> str {
     let norm = std.text.ascii_lower_str(last_status.trim())
-    if norm == "queued" || norm == "claimed" || norm == "running" || norm == "passed"
-        || norm == "failed" || norm == "blocked" || norm == "cancelled" || norm == "interrupted" {
+    if norm == "passed" || norm == "failed" || norm == "blocked"
+        || norm == "cancelled" || norm == "interrupted" {
         return norm
     }
     "queued"
@@ -1566,11 +1598,136 @@ priv fn store_vec_has_pair(items: Vec<(str, str)>, a: str, b: str) -> bool {
     false
 }
 
-priv fn store_read_task_existing_rev(mut db: bsqlite.Database, task_id: str) -> i64 needs { std.sys.Fs } {
+// S6: Distinguish SQL error (.None) from missing row (.Some(0)) so save_state
+// aborts rather than silently treating an I/O error as revision 0.
+priv fn store_read_task_existing_rev(mut db: bsqlite.Database, task_id: str) -> Option<i64> needs { std.sys.Fs } {
     let params = [bsqlite.OwnedVal.text(task_id)]
-    let rs = db.query_params("SELECT revision FROM autoskill_tasks WHERE id = ? LIMIT 1", params) ?? return 0
-    if rs.len() == 0 { return 0 }
-    (rs.cell(0, 0) ?? { return 0 }).as_i64() ?? 0
+    let rs = db.query_params("SELECT revision FROM autoskill_tasks WHERE id = ? LIMIT 1", params) ?? return .None
+    if rs.len() == 0 { return .Some(0) }
+    let c = rs.cell(0, 0) ?? return .None
+    .Some(c.as_i64() ?? return .None)
+}
+
+priv fn store_task_has_blocking_job_tx(mut db: bsqlite.Database, task_id: str) -> (bool, bool) needs { std.sys.Fs } {
+    // Returns (query_ok, has_blocking). Checks both autoskill_task_jobs and autoskill_tasks lease cols.
+    if store_table_exists(mut db, "autoskill_task_jobs") {
+        let rs = db.query_params(
+            "SELECT COUNT(*) FROM autoskill_task_jobs WHERE task_id = ? AND (status IN ('queued','claimed','running') OR write_in_flight != 0 OR cleanup_pending != 0)",
+            [bsqlite.OwnedVal.text(task_id)]
+        ) ?? return (false, true)
+        if rs.len() > 0 {
+            let n = (rs.cell(0, 0) ?? return (false, true)).as_i64() ?? return (false, true)
+            if n > 0 { return (true, true) }
+        }
+    }
+    if store_table_has_column(mut db, "autoskill_tasks", "worker_status") {
+        let rs2 = db.query_params(
+            "SELECT COUNT(*) FROM autoskill_tasks WHERE id = ? AND (worker_status IN ('claimed','running') OR write_in_flight != 0 OR cleanup_pending != 0)",
+            [bsqlite.OwnedVal.text(task_id)]
+        ) ?? return (false, true)
+        if rs2.len() > 0 {
+            let n2 = (rs2.cell(0, 0) ?? return (false, true)).as_i64() ?? return (false, true)
+            if n2 > 0 { return (true, true) }
+        }
+    }
+    (true, false)
+}
+
+// S2: Fast settings-only writer that NEVER touches autoskill_tasks or worker leases.
+priv fn store_save_settings_ex(data_dir: str, settings: SettingsItem, store_mode: str, now_iso: str) -> (bool, StoreError, str) needs { std.sys.Fs } {
+    let mode = normalize_store_mode(store_mode)
+    if mode == "readonly_legacy" { return (false, .MigrationRequired, "readonly_legacy") }
+    std.sys.Fs.make_dir_all(data_dir) ?? return (false, .Io, "db_dir_failed")
+    let db_path = std.path.join(data_dir, "autoskill.db")
+    let db = try { store_open_writer_ex(db_path, false)? } catch { open_err => return (false, open_err, store_err_code(open_err)) }
+    let (pre_fmt, _, _, _) = store_detect_format_db(mut db)
+    if pre_fmt is .FutureUnsupported { db.close(); return (false, .FutureVersion, "future_schema_version") }
+    if pre_fmt is .LegacyKv { db.close(); return (false, .MigrationRequired, "migration_required") }
+    if pre_fmt is .CorruptOrUnknown { db.close(); return (false, .Corrupt, "db_corrupt_or_unknown") }
+    if pre_fmt is .EmptyNew {
+        db.close()
+        let st = empty_state()
+        st.settings = settings.clone()
+        return store_save_state_ex(data_dir, mut st, store_mode, now_iso)
+    }
+    if mode != "legacy_v1" {
+        let _ = store_exec_err(mut db, "PRAGMA journal_mode = WAL")
+    }
+    let beg_err = store_exec_err(mut db, "BEGIN IMMEDIATE")
+    if !(beg_err is .None) { db.close(); return (false, beg_err, store_err_code(beg_err)) }
+    let set_params = [bsqlite.OwnedVal.text("settings"), bsqlite.OwnedVal.text(std.json.encode(settings))]
+    let _ = db.exec_params(
+        "INSERT INTO autoskill_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        set_params
+    ) ?? { store_rollback_and_close(move db); return (false, .Io, "settings_write_failed") }
+    let cur_rev = store_read_rev_tx(mut db) ?? 0
+    if !store_write_revision_watermark(mut db, cur_rev + 1, cur_rev, now_iso) {
+        store_rollback_and_close(move db)
+        return (false, .Io, "revision_write_failed")
+    }
+    let com_err = store_exec_err(mut db, "COMMIT")
+    if !(com_err is .None) { store_rollback_and_close(move db); return (false, com_err, store_err_code(com_err)) }
+    db.close()
+    (true, .None, "")
+}
+
+// S4: Atomic task DELETE with revision/data_id guard and active/unreconciled job refusal (409).
+priv fn store_task_delete_cas(
+    data_dir: str,
+    task_id: str,
+    has_rev_guard: bool,
+    expected_rev: u64,
+    store_mode: str,
+    now_iso: str
+) -> (bool, u64, str) needs { std.sys.Fs } {
+    if !is_valid_id(task_id) { return (false, 400, "invalid_task_id") }
+    let mode = normalize_store_mode(store_mode)
+    if mode == "readonly_legacy" { return (false, 503, "readonly_legacy") }
+    let db_path = std.path.join(data_dir, "autoskill.db")
+    let db = try { store_open_writer_ex(db_path, false)? } catch { open_err => return (false, if open_err is .Busy { 503 } else { 500 }, store_err_code(open_err)) }
+    let (pre_fmt, _, _, _) = store_detect_format_db(mut db)
+    if pre_fmt is .FutureUnsupported { db.close(); return (false, 409, "future_schema_version") }
+    if pre_fmt is .LegacyKv || pre_fmt is .CorruptOrUnknown || pre_fmt is .EmptyNew {
+        db.close()
+        return (false, 404, "task_not_found")
+    }
+    let beg_err = store_exec_err(mut db, "BEGIN IMMEDIATE")
+    if !(beg_err is .None) { db.close(); return (false, 503, "db_busy") }
+    let .Some(cur_rev_i64) = store_read_task_existing_rev(mut db, task_id) else {
+        store_rollback_and_close(move db)
+        return (false, 500, "tasks_rev_read_failed")
+    }
+    if cur_rev_i64 == 0 {
+        store_rollback_and_close(move db)
+        return (false, 404, "task_not_found")
+    }
+    if has_rev_guard && cur_rev_i64.to_u64() != expected_rev {
+        store_rollback_and_close(move db)
+        return (false, 409, "task_revision_or_directory_changed")
+    }
+    let (chk_ok, blocking) = store_task_has_blocking_job_tx(mut db, task_id)
+    if !chk_ok {
+        store_rollback_and_close(move db)
+        return (false, 500, "task_job_check_failed")
+    }
+    if blocking {
+        store_rollback_and_close(move db)
+        return (false, 409, "task_has_active_or_unreconciled_jobs")
+    }
+    let _ = db.exec_params("DELETE FROM autoskill_tasks WHERE id = ?", [bsqlite.OwnedVal.text(task_id)]) ?? {
+        store_rollback_and_close(move db)
+        return (false, 500, "delete_failed")
+    }
+    if store_last_changes(mut db) == 0 {
+        store_rollback_and_close(move db)
+        return (false, 404, "task_not_found")
+    }
+    let cur_ws_rev = store_read_rev_tx(mut db) ?? 0
+    let _ = store_write_revision_watermark(mut db, cur_ws_rev + 1, cur_ws_rev, now_iso)
+    let com_err = store_exec_err(mut db, "COMMIT")
+    if !(com_err is .None) { store_rollback_and_close(move db); return (false, 500, "commit_failed") }
+    db.close()
+    (true, 200, "deleted")
 }
 
 // ============================================================================
@@ -1942,14 +2099,18 @@ priv fn store_save_v2_contents(mut db: bsqlite.Database, state: PersistedState, 
         }
     }
 
-    // Tasks (fix revision freeze: eff_rev = max(tsk.revision, existing_rev) written to BOTH SQL col & payload_json;
-    // preserve active status ('claimed'/'running') when excluded.last_status == '' and NEVER overwrite worker lease cols!)
+    // Tasks (S4/S5/S6/S7):
+    //   - abort on SQL error reading existing revision (S6)
+    //   - protect active/in-flight/cleanup status, last_status, project_id, enabled, payload_json on conflict (S5)
+    //   - refuse blind diff-DELETE of tasks holding active or unreconciled jobs (S4)
     let task_has_v2_cols = store_table_has_column(mut db, "autoskill_tasks", "worker_status") && store_table_has_column(mut db, "autoskill_tasks", "enabled") && store_table_has_column(mut db, "autoskill_tasks", "last_status")
     let ex_tasks = store_read_existing_str_ids(mut db, "SELECT id FROM autoskill_tasks") ?? return (false, .Io, "tasks_read_failed")
     let kept_tasks: Vec<str> = []
     for tsk in state.tasks {
         kept_tasks.push(tsk.id.clone())
-        let ex_rev_i64 = store_read_task_existing_rev(mut db, tsk.id)
+        let .Some(ex_rev_i64) = store_read_task_existing_rev(mut db, tsk.id) else {
+            return (false, .Io, "tasks_rev_read_failed")
+        }
         let ex_rev_u64: u64 = if ex_rev_i64 > 0 { ex_rev_i64.to_u64() } else { 0 }
         let eff_rev: u64 = if tsk.revision >= ex_rev_u64 { tsk.revision } else { ex_rev_u64 }
         let patched_tsk = tsk.clone()
@@ -1968,7 +2129,7 @@ priv fn store_save_v2_contents(mut db: bsqlite.Database, state: PersistedState, 
                 bsqlite.OwnedVal.text(std.json.encode(patched_tsk))
             ]
             let _ = db.exec_params(
-                "INSERT INTO autoskill_tasks (id, project_id, enabled, last_status, status, worker_status, revision, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, enabled = excluded.enabled, last_status = excluded.last_status, status = CASE WHEN excluded.last_status = '' AND autoskill_tasks.status IN ('claimed','running') THEN autoskill_tasks.status ELSE excluded.last_status END, revision = CASE WHEN excluded.revision >= autoskill_tasks.revision THEN excluded.revision ELSE autoskill_tasks.revision END, payload_json = excluded.payload_json",
+                "INSERT INTO autoskill_tasks (id, project_id, enabled, last_status, status, worker_status, revision, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_id = CASE WHEN autoskill_tasks.worker_status IN ('claimed','running') OR autoskill_tasks.write_in_flight != 0 OR autoskill_tasks.cleanup_pending != 0 THEN autoskill_tasks.project_id ELSE excluded.project_id END, enabled = CASE WHEN autoskill_tasks.worker_status IN ('claimed','running') OR autoskill_tasks.write_in_flight != 0 OR autoskill_tasks.cleanup_pending != 0 THEN autoskill_tasks.enabled ELSE excluded.enabled END, last_status = CASE WHEN autoskill_tasks.worker_status IN ('claimed','running') OR autoskill_tasks.write_in_flight != 0 OR autoskill_tasks.cleanup_pending != 0 THEN autoskill_tasks.last_status ELSE excluded.last_status END, status = CASE WHEN autoskill_tasks.worker_status IN ('claimed','running') OR autoskill_tasks.write_in_flight != 0 OR autoskill_tasks.cleanup_pending != 0 THEN autoskill_tasks.status ELSE excluded.last_status END, revision = CASE WHEN excluded.revision >= autoskill_tasks.revision THEN excluded.revision ELSE autoskill_tasks.revision END, payload_json = CASE WHEN autoskill_tasks.worker_status IN ('claimed','running') OR autoskill_tasks.write_in_flight != 0 OR autoskill_tasks.cleanup_pending != 0 THEN autoskill_tasks.payload_json ELSE excluded.payload_json END",
                 params
             ) ?? return (false, .Io, "tasks_write_failed")
         } else {
@@ -1980,13 +2141,16 @@ priv fn store_save_v2_contents(mut db: bsqlite.Database, state: PersistedState, 
                 bsqlite.OwnedVal.text(std.json.encode(patched_tsk))
             ]
             let _ = db.exec_params(
-                "INSERT INTO autoskill_tasks (id, project_id, status, revision, payload_json) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, status = CASE WHEN excluded.status = '' AND autoskill_tasks.status IN ('claimed','running') THEN autoskill_tasks.status ELSE excluded.status END, revision = CASE WHEN excluded.revision >= autoskill_tasks.revision THEN excluded.revision ELSE autoskill_tasks.revision END, payload_json = excluded.payload_json",
+                "INSERT INTO autoskill_tasks (id, project_id, status, revision, payload_json) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_id = CASE WHEN autoskill_tasks.status IN ('claimed','running') THEN autoskill_tasks.project_id ELSE excluded.project_id END, status = CASE WHEN autoskill_tasks.status IN ('claimed','running') THEN autoskill_tasks.status ELSE excluded.status END, revision = CASE WHEN excluded.revision >= autoskill_tasks.revision THEN excluded.revision ELSE autoskill_tasks.revision END, payload_json = CASE WHEN autoskill_tasks.status IN ('claimed','running') THEN autoskill_tasks.payload_json ELSE excluded.payload_json END",
                 params
             ) ?? return (false, .Io, "tasks_write_failed")
         }
     }
     for eid in ex_tasks {
         if !kept_tasks.contains(eid) {
+            let (chk_ok, blocking) = store_task_has_blocking_job_tx(mut db, eid)
+            if !chk_ok { return (false, .Io, "task_job_check_failed") }
+            if blocking { return (false, .Conflict, "task_has_active_or_unreconciled_jobs") }
             let _ = db.exec_params("DELETE FROM autoskill_tasks WHERE id = ?", [bsqlite.OwnedVal.text(eid)]) ?? return (false, .Io, "tasks_delete_failed")
         }
     }
@@ -2072,10 +2236,13 @@ priv fn store_save_state_inner_ex(
         return (false, .MigrationRequired, "migration_required", 0u16)
     }
     if enable_wal {
-        let jm_err = store_exec_err(mut db, "PRAGMA journal_mode = WAL")
-        if !(jm_err is .None) {
-            db.close()
-            return (false, jm_err, store_err_code(jm_err), 0u16)
+        let cur_jm = std.text.ascii_lower_str(store_query_str(mut db, "PRAGMA journal_mode"))
+        if cur_jm != "wal" {
+            let jm_err = store_exec_err(mut db, "PRAGMA journal_mode = WAL")
+            if !(jm_err is .None) {
+                db.close()
+                return (false, jm_err, store_err_code(jm_err), 0u16)
+            }
         }
         let sy_err = store_exec_err(mut db, "PRAGMA synchronous = FULL")
         if !(sy_err is .None) {
@@ -2528,61 +2695,63 @@ priv fn store_read_assertions_for_project(data_dir: str, project_id: str) -> Vec
     out
 }
 
-priv fn store_read_all_task_extras(mut db: bsqlite.Database) -> Vec<StoreTaskExtraRow> needs { std.sys.Fs } {
+// S8: Verify all selected columns strictly; return .None on SQL/column decode failure.
+priv fn store_read_all_task_extras_checked(mut db: bsqlite.Database) -> Option<Vec<StoreTaskExtraRow>> needs { std.sys.Fs } {
     let out: Vec<StoreTaskExtraRow> = []
-    if !store_table_exists(mut db, "autoskill_tasks") { return out }
+    if !store_table_exists(mut db, "autoskill_tasks") { return .Some(out) }
     let has_v2 = store_table_has_column(mut db, "autoskill_tasks", "worker_status") && store_table_has_column(mut db, "autoskill_tasks", "lease_until_ms")
     let sql = if has_v2 {
         "SELECT id, enabled, last_status, status, worker_status, revision, claim_token, worker_id, lease_until, lease_until_ms, last_heartbeat_ms, completed_steps, write_in_flight, cleanup_pending, priority, issued_actions FROM autoskill_tasks"
     } else {
         "SELECT id, status, revision, claim_token, lease_until FROM autoskill_tasks"
     }
-    let rs = db.query(sql) ?? return out
+    let rs = db.query(sql) ?? return .None
     let i: u64 = 0
     while i < rs.len() {
         if has_v2 {
+            let id_v = (rs.cell(i, 0) ?? return .None).as_str() ?? return .None
+            let en_v = (rs.cell(i, 1) ?? return .None).as_i64() ?? return .None
+            let ls_v = (rs.cell(i, 2) ?? return .None).as_str() ?? return .None
+            let st_v = (rs.cell(i, 3) ?? return .None).as_str() ?? return .None
+            let ws_v = (rs.cell(i, 4) ?? return .None).as_str() ?? return .None
+            let rev_v = (rs.cell(i, 5) ?? return .None).as_i64() ?? return .None
+            let ct_v = (rs.cell(i, 6) ?? return .None).as_str() ?? return .None
+            let wid_v = (rs.cell(i, 7) ?? return .None).as_str() ?? return .None
+            let lu_v = (rs.cell(i, 8) ?? return .None).as_str() ?? return .None
+            let lum_v = (rs.cell(i, 9) ?? return .None).as_i64() ?? return .None
+            let lhb_v = (rs.cell(i, 10) ?? return .None).as_i64() ?? return .None
+            let cs_v = (rs.cell(i, 11) ?? return .None).as_i64() ?? return .None
+            let wif_v = (rs.cell(i, 12) ?? return .None).as_i64() ?? return .None
+            let cp_v = (rs.cell(i, 13) ?? return .None).as_i64() ?? return .None
+            let pr_v = (rs.cell(i, 14) ?? return .None).as_i64() ?? return .None
+            let ia_v = (rs.cell(i, 15) ?? return .None).as_i64() ?? return .None
             out.push(StoreTaskExtraRow {
-                id: (rs.cell(i, 0) ?? { i += 1; continue }).as_str() ?? "",
-                enabled: (rs.cell(i, 1) ?? { i += 1; continue }).as_i64() ?? 1,
-                last_status: (rs.cell(i, 2) ?? { i += 1; continue }).as_str() ?? "",
-                status: (rs.cell(i, 3) ?? { i += 1; continue }).as_str() ?? "",
-                worker_status: (rs.cell(i, 4) ?? { i += 1; continue }).as_str() ?? "queued",
-                revision: (rs.cell(i, 5) ?? { i += 1; continue }).as_i64() ?? 1,
-                claim_token: (rs.cell(i, 6) ?? { i += 1; continue }).as_str() ?? "",
-                worker_id: (rs.cell(i, 7) ?? { i += 1; continue }).as_str() ?? "",
-                lease_until: (rs.cell(i, 8) ?? { i += 1; continue }).as_str() ?? "",
-                lease_until_ms: (rs.cell(i, 9) ?? { i += 1; continue }).as_i64() ?? 0,
-                last_heartbeat_ms: (rs.cell(i, 10) ?? { i += 1; continue }).as_i64() ?? 0,
-                completed_steps: (rs.cell(i, 11) ?? { i += 1; continue }).as_i64() ?? 0,
-                write_in_flight: (rs.cell(i, 12) ?? { i += 1; continue }).as_i64() ?? 0,
-                cleanup_pending: (rs.cell(i, 13) ?? { i += 1; continue }).as_i64() ?? 0,
-                priority: (rs.cell(i, 14) ?? { i += 1; continue }).as_i64() ?? 0,
-                issued_actions: (rs.cell(i, 15) ?? { i += 1; continue }).as_i64() ?? 0
+                id: id_v, enabled: en_v, last_status: ls_v, status: st_v, worker_status: ws_v,
+                revision: rev_v, claim_token: ct_v, worker_id: wid_v, lease_until: lu_v,
+                lease_until_ms: lum_v, last_heartbeat_ms: lhb_v, completed_steps: cs_v,
+                write_in_flight: wif_v, cleanup_pending: cp_v, priority: pr_v, issued_actions: ia_v
             })
         } else {
-            let st_s = (rs.cell(i, 1) ?? { i += 1; continue }).as_str() ?? ""
+            let id_v = (rs.cell(i, 0) ?? return .None).as_str() ?? return .None
+            let st_s = (rs.cell(i, 1) ?? return .None).as_str() ?? return .None
+            let rev_v = (rs.cell(i, 2) ?? return .None).as_i64() ?? return .None
+            let ct_v = (rs.cell(i, 3) ?? return .None).as_str() ?? return .None
+            let lu_v = (rs.cell(i, 4) ?? return .None).as_str() ?? return .None
             out.push(StoreTaskExtraRow {
-                id: (rs.cell(i, 0) ?? { i += 1; continue }).as_str() ?? "",
-                enabled: 1,
-                last_status: st_s.clone(),
-                status: st_s.clone(),
+                id: id_v, enabled: 1, last_status: st_s.clone(), status: st_s.clone(),
                 worker_status: store_worker_status_from_last(st_s),
-                revision: (rs.cell(i, 2) ?? { i += 1; continue }).as_i64() ?? 1,
-                claim_token: (rs.cell(i, 3) ?? { i += 1; continue }).as_str() ?? "",
-                worker_id: "",
-                lease_until: (rs.cell(i, 4) ?? { i += 1; continue }).as_str() ?? "",
-                lease_until_ms: 0,
-                last_heartbeat_ms: 0,
-                completed_steps: 0,
-                write_in_flight: 0,
-                cleanup_pending: 0,
-                priority: 0,
-                issued_actions: 0
+                revision: rev_v, claim_token: ct_v, worker_id: "", lease_until: lu_v,
+                lease_until_ms: 0, last_heartbeat_ms: 0, completed_steps: 0,
+                write_in_flight: 0, cleanup_pending: 0, priority: 0, issued_actions: 0
             })
         }
         i += 1
     }
-    out
+    .Some(out)
+}
+
+priv fn store_read_all_task_extras(mut db: bsqlite.Database) -> Vec<StoreTaskExtraRow> needs { std.sys.Fs } {
+    store_read_all_task_extras_checked(mut db) ?? []
 }
 
 priv fn store_read_all_run_extras(mut db: bsqlite.Database) -> Vec<StoreRunExtraRow> needs { std.sys.Fs } {
@@ -2715,7 +2884,10 @@ priv fn store_migrate_shadow(data_dir: str, checkpoint_id: str, now_iso: str) ->
     let ku_rows = store_read_all_ku_rows(mut src_db)
     let dt_rows = store_read_all_design_tasks(mut src_db)
     let step_rows = store_read_all_run_steps(mut src_db)
-    let task_extras = store_read_all_task_extras(mut src_db)
+    let .Some(task_extras) = store_read_all_task_extras_checked(mut src_db) else {
+        src_db.close()
+        return (false, "{\"ok\":false,\"error\":\"task_extras_read_failed\"}")
+    }
     let run_extras = store_read_all_run_extras(mut src_db)
     let src_fmt_name = store_format_name(src_fmt)
     let src_jm = std.text.ascii_lower_str(store_query_str(mut src_db, "PRAGMA journal_mode"))

@@ -25,8 +25,15 @@ test('idle server claims a one-shot only once and records real task and batch ou
   assert.equal(Date.parse(scheduled.next_due),Date.parse(rule.at));
   // No dashboard polling or service requests until the target receives the scheduled HTTP call.
   await once(server,'request',{signal:AbortSignal.timeout(8500)});
-  const {items,data_id}=await api('tasks');
-  const done=items.find(t=>t.id===scheduled.id);
+  let done;
+  const deadline=Date.now()+3000;
+  let items,data_id;
+  while(Date.now()<deadline){
+    ({items,data_id}=await api('tasks'));
+    done=items.find(t=>t.id===scheduled.id);
+    if(done && done.last_status==='passed') break;
+    await new Promise(r=>setTimeout(r,40));
+  }
   assert.equal(hits,1);
   assert.equal(done.enabled,false);
   assert.equal(done.last_status,'passed');

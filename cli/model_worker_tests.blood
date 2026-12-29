@@ -1,0 +1,284 @@
+namespace autoskill_bin
+
+// ============================================================================
+// model_worker_tests.blood — Model-based & VM PBT tests for task_worker.blood
+//
+// Covers the 8 safety properties aligned with formal/TaskWorker.qnt:
+//   1. worker_terminal_monotonicity
+//   2. worker_fencing_exclusivity
+//   3. worker_idempotency_per_project
+//   4. worker_cancel_barrier
+//   5. worker_no_blind_write_retry
+//   6. worker_lease_deadline_bounds
+//   7. worker_step_action_conservation
+//   8. worker_pause_enqueue_and_retry_chain
+// ============================================================================
+
+test "model: worker 8-state machine matches TaskWorker.qnt core transitions" {
+    let q0 = worker_queue_new()
+    let t_p1 = WorkerTaskRecord { id: "t1", project_id: "p1", idempotency_key: "k1", deadline_ms: 10000, max_attempts: 2 }
+    let t_p2 = WorkerTaskRecord { id: "t2", project_id: "p2", idempotency_key: "k1", deadline_ms: 10000, max_attempts: 2 }
+    let e1 = worker_queue_enqueue_checked(q0, t_p1, 100, false)
+    assert e1.ok && e1.mutated
+    // Same key in another project succeeds (ProjectIsolation).
+    let e2 = worker_queue_enqueue_checked(e1.queue, t_p2, 101, false)
+    assert e2.ok && e2.mutated
+    // Same key in same project returns existing task idempotently.
+    let e_dup = worker_queue_enqueue_checked(e2.queue, WorkerTaskRecord { id: "t3", project_id: "p1", idempotency_key: "k1", deadline_ms: 10000 }, 102, false)
+    assert e_dup.ok && e_dup.idempotent && !e_dup.mutated
+
+    let c1 = worker_queue_claim_next(e_dup.queue, "w1", "tok_1", 200, 3000)
+    assert c1.ok && c1.task_id == "t1"
+    let r1 = worker_queue_commit(c1.queue, "t1", "tok_1", 1, "running", 0, 250)
+    assert r1.ok && r1.mutated
+    // Running -> claimed via commit must be rejected (NoDirectRunningToClaimed).
+    let bad_back = worker_queue_commit(r1.queue, "t1", "tok_1", 2, "claimed", 0, 300)
+    assert !bad_back.ok && bad_back.reason == "invalid_transition"
+    // Commit after lease expiry must be rejected (NoCommitAfterLeaseExpiry).
+    let bad_exp = worker_queue_commit(r1.queue, "t1", "tok_1", 2, "passed", 1, 3200)
+    assert !bad_exp.ok && bad_exp.reason == "lease_expired"
+    // Reclaim expired marks interrupted; stays strictly terminal.
+    let recq = worker_queue_reclaim_expired(r1.queue, 3200)
+    assert recq.tasks[0].status == "interrupted"
+    let canc_int = worker_cancel_task(recq.tasks[0], recq.tasks[0].revision)
+    assert !canc_int.ok && canc_int.reason == "already_terminal"
+    let spawned = worker_spawn_retry_attempt(recq.tasks[0], "t1_retry", 3300, 5000, false)
+    assert spawned.ok && spawned.task.parent_id == "t1" && spawned.task.status == "queued"
+}
+
+test "pbt: worker_terminal_monotonicity" (seed: u64, mut t: std.Tape) {
+    let terms = ["passed", "failed", "blocked", "cancelled", "interrupted"]
+    let targets = ["queued", "claimed", "running", "passed", "failed", "blocked", "cancelled", "interrupted"]
+    let s = terms[t.pick(terms.len())]
+    let next_s = targets[t.pick(targets.len())]
+    let rec = WorkerTaskRecord {
+        id: "t_term",
+        project_id: "p1",
+        status: s.clone(),
+        revision: 3 + t.pick(5),
+        claim_token: if s == "cancelled" || s == "interrupted" { "" } else { "tok_t" },
+        worker_id: "",
+        lease_until_ms: 0,
+        write_in_flight: t.pick(2) == 1,
+        completed_steps: t.pick(4),
+        issued_actions: 4
+    }
+    assert !worker_can_transition(s, next_s)
+    assert !worker_can_commit_transition(s, next_s)
+    let cl = worker_claim_task(rec, "w2", "tok_2", 5000, 1000)
+    assert !cl.ok
+    assert cl.task.status == s
+    let hb = worker_heartbeat(rec, rec.claim_token, 5000, 1000)
+    assert !hb.ok
+    assert hb.task.status == s
+    let cm = worker_commit_result(rec, "tok_t", rec.revision, next_s, 99, 5000)
+    assert cm.task.status == s
+    if s == "interrupted" {
+        let rr = worker_reconcile_interrupted(rec, 6000, t.pick(2) == 1, t.pick(2) == 1, t.pick(2) == 1)
+        assert rr.task.status == "interrupted"
+    }
+}
+
+test "pbt: worker_fencing_exclusivity" (seed: u64, mut t: std.Tape) {
+    let now: i64 = 1000 + t.pick(1000).to_i64()
+    let lease: i64 = 500 + t.pick(2000).to_i64()
+    let t0 = WorkerTaskRecord { id: "t_fence", project_id: "p1", deadline_ms: now + lease + 5000 }
+    let c1 = worker_claim_task(t0, "w1", "tok_1", now, lease)
+    assert c1.ok
+    let r1 = worker_commit_result(c1.task, "tok_1", c1.task.revision, "running", 0, now + 10)
+    assert r1.ok
+    // Active lease blocks reclaim by another worker.
+    let mid = now + (lease / 2)
+    let dup = worker_claim_task(r1.task, "w2", "tok_2", mid, lease)
+    assert !dup.ok && dup.reason == "lease_active"
+    // Expired lease forbids same token reuse.
+    let after = now + lease + t.pick(100).to_i64()
+    let late_c = worker_commit_result(r1.task, "tok_1", r1.task.revision, "passed", 1, after)
+    assert !late_c.ok && late_c.reason == "lease_expired"
+    let reuse = worker_claim_task(r1.task, "w2", "tok_1", after, lease)
+    assert !reuse.ok && reuse.reason == "token_reused"
+    // Reclaim with distinct token succeeds and fences old token out.
+    let c2 = worker_claim_task(r1.task, "w2", "tok_2", after, lease)
+    assert c2.ok && c2.task.revision > r1.task.revision
+    let stale = worker_commit_result(c2.task, "tok_1", r1.task.revision, "failed", 0, after + 10)
+    assert !stale.ok && stale.reason == "invalid_token"
+}
+
+test "pbt: worker_idempotency_per_project" (seed: u64, mut t: std.Tape) {
+    let q = worker_queue_new()
+    let keys = ["k1", "k2"]
+    let projs = ["p1", "p2"]
+    let n = 2 + t.pick(6)
+    let seen_p1_k1: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let p = projs[t.pick(2)]
+        let k = keys[t.pick(2)]
+        let res = worker_queue_enqueue_checked(q, WorkerTaskRecord {
+            id: "j_$i",
+            project_id: p.clone(),
+            idempotency_key: k.clone(),
+            deadline_ms: 90000
+        }, 100 + i.to_i64(), false)
+        q = res.queue
+        if p == "p1" && k == "k1" {
+            if res.mutated { seen_p1_k1 += 1 }
+        }
+        i += 1
+    }
+    assert seen_p1_k1 <= 1
+    // Count distinct (project_id, idempotency_key) pairs in queue; no duplicates allowed.
+    let a: u64 = 0
+    while a < q.tasks.len() {
+        let b = a + 1
+        while b < q.tasks.len() {
+            assert !(q.tasks[a].project_id == q.tasks[b].project_id && q.tasks[a].idempotency_key == q.tasks[b].idempotency_key)
+            b += 1
+        }
+        a += 1
+    }
+}
+
+test "pbt: worker_cancel_barrier" (seed: u64, mut t: std.Tape) {
+    let states = ["queued", "claimed", "running"]
+    let s = states[t.pick(3)]
+    let wif = t.pick(2) == 1
+    let issued = 1 + t.pick(5)
+    let completed = t.pick(issued + 1)
+    let rec = WorkerTaskRecord {
+        id: "t_cb",
+        project_id: "p1",
+        status: s.clone(),
+        revision: 2,
+        claim_token: if s == "queued" { "" } else { "tok_c" },
+        worker_id: if s == "queued" { "" } else { "w1" },
+        lease_until_ms: if s == "queued" { 0 } else { 9000 },
+        write_in_flight: wif,
+        issued_actions: issued,
+        completed_steps: completed
+    }
+    let ca = worker_cancel_with_audit(rec, 2)
+    assert ca.ok && ca.new_actions_stopped
+    assert ca.task.status == "cancelled"
+    assert ca.task.cancel_requested
+    assert ca.task.claim_token == ""
+    assert ca.task.lease_until_ms == 0
+    assert ca.task.worker_id == ""
+    assert ca.task.write_in_flight == wif
+    if wif { assert ca.task.cleanup_pending && ca.needs_reconciliation }
+    let cl = worker_claim_task(ca.task, "w2", "tok_2", 3000, 5000)
+    assert !cl.ok
+    let cm = worker_commit_result(ca.task, "tok_c", ca.task.revision, "passed", issued + 1, 3000)
+    assert !cm.ok
+    let hb = worker_heartbeat(ca.task, "tok_c", 3000, 5000)
+    assert !hb.ok
+}
+
+test "pbt: worker_no_blind_write_retry" (seed: u64, mut t: std.Tape) {
+    let now: i64 = 5000 + t.pick(500).to_i64()
+    let rec = WorkerTaskRecord {
+        id: "t_nbwr",
+        project_id: "p1",
+        idempotency_key: "kw",
+        status: "running",
+        revision: 2,
+        claim_token: "tok_w",
+        worker_id: "w1",
+        lease_until_ms: now - 1,
+        write_in_flight: true,
+        completed_steps: t.pick(3),
+        issued_actions: 4,
+        max_attempts: 3
+    }
+    let cl = worker_claim_task(rec, "w2", "tok_new", now, 5000)
+    assert !cl.ok && cl.needs_reconciliation && !cl.allow_retry
+    let bad_pass = worker_commit_result(rec, "tok_w", 2, "passed", 4, now - 10)
+    assert !bad_pass.ok
+    let unk = worker_reconcile_interrupted(rec, now, false, false, false)
+    assert !unk.ok && unk.reconcile_required && !unk.allow_retry
+    assert unk.task.status == "interrupted" && unk.task.write_in_flight
+    let sp_bad = worker_spawn_retry_attempt(unk.task, "t_nbwr_r", now + 10, 5000, false)
+    assert !sp_bad.ok && sp_bad.reason == "write_in_flight_needs_reconciliation"
+}
+
+test "pbt: worker_lease_deadline_bounds" (seed: u64, mut t: std.Tape) {
+    let base: i64 = WORKER_I64_MAX - (t.pick(50).to_i64())
+    let delta: i64 = 100 + t.pick(200).to_i64()
+    let rec = WorkerTaskRecord { id: "t_bound", project_id: "p1" }
+    let ovf = worker_claim_task(rec, "w1", "tok_1", base, delta)
+    assert !ovf.ok && ovf.reason == "lease_overflow"
+
+    let now: i64 = 1000
+    let dl: i64 = now + 50 + t.pick(500).to_i64()
+    let t_dl = WorkerTaskRecord { id: "t_dl", project_id: "p1", deadline_ms: dl }
+    let past_claim = worker_claim_task(t_dl, "w1", "tok_1", dl + t.pick(100).to_i64(), 1000)
+    assert !past_claim.ok && past_claim.reason == "deadline_expired"
+
+    let ok_c = worker_claim_task(t_dl, "w1", "tok_1", now, 2000)
+    assert ok_c.ok && ok_c.task.lease_until_ms == now + 2000
+    let r = worker_commit_result(ok_c.task, "tok_1", ok_c.task.revision, "passed", 1, now + 10)
+    assert !r.ok // cannot pass directly from claimed
+    let run = worker_commit_result(ok_c.task, "tok_1", ok_c.task.revision, "running", 0, now + 10)
+    assert run.ok
+    let pass = worker_commit_result(run.task, "tok_1", run.task.revision, "passed", 1, now + 20)
+    assert pass.ok && pass.task.lease_until_ms == 0
+}
+
+test "pbt: worker_step_action_conservation" (seed: u64, mut t: std.Tape) {
+    let issued = 1 + t.pick(6)
+    let completed = t.pick(issued)
+    let applied = t.pick(2) == 1
+    let is_final = t.pick(2) == 1
+    let rec = WorkerTaskRecord {
+        id: "t_cons",
+        project_id: "p1",
+        status: "interrupted",
+        revision: 3,
+        write_in_flight: true,
+        cleanup_pending: true,
+        completed_steps: completed,
+        issued_actions: issued
+    }
+    let rr = worker_reconcile_interrupted(rec, 9000, true, applied, is_final)
+    assert rr.ok
+    assert rr.task.status == "interrupted"
+    assert rr.task.completed_steps <= rr.task.issued_actions || is_final
+    if applied {
+        assert rr.task.effect_applied && rr.duplicate_write_avoided && !rr.allow_retry
+        assert rr.task.recon_state == "observed_applied"
+    } else {
+        assert !rr.task.effect_applied && rr.allow_retry
+        assert rr.task.completed_steps == completed
+        assert rr.task.recon_state == "observed_not_applied"
+    }
+}
+
+test "pbt: worker_pause_enqueue_and_retry_chain" (seed: u64, mut t: std.Tape) {
+    let paused = t.pick(2) == 1
+    let enq = worker_queue_enqueue_checked(worker_queue_new(), WorkerTaskRecord {
+        id: "t_pr", project_id: "p1", idempotency_key: "kpr", deadline_ms: 50000
+    }, 100, paused)
+    if paused {
+        assert !enq.ok && enq.reason == "enqueue_paused" && enq.queue.tasks.len() == 0
+    } else {
+        assert enq.ok && enq.mutated && enq.queue.tasks.len() == 1
+    }
+    let old = WorkerTaskRecord {
+        id: "t_old", project_id: "p1", idempotency_key: "kret", status: "interrupted",
+        revision: 4, write_in_flight: false, effect_applied: t.pick(2) == 1,
+        attempt: t.pick(2), max_attempts: 3, completed_steps: 1, issued_actions: 2
+    }
+    let sp = worker_spawn_retry_attempt(old, "t_new", 2000, 5000, paused)
+    if paused {
+        assert !sp.ok && sp.reason == "enqueue_paused"
+    } else if old.effect_applied {
+        assert !sp.ok && sp.reason == "effect_already_applied"
+    } else {
+        assert sp.ok
+        assert sp.task.parent_id == old.id
+        assert sp.task.attempt == old.attempt + 1
+        assert sp.task.idempotency_key == old.idempotency_key
+        assert sp.task.project_id == old.project_id
+        assert sp.task.status == "queued"
+    }
+}

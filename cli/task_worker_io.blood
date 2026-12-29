@@ -1,0 +1,1675 @@
+namespace autoskill_bin
+
+// ============================================================================
+// task_worker_io.blood — bsqlite CAS adapter, async execution loop, pause/drain
+// rollback switch, and worker/task CLI commands for T07.
+//
+// Strictly delegates state transitions to the pure cli/task_worker.blood core.
+// Uses NO partial UNIQUE index, NO RETURNING, and NO AUTOINCREMENT.
+// All transactions are short metadata CAS ops (BEGIN IMMEDIATE / COMMIT +
+// store_last_changes) with per-operation DB handles; never held across HTTP or
+// browser replay I/O. Never bumps autoskill_revisions on worker queue ops.
+// ============================================================================
+
+priv const TW_DEFAULT_LEASE_MS: i64 = 10_000
+priv const TW_DEFAULT_TIMEOUT_MS: i64 = 300_000
+
+priv struct TwJobRow {
+    job_id: str
+    task_id: str
+    project_id: str
+    idempotency_key: str
+    parent_id: str
+    run_id: str
+    source: str
+    status: str
+    revision: u64
+    claim_token: str
+    worker_id: str
+    lease_until_ms: i64
+    last_heartbeat_ms: i64
+    deadline_ms: i64
+    timeout_ms: i64
+    attempt: u64
+    max_attempts: u64
+    completed_steps: u64
+    issued_actions: u64
+    write_in_flight: bool
+    cleanup_pending: bool
+    cancel_requested: bool
+    effect_applied: bool
+    recon_state: str
+    is_final_step: bool
+    priority: u64
+    evidence_paths_json: str
+    result_json: str
+    error_code: str
+    created_at_ms: i64
+    started_at_ms: i64
+    finished_at_ms: i64
+}
+
+@derive(std.Json)
+priv struct TwEnqueueBody {
+    project_id: str = ""
+    idempotency_key: str = ""
+    priority: u64 = 0
+    timeout_ms: i64 = 0
+    max_attempts: u64 = 1
+    source: str = "manual"
+}
+
+@derive(std.Json)
+priv struct TwCancelBody {
+    job_id: str = ""
+    project_id: str = ""
+    expected_revision: Option<u64> = .None
+    revision: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct TwReconcileBody {
+    job_id: str = ""
+    project_id: str = ""
+    observed_applied: bool = false
+    is_final_step: bool = false
+}
+
+@derive(std.Json)
+priv struct TwPauseBody {
+    reason: str = ""
+}
+
+priv fn normalize_task_worker_mode(raw: str) -> str {
+    let norm = std.text.ascii_lower_str(raw.trim())
+    if norm == "sync_legacy" { return "sync_legacy" }
+    if norm == "paused" { return "paused" }
+    "async"
+}
+
+priv fn tw_env_mode() -> str needs { std.sys.Env } {
+    normalize_task_worker_mode(std.sys.Env.var("AUTOSKILL_TASK_WORKER_MODE") ?? "")
+}
+
+priv fn tw_env_embed_enabled() -> bool needs { std.sys.Env } {
+    let raw = std.text.ascii_lower_str((std.sys.Env.var("AUTOSKILL_TASK_WORKER_EMBED") ?? "").trim())
+    !(raw == "0" || raw == "false" || raw == "off" || raw == "no")
+}
+
+priv fn tw_env_lease_ms() -> i64 needs { std.sys.Env } {
+    let raw = (std.sys.Env.var("AUTOSKILL_TASK_LEASE_MS") ?? "").trim()
+    if raw == "" { return TW_DEFAULT_LEASE_MS }
+    let parsed = std.num.parse_u64(raw) ?? return TW_DEFAULT_LEASE_MS
+    if parsed == 0 { return TW_DEFAULT_LEASE_MS }
+    parsed.to_i64()
+}
+
+priv fn tw_self_exe() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("AUTOSKILL_BLOOD_BIN") is .Some(p) {
+        if std.sys.Fs.exists(p) ?? false { return .Some(p) }
+    }
+    let link_opt: Option<str> = try { .Some(std.sys.Fs.read_link("/proc/self/exe")?) } catch { std.sys.IoError { .. } => .None }
+    if link_opt is .Some(link) {
+        if link.trim() != "" && (std.sys.Fs.exists(link) ?? false) {
+            return .Some(link)
+        }
+    }
+    .None
+}
+
+priv fn tw_spawn_embedded_worker(data_dir: str, lease_ms: i64) -> Option<std.sys.IoChild> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let exe = tw_self_exe() ?? return .None
+    let cmd = std.sys.command(exe)
+    cmd.args.push("worker")
+    cmd.args.push("run")
+    cmd.args.push("--data-dir")
+    cmd.args.push(data_dir.clone())
+    cmd.args.push("--lease-ms")
+    cmd.args.push("$lease_ms")
+    cmd.args.push("--poll-ms")
+    cmd.args.push("25")
+    cmd.args.push("--quiet")
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { std.sys.IoError { .. } => return .None }
+    .Some(child)
+}
+
+priv fn tw_queue_marker(data_dir: str) -> str {
+    std.path.join(data_dir, ".worker.queue")
+}
+
+priv fn tw_active_marker(data_dir: str) -> str {
+    std.path.join(data_dir, ".worker.active")
+}
+
+priv fn tw_touch_marker(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.write_atomic(path, "1")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn tw_remove_marker(path: str) needs { std.sys.Fs } {
+    let _ = store_remove_if_exists(path)
+}
+
+priv fn tw_has_marker(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn tw_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+priv fn tw_is_valid_idem_key(k: str) -> bool {
+    let t = k.trim()
+    if t == "" { return true }
+    if t.len() > 200 { return false }
+    if t.contains("\u{0}") || t.contains("\n") || t.contains("\r") { return false }
+    true
+}
+
+priv fn tw_row_to_record(row: TwJobRow) -> WorkerTaskRecord {
+    let eps: Vec<str> = std.json.decode<Vec<str>>(row.evidence_paths_json) ?? []
+    WorkerTaskRecord {
+        id: row.job_id.clone(),
+        project_id: row.project_id.clone(),
+        idempotency_key: row.idempotency_key.clone(),
+        parent_id: row.parent_id.clone(),
+        status: row.status.clone(),
+        revision: row.revision,
+        claim_token: row.claim_token.clone(),
+        worker_id: row.worker_id.clone(),
+        lease_until_ms: row.lease_until_ms,
+        last_heartbeat_ms: row.last_heartbeat_ms,
+        deadline_ms: row.deadline_ms,
+        completed_steps: row.completed_steps,
+        write_in_flight: row.write_in_flight,
+        cleanup_pending: row.cleanup_pending,
+        cancel_requested: row.cancel_requested,
+        effect_applied: row.effect_applied,
+        recon_state: row.recon_state.clone(),
+        is_final_step: row.is_final_step,
+        attempt: row.attempt,
+        max_attempts: row.max_attempts,
+        priority: row.priority,
+        evidence_paths: eps,
+        issued_actions: row.issued_actions
+    }
+}
+
+// Public JSON serialization of a job row: NEVER exposes claim_token!
+priv fn tw_job_public_json(row: TwJobRow) -> str {
+    let needs_rec = row.write_in_flight && (row.status == "interrupted" || row.status == "cancelled" || row.status == "failed" || row.status == "blocked")
+    let res_field = if row.result_json.trim() != "" { row.result_json.clone() } else { "null" }
+    "{\"job_id\":${std.json.encode(row.job_id)},\"task_id\":${std.json.encode(row.task_id)},\"project_id\":${std.json.encode(row.project_id)},\"idempotency_key\":${std.json.encode(row.idempotency_key)},\"parent_id\":${std.json.encode(row.parent_id)},\"run_id\":${std.json.encode(row.run_id)},\"id\":${std.json.encode(row.run_id)},\"source\":${std.json.encode(row.source)},\"status\":${std.json.encode(row.status)},\"revision\":${row.revision},\"worker_id\":${std.json.encode(row.worker_id)},\"lease_until_ms\":${row.lease_until_ms},\"last_heartbeat_ms\":${row.last_heartbeat_ms},\"deadline_ms\":${row.deadline_ms},\"timeout_ms\":${row.timeout_ms},\"attempt\":${row.attempt},\"max_attempts\":${row.max_attempts},\"completed_steps\":${row.completed_steps},\"issued_actions\":${row.issued_actions},\"write_in_flight\":${row.write_in_flight},\"cleanup_pending\":${row.cleanup_pending},\"cancel_requested\":${row.cancel_requested},\"effect_applied\":${row.effect_applied},\"recon_state\":${std.json.encode(row.recon_state)},\"needs_reconciliation\":$needs_rec,\"priority\":${row.priority},\"error_code\":${std.json.encode(row.error_code)},\"result\":$res_field,\"created_at_ms\":${row.created_at_ms},\"started_at_ms\":${row.started_at_ms},\"finished_at_ms\":${row.finished_at_ms}}"
+}
+
+priv fn tw_ensure_schema_tx(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    for stmt in [
+        "CREATE TABLE IF NOT EXISTS autoskill_task_jobs (job_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, project_id TEXT NOT NULL, idempotency_key TEXT NOT NULL DEFAULT '', parent_id TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'manual', status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN ('queued','claimed','running','passed','failed','blocked','cancelled','interrupted')), revision INTEGER NOT NULL DEFAULT 1, claim_token TEXT NOT NULL DEFAULT '', worker_id TEXT NOT NULL DEFAULT '', lease_until_ms INTEGER NOT NULL DEFAULT 0, last_heartbeat_ms INTEGER NOT NULL DEFAULT 0, deadline_ms INTEGER NOT NULL DEFAULT 0, timeout_ms INTEGER NOT NULL DEFAULT 300000, attempt INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 1, completed_steps INTEGER NOT NULL DEFAULT 0, issued_actions INTEGER NOT NULL DEFAULT 0, write_in_flight INTEGER NOT NULL DEFAULT 0, cleanup_pending INTEGER NOT NULL DEFAULT 0, cancel_requested INTEGER NOT NULL DEFAULT 0, effect_applied INTEGER NOT NULL DEFAULT 0, recon_state TEXT NOT NULL DEFAULT 'unknown' CHECK(recon_state IN ('unknown','observed_applied','observed_not_applied')), is_final_step INTEGER NOT NULL DEFAULT 0, priority INTEGER NOT NULL DEFAULT 0, evidence_paths_json TEXT NOT NULL DEFAULT '[]', result_json TEXT NOT NULL DEFAULT '', error_code TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL DEFAULT 0, started_at_ms INTEGER NOT NULL DEFAULT 0, finished_at_ms INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS autoskill_task_idempotency (project_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, task_id TEXT NOT NULL, job_id TEXT NOT NULL, request_hash TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (project_id, idempotency_key))",
+        "CREATE TABLE IF NOT EXISTS autoskill_task_job_events (seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL, project_id TEXT NOT NULL, kind TEXT NOT NULL, worker_id TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', mutated INTEGER NOT NULL DEFAULT 0, at_ms INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS task_worker_state (id INTEGER PRIMARY KEY CHECK(id = 1), paused INTEGER NOT NULL DEFAULT 0, paused_at TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', updated_by TEXT NOT NULL DEFAULT '', updated_at_ms INTEGER NOT NULL DEFAULT 0)",
+        "CREATE INDEX IF NOT EXISTS idx_task_jobs_proj_status_prio_lease ON autoskill_task_jobs(project_id, status, priority, lease_until_ms)",
+        "CREATE INDEX IF NOT EXISTS idx_task_jobs_task_id ON autoskill_task_jobs(task_id)",
+        "CREATE INDEX IF NOT EXISTS idx_task_job_events_job_seq ON autoskill_task_job_events(job_id, seq)"
+    ] {
+        let _ = db.exec(stmt) ?? return false
+    }
+    if store_table_exists(mut db, "autoskill_tasks") && store_table_has_column(mut db, "autoskill_tasks", "worker_status") {
+        let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_proj_ws_prio_lease ON autoskill_tasks(project_id, worker_status, priority, lease_until_ms)") ?? return false
+        let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_ws_lease ON autoskill_tasks(worker_status, lease_until_ms)") ?? return false
+    }
+    let _ = db.exec("INSERT OR IGNORE INTO task_worker_state (id, paused) VALUES (1, 0)") ?? return false
+    true
+}
+
+priv fn tw_open_reader(data_dir: str) -> Option<bsqlite.Database> needs { std.sys.Clock, std.sys.Fs } {
+    let db_path = std.path.join(data_dir, "autoskill.db")
+    if !(std.sys.Fs.exists(db_path) ?? false) {
+        return .None
+    }
+    let tries: u64 = 0
+    while tries < 20 {
+        let open_res: Result<bsqlite.Database, StoreError> = try { .Ok(store_open_reader(db_path)?) } catch { e => .Err(e) }
+        match open_res {
+            .Err(e) => {
+                if e is .Busy && tries + 1 < 20 {
+                    std.sys.Clock.sleep(std.time.millis(15))
+                    tries += 1
+                    continue
+                }
+                return .None
+            }
+            .Ok(db) => {
+                let (fmt, _, _, _) = store_detect_format_db(mut db)
+                if !(fmt is .V2) && !(fmt is .V1Normalized) {
+                    db.close()
+                    return .None
+                }
+                return .Some(db)
+            }
+        }
+    }
+    .None
+}
+
+priv fn tw_has_all_tables_tx(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    store_table_exists(mut db, "autoskill_task_jobs")
+        && store_table_exists(mut db, "autoskill_task_idempotency")
+        && store_table_exists(mut db, "autoskill_task_job_events")
+        && store_table_exists(mut db, "task_worker_state")
+}
+
+priv fn tw_open_db(data_dir: str) -> Option<bsqlite.Database> needs { std.sys.Clock, std.sys.Fs } {
+    std.sys.Fs.make_dir_all(data_dir) ?? return .None
+    let db_path = std.path.join(data_dir, "autoskill.db")
+    if !(std.sys.Fs.exists(db_path) ?? false) {
+        return .None
+    }
+    let tries: u64 = 0
+    while tries < 20 {
+        let open_res: Result<bsqlite.Database, StoreError> = try { .Ok(store_open_writer_ex(db_path, false)?) } catch { e => .Err(e) }
+        match open_res {
+            .Err(e) => {
+                if e is .Busy && tries + 1 < 20 {
+                    std.sys.Clock.sleep(std.time.millis(15))
+                    tries += 1
+                    continue
+                }
+                return .None
+            }
+            .Ok(db) => {
+                let (fmt, _, _, _) = store_detect_format_db(mut db)
+                if !(fmt is .V2) && !(fmt is .V1Normalized) {
+                    db.close()
+                    return .None
+                }
+                if !tw_has_all_tables_tx(mut db) {
+                    let cur_jm = std.text.ascii_lower_str(store_query_str(mut db, "PRAGMA journal_mode"))
+                    if cur_jm != "wal" {
+                        let _ = store_exec_err(mut db, "PRAGMA journal_mode = WAL")
+                    }
+                    if !tw_ensure_schema_tx(mut db) {
+                        db.close()
+                        if tries + 1 < 20 {
+                            std.sys.Clock.sleep(std.time.millis(15))
+                            tries += 1
+                            continue
+                        }
+                        return .None
+                    }
+                }
+                return .Some(db)
+            }
+        }
+    }
+    .None
+}
+
+priv fn tw_append_event_tx(mut db: bsqlite.Database, project_id: str, ev: WorkerEvent) -> bool needs { std.sys.Fs } {
+    let mut_i64: i64 = if ev.mutated { 1 } else { 0 }
+    let _ = db.exec_params(
+        "INSERT INTO autoskill_task_job_events (job_id, project_id, kind, worker_id, revision, status, reason, mutated, at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(ev.task_id),
+            bsqlite.OwnedVal.text(project_id),
+            bsqlite.OwnedVal.text(ev.kind),
+            bsqlite.OwnedVal.text(ev.worker_id),
+            bsqlite.OwnedVal.Int(ev.revision.to_i64()),
+            bsqlite.OwnedVal.text(ev.status),
+            bsqlite.OwnedVal.text(ev.reason),
+            bsqlite.OwnedVal.Int(mut_i64),
+            bsqlite.OwnedVal.Int(ev.at_ms)
+        ]
+    ) ?? return false
+    true
+}
+
+priv fn tw_decode_job_row(rs: bsqlite.RowSet, i: u64) -> Option<TwJobRow> {
+    let jid = (rs.cell(i, 0) ?? return .None).as_str() ?? return .None
+    let tid = (rs.cell(i, 1) ?? return .None).as_str() ?? return .None
+    let pid = (rs.cell(i, 2) ?? return .None).as_str() ?? return .None
+    let ik = (rs.cell(i, 3) ?? return .None).as_str() ?? return .None
+    let par = (rs.cell(i, 4) ?? return .None).as_str() ?? return .None
+    let rid = (rs.cell(i, 5) ?? return .None).as_str() ?? return .None
+    let src = (rs.cell(i, 6) ?? return .None).as_str() ?? return .None
+    let st = (rs.cell(i, 7) ?? return .None).as_str() ?? return .None
+    let rev = (rs.cell(i, 8) ?? return .None).as_i64() ?? return .None
+    let ct = (rs.cell(i, 9) ?? return .None).as_str() ?? return .None
+    let wid = (rs.cell(i, 10) ?? return .None).as_str() ?? return .None
+    let lu = (rs.cell(i, 11) ?? return .None).as_i64() ?? return .None
+    let lhb = (rs.cell(i, 12) ?? return .None).as_i64() ?? return .None
+    let dl = (rs.cell(i, 13) ?? return .None).as_i64() ?? return .None
+    let tmo = (rs.cell(i, 14) ?? return .None).as_i64() ?? return .None
+    let att = (rs.cell(i, 15) ?? return .None).as_i64() ?? return .None
+    let ma = (rs.cell(i, 16) ?? return .None).as_i64() ?? return .None
+    let cs = (rs.cell(i, 17) ?? return .None).as_i64() ?? return .None
+    let ia = (rs.cell(i, 18) ?? return .None).as_i64() ?? return .None
+    let wif = (rs.cell(i, 19) ?? return .None).as_i64() ?? return .None
+    let cp = (rs.cell(i, 20) ?? return .None).as_i64() ?? return .None
+    let cr = (rs.cell(i, 21) ?? return .None).as_i64() ?? return .None
+    let ea = (rs.cell(i, 22) ?? return .None).as_i64() ?? return .None
+    let rcs = (rs.cell(i, 23) ?? return .None).as_str() ?? return .None
+    let ifs = (rs.cell(i, 24) ?? return .None).as_i64() ?? return .None
+    let pri = (rs.cell(i, 25) ?? return .None).as_i64() ?? return .None
+    let epj = (rs.cell(i, 26) ?? return .None).as_str() ?? return .None
+    let resj = (rs.cell(i, 27) ?? return .None).as_str() ?? return .None
+    let ec = (rs.cell(i, 28) ?? return .None).as_str() ?? return .None
+    let cat = (rs.cell(i, 29) ?? return .None).as_i64() ?? return .None
+    let sat = (rs.cell(i, 30) ?? return .None).as_i64() ?? return .None
+    let fat = (rs.cell(i, 31) ?? return .None).as_i64() ?? return .None
+    .Some(TwJobRow {
+        job_id: jid, task_id: tid, project_id: pid, idempotency_key: ik, parent_id: par,
+        run_id: rid, source: src, status: st,
+        revision: if rev >= 0 { rev.to_u64() } else { 0 },
+        claim_token: ct, worker_id: wid, lease_until_ms: lu, last_heartbeat_ms: lhb,
+        deadline_ms: dl, timeout_ms: tmo,
+        attempt: if att >= 0 { att.to_u64() } else { 0 },
+        max_attempts: if ma >= 0 { ma.to_u64() } else { 1 },
+        completed_steps: if cs >= 0 { cs.to_u64() } else { 0 },
+        issued_actions: if ia >= 0 { ia.to_u64() } else { 0 },
+        write_in_flight: wif != 0, cleanup_pending: cp != 0, cancel_requested: cr != 0,
+        effect_applied: ea != 0, recon_state: rcs, is_final_step: ifs != 0,
+        priority: if pri >= 0 { pri.to_u64() } else { 0 },
+        evidence_paths_json: epj, result_json: resj, error_code: ec,
+        created_at_ms: cat, started_at_ms: sat, finished_at_ms: fat
+    })
+}
+
+priv fn tw_select_job_cols() -> str {
+    "job_id, task_id, project_id, idempotency_key, parent_id, run_id, source, status, revision, claim_token, worker_id, lease_until_ms, last_heartbeat_ms, deadline_ms, timeout_ms, attempt, max_attempts, completed_steps, issued_actions, write_in_flight, cleanup_pending, cancel_requested, effect_applied, recon_state, is_final_step, priority, evidence_paths_json, result_json, error_code, created_at_ms, started_at_ms, finished_at_ms"
+}
+
+priv fn tw_read_job_tx(mut db: bsqlite.Database, job_id: str) -> Option<TwJobRow> needs { std.sys.Fs } {
+    let sql = "SELECT ${tw_select_job_cols()} FROM autoskill_task_jobs WHERE job_id = ? LIMIT 1"
+    let rs = db.query_params(sql, [bsqlite.OwnedVal.text(job_id)]) ?? return .None
+    if rs.len() == 0 { return .None }
+    tw_decode_job_row(rs, 0)
+}
+
+priv fn tw_resolve_job_tx(mut db: bsqlite.Database, job_or_task_id: str, project_filter: str) -> Option<TwJobRow> needs { std.sys.Fs } {
+    if tw_read_job_tx(mut db, job_or_task_id) is .Some(row) {
+        if project_filter != "" && row.project_id != project_filter { return .None }
+        return .Some(row)
+    }
+    let sql = "SELECT ${tw_select_job_cols()} FROM autoskill_task_jobs WHERE task_id = ? ORDER BY created_at_ms DESC, rowid DESC LIMIT 1"
+    let rs = db.query_params(sql, [bsqlite.OwnedVal.text(job_or_task_id)]) ?? return .None
+    if rs.len() == 0 { return .None }
+    let row = tw_decode_job_row(rs, 0) ?? return .None
+    if project_filter != "" && row.project_id != project_filter { return .None }
+    .Some(row)
+}
+
+priv fn tw_is_paused_tx(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    if !store_table_exists(mut db, "task_worker_state") { return false }
+    let rs = db.query("SELECT paused FROM task_worker_state WHERE id = 1 LIMIT 1") ?? return false
+    if rs.len() == 0 { return false }
+    ((rs.cell(0, 0) ?? return false).as_i64() ?? 0) != 0
+}
+
+priv fn tw_is_paused_effective(data_dir: str) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if tw_env_mode() == "paused" { return true }
+    let db = tw_open_reader(data_dir) ?? return false
+    defer db.close()
+    tw_is_paused_tx(mut db)
+}
+
+priv fn tw_set_paused_ex(data_dir: str, paused: bool, reason: str, updated_by: str) -> (bool, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if !(std.sys.Fs.exists(std.path.join(data_dir, "autoskill.db")) ?? false) {
+        let init_st = empty_state()
+        let _ = save_state(data_dir, mut init_st)
+    }
+    let db = tw_open_db(data_dir) ?? return (false, "{\"ok\":false,\"error\":\"db_open_failed\"}")
+    if !(store_exec_err(mut db, "BEGIN IMMEDIATE") is .None) { db.close(); return (false, "{\"ok\":false,\"error\":\"db_busy\"}") }
+    let now_ms = tw_now_ms()
+    let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+    let p_i64: i64 = if paused { 1 } else { 0 }
+    let pat = if paused { now_iso.clone() } else { "" }
+    let clean_reason = scrub_text(reason, 200)
+    let _ = db.exec_params(
+        "INSERT INTO task_worker_state (id, paused, paused_at, reason, updated_by, updated_at_ms) VALUES (1, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET paused = excluded.paused, paused_at = excluded.paused_at, reason = excluded.reason, updated_by = excluded.updated_by, updated_at_ms = excluded.updated_at_ms",
+        [
+            bsqlite.OwnedVal.Int(p_i64),
+            bsqlite.OwnedVal.text(pat),
+            bsqlite.OwnedVal.text(clean_reason),
+            bsqlite.OwnedVal.text(updated_by),
+            bsqlite.OwnedVal.Int(now_ms)
+        ]
+    ) ?? { store_rollback_and_close(move db); return (false, "{\"ok\":false,\"error\":\"worker_state_write_failed\"}") }
+    let counts = tw_counts_tx(mut db, "")
+    if !(store_exec_err(mut db, "COMMIT") is .None) { store_rollback_and_close(move db); return (false, "{\"ok\":false,\"error\":\"commit_failed\"}") }
+    db.close()
+    let mode = tw_env_mode()
+    let eff_paused = paused || mode == "paused"
+    let warn = if !paused && mode == "paused" { ",\"warning\":\"AUTOSKILL_TASK_WORKER_MODE=paused still active\"" } else if mode == "sync_legacy" { ",\"warning\":\"AUTOSKILL_TASK_WORKER_MODE=sync_legacy active\"" } else { "" }
+    (true, "{\"ok\":true,\"mode\":${std.json.encode(mode)},\"paused\":$eff_paused,\"db_paused\":$paused,\"queued\":${counts.0},\"in_flight\":${counts.1},\"needs_reconciliation\":${counts.2}$warn}")
+}
+
+priv fn tw_counts_tx(mut db: bsqlite.Database, project_filter: str) -> (u64, u64, u64) needs { std.sys.Fs } {
+    // Returns (queued, in_flight, needs_reconciliation)
+    let queued: u64 = 0
+    let in_flight: u64 = 0
+    let needs_rec: u64 = 0
+    let sql = if project_filter != "" {
+        "SELECT status, write_in_flight FROM autoskill_task_jobs WHERE project_id = ?"
+    } else {
+        "SELECT status, write_in_flight FROM autoskill_task_jobs"
+    }
+    let rs = if project_filter != "" {
+        db.query_params(sql, [bsqlite.OwnedVal.text(project_filter)]) ?? return (0, 0, 0)
+    } else {
+        db.query(sql) ?? return (0, 0, 0)
+    }
+    let i: u64 = 0
+    while i < rs.len() {
+        let st = (rs.cell(i, 0) ?? { i += 1; continue }).as_str() ?? ""
+        let wif = ((rs.cell(i, 1) ?? { i += 1; continue }).as_i64() ?? 0) != 0
+        if st == "queued" { queued += 1 }
+        else if st == "claimed" || st == "running" { in_flight += 1 }
+        if wif && (st == "interrupted" || st == "cancelled" || st == "failed" || st == "blocked") {
+            needs_rec += 1
+        }
+        i += 1
+    }
+    (queued, in_flight, needs_rec)
+}
+
+priv fn tw_has_blocking_job_for_task(data_dir: str, task_id: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let db = tw_open_reader(data_dir) ?? return false
+    defer db.close()
+    let (ok, blocking) = store_task_has_blocking_job_tx(mut db, task_id)
+    !ok || blocking
+}
+
+// Project latest job state onto autoskill_tasks columns & payload_json (without
+// incrementing autoskill_revisions, and without erasing active lease cols).
+priv fn tw_project_job_to_task_tx(mut db: bsqlite.Database, row: TwJobRow, last_run_id: str, finished_iso: str) -> bool needs { std.sys.Fs } {
+    if !store_table_exists(mut db, "autoskill_tasks") || !store_table_has_column(mut db, "autoskill_tasks", "worker_status") {
+        return true
+    }
+    let wif_i64: i64 = if row.write_in_flight { 1 } else { 0 }
+    let cp_i64: i64 = if row.cleanup_pending { 1 } else { 0 }
+    let eff_last = if row.status == "passed" || row.status == "failed" || row.status == "blocked" || row.status == "cancelled" || row.status == "interrupted" || row.status == "running" || row.status == "queued" {
+        row.status.clone()
+    } else {
+        "running"
+    }
+    let _ = db.exec_params(
+        "UPDATE autoskill_tasks SET worker_status = ?, status = ?, last_status = ?, claim_token = ?, worker_id = ?, lease_until_ms = ?, last_heartbeat_ms = ?, completed_steps = ?, write_in_flight = ?, cleanup_pending = ?, priority = ?, issued_actions = ? WHERE id = ?",
+        [
+            bsqlite.OwnedVal.text(row.status),
+            bsqlite.OwnedVal.text(eff_last),
+            bsqlite.OwnedVal.text(eff_last),
+            bsqlite.OwnedVal.text(row.claim_token),
+            bsqlite.OwnedVal.text(row.worker_id),
+            bsqlite.OwnedVal.Int(row.lease_until_ms),
+            bsqlite.OwnedVal.Int(row.last_heartbeat_ms),
+            bsqlite.OwnedVal.Int(row.completed_steps.to_i64()),
+            bsqlite.OwnedVal.Int(wif_i64),
+            bsqlite.OwnedVal.Int(cp_i64),
+            bsqlite.OwnedVal.Int(row.priority.to_i64()),
+            bsqlite.OwnedVal.Int(row.issued_actions.to_i64()),
+            bsqlite.OwnedVal.text(row.task_id)
+        ]
+    ) ?? return false
+
+    // Mirror last_status / last_run_id / last_finished inside payload_json so GET /api/tasks sees it immediately.
+    let rs = db.query_params("SELECT payload_json FROM autoskill_tasks WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.text(row.task_id)]) ?? return true
+    if rs.len() == 0 { return true }
+    let raw = (rs.cell(0, 0) ?? return true).as_str() ?? return true
+    let t_opt: Option<TaskItem> = try { .Some(std.json.decode<TaskItem>(raw)?) } catch { std.json.Bad { .. } => .None }
+    if t_opt is .Some(t) {
+        t.last_status = eff_last
+        if last_run_id != "" { t.last_run_id = last_run_id.clone() }
+        if finished_iso != "" { t.last_finished = finished_iso.clone() }
+        let _ = db.exec_params(
+            "UPDATE autoskill_tasks SET payload_json = ? WHERE id = ?",
+            [bsqlite.OwnedVal.text(std.json.encode(t)), bsqlite.OwnedVal.text(row.task_id)]
+        ) ?? return false
+    }
+    true
+}
+
+priv fn tw_update_run_status_tx(mut db: bsqlite.Database, run_id: str, new_status: str, reason: str, completed_steps: u64) -> bool needs { std.sys.Fs } {
+    if run_id == "" || !store_table_exists(mut db, "autoskill_runs") { return true }
+    let rs = db.query_params("SELECT status, payload_json FROM autoskill_runs WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.text(run_id)]) ?? return true
+    if rs.len() == 0 { return true }
+    let cur_st = (rs.cell(0, 0) ?? return true).as_str() ?? ""
+    if is_terminal_status(normalize_run_status(cur_st)) { return true }
+    let raw = (rs.cell(0, 1) ?? return true).as_str() ?? ""
+    let clean_reason = scrub_text(reason, 400)
+    let r_opt: Option<RunItem> = try { .Some(std.json.decode<RunItem>(raw)?) } catch { std.json.Bad { .. } => .None }
+    if r_opt is .Some(r) {
+        r.status = new_status.clone()
+        if clean_reason != "" { r.reason = clean_reason.clone() }
+        if completed_steps > r.completed_steps { r.completed_steps = completed_steps }
+        let _ = db.exec_params(
+            "UPDATE autoskill_runs SET status = ?, completed_steps = ?, payload_json = ? WHERE id = ?",
+            [bsqlite.OwnedVal.text(new_status), bsqlite.OwnedVal.Int(r.completed_steps.to_i64()), bsqlite.OwnedVal.text(std.json.encode(r)), bsqlite.OwnedVal.text(run_id)]
+        ) ?? return false
+    } else {
+        let _ = db.exec_params(
+            "UPDATE autoskill_runs SET status = ?, completed_steps = ? WHERE id = ?",
+            [bsqlite.OwnedVal.text(new_status), bsqlite.OwnedVal.Int(completed_steps.to_i64()), bsqlite.OwnedVal.text(run_id)]
+        ) ?? return false
+    }
+    true
+}
+
+priv fn tw_resolve_task_entries(state: PersistedState, task: TaskItem) -> Vec<RunLaunchEntry> {
+    let entries: Vec<RunLaunchEntry> = []
+    if task.case_ids.len() == 0 {
+        for item in state.cases {
+            if item.project_id == task.project_id {
+                entries.push(RunLaunchEntry {
+                    environment_id: task.environment_id.clone(),
+                    account_id: task.account_id.clone(),
+                    project_id: item.project_id.clone(),
+                    case_id: item.id.clone()
+                })
+            }
+        }
+    } else {
+        for id in task.case_ids {
+            entries.push(RunLaunchEntry {
+                environment_id: task.environment_id.clone(),
+                account_id: task.account_id.clone(),
+                project_id: task.project_id.clone(),
+                case_id: id.clone()
+            })
+        }
+    }
+    entries
+}
+
+priv fn tw_case_is_side_effect(state: PersistedState, entry: RunLaunchEntry) -> bool {
+    if find_case_index(state.cases, entry.project_id, entry.case_id) is .Some(ci) {
+        let c = state.cases[ci]
+        if c.kind == "api" {
+            if c.api is .Some(spec) {
+                return std.text.ascii_upper_str(spec.method.trim()) != "GET"
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn tw_enqueue_task_job(
+    data_dir: str,
+    task_id: str,
+    req_project_id: str,
+    idem_key: str,
+    source: str,
+    priority: u64,
+    timeout_ms: i64,
+    max_attempts: u64
+) -> (u64, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if !is_valid_id(task_id) {
+        return (400, "{\"ok\":false,\"error\":\"invalid_task_id\"}")
+    }
+    let ik = idem_key.trim().clone()
+    if !tw_is_valid_idem_key(ik) {
+        return (400, "{\"ok\":false,\"error\":\"invalid_idempotency_key\"}")
+    }
+    let mode = tw_env_mode()
+    if mode == "paused" {
+        return (503, "{\"ok\":false,\"error\":\"enqueue_paused\",\"error_code\":\"enqueue_paused\",\"mode\":\"paused\"}")
+    }
+    let .Some(state) = load_state(data_dir) else {
+        return (500, "{\"ok\":false,\"error\":\"db_read_failed\"}")
+    }
+    let .Some(tidx) = state.tasks.find_index({ t => t.id == task_id }) else {
+        return (404, "{\"ok\":false,\"error\":\"task_not_found\"}")
+    }
+    let task = state.tasks[tidx].clone()
+    if req_project_id.trim() != "" && req_project_id.trim() != task.project_id {
+        return (409, "{\"ok\":false,\"error\":\"project_isolation_conflict\",\"error_code\":\"project_isolation_conflict\"}")
+    }
+    let entries = tw_resolve_task_entries(state, task)
+    if entries.len() == 0 {
+        return (422, "{\"ok\":false,\"error\":\"no_cases\"}")
+    }
+
+    let db = tw_open_db(data_dir) ?? return (500, "{\"ok\":false,\"error\":\"db_open_failed\"}")
+    if !(store_exec_err(mut db, "BEGIN IMMEDIATE") is .None) {
+        db.close()
+        return (503, "{\"ok\":false,\"error\":\"db_busy\"}")
+    }
+    if tw_is_paused_tx(mut db) {
+        store_rollback_and_close(move db)
+        return (503, "{\"ok\":false,\"error\":\"enqueue_paused\",\"error_code\":\"enqueue_paused\",\"mode\":\"paused\"}")
+    }
+
+    // Idempotency lookup strictly scoped by (project_id, idempotency_key)
+    if ik != "" {
+        let irs = db.query_params(
+            "SELECT job_id FROM autoskill_task_idempotency WHERE project_id = ? AND idempotency_key = ? LIMIT 1",
+            [bsqlite.OwnedVal.text(task.project_id), bsqlite.OwnedVal.text(ik)]
+        ) ?? { store_rollback_and_close(move db); return (500, "{\"ok\":false,\"error\":\"idempotency_read_failed\"}") }
+        if irs.len() > 0 {
+            let ex_jid = (irs.cell(0, 0) ?? { store_rollback_and_close(move db); return (500, "{\"ok\":false,\"error\":\"idempotency_read_failed\"}") }).as_str() ?? ""
+            if tw_read_job_tx(mut db, ex_jid) is .Some(ex_row) {
+                let _ = tw_append_event_tx(mut db, task.project_id, WorkerEvent {
+                    task_id: ex_row.job_id.clone(),
+                    kind: "enqueue_idempotent",
+                    revision: ex_row.revision,
+                    status: ex_row.status.clone(),
+                    reason: "idempotency_key_exists",
+                    mutated: false,
+                    at_ms: tw_now_ms()
+                })
+                let _ = store_exec_err(mut db, "COMMIT")
+                db.close()
+                let base_json = tw_job_public_json(ex_row)
+                return (202, "${base_json[0..base_json.len() - 1]},\"ok\":true,\"mode\":\"async\",\"idempotent\":true,\"status_url\":\"/api/tasks/jobs/${ex_row.job_id}\",\"cancel_url\":\"/api/tasks/jobs/${ex_row.job_id}/cancel\"}")
+            }
+        }
+    }
+
+    let now_ns = std.sys.Clock.wall().ns
+    let now_ms = now_ns / 1_000_000
+    let job_id = "job_${now_ns}_${task.id}"
+    let run_id = "task_${now_ns}_0"
+    let eff_timeout = if timeout_ms > 0 { timeout_ms } else { TW_DEFAULT_TIMEOUT_MS }
+    let deadline_ms = worker_checked_add_ms(now_ms, eff_timeout) ?? {
+        store_rollback_and_close(move db)
+        return (400, "{\"ok\":false,\"error\":\"deadline_overflow\"}")
+    }
+    let eff_max_att: u64 = if max_attempts > 0 { max_attempts } else { 1 }
+    let first_entry = entries[0].clone()
+    let first_kind = if find_case_index(state.cases, first_entry.project_id, first_entry.case_id) is .Some(ci) {
+        state.cases[ci].kind.clone()
+    } else {
+        "api"
+    }
+
+    // Reserve idempotency key FIRST so concurrent writers serialize deterministically.
+    if ik != "" {
+        let req_hash = store_sha256_hex_bytes(std.bytes.of_str("${task.project_id}:${task.id}:$source").view_of())
+        let _ = db.exec_params(
+            "INSERT INTO autoskill_task_idempotency (project_id, idempotency_key, task_id, job_id, request_hash, created_at_ms) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(task.project_id),
+                bsqlite.OwnedVal.text(ik),
+                bsqlite.OwnedVal.text(task.id),
+                bsqlite.OwnedVal.text(job_id),
+                bsqlite.OwnedVal.text(req_hash),
+                bsqlite.OwnedVal.Int(now_ms)
+            ]
+        ) ?? { store_rollback_and_close(move db); return (409, "{\"ok\":false,\"error\":\"idempotency_conflict\"}") }
+    }
+
+    let _ = db.exec_params(
+        "INSERT INTO autoskill_task_jobs (job_id, task_id, project_id, idempotency_key, parent_id, run_id, source, status, revision, deadline_ms, timeout_ms, attempt, max_attempts, priority, created_at_ms) VALUES (?, ?, ?, ?, '', ?, ?, 'queued', 1, ?, ?, 0, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(job_id),
+            bsqlite.OwnedVal.text(task.id),
+            bsqlite.OwnedVal.text(task.project_id),
+            bsqlite.OwnedVal.text(ik),
+            bsqlite.OwnedVal.text(run_id),
+            bsqlite.OwnedVal.text(source),
+            bsqlite.OwnedVal.Int(deadline_ms),
+            bsqlite.OwnedVal.Int(eff_timeout),
+            bsqlite.OwnedVal.Int(eff_max_att.to_i64()),
+            bsqlite.OwnedVal.Int(priority.to_i64()),
+            bsqlite.OwnedVal.Int(now_ms)
+        ]
+    ) ?? { store_rollback_and_close(move db); return (500, "{\"ok\":false,\"error\":\"job_insert_failed\"}") }
+
+    // Pre-allocate a queued placeholder run row so frontend go('runs/' + run.id) resolves immediately.
+    if store_table_exists(mut db, "autoskill_runs") {
+        let placeholder = RunItem {
+            id: run_id.clone(),
+            project_id: task.project_id.clone(),
+            case_id: first_entry.case_id.clone(),
+            status: "queued",
+            reason: "",
+            kind: first_kind,
+            completed_steps: 0
+        }
+        let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+        let _ = db.exec_params(
+            "INSERT INTO autoskill_runs (id, project_id, case_id, status, completed_steps, created_at, payload_json) VALUES (?, ?, ?, 'queued', 0, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(run_id),
+                bsqlite.OwnedVal.text(task.project_id),
+                bsqlite.OwnedVal.text(first_entry.case_id),
+                bsqlite.OwnedVal.text(now_iso),
+                bsqlite.OwnedVal.text(std.json.encode(placeholder))
+            ]
+        ) ?? { store_rollback_and_close(move db); return (500, "{\"ok\":false,\"error\":\"run_placeholder_insert_failed\"}") }
+    }
+
+    let _ = tw_append_event_tx(mut db, task.project_id, WorkerEvent {
+        task_id: job_id.clone(),
+        kind: "enqueue",
+        revision: 1,
+        status: "queued",
+        reason: "enqueued",
+        mutated: true,
+        at_ms: now_ms
+    })
+
+    // Project queued status to autoskill_tasks ONLY if not already active/in-flight.
+    if store_table_exists(mut db, "autoskill_tasks") && store_table_has_column(mut db, "autoskill_tasks", "worker_status") {
+        let _ = db.exec_params(
+            "UPDATE autoskill_tasks SET worker_status = 'queued' WHERE id = ? AND worker_status NOT IN ('claimed','running') AND write_in_flight = 0 AND cleanup_pending = 0",
+            [bsqlite.OwnedVal.text(task.id)]
+        ) ?? { store_rollback_and_close(move db); return (500, "{\"ok\":false,\"error\":\"task_status_project_failed\"}") }
+    }
+
+    let .Some(created_row) = tw_read_job_tx(mut db, job_id) else {
+        store_rollback_and_close(move db)
+        return (500, "{\"ok\":false,\"error\":\"job_read_failed\"}")
+    }
+    if !(store_exec_err(mut db, "COMMIT") is .None) {
+        store_rollback_and_close(move db)
+        return (500, "{\"ok\":false,\"error\":\"commit_failed\"}")
+    }
+    db.close()
+    tw_touch_marker(tw_queue_marker(data_dir))
+    let base_json = tw_job_public_json(created_row)
+    (202, "${base_json[0..base_json.len() - 1]},\"ok\":true,\"mode\":\"async\",\"idempotent\":false,\"status_url\":\"/api/tasks/jobs/$job_id\",\"cancel_url\":\"/api/tasks/jobs/$job_id/cancel\"}")
+}
+
+priv fn tw_claim_next_job(data_dir: str, worker_id: str, lease_ms: i64) -> Option<TwJobRow> needs { std.sys.Clock, std.sys.Fs } {
+    let eff_lease = if lease_ms > 0 { lease_ms } else { TW_DEFAULT_LEASE_MS }
+    // Fast read-only pre-check: ZERO write locks while queue is empty or only holding active leases.
+    let pre = tw_open_reader(data_dir) ?? return .None
+    if !store_table_exists(mut pre, "autoskill_task_jobs") {
+        pre.close()
+        return .None
+    }
+    let pre_now_ms = tw_now_ms()
+    let pre_rs = pre.query_params(
+        "SELECT COUNT(*) FROM autoskill_task_jobs WHERE cancel_requested = 0 AND (deadline_ms = 0 OR deadline_ms > ?) AND (status = 'queued' OR (status IN ('claimed','running') AND lease_until_ms <= ? AND write_in_flight = 0))",
+        [bsqlite.OwnedVal.Int(pre_now_ms), bsqlite.OwnedVal.Int(pre_now_ms)]
+    ) ?? { pre.close(); return .None }
+    let claimable_n = if pre_rs.len() > 0 { (pre_rs.cell(0, 0) ?? { pre.close(); return .None }).as_i64() ?? 0 } else { 0 }
+    let act_rs = pre.query("SELECT COUNT(*) FROM autoskill_task_jobs WHERE status IN ('claimed','running')") ?? { pre.close(); return .None }
+    let active_n = if act_rs.len() > 0 { (act_rs.cell(0, 0) ?? { pre.close(); return .None }).as_i64() ?? 0 } else { 0 }
+    pre.close()
+    if claimable_n <= 0 {
+        tw_remove_marker(tw_queue_marker(data_dir))
+        if active_n <= 0 { tw_remove_marker(tw_active_marker(data_dir)) }
+        return .None
+    }
+
+    let db = tw_open_db(data_dir) ?? return .None
+    if !(store_exec_err(mut db, "BEGIN IMMEDIATE") is .None) { db.close(); return .None }
+    let now_ns = std.sys.Clock.wall().ns
+    let now_ms = now_ns / 1_000_000
+    let sql = "SELECT ${tw_select_job_cols()} FROM autoskill_task_jobs WHERE status IN ('queued','claimed','running') ORDER BY priority DESC, created_at_ms ASC, rowid ASC"
+    let rs = db.query(sql) ?? { store_rollback_and_close(move db); return .None }
+    let i: u64 = 0
+    while i < rs.len() {
+        let row = tw_decode_job_row(rs, i) ?? { i += 1; continue }
+        i += 1
+        if row.cancel_requested { continue }
+        let rec = tw_row_to_record(row)
+        let tok = "tok_${now_ns}_${worker_id}_${row.revision + 1}"
+        let claim = worker_claim_task(rec, worker_id, tok, now_ms, eff_lease)
+        if !claim.ok { continue }
+        let started_at = if row.started_at_ms > 0 { row.started_at_ms } else { now_ms }
+        let _ = db.exec_params(
+            "UPDATE autoskill_task_jobs SET status = ?, revision = ?, claim_token = ?, worker_id = ?, lease_until_ms = ?, last_heartbeat_ms = ?, started_at_ms = ? WHERE job_id = ? AND revision = ?",
+            [
+                bsqlite.OwnedVal.text(claim.task.status),
+                bsqlite.OwnedVal.Int(claim.task.revision.to_i64()),
+                bsqlite.OwnedVal.text(claim.task.claim_token),
+                bsqlite.OwnedVal.text(claim.task.worker_id),
+                bsqlite.OwnedVal.Int(claim.task.lease_until_ms),
+                bsqlite.OwnedVal.Int(claim.task.last_heartbeat_ms),
+                bsqlite.OwnedVal.Int(started_at),
+                bsqlite.OwnedVal.text(row.job_id),
+                bsqlite.OwnedVal.Int(row.revision.to_i64())
+            ]
+        ) ?? { store_rollback_and_close(move db); return .None }
+        if store_last_changes(mut db) != 1 { continue }
+        let _ = tw_append_event_tx(mut db, row.project_id, WorkerEvent {
+            task_id: row.job_id.clone(),
+            kind: "claim",
+            worker_id: claim.task.worker_id.clone(),
+            revision: claim.task.revision,
+            status: claim.task.status.clone(),
+            reason: claim.reason.clone(),
+            mutated: true,
+            at_ms: now_ms
+        })
+        let .Some(updated) = tw_read_job_tx(mut db, row.job_id) else {
+            store_rollback_and_close(move db)
+            return .None
+        }
+        let _ = tw_project_job_to_task_tx(mut db, updated, "", "")
+        if !(store_exec_err(mut db, "COMMIT") is .None) {
+            store_rollback_and_close(move db)
+            return .None
+        }
+        db.close()
+        tw_touch_marker(tw_active_marker(data_dir))
+        return .Some(updated)
+    }
+    let _ = store_exec_err(mut db, "COMMIT")
+    db.close()
+    .None
+}
+
+priv fn tw_transition_job_cas(
+    data_dir: str,
+    job_id: str,
+    token: str,
+    expected_rev: u64,
+    new_status: str,
+    completed_steps: u64,
+    issued_actions: u64,
+    write_in_flight: bool,
+    is_final_step: bool,
+    result_json: str,
+    error_code: str,
+    lease_ms: i64
+) -> Option<TwJobRow> needs { std.sys.Clock, std.sys.Fs } {
+    let db = tw_open_db(data_dir) ?? return .None
+    if !(store_exec_err(mut db, "BEGIN IMMEDIATE") is .None) { db.close(); return .None }
+    let .Some(row) = tw_read_job_tx(mut db, job_id) else {
+        store_rollback_and_close(move db)
+        return .None
+    }
+    let now_ms = tw_now_ms()
+    let rec = tw_row_to_record(row)
+    let res = worker_commit_result(rec, token, expected_rev, new_status, completed_steps, now_ms)
+    if !res.ok || res.idempotent {
+        let _ = tw_append_event_tx(mut db, row.project_id, WorkerEvent {
+            task_id: job_id.clone(),
+            kind: if res.idempotent { "commit_idempotent" } else { "commit_rejected" },
+            worker_id: row.worker_id.clone(),
+            revision: row.revision,
+            status: row.status.clone(),
+            reason: res.reason.clone(),
+            mutated: false,
+            at_ms: now_ms
+        })
+        let _ = store_exec_err(mut db, "COMMIT")
+        db.close()
+        return if res.idempotent { .Some(row) } else { .None }
+    }
+    let next = res.task.clone()
+    let eff_wif = if new_status == "passed" { false } else { write_in_flight || next.write_in_flight }
+    let eff_cp = next.cleanup_pending || (eff_wif && (new_status == "failed" || new_status == "blocked" || new_status == "cancelled" || new_status == "interrupted"))
+    let next_lease = if worker_is_terminal_status(new_status) {
+        0
+    } else if lease_ms > 0 {
+        worker_checked_add_ms(now_ms, lease_ms) ?? next.lease_until_ms
+    } else {
+        next.lease_until_ms
+    }
+    let fin_ms = if worker_is_terminal_status(new_status) { now_ms } else { row.finished_at_ms }
+    let fin_iso = if worker_is_terminal_status(new_status) { std.time.format_rfc3339(std.sys.Clock.wall()) } else { "" }
+    let eff_ia = if issued_actions > next.issued_actions { issued_actions } else { next.issued_actions }
+    let eff_ifs: i64 = if is_final_step { 1 } else { 0 }
+    let _ = db.exec_params(
+        "UPDATE autoskill_task_jobs SET status = ?, revision = ?, claim_token = ?, lease_until_ms = ?, last_heartbeat_ms = ?, completed_steps = ?, issued_actions = ?, write_in_flight = ?, cleanup_pending = ?, is_final_step = ?, result_json = ?, error_code = ?, finished_at_ms = ? WHERE job_id = ? AND revision = ?",
+        [
+            bsqlite.OwnedVal.text(next.status),
+            bsqlite.OwnedVal.Int(next.revision.to_i64()),
+            bsqlite.OwnedVal.text(next.claim_token),
+            bsqlite.OwnedVal.Int(next_lease),
+            bsqlite.OwnedVal.Int(now_ms),
+            bsqlite.OwnedVal.Int(next.completed_steps.to_i64()),
+            bsqlite.OwnedVal.Int(eff_ia.to_i64()),
+            bsqlite.OwnedVal.Int(if eff_wif { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(if eff_cp { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(eff_ifs),
+            bsqlite.OwnedVal.text(result_json),
+            bsqlite.OwnedVal.text(error_code),
+            bsqlite.OwnedVal.Int(fin_ms),
+            bsqlite.OwnedVal.text(job_id),
+            bsqlite.OwnedVal.Int(expected_rev.to_i64())
+        ]
+    ) ?? { store_rollback_and_close(move db); return .None }
+    if store_last_changes(mut db) != 1 {
+        store_rollback_and_close(move db)
+        return .None
+    }
+    let _ = tw_append_event_tx(mut db, row.project_id, WorkerEvent {
+        task_id: job_id.clone(),
+        kind: "commit",
+        worker_id: row.worker_id.clone(),
+        revision: next.revision,
+        status: next.status.clone(),
+        reason: if error_code != "" { error_code.clone() } else { "committed" },
+        mutated: true,
+        at_ms: now_ms
+    })
+    let .Some(updated) = tw_read_job_tx(mut db, job_id) else {
+        store_rollback_and_close(move db)
+        return .None
+    }
+    let _ = tw_project_job_to_task_tx(mut db, updated, updated.run_id.clone(), fin_iso)
+    if worker_is_terminal_status(updated.status) {
+        let _ = tw_update_run_status_tx(mut db, updated.run_id, updated.status, error_code, updated.completed_steps)
+    }
+    if !(store_exec_err(mut db, "COMMIT") is .None) {
+        store_rollback_and_close(move db)
+        return .None
+    }
+    db.close()
+    .Some(updated)
+}
+
+priv fn tw_set_write_in_flight_cas(
+    data_dir: str,
+    job_id: str,
+    token: str,
+    wif: bool,
+    issued_actions: u64,
+    completed_steps: u64,
+    is_final_step: bool,
+    lease_ms: i64
+) -> (bool, bool) needs { std.sys.Clock, std.sys.Fs } {
+    // Returns (ok_to_proceed, cancel_or_expired).
+    let db = tw_open_db(data_dir) ?? return (false, true)
+    if !(store_exec_err(mut db, "BEGIN IMMEDIATE") is .None) { db.close(); return (false, true) }
+    let .Some(row) = tw_read_job_tx(mut db, job_id) else {
+        store_rollback_and_close(move db)
+        return (false, true)
+    }
+    let now_ms = tw_now_ms()
+    if row.cancel_requested || worker_is_terminal_status(row.status) || row.claim_token != token {
+        store_rollback_and_close(move db)
+        return (false, true)
+    }
+    let rec = tw_row_to_record(row)
+    let hb = worker_heartbeat(rec, token, now_ms, if lease_ms > 0 { lease_ms } else { TW_DEFAULT_LEASE_MS })
+    if !hb.ok {
+        store_rollback_and_close(move db)
+        return (false, true)
+    }
+    let eff_ia = if issued_actions > row.issued_actions { issued_actions } else { row.issued_actions }
+    let eff_cs = if completed_steps > row.completed_steps { completed_steps } else { row.completed_steps }
+    let _ = db.exec_params(
+        "UPDATE autoskill_task_jobs SET write_in_flight = ?, issued_actions = ?, completed_steps = ?, is_final_step = ?, lease_until_ms = ?, last_heartbeat_ms = ? WHERE job_id = ? AND claim_token = ? AND cancel_requested = 0",
+        [
+            bsqlite.OwnedVal.Int(if wif { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(eff_ia.to_i64()),
+            bsqlite.OwnedVal.Int(eff_cs.to_i64()),
+            bsqlite.OwnedVal.Int(if is_final_step { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(hb.task.lease_until_ms),
+            bsqlite.OwnedVal.Int(now_ms),
+            bsqlite.OwnedVal.text(job_id),
+            bsqlite.OwnedVal.text(token)
+        ]
+    ) ?? { store_rollback_and_close(move db); return (false, true) }
+    if store_last_changes(mut db) != 1 {
+        store_rollback_and_close(move db)
+        return (false, true)
+    }
+    let .Some(updated) = tw_read_job_tx(mut db, job_id) else {
+        store_rollback_and_close(move db)
+        return (false, true)
+    }
+    let _ = tw_project_job_to_task_tx(mut db, updated, "", "")
+    if !(store_exec_err(mut db, "COMMIT") is .None) {
+        store_rollback_and_close(move db)
+        return (false, true)
+    }
+    db.close()
+    (true, false)
+}
+
+priv fn tw_execute_claimed_job(data_dir: str, claimed: TwJobRow, lease_ms: i64) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, http.Client } {
+    let eff_lease = if lease_ms > 0 { lease_ms } else { TW_DEFAULT_LEASE_MS }
+    let .Some(running) = tw_transition_job_cas(
+        data_dir, claimed.job_id, claimed.claim_token, claimed.revision,
+        "running", claimed.completed_steps, claimed.issued_actions, false, false, "", "", eff_lease
+    ) else {
+        return "running_transition_rejected"
+    }
+    let .Some(state) = load_state(data_dir) else {
+        let _ = tw_transition_job_cas(data_dir, running.job_id, running.claim_token, running.revision, "blocked", running.completed_steps, running.issued_actions, false, false, "", "db_read_failed", 0)
+        return "blocked"
+    }
+    let .Some(tidx) = state.tasks.find_index({ t => t.id == running.task_id }) else {
+        let _ = tw_transition_job_cas(data_dir, running.job_id, running.claim_token, running.revision, "blocked", running.completed_steps, running.issued_actions, false, false, "", "task_not_found", 0)
+        return "blocked"
+    }
+    let task = state.tasks[tidx].clone()
+    let entries = tw_resolve_task_entries(state, task)
+    if entries.len() == 0 {
+        let _ = tw_transition_job_cas(data_dir, running.job_id, running.claim_token, running.revision, "blocked", 0, 0, false, false, "{\"error\":\"no_cases\"}", "no_cases", 0)
+        return "blocked"
+    }
+
+    let items_json = ""
+    let failed = false
+    let blocked = false
+    let timed_out = false
+    let cancelled = false
+    let first_rid = running.run_id.clone()
+    let reported_pids: Vec<str> = []
+    let completed = running.completed_steps
+    let issued = running.issued_actions
+    let n: u64 = 0
+    let total = entries.len()
+
+    while n < total {
+        // Respect deadline & cancel barrier before launching every new step.
+        if running.deadline_ms > 0 && tw_now_ms() >= running.deadline_ms {
+            timed_out = true
+            break
+        }
+        let item = entries[n].clone()
+        let is_side_eff = tw_case_is_side_effect(state, item)
+        let is_final = (n + 1 == total)
+        issued += 1
+        let (ok_go, stopped) = tw_set_write_in_flight_cas(
+            data_dir, running.job_id, running.claim_token, is_side_eff, issued, completed, is_final, eff_lease
+        )
+        if !ok_go || stopped {
+            cancelled = true
+            break
+        }
+        let rid = if n == 0 && first_rid != "" { "${first_rid}" } else { "${first_rid}_$n" }
+        let (rc, body) = execute_case_replay(data_dir, ReplayTarget {
+            project_id: item.project_id.clone(),
+            case_id: item.case_id.clone(),
+            run_id: rid,
+            headed: task.headed,
+            environment_id: item.environment_id.clone(),
+            account_id: item.account_id.clone()
+        })
+        completed += 1
+        if rc > 1 { blocked = true }
+        else {
+            if !reported_pids.contains(item.project_id) { reported_pids.push(item.project_id.clone()) }
+        }
+        if rc == 1 { failed = true }
+        if n > 0 { items_json.push(",") }
+        items_json.push(body)
+
+        // Clear write_in_flight immediately after observing the step outcome.
+        let (ok_after, stopped_after) = tw_set_write_in_flight_cas(
+            data_dir, running.job_id, running.claim_token, false, issued, completed, is_final, eff_lease
+        )
+        if !ok_after || stopped_after {
+            cancelled = true
+            break
+        }
+        n += 1
+    }
+
+    if cancelled {
+        return "cancelled"
+    }
+    if timed_out {
+        let _ = tw_mark_job_interrupted(data_dir, running.job_id, "task_timeout")
+        return "interrupted"
+    }
+
+    for pid in reported_pids {
+        let _ = export_and_mark_report(data_dir, pid)
+    }
+
+    let final_status = if blocked { "blocked" } else if failed { "failed" } else { "passed" }
+    let err_code = if blocked { "replay_blocked" } else if failed { "replay_failed" } else { "" }
+    let err_field = if blocked { ",\"error\":\"replay_blocked\"" } else { "" }
+    let res_json = "{\"ok\":${!blocked && !failed},\"id\":${std.json.encode(first_rid)},\"status\":\"$final_status\",\"items\":[$items_json]$err_field}"
+    let _ = tw_transition_job_cas(
+        data_dir, running.job_id, running.claim_token, running.revision,
+        final_status, completed, issued, false, true, res_json, err_code, 0
+    )
+    final_status
+}
+
+priv fn tw_mark_job_interrupted(data_dir: str, job_id: str, error_code: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let db = tw_open_db(data_dir) ?? return false
+    if !(store_exec_err(mut db, "BEGIN IMMEDIATE") is .None) { db.close(); return false }
+    let .Some(row) = tw_read_job_tx(mut db, job_id) else {
+        store_rollback_and_close(move db)
+        return false
+    }
+    let now_ms = tw_now_ms()
+    let fin_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+    let res = worker_mark_interrupted(tw_row_to_record(row), now_ms)
+    if !res.ok || res.idempotent {
+        let _ = store_exec_err(mut db, "COMMIT")
+        db.close()
+        return res.ok
+    }
+    let _ = db.exec_params(
+        "UPDATE autoskill_task_jobs SET status = 'interrupted', revision = ?, claim_token = '', worker_id = '', lease_until_ms = 0, cleanup_pending = ?, error_code = ?, finished_at_ms = ? WHERE job_id = ? AND revision = ?",
+        [
+            bsqlite.OwnedVal.Int(res.task.revision.to_i64()),
+            bsqlite.OwnedVal.Int(if res.task.cleanup_pending { 1 } else { 0 }),
+            bsqlite.OwnedVal.text(error_code),
+            bsqlite.OwnedVal.Int(now_ms),
+            bsqlite.OwnedVal.text(job_id),
+            bsqlite.OwnedVal.Int(row.revision.to_i64())
+        ]
+    ) ?? { store_rollback_and_close(move db); return false }
+    let _ = tw_append_event_tx(mut db, row.project_id, WorkerEvent {
+        task_id: job_id.clone(),
+        kind: "interrupted",
+        revision: res.task.revision,
+        status: "interrupted",
+        reason: if error_code != "" { error_code.clone() } else { res.reason.clone() },
+        mutated: true,
+        at_ms: now_ms
+    })
+    let .Some(updated) = tw_read_job_tx(mut db, job_id) else { store_rollback_and_close(move db); return false }
+    let _ = tw_project_job_to_task_tx(mut db, updated, updated.run_id.clone(), fin_iso)
+    let _ = tw_update_run_status_tx(mut db, updated.run_id, "interrupted", error_code, updated.completed_steps)
+    if !(store_exec_err(mut db, "COMMIT") is .None) { store_rollback_and_close(move db); return false }
+    db.close()
+    true
+}
+
+priv fn tw_recover_expired_leases(data_dir: str) -> (u64, u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    // Returns (interrupted_count, retries_spawned).
+    // Fast read-only pre-check: ZERO write locks while no leases are expired!
+    let pre = tw_open_reader(data_dir) ?? return (0, 0)
+    if !store_table_exists(mut pre, "autoskill_task_jobs") {
+        pre.close()
+        return (0, 0)
+    }
+    let pre_now = tw_now_ms()
+    let pre_rs = pre.query_params(
+        "SELECT COUNT(*) FROM autoskill_task_jobs WHERE status IN ('claimed','running') AND (lease_until_ms <= ? OR (deadline_ms > 0 AND deadline_ms <= ?))",
+        [bsqlite.OwnedVal.Int(pre_now), bsqlite.OwnedVal.Int(pre_now)]
+    ) ?? { pre.close(); return (0, 0) }
+    let exp_n = if pre_rs.len() > 0 { (pre_rs.cell(0, 0) ?? { pre.close(); return (0, 0) }).as_i64() ?? 0 } else { 0 }
+    pre.close()
+    if exp_n <= 0 { return (0, 0) }
+
+    let interrupted: u64 = 0
+    let retries: u64 = 0
+    let db = tw_open_db(data_dir) ?? return (0, 0)
+    if !(store_exec_err(mut db, "BEGIN IMMEDIATE") is .None) { db.close(); return (0, 0) }
+    let now_ns = std.sys.Clock.wall().ns
+    let now_ms = now_ns / 1_000_000
+    let fin_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+    let paused = tw_env_mode() == "paused" || tw_is_paused_tx(mut db)
+    let sql = "SELECT ${tw_select_job_cols()} FROM autoskill_task_jobs WHERE status IN ('claimed','running')"
+    let rs = db.query(sql) ?? { store_rollback_and_close(move db); return (0, 0) }
+    let i: u64 = 0
+    while i < rs.len() {
+        let row = tw_decode_job_row(rs, i) ?? { i += 1; continue }
+        i += 1
+        let rec = tw_row_to_record(row)
+        if !worker_is_lease_expired(rec, now_ms) && !worker_is_deadline_expired(rec, now_ms) { continue }
+        let mr = worker_mark_interrupted(rec, now_ms)
+        if !mr.ok || mr.idempotent { continue }
+        let ec = if worker_is_deadline_expired(rec, now_ms) { "task_timeout" } else { "lease_expired_recovered" }
+        let _ = db.exec_params(
+            "UPDATE autoskill_task_jobs SET status = 'interrupted', revision = ?, claim_token = '', worker_id = '', lease_until_ms = 0, cleanup_pending = ?, error_code = ?, finished_at_ms = ? WHERE job_id = ? AND revision = ?",
+            [
+                bsqlite.OwnedVal.Int(mr.task.revision.to_i64()),
+                bsqlite.OwnedVal.Int(if mr.task.cleanup_pending { 1 } else { 0 }),
+                bsqlite.OwnedVal.text(ec),
+                bsqlite.OwnedVal.Int(now_ms),
+                bsqlite.OwnedVal.text(row.job_id),
+                bsqlite.OwnedVal.Int(row.revision.to_i64())
+            ]
+        ) ?? continue
+        let _ = tw_append_event_tx(mut db, row.project_id, WorkerEvent {
+            task_id: row.job_id.clone(),
+            kind: "lease_reclaim",
+            revision: mr.task.revision,
+            status: "interrupted",
+            reason: mr.reason.clone(),
+            mutated: true,
+            at_ms: now_ms
+        })
+        if tw_read_job_tx(mut db, row.job_id) is .Some(updated) {
+            let _ = tw_project_job_to_task_tx(mut db, updated, updated.run_id.clone(), fin_iso)
+            let _ = tw_update_run_status_tx(mut db, updated.run_id, "interrupted", ec, updated.completed_steps)
+        }
+        interrupted += 1
+
+        // Only spawn a linked retry attempt when NO write was in flight and NOT paused.
+        if !mr.task.write_in_flight && !mr.task.effect_applied {
+            let new_jid = "job_${now_ns}_r${mr.task.attempt + 1}_${row.task_id}"
+            let new_rid = "${row.run_id}_r${mr.task.attempt + 1}"
+            let sp = worker_spawn_retry_attempt(mr.task, new_jid, now_ms, row.timeout_ms, paused)
+            if sp.ok {
+                let _ = db.exec_params(
+                    "INSERT INTO autoskill_task_jobs (job_id, task_id, project_id, idempotency_key, parent_id, run_id, source, status, revision, deadline_ms, timeout_ms, attempt, max_attempts, completed_steps, issued_actions, priority, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, 'retry', 'queued', 1, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        bsqlite.OwnedVal.text(new_jid),
+                        bsqlite.OwnedVal.text(row.task_id),
+                        bsqlite.OwnedVal.text(row.project_id),
+                        bsqlite.OwnedVal.text(row.idempotency_key),
+                        bsqlite.OwnedVal.text(row.job_id),
+                        bsqlite.OwnedVal.text(new_rid),
+                        bsqlite.OwnedVal.Int(sp.task.deadline_ms),
+                        bsqlite.OwnedVal.Int(row.timeout_ms),
+                        bsqlite.OwnedVal.Int(sp.task.attempt.to_i64()),
+                        bsqlite.OwnedVal.Int(sp.task.max_attempts.to_i64()),
+                        bsqlite.OwnedVal.Int(sp.task.completed_steps.to_i64()),
+                        bsqlite.OwnedVal.Int(sp.task.issued_actions.to_i64()),
+                        bsqlite.OwnedVal.Int(sp.task.priority.to_i64()),
+                        bsqlite.OwnedVal.Int(now_ms)
+                    ]
+                ) ?? continue
+                if store_table_exists(mut db, "autoskill_runs") {
+                    let orig_rs = db.query_params("SELECT case_id, payload_json FROM autoskill_runs WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.text(row.run_id)]) ?? continue
+                    if orig_rs.len() > 0 {
+                        let cid = (orig_rs.cell(0, 0) ?? { continue }).as_str() ?? ""
+                        let raw_p = (orig_rs.cell(0, 1) ?? { continue }).as_str() ?? ""
+                        let orun_opt: Option<RunItem> = try { .Some(std.json.decode<RunItem>(raw_p)?) } catch { std.json.Bad { .. } => .None }
+                        let kind = if orun_opt is .Some(orun) { orun.kind.clone() } else { "api" }
+                        let ph = RunItem { id: new_rid.clone(), project_id: row.project_id.clone(), case_id: cid.clone(), status: "queued", reason: "", kind: kind, completed_steps: 0 }
+                        let _ = db.exec_params(
+                            "INSERT OR IGNORE INTO autoskill_runs (id, project_id, case_id, status, completed_steps, created_at, payload_json) VALUES (?, ?, ?, 'queued', 0, ?, ?)",
+                            [bsqlite.OwnedVal.text(new_rid), bsqlite.OwnedVal.text(row.project_id), bsqlite.OwnedVal.text(cid), bsqlite.OwnedVal.text(fin_iso), bsqlite.OwnedVal.text(std.json.encode(ph))]
+                        ) ?? continue
+                    }
+                }
+                if row.idempotency_key != "" {
+                    let _ = db.exec_params(
+                        "UPDATE autoskill_task_idempotency SET job_id = ? WHERE project_id = ? AND idempotency_key = ?",
+                        [bsqlite.OwnedVal.text(new_jid), bsqlite.OwnedVal.text(row.project_id), bsqlite.OwnedVal.text(row.idempotency_key)]
+                    ) ?? continue
+                }
+                retries += 1
+            }
+        }
+    }
+    let _ = store_exec_err(mut db, "COMMIT")
+    db.close()
+    if retries > 0 { tw_touch_marker(tw_queue_marker(data_dir)) }
+    (interrupted, retries)
+}
+
+priv fn tw_cancel_job(
+    data_dir: str,
+    job_or_task_id: str,
+    req_project_id: str,
+    has_rev: bool,
+    expected_rev: u64
+) -> (u64, str) needs { std.sys.Clock, std.sys.Fs } {
+    let db = tw_open_db(data_dir) ?? return (500, "{\"ok\":false,\"error\":\"db_open_failed\"}")
+    if !(store_exec_err(mut db, "BEGIN IMMEDIATE") is .None) { db.close(); return (503, "{\"ok\":false,\"error\":\"db_busy\"}") }
+    let .Some(row) = tw_resolve_job_tx(mut db, job_or_task_id, req_project_id) else {
+        store_rollback_and_close(move db)
+        return (404, "{\"ok\":false,\"error\":\"job_not_found\"}")
+    }
+    let rec = tw_row_to_record(row)
+    let eff_rev = if has_rev { expected_rev } else { row.revision }
+    let ca = worker_cancel_with_audit(rec, eff_rev)
+    if !ca.ok {
+        let code: u64 = if ca.reason == "stale_revision" || ca.reason == "already_terminal" { 409 } else { 400 }
+        let _ = tw_append_event_tx(mut db, row.project_id, ca.event)
+        let _ = store_exec_err(mut db, "COMMIT")
+        db.close()
+        return (code, "{\"ok\":false,\"error\":${std.json.encode(ca.reason)},\"error_code\":${std.json.encode(ca.reason)},\"job_id\":${std.json.encode(row.job_id)},\"status\":${std.json.encode(row.status)},\"revision\":${row.revision}}")
+    }
+    let now_ms = tw_now_ms()
+    let fin_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+    if !ca.idempotent {
+        let _ = db.exec_params(
+            "UPDATE autoskill_task_jobs SET status = 'cancelled', revision = ?, claim_token = '', worker_id = '', lease_until_ms = 0, cancel_requested = 1, cleanup_pending = ?, error_code = 'cancelled_by_user', finished_at_ms = ? WHERE job_id = ? AND revision = ?",
+            [
+                bsqlite.OwnedVal.Int(ca.task.revision.to_i64()),
+                bsqlite.OwnedVal.Int(if ca.task.cleanup_pending { 1 } else { 0 }),
+                bsqlite.OwnedVal.Int(now_ms),
+                bsqlite.OwnedVal.text(row.job_id),
+                bsqlite.OwnedVal.Int(row.revision.to_i64())
+            ]
+        ) ?? { store_rollback_and_close(move db); return (500, "{\"ok\":false,\"error\":\"cancel_write_failed\"}") }
+        let _ = tw_append_event_tx(mut db, row.project_id, ca.event)
+        if tw_read_job_tx(mut db, row.job_id) is .Some(updated) {
+            let _ = tw_project_job_to_task_tx(mut db, updated, updated.run_id.clone(), fin_iso)
+            let _ = tw_update_run_status_tx(mut db, updated.run_id, "cancelled", "cancelled_by_user", updated.completed_steps)
+        }
+    }
+    if !(store_exec_err(mut db, "COMMIT") is .None) { store_rollback_and_close(move db); return (500, "{\"ok\":false,\"error\":\"commit_failed\"}") }
+    db.close()
+    (200, "{\"ok\":true,\"idempotent\":${ca.idempotent},\"new_actions_stopped\":${ca.new_actions_stopped},\"needs_reconciliation\":${ca.needs_reconciliation},\"issued_actions\":${ca.issued_actions},\"pending_cleanups\":${ca.pending_cleanups},\"job_id\":${std.json.encode(row.job_id)},\"status\":\"cancelled\",\"revision\":${ca.task.revision}}")
+}
+
+priv fn tw_reconcile_job(
+    data_dir: str,
+    job_or_task_id: str,
+    req_project_id: str,
+    observed_applied: bool,
+    is_final_step: bool
+) -> (u64, str) needs { std.sys.Clock, std.sys.Fs } {
+    let db = tw_open_db(data_dir) ?? return (500, "{\"ok\":false,\"error\":\"db_open_failed\"}")
+    if !(store_exec_err(mut db, "BEGIN IMMEDIATE") is .None) { db.close(); return (503, "{\"ok\":false,\"error\":\"db_busy\"}") }
+    let .Some(row) = tw_resolve_job_tx(mut db, job_or_task_id, req_project_id) else {
+        store_rollback_and_close(move db)
+        return (404, "{\"ok\":false,\"error\":\"job_not_found\"}")
+    }
+    let now_ms = tw_now_ms()
+    let rec = tw_row_to_record(row)
+    let rr = worker_reconcile_interrupted(rec, now_ms, true, observed_applied, is_final_step)
+    if !rr.ok {
+        let _ = tw_append_event_tx(mut db, row.project_id, rr.event)
+        let _ = store_exec_err(mut db, "COMMIT")
+        db.close()
+        return (409, "{\"ok\":false,\"error\":${std.json.encode(rr.reason)},\"job_id\":${std.json.encode(row.job_id)},\"status\":${std.json.encode(row.status)}}")
+    }
+    let _ = db.exec_params(
+        "UPDATE autoskill_task_jobs SET status = 'interrupted', revision = ?, claim_token = '', worker_id = '', lease_until_ms = 0, completed_steps = ?, write_in_flight = ?, cleanup_pending = ?, effect_applied = ?, recon_state = ?, is_final_step = ? WHERE job_id = ? AND revision = ?",
+        [
+            bsqlite.OwnedVal.Int(rr.task.revision.to_i64()),
+            bsqlite.OwnedVal.Int(rr.task.completed_steps.to_i64()),
+            bsqlite.OwnedVal.Int(if rr.task.write_in_flight { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(if rr.task.cleanup_pending { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(if rr.task.effect_applied { 1 } else { 0 }),
+            bsqlite.OwnedVal.text(rr.task.recon_state),
+            bsqlite.OwnedVal.Int(if rr.task.is_final_step { 1 } else { 0 }),
+            bsqlite.OwnedVal.text(row.job_id),
+            bsqlite.OwnedVal.Int(row.revision.to_i64())
+        ]
+    ) ?? { store_rollback_and_close(move db); return (500, "{\"ok\":false,\"error\":\"reconcile_write_failed\"}") }
+    let _ = tw_append_event_tx(mut db, row.project_id, rr.event)
+    if tw_read_job_tx(mut db, row.job_id) is .Some(updated) {
+        let _ = tw_project_job_to_task_tx(mut db, updated, updated.run_id.clone(), "")
+    }
+    if !(store_exec_err(mut db, "COMMIT") is .None) { store_rollback_and_close(move db); return (500, "{\"ok\":false,\"error\":\"commit_failed\"}") }
+    db.close()
+    (200, "{\"ok\":true,\"job_id\":${std.json.encode(row.job_id)},\"status\":\"interrupted\",\"recon_state\":${std.json.encode(rr.task.recon_state)},\"effect_applied\":${rr.task.effect_applied},\"allow_retry\":${rr.allow_retry},\"duplicate_write_avoided\":${rr.duplicate_write_avoided},\"reconcile_required\":${rr.reconcile_required},\"revision\":${rr.task.revision},\"completed_steps\":${rr.task.completed_steps}}")
+}
+
+priv fn tw_queue_status_json(data_dir: str, project_filter: str, status_filter: str, limit: u64) -> (u64, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let mode = tw_env_mode()
+    let .Some(db) = tw_open_reader(data_dir) else {
+        let paused = mode == "paused"
+        return (200, "{\"ok\":true,\"mode\":${std.json.encode(mode)},\"paused\":$paused,\"counts\":{\"queued\":0,\"claimed\":0,\"running\":0,\"passed\":0,\"failed\":0,\"blocked\":0,\"cancelled\":0,\"interrupted\":0,\"needs_reconciliation\":0},\"items\":[],\"total\":0}")
+    }
+    defer db.close()
+    let paused = mode == "paused" || tw_is_paused_tx(mut db)
+    if !store_table_exists(mut db, "autoskill_task_jobs") {
+        return (200, "{\"ok\":true,\"mode\":${std.json.encode(mode)},\"paused\":$paused,\"counts\":{\"queued\":0,\"claimed\":0,\"running\":0,\"passed\":0,\"failed\":0,\"blocked\":0,\"cancelled\":0,\"interrupted\":0,\"needs_reconciliation\":0},\"items\":[],\"total\":0}")
+    }
+    let eff_limit = if limit == 0 || limit > 200 { 50u64 } else { limit }
+    let sql = "SELECT ${tw_select_job_cols()} FROM autoskill_task_jobs ORDER BY created_at_ms DESC, rowid DESC"
+    let rs = db.query(sql) ?? return (500, "{\"ok\":false,\"error\":\"queue_read_failed\"}")
+    let items = ""
+    let count: u64 = 0
+    let c_q: u64 = 0
+    let c_cl: u64 = 0
+    let c_r: u64 = 0
+    let c_p: u64 = 0
+    let c_f: u64 = 0
+    let c_b: u64 = 0
+    let c_ca: u64 = 0
+    let c_in: u64 = 0
+    let c_nr: u64 = 0
+    let i: u64 = 0
+    while i < rs.len() {
+        let row = tw_decode_job_row(rs, i) ?? { i += 1; continue }
+        i += 1
+        if project_filter != "" && row.project_id != project_filter { continue }
+        if row.status == "queued" { c_q += 1 }
+        else if row.status == "claimed" { c_cl += 1 }
+        else if row.status == "running" { c_r += 1 }
+        else if row.status == "passed" { c_p += 1 }
+        else if row.status == "failed" { c_f += 1 }
+        else if row.status == "blocked" { c_b += 1 }
+        else if row.status == "cancelled" { c_ca += 1 }
+        else if row.status == "interrupted" { c_in += 1 }
+        if row.write_in_flight && (row.status == "interrupted" || row.status == "cancelled" || row.status == "failed" || row.status == "blocked") {
+            c_nr += 1
+        }
+        if status_filter != "" && row.status != status_filter { continue }
+        if count < eff_limit {
+            if count > 0 { items.push(",") }
+            items.push(tw_job_public_json(row))
+            count += 1
+        }
+    }
+    (200, "{\"ok\":true,\"mode\":${std.json.encode(mode)},\"paused\":$paused,\"counts\":{\"queued\":$c_q,\"claimed\":$c_cl,\"running\":$c_r,\"passed\":$c_p,\"failed\":$c_f,\"blocked\":$c_b,\"cancelled\":$c_ca,\"interrupted\":$c_in,\"needs_reconciliation\":$c_nr},\"items\":[$items],\"total\":$count}")
+}
+
+priv fn tw_job_detail_json(data_dir: str, job_id: str, project_filter: str) -> (u64, str) needs { std.sys.Clock, std.sys.Fs } {
+    let db = tw_open_reader(data_dir) ?? return (404, "{\"ok\":false,\"error\":\"job_not_found\"}")
+    defer db.close()
+    if !store_table_exists(mut db, "autoskill_task_jobs") {
+        return (404, "{\"ok\":false,\"error\":\"job_not_found\"}")
+    }
+    let .Some(row) = tw_read_job_tx(mut db, job_id) else {
+        return (404, "{\"ok\":false,\"error\":\"job_not_found\"}")
+    }
+    if project_filter != "" && row.project_id != project_filter {
+        return (404, "{\"ok\":false,\"error\":\"job_not_found\"}")
+    }
+    let ev_rs = db.query_params(
+        "SELECT seq, kind, worker_id, revision, status, reason, mutated, at_ms FROM autoskill_task_job_events WHERE job_id = ? ORDER BY seq ASC",
+        [bsqlite.OwnedVal.text(job_id)]
+    ) ?? return (200, tw_job_public_json(row))
+    let evs = ""
+    let i: u64 = 0
+    while i < ev_rs.len() {
+        if i > 0 { evs.push(",") }
+        let seq = (ev_rs.cell(i, 0) ?? { i += 1; continue }).as_i64() ?? 0
+        let kind = (ev_rs.cell(i, 1) ?? { i += 1; continue }).as_str() ?? ""
+        let wid = (ev_rs.cell(i, 2) ?? { i += 1; continue }).as_str() ?? ""
+        let rev = (ev_rs.cell(i, 3) ?? { i += 1; continue }).as_i64() ?? 0
+        let st = (ev_rs.cell(i, 4) ?? { i += 1; continue }).as_str() ?? ""
+        let rsn = (ev_rs.cell(i, 5) ?? { i += 1; continue }).as_str() ?? ""
+        let mut_b = ((ev_rs.cell(i, 6) ?? { i += 1; continue }).as_i64() ?? 0) != 0
+        let at_ms = (ev_rs.cell(i, 7) ?? { i += 1; continue }).as_i64() ?? 0
+        evs.push("{\"seq\":$seq,\"kind\":${std.json.encode(kind)},\"worker_id\":${std.json.encode(wid)},\"revision\":$rev,\"status\":${std.json.encode(st)},\"reason\":${std.json.encode(rsn)},\"mutated\":$mut_b,\"at_ms\":$at_ms}")
+        i += 1
+    }
+    let base = tw_job_public_json(row)
+    (200, "${base[0..base.len() - 1]},\"events\":[$evs]}")
+}
+
+priv fn tw_task_status_json(data_dir: str, task_id: str, project_filter: str) -> (u64, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(state) = load_state(data_dir) else { return (500, "{\"ok\":false,\"error\":\"db_read_failed\"}") }
+    let .Some(tidx) = state.tasks.find_index({ t => t.id == task_id }) else {
+        return (404, "{\"ok\":false,\"error\":\"task_not_found\"}")
+    }
+    let task = state.tasks[tidx]
+    if project_filter != "" && task.project_id != project_filter {
+        return (404, "{\"ok\":false,\"error\":\"task_not_found\"}")
+    }
+    let db = tw_open_reader(data_dir) ?? return (500, "{\"ok\":false,\"error\":\"db_open_failed\"}")
+    defer db.close()
+    let mode = tw_env_mode()
+    let paused = mode == "paused" || tw_is_paused_tx(mut db)
+    if !store_table_exists(mut db, "autoskill_task_jobs") {
+        return (200, "{\"ok\":true,\"task_id\":${std.json.encode(task.id)},\"project_id\":${std.json.encode(task.project_id)},\"revision\":${task.revision},\"enabled\":${task.enabled},\"mode\":${std.json.encode(mode)},\"paused\":$paused,\"active_job_count\":0,\"needs_reconciliation_count\":0,\"latest_job\":null}")
+    }
+    let rs = db.query_params(
+        "SELECT ${tw_select_job_cols()} FROM autoskill_task_jobs WHERE task_id = ? ORDER BY created_at_ms DESC, rowid DESC",
+        [bsqlite.OwnedVal.text(task_id)]
+    ) ?? return (500, "{\"ok\":false,\"error\":\"queue_read_failed\"}")
+    let latest_json = "null"
+    let active_n: u64 = 0
+    let rec_n: u64 = 0
+    let i: u64 = 0
+    while i < rs.len() {
+        let row = tw_decode_job_row(rs, i) ?? { i += 1; continue }
+        if i == 0 { latest_json = tw_job_public_json(row) }
+        if row.status == "queued" || row.status == "claimed" || row.status == "running" { active_n += 1 }
+        if row.write_in_flight && (row.status == "interrupted" || row.status == "cancelled" || row.status == "failed" || row.status == "blocked") { rec_n += 1 }
+        i += 1
+    }
+    (200, "{\"ok\":true,\"task_id\":${std.json.encode(task.id)},\"project_id\":${std.json.encode(task.project_id)},\"revision\":${task.revision},\"enabled\":${task.enabled},\"mode\":${std.json.encode(mode)},\"paused\":$paused,\"active_job_count\":$active_n,\"needs_reconciliation_count\":$rec_n,\"latest_job\":$latest_json}")
+}
+
+priv fn tw_worker_step_once(data_dir: str, worker_id: str, lease_ms: i64, recover: bool) -> (bool, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, http.Client } {
+    if recover {
+        let _ = tw_recover_expired_leases(data_dir)
+    }
+    if tw_claim_next_job(data_dir, worker_id, lease_ms) is .Some(job) {
+        let st = tw_execute_claimed_job(data_dir, job, lease_ms)
+        return (true, "{\"ok\":true,\"worked\":true,\"job_id\":${std.json.encode(job.job_id)},\"status\":${std.json.encode(st)}}")
+    }
+    (false, "{\"ok\":true,\"worked\":false}")
+}
+
+priv fn tw_drain(data_dir: str, timeout_ms: i64, verify_empty: bool) -> (u8, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let start_ms = tw_now_ms()
+    let eff_timeout = if timeout_ms >= 0 { timeout_ms } else { 5000 }
+    while true {
+        let _ = tw_recover_expired_leases(data_dir)
+        let db = tw_open_reader(data_dir) ?? return (3, "{\"ok\":false,\"error\":\"db_open_failed\"}")
+        let (q_n, in_n, rec_n) = if store_table_exists(mut db, "autoskill_task_jobs") { tw_counts_tx(mut db, "") } else { (0u64, 0u64, 0u64) }
+        let paused = tw_env_mode() == "paused" || tw_is_paused_tx(mut db)
+        db.close()
+        if rec_n > 0 {
+            return (3, "{\"ok\":false,\"error\":\"reconcile_required\",\"paused\":$paused,\"queued\":$q_n,\"in_flight\":$in_n,\"needs_reconciliation\":$rec_n}")
+        }
+        if in_n == 0 && (!verify_empty || q_n == 0) {
+            return (0, "{\"ok\":true,\"drained\":true,\"paused\":$paused,\"queued\":$q_n,\"in_flight\":$in_n,\"needs_reconciliation\":$rec_n}")
+        }
+        if tw_now_ms() - start_ms >= eff_timeout {
+            return (3, "{\"ok\":false,\"error\":\"drain_timeout\",\"paused\":$paused,\"queued\":$q_n,\"in_flight\":$in_n,\"needs_reconciliation\":$rec_n}")
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    (3, "{\"ok\":false,\"error\":\"drain_failed\"}")
+}
+
+priv fn worker_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, http.Client } {
+    if args.len() < 2 || args[1] == "help" {
+        let _ = write_json_line("usage: autoskill-blood worker run|once|drain|pause|resume|reconcile [--data-dir <dir>] [--worker-id <id>] [--lease-ms <ms>] [--poll-ms <ms>] [--timeout-ms <ms>] [--verify-empty] [--recover] [--reason <text>] [--job <id>] [--applied|--not-applied]")
+        return if args.len() < 2 { 2 } else { 0 }
+    }
+    let sub = args[1]
+    let dir = default_dir.clone()
+    let worker_id = "w_cli_${std.sys.Clock.wall().ns}"
+    let lease_ms: i64 = TW_DEFAULT_LEASE_MS
+    let poll_ms: u64 = 50
+    let timeout_ms: i64 = 5000
+    let verify_empty = false
+    let recover = false
+    let quiet = false
+    let reason = ""
+    let job_id = ""
+    let project_id = ""
+    let observed_applied = false
+    let has_obs = false
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        if a == "--data-dir" && i + 1 < args.len() { dir = args[i + 1].clone(); i += 2 }
+        else if a == "--worker-id" && i + 1 < args.len() { worker_id = args[i + 1].clone(); i += 2 }
+        else if a == "--lease-ms" && i + 1 < args.len() { lease_ms = (std.num.parse_u64(args[i + 1]) ?? 10000).to_i64(); i += 2 }
+        else if a == "--poll-ms" && i + 1 < args.len() { poll_ms = std.num.parse_u64(args[i + 1]) ?? 50; i += 2 }
+        else if a == "--timeout-ms" && i + 1 < args.len() { timeout_ms = (std.num.parse_u64(args[i + 1]) ?? 5000).to_i64(); i += 2 }
+        else if a == "--reason" && i + 1 < args.len() { reason = args[i + 1].clone(); i += 2 }
+        else if a == "--job" && i + 1 < args.len() { job_id = args[i + 1].clone(); i += 2 }
+        else if a == "--project" && i + 1 < args.len() { project_id = args[i + 1].clone(); i += 2 }
+        else if a == "--verify-empty" { verify_empty = true; i += 1 }
+        else if a == "--recover" { recover = true; i += 1 }
+        else if a == "--quiet" { quiet = true; i += 1 }
+        else if a == "--applied" { observed_applied = true; has_obs = true; i += 1 }
+        else if a == "--not-applied" { observed_applied = false; has_obs = true; i += 1 }
+        else {
+            let _ = write_json_line("{\"ok\":false,\"error\":\"invalid_worker_args\"}")
+            return 2
+        }
+    }
+    if sub == "pause" {
+        let (ok, body) = tw_set_paused_ex(dir, true, reason, "cli")
+        let _ = write_json_line(body)
+        return if ok { 0 } else { 3 }
+    }
+    if sub == "resume" {
+        let (ok, body) = tw_set_paused_ex(dir, false, reason, "cli")
+        let _ = write_json_line(body)
+        return if ok { 0 } else { 3 }
+    }
+    if sub == "drain" {
+        let (code, body) = tw_drain(dir, timeout_ms, verify_empty)
+        let _ = write_json_line(body)
+        return code
+    }
+    if sub == "once" {
+        let (_, body) = tw_worker_step_once(dir, worker_id, lease_ms, recover)
+        let _ = write_json_line(body)
+        return 0
+    }
+    if sub == "reconcile" {
+        if job_id == "" || !has_obs {
+            let _ = write_json_line("{\"ok\":false,\"error\":\"reconcile_requires_job_and_applied_flag\"}")
+            return 2
+        }
+        let (code, body) = tw_reconcile_job(dir, job_id, project_id, observed_applied, true)
+        let _ = write_json_line(body)
+        return if code == 200 { 0 } else { 3 }
+    }
+    if sub == "run" {
+        let _ = tw_recover_expired_leases(dir)
+        if !quiet {
+            let _ = write_json_line("{\"event\":\"worker_started\",\"worker_id\":${std.json.encode(worker_id)},\"data_dir\":${std.json.encode(dir)}}")
+        }
+        let q_path = tw_queue_marker(dir)
+        let a_path = tw_active_marker(dir)
+        let last_rec_ms = tw_now_ms()
+        while true {
+            let has_q = tw_has_marker(q_path)
+            let has_a = tw_has_marker(a_path)
+            if has_a && tw_now_ms() - last_rec_ms >= 500 {
+                let _ = tw_recover_expired_leases(dir)
+                last_rec_ms = tw_now_ms()
+            }
+            if has_q || tw_has_marker(q_path) {
+                let (worked, _) = tw_worker_step_once(dir, worker_id, lease_ms, false)
+                if worked { continue }
+            }
+            std.sys.Clock.sleep(std.time.millis((if poll_ms > 0 { poll_ms } else { 50 }).to_i64()))
+        }
+        return 0
+    }
+    let _ = write_json_line("{\"ok\":false,\"error\":\"invalid_worker_command\"}")
+    2
+}
+
+priv fn task_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 3 || args[1] == "help" {
+        let _ = write_json_line("usage: autoskill-blood task enqueue|status|cancel <id> [--project <pid>] [--idempotency-key <key>] [--timeout-ms <ms>] [--max-attempts <n>] [--priority <n>] [--expected-revision <rev>] [--data-dir <dir>]")
+        return if args.len() < 2 { 2 } else { 0 }
+    }
+    let sub = args[1]
+    let target_id = args[2]
+    let dir = default_dir.clone()
+    let project_id = ""
+    let idem_key = ""
+    let timeout_ms: i64 = 0
+    let max_attempts: u64 = 1
+    let priority: u64 = 0
+    let has_rev = false
+    let expected_rev: u64 = 0
+    let i: u64 = 3
+    while i < args.len() {
+        let a = args[i]
+        if a == "--data-dir" && i + 1 < args.len() { dir = args[i + 1].clone(); i += 2 }
+        else if a == "--project" && i + 1 < args.len() { project_id = args[i + 1].clone(); i += 2 }
+        else if a == "--idempotency-key" && i + 1 < args.len() { idem_key = args[i + 1].clone(); i += 2 }
+        else if a == "--timeout-ms" && i + 1 < args.len() { timeout_ms = (std.num.parse_u64(args[i + 1]) ?? 0).to_i64(); i += 2 }
+        else if a == "--max-attempts" && i + 1 < args.len() { max_attempts = std.num.parse_u64(args[i + 1]) ?? 1; i += 2 }
+        else if a == "--priority" && i + 1 < args.len() { priority = std.num.parse_u64(args[i + 1]) ?? 0; i += 2 }
+        else if a == "--expected-revision" && i + 1 < args.len() { expected_rev = std.num.parse_u64(args[i + 1]) ?? 0; has_rev = true; i += 2 }
+        else {
+            let _ = write_json_line("{\"ok\":false,\"error\":\"invalid_task_args\"}")
+            return 2
+        }
+    }
+    if sub == "enqueue" {
+        let (code, body) = tw_enqueue_task_job(dir, target_id, project_id, idem_key, "cli", priority, timeout_ms, max_attempts)
+        let _ = write_json_line(body)
+        return if code < 300 { 0 } else { 3 }
+    }
+    if sub == "status" {
+        let (code, body) = if target_id.starts_with("job_") {
+            tw_job_detail_json(dir, target_id, project_id)
+        } else {
+            tw_task_status_json(dir, target_id, project_id)
+        }
+        let _ = write_json_line(body)
+        return if code == 200 { 0 } else { 3 }
+    }
+    if sub == "cancel" {
+        let (code, body) = tw_cancel_job(dir, target_id, project_id, has_rev, expected_rev)
+        let _ = write_json_line(body)
+        return if code == 200 { 0 } else { 3 }
+    }
+    let _ = write_json_line("{\"ok\":false,\"error\":\"invalid_task_command\"}")
+    2
+}

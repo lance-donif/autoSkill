@@ -297,6 +297,16 @@ priv fn store_v2_verify_roundtrip(db_path: str, state: PersistedState) -> bool n
         if decoded.id != t.id || decoded.project_id != t.project_id { return false }
     }
 
+    // Verify T07 worker tables and job state invariants when present.
+    if store_table_exists(mut db, "autoskill_task_jobs") {
+        let bad_jobs = store_v2_query_count(mut db, "SELECT COUNT(*) FROM autoskill_task_jobs WHERE completed_steps < 0 OR revision < 0") ?? return false
+        if bad_jobs != 0 { return false }
+    }
+    if store_table_exists(mut db, "autoskill_tasks") && store_table_has_column(mut db, "autoskill_tasks", "worker_status") {
+        let bad_ws = store_v2_query_count(mut db, "SELECT COUNT(*) FROM autoskill_tasks WHERE worker_status NOT IN ('queued','claimed','running','passed','failed','blocked','cancelled','interrupted')") ?? return false
+        if bad_ws != 0 { return false }
+    }
+
     true
 }
 

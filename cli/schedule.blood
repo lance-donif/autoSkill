@@ -135,8 +135,16 @@ priv fn run_task(data_dir: str, state: PersistedState, task: TaskItem) -> (u64, 
     (code, json)
 }
 
-// Advance the persisted due time before replay. Only one server can commit the same revision.
+// Advance the persisted due time before replay/enqueue. Only one server can commit the same revision.
+// In async mode (default), enqueues into autoskill_task_jobs with deterministic idempotency_key
+// "sched:<task_id>:rev:<revision>" and keeps scanning remaining due tasks without blocking HTTP.
+// In paused mode, skips advancing due times so schedules remain pending until resume/rollback.
+// In sync_legacy mode, refuses duplicate execution if any active/unreconciled job row exists.
 priv fn dispatch_due(data_dir: str) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, http.Client } {
+    let mode = tw_env_mode()
+    if mode == "paused" || (mode == "async" && tw_is_paused_effective(data_dir)) {
+        return false
+    }
     let .Some(state) = load_state(data_dir) else { return false }
     let now = std.sys.Clock.wall().ns
     let pending = false
@@ -149,8 +157,22 @@ priv fn dispatch_due(data_dir: str) -> bool needs { std.sys.Clock, std.sys.Env, 
         let due = std.time.parse_rfc3339(task.next_due) ?? continue
         pending = true
         if due.ns > now { continue }
+        if mode == "sync_legacy" {
+            if tw_has_blocking_job_for_task(data_dir, task.id) { continue }
+            task.revision += 1
+            task.last_status = "running"
+            task.last_run_id = ""
+            task.last_finished = ""
+            if task.rule.kind == "at" || !prepare_task(mut task, now) {
+                task.enabled = false
+                task.next_due = ""
+            }
+            state.tasks[idx] = task.clone()
+            if save_state(data_dir, mut state) { let _ = run_task(data_dir, state, task) }
+            return true
+        }
         task.revision += 1
-        task.last_status = "running"
+        task.last_status = "queued"
         task.last_run_id = ""
         task.last_finished = ""
         if task.rule.kind == "at" || !prepare_task(mut task, now) {
@@ -158,8 +180,10 @@ priv fn dispatch_due(data_dir: str) -> bool needs { std.sys.Clock, std.sys.Env, 
             task.next_due = ""
         }
         state.tasks[idx] = task.clone()
-        if save_state(data_dir, mut state) { let _ = run_task(data_dir, state, task) }
-        return true
+        if save_state(data_dir, mut state) {
+            let ik = "sched:${task.id}:rev:${task.revision}"
+            let _ = tw_enqueue_task_job(data_dir, task.id, task.project_id, ik, "schedule", 0, 0, 1)
+        }
     }
     pending
 }

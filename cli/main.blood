@@ -21,6 +21,8 @@ priv fn help_text() -> str {
     s.push("  captcha <image.png>\n")
     s.push("  report <project> [out_dir] [meta.json]\n")
     s.push("  db migrate [--data-dir <dir>] [--checkpoint <id>] | verify [--data-dir <dir>] | rollback --backup <path> [--data-dir <dir>]\n")
+    s.push("  worker run|once|drain|pause|resume|reconcile [--data-dir <dir>] ...\n")
+    s.push("  task enqueue|status|cancel <id> [--project <pid>] [--idempotency-key <key>] [--data-dir <dir>] ...\n")
     s.push("  doctor [data_dir]\n")
     s
 }
@@ -128,6 +130,8 @@ pub fn main() -> u8 {
         if verb == "kb" { return kb_cli(args, default_dir) }
         if verb == "design" { return design_cli(args, default_dir) }
         if verb == "db" { return db_cli(args, default_dir) }
+        if verb == "worker" { return worker_cli(args, default_dir) }
+        if verb == "task" { return task_cli(args, default_dir) }
         if verb == "context" {
             if args.len() < 1 || args.len() > 3 {
                 let _ = write_json_line("usage: autoskill-blood context [project_id] [data_dir]")

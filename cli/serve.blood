@@ -7,6 +7,7 @@ priv struct HttpRequest {
     host: str
     origin: str
     auth: str
+    idempotency_key: str = ""
     body: str
 }
 
@@ -303,6 +304,7 @@ priv fn parse_http_request(raw: str) -> HttpRequest {
     let host = ""
     let origin = ""
     let auth = ""
+    let idem_key = ""
     if lines.len() > 0 {
         let parts = trim_cr(lines[0]).split(" ")
         if parts.len() >= 1 { method = parts[0].trim().clone() }
@@ -323,10 +325,11 @@ priv fn parse_http_request(raw: str) -> HttpRequest {
             if k == "host" { host = v }
             else if k == "origin" { origin = v }
             else if k == "authorization" { auth = v }
+            else if k == "idempotency-key" { idem_key = v }
         }
         i += 1
     }
-    HttpRequest { method: method, path: path, query: query, host: host, origin: origin, auth: auth, body: body }
+    HttpRequest { method: method, path: path, query: query, host: host, origin: origin, auth: auth, idempotency_key: idem_key, body: body }
 }
 
 priv fn http_typed_response(status_code: u64, reason: str, content_type: str, body: str) -> str {
@@ -1848,25 +1851,51 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
     let version_mode = normalize_version_mode(std.sys.Env.var("AUTOSKILL_VERSION_READ_MODE") ?? "")
     let evidence_view_mode = normalize_evidence_view_mode(std.sys.Env.var("AUTOSKILL_EVIDENCE_VIEW_MODE") ?? "")
     let store_mode = normalize_store_mode(std.sys.Env.var("AUTOSKILL_STORE_MODE") ?? "")
+    let task_worker_mode = tw_env_mode()
+    let task_worker_embed = task_worker_mode == "async" && tw_env_embed_enabled()
+    let task_lease_ms = tw_env_lease_ms()
+    if task_worker_mode == "async" {
+        let _ = tw_recover_expired_leases(data_dir)
+    }
+    let worker_child: Option<std.sys.IoChild> = if task_worker_embed {
+        tw_spawn_embedded_worker(data_dir, task_lease_ms)
+    } else {
+        .None
+    }
+    let (worker_pid, worker_child): (u32, Option<std.sys.IoChild>) = match worker_child {
+        .Some(ch) => {
+            let p = std.sys.IoChild.pid(ch)
+            (p, .Some(ch))
+        },
+        .None => (0u32, .None)
+    }
     let bound_port = std.sys.Net.local_port(listener) ?? port
-    let _ = write_json_line("{\"event\":\"listening\",\"port\":$bound_port,\"store\":\"bsqlite\",\"ui_dir\":${std.json.encode(ui_dir)},\"version_mode\":${std.json.encode(version_mode)},\"evidence_view_mode\":${std.json.encode(evidence_view_mode)},\"store_mode\":${std.json.encode(store_mode)}}")
+    let _ = write_json_line("{\"event\":\"listening\",\"port\":$bound_port,\"store\":\"bsqlite\",\"ui_dir\":${std.json.encode(ui_dir)},\"version_mode\":${std.json.encode(version_mode)},\"evidence_view_mode\":${std.json.encode(evidence_view_mode)},\"store_mode\":${std.json.encode(store_mode)},\"task_worker_mode\":${std.json.encode(task_worker_mode)},\"task_worker_embed\":$task_worker_embed,\"worker_pid\":$worker_pid}")
     let served: u64 = 0
     let tick: u64 = 0
     let pending = false
+    let serve_rc: u8 = 0
     while max_requests == 0 || served < max_requests {
         if tick == 0 || std.sys.Clock.now() >= tick {
             pending = dispatch_due(data_dir)
-            std.sys.Net.set_nonblocking(listener, pending) ?? return 1
+            if task_worker_mode == "async" && tw_has_marker(tw_active_marker(data_dir)) {
+                let _ = tw_recover_expired_leases(data_dir)
+            }
+            let nb_ok = try { std.sys.Net.set_nonblocking(listener, pending)?; true } catch { std.sys.IoError { .. } => false }
+            if !nb_ok { serve_rc = 1; break }
             tick = std.sys.Clock.now() + 1_000_000_000
         }
-        let client = std.sys.Net.accept(listener) catch {
-            std.sys.IoError { kind, .. } => {
-                if !(kind is .WouldBlock) { return 1 }
-                std.sys.Clock.sleep(std.time.millis(20))
-                continue
+            let client = std.sys.Net.accept(listener) catch {
+                std.sys.IoError { kind, .. } => {
+                    if !(kind is .WouldBlock) { serve_rc = 1; break }
+                    std.sys.Clock.sleep(std.time.millis(20))
+                    continue
+                }
             }
-        }
-        if pending { std.sys.Net.set_nonblocking(client, false) ?? { std.sys.Net.close_quiet(move client); return 1 } }
+            if pending {
+                let cnb_ok = try { std.sys.Net.set_nonblocking(client, false)?; true } catch { std.sys.IoError { .. } => false }
+                if !cnb_ok { std.sys.Net.close_quiet(move client); serve_rc = 1; break }
+            }
         let conn_reqs: u64 = 0
         while conn_reqs < 64 && (max_requests == 0 || served < max_requests) {
             let keep_alive = false
@@ -1998,6 +2027,170 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             let body = "{\"id\":\"diag-$served\",\"status\":\"Completed\",\"result\":{\"ok\":$ok_all,\"bundled_runtime\":true,\"workspace\":${std.json.encode(data_dir)},\"modules\":{\"browser\":$has_browser,\"db_writable\":$db_ok,\"agent_browser\":$has_ab,\"marrow_captcha\":$has_marrow}}}"
                             resp_out = http_json_response(200, "OK", body)
                         }
+                    } else if req.method == "GET" && req.path == "/api/tasks/queue" {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else {
+                            let q_pid = query_param(req.query, "project_id")
+                            let q_st = query_param(req.query, "status")
+                            let q_lim = std.num.parse_u64(query_param(req.query, "limit")) ?? 50
+                            let (qc, qbody) = tw_queue_status_json(data_dir, q_pid, q_st, q_lim)
+                            resp_out = http_json_response(qc, if qc == 200 { "OK" } else { "Error" }, qbody)
+                        }
+                    } else if req.method == "GET" && req.path.starts_with("/api/tasks/jobs/") && !req.path[16..req.path.len()].contains("/") {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else {
+                            let jid = req.path[16..req.path.len()].clone()
+                            let (jc, jbody) = tw_job_detail_json(data_dir, jid, query_param(req.query, "project_id"))
+                            resp_out = http_json_response(jc, if jc == 200 { "OK" } else if jc == 404 { "Not Found" } else { "Error" }, jbody)
+                        }
+                    } else if req.method == "POST" && req.path.starts_with("/api/tasks/jobs/") && req.path.ends_with("/cancel") {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else if token != "" && !verify_host_bearer(token, req.auth) {
+                            resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
+                        } else {
+                            let jid = req.path[16..req.path.len() - 7].clone()
+                            let cb = std.json.decode<TwCancelBody>(if req.body.trim() != "" { req.body } else { "{}" }) ?? TwCancelBody {}
+                            let has_rev = (cb.expected_revision is .Some(_)) || (cb.revision is .Some(_))
+                            let exp_rev = match cb.expected_revision { .Some(v) => v, .None => match cb.revision { .Some(v2) => v2, .None => 0 } }
+                            let (cc, cbody) = tw_cancel_job(data_dir, jid, cb.project_id, has_rev, exp_rev)
+                            resp_out = http_json_response(cc, if cc == 200 { "OK" } else if cc == 409 { "Conflict" } else if cc == 404 { "Not Found" } else { "Error" }, cbody)
+                        }
+                    } else if req.method == "POST" && req.path.starts_with("/api/tasks/jobs/") && req.path.ends_with("/reconcile") {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else if token != "" && !verify_host_bearer(token, req.auth) {
+                            resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
+                        } else {
+                            let jid = req.path[16..req.path.len() - 10].clone()
+                            let rb = std.json.decode<TwReconcileBody>(if req.body.trim() != "" { req.body } else { "{}" }) ?? TwReconcileBody {}
+                            let (rc, rbody) = tw_reconcile_job(data_dir, jid, rb.project_id, rb.observed_applied, rb.is_final_step)
+                            resp_out = http_json_response(rc, if rc == 200 { "OK" } else if rc == 409 { "Conflict" } else if rc == 404 { "Not Found" } else { "Error" }, rbody)
+                        }
+                    } else if req.method == "POST" && req.path == "/api/tasks/worker/pause" {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else if token != "" && !verify_host_bearer(token, req.auth) {
+                            resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
+                        } else {
+                            let pb = std.json.decode<TwPauseBody>(if req.body.trim() != "" { req.body } else { "{}" }) ?? TwPauseBody {}
+                            let (pok, pbody) = tw_set_paused_ex(data_dir, true, pb.reason, "http")
+                            resp_out = http_json_response(if pok { 200 } else { 500 }, if pok { "OK" } else { "Error" }, pbody)
+                        }
+                    } else if req.method == "POST" && req.path == "/api/tasks/worker/resume" {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else if token != "" && !verify_host_bearer(token, req.auth) {
+                            resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
+                        } else {
+                            let (rok, rbody) = tw_set_paused_ex(data_dir, false, "", "http")
+                            resp_out = http_json_response(if rok { 200 } else { 500 }, if rok { "OK" } else { "Error" }, rbody)
+                        }
+                    } else if req.method == "GET" && req.path.starts_with("/api/tasks/") && req.path.ends_with("/status") {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else {
+                            let tid = req.path[11..req.path.len() - 7].clone()
+                            let (sc, sbody) = tw_task_status_json(data_dir, tid, query_param(req.query, "project_id"))
+                            resp_out = http_json_response(sc, if sc == 200 { "OK" } else if sc == 404 { "Not Found" } else { "Error" }, sbody)
+                        }
+                    } else if req.method == "POST" && req.path.starts_with("/api/tasks/") && req.path.ends_with("/cancel") {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else if token != "" && !verify_host_bearer(token, req.auth) {
+                            resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
+                        } else {
+                            let tid = req.path[11..req.path.len() - 7].clone()
+                            let cb = std.json.decode<TwCancelBody>(if req.body.trim() != "" { req.body } else { "{}" }) ?? TwCancelBody {}
+                            let target = if cb.job_id.trim() != "" { cb.job_id.clone() } else { tid }
+                            let has_rev = (cb.expected_revision is .Some(_)) || (cb.revision is .Some(_))
+                            let exp_rev = match cb.expected_revision { .Some(v) => v, .None => match cb.revision { .Some(v2) => v2, .None => 0 } }
+                            let (cc, cbody) = tw_cancel_job(data_dir, target, cb.project_id, has_rev, exp_rev)
+                            resp_out = http_json_response(cc, if cc == 200 { "OK" } else if cc == 409 { "Conflict" } else if cc == 404 { "Not Found" } else { "Error" }, cbody)
+                        }
+                    } else if req.method == "POST" && req.path.starts_with("/api/tasks/") && req.path.ends_with("/reconcile") {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else if token != "" && !verify_host_bearer(token, req.auth) {
+                            resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
+                        } else {
+                            let tid = req.path[11..req.path.len() - 10].clone()
+                            let rb = std.json.decode<TwReconcileBody>(if req.body.trim() != "" { req.body } else { "{}" }) ?? TwReconcileBody {}
+                            let target = if rb.job_id.trim() != "" { rb.job_id.clone() } else { tid }
+                            let (rc, rbody) = tw_reconcile_job(data_dir, target, rb.project_id, rb.observed_applied, rb.is_final_step)
+                            resp_out = http_json_response(rc, if rc == 200 { "OK" } else if rc == 409 { "Conflict" } else if rc == 404 { "Not Found" } else { "Error" }, rbody)
+                        }
+                    } else if req.method == "POST" && req.path.starts_with("/api/tasks/") && req.path.ends_with("/pause") {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else if token != "" && !verify_host_bearer(token, req.auth) {
+                            resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
+                        } else {
+                            let pb = std.json.decode<TwPauseBody>(if req.body.trim() != "" { req.body } else { "{}" }) ?? TwPauseBody {}
+                            let (pok, pbody) = tw_set_paused_ex(data_dir, true, pb.reason, "http")
+                            resp_out = http_json_response(if pok { 200 } else { 500 }, if pok { "OK" } else { "Error" }, pbody)
+                        }
+                    } else if req.method == "POST" && req.path.starts_with("/api/tasks/") && req.path.ends_with("/resume") {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else if token != "" && !verify_host_bearer(token, req.auth) {
+                            resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
+                        } else {
+                            let (rok, rbody) = tw_set_paused_ex(data_dir, false, "", "http")
+                            resp_out = http_json_response(if rok { 200 } else { 500 }, if rok { "OK" } else { "Error" }, rbody)
+                        }
+                    } else if req.method == "POST" && req.path.starts_with("/api/tasks/") && req.path.ends_with("/recover") {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else if token != "" && !verify_host_bearer(token, req.auth) {
+                            resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
+                        } else {
+                            let (intr_n, ret_n) = tw_recover_expired_leases(data_dir)
+                            resp_out = http_json_response(200, "OK", "{\"ok\":true,\"interrupted\":$intr_n,\"retries_spawned\":$ret_n}")
+                        }
+                    } else if req.method == "DELETE" && req.path.starts_with("/api/tasks/") && req.path.len() > 11 && !req.path[11..req.path.len()].contains("/") {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else if token != "" && !verify_host_bearer(token, req.auth) {
+                            resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
+                        } else {
+                            let tid = req.path[11..req.path.len()].clone()
+                            let data_id = std.path.normalize(data_dir)
+                            let has_rev = false
+                            let exp_rev: u64 = 0
+                            let bad_guard = false
+                            let mismatch_data = false
+                            if req.body.trim() != "" {
+                                let guard_opt: Option<TaskPatchBody> = try { .Some(std.json.decode<TaskPatchBody>(req.body)?) } catch { std.json.Bad { .. } => .None }
+                                if guard_opt is .Some(guard) {
+                                    if guard.expected_data_id is .Some(d) && d != data_id { mismatch_data = true }
+                                    if guard.expected_revision is .Some(v) { has_rev = true; exp_rev = v }
+                                    else if guard.revision is .Some(v2) { has_rev = true; exp_rev = v2 }
+                                    else if guard.expected_data_id != .Some(data_id) { mismatch_data = true }
+                                } else {
+                                    bad_guard = true
+                                }
+                            }
+                            if bad_guard {
+                                resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
+                            } else if mismatch_data {
+                                resp_out = http_json_response(409, "Conflict", "{\"error\":\"task_revision_or_directory_changed\",\"error_code\":\"revision_conflict\"}")
+                            } else {
+                                let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+                                let (dok, dcode, dmsg) = store_task_delete_cas(data_dir, tid, has_rev, exp_rev, store_mode, now_iso)
+                                if dok {
+                                    resp_out = http_json_response(200, "OK", "{\"ok\":true,\"deleted\":${std.json.encode(tid)}}")
+                                } else if dcode == 409 {
+                                    resp_out = http_json_response(409, "Conflict", "{\"error\":${std.json.encode(dmsg)},\"error_code\":\"revision_conflict\"}")
+                                } else if dcode == 404 {
+                                    resp_out = http_json_response(404, "Not Found", "{\"error\":${std.json.encode(dmsg)}}")
+                                } else {
+                                    resp_out = http_json_response(dcode, "Error", "{\"error\":${std.json.encode(dmsg)}}")
+                                }
+                            }
+                        }
                     } else if req.method == "POST" && req.path.starts_with("/api/tasks/") && req.path.ends_with("/run") {
                         if !validate_request_boundary(req.host, req.origin) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
@@ -2005,15 +2198,39 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
                         } else {
                             let tid = req.path[11..req.path.len() - 4].clone()
-                            let (l_ok, fresh, l_err, l_msg) = store_load_state_ex(data_dir, store_mode)
-                            if l_ok {
-                                if fresh.tasks.find_index({ t => t.id == tid }) is .Some(tidx) {
-                                    let (code, result) = run_task(data_dir, fresh, fresh.tasks[tidx])
-                                    resp_out = http_json_response(code, if code == 200 { "OK" } else { "Error" }, result)
+                            let body_opt: Option<TwEnqueueBody> = if req.body.trim() != "" {
+                                try { .Some(std.json.decode<TwEnqueueBody>(req.body)?) } catch { std.json.Bad { .. } => .None }
+                            } else {
+                                .Some(TwEnqueueBody {})
+                            }
+                            if body_opt is .Some(eb) {
+                                let hdr_ik = req.idempotency_key.trim()
+                                let bdy_ik = eb.idempotency_key.trim()
+                                if hdr_ik != "" && bdy_ik != "" && hdr_ik != bdy_ik {
+                                    resp_out = http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"idempotency_key_mismatch\"}")
+                                } else if task_worker_mode == "sync_legacy" {
+                                    if tw_has_blocking_job_for_task(data_dir, tid) {
+                                        resp_out = http_json_response(409, "Conflict", "{\"ok\":false,\"error\":\"active_or_unreconciled_jobs\",\"error_code\":\"active_or_unreconciled_jobs\"}")
+                                    } else {
+                                        let (l_ok, fresh, l_err, l_msg) = store_load_state_ex(data_dir, store_mode)
+                                        if l_ok {
+                                            if fresh.tasks.find_index({ t => t.id == tid }) is .Some(tidx) {
+                                                let (code, result) = run_task(data_dir, fresh, fresh.tasks[tidx])
+                                                resp_out = http_json_response(code, if code == 200 { "OK" } else { "Error" }, result)
+                                            } else {
+                                                resp_out = http_json_response(404, "Not Found", "{\"error\":\"task_not_found\"}")
+                                            }
+                                        } else { resp_out = store_err_http_response(l_err, l_msg) }
+                                    }
                                 } else {
-                                    resp_out = http_json_response(404, "Not Found", "{\"error\":\"task_not_found\"}")
+                                    let eff_ik = if hdr_ik != "" { hdr_ik.clone() } else { bdy_ik.clone() }
+                                    let (code, result) = tw_enqueue_task_job(data_dir, tid, eb.project_id, eff_ik, eb.source, eb.priority, eb.timeout_ms, eb.max_attempts)
+                                    let reason = if code == 202 { "Accepted" } else if code == 200 { "OK" } else if code == 404 { "Not Found" } else if code == 409 { "Conflict" } else if code == 422 { "Unprocessable Entity" } else if code == 503 { "Service Unavailable" } else { "Error" }
+                                    resp_out = http_json_response(code, reason, result)
                                 }
-                            } else { resp_out = store_err_http_response(l_err, l_msg) }
+                            } else {
+                                resp_out = http_json_response(400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}")
+                            }
                         }
                     } else if req.method == "POST" && req.path == "/api/projects" {
                         if !validate_request_boundary(req.host, req.origin) {
@@ -2121,6 +2338,16 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                         }
                     } else {
                         let (l_ok, fresh, l_err, l_msg) = store_load_state_ex(data_dir, store_mode)
+                        let r_tries: u64 = 0
+                        while !l_ok && (l_err is .Busy) && r_tries < 10 {
+                            std.sys.Clock.sleep(std.time.millis(20))
+                            let (lo, fr, le, lm) = store_load_state_ex(data_dir, store_mode)
+                            l_ok = lo
+                            fresh = fr
+                            l_err = le
+                            l_msg = lm
+                            r_tries += 1
+                        }
                         if l_ok {
                             let res = kb_live_route(req, fresh, token, data_dir, version_mode, store_mode)
                             if res.dirty {
@@ -2153,7 +2380,10 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                 } else {
                                     .None
                                 }
-                                let (s_ok, s_err, s_msg, s_http) = if adopt_opt is .Some((apid, acase)) && design_has_adoption_refs(req.body) {
+                                let (s_ok, s_err, s_msg, s_http) = if req.method == "PUT" && req.path == "/api/settings" {
+                                    let (so, se, sm) = store_save_settings_ex(data_dir, next_st.settings, store_mode, now_iso)
+                                    (so, se, sm, 0u16)
+                                } else if adopt_opt is .Some((apid, acase)) && design_has_adoption_refs(req.body) {
                                     store_save_state_with_adopted_ex(data_dir, mut next_st, store_mode, now_iso, apid, acase, req.body)
                                 } else {
                                     let (o, e, m) = store_save_state_ex(data_dir, mut next_st, store_mode, now_iso)
@@ -2233,5 +2463,9 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
         }
         std.sys.Net.close_quiet(move client)
     }
-    0
+    match worker_child {
+        .Some(ch) => std.sys.IoChild.abort(move ch),
+        .None => {}
+    }
+    serve_rc
 }

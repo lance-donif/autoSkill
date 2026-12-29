@@ -1376,7 +1376,7 @@
         "tags": [
           "tasks"
         ],
-        "summary": "Trigger immediate execution of a task",
+        "summary": "Enqueue task execution asynchronously (default AUTOSKILL_TASK_WORKER_MODE=async -> 202) or execute synchronously under sync_legacy rollback mode",
         "parameters": [
           {
             "name": "tid",
@@ -1385,16 +1385,132 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
+          "202": {
+            "description": "Enqueued job with id (= run_id), job_id, status='queued', idempotent, status_url, cancel_url"
+          },
           "200": {
-            "description": "Task run result"
+            "description": "Legacy sync_legacy task run result"
+          },
+          "400": {
+            "description": "Invalid JSON, invalid idempotency key, or header/body mismatch"
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Project isolation conflict or active/unreconciled jobs under sync_legacy"
+          },
+          "422": {
+            "description": "No cases to execute (no_cases)"
+          },
+          "503": {
+            "description": "Enqueue paused (enqueue_paused)"
           }
         }
+      }
+    },
+    "/api/tasks/queue": {
+      "get": {
+        "tags": ["tasks"],
+        "summary": "Inspect async task queue status, mode, pause flag, and state counts",
+        "responses": { "200": { "description": "Queue status and job items" } }
+      }
+    },
+    "/api/tasks/jobs/{job_id}": {
+      "get": {
+        "tags": ["tasks"],
+        "summary": "Get async task job detail and audit events (claim_token redacted)",
+        "parameters": [{ "name": "job_id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Job detail" }, "404": { "$ref": "#/components/responses/NotFound" } }
+      }
+    },
+    "/api/tasks/jobs/{job_id}/cancel": {
+      "post": {
+        "tags": ["tasks"],
+        "summary": "Cancel a queued/claimed/running job with audit watermark",
+        "parameters": [{ "name": "job_id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Cancelled (or idempotent)" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/Conflict" } }
+      }
+    },
+    "/api/tasks/jobs/{job_id}/reconcile": {
+      "post": {
+        "tags": ["tasks"],
+        "summary": "Reconcile an interrupted write_in_flight job without mutating terminal status off interrupted",
+        "parameters": [{ "name": "job_id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Reconciled" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/Conflict" } }
+      }
+    },
+    "/api/tasks/{tid}/status": {
+      "get": {
+        "tags": ["tasks"],
+        "summary": "Get latest async job status and active/reconciliation counts for a task",
+        "parameters": [{ "name": "tid", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Task async status" }, "404": { "$ref": "#/components/responses/NotFound" } }
+      }
+    },
+    "/api/tasks/{tid}/cancel": {
+      "post": {
+        "tags": ["tasks"],
+        "summary": "Cancel the latest job for a task (or explicit job_id)",
+        "parameters": [{ "name": "tid", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Cancelled" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/Conflict" } }
+      }
+    },
+    "/api/tasks/{tid}/reconcile": {
+      "post": {
+        "tags": ["tasks"],
+        "summary": "Reconcile the latest interrupted job for a task (or explicit job_id)",
+        "parameters": [{ "name": "tid", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Reconciled" }, "404": { "$ref": "#/components/responses/NotFound" }, "409": { "$ref": "#/components/responses/Conflict" } }
+      }
+    },
+    "/api/tasks/{tid}/pause": {
+      "post": {
+        "tags": ["tasks"],
+        "summary": "Pause async worker enqueue (rollback safety gate)",
+        "parameters": [{ "name": "tid", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Paused" } }
+      }
+    },
+    "/api/tasks/{tid}/resume": {
+      "post": {
+        "tags": ["tasks"],
+        "summary": "Resume async worker enqueue",
+        "parameters": [{ "name": "tid", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Resumed" } }
+      }
+    },
+    "/api/tasks/{tid}/recover": {
+      "post": {
+        "tags": ["tasks"],
+        "summary": "Trigger expired-lease recovery sweep",
+        "parameters": [{ "name": "tid", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Recovery counts" } }
+      }
+    },
+    "/api/tasks/worker/pause": {
+      "post": {
+        "tags": ["tasks"],
+        "summary": "Pause async task enqueue globally (rollback step 1)",
+        "responses": { "200": { "description": "Paused" } }
+      }
+    },
+    "/api/tasks/worker/resume": {
+      "post": {
+        "tags": ["tasks"],
+        "summary": "Resume async task enqueue globally",
+        "responses": { "200": { "description": "Resumed" } }
       }
     },
     "/api/runs": {

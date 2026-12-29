@@ -15,17 +15,17 @@ priv fn store_v2_test_ddl_has(ddl: Vec<str>, needle: str) -> bool {
     false
 }
 
-test "store_v2: unified schema ddl covers 18 tables and 11 indexes" {
+test "store_v2: unified schema ddl covers 22 tables and 16 indexes" {
     assert STORE_V2_SCHEMA_VERSION == 3
     assert STORE_SCHEMA_VERSION == 3
     let tbls = store_v2_table_ddl()
     let idxs = store_v2_index_ddl()
     let ddl = store_v2_schema_ddl()
-    assert tbls.len() == 18
-    assert idxs.len() == 11
-    assert ddl.len() == 29
+    assert tbls.len() == 22
+    assert idxs.len() == 16
+    assert ddl.len() == 38
 
-    // Core + v2 tables
+    // Core + v2 + v3 + T07 worker tables
     for needle in [
         "CREATE TABLE IF NOT EXISTS autoskill_meta",
         "CREATE TABLE IF NOT EXISTS autoskill_revisions",
@@ -44,7 +44,11 @@ test "store_v2: unified schema ddl covers 18 tables and 11 indexes" {
         "CREATE TABLE IF NOT EXISTS autoskill_case_versions",
         "CREATE TABLE IF NOT EXISTS autoskill_assertions",
         "CREATE TABLE IF NOT EXISTS autoskill_knowledge_usage",
-        "CREATE TABLE IF NOT EXISTS autoskill_design_tasks"
+        "CREATE TABLE IF NOT EXISTS autoskill_design_tasks",
+        "CREATE TABLE IF NOT EXISTS autoskill_task_jobs",
+        "CREATE TABLE IF NOT EXISTS autoskill_task_idempotency",
+        "CREATE TABLE IF NOT EXISTS autoskill_task_job_events",
+        "CREATE TABLE IF NOT EXISTS task_worker_state"
     ] {
         assert store_v2_test_ddl_has(ddl, needle)
     }
@@ -60,8 +64,10 @@ test "store_v2: unified schema ddl covers 18 tables and 11 indexes" {
     assert store_v2_test_ddl_has(ddl, "lease_until_ms")
     assert store_v2_test_ddl_has(ddl, "version_scheme")
     assert store_v2_test_ddl_has(ddl, "parent_step_index")
+    assert !store_v2_test_ddl_has(ddl, "AUTOINCREMENT")
+    assert !store_v2_test_ddl_has(ddl, "RETURNING")
 
-    // All 11 indexes
+    // All 16 indexes
     for idx in [
         "idx_cases_project",
         "idx_runs_project_case_status",
@@ -73,7 +79,12 @@ test "store_v2: unified schema ddl covers 18 tables and 11 indexes" {
         "idx_ku_project_task_action",
         "idx_ku_knowledge_ver",
         "idx_ku_project_case_ver",
-        "idx_ku_run_id"
+        "idx_ku_run_id",
+        "idx_tasks_proj_ws_prio_lease",
+        "idx_tasks_ws_lease",
+        "idx_task_jobs_proj_status_prio_lease",
+        "idx_task_jobs_task_id",
+        "idx_task_job_events_job_seq"
     ] {
         assert store_v2_test_ddl_has(ddl, idx)
     }

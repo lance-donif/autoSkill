@@ -21,6 +21,14 @@ else
   exit 1
 fi
 node scripts/check-api-contracts.mjs
+if command -v quint >/dev/null 2>&1; then
+  echo "Checking formal/TaskWorker.qnt"
+  quint typecheck formal/TaskWorker.qnt
+  quint run --backend=typescript --seed=424242 --max-samples=300 --max-steps=35 --invariant=AllSafety formal/TaskWorker.qnt
+  quint test formal/TaskWorker.qnt
+else
+  echo "WARN: 'quint' not on PATH; skipping TaskWorker.qnt check" >&2
+fi
 node --test tests/*-model.test.mjs tests/*-formal.test.mjs
 blood test --engine vm -k 'model:'
 blood build autoskill_bin.main --dev -o "$work/autoskill-blood"
