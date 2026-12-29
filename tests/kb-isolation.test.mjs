@@ -149,19 +149,17 @@ test('kb-isolation: concurrent edit optimistic-lock 409 check and content_revisi
     expected_revision: status2.revision,
   }, 200);
 
-  // Probe `/api/knowledge/upsert` for per-doc `content_revision` enforcement and record live behavior.
-  const probeRes = await api('knowledge/upsert', {
+  // Enforce per-doc `content_revision` optimistic locking on `/api/knowledge/upsert`.
+  const conflictRes = await api('knowledge/upsert', {
     id: 'doc-rev-1',
     project_id: 'proj-a',
     category: 'rule',
     title: '版本并发测试',
     content: 'v2 updated content',
     expected_revision: '0000_stale_content_revision',
-  }, 200);
-  // Prebuilt binary does not yet wire kb_files.blood's 409 guard into /api/knowledge/upsert;
-  // it still returns 200. Assert response shape so any future wiring change is immediately visible.
-  assert.equal(probeRes.id, 'doc-rev-1');
-  t.diagnostic('live /api/knowledge/upsert returned 200 for stale expected_revision (per-doc content_revision 409 lives in cli/kb_files.blood and is not yet wired into cli/serve.blood)');
+  }, 409);
+  assert.equal(conflictRes.error, 'revision_conflict');
+  assert.ok(conflictRes.hint && conflictRes.hint.length > 0);
 });
 
 test('kb-isolation: eval-kb-metrics.mjs verifies 30-query Top-5 hit rate, zero leaks, and 4/3/2 samples', () => {

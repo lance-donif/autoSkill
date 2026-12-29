@@ -42,6 +42,7 @@ priv struct KbUpsertBody {
     category: str = "general"
     title: str = ""
     content: str
+    expected_revision: str = ""
 }
 
 @derive(std.Json)
@@ -968,6 +969,17 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
     }
     if m == "POST" && p == "/api/knowledge/upsert" {
         let parsed = std.json.decode<KbUpsertBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        let exp_rev = parsed.expected_revision.trim()
+        if exp_rev != "" {
+            if state.knowledge.find_index({ k => k.id == parsed.id.trim() }) is .Some(kidx) {
+                let actual_rev = kb_file_content_revision(state.knowledge[kidx].content)
+                if exp_rev != actual_rev {
+                    return rr(409, "Conflict", "{\"error\":\"revision_conflict\",\"hint\":\"Knowledge item changed since read; reload before saving.\",\"actual_revision\":${std.json.encode(actual_rev)}}", state, false)
+                }
+            } else {
+                return rr(409, "Conflict", "{\"error\":\"revision_conflict\",\"hint\":\"Knowledge item does not exist for expected_revision; reload before saving.\",\"actual_revision\":\"\"}", state, false)
+            }
+        }
         let next = state.clone()
         let saved = kb_upsert(mut next, KnowledgeItem {
             id: parsed.id, project_id: parsed.project_id, category: parsed.category,
@@ -1783,6 +1795,16 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                     resp_out = http_json_response(404, "Not Found", "{\"error\":\"task_not_found\"}")
                                 }
                             } else { resp_out = http_json_response(500, "Internal Server Error", "{\"error\":\"db_read_failed\"}") }
+                        }
+                    } else if req.method == "GET" && req.path == "/api/state-revision" {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else if token != "" && !verify_host_bearer(token, req.auth) {
+                            resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
+                        } else if load_state_revision(data_dir) is .Some(rev) {
+                            resp_out = http_json_response(200, "OK", "{\"revision\":$rev}")
+                        } else {
+                            resp_out = http_json_response(500, "Internal Server Error", "{\"error\":\"db_read_failed\"}")
                         }
                     } else {
                         if load_state(data_dir) is .Some(fresh) {
