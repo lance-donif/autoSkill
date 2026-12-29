@@ -125,22 +125,80 @@
       },
       "CoverageRow": {
         "type": "object",
-        "required": ["case_id", "title", "kind", "status"],
+        "required": ["case_id", "title", "kind", "status", "verdict", "evidence_status"],
         "properties": {
           "case_id": { "type": "string" },
           "title": { "type": "string" },
           "kind": { "type": "string" },
-          "status": { "type": "string" }
+          "status": { "type": "string" },
+          "verdict": { "type": "string", "enum": ["passed", "failed", "blocked", "unrun", "unverified"] },
+          "evidence_status": { "type": "string", "enum": ["verified", "stale_evidence", "missing_recording", "unattributed"] },
+          "matched_run_id": { "type": "string" },
+          "matched_recording_id": { "type": "string" },
+          "reason": { "type": "string" },
+          "historical_passed_count": { "type": "integer", "minimum": 0 },
+          "historical_failed_count": { "type": "integer", "minimum": 0 },
+          "historical_blocked_count": { "type": "integer", "minimum": 0 }
         }
       },
       "CoverageMatrixResponse": {
         "type": "object",
-        "required": ["ok", "project_id", "items", "total"],
+        "required": ["ok", "project_id", "verdict", "evidence_status", "blocked_count", "unverified_count", "items", "total"],
         "properties": {
           "ok": { "type": "boolean" },
           "project_id": { "type": "string" },
+          "verdict": { "type": "string", "enum": ["passed", "failed", "blocked", "unrun", "unverified"] },
+          "evidence_status": { "type": "string", "enum": ["verified", "stale_evidence", "missing_recording", "unattributed"] },
+          "blocked_count": { "type": "integer", "minimum": 0 },
+          "unverified_count": { "type": "integer", "minimum": 0 },
+          "passed_count": { "type": "integer", "minimum": 0 },
+          "failed_count": { "type": "integer", "minimum": 0 },
+          "unrun_count": { "type": "integer", "minimum": 0 },
+          "summary": { "type": "object" },
+          "blocked": { "type": "object", "properties": { "count": { "type": "integer" } } },
+          "unverified": { "type": "object", "properties": { "count": { "type": "integer" } } },
           "items": { "type": "array", "items": { "$ref": "#/components/schemas/CoverageRow" } },
           "total": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "ReportViewResponse": {
+        "type": "object",
+        "required": ["ok", "project_id", "project", "cases", "recordings", "runs", "verdict", "evidence_status", "blocked", "items", "total"],
+        "properties": {
+          "ok": { "type": "boolean" },
+          "project_id": { "type": "string" },
+          "project": { "type": "object" },
+          "cases": { "type": "array", "items": { "type": "object" } },
+          "recordings": { "type": "array", "items": { "type": "object" } },
+          "runs": { "type": "array", "items": { "type": "object" } },
+          "inventory": { "type": "array", "items": { "type": "object" } },
+          "knowledge": { "type": "array", "items": { "type": "object" } },
+          "verdict": {
+            "type": "object",
+            "properties": {
+              "passed": { "type": "integer" },
+              "failed": { "type": "integer" },
+              "blocked": { "type": "integer" },
+              "unrun": { "type": "integer" },
+              "unverified": { "type": "integer" },
+              "total_cases": { "type": "integer" }
+            }
+          },
+          "evidence_status": {
+            "type": "object",
+            "properties": {
+              "verified": { "type": "integer" },
+              "stale_evidence": { "type": "integer" },
+              "missing_recording": { "type": "integer" },
+              "unattributed": { "type": "integer" }
+            }
+          },
+          "blocked": { "type": "object", "properties": { "count": { "type": "integer" } } },
+          "blocked_count": { "type": "integer" },
+          "unverified_count": { "type": "integer" },
+          "summary": { "type": "object" },
+          "items": { "type": "array", "items": { "type": "object" } },
+          "total": { "type": "integer" }
         }
       },
       "ExecutionTreeResponse": {
@@ -404,7 +462,7 @@
     "/api/tasks/{tid}": {
       "patch": {
         "tags": ["tasks"],
-        "summary": "Update a task with optional expected_revision check",
+        "summary": "Update a task with expected_revision/revision optimistic lock check (aligned with formal/TaskLifecycle.lean)",
         "parameters": [
           { "name": "tid", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
@@ -421,7 +479,7 @@
       },
       "delete": {
         "tags": ["tasks"],
-        "summary": "Delete a task with optional expected_revision/expected_data_id guard",
+        "summary": "Delete a task with expected_revision/revision and expected_data_id guard (409 revision_conflict on mismatch)",
         "parameters": [
           { "name": "tid", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
@@ -535,6 +593,26 @@
               }
             }
           }
+        }
+      }
+    },
+    "/api/projects/{pid}/report/view": {
+      "get": {
+        "tags": ["reports"],
+        "summary": "Get unified Blood-computed JSON report view with verdict, evidence_status, and independent blocked counts (for export-report.mjs --view-json)",
+        "parameters": [
+          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Unified report view",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ReportViewResponse" }
+              }
+            }
+          },
+          "404": { "$ref": "#/components/responses/NotFound" }
         }
       }
     },

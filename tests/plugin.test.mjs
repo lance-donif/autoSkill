@@ -3,7 +3,19 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
-import { apply, buildRuntimeEnv, Config, probeServer, stopChild } from '../plugin/index.js';
+import {
+  apply,
+  buildArtifactRetentionPolicy,
+  buildRuntimeEnv,
+  Config,
+  isLoopbackAddress,
+  probeServer,
+  redactSensitiveText,
+  resolveScopedPath,
+  stopChild,
+  validateHostRequest,
+  verifyHostToken,
+} from '../plugin/index.js';
 
 test('host values support DSH refs, reject invalid ports and non-loopback endpoints', () => {
   assert.equal(Config({port:{get:()=>9012}}).port,9012);
@@ -279,4 +291,55 @@ test('client has no hard sidebarRight dependency or closest(button) DOM hijackin
     features: 'noopener,noreferrer',
   }]);
 });
+
+test('host security helpers enforce loopback, token, scoped paths, and redaction', () => {
+  assert.equal(isLoopbackAddress('127.0.0.1'), true);
+  assert.equal(isLoopbackAddress('localhost'), true);
+  assert.equal(isLoopbackAddress('::1'), true);
+  assert.equal(isLoopbackAddress('http://127.0.0.1:8787'), true);
+  assert.equal(isLoopbackAddress('https://127.0.0.1:8787'), false);
+  assert.equal(isLoopbackAddress('http://evil.example:8787'), false);
+
+  assert.equal(verifyHostToken('secret-123', 'secret-123'), true);
+  assert.equal(verifyHostToken('secret-124', 'secret-123'), false);
+  assert.equal(verifyHostToken('', 'secret-123'), false);
+  assert.equal(verifyHostToken('short', 'secret-123'), false);
+
+  const scoped = resolveScopedPath('/tmp/as-ws', 'artifacts/proj-1/logs/run.log');
+  assert.equal(scoped, '/tmp/as-ws/artifacts/proj-1/logs/run.log');
+  assert.throws(() => resolveScopedPath('/tmp/as-ws', '../../etc/passwd'));
+  assert.throws(() => resolveScopedPath('/tmp/as-ws', '/etc/passwd'));
+  assert.throws(() => resolveScopedPath('/tmp/as-ws', 'bad\0path'));
+
+  const redacted = redactSensitiveText(
+    'Authorization: Bearer abc.def AUTOSKILL_HOST_TOKEN=topsecret http://127.0.0.1/?api_key=k123 sk-1234567890abcdef',
+  );
+  assert.doesNotMatch(redacted, /abc\.def|topsecret|k123|sk-1234567890abcdef/);
+  assert.match(redacted, /\[REDACTED\]/);
+
+  const policy = buildArtifactRetentionPolicy('proj/alpha:1', '/tmp/as-ws', 30);
+  assert.equal(policy.project_id, 'proj_alpha_1');
+  assert.equal(policy.retention_days, 30);
+  assert.equal(policy.redact, true);
+  assert.equal(policy.screenshots_dir, '/tmp/as-ws/artifacts/proj_alpha_1/screenshots');
+  assert.equal(policy.logs_dir, '/tmp/as-ws/artifacts/proj_alpha_1/logs');
+  assert.equal(policy.traces_dir, '/tmp/as-ws/artifacts/proj_alpha_1/traces');
+
+  assert.deepEqual(
+    validateHostRequest({
+      host: '127.0.0.1',
+      origin: 'http://127.0.0.1:8787',
+      token: 'tok-abc',
+      expectedToken: 'tok-abc',
+      targetPath: 'artifacts/proj_alpha_1/logs/a.log',
+      workspace: '/tmp/as-ws',
+    }),
+    { ok: true, resolvedPath: '/tmp/as-ws/artifacts/proj_alpha_1/logs/a.log' },
+  );
+  assert.equal(validateHostRequest({ allowExternal: true, token: 'a', expectedToken: 'a' }).reason, 'external_operation_denied');
+  assert.equal(validateHostRequest({ origin: 'http://evil.example', token: 'a', expectedToken: 'a' }).reason, 'non_loopback_origin');
+  assert.equal(validateHostRequest({ token: 'wrong', expectedToken: 'right' }).reason, 'invalid_host_token');
+  assert.equal(validateHostRequest({ token: 'a', expectedToken: 'a', targetPath: '../escape', workspace: '/tmp/as-ws' }).reason, 'path_out_of_scope');
+});
+
 

@@ -59,6 +59,9 @@ function readSummaryBadges(matrix) {
   const rawPassRate = typeof prObj === 'object' && prObj !== null ? prObj.rate : (summary.pass_rate ?? prObj);
   return {
     passRate: normalizeRatio(rawPassRate),
+    designedCount: summary.designed_count ?? summary.cases_designed ?? summary.cases_total ?? 0,
+    executedCount: summary.executed_count ?? summary.cases_executed ?? 0,
+    passedCount: summary.passed_count ?? summary.cases_passed ?? 0,
     blocked: matrix?.blocked?.count ?? summary.blocked_count ?? 0,
     unverified: matrix?.unverified?.count ?? summary.unverified_count ?? 0,
     unknownScope: matrix?.unknown_scope?.count ?? summary.unknown_scope_count ?? 0,
@@ -149,26 +152,34 @@ function StatusTag({ value }) {
 }
 
 function CoverageMetricCard({ spec, metric }) {
+  const zeroDenom = metric.total === 0;
   const isUnknown = metric.unknown || metric.ratio === null;
   const hasCounts = metric.covered !== null && metric.total !== null;
-  const note = isUnknown
-    ? '分母未知或暂无样本（不计满分）'
-    : (hasCounts ? `${fmtNumber(metric.covered)} / ${fmtNumber(metric.total)}` : '实测覆盖');
+  const valueText = zeroDenom ? '不适用' : (isUnknown ? '未知' : fmtPercent(metric.ratio));
+  const note = zeroDenom
+    ? '分母为 0（不适用，不计 0%）'
+    : (isUnknown
+      ? '分母未知或暂无样本（不计满分）'
+      : (hasCounts ? `${fmtNumber(metric.covered)} / ${fmtNumber(metric.total)}` : '实测覆盖'));
   return h('div', { class: 'kpi' },
     h('span', { class: 'kpi-label' }, spec.label,
       h('span', { class: 'def', tabIndex: 0, role: 'note', 'aria-label': `统计口径：${spec.def}` },
         h(Glyph, { name: 'info' }), h('span', { class: 'def-text' }, spec.def))),
-    h('span', { class: 'kpi-value' }, isUnknown ? '未知' : fmtPercent(metric.ratio)),
+    h('span', { class: 'kpi-value' }, valueText),
     h('span', { class: 'kpi-note' }, note));
 }
 
 function OutcomeBadges({ badges }) {
-  const passText = badges.passRate === null ? '未知' : fmtPercent(badges.passRate);
-  const passCls = badges.passRate === null ? 'idle' : (badges.passRate >= 0.9 ? 'pass' : 'fail');
+  const noCases = badges.casesTotal === 0 && badges.passRate === null;
+  const passText = noCases ? '不适用' : (badges.passRate === null ? '未知' : fmtPercent(badges.passRate));
+  const passCls = (noCases || badges.passRate === null) ? 'idle' : (badges.passRate >= 0.9 ? 'pass' : 'fail');
   return h('div', { class: 'row wrap', style: 'gap:8px;margin-top:12px', 'aria-label': '结果与范围独立统计' },
+    h('span', { class: 'tag' }, `设计 ${fmtNumber(badges.designedCount)}`),
+    h('span', { class: 'tag' }, `执行 ${fmtNumber(badges.executedCount)}`),
+    h('span', { class: 'status pass' }, h(Glyph, { name: 'check' }), `通过 ${fmtNumber(badges.passedCount)}`),
     h('span', { class: `status ${passCls}` }, h(Glyph, { name: passCls === 'pass' ? 'check' : 'info' }), `通过率 ${passText}`),
-    h('span', { class: 'status blocked' }, h(Glyph, { name: 'blocked' }), `受阻 ${fmtNumber(badges.blocked)}`),
-    h('span', { class: 'status idle' }, h(Glyph, { name: 'info' }), `未验证 ${fmtNumber(badges.unverified)}`),
+    h('span', { class: 'status blocked' }, h(Glyph, { name: 'blocked' }), `阻塞 ${fmtNumber(badges.blocked)}`),
+    h('span', { class: 'status idle' }, h(Glyph, { name: 'info' }), `待核实 ${fmtNumber(badges.unverified)}`),
     h('span', { class: 'tag action' }, `未知范围 ${fmtNumber(badges.unknownScope)}`),
     h('span', { class: 'tag' }, `排除项 ${fmtNumber(badges.excluded)}`),
     h('span', { class: 'tag accent' }, `证据完整 ${fmtNumber(badges.evidenceComplete)} / ${fmtNumber(badges.casesTotal)}`));

@@ -304,3 +304,246 @@ test "worker: cancel stops new actions and preserves write_in_flight and cleanup
     assert c_idem.reason == "already_cancelled"
     assert c_idem.task.revision == 5
 }
+
+test "worker: queue priority FIFO claiming and concurrent worker isolation" {
+    let q0 = worker_queue_new()
+    let q1 = worker_queue_enqueue(q0, WorkerTaskRecord { id: "t_low", priority: 1 }, 100)
+    let q2 = worker_queue_enqueue(q1, WorkerTaskRecord { id: "t_hi_1", priority: 10 }, 101)
+    let q3 = worker_queue_enqueue(q2, WorkerTaskRecord { id: "t_hi_2", priority: 10 }, 102)
+    // Duplicate task id must be rejected with mutated = false.
+    let q4 = worker_queue_enqueue(q3, WorkerTaskRecord { id: "t_hi_1", priority: 99 }, 103)
+    assert q4.tasks.len() == 3
+    assert worker_queue_committed_mutations(q4, "t_hi_1") == 1
+
+    // Worker 1 gets highest priority first (FIFO tie-break -> t_hi_1).
+    let c1 = worker_queue_claim_next(q4, "w1", "tok_1", 1000, 5000)
+    assert c1.ok
+    assert c1.task_id == "t_hi_1"
+    assert c1.reason == "claimed"
+
+    // Worker 2 is isolated from w1's active lease and gets t_hi_2.
+    let c2 = worker_queue_claim_next(c1.queue, "w2", "tok_2", 1100, 5000)
+    assert c2.ok
+    assert c2.task_id == "t_hi_2"
+
+    // Worker 3 gets remaining low-priority task.
+    let c3 = worker_queue_claim_next(c2.queue, "w3", "tok_3", 1200, 5000)
+    assert c3.ok
+    assert c3.task_id == "t_low"
+
+    // Worker 4 finds no claimable task while all leases are active.
+    let c4 = worker_queue_claim_next(c3.queue, "w4", "tok_4", 2000, 5000)
+    assert !c4.ok
+    assert c4.reason == "no_claimable_task"
+}
+
+test "worker: queue lease expiry reclamation skips write_in_flight blind retry" {
+    let q0 = worker_queue_new()
+    let read_t = WorkerTaskRecord {
+        id: "t_read_exp",
+        status: "running",
+        revision: 2,
+        claim_token: "tok_r",
+        worker_id: "w1",
+        lease_until_ms: 5000,
+        last_heartbeat_ms: 2000,
+        completed_steps: 2,
+        write_in_flight: false,
+        priority: 5
+    }
+    let write_t = WorkerTaskRecord {
+        id: "t_write_exp",
+        status: "running",
+        revision: 2,
+        claim_token: "tok_w",
+        worker_id: "w1",
+        lease_until_ms: 5000,
+        last_heartbeat_ms: 2000,
+        completed_steps: 3,
+        write_in_flight: true,
+        priority: 10
+    }
+    let q1 = worker_queue_enqueue(q0, write_t, 1000)
+    let q2 = worker_queue_enqueue(q1, read_t, 1000)
+
+    // Before lease expiry, neither can be reclaimed.
+    let c_early = worker_queue_claim_next(q2, "w2", "tok_new", 4999, 5000)
+    assert !c_early.ok
+
+    // At expiry, claim_next skips higher-priority write_in_flight and only reclaims read task.
+    let c_exp = worker_queue_claim_next(q2, "w2", "tok_new", 6000, 5000)
+    assert c_exp.ok
+    assert c_exp.task_id == "t_read_exp"
+    assert c_exp.reason == "reclaimed_expired_lease"
+
+    // Queue-level reclaim marks expired write_in_flight as interrupted needing reconciliation.
+    let q_rec = worker_queue_reclaim_expired(q2, 6000)
+    assert q_rec.tasks[0].status == "interrupted"
+    assert q_rec.tasks[0].write_in_flight
+    assert q_rec.tasks[0].cleanup_pending
+    assert q_rec.tasks[0].completed_steps == 3
+    assert q_rec.tasks[1].status == "interrupted"
+    assert !q_rec.tasks[1].write_in_flight
+    assert q_rec.tasks[1].completed_steps == 2
+}
+
+test "worker: crash recovery blocks unknown write_in_flight and preserves evidence" {
+    let crashed = WorkerTaskRecord {
+        id: "t_crash_w",
+        status: "running",
+        revision: 3,
+        claim_token: "tok_c",
+        worker_id: "w1",
+        lease_until_ms: 5000,
+        last_heartbeat_ms: 2000,
+        completed_steps: 4,
+        write_in_flight: true,
+        cleanup_pending: false,
+        evidence_paths: ["evidence/step1.png", "evidence/step4.json"],
+        issued_actions: 5
+    }
+    let rec = worker_recover_after_crash(crashed, 7000, false, false)
+    assert !rec.ok
+    assert rec.reconcile_required
+    assert !rec.allow_retry
+    assert !rec.duplicate_write_avoided
+    assert rec.reason == "reconcile_required"
+    assert rec.task.status == "interrupted"
+    assert rec.task.revision == 4
+    assert rec.task.claim_token == ""
+    assert rec.task.write_in_flight
+    assert rec.task.cleanup_pending
+    assert rec.task.completed_steps == 4
+    assert rec.task.evidence_paths.len() == 2
+    assert rec.task.evidence_paths[0] == "evidence/step1.png"
+    assert rec.task.evidence_paths[1] == "evidence/step4.json"
+    assert rec.event.mutated
+
+    // Calling recovery again while still unknown does not spuriously bump revision or mutate.
+    let rec2 = worker_recover_after_crash(rec.task, 8000, false, false)
+    assert !rec2.ok
+    assert rec2.reconcile_required
+    assert !rec2.allow_retry
+    assert rec2.task.revision == 4
+    assert !rec2.event.mutated
+}
+
+test "worker: crash recovery reconciles applied write without duplicate write and requeues unapplied" {
+    let crashed = WorkerTaskRecord {
+        id: "t_crash_ok",
+        status: "interrupted",
+        revision: 4,
+        claim_token: "",
+        worker_id: "w1",
+        lease_until_ms: 0,
+        last_heartbeat_ms: 2000,
+        completed_steps: 4,
+        write_in_flight: true,
+        cleanup_pending: true,
+        evidence_paths: ["evidence/tx_receipt.json"],
+        issued_actions: 5
+    }
+
+    // Verified already applied -> advance completed_steps to 5, mark passed, avoid duplicate write.
+    let applied = worker_recover_after_crash(crashed, 9000, true, true)
+    assert applied.ok
+    assert !applied.reconcile_required
+    assert !applied.allow_retry
+    assert applied.duplicate_write_avoided
+    assert applied.reason == "reconciled_applied"
+    assert applied.task.status == "passed"
+    assert applied.task.revision == 5
+    assert applied.task.completed_steps == 5
+    assert !applied.task.write_in_flight
+    assert !applied.task.cleanup_pending
+    assert applied.task.evidence_paths.len() == 1
+    assert applied.task.evidence_paths[0] == "evidence/tx_receipt.json"
+    assert applied.event.mutated
+
+    // Verified NOT applied -> safe to requeue for retry while preserving steps and evidence.
+    let not_applied = worker_recover_after_crash(crashed, 9000, true, false)
+    assert not_applied.ok
+    assert !not_applied.reconcile_required
+    assert not_applied.allow_retry
+    assert !not_applied.duplicate_write_avoided
+    assert not_applied.reason == "reconciled_not_applied_requeued"
+    assert not_applied.task.status == "queued"
+    assert not_applied.task.revision == 5
+    assert not_applied.task.completed_steps == 4
+    assert !not_applied.task.write_in_flight
+    assert not_applied.task.evidence_paths.len() == 1
+}
+
+test "worker: late results and duplicate commits record zero miswrites in WorkerEvent log" {
+    let q0 = worker_queue_enqueue(worker_queue_new(), WorkerTaskRecord { id: "t_ev" }, 100)
+    let c1 = worker_queue_claim_next(q0, "w1", "tok_1", 200, 5000)
+    assert c1.ok
+    let r1 = worker_queue_commit(c1.queue, "t_ev", "tok_1", 1, "running", 1, 300)
+    assert r1.ok
+    assert r1.mutated
+    let p1 = worker_queue_commit(r1.queue, "t_ev", "tok_1", 2, "passed", 3, 400)
+    assert p1.ok
+    assert p1.mutated
+
+    // Enqueue (1) + claim (1) + running (1) + passed (1) = 4 real mutations.
+    assert worker_queue_committed_mutations(p1.queue, "t_ev") == 4
+
+    // Duplicate terminal commit with same token -> idempotent, ZERO new mutation.
+    let p_dup = worker_queue_commit(p1.queue, "t_ev", "tok_1", 2, "failed", 99, 500)
+    assert p_dup.ok
+    assert p_dup.idempotent
+    assert !p_dup.mutated
+    assert worker_queue_committed_mutations(p_dup.queue, "t_ev") == 4
+
+    // Late commit with wrong token -> rejected, ZERO new mutation.
+    let late = worker_queue_commit(p_dup.queue, "t_ev", "tok_stale", 1, "failed", 99, 600)
+    assert !late.ok
+    assert !late.mutated
+    assert late.reason == "invalid_token"
+    assert worker_queue_committed_mutations(late.queue, "t_ev") == 4
+}
+
+test "worker: cancel with audit records issued_actions and pending_cleanups separately" {
+    let t0 = WorkerTaskRecord {
+        id: "t_audit",
+        status: "running",
+        revision: 4,
+        claim_token: "tok_a",
+        worker_id: "w1",
+        lease_until_ms: 9000,
+        last_heartbeat_ms: 4000,
+        completed_steps: 2,
+        write_in_flight: true,
+        cleanup_pending: true,
+        issued_actions: 5
+    }
+
+    // Stale revision rejected: new actions not stopped, mutated = false.
+    let bad = worker_cancel_with_audit(t0, 3)
+    assert !bad.ok
+    assert !bad.new_actions_stopped
+    assert !bad.event.mutated
+    assert bad.reason == "stale_revision"
+
+    // Matching revision cancels and reports issued_actions and pending_cleanups separately.
+    let ok = worker_cancel_with_audit(t0, 4)
+    assert ok.ok
+    assert !ok.idempotent
+    assert ok.new_actions_stopped
+    assert ok.needs_reconciliation
+    assert ok.issued_actions == 5
+    assert ok.pending_cleanups == 2
+    assert ok.task.status == "cancelled"
+    assert ok.task.claim_token == ""
+    assert ok.task.lease_until_ms == 0
+    assert ok.task.write_in_flight
+    assert ok.task.cleanup_pending
+    assert ok.event.mutated
+
+    // Repeat cancel is idempotent and does not mutate.
+    let idem = worker_cancel_with_audit(ok.task, 5)
+    assert idem.ok
+    assert idem.idempotent
+    assert idem.new_actions_stopped
+    assert !idem.event.mutated
+}

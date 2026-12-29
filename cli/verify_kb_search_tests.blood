@@ -1,0 +1,238 @@
+namespace autoskill_bin
+
+// ============================================================================
+// verify_kb_search_tests.blood — Verification tests for kb_search.blood (B2–B4)
+// Covers:
+//   B2: legacy migration dry-run / idempotency / conflict preservation / failure archiving
+//   B3: dual-project isolation, page/status filters, zh/en search, missing-rg degrade,
+//       independent bsqlite FTS5 incremental update, clear-index lossless rebuild
+//   B4: 4-sample utilization (read=4, matched=3, used=2) & zero-denominator Option.None
+// ============================================================================
+
+test "kb_search: B2 migrate legacy dry_run, idempotency, conflict preservation" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("autoskill-kb-mig")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let data_dir = std.test.TempDir.path(dir)
+
+        let items: Vec<KnowledgeItem> = [
+            KnowledgeItem {
+                id: "kb_login",
+                project_id: "proj_m",
+                category: "rule",
+                title: "Login Rule",
+                content: "Always check session token after login.",
+            },
+            KnowledgeItem {
+                id: "kb_checkout",
+                project_id: "proj_m",
+                category: "flow",
+                title: "Checkout Flow",
+                content: "Submit order and assert 200.",
+            },
+        ]
+
+        // Dry run writes nothing.
+        let dry = kb_search_migrate_legacy(data_dir, items, true)
+        assert dry.dry_run && dry.total == 2 && dry.created == 2 && dry.conflicted == 0
+        let .Some(root) = kb_file_root(data_dir, "proj_m") else { assert false; return }
+        assert !(std.sys.Fs.exists(std.path.join(root, "rules/kb_login.md")) ?? true)
+
+        // First real run exports both files.
+        let run1 = kb_search_migrate_legacy(data_dir, items, false)
+        assert !run1.dry_run && run1.created == 2 && run1.unchanged == 0 && run1.conflicted == 0
+        assert std.sys.Fs.exists(std.path.join(root, "rules/kb_login.md")) ?? false
+        assert std.sys.Fs.exists(std.path.join(root, "flows/kb_checkout.md")) ?? false
+
+        // Second run is idempotent.
+        let run2 = kb_search_migrate_legacy(data_dir, items, false)
+        assert run2.created == 0 && run2.unchanged == 2 && run2.conflicted == 0
+
+        // Modified item with same ID creates conflict copy and preserves original.
+        let conflict_items: Vec<KnowledgeItem> = [
+            KnowledgeItem {
+                id: "kb_login",
+                project_id: "proj_m",
+                category: "rule",
+                title: "Login Rule",
+                content: "Conflicting updated rule body.",
+            },
+        ]
+        let run3 = kb_search_migrate_legacy(data_dir, conflict_items, false)
+        assert run3.conflicted == 1 && run3.conflicts.len() == 1
+        assert run3.conflicts[0].reason == "content_conflict"
+        assert run3.conflicts[0].existing_revision != run3.conflicts[0].incoming_revision
+        let orig_raw = std.sys.Fs.read_text(std.path.join(root, "rules/kb_login.md"))?
+        assert orig_raw.contains("Always check session token after login.")
+        let cpath = std.path.join(root, run3.conflicts[0].conflict_path)
+        let copy_raw = std.sys.Fs.read_text(cpath)?
+        assert copy_raw.contains("Conflicting updated rule body.")
+    }
+}
+
+test "kb_search: B2 archive_failure avoids overwrite across case_version and run_id" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("autoskill-kb-fail")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let data_dir = std.test.TempDir.path(dir)
+
+        let r1 = kb_search_archive_failure(data_dir, "proj_f", "case_login", "v1", "run_1", "Timeout on submit")
+        assert r1.ok && r1.status == 200
+        let r2 = kb_search_archive_failure(data_dir, "proj_f", "case_login", "v1", "run_2", "500 Internal Error")
+        assert r2.ok && r2.status == 200
+        let r3 = kb_search_archive_failure(data_dir, "proj_f", "case_login", "v2", "run_1", "Selector changed")
+        assert r3.ok && r3.status == 200
+
+        assert r1.path != r2.path
+        assert r1.path != r3.path
+        assert r2.path != r3.path
+
+        // Identical re-archive is idempotent.
+        let r1_dup = kb_search_archive_failure(data_dir, "proj_f", "case_login", "v1", "run_1", "Timeout on submit")
+        assert r1_dup.ok && r1_dup.revision == r1.revision
+
+        let .Some(root) = kb_file_root(data_dir, "proj_f") else { assert false; return }
+        assert (std.sys.Fs.read_text(std.path.join(root, r1.path))?).contains("Timeout on submit")
+        assert (std.sys.Fs.read_text(std.path.join(root, r2.path))?).contains("500 Internal Error")
+        assert (std.sys.Fs.read_text(std.path.join(root, r3.path))?).contains("Selector changed")
+    }
+}
+
+test "kb_search: B3 project isolation, zh/en scan, missing-rg degrade, and FTS5 clear+rebuild" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("autoskill-kb-search")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let data_dir = std.test.TempDir.path(dir)
+
+        assert kb_file_init_layout(data_dir, "proj_a").ok
+        assert kb_file_init_layout(data_dir, "proj_b").ok
+
+        let doc_a = kb_file_serialize_doc(KbFileDoc {
+            meta: KbFileMeta {
+                id: "doc_a_login",
+                doc_type: "rule",
+                status: "verified",
+                source: "spec:a",
+                updated_at: "2026-12-29T00:00:00Z",
+            },
+            body: "# 登录校验\nLogin page requires captcha token.\n",
+        })
+        let doc_b = kb_file_serialize_doc(KbFileDoc {
+            meta: KbFileMeta {
+                id: "doc_b_secret",
+                doc_type: "rule",
+                status: "pending_review",
+                source: "",
+                updated_at: "2026-12-29T00:00:00Z",
+            },
+            body: "# 项目B私有\nLogin secret phrase UNIQUE_PROJ_B.\n",
+        })
+        assert kb_file_save_checked(data_dir, "proj_a", "rules/login_a.md", doc_a, "new").ok
+        assert kb_file_save_checked(data_dir, "proj_b", "rules/secret_b.md", doc_b, "new").ok
+
+        // Dual-project isolation: proj_a cannot see proj_b content.
+        let iso = kb_search_scan(data_dir, KbSearchQuery { project_id: "proj_a", query: "UNIQUE_PROJ_B" })
+        assert iso.ok && iso.hits.len() == 0
+
+        // Status filter.
+        let filt_ok = kb_search_scan(data_dir, KbSearchQuery { project_id: "proj_a", query: "captcha", status: "verified" })
+        assert filt_ok.ok && filt_ok.hits.len() == 1
+        assert filt_ok.hits[0].rel_path == "rules/login_a.md"
+        assert filt_ok.hits[0].content_revision.len() == 64
+        let filt_miss = kb_search_scan(data_dir, KbSearchQuery { project_id: "proj_a", query: "captcha", status: "pending_review" })
+        assert filt_miss.ok && filt_miss.hits.len() == 0
+
+        // Chinese short word exact substring search (Route 2 scan).
+        let zh = kb_search_scan(data_dir, KbSearchQuery { project_id: "proj_a", query: "登录校验" })
+        assert zh.ok && zh.hits.len() == 1 && zh.hits[0].id == "doc_a_login"
+
+        // Missing rg binary degrades cleanly to scan.
+        let deg = kb_search_execute(
+            data_dir,
+            KbSearchQuery { project_id: "proj_a", query: "captcha" },
+            "/nonexistent/rg_missing_bin",
+            "rg",
+        )
+        assert deg.ok && deg.degraded && deg.route_used == "scan"
+        assert deg.hits.len() == 1 && deg.hits[0].id == "doc_a_login"
+
+        // FTS5 incremental upsert, query, clear (source untouched), and full rebuild.
+        let fts_ok = kb_search_fts_upsert(data_dir, "proj_a", "rules/login_a.md")
+        if fts_ok {
+            let fts_res = kb_search_execute(
+                data_dir,
+                KbSearchQuery { project_id: "proj_a", query: "captcha" },
+                "/nonexistent/rg_missing_bin",
+                "fts5",
+            )
+            assert fts_res.ok && fts_res.route_used == "fts5" && !fts_res.degraded
+            assert fts_res.hits.len() == 1 && fts_res.hits[0].id == "doc_a_login"
+
+            // Clearing index keeps source Markdown untouched.
+            assert kb_search_fts_clear(data_dir, "proj_a")
+            let .Some(root_a) = kb_file_root(data_dir, "proj_a") else { assert false; return }
+            assert (std.sys.Fs.read_text(std.path.join(root_a, "rules/login_a.md"))?).contains("captcha token")
+
+            // Full rebuild restores FTS5 results.
+            assert kb_search_fts_rebuild(data_dir, "proj_a")
+            let fts_after = kb_search_execute(
+                data_dir,
+                KbSearchQuery { project_id: "proj_a", query: "captcha" },
+                "/nonexistent/rg_missing_bin",
+                "fts5",
+            )
+            assert fts_after.ok && fts_after.route_used == "fts5" && fts_after.hits.len() == 1
+
+            // Chinese short word degrades gracefully from FTS5 to scan.
+            let fts_zh = kb_search_execute(
+                data_dir,
+                KbSearchQuery { project_id: "proj_a", query: "登录校验" },
+                "/nonexistent/rg_missing_bin",
+                "fts5",
+            )
+            assert fts_zh.ok && fts_zh.degraded && fts_zh.route_used == "scan" && fts_zh.hits.len() == 1
+        }
+    }
+}
+
+test "kb_search: B4 utilization 4-sample dedup (read=4, matched=3, used=2) and zero-denom N/A" {
+    let events: Vec<KbSearchUtilEvent> = [
+        // 4 unique reads in task_1 (plus 1 duplicate read that must be deduped)
+        KbSearchUtilEvent { task_id: "task_1", knowledge_id: "k1", knowledge_version: "v1", stage: "read" },
+        KbSearchUtilEvent { task_id: "task_1", knowledge_id: "k1", knowledge_version: "v1", stage: "read" },
+        KbSearchUtilEvent { task_id: "task_1", knowledge_id: "k2", knowledge_version: "v1", stage: "read" },
+        KbSearchUtilEvent { task_id: "task_1", knowledge_id: "k3", knowledge_version: "v1", stage: "read" },
+        KbSearchUtilEvent { task_id: "task_1", knowledge_id: "k4", knowledge_version: "v1", stage: "read" },
+        // 3 unique matched (plus 1 duplicate)
+        KbSearchUtilEvent { task_id: "task_1", knowledge_id: "k1", knowledge_version: "v1", stage: "matched" },
+        KbSearchUtilEvent { task_id: "task_1", knowledge_id: "k2", knowledge_version: "v1", stage: "matched" },
+        KbSearchUtilEvent { task_id: "task_1", knowledge_id: "k2", knowledge_version: "v1", stage: "matched" },
+        KbSearchUtilEvent { task_id: "task_1", knowledge_id: "k3", knowledge_version: "v1", stage: "matched" },
+        // 2 unique used (plus 1 duplicate)
+        KbSearchUtilEvent { task_id: "task_1", knowledge_id: "k1", knowledge_version: "v1", stage: "used" },
+        KbSearchUtilEvent { task_id: "task_1", knowledge_id: "k2", knowledge_version: "v1", stage: "used" },
+        KbSearchUtilEvent { task_id: "task_1", knowledge_id: "k2", knowledge_version: "v1", stage: "used" },
+        // 1 executed
+        KbSearchUtilEvent { task_id: "task_1", knowledge_id: "k1", knowledge_version: "v1", stage: "executed" },
+    ]
+    let m = kb_search_calc_utilization(events)
+    assert m.read_count == 4
+    assert m.matched_count == 3
+    assert m.used_count == 2
+    assert m.executed_count == 1
+    let .Some(ar) = m.adoption_rate else { assert false; return }
+    assert ar > 0.499 && ar < 0.501
+    let .Some(ma) = m.matched_adoption else { assert false; return }
+    assert ma > 0.666 && ma < 0.667
+    let .Some(ec) = m.execution_conversion else { assert false; return }
+    assert ec > 0.499 && ec < 0.501
+
+    // Zero denominators produce Option.None (N/A).
+    let empty_m = kb_search_calc_utilization([])
+    assert empty_m.read_count == 0
+    assert empty_m.matched_count == 0
+    assert empty_m.used_count == 0
+    assert empty_m.adoption_rate is .None
+    assert empty_m.matched_adoption is .None
+    assert empty_m.execution_conversion is .None
+}

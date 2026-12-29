@@ -135,80 +135,153 @@ priv fn save_ui_progress(data_dir: str, run_id: str, completed: u64) -> bool nee
 }
 
 priv fn run_ui_replay(data_dir: str, run_id: str, steps: Vec<RecordedStep>, headed: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let session = "replay-$run_id"
-    let cfg = pw_browser_config(session, headed)
-    defer pw_close(session, cfg)
+    let base_session = "replay-$run_id"
+    let state_dir = std.path.join(data_dir, "browser-states")
+    let ctx = ab_ctx_new(base_session, state_dir, 16)
+    defer { let _ = ab_run_cleanup(mut ctx) }
+    let saw_goto = false
     let i: u64 = 0
     while i < steps.len() {
         let st = steps[i]
-        let act = st.action
+        let act = std.text.ascii_lower_str(st.action.trim())
+        let step_val_raw = if act == "fill" || act == "select" { expand_env_placeholders(st.value) } else { st.value.clone() }
+        let step_val = ab_ctx_expand_vars(ctx, step_val_raw)
+        let step_target = ab_ctx_expand_vars(ctx, st.target)
+        let expanded_step = RecordedStep {
+            label: st.label.clone(),
+            action: st.action.clone(),
+            by: st.by.clone(),
+            target: step_target.clone(),
+            value: step_val.clone(),
+        }
+
+        // Complex business flow primitives
+        if act == "setup" {
+            if !ab_setup_var_from_step(mut ctx, st.target, step_val) {
+                return format_ui_failure(i, st, "setup_invalid_var", st.target)
+            }
+            i += 1
+            if i < steps.len() && !save_ui_progress(data_dir, run_id, i) { return "replay_progress_interrupted" }
+            continue
+        }
+        if act == "cleanup" {
+            ab_register_cleanup(mut ctx, expanded_step)
+            i += 1
+            if i < steps.len() && !save_ui_progress(data_dir, run_id, i) { return "replay_progress_interrupted" }
+            continue
+        }
+        if act == "switch_role" {
+            let (sw_ok, _next_s, sw_cmds) = ab_build_switch_role_commands(mut ctx, step_val)
+            if !sw_ok {
+                return format_ui_failure(i, st, "invalid_role_session", step_val)
+            }
+            if sw_cmds.len() > 0 {
+                let (r_ok, timed_out, r_out, r_err) = ab_exec_commands(ctx.session, sw_cmds, 15_000_000_000)
+                if !r_ok {
+                    let code = if timed_out { "replay_timeout" } else { "switch_role_failed" }
+                    let detail = if r_err.trim() != "" { r_err } else { r_out }
+                    return format_ui_failure(i, st, code, detail)
+                }
+            }
+            i += 1
+            if i < steps.len() && !save_ui_progress(data_dir, run_id, i) { return "replay_progress_interrupted" }
+            continue
+        }
+        if act == "extract_var" {
+            let cmd = ab_extract_var_cmd(ctx.session, st.by, step_target)
+            if cmd.len() == 0 {
+                return format_ui_failure(i, st, "unstable_or_invalid_locator", step_target)
+            }
+            let payload = ab_strip_session_prefix(cmd, ctx.session)
+            let (r_ok, timed_out, r_out, r_err) = ab_exec_with_cleanup(ctx.session, payload, 15_000_000_000)
+            if !r_ok {
+                let code = if timed_out { "replay_timeout" } else if r_err == "agent_browser_spawn_failed" { "agent_browser_spawn_failed" } else { "extract_var_failed" }
+                return format_ui_failure(i, st, code, if r_err.trim() != "" { r_err } else { r_out })
+            }
+            if !ab_apply_extracted_var(mut ctx, step_val, r_out) {
+                return format_ui_failure(i, st, "extract_var_invalid_name", step_val)
+            }
+            i += 1
+            if i < steps.len() && !save_ui_progress(data_dir, run_id, i) { return "replay_progress_interrupted" }
+            continue
+        }
+
+        // Standard UI replay actions routed through agent-browser native commands
         let ok = false
+        let timed_out = false
         let err = ""
         let out_msg = ""
-        let step_val = if act == "fill" || act == "select" { expand_env_placeholders(st.value) } else { st.value.clone() }
-        if act == "goto" {
-            let args: Vec<str> = if i == 0 { ["open"] } else { ["goto"] }
-            if i == 0 {
-                if headed { args.push("--headed") }
-                if cfg is .Some(p) { args.push("--config=$p") }
-            }
-            args.push(st.value.clone())
-            let (r_ok, r_out, r_err) = pw_exec(session, args, true, 30_000_000_000)
-            ok = r_ok; out_msg = r_out; err = r_err
-        } else if act == "screenshot" {
+        let timeout_ns: u64 = if act == "goto" || act == "reload" { 30_000_000_000 } else { 15_000_000_000 }
+
+        if act == "screenshot" {
             let path = screenshot_path(data_dir, run_id, i + 1, true) ?? return "screenshot_directory_failed"
             let taken = try { let _ = std.sys.Fs.lstat(path)?; true } catch { std.sys.IoError { .. } => false }
             if taken { return "screenshot_already_exists" }
-            let (r_ok, r_out, r_err) = pw_exec(session, ["screenshot", "css=${st.target}", "--filename=$path"], true, 15_000_000_000)
-            ok = r_ok && (read_screenshot(path) is .Some(_)); out_msg = r_out; err = r_err
-        } else if act == "reload" {
-            let (r_ok, r_out, r_err) = pw_exec(session, ["reload"], true, 30_000_000_000)
-            ok = r_ok; out_msg = r_out; err = r_err
-        } else if act == "dialog" {
-            let mode = std.text.ascii_lower_str(st.value.trim())
-            let args: Vec<str> = if mode == "dismiss" { ["dialog-dismiss"] } else { ["dialog-accept"] }
-            if mode != "dismiss" && st.target.trim() != "" { args.push(st.target.clone()) }
-            let (r_ok, r_out, r_err) = pw_exec(session, args, true, 15_000_000_000)
-            ok = r_ok; out_msg = r_out; err = r_err
-        } else if act == "press" {
-            let (r_ok, r_out, r_err) = pw_exec(session, ["press", st.value.clone()], true, 15_000_000_000)
-            ok = r_ok; out_msg = r_out; err = r_err
-        } else if act == "dismiss_modal" {
-            let js = dismiss_modal_js(st)
-            let (r_ok, r_out, r_err) = pw_exec(session, ["eval", "--format=json", js], true, 15_000_000_000)
-            ok = r_ok && (r_out == "\"dismissed\"" || r_out == "\"noop\""); out_msg = r_out; err = r_err
-        } else if act == "click" || act == "fill" || act == "select" {
-            if pw_target_arg(st.by, st.target) is .Some(tgt) {
-                let args: Vec<str> = [act.clone(), tgt]
-                if act != "click" { args.push(step_val.clone()) }
-                let (r_ok, r_out, r_err) = pw_exec(session, args, true, 15_000_000_000)
-                ok = r_ok; out_msg = r_out; err = r_err
-            } else {
-                let js = interaction_js(st, step_val)
-                let (r_ok, r_out, r_err) = pw_exec(session, ["eval", "--format=json", js], true, 15_000_000_000)
-                ok = r_ok && r_out == "\"ok\""; out_msg = r_out; err = r_err
+            let shot_step = RecordedStep {
+                label: st.label.clone(),
+                action: "screenshot",
+                by: st.by.clone(),
+                target: step_target.clone(),
+                value: path.clone(),
             }
+            let cmds = ab_step_to_commands(shot_step, ctx.session, false, false)
+            if cmds.len() == 0 {
+                return format_ui_failure(i, st, "unstable_or_invalid_locator", step_target)
+            }
+            let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
+            ok = r_ok && (read_screenshot(path) is .Some(_))
+            timed_out = r_to
+            out_msg = r_out
+            err = r_err
+        } else if act == "dismiss_modal" {
+            // Safe eval fallback preserved exclusively for dismiss_modal
+            let cmds = ab_step_to_commands(expanded_step, ctx.session, false, false)
+            let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
+            ok = r_ok && (r_out == "\"dismissed\"" || r_out == "\"noop\"" || r_out == "dismissed" || r_out == "noop")
+            timed_out = r_to
+            out_msg = r_out
+            err = r_err
         } else if act == "assert_visible" {
-            let js = visible_js(st)
-            let (r_ok, r_out, r_err) = pw_exec(session, ["eval", "--format=json", js], true, 15_000_000_000)
-            if !r_ok || r_out != "\"autoskill:verified\"" {
-                let code = if r_err == "playwright_cli_timeout" { "replay_timeout" } else if r_out.contains("frame_not_ready") { "iframe_context_timeout" } else if r_out.contains("element_not_found") { "locator_not_found" } else { "assert_visible_failed" }
-                let detail = if r_err.trim() != "" { r_err } else if r_out.contains("frame_not_ready") { r_out } else if r_out.contains("element_not_found") { "element not found" } else if r_out.contains("assert_visible_failed") { "element missing or hidden" } else { r_out }
+            let cmds = ab_step_to_commands(expanded_step, ctx.session, false, false)
+            if cmds.len() == 0 {
+                return format_ui_failure(i, st, "unstable_or_invalid_locator", step_target)
+            }
+            let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
+            if !r_ok {
+                let code = if r_to { "replay_timeout" } else if r_err == "agent_browser_spawn_failed" { "agent_browser_spawn_failed" } else if r_out.contains("frame") { "iframe_context_timeout" } else if r_out.contains("not found") { "locator_not_found" } else { "assert_visible_failed" }
+                let detail = if r_err.trim() != "" { r_err } else { r_out }
                 return format_ui_failure(i, st, code, detail)
             }
             ok = true
         } else if act == "assert_text" {
-            let js = text_js(st)
-            let (r_ok, r_out, r_err) = pw_exec(session, ["eval", "--format=json", js], true, 15_000_000_000)
-            if !r_ok || r_out != "\"autoskill:verified\"" {
-                let code = if r_err == "playwright_cli_timeout" { "replay_timeout" } else if r_out.contains("frame_not_ready") { "iframe_context_timeout" } else if r_out.contains("element_not_found") { "locator_not_found" } else { "assert_text_failed" }
-                let detail = if r_err.trim() != "" { r_err } else if r_out.contains("frame_not_ready") { r_out } else if r_out.contains("element_not_found") { "element not found" } else if r_out.contains("text_mismatch") { "expected text not found" } else { r_out }
+            let cmds = ab_step_to_commands(expanded_step, ctx.session, false, false)
+            if cmds.len() == 0 {
+                return format_ui_failure(i, st, "unstable_or_invalid_locator", step_target)
+            }
+            let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
+            if !r_ok {
+                let code = if r_to { "replay_timeout" } else if r_err == "agent_browser_spawn_failed" { "agent_browser_spawn_failed" } else if r_out.contains("frame") { "iframe_context_timeout" } else if r_out.contains("not found") { "locator_not_found" } else { "assert_text_failed" }
+                let detail = if r_err.trim() != "" { r_err } else { r_out }
                 return format_ui_failure(i, st, code, detail)
             }
             ok = true
+        } else {
+            let is_first_goto = act == "goto" && !saw_goto
+            if act == "goto" { saw_goto = true }
+            let cmds = ab_step_to_commands(expanded_step, ctx.session, is_first_goto, headed)
+            if cmds.len() == 0 {
+                return format_ui_failure(i, st, "unstable_or_invalid_locator", step_target)
+            }
+            let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
+            ok = r_ok
+            timed_out = r_to
+            out_msg = r_out
+            err = r_err
         }
+
         if !ok {
-            let code = if err == "playwright_cli_spawn_failed" || err == "playwright_cli_timeout" { err.clone() }
+            let code = if timed_out { "agent_browser_timeout" }
+                else if err == "agent_browser_spawn_failed" { err.clone() }
                 else if out_msg.contains("frame_not_ready") { "iframe_context_timeout" }
                 else if out_msg.contains("element_not_found") { "locator_not_found" }
                 else { "step_${act}_failed" }

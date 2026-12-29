@@ -255,3 +255,81 @@ test "store_v2: report view json passes through explicit test_type and handles m
     let missing_raw = store_v2_export_report_view_json(state, "p_nonexistent")
     assert missing_raw.contains("project_not_found")
 }
+
+test "store_v2: real sqlite migrate, idempotent rerun, roundtrip verify, and rollback check" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("autoskill-store-v2")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "autoskill.db")
+
+        let state = empty_state()
+        state.projects.push(ProjectItem {
+            id: "p_mig",
+            name: "Migrate Demo",
+            base_url: "http://localhost:8080"
+        })
+        state.cases.push(CaseItem {
+            id: "c_api_1",
+            project_id: "p_mig",
+            title: "Health endpoint",
+            kind: "api",
+            api: .Some(ApiSpec {
+                method: "GET",
+                url: "http://localhost:8080/health",
+                expect_status: 200,
+                expect_contains: ["ok"],
+                expect_json_key: "status",
+                expect_json_value: "up"
+            })
+        })
+        state.runs.push(RunItem {
+            id: "r_1",
+            project_id: "p_mig",
+            case_id: "c_api_1",
+            status: "passed",
+            reason: "ok",
+            kind: "api",
+            recording_id: "rec_1",
+            completed_steps: 2
+        })
+        state.tasks.push(TaskItem {
+            id: "t_1",
+            project_id: "p_mig",
+            title: "Daily check",
+            enabled: true,
+            revision: 3
+        })
+        state.knowledge.push(KnowledgeItem {
+            id: "kb_1",
+            project_id: "p_mig",
+            category: "failure",
+            title: "Timeout note",
+            content: "Retry after 1s"
+        })
+
+        // Save legacy autoskill_kv snapshot first (simulating existing v1 DB).
+        assert save_state(dir.path(), mut state)
+        assert store_v2_rollback_check(db_path)
+
+        // Rejected migration with empty checkpoint_id must fail without damaging autoskill_kv.
+        assert !store_v2_migrate_state(db_path, state, "   ")
+        assert store_v2_rollback_check(db_path)
+
+        // First migration into v2 sharded tables.
+        assert store_v2_migrate_state(db_path, state, "cp_mig_001")
+        assert store_v2_verify_roundtrip(db_path, state)
+
+        // Idempotent re-run must keep row counts and roundtrip intact.
+        assert store_v2_migrate_state(db_path, state, "cp_mig_001")
+        assert store_v2_verify_roundtrip(db_path, state)
+
+        // Mutated expected revision must fail roundtrip verification.
+        let wrong = state.clone()
+        wrong.revision += 99
+        assert !store_v2_verify_roundtrip(db_path, wrong)
+
+        // Legacy autoskill_kv snapshot must still be intact and readable after v2 migration.
+        assert store_v2_rollback_check(db_path)
+    }
+}
+

@@ -467,6 +467,9 @@ function ProjectHeader({ project, candidateCount = 0 }) {
 function ProjectCoverageStrip({ project, coverage }) {
   if (!coverage) return null;
   const summary = coverage.summary || {};
+  const designed = summary.designed_count ?? summary.cases_designed ?? summary.cases_total ?? 0;
+  const executed = summary.executed_count ?? summary.cases_executed ?? 0;
+  const passed = summary.passed_count ?? summary.cases_passed ?? 0;
   const blocked = coverage.blocked?.count ?? summary.blocked_count ?? 0;
   const unverified = coverage.unverified?.count ?? summary.unverified_count ?? 0;
   const excluded = coverage.excluded?.count ?? summary.excluded_count ?? 0;
@@ -475,12 +478,15 @@ function ProjectCoverageStrip({ project, coverage }) {
   return v('div', { class: 'card-body row wrap', style: 'gap:8px;padding-top:10px;padding-bottom:10px;border-bottom:1px solid var(--line);align-items:center' },
     EIGHT_METRICS.map((spec) => {
       const m = readMetricDetail(coverage, spec.aliases);
-      const val = m.unknown || m.rate === null ? '未知' : fmtPercent(m.rate);
+      const val = m.denominator === 0 ? '不适用' : (m.unknown || m.rate === null ? '未知' : fmtPercent(m.rate));
       return v('span', { key: spec.key, class: 'tag' }, `${spec.label} ${val}`);
     }),
+    v('span', { class: 'tag' }, `设计 ${fmtNumber(designed)}`),
+    v('span', { class: 'tag' }, `执行 ${fmtNumber(executed)}`),
+    v('span', { class: 'status pass' }, `通过 ${fmtNumber(passed)}`),
     v('span', { class: 'tag accent' }, `证据完整 ${fmtNumber(complete)}/${fmtNumber(total)}`),
-    blocked > 0 && v('span', { class: 'status blocked' }, `受阻 ${fmtNumber(blocked)}`),
-    unverified > 0 && v('span', { class: 'status idle' }, `未验证 ${fmtNumber(unverified)}`),
+    blocked > 0 && v('span', { class: 'status blocked' }, `阻塞 ${fmtNumber(blocked)}`),
+    unverified > 0 && v('span', { class: 'status idle' }, `待核实 ${fmtNumber(unverified)}`),
     excluded > 0 && v('span', { class: 'tag' }, `排除 ${fmtNumber(excluded)}`),
     v('a', { class: 'card-link', style: 'margin-left:auto', href: href('coverage', { project: project.id }) }, '覆盖矩阵', v(Glyph, { name: 'right' })));
 }

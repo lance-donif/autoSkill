@@ -502,3 +502,275 @@ priv fn ab_exec_with_cleanup(session: str, args: Vec<str>, timeout_ns: u64) -> (
     }
     (true, false, out.stdout.trim(), out.stderr)
 }
+
+priv fn ab_strip_session_prefix(args: Vec<str>, session: str) -> Vec<str> {
+    if session != "" && args.len() >= 2 && args[0] == "--session" && args[1] == session {
+        let out: Vec<str> = []
+        let i: u64 = 2
+        while i < args.len() {
+            out.push(args[i].clone())
+            i += 1
+        }
+        return out
+    }
+    args.clone()
+}
+
+priv fn ab_exec_commands(session: str, cmds: Vec<Vec<str>>, timeout_ns: u64) -> (bool, bool, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if cmds.len() == 0 {
+        return (false, false, "", "empty_command_list")
+    }
+    let last_out = ""
+    let last_err = ""
+    let i: u64 = 0
+    while i < cmds.len() {
+        let payload = ab_strip_session_prefix(cmds[i], session)
+        let (ok, timed_out, out_s, err_s) = ab_exec_with_cleanup(session, payload, timeout_ns)
+        last_out = out_s
+        last_err = err_s
+        if !ok {
+            return (false, timed_out, last_out, last_err)
+        }
+        i += 1
+    }
+    (true, false, last_out, last_err)
+}
+
+priv fn ab_build_batch_args(steps: Vec<RecordedStep>) -> Vec<str> {
+    let json = ab_build_batch_json(steps)
+    if json == "" { return [] }
+    ["batch", json]
+}
+
+// ============================================================================
+// Complex business flow primitives:
+// setup, extract_var, switch_role, bounded_branch, cleanup
+// ============================================================================
+
+priv struct ab_FlowVar {
+    name: str
+    value: str
+}
+
+priv struct ab_FlowContext {
+    session: str
+    base_session: str
+    state_dir: str = ""
+    vars: Vec<ab_FlowVar> = []
+    max_branch_steps: u64 = 16
+    branch_steps_used: u64 = 0
+    active_roles: Vec<str> = []
+    cleanup_steps: Vec<RecordedStep> = []
+    cleanup_executed: bool = false
+}
+
+priv fn ab_ctx_new(session: str, state_dir: str, max_branch_steps: u64) -> ab_FlowContext {
+    let s = session.trim().clone()
+    let cap = if max_branch_steps == 0 { 1u64 } else { max_branch_steps }
+    ab_FlowContext {
+        session: s.clone(),
+        base_session: s,
+        state_dir: state_dir.trim().clone(),
+        vars: [],
+        max_branch_steps: cap,
+        branch_steps_used: 0,
+        active_roles: [],
+        cleanup_steps: [],
+        cleanup_executed: false,
+    }
+}
+
+priv fn ab_ctx_set_var(mut ctx: ab_FlowContext, name: str, value: str) -> bool {
+    let k = name.trim()
+    if !is_valid_var_name(k) { return false }
+    let i: u64 = 0
+    while i < ctx.vars.len() {
+        if ctx.vars[i].name == k {
+            ctx.vars[i].value = value.clone()
+            return true
+        }
+        i += 1
+    }
+    ctx.vars.push(ab_FlowVar { name: k.clone(), value: value.clone() })
+    true
+}
+
+priv fn ab_ctx_get_var(ctx: ab_FlowContext, name: str) -> Option<str> {
+    let k = name.trim()
+    let i: u64 = 0
+    while i < ctx.vars.len() {
+        if ctx.vars[i].name == k {
+            return .Some(ctx.vars[i].value.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn ab_ctx_expand_vars(ctx: ab_FlowContext, raw: str) -> str {
+    let out = ""
+    let rest = raw.clone()
+    let open = r"${VAR:"
+    let guard: u64 = 0
+    while guard < 64 {
+        let start = rest.find(open) ?? { out.push(rest); return out }
+        out.push(rest[0..start])
+        let after = rest[start + open.len()..rest.len()]
+        let end = after.find("}") ?? { out.push(rest[start..rest.len()]); return out }
+        let name = after[0..end].trim()
+        if is_valid_var_name(name) {
+            if ab_ctx_get_var(ctx, name) is .Some(v) {
+                out.push(v)
+            }
+        }
+        rest = after[end + 1..after.len()].clone()
+        guard += 1
+    }
+    out.push(rest)
+    out
+}
+
+priv fn ab_setup_var_from_step(mut ctx: ab_FlowContext, key: str, value: str) -> bool {
+    ab_ctx_set_var(mut ctx, key, value)
+}
+
+priv fn ab_extract_var_cmd(session: str, by: str, target: str) -> Vec<str> {
+    if !ab_is_stable_locator(by, target) { return [] }
+    let (_, leaf) = ab_split_frame_chain(target)
+    let loc = ab_locator_to_args(by, leaf)
+    if loc.len() == 0 { return [] }
+    let out = ab_session_args(session)
+    out.push("get")
+    out.push("text")
+    for a in loc { out.push(a.clone()) }
+    out
+}
+
+priv fn ab_apply_extracted_var(mut ctx: ab_FlowContext, var_name: str, raw_output: str) -> bool {
+    ab_ctx_set_var(mut ctx, var_name, raw_output.trim().clone())
+}
+
+priv fn ab_role_session_name(base_session: str, role: str) -> str {
+    let r = role.trim()
+    if !is_valid_id(r) { return "" }
+    let b = base_session.trim()
+    if b == "" { return r.clone() }
+    let combined = "$b-$r"
+    if combined.len() <= 64 && is_valid_id(combined) { return combined }
+    let keep = if r.len() < 63 { 63 - r.len() } else { 0 }
+    if keep == 0 { return r.clone() }
+    let cut = b.floor_char_boundary(keep)
+    "${b[0..cut]}-$r"
+}
+
+priv fn ab_role_state_path(state_dir: str, role: str) -> str {
+    let d = state_dir.trim()
+    let r = role.trim()
+    if d == "" || !is_valid_id(r) { return "" }
+    std.path.join(d, "role-$r.json")
+}
+
+priv fn ab_build_switch_role_commands(mut ctx: ab_FlowContext, target_role: str) -> (bool, str, Vec<Vec<str>>) {
+    let r = target_role.trim()
+    if !is_valid_id(r) { return (false, "", []) }
+    let next_session = ab_role_session_name(ctx.base_session, r)
+    if next_session == "" { return (false, "", []) }
+    let cmds: Vec<Vec<str>> = []
+    if ctx.state_dir != "" && ctx.session != "" {
+        let save_p = ab_role_state_path(ctx.state_dir, ctx.session)
+        if save_p != "" {
+            let scmd = ab_state_save_args(ctx.session, save_p)
+            if scmd.len() > 0 { cmds.push(scmd) }
+        }
+    }
+    let seen = false
+    for existing in ctx.active_roles {
+        if existing == next_session { seen = true; break }
+    }
+    if !seen { ctx.active_roles.push(next_session.clone()) }
+    ctx.session = next_session.clone()
+    if ctx.state_dir != "" {
+        let load_p = ab_role_state_path(ctx.state_dir, r)
+        if load_p != "" {
+            let lcmd = ab_state_load_args(next_session, load_p)
+            if lcmd.len() > 0 { cmds.push(lcmd) }
+        }
+    }
+    (true, next_session, cmds)
+}
+
+priv fn ab_check_branch_budget(mut ctx: ab_FlowContext, steps_requested: u64) -> (bool, str) {
+    if steps_requested == 0 { return (true, "") }
+    if ctx.branch_steps_used > u64.MAX - steps_requested {
+        return (false, "bounded_branch_overflow")
+    }
+    if ctx.branch_steps_used + steps_requested > ctx.max_branch_steps {
+        return (false, "bounded_branch_limit_exceeded")
+    }
+    ctx.branch_steps_used += steps_requested
+    (true, "")
+}
+
+priv fn ab_bounded_branch_steps(
+    mut ctx: ab_FlowContext,
+    cond_matched: bool,
+    then_steps: Vec<RecordedStep>,
+    else_steps: Vec<RecordedStep>,
+) -> (bool, str, Vec<RecordedStep>) {
+    let picked = if cond_matched { then_steps } else { else_steps }
+    let (ok, err) = ab_check_branch_budget(mut ctx, picked.len())
+    if !ok {
+        return (false, err, [])
+    }
+    (true, "", picked.clone())
+}
+
+priv fn ab_register_cleanup(mut ctx: ab_FlowContext, step: RecordedStep) {
+    ctx.cleanup_steps.push(step.clone())
+}
+
+priv fn ab_cleanup_sessions(ctx: ab_FlowContext) -> Vec<str> {
+    let out: Vec<str> = []
+    if ctx.base_session != "" { out.push(ctx.base_session.clone()) }
+    for rs in ctx.active_roles {
+        if rs == "" { continue }
+        let seen = for s in out { if s == rs { break true } } else { false }
+        if !seen { out.push(rs.clone()) }
+    }
+    if ctx.session != "" {
+        let seen = for s in out { if s == ctx.session { break true } } else { false }
+        if !seen { out.push(ctx.session.clone()) }
+    }
+    out
+}
+
+priv fn ab_run_cleanup(mut ctx: ab_FlowContext) -> (bool, u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let all_ok = true
+    let ran: u64 = 0
+    let i: u64 = 0
+    while i < ctx.cleanup_steps.len() {
+        let st = ctx.cleanup_steps[i]
+        let expanded = RecordedStep {
+            label: st.label.clone(),
+            action: st.action.clone(),
+            by: st.by.clone(),
+            target: ab_ctx_expand_vars(ctx, st.target),
+            value: ab_ctx_expand_vars(ctx, st.value),
+        }
+        let cmds = ab_step_to_commands(expanded, ctx.session, false, false)
+        if cmds.len() == 0 {
+            all_ok = false
+        } else {
+            let (ok, _to, _out, _err) = ab_exec_commands(ctx.session, cmds, 15_000_000_000)
+            if !ok { all_ok = false }
+        }
+        ran += 1
+        i += 1
+    }
+    let sessions = ab_cleanup_sessions(ctx)
+    for s in sessions {
+        ab_force_close(s)
+    }
+    ctx.cleanup_executed = true
+    (all_ok, ran)
+}

@@ -397,6 +397,17 @@ function statusZh(st) {
   return '未执行';
 }
 
+function verdictZh(verdict) {
+  const v = String(verdict || '').trim().toLowerCase();
+  if (v === 'pass' || v === 'passed') return '通过';
+  if (v === 'fail' || v === 'failed') return '失败';
+  if (v === 'blocked') return '阻塞';
+  if (v === 'stale_evidence') return '证据过期';
+  if (v === 'unverified') return '未验证';
+  if (v === 'not_run' || v === 'unrun') return '未执行';
+  return '';
+}
+
 function parseArgs(argv) {
   const flags = { viewJsonPath: null, outDirArg: null, metaPath: null, stdoutXlsx: false };
   const positional = [];
@@ -431,9 +442,11 @@ let outDirArg = args.outDirArg;
 let metaPath = args.metaPath;
 let streamXlsx = args.stdoutXlsx;
 let state;
+let precomputedSummary = null;
 
 if (args.viewJsonPath) {
   const raw = JSON.parse(readFileSync(args.viewJsonPath, 'utf8'));
+  precomputedSummary = raw && typeof raw.summary === 'object' && raw.summary !== null ? raw.summary : null;
   if (raw.project && !Array.isArray(raw.projects)) {
     state = {
       projects: [raw.project],
@@ -525,25 +538,34 @@ let passCount = 0;
 let failCount = 0;
 let blockedCount = 0;
 let unrunCount = 0;
+let unverifiedCount = 0;
 let totalUiSteps = 0;
 
 cases.forEach((c, idx) => {
-  const rec = latestRec(c.id);
-  const candidate = latestRun(c.id);
-  const candidateRecId = typeof candidate?.recording_id === 'string' ? candidate.recording_id.trim() : '';
-  const hasValidRecId = candidateRecId.length > 0;
-  // Empty recording_id is never a valid match for a recorded case or a run without matching recording.
-  const run = candidate && hasValidRecId
-    ? (rec && candidateRecId === rec.id ? candidate : null)
-    : (!args.viewJsonPath && candidate && candidate.recording_id === undefined
-        ? candidate
-        : (!rec && c.kind === 'api' && candidate && candidate.recording_id === undefined ? candidate : null));
-  if (run && hasValidRecId && ['passed', 'failed'].includes(run.status)) reportedRuns.push(run.id);
   const cm = caseMetaMap.get(c.id) || {};
-  const st = run ? statusZh(run.status) : '未执行';
+  const hasPrecomputedVerdict = Boolean(args.viewJsonPath && typeof c.verdict === 'string' && c.verdict.trim());
+  const rec = hasPrecomputedVerdict ? null : latestRec(c.id);
+  const candidate = hasPrecomputedVerdict ? null : latestRun(c.id);
+  let run = null;
+  let st = '未执行';
+  if (hasPrecomputedVerdict) {
+    st = verdictZh(c.verdict) || c.verdict.trim();
+  } else {
+    const candidateRecId = typeof candidate?.recording_id === 'string' ? candidate.recording_id.trim() : '';
+    const hasValidRecId = candidateRecId.length > 0;
+    // Empty recording_id is never a valid match for a recorded case or a run without matching recording.
+    run = candidate && hasValidRecId
+      ? (rec && candidateRecId === rec.id ? candidate : null)
+      : (!args.viewJsonPath && candidate && candidate.recording_id === undefined
+          ? candidate
+          : (!rec && c.kind === 'api' && candidate && candidate.recording_id === undefined ? candidate : null));
+    if (run && hasValidRecId && ['passed', 'failed'].includes(run.status)) reportedRuns.push(run.id);
+    st = run ? statusZh(run.status) : '未执行';
+  }
   if (st === '通过') passCount++;
   else if (st === '失败') failCount++;
   else if (st === '阻塞') blockedCount++;
+  else if (st === '未验证' || st === '证据过期') unverifiedCount++;
   else unrunCount++;
 
   if (rec) totalUiSteps += rec.steps.length;
@@ -571,13 +593,13 @@ cases.forEach((c, idx) => {
     }
   }
 
-  const rawReason = String(run?.reason || '');
+  const rawReason = String(run?.reason ?? c.reason ?? '');
   const isLocatorIssue = /^(iframe_context_timeout|locator_not_found|replay_timeout|playwright_cli_)/.test(rawReason);
   let bugId = cm.bug_id || '';
   if (st === '失败' && !isLocatorIssue && !bugId) {
     bugId = `BUG-${String(bugs.length + 1).padStart(3, '0')}`;
   }
-  const actualText = cm.actual || (run ? humanizeReason(run.reason) : '尚未执行');
+  const actualText = cm.actual || (c.actual ? String(c.actual) : (run ? humanizeReason(run.reason) : (hasPrecomputedVerdict ? (rawReason ? humanizeReason(rawReason) : st) : '尚未执行')));
   if (st === '失败') {
     const entry = {
       id: isLocatorIssue ? `LOC-${String(locatorIssues.length + 1).padStart(3, '0')}` : bugId,
@@ -593,6 +615,11 @@ cases.forEach((c, idx) => {
     else bugs.push(entry);
   }
 
+  const evidenceNote = typeof c.evidence_status === 'string' && c.evidence_status.trim()
+    ? `证据状态：${c.evidence_status.trim()}`
+    : '';
+  const defaultNote = [rec ? `共 ${rec.steps.length} 步自动校验` : '', evidenceNote].filter(Boolean).join(' · ');
+
   xlsxRows.push([
     cm.display_id || `TC-${String(idx + 1).padStart(3, '0')}`,
     cm.module || (c.kind === 'api' ? '核心接口' : '页面流程'),
@@ -606,7 +633,7 @@ cases.forEach((c, idx) => {
     stripTechnicalLocators(expectedText),
     stripTechnicalLocators(actualText),
     st,
-    stripTechnicalLocators(cm.note || (rec ? `共 ${rec.steps.length} 步自动校验` : '')),
+    stripTechnicalLocators(cm.note || defaultNote),
     bugId || (isLocatorIssue ? '定位器问题(非产品缺陷)' : ''),
   ]);
 });
@@ -623,13 +650,24 @@ if (streamXlsx) {
 mkdirSync(outDir, { recursive: true });
 writeFileSync(xlsxPath, workbook);
 
+const finalCases = precomputedSummary?.cases ?? cases.length;
+const finalPassed = precomputedSummary?.passed ?? passCount;
+const finalFailed = precomputedSummary?.failed ?? failCount;
+const finalBlocked = precomputedSummary?.blocked ?? blockedCount;
+const finalUnverified = precomputedSummary?.unverified ?? unverifiedCount;
+const finalUnrun = precomputedSummary?.unrun ?? (args.viewJsonPath ? unrunCount : (unrunCount + blockedCount));
+const finalTotalUiSteps = precomputedSummary?.total_ui_steps ?? totalUiSteps;
+const finalBugs = precomputedSummary?.bugs ?? bugs.length;
+const finalLocatorIssues = precomputedSummary?.locator_issues ?? locatorIssues.length;
+const finalReportedRuns = Array.isArray(precomputedSummary?.reported_runs) ? precomputedSummary.reported_runs : reportedRuns;
+
 const summaryMd = `# ${project.name} 测试简报
 
 - **目标地址**：${project.base_url}
-- **用例总数**：${cases.length}（通过 **${passCount}** / 失败 **${failCount}** / 阻塞 **${blockedCount}** / 未执行 **${unrunCount}**）
-- **UI 自动化总步数**：${totalUiSteps} 步
-- **产品缺陷候选数**：${bugs.length}
-- **脚本/定位器问题（非产品缺陷）**：${locatorIssues.length}
+- **用例总数**：${finalCases}（通过 **${finalPassed}** / 失败 **${finalFailed}** / 阻塞 **${finalBlocked}** / 待核实 **${finalUnverified}** / 未执行 **${finalUnrun}**）
+- **UI 自动化总步数**：${finalTotalUiSteps} 步
+- **产品缺陷候选数**：${finalBugs}
+- **脚本/定位器问题（非产品缺陷）**：${finalLocatorIssues}
 - **知识库沉淀条数**：${kbItems.length}
 - **生成时间**：${new Date().toISOString()}
 
@@ -655,14 +693,15 @@ writeFileSync(bugPath, parts.join('\n'), 'utf8');
 console.log(JSON.stringify({
   ok: true,
   project_id: projectId,
-  cases: cases.length,
-  passed: passCount,
-  failed: failCount,
-  blocked: blockedCount,
-  unrun: args.viewJsonPath ? unrunCount : (unrunCount + blockedCount),
-  total_ui_steps: totalUiSteps,
-  reported_runs: reportedRuns,
-  bugs: bugs.length,
-  locator_issues: locatorIssues.length,
+  cases: finalCases,
+  passed: finalPassed,
+  failed: finalFailed,
+  blocked: finalBlocked,
+  unverified: finalUnverified,
+  unrun: finalUnrun,
+  total_ui_steps: finalTotalUiSteps,
+  reported_runs: finalReportedRuns,
+  bugs: finalBugs,
+  locator_issues: finalLocatorIssues,
   files: { xlsx: xlsxPath, summary: summaryPath, bugs: bugPath },
 }));

@@ -1,0 +1,406 @@
+namespace autoskill_bin
+
+// ============================================================================
+// coverage_chain.blood — 6-layer real coverage chain & breakdown stats (C3)
+//
+// Model:
+//   Requirement -> TestObligation -> CaseVersion -> Step -> Assertion -> Evidence
+//
+// Hard constraints:
+//   - Reuses verdict_evaluate_case from verdict.blood for current-version verdict.
+//   - draft cases are NEVER counted in executed_count (tracked via draft_count).
+//   - Zero-denominator rates return .None and label "N/A" (never fake 0% / 100%).
+//   - Classification uses explicit test_type / method ONLY; never parses title.
+//   - blocked and unverified are counted independently and never folded into unrun.
+// ============================================================================
+
+@derive(std.Json)
+priv struct cov_chain_Requirement {
+    requirement_id: str
+    project_id: str
+    title: str = ""
+    status: str = "active"
+}
+
+@derive(std.Json)
+priv struct cov_chain_TestObligation {
+    obligation_id: str
+    project_id: str
+    requirement_id: str
+    test_type: str = ""
+    method: str = ""
+}
+
+@derive(std.Json)
+priv struct cov_chain_CaseVersion {
+    case_id: str
+    project_id: str
+    obligation_id: str = ""
+    case_version: str = ""
+    recording_version: str = ""
+    api_version: str = ""
+    // Display only. NEVER used to infer test_type or method.
+    title: str = ""
+    test_type: str = ""
+    method: str = ""
+    // "draft" | "finalized" | "archived"
+    lifecycle: str = "finalized"
+}
+
+@derive(std.Json)
+priv struct cov_chain_Step {
+    step_id: str
+    project_id: str
+    case_id: str
+    case_version: str
+    index: u64 = 0
+    action: str = ""
+}
+
+@derive(std.Json)
+priv struct cov_chain_Assertion {
+    assertion_id: str
+    project_id: str
+    case_id: str
+    case_version: str
+    step_id: str
+    kind: str = "oracle"
+}
+
+@derive(std.Json)
+priv struct cov_chain_Evidence {
+    evidence_id: str
+    project_id: str
+    case_id: str
+    case_version: str
+    assertion_id: str
+    run_id: str = ""
+    recording_id: str = ""
+    recording_version: str = ""
+    api_version: str = ""
+    status: str = ""
+    reason: str = ""
+}
+
+@derive(std.Json)
+priv struct cov_chain_TypeBreakdown {
+    test_type: str
+    method: str
+    designed_count: u64 = 0
+    executed_count: u64 = 0
+    assertion_passed_count: u64 = 0
+    failed_count: u64 = 0
+    blocked_count: u64 = 0
+    unrun_count: u64 = 0
+    unverified_count: u64 = 0
+    draft_count: u64 = 0
+}
+
+@derive(std.Json)
+priv struct cov_chain_LinkRecord {
+    requirement_id: str = ""
+    obligation_id: str = ""
+    case_id: str
+    case_version: str = ""
+    lifecycle: str
+    test_type: str
+    method: str
+    step_count: u64 = 0
+    assertion_count: u64 = 0
+    evidence_count: u64 = 0
+    verdict: str
+    evidence_status: str
+    matched_run_id: str = ""
+    matched_recording_id: str = ""
+}
+
+@derive(std.Json)
+priv struct cov_chain_Summary {
+    project_id: str
+    requirement_count: u64 = 0
+    obligation_count: u64 = 0
+    case_version_count: u64 = 0
+    step_count: u64 = 0
+    assertion_count: u64 = 0
+    evidence_count: u64 = 0
+    draft_count: u64 = 0
+    designed_count: u64 = 0
+    executed_count: u64 = 0
+    assertion_passed_count: u64 = 0
+    failed_count: u64 = 0
+    blocked_count: u64 = 0
+    unrun_count: u64 = 0
+    unverified_count: u64 = 0
+    execution_rate_bps: Option<u64> = .None
+    assertion_pass_rate_bps: Option<u64> = .None
+    obligation_coverage_bps: Option<u64> = .None
+    execution_rate_label: str = "N/A"
+    assertion_pass_rate_label: str = "N/A"
+    obligation_coverage_label: str = "N/A"
+    by_type: Vec<cov_chain_TypeBreakdown> = []
+    links: Vec<cov_chain_LinkRecord> = []
+}
+
+priv fn cov_chain_normalize_explicit(raw: str) -> str {
+    let v = std.text.ascii_lower_str(raw.trim())
+    if v == "" { "unspecified" } else { v }
+}
+
+priv fn cov_chain_is_draft(lifecycle: str) -> bool {
+    std.text.ascii_lower_str(lifecycle.trim()) == "draft"
+}
+
+priv fn cov_chain_rate_bps(numerator: u64, denominator: u64) -> Option<u64> {
+    if denominator == 0 { return .None }
+    if numerator > denominator { return .Some(10000) }
+    .Some((numerator * 10000 + denominator / 2) / denominator)
+}
+
+priv fn cov_chain_format_rate_label(bps: Option<u64>) -> str {
+    let .Some(v) = bps else { return "N/A" }
+    let whole = v / 100
+    let frac = v % 100
+    let frac_str = if frac < 10 { "0$frac" } else { "$frac" }
+    "${whole}.${frac_str}%"
+}
+
+priv fn cov_chain_find_obligation(
+    obligations: Vec<cov_chain_TestObligation>,
+    project_id: str,
+    obligation_id: str
+) -> Option<cov_chain_TestObligation> {
+    let target = obligation_id.trim()
+    if target == "" { return .None }
+    for o in obligations {
+        if o.project_id == project_id && o.obligation_id.trim() == target {
+            return .Some(o.clone())
+        }
+    }
+    .None
+}
+
+priv fn cov_chain_count_steps(
+    steps: Vec<cov_chain_Step>,
+    project_id: str,
+    case_id: str,
+    case_version: str
+) -> u64 {
+    let n: u64 = 0
+    let cv = case_version.trim()
+    for s in steps {
+        if s.project_id == project_id && s.case_id == case_id && s.case_version.trim() == cv {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn cov_chain_count_assertions(
+    assertions: Vec<cov_chain_Assertion>,
+    project_id: str,
+    case_id: str,
+    case_version: str
+) -> u64 {
+    let n: u64 = 0
+    let cv = case_version.trim()
+    for a in assertions {
+        if a.project_id == project_id && a.case_id == case_id && a.case_version.trim() == cv {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn cov_chain_count_evidences(
+    evidences: Vec<cov_chain_Evidence>,
+    project_id: str,
+    case_id: str,
+    case_version: str
+) -> u64 {
+    let n: u64 = 0
+    let cv = case_version.trim()
+    for e in evidences {
+        if e.project_id == project_id && e.case_id == case_id && e.case_version.trim() == cv {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn cov_chain_find_bucket(
+    buckets: Vec<cov_chain_TypeBreakdown>,
+    test_type: str,
+    method: str
+) -> Option<u64> {
+    buckets.find_index { b => b.test_type == test_type && b.method == method }
+}
+
+priv fn cov_chain_resolve_verdict_kind(test_type: str, method: str) -> str {
+    if test_type == "api" || method == "api"
+        || method == "get" || method == "post" || method == "put" || method == "patch" || method == "delete" {
+        return "api"
+    }
+    "ui"
+}
+
+priv fn cov_chain_has_string(items: Vec<str>, target: str) -> bool {
+    for it in items {
+        if it == target { return true }
+    }
+    false
+}
+
+priv fn cov_chain_summarize(
+    project_id: str,
+    requirements: Vec<cov_chain_Requirement>,
+    obligations: Vec<cov_chain_TestObligation>,
+    cases: Vec<cov_chain_CaseVersion>,
+    steps: Vec<cov_chain_Step>,
+    assertions: Vec<cov_chain_Assertion>,
+    evidences: Vec<cov_chain_Evidence>,
+    runs: Vec<VerdictRunEvidence>,
+    recordings: Vec<VerdictRecordingMeta>
+) -> cov_chain_Summary {
+    let summary = cov_chain_Summary { project_id: project_id.clone() }
+    let covered_obligations: Vec<str> = []
+
+    for req in requirements {
+        if req.project_id == project_id { summary.requirement_count += 1 }
+    }
+    for ob in obligations {
+        if ob.project_id == project_id { summary.obligation_count += 1 }
+    }
+    for st in steps {
+        if st.project_id == project_id { summary.step_count += 1 }
+    }
+    for asrt in assertions {
+        if asrt.project_id == project_id { summary.assertion_count += 1 }
+    }
+    for ev in evidences {
+        if ev.project_id == project_id { summary.evidence_count += 1 }
+    }
+
+    for c in cases {
+        if c.project_id != project_id { continue }
+        summary.case_version_count += 1
+
+        let req_id = ""
+        let ob_id = c.obligation_id.trim().clone()
+        let ob_type = ""
+        let ob_method = ""
+        if cov_chain_find_obligation(obligations, project_id, ob_id) is .Some(ob) {
+            req_id = ob.requirement_id.clone()
+            ob_type = ob.test_type.clone()
+            ob_method = ob.method.clone()
+        }
+
+        // Explicit classification only: CaseVersion.test_type/method -> Obligation.test_type/method -> "unspecified".
+        // NEVER inspects c.title.
+        let eff_type = cov_chain_normalize_explicit(if c.test_type.trim() != "" { c.test_type } else { ob_type })
+        let eff_method = cov_chain_normalize_explicit(if c.method.trim() != "" { c.method } else { ob_method })
+
+        let step_n = cov_chain_count_steps(steps, project_id, c.case_id, c.case_version)
+        let asrt_n = cov_chain_count_assertions(assertions, project_id, c.case_id, c.case_version)
+        let ev_n = cov_chain_count_evidences(evidences, project_id, c.case_id, c.case_version)
+
+        let bucket_idx: u64 = 0
+        if cov_chain_find_bucket(summary.by_type, eff_type, eff_method) is .Some(idx) {
+            bucket_idx = idx
+        } else {
+            bucket_idx = summary.by_type.len()
+            summary.by_type.push(cov_chain_TypeBreakdown {
+                test_type: eff_type.clone(),
+                method: eff_method.clone()
+            })
+        }
+
+        // Draft cases are excluded from designed_count and executed_count.
+        if cov_chain_is_draft(c.lifecycle) {
+            summary.draft_count += 1
+            summary.by_type[bucket_idx].draft_count += 1
+            summary.links.push(cov_chain_LinkRecord {
+                requirement_id: req_id,
+                obligation_id: ob_id,
+                case_id: c.case_id.clone(),
+                case_version: c.case_version.trim().clone(),
+                lifecycle: "draft",
+                test_type: eff_type,
+                method: eff_method,
+                step_count: step_n,
+                assertion_count: asrt_n,
+                evidence_count: ev_n,
+                verdict: "draft",
+                evidence_status: "draft"
+            })
+            continue
+        }
+
+        let snap = VerdictCaseSnapshot {
+            case_id: c.case_id.clone(),
+            project_id: c.project_id.clone(),
+            kind: cov_chain_resolve_verdict_kind(eff_type, eff_method),
+            case_version: c.case_version.clone(),
+            recording_version: c.recording_version.clone(),
+            api_version: c.api_version.clone()
+        }
+        let vres = verdict_evaluate_case(snap, runs, recordings)
+
+        summary.designed_count += 1
+        summary.by_type[bucket_idx].designed_count += 1
+
+        if vres.current_version_verdict == "passed" {
+            summary.executed_count += 1
+            summary.assertion_passed_count += 1
+            summary.by_type[bucket_idx].executed_count += 1
+            summary.by_type[bucket_idx].assertion_passed_count += 1
+            if ob_id != "" && !cov_chain_has_string(covered_obligations, ob_id) {
+                covered_obligations.push(ob_id.clone())
+            }
+        } else if vres.current_version_verdict == "failed" {
+            summary.executed_count += 1
+            summary.failed_count += 1
+            summary.by_type[bucket_idx].executed_count += 1
+            summary.by_type[bucket_idx].failed_count += 1
+        } else if vres.current_version_verdict == "blocked" {
+            summary.blocked_count += 1
+            summary.by_type[bucket_idx].blocked_count += 1
+        } else if vres.current_version_verdict == "unverified" {
+            summary.unverified_count += 1
+            summary.by_type[bucket_idx].unverified_count += 1
+        } else {
+            summary.unrun_count += 1
+            summary.by_type[bucket_idx].unrun_count += 1
+        }
+
+        summary.links.push(cov_chain_LinkRecord {
+            requirement_id: req_id,
+            obligation_id: ob_id,
+            case_id: c.case_id.clone(),
+            case_version: vres.case_version.clone(),
+            lifecycle: c.lifecycle.trim().clone(),
+            test_type: eff_type,
+            method: eff_method,
+            step_count: step_n,
+            assertion_count: asrt_n,
+            evidence_count: ev_n,
+            verdict: vres.current_version_verdict.clone(),
+            evidence_status: vres.evidence_status.clone(),
+            matched_run_id: vres.matched_run_id.clone(),
+            matched_recording_id: vres.matched_recording_id.clone()
+        })
+    }
+
+    summary.execution_rate_bps = cov_chain_rate_bps(summary.executed_count, summary.designed_count)
+    summary.assertion_pass_rate_bps = cov_chain_rate_bps(summary.assertion_passed_count, summary.executed_count)
+    summary.obligation_coverage_bps = cov_chain_rate_bps(covered_obligations.len(), summary.obligation_count)
+
+    summary.execution_rate_label = cov_chain_format_rate_label(summary.execution_rate_bps)
+    summary.assertion_pass_rate_label = cov_chain_format_rate_label(summary.assertion_pass_rate_bps)
+    summary.obligation_coverage_label = cov_chain_format_rate_label(summary.obligation_coverage_bps)
+
+    summary
+}
+
+priv fn cov_chain_to_json(summary: cov_chain_Summary) -> str {
+    std.json.encode(summary)
+}

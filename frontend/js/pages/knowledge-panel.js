@@ -363,12 +363,14 @@ export class KnowledgePanel extends Component {
       toast('知识已保存');
     } catch (error) {
       if (!this.closed) {
+        const displayMsg = (error.conflict || error.status === 409 || error.notImplemented || error.status === 501)
+          ? (error.hint || error.message)
+          : error.message;
         if (error.conflict || error.status === 409) {
-          const msg = '文档已被修改（版本冲突），请刷新获取最新 content_revision 后重新保存。';
-          this.setState({ error: msg });
-          toast(msg, { bad: true, action: { label: '刷新', run: () => { this.setState({ editing: '', dirty: false, error: '' }); refresh(); } } });
+          this.setState({ error: displayMsg });
+          toast(displayMsg, { bad: true, action: { label: '刷新', run: () => { this.setState({ editing: '', dirty: false, error: '' }); refresh(); } } });
         } else {
-          this.setState({ error: error.message });
+          this.setState({ error: displayMsg });
         }
       }
     } finally {
@@ -397,13 +399,16 @@ export class KnowledgePanel extends Component {
       toast('已删除');
     } catch (error) {
       if (!this.closed) {
+        const displayMsg = (error.conflict || error.status === 409 || error.notImplemented || error.status === 501)
+          ? (error.hint || error.message)
+          : error.message;
         if (error.conflict || error.status === 409) {
-          toast('文档已被修改（版本冲突），请刷新获取最新 content_revision 后重试删除。', {
+          toast(displayMsg, {
             bad: true,
             action: { label: '刷新', run: () => refresh() },
           });
         } else {
-          toast(error.message, { bad: true });
+          toast(displayMsg, { bad: true });
         }
       }
     } finally {

@@ -31,6 +31,14 @@ test('invalid stored state cannot be overwritten by settings', async t=>{
   await api('projects',{id:'p1',name:'demo',base_url:'http://localhost'});
   const db=new DatabaseSync(join(dir,'autoskill.db'));
   try {
+    db.exec('PRAGMA busy_timeout = 5000');
+    const hasV2=()=>{
+      const row=db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='autoskill_schema_meta'").get();
+      return Boolean(row);
+    };
+    const readMeta=()=>hasV2()
+      ? db.prepare('SELECT schema_version, checkpoint_id FROM autoskill_schema_meta LIMIT 1').get()
+      : null;
     const read=()=>db.prepare("SELECT value FROM autoskill_kv WHERE key='state'").get().value;
     const data=JSON.parse(read());
     data.settings.browser={mode:'unexpected'};
@@ -38,6 +46,7 @@ test('invalid stored state cannot be overwritten by settings', async t=>{
     db.prepare("UPDATE autoskill_kv SET value=? WHERE key='state'").run(bad);
     await api('settings',{theme:'dark'},500,'PUT');
     assert.equal(read(),bad);
+    if (hasV2()) assert.equal(readMeta()?.schema_version, 2);
   } finally {db.close()}
 });
 

@@ -335,3 +335,242 @@ priv fn store_v2_export_report_view_json(state: PersistedState, project_id: str)
     let empty_runs: Vec<StoreV2RunVersionMeta> = []
     store_v2_export_report_view_json_with_meta(state, project_id, empty_cases, empty_runs)
 }
+
+priv fn store_v2_query_count(mut db: bsqlite.Database, sql: str) -> Option<u64> needs { std.sys.Fs } {
+    let rs = db.query(sql) ?? return .None
+    if rs.len() == 0 { return .None }
+    let .Some(cell) = rs.cell(0, 0) else { return .None }
+    let n = cell.as_i64() ?? return .None
+    if n < 0 { return .None }
+    .Some(n.to_u64())
+}
+
+// Migrate a PersistedState into the sharded v2 SQLite tables inside one atomic transaction.
+// Never modifies or drops legacy autoskill_kv.
+priv fn store_v2_migrate_state(db_path: str, state: PersistedState, checkpoint_id: str) -> bool needs { std.sys.Fs } {
+    let cp_id = checkpoint_id.trim()
+    if cp_id == "" { return false }
+    let db = bsqlite.Database.open_rw(db_path) ?? return false
+    defer db.close()
+    let _ = db.exec("BEGIN IMMEDIATE") ?? return false
+    // Closing an uncommitted connection rolls back the transaction on any failure.
+    let ddl = store_v2_schema_ddl()
+    for stmt in ddl {
+        let _ = db.exec(stmt) ?? return false
+    }
+
+    let meta_params = [
+        bsqlite.OwnedVal.Int(STORE_V2_SCHEMA_VERSION.to_i64()),
+        bsqlite.OwnedVal.text(cp_id),
+        bsqlite.OwnedVal.text("")
+    ]
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO autoskill_schema_meta (schema_version, checkpoint_id, updated_at) VALUES (?, ?, ?)",
+        meta_params
+    ) ?? return false
+
+    let rev_params = [
+        bsqlite.OwnedVal.Int(state.revision.to_i64()),
+        bsqlite.OwnedVal.text("")
+    ]
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO autoskill_revisions (revision, updated_at) VALUES (?, ?)",
+        rev_params
+    ) ?? return false
+
+    for r in state.runs {
+        let params = [
+            bsqlite.OwnedVal.text(r.id),
+            bsqlite.OwnedVal.text(r.project_id),
+            bsqlite.OwnedVal.text(r.case_id),
+            bsqlite.OwnedVal.text("v1"),
+            bsqlite.OwnedVal.text(r.recording_id),
+            bsqlite.OwnedVal.text(r.status),
+            bsqlite.OwnedVal.Int(r.completed_steps.to_i64()),
+            bsqlite.OwnedVal.text(""),
+            bsqlite.OwnedVal.text(std.json.encode(r))
+        ]
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO autoskill_runs (id, project_id, case_id, case_version, recording_id, status, completed_steps, created_at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params
+        ) ?? return false
+    }
+
+    for t in state.tasks {
+        let t_status = if t.enabled { "enabled" } else { "paused" }
+        let params = [
+            bsqlite.OwnedVal.text(t.id),
+            bsqlite.OwnedVal.text(t.project_id),
+            bsqlite.OwnedVal.text(t_status),
+            bsqlite.OwnedVal.Int(t.revision.to_i64()),
+            bsqlite.OwnedVal.text(""),
+            bsqlite.OwnedVal.text(""),
+            bsqlite.OwnedVal.text(std.json.encode(t))
+        ]
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO autoskill_tasks (id, project_id, status, revision, claim_token, lease_until, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            params
+        ) ?? return false
+    }
+
+    for c in state.cases {
+        let cv_params = [
+            bsqlite.OwnedVal.text(c.project_id),
+            bsqlite.OwnedVal.text(c.id),
+            bsqlite.OwnedVal.text("v1"),
+            bsqlite.OwnedVal.text(std.json.encode(c)),
+            bsqlite.OwnedVal.text("")
+        ]
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO autoskill_case_versions (project_id, case_id, version, definition_hash, finalized_at) VALUES (?, ?, ?, ?, ?)",
+            cv_params
+        ) ?? return false
+
+        if c.api is .Some(spec) {
+            let a_idx: i64 = 0
+            let status_params = [
+                bsqlite.OwnedVal.text(c.project_id),
+                bsqlite.OwnedVal.text(c.id),
+                bsqlite.OwnedVal.text("v1"),
+                bsqlite.OwnedVal.Int(a_idx),
+                bsqlite.OwnedVal.text("api_status"),
+                bsqlite.OwnedVal.text("${spec.expect_status}")
+            ]
+            let _ = db.exec_params(
+                "INSERT OR REPLACE INTO autoskill_assertions (project_id, case_id, case_version, assertion_index, kind, expected) VALUES (?, ?, ?, ?, ?, ?)",
+                status_params
+            ) ?? return false
+            a_idx += 1
+
+            for item in spec.expect_contains {
+                let c_params = [
+                    bsqlite.OwnedVal.text(c.project_id),
+                    bsqlite.OwnedVal.text(c.id),
+                    bsqlite.OwnedVal.text("v1"),
+                    bsqlite.OwnedVal.Int(a_idx),
+                    bsqlite.OwnedVal.text("body_contains"),
+                    bsqlite.OwnedVal.text(item)
+                ]
+                let _ = db.exec_params(
+                    "INSERT OR REPLACE INTO autoskill_assertions (project_id, case_id, case_version, assertion_index, kind, expected) VALUES (?, ?, ?, ?, ?, ?)",
+                    c_params
+                ) ?? return false
+                a_idx += 1
+            }
+
+            if spec.expect_json_key.trim() != "" {
+                let j_params = [
+                    bsqlite.OwnedVal.text(c.project_id),
+                    bsqlite.OwnedVal.text(c.id),
+                    bsqlite.OwnedVal.text("v1"),
+                    bsqlite.OwnedVal.Int(a_idx),
+                    bsqlite.OwnedVal.text("json_eq"),
+                    bsqlite.OwnedVal.text("${spec.expect_json_key}=${spec.expect_json_value}")
+                ]
+                let _ = db.exec_params(
+                    "INSERT OR REPLACE INTO autoskill_assertions (project_id, case_id, case_version, assertion_index, kind, expected) VALUES (?, ?, ?, ?, ?, ?)",
+                    j_params
+                ) ?? return false
+            }
+        }
+    }
+
+    // Clear and re-insert baseline knowledge usage entries so repeated migrations stay idempotent.
+    let _ = db.exec("DELETE FROM autoskill_knowledge_usage") ?? return false
+    for kb in state.knowledge {
+        let ku_params = [
+            bsqlite.OwnedVal.text(""),
+            bsqlite.OwnedVal.text(kb.project_id),
+            bsqlite.OwnedVal.text(kb.id),
+            bsqlite.OwnedVal.text("v1"),
+            bsqlite.OwnedVal.text(""),
+            bsqlite.OwnedVal.text(""),
+            bsqlite.OwnedVal.text(""),
+            bsqlite.OwnedVal.text("indexed")
+        ]
+        let _ = db.exec_params(
+            "INSERT INTO autoskill_knowledge_usage (task_id, project_id, knowledge_id, knowledge_version, case_id, case_version, run_id, action_kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ku_params
+        ) ?? return false
+    }
+
+    let _ = db.exec("COMMIT") ?? return false
+    true
+}
+
+// Verify migrated v2 tables match the source PersistedState in row counts, revision, and key fields.
+priv fn store_v2_verify_roundtrip(db_path: str, state: PersistedState) -> bool needs { std.sys.Fs } {
+    let db = bsqlite.Database.open(db_path) ?? return false
+    defer db.close()
+
+    // Schema version check.
+    let meta_rs = db.query("SELECT schema_version FROM autoskill_schema_meta WHERE schema_version = 2 LIMIT 1") ?? return false
+    if meta_rs.len() != 1 { return false }
+
+    // Revision check.
+    let rev_params = [bsqlite.OwnedVal.Int(state.revision.to_i64())]
+    let rev_rs = db.query_params("SELECT revision FROM autoskill_revisions WHERE revision = ? LIMIT 1", rev_params) ?? return false
+    if rev_rs.len() != 1 { return false }
+
+    // Row count checks.
+    let runs_n = store_v2_query_count(mut db, "SELECT COUNT(*) FROM autoskill_runs") ?? return false
+    if runs_n != state.runs.len() { return false }
+
+    let tasks_n = store_v2_query_count(mut db, "SELECT COUNT(*) FROM autoskill_tasks") ?? return false
+    if tasks_n != state.tasks.len() { return false }
+
+    let cv_n = store_v2_query_count(mut db, "SELECT COUNT(*) FROM autoskill_case_versions") ?? return false
+    if cv_n != state.cases.len() { return false }
+
+    let ku_n = store_v2_query_count(mut db, "SELECT COUNT(*) FROM autoskill_knowledge_usage") ?? return false
+    if ku_n != state.knowledge.len() { return false }
+
+    // Spot-check key fields of every run.
+    for r in state.runs {
+        let params = [bsqlite.OwnedVal.text(r.id)]
+        let rs = db.query_params(
+            "SELECT project_id, case_id, recording_id, status, completed_steps FROM autoskill_runs WHERE id = ? LIMIT 1",
+            params
+        ) ?? return false
+        if rs.len() != 1 { return false }
+        let .Some(c_pid) = rs.cell(0, 0) else { return false }
+        let .Some(c_cid) = rs.cell(0, 1) else { return false }
+        let .Some(c_rec) = rs.cell(0, 2) else { return false }
+        let .Some(c_st) = rs.cell(0, 3) else { return false }
+        let .Some(c_steps) = rs.cell(0, 4) else { return false }
+        if (c_pid.as_str() ?? "") != r.project_id { return false }
+        if (c_cid.as_str() ?? "") != r.case_id { return false }
+        if (c_rec.as_str() ?? "") != r.recording_id { return false }
+        if (c_st.as_str() ?? "") != r.status { return false }
+        if (c_steps.as_i64() ?? -1) != r.completed_steps.to_i64() { return false }
+    }
+
+    // Spot-check key fields of every task.
+    for t in state.tasks {
+        let params = [bsqlite.OwnedVal.text(t.id)]
+        let rs = db.query_params(
+            "SELECT project_id, revision FROM autoskill_tasks WHERE id = ? LIMIT 1",
+            params
+        ) ?? return false
+        if rs.len() != 1 { return false }
+        let .Some(c_pid) = rs.cell(0, 0) else { return false }
+        let .Some(c_rev) = rs.cell(0, 1) else { return false }
+        if (c_pid.as_str() ?? "") != t.project_id { return false }
+        if (c_rev.as_i64() ?? -1) != t.revision.to_i64() { return false }
+    }
+
+    true
+}
+
+// Verify legacy autoskill_kv snapshot remains intact and readable after migration or rollback.
+priv fn store_v2_rollback_check(db_path: str) -> bool needs { std.sys.Fs } {
+    let db = bsqlite.Database.open(db_path) ?? return false
+    defer db.close()
+    let rs = db.query("SELECT value FROM autoskill_kv WHERE key = 'state' LIMIT 1") ?? return false
+    if rs.len() != 1 { return false }
+    let .Some(cell) = rs.cell(0, 0) else { return false }
+    let raw = cell.as_str() ?? return false
+    let .Some(_) = decode_snapshot(raw) else { return false }
+    true
+}
+

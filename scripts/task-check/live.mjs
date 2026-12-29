@@ -59,7 +59,25 @@ export async function session(run) {
     await raw('projects', { id: 'p', name: '演示', base_url: '' });
     const dataId = (await raw('tasks')).data_id;
     db = new DatabaseSync(join(dir, 'autoskill.db'), { readOnly: true });
-    const read = db.prepare("SELECT value FROM autoskill_kv WHERE key='state'");
+    db.exec('PRAGMA busy_timeout = 5000');
+    const hasV2 = () => Boolean(
+      db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='autoskill_schema_meta'").get()
+    );
+    const readKv = db.prepare("SELECT value FROM autoskill_kv WHERE key='state'");
+    function assertDbMatchesSnapshot(snapshot) {
+      if (hasV2()) {
+        const revRow = db.prepare('SELECT revision FROM autoskill_revisions ORDER BY revision DESC LIMIT 1').get();
+        const taskRows = db.prepare('SELECT payload_json FROM autoskill_tasks ORDER BY id ASC').all();
+        if (revRow) assert.equal(revRow.revision, snapshot.revision);
+        if (taskRows.length || snapshot.tasks.length === 0) {
+          const v2Tasks = taskRows.map(r => JSON.parse(String(r.payload_json)));
+          const sortedSnap = [...snapshot.tasks].sort((a, b) => a.id.localeCompare(b.id));
+          assert.deepEqual(v2Tasks, sortedSnap);
+          return;
+        }
+      }
+      assert.deepEqual(JSON.parse(readKv.get().value), snapshot);
+    }
     let observedStatus;
     globalThis.fetch = async (url, options) => {
       const response = await fetchRaw(new URL(url, base), { ...options, signal: AbortSignal.timeout(5000) });
@@ -72,7 +90,7 @@ export async function session(run) {
       assert.equal(list.data_id, dataId);
       assert.equal(list.total, snapshot.tasks.length);
       assert.deepEqual(list.items, snapshot.tasks);
-      assert.deepEqual(JSON.parse(read.get().value), snapshot);
+      assertDbMatchesSnapshot(snapshot);
       return snapshot;
     }
     let before = await observe();

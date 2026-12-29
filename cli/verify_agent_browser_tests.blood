@@ -226,3 +226,77 @@ test "mod_agent_browser: property check on locator stability and arg generation"
         }
     }
 }
+
+test "mod_agent_browser: setup, extract_var and variable expansion" {
+    let ctx = ab_ctx_new("flow-1", "/tmp/ab-states", 4)
+    assert(ab_setup_var_from_step(mut ctx, "tenant", "acme"))
+    assert(!ab_setup_var_from_step(mut ctx, "bad-name", "x"))
+
+    let bad_extract = ab_extract_var_cmd("flow-1", "css", "@e2")
+    assert(bad_extract.len() == 0)
+
+    let ok_extract = ab_extract_var_cmd("flow-1", "testid", "order-id")
+    assert(ok_extract.len() == 5 && ok_extract[0] == "--session" && ok_extract[1] == "flow-1" && ok_extract[2] == "get" && ok_extract[3] == "text" && ok_extract[4] == "[data-testid=\"order-id\"]")
+
+    assert(ab_apply_extracted_var(mut ctx, "ORDER_ID", "  ORD-2026-001  \n"))
+    assert(!ab_apply_extracted_var(mut ctx, "123invalid", "val"))
+
+    let expanded = ab_ctx_expand_vars(ctx, r"tenant=${VAR:tenant}&order=${VAR:ORDER_ID}&missing=${VAR:NOPE}")
+    assert(expanded == "tenant=acme&order=ORD-2026-001&missing=")
+}
+
+test "mod_agent_browser: multi-role switch_role emits state save/load and tracks sessions" {
+    let ctx = ab_ctx_new("run-42", "/tmp/ab-states", 4)
+    assert(!ab_build_switch_role_commands(mut ctx, "bad;role").0)
+
+    let (ok1, s1, cmds1) = ab_build_switch_role_commands(mut ctx, "admin")
+    assert(ok1 && s1 == "run-42-admin" && ctx.session == "run-42-admin")
+    assert(cmds1.len() == 2)
+    assert(cmds1[0][0] == "--session" && cmds1[0][1] == "run-42" && cmds1[0][2] == "state" && cmds1[0][3] == "save")
+    assert(cmds1[1][0] == "--session" && cmds1[1][1] == "run-42-admin" && cmds1[1][2] == "state" && cmds1[1][3] == "load")
+
+    let (ok2, s2, cmds2) = ab_build_switch_role_commands(mut ctx, "approver")
+    assert(ok2 && s2 == "run-42-approver" && cmds2.len() == 2)
+
+    let sessions = ab_cleanup_sessions(ctx)
+    assert(sessions.len() == 3)
+    assert(sessions[0] == "run-42" && sessions[1] == "run-42-admin" && sessions[2] == "run-42-approver")
+}
+
+test "mod_agent_browser: bounded_branch enforces max_branch_steps cap" {
+    let ctx = ab_ctx_new("branch-1", "", 3)
+    let s1 = RecordedStep { action: "click", by: "css", target: "#a", value: "" }
+    let s2 = RecordedStep { action: "click", by: "css", target: "#b", value: "" }
+
+    let (ok1, err1, picked1) = ab_bounded_branch_steps(mut ctx, true, [s1.clone(), s2.clone()], [s1.clone()])
+    assert(ok1 && err1 == "" && picked1.len() == 2 && ctx.branch_steps_used == 2)
+
+    let (ok2, err2, picked2) = ab_bounded_branch_steps(mut ctx, false, [s1.clone()], [s1.clone(), s2.clone()])
+    assert(!ok2 && err2 == "bounded_branch_limit_exceeded" && picked2.len() == 0 && ctx.branch_steps_used == 2)
+
+    let (ok3, err3, picked3) = ab_bounded_branch_steps(mut ctx, true, [s1], [])
+    assert(ok3 && err3 == "" && picked3.len() == 1 && ctx.branch_steps_used == 3)
+}
+
+test "mod_agent_browser: cleanup registration, strip_session_prefix and batch args regression" {
+    let ctx = ab_ctx_new("clean-1", "", 4)
+    ab_register_cleanup(mut ctx, RecordedStep { action: "click", by: "testid", target: r"delete-${VAR:ORDER_ID}", value: "" })
+    assert(ctx.cleanup_steps.len() == 1 && !ctx.cleanup_executed)
+
+    let stripped = ab_strip_session_prefix(["--session", "clean-1", "click", "#ok"], "clean-1")
+    assert(stripped.len() == 2 && stripped[0] == "click" && stripped[1] == "#ok")
+
+    let untouched = ab_strip_session_prefix(["--session", "other", "click", "#ok"], "clean-1")
+    assert(untouched.len() == 4)
+
+    let batch_args = ab_build_batch_args([
+        RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1:8080/" },
+        RecordedStep { action: "assert_text", by: "", target: "", value: "OK" },
+    ])
+    assert(batch_args.len() == 2 && batch_args[0] == "batch" && batch_args[1].contains("\"open\""))
+
+    let bad_batch = ab_build_batch_args([
+        RecordedStep { action: "click", by: "css", target: "@e1", value: "" },
+    ])
+    assert(bad_batch.len() == 0)
+}

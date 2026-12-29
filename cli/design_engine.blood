@@ -1,0 +1,888 @@
+namespace autoskill_bin
+
+
+priv fn design_eng_copy_vec(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in src { out.push(x.clone()) }
+    out
+}
+
+priv fn design_eng_vec1(item: str) -> Vec<str> {
+    let v: Vec<str> = []
+    v.push(item.clone())
+    v
+}
+
+// ============================================================================
+// design_engine.blood — Deterministic test design engine (C2)
+//
+// Pure, deterministic algorithms for test case drafting:
+//   1. Equivalence class partitioning (等价类划分)
+//   2. Three-point boundary value analysis (三点边界值分析, reproduces 7 values)
+//   3. Decision table generation (决策表)
+//   4. Orthogonal arrays L4 (4 rows) & L9 (9 rows) over GF(q)
+//   5. Constrained mixed-level Pairwise (受约束两两组合, 100% valid pair cover)
+//   6. State transition testing (状态转换, valid + invalid negative cases)
+//
+// Every generated draft case carries explicit rule_source, method, test_data
+// (plaintext credentials forbidden — only ${ENV:VAR_NAME} placeholders allowed),
+// steps, business_assertions, cleanup, and status = "draft".
+// ============================================================================
+
+@derive(std.Json)
+priv struct design_eng_Kv {
+    key: str
+    value: str
+}
+
+@derive(std.Json)
+priv struct design_eng_Case {
+    id: str
+    rule_source: str
+    method: str
+    test_data: Vec<design_eng_Kv> = []
+    steps: Vec<str> = []
+    business_assertions: Vec<str> = []
+    cleanup: Vec<str> = []
+    status: str = "draft"
+}
+
+@derive(std.Json)
+priv struct design_eng_IntSpec {
+    field: str
+    min: i64
+    max: i64
+    accept: str
+    reject: str
+    rule_source: str
+    steps: Vec<str> = []
+    cleanup: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct design_eng_Factor {
+    name: str
+    values: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct design_eng_Constraint {
+    factor_a: str
+    value_a: str
+    factor_b: str
+    value_b: str
+}
+
+@derive(std.Json)
+priv struct design_eng_DecisionRow {
+    id: str = ""
+    conditions: Vec<design_eng_Kv> = []
+    expected_actions: Vec<str> = []
+    rule_source: str = ""
+    cleanup: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct design_eng_Transition {
+    from_state: str
+    event: str
+    to_state: str = ""
+    valid: bool = true
+    expected_assertion: str
+    rule_source: str = ""
+    cleanup: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct design_eng_PairwiseStats {
+    total_valid_pairs: u64 = 0
+    covered_valid_pairs: u64 = 0
+    violations: u64 = 0
+}
+
+@derive(std.Json)
+priv struct design_eng_Result {
+    cases: Vec<design_eng_Case> = []
+    errors: Vec<str> = []
+}
+
+// ----------------------------------------------------------------------------
+// Credential safety checks (reuses rules_design.blood helpers)
+// ----------------------------------------------------------------------------
+
+priv fn design_eng_kv_is_secret_safe(kv: design_eng_Kv) -> bool {
+    let v = kv.value.trim()
+    if v == "" { return true }
+    if rule_spec_is_env_placeholder(v) { return true }
+    if rule_spec_is_credential_name(kv.key) { return false }
+    if rule_spec_contains_plaintext_secret_literal(v) { return false }
+    true
+}
+
+priv fn design_eng_data_is_secret_safe(data: Vec<design_eng_Kv>) -> bool {
+    for kv in data {
+        if !design_eng_kv_is_secret_safe(kv) { return false }
+    }
+    true
+}
+
+priv fn design_eng_case_is_secret_safe(c: design_eng_Case) -> bool {
+    if !design_eng_data_is_secret_safe(c.test_data) { return false }
+    for st in c.steps {
+        if rule_spec_contains_plaintext_secret_literal(st) { return false }
+    }
+    true
+}
+
+priv fn design_eng_sanitize_data(data: Vec<design_eng_Kv>) -> Vec<design_eng_Kv> {
+    let out: Vec<design_eng_Kv> = []
+    for kv in data {
+        if design_eng_kv_is_secret_safe(kv) {
+            out.push(kv.clone())
+        } else {
+            let env_key = std.text.ascii_upper_str(kv.key.trim())
+            out.push(design_eng_Kv {
+                key: kv.key.clone(),
+                value: "$${ENV:$env_key}"
+            })
+        }
+    }
+    out
+}
+
+priv fn design_eng_build_case(
+    prefix: str,
+    idx: u64,
+    rule_source: str,
+    method: str,
+    test_data: Vec<design_eng_Kv>,
+    steps: Vec<str>,
+    business_assertions: Vec<str>,
+    cleanup: Vec<str>
+) -> design_eng_Case {
+    design_eng_Case {
+        id: "$prefix$idx",
+        rule_source: rule_source.clone(),
+        method: method.clone(),
+        test_data: test_data.clone(),
+        steps: steps.clone(),
+        business_assertions: business_assertions.clone(),
+        cleanup: cleanup.clone(),
+        status: "draft"
+    }
+}
+
+priv fn design_eng_contains_i64(xs: Vec<i64>, target: i64) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn design_eng_abs_i64(v: i64) -> i64 {
+    if v < 0 { 0 - v } else { v }
+}
+
+priv fn design_eng_find_kv_value(data: Vec<design_eng_Kv>, key: str) -> Option<str> {
+    for kv in data {
+        if kv.key == key { return .Some(kv.value.clone()) }
+    }
+    .None
+}
+
+// ----------------------------------------------------------------------------
+// 1 & 2. Equivalence class partitioning + Three-point boundary value analysis
+// Reproduces the exact 7 values from skills/autoskill/scripts/design-cases.mjs:
+//   [min - 1, min, min + 1, max - 1, max, max + 1, middle] (deduplicated)
+// ----------------------------------------------------------------------------
+
+priv fn design_eng_int_bva(spec: design_eng_IntSpec) -> design_eng_Result {
+    let errors: Vec<str> = []
+    if spec.field.trim() == "" {
+        errors.push("field must not be empty")
+    }
+    if spec.accept.trim() == "" || spec.reject.trim() == "" || spec.accept == spec.reject {
+        errors.push("accept and reject assertions must be non-empty and distinct")
+    }
+    if spec.rule_source.trim() == "" {
+        errors.push("rule_source must not be empty")
+    }
+    if spec.min > spec.max {
+        errors.push("min must be <= max")
+    }
+    if errors.len() > 0 {
+        return design_eng_Result { cases: [], errors: errors }
+    }
+
+    let middle = spec.min + (spec.max - spec.min) / 2
+    let candidates: Vec<i64> = [
+        spec.min - 1,
+        spec.min,
+        spec.min + 1,
+        spec.max - 1,
+        spec.max,
+        spec.max + 1,
+        middle
+    ]
+
+    let seen: Vec<i64> = []
+    let cases: Vec<design_eng_Case> = []
+    for val in candidates {
+        if design_eng_contains_i64(seen, val) {
+            continue
+        }
+        seen.push(val)
+
+        let group = if val < spec.min {
+            "低于下限"
+        } else if val > spec.max {
+            "高于上限"
+        } else {
+            "有效"
+        }
+        let d_min = design_eng_abs_i64(val - spec.min)
+        let d_max = design_eng_abs_i64(val - spec.max)
+        let near = if d_min < d_max { d_min } else { d_max }
+        let method = if near <= 1 {
+            "等价类/$group + 边界值"
+        } else {
+            "等价类/$group"
+        }
+        let expected = if val < spec.min || val > spec.max {
+            spec.reject.clone()
+        } else {
+            spec.accept.clone()
+        }
+        let steps = if spec.steps.len() > 0 {
+            design_eng_copy_vec(spec.steps)
+        } else {
+            design_eng_vec1("输入 $(spec.field)=$val 并提交")
+        }
+        let cleanup = if spec.cleanup.len() > 0 {
+            design_eng_copy_vec(spec.cleanup)
+        } else {
+            design_eng_vec1("清理测试产生的数据（如有）")
+        }
+        let data: Vec<design_eng_Kv> = [
+            design_eng_Kv { key: spec.field.clone(), value: "$val" }
+        ]
+        cases.push(design_eng_build_case(
+            "D",
+            cases.len() + 1,
+            spec.rule_source,
+            method,
+            data,
+            steps,
+            [expected],
+            cleanup
+        ))
+    }
+
+    design_eng_Result { cases: cases, errors: [] }
+}
+
+// ----------------------------------------------------------------------------
+// 3. Decision table generation
+// ----------------------------------------------------------------------------
+
+priv fn design_eng_decision_table(
+    rows: Vec<design_eng_DecisionRow>,
+    default_rule_source: str,
+    default_steps: Vec<str>,
+    default_cleanup: Vec<str>
+) -> design_eng_Result {
+    let cases: Vec<design_eng_Case> = []
+    let errors: Vec<str> = []
+
+    let i: u64 = 0
+    for r in rows {
+        let src = if r.rule_source.trim() != "" { r.rule_source.clone() } else { default_rule_source.clone() }
+        if src.trim() == "" {
+            errors.push("decision row $i missing rule_source")
+            continue
+        }
+        if r.expected_actions.len() == 0 {
+            errors.push("decision row $i missing expected_actions")
+            continue
+        }
+        if !design_eng_data_is_secret_safe(r.conditions) {
+            errors.push("decision row $i contains plaintext credential in conditions")
+            continue
+        }
+        let cid = if r.id.trim() != "" { r.id.clone() } else { "DT$(cases.len() + 1)" }
+        let steps = if default_steps.len() > 0 {
+            default_steps.clone()
+        } else {
+            design_eng_vec1("按决策表条件组合执行请求并核对业务断言")
+        }
+        let cleanup = if r.cleanup.len() > 0 {
+            r.cleanup.clone()
+        } else if default_cleanup.len() > 0 {
+            design_eng_copy_vec(default_cleanup)
+        } else {
+            design_eng_vec1("恢复前置状态")
+        }
+        cases.push(design_eng_Case {
+            id: cid,
+            rule_source: src,
+            method: "决策表",
+            test_data: r.conditions.clone(),
+            steps: steps,
+            business_assertions: r.expected_actions.clone(),
+            cleanup: cleanup,
+            status: "draft"
+        })
+        i += 1
+    }
+
+    design_eng_Result { cases: cases, errors: errors }
+}
+
+// ----------------------------------------------------------------------------
+// 4. Orthogonal arrays L4 (q=2, 4 rows) and L9 (q=3, 9 rows)
+// OA(q^2, q+1, q, 2): columns = [x, y, (x + y) % q, (x + 2*y) % q]
+// ----------------------------------------------------------------------------
+
+priv fn design_eng_has_duplicate_str(xs: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < xs.len() {
+        let j = i + 1
+        while j < xs.len() {
+            if xs[i] == xs[j] { return true }
+            j += 1
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn design_eng_has_duplicate_factor_name(factors: Vec<design_eng_Factor>) -> bool {
+    let i: u64 = 0
+    while i < factors.len() {
+        let ni = std.text.ascii_lower_str(factors[i].name.trim())
+        let j = i + 1
+        while j < factors.len() {
+            let nj = std.text.ascii_lower_str(factors[j].name.trim())
+            if ni == nj { return true }
+            j += 1
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn design_eng_orthogonal(
+    q: u64,
+    factors: Vec<design_eng_Factor>,
+    rule_source: str,
+    accept_assertion: str,
+    steps: Vec<str>,
+    cleanup: Vec<str>
+) -> design_eng_Result {
+    let errors: Vec<str> = []
+    if q != 2 && q != 3 {
+        errors.push("only L4 (q=2) and L9 (q=3) orthogonal arrays are supported")
+    }
+    if rule_source.trim() == "" {
+        errors.push("rule_source must not be empty")
+    }
+    if accept_assertion.trim() == "" {
+        errors.push("accept_assertion must not be empty")
+    }
+    if factors.len() < 2 || factors.len() > q + 1 {
+        errors.push("factor count must be between 2 and q+1")
+    }
+    if design_eng_has_duplicate_factor_name(factors) {
+        errors.push("duplicate factor name")
+    }
+    for f in factors {
+        if f.name.trim() == "" {
+            errors.push("factor name must not be empty")
+        }
+        if f.values.len() != q {
+            errors.push("factor $(f.name) must have exactly $q levels")
+        }
+        if design_eng_has_duplicate_str(f.values) {
+            errors.push("factor $(f.name) contains duplicate level values")
+        }
+        for v in f.values {
+            if !design_eng_kv_is_secret_safe(design_eng_Kv { key: f.name.clone(), value: v.clone() }) {
+                errors.push("plaintext credential detected in factor $(f.name)")
+            }
+        }
+    }
+    if errors.len() > 0 {
+        return design_eng_Result { cases: [], errors: errors }
+    }
+
+    let size = q * q
+    let method = "正交 L$size"
+    let default_steps = if steps.len() > 0 {
+        steps.clone()
+    } else {
+        design_eng_vec1("按正交组合参数执行请求")
+    }
+    let default_cleanup = if cleanup.len() > 0 {
+        cleanup.clone()
+    } else {
+        design_eng_vec1("清理测试记录")
+    }
+
+    let cases: Vec<design_eng_Case> = []
+    let x: u64 = 0
+    while x < q {
+        let y: u64 = 0
+        while y < q {
+            let cols: Vec<u64> = [x, y, (x + y) % q, (x + 2 * y) % q]
+            let data: Vec<design_eng_Kv> = []
+            let fi: u64 = 0
+            for f in factors {
+                let level_idx = cols[fi]
+                data.push(design_eng_Kv {
+                    key: f.name.clone(),
+                    value: f.values[level_idx].clone()
+                })
+                fi += 1
+            }
+            cases.push(design_eng_build_case(
+                "OA",
+                cases.len() + 1,
+                rule_source,
+                method,
+                data,
+                default_steps,
+                [accept_assertion.clone()],
+                default_cleanup
+            ))
+            y += 1
+        }
+        x += 1
+    }
+
+    design_eng_Result { cases: cases, errors: [] }
+}
+
+priv fn design_eng_orthogonal_l4(
+    factors: Vec<design_eng_Factor>,
+    rule_source: str,
+    accept_assertion: str,
+    steps: Vec<str>,
+    cleanup: Vec<str>
+) -> design_eng_Result {
+    design_eng_orthogonal(2, factors, rule_source, accept_assertion, steps, cleanup)
+}
+
+priv fn design_eng_orthogonal_l9(
+    factors: Vec<design_eng_Factor>,
+    rule_source: str,
+    accept_assertion: str,
+    steps: Vec<str>,
+    cleanup: Vec<str>
+) -> design_eng_Result {
+    design_eng_orthogonal(3, factors, rule_source, accept_assertion, steps, cleanup)
+}
+
+// ----------------------------------------------------------------------------
+// 5. Constrained mixed-level Pairwise
+// ----------------------------------------------------------------------------
+
+priv fn design_eng_pair_forbidden(
+    factors: Vec<design_eng_Factor>,
+    constraints: Vec<design_eng_Constraint>,
+    i: u64,
+    vi: u64,
+    j: u64,
+    vj: u64
+) -> bool {
+    let fa = factors[i].name.clone()
+    let va = factors[i].values[vi].clone()
+    let fb = factors[j].name.clone()
+    let vb = factors[j].values[vj].clone()
+    for c in constraints {
+        if (c.factor_a == fa && c.value_a == va && c.factor_b == fb && c.value_b == vb)
+            || (c.factor_a == fb && c.value_a == vb && c.factor_b == fa && c.value_b == va) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn design_eng_is_row_valid(
+    factors: Vec<design_eng_Factor>,
+    constraints: Vec<design_eng_Constraint>,
+    row: Vec<i64>
+) -> bool {
+    let n = factors.len()
+    let i: u64 = 0
+    while i < n {
+        if row[i] >= 0 {
+            let j = i + 1
+            while j < n {
+                if row[j] >= 0 {
+                    if design_eng_pair_forbidden(factors, constraints, i, row[i].to_u64(), j, row[j].to_u64()) {
+                        return false
+                    }
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn design_eng_pair_key(i: u64, vi: u64, j: u64, vj: u64) -> str {
+    "$i:$vi|$j:$vj"
+}
+
+priv fn design_eng_str_in_vec(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+// Deterministic backtracking completion for a partial row so complex mutual
+// exclusion graphs never emit a violating combination.
+priv fn design_eng_complete_row(
+    factors: Vec<design_eng_Factor>,
+    constraints: Vec<design_eng_Constraint>,
+    mut row: Vec<i64>,
+    covered: Vec<str>,
+    idx: u64
+) -> bool {
+    let n = factors.len()
+    if idx >= n {
+        return design_eng_is_row_valid(factors, constraints, row)
+    }
+    if row[idx] >= 0 {
+        return design_eng_complete_row(factors, constraints, mut row, covered, idx + 1)
+    }
+
+    // Score each allowed level by number of newly covered pairs with assigned factors.
+    let vcount = factors[idx].values.len()
+    let used: Vec<bool> = []
+    let u: u64 = 0
+    while u < vcount {
+        used.push(false)
+        u += 1
+    }
+
+    let picked: u64 = 0
+    while picked < vcount {
+        let best_v: u64 = 0
+        let best_score: i64 = -1
+        let found = false
+        let v: u64 = 0
+        while v < vcount {
+            if !used[v] {
+                row[idx] = v.to_i64()
+                if design_eng_is_row_valid(factors, constraints, row) {
+                    let score: i64 = 0
+                    let p: u64 = 0
+                    while p < n {
+                        if p != idx && row[p] >= 0 {
+                            let pk = if p < idx {
+                                design_eng_pair_key(p, row[p].to_u64(), idx, v)
+                            } else {
+                                design_eng_pair_key(idx, v, p, row[p].to_u64())
+                            }
+                            if !design_eng_str_in_vec(covered, pk) {
+                                score += 1
+                            }
+                        }
+                        p += 1
+                    }
+                    if !found || score > best_score {
+                        found = true
+                        best_score = score
+                        best_v = v
+                    }
+                }
+            }
+            v += 1
+        }
+        if !found {
+            row[idx] = -1
+            return false
+        }
+        used[best_v] = true
+        row[idx] = best_v.to_i64()
+        if design_eng_complete_row(factors, constraints, mut row, covered, idx + 1) {
+            return true
+        }
+        picked += 1
+    }
+
+    row[idx] = -1
+    false
+}
+
+priv fn design_eng_pairwise(
+    factors: Vec<design_eng_Factor>,
+    constraints: Vec<design_eng_Constraint>,
+    rule_source: str,
+    accept_assertion: str,
+    steps: Vec<str>,
+    cleanup: Vec<str>
+) -> design_eng_Result {
+    let errors: Vec<str> = []
+    if rule_source.trim() == "" {
+        errors.push("rule_source must not be empty")
+    }
+    if accept_assertion.trim() == "" {
+        errors.push("accept_assertion must not be empty")
+    }
+    if factors.len() < 2 {
+        errors.push("pairwise requires at least 2 factors")
+    }
+    if design_eng_has_duplicate_factor_name(factors) {
+        errors.push("duplicate factor name")
+    }
+    for f in factors {
+        if f.name.trim() == "" || f.values.len() == 0 {
+            errors.push("each factor must have a name and at least 1 level")
+        }
+        if design_eng_has_duplicate_str(f.values) {
+            errors.push("factor $(f.name) contains duplicate level values")
+        }
+        for v in f.values {
+            if !design_eng_kv_is_secret_safe(design_eng_Kv { key: f.name.clone(), value: v.clone() }) {
+                errors.push("plaintext credential detected in factor $(f.name)")
+            }
+        }
+    }
+    if errors.len() > 0 {
+        return design_eng_Result { cases: [], errors: errors }
+    }
+
+    let n = factors.len()
+    let covered: Vec<str> = []
+    let skipped: Vec<str> = []
+    let cases: Vec<design_eng_Case> = []
+    let default_steps = if steps.len() > 0 {
+        steps.clone()
+    } else {
+        design_eng_vec1("按受约束 Pairwise 组合参数执行请求")
+    }
+    let default_cleanup = if cleanup.len() > 0 {
+        cleanup.clone()
+    } else {
+        design_eng_vec1("清理测试记录")
+    }
+
+    let guard: u64 = 0
+    while guard < 1024 {
+        let seed_found = false
+        let si: u64 = 0
+        let svi: u64 = 0
+        let sj: u64 = 0
+        let svj: u64 = 0
+
+        let i: u64 = 0
+        while i < n && !seed_found {
+            let j = i + 1
+            while j < n && !seed_found {
+                let vi: u64 = 0
+                while vi < factors[i].values.len() && !seed_found {
+                    let vj: u64 = 0
+                    while vj < factors[j].values.len() && !seed_found {
+                        if !design_eng_pair_forbidden(factors, constraints, i, vi, j, vj) {
+                            let pk = design_eng_pair_key(i, vi, j, vj)
+                            if !design_eng_str_in_vec(covered, pk) && !design_eng_str_in_vec(skipped, pk) {
+                                seed_found = true
+                                si = i
+                                svi = vi
+                                sj = j
+                                svj = vj
+                            }
+                        }
+                        vj += 1
+                    }
+                    vi += 1
+                }
+                j += 1
+            }
+            i += 1
+        }
+
+        if !seed_found {
+            break
+        }
+
+        let row: Vec<i64> = []
+        let k: u64 = 0
+        while k < n {
+            row.push(-1)
+            k += 1
+        }
+        row[si] = svi.to_i64()
+        row[sj] = svj.to_i64()
+
+        if !design_eng_complete_row(factors, constraints, mut row, covered, 0) {
+            skipped.push(design_eng_pair_key(si, svi, sj, svj))
+            guard += 1
+            continue
+        }
+
+        let data: Vec<design_eng_Kv> = []
+        let fi: u64 = 0
+        while fi < n {
+            let val_idx = row[fi].to_u64()
+            data.push(design_eng_Kv {
+                key: factors[fi].name.clone(),
+                value: factors[fi].values[val_idx].clone()
+            })
+            fi += 1
+        }
+
+        let p: u64 = 0
+        while p < n {
+            let q = p + 1
+            while q < n {
+                let pk = design_eng_pair_key(p, row[p].to_u64(), q, row[q].to_u64())
+                if !design_eng_str_in_vec(covered, pk) {
+                    covered.push(pk)
+                }
+                q += 1
+            }
+            p += 1
+        }
+
+        cases.push(design_eng_build_case(
+            "PW",
+            cases.len() + 1,
+            rule_source,
+            "受约束 Pairwise",
+            data,
+            default_steps,
+            [accept_assertion.clone()],
+            default_cleanup
+        ))
+        guard += 1
+    }
+
+    design_eng_Result { cases: cases, errors: [] }
+}
+
+priv fn design_eng_pairwise_stats(
+    factors: Vec<design_eng_Factor>,
+    constraints: Vec<design_eng_Constraint>,
+    cases: Vec<design_eng_Case>
+) -> design_eng_PairwiseStats {
+    let n = factors.len()
+    let total_valid: u64 = 0
+    let covered_valid: u64 = 0
+    let violations: u64 = 0
+
+    for cas in cases {
+        for con in constraints {
+            let va = design_eng_find_kv_value(cas.test_data, con.factor_a) ?? ""
+            let vb = design_eng_find_kv_value(cas.test_data, con.factor_b) ?? ""
+            if va == con.value_a && vb == con.value_b {
+                violations += 1
+            }
+        }
+    }
+
+    let i: u64 = 0
+    while i < n {
+        let j = i + 1
+        while j < n {
+            let vi: u64 = 0
+            while vi < factors[i].values.len() {
+                let vj: u64 = 0
+                while vj < factors[j].values.len() {
+                    if !design_eng_pair_forbidden(factors, constraints, i, vi, j, vj) {
+                        total_valid += 1
+                        let target_a = factors[i].values[vi].clone()
+                        let target_b = factors[j].values[vj].clone()
+                        let hit = false
+                        for cas in cases {
+                            let ca = design_eng_find_kv_value(cas.test_data, factors[i].name) ?? ""
+                            let cb = design_eng_find_kv_value(cas.test_data, factors[j].name) ?? ""
+                            if ca == target_a && cb == target_b {
+                                hit = true
+                                break
+                            }
+                        }
+                        if hit { covered_valid += 1 }
+                    }
+                    vj += 1
+                }
+                vi += 1
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    design_eng_PairwiseStats {
+        total_valid_pairs: total_valid,
+        covered_valid_pairs: covered_valid,
+        violations: violations
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 6. State transition testing (valid + invalid negative transitions)
+// ----------------------------------------------------------------------------
+
+priv fn design_eng_state_transitions(
+    transitions: Vec<design_eng_Transition>,
+    default_rule_source: str,
+    default_cleanup: Vec<str>
+) -> design_eng_Result {
+    let cases: Vec<design_eng_Case> = []
+    let errors: Vec<str> = []
+
+    let i: u64 = 0
+    for tr in transitions {
+        let src = if tr.rule_source.trim() != "" { tr.rule_source } else { default_rule_source }
+        if tr.from_state.trim() == "" || tr.event.trim() == "" {
+            errors.push("transition $i missing from_state or event")
+            continue
+        }
+        if src.trim() == "" {
+            errors.push("transition $i missing rule_source")
+            continue
+        }
+        if tr.expected_assertion.trim() == "" {
+            errors.push("transition $i missing expected_assertion")
+            continue
+        }
+        let method = if tr.valid { "状态转换(合法)" } else { "状态转换(非法负例)" }
+        let data: Vec<design_eng_Kv> = [
+            design_eng_Kv { key: "from_state", value: tr.from_state.clone() },
+            design_eng_Kv { key: "event", value: tr.event.clone() }
+        ]
+        if tr.valid && tr.to_state.trim() != "" {
+            data.push(design_eng_Kv { key: "expected_to_state", value: tr.to_state.clone() })
+        }
+        let step = if tr.valid {
+            "从状态 $(tr.from_state) 触发事件 $(tr.event)，确认流转至 $(tr.to_state)"
+        } else {
+            "从状态 $(tr.from_state) 触发非法事件 $(tr.event)，确认拒绝且状态保持 $(tr.from_state)"
+        }
+        let cleanup = if tr.cleanup.len() > 0 {
+            tr.cleanup.clone()
+        } else if default_cleanup.len() > 0 {
+            design_eng_copy_vec(default_cleanup)
+        } else {
+            design_eng_vec1("重置实体状态")
+        }
+        cases.push(design_eng_build_case(
+            "ST",
+            cases.len() + 1,
+            src,
+            method,
+            data,
+            [step],
+            [tr.expected_assertion.clone()],
+            cleanup
+        ))
+        i += 1
+    }
+
+    design_eng_Result { cases: cases, errors: errors }
+}

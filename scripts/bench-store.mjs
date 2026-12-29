@@ -19,6 +19,7 @@ function parseArgs(argv) {
     bin: process.env.AUTOSKILL_BLOOD_BIN || 'autoskill-blood',
     buildType: process.env.AUTOSKILL_BUILD_TYPE || 'unknown',
     format: 'both', // table | json | both
+    dryRun: false,
   };
   for (const arg of argv) {
     if (arg.startsWith('--sizes=')) {
@@ -33,8 +34,10 @@ function parseArgs(argv) {
       opts.buildType = arg.slice(13);
     } else if (arg.startsWith('--format=')) {
       opts.format = arg.slice(9);
+    } else if (arg === '--dry-run') {
+      opts.dryRun = true;
     } else if (arg === '--help' || arg === '-h') {
-      console.log('Usage: node scripts/bench-store.mjs [--sizes=0,1000,5000] [--warmup=3] [--samples=30] [--bin=<blood_bin>] [--build-type=dev|release] [--format=table|json|both]');
+      console.log('Usage: node scripts/bench-store.mjs [--sizes=0,1000,5000] [--warmup=3] [--samples=30] [--bin=<blood_bin>] [--build-type=dev|release] [--format=table|json|both] [--dry-run]');
       process.exit(0);
     } else {
       throw new Error(`Unknown argument: ${arg}`);
@@ -143,20 +146,54 @@ function renderTable(report) {
   for (const r of rows) console.log(fmtRow(r));
 }
 
+async function startDryRunServer() {
+  const { createServer } = await import('node:http');
+  let revision = 0;
+  const projects = new Map();
+  const server = createServer((req, res) => {
+    if (req.url === '/api/state-revision' && req.method === 'GET') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ revision, count: projects.size }));
+      return;
+    }
+    if (req.url === '/api/projects' && req.method === 'POST') {
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        const parsed = JSON.parse(body || '{}');
+        projects.set(parsed.id || `p-${revision}`, parsed);
+        revision++;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, revision, ...parsed }));
+      });
+      return;
+    }
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'not found' }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const close = () => new Promise(res => server.close(res));
+  return { base, close };
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const resolvedBin = resolve(opts.bin);
-  const binToUse = existsSync(resolvedBin) ? resolvedBin : opts.bin;
+  const binToUse = opts.dryRun ? '(dry-run-in-memory)' : (existsSync(resolvedBin) ? resolvedBin : opts.bin);
+  const buildType = opts.dryRun ? 'dry-run-synthetic' : opts.buildType;
 
-  if (opts.bin.includes('/') && !existsSync(resolvedBin)) {
+  if (!opts.dryRun && opts.bin.includes('/') && !existsSync(resolvedBin)) {
     console.error(`ERROR: Specified blood binary not found: ${resolvedBin}`);
     process.exit(1);
   }
 
   const report = {
     timestamp: new Date().toISOString(),
+    mode: opts.dryRun ? 'dry-run' : 'live',
     bin: binToUse,
-    build_type: opts.buildType,
+    build_type: buildType,
     config: { sizes: opts.sizes, warmup: opts.warmup, samples: opts.samples },
     environment: {
       node: process.version,
@@ -173,7 +210,7 @@ async function main() {
     const dir = await mkdtemp(join('/tmp', `autoskill-bench-${size}-`));
     let server;
     try {
-      server = await startServer(binToUse, dir);
+      server = opts.dryRun ? await startDryRunServer() : await startServer(binToUse, dir);
       if (size > 0) await seedProjects(server.base, size);
 
       const stateRevision = await measure(opts.warmup, opts.samples, async () => {

@@ -195,6 +195,7 @@ priv struct TaskPatchBody {
     rule: Option<TaskRule> = .None
     headed: Option<bool> = .None
     expected_revision: Option<u64> = .None
+    revision: Option<u64> = .None
     case_ids: Option<Vec<str>> = .None
 }
 
@@ -472,7 +473,35 @@ priv fn read_http_request_strict(client: std.os.Fd) -> ReadOutcome needs { std.s
     }
 }
 
+priv fn compute_project_verdict_summary(state: PersistedState, pid: str) -> CoverageVerdictSummary {
+    let vcases: Vec<VerdictCaseSnapshot> = []
+    let vruns: Vec<VerdictRunEvidence> = []
+    let vrecs: Vec<VerdictRecordingMeta> = []
+    for rec in state.recordings {
+        if rec.project_id != pid { continue }
+        vrecs.push(VerdictRecordingMeta {
+            recording_id: rec.id.clone(),
+            project_id: rec.project_id.clone(),
+            case_id: rec.case_id.clone(),
+            recording_version: "v1",
+            status: rec.status.clone()
+        })
+    }
+    for c in state.cases {
+        if c.project_id != pid { continue }
+        let api_ver = if c.kind == "api" { "v1" } else { "" }
+        vcases.push(verdict_case_from_store(c, "v1", "", api_ver))
+    }
+    for r in state.runs {
+        if r.project_id != pid { continue }
+        let api_ver = if r.kind == "api" { "v1" } else { "" }
+        vruns.push(verdict_run_from_store(r, "v1", "", api_ver))
+    }
+    verdict_summarize_cases(pid, vcases, vruns, vrecs)
+}
+
 priv fn build_coverage_matrix_json(state: PersistedState, pid: str) -> str {
+    let summary = compute_project_verdict_summary(state, pid)
     let rows = ""
     let count: u64 = 0
     for c in state.cases {
@@ -486,11 +515,71 @@ priv fn build_coverage_matrix_json(state: PersistedState, pid: str) -> str {
                 break
             }
         }
+        let v_verdict = "unrun"
+        let v_evidence = "missing_recording"
+        let v_run_id = ""
+        let v_rec_id = ""
+        let v_reason = ""
+        let v_hp: u64 = 0
+        let v_hf: u64 = 0
+        let v_hb: u64 = 0
+        for vr in summary.results {
+            if vr.case_id == c.id {
+                v_verdict = vr.current_version_verdict.clone()
+                v_evidence = vr.evidence_status.clone()
+                v_run_id = vr.matched_run_id.clone()
+                v_rec_id = vr.matched_recording_id.clone()
+                v_reason = vr.reason.clone()
+                v_hp = vr.historical_passed_count
+                v_hf = vr.historical_failed_count
+                v_hb = vr.historical_blocked_count
+                break
+            }
+        }
         if count > 0 { rows.push(",") }
-        rows.push("{\"case_id\":${std.json.encode(c.id)},\"title\":${std.json.encode(c.title)},\"kind\":${std.json.encode(c.kind)},\"status\":\"$st\"}")
+        rows.push("{\"case_id\":${std.json.encode(c.id)},\"title\":${std.json.encode(c.title)},\"kind\":${std.json.encode(c.kind)},\"status\":\"$st\",\"verdict\":${std.json.encode(v_verdict)},\"evidence_status\":${std.json.encode(v_evidence)},\"matched_run_id\":${std.json.encode(v_run_id)},\"matched_recording_id\":${std.json.encode(v_rec_id)},\"reason\":${std.json.encode(v_reason)},\"historical_passed_count\":$v_hp,\"historical_failed_count\":$v_hf,\"historical_blocked_count\":$v_hb}")
         count += 1
     }
-    "{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"items\":[$rows],\"total\":$count}"
+    let summary_obj = "{\"cases_total\":$count,\"passed_count\":${summary.passed},\"failed_count\":${summary.failed},\"blocked_count\":${summary.blocked},\"unrun_count\":${summary.unrun},\"unverified_count\":${summary.unverified},\"evidence_complete_count\":${summary.verified_evidence},\"stale_evidence_count\":${summary.stale_evidence},\"missing_recording_count\":${summary.missing_recording},\"unattributed_count\":${summary.unattributed}}"
+    "{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"verdict\":${std.json.encode(if summary.failed > 0 { "failed" } else if summary.blocked > 0 { "blocked" } else if summary.unverified > 0 { "unverified" } else if summary.passed > 0 && summary.unrun == 0 { "passed" } else { "unrun" })},\"evidence_status\":${std.json.encode(if summary.stale_evidence > 0 { "stale_evidence" } else if summary.unattributed > 0 { "unattributed" } else if summary.missing_recording > 0 { "missing_recording" } else { "verified" })},\"blocked_count\":${summary.blocked},\"unverified_count\":${summary.unverified},\"passed_count\":${summary.passed},\"failed_count\":${summary.failed},\"unrun_count\":${summary.unrun},\"summary\":$summary_obj,\"blocked\":{\"count\":${summary.blocked}},\"unverified\":{\"count\":${summary.unverified}},\"items\":[$rows],\"total\":$count}"
+}
+
+priv fn build_report_view_json(state: PersistedState, pid: str, proj: ProjectItem) -> str {
+    let summary = compute_project_verdict_summary(state, pid)
+    let p_cases: Vec<CaseItem> = []
+    let p_recs: Vec<RecordingSession> = []
+    let p_runs: Vec<RunItem> = []
+    let p_inv: Vec<InventoryEntry> = []
+    let p_kb = kb_list(state, pid)
+    for c in state.cases { if c.project_id == pid { p_cases.push(c.clone()) } }
+    for rec in state.recordings { if rec.project_id == pid { p_recs.push(rec.clone()) } }
+    for r in state.runs { if r.project_id == pid { p_runs.push(r.clone()) } }
+    for inv in state.inventory { if inv.project_id == pid { p_inv.push(inv.clone()) } }
+    let items_json = ""
+    let icnt: u64 = 0
+    for c in p_cases {
+        let v_verdict = "unrun"
+        let v_evidence = "missing_recording"
+        let v_run_id = ""
+        let v_rec_id = ""
+        let v_reason = ""
+        for vr in summary.results {
+            if vr.case_id == c.id {
+                v_verdict = vr.current_version_verdict.clone()
+                v_evidence = vr.evidence_status.clone()
+                v_run_id = vr.matched_run_id.clone()
+                v_rec_id = vr.matched_recording_id.clone()
+                v_reason = vr.reason.clone()
+                break
+            }
+        }
+        if icnt > 0 { items_json.push(",") }
+        items_json.push("{\"case_id\":${std.json.encode(c.id)},\"title\":${std.json.encode(c.title)},\"kind\":${std.json.encode(c.kind)},\"verdict\":${std.json.encode(v_verdict)},\"evidence_status\":${std.json.encode(v_evidence)},\"matched_run_id\":${std.json.encode(v_run_id)},\"matched_recording_id\":${std.json.encode(v_rec_id)},\"reason\":${std.json.encode(v_reason)}}")
+        icnt += 1
+    }
+    let verdict_obj = "{\"passed\":${summary.passed},\"failed\":${summary.failed},\"blocked\":${summary.blocked},\"unrun\":${summary.unrun},\"unverified\":${summary.unverified},\"total_cases\":${summary.total_cases}}"
+    let evidence_obj = "{\"verified\":${summary.verified_evidence},\"stale_evidence\":${summary.stale_evidence},\"missing_recording\":${summary.missing_recording},\"unattributed\":${summary.unattributed}}"
+    "{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"project\":${std.json.encode(proj)},\"cases\":${std.json.encode(p_cases)},\"recordings\":${std.json.encode(p_recs)},\"runs\":${std.json.encode(p_runs)},\"inventory\":${std.json.encode(p_inv)},\"knowledge\":${std.json.encode(p_kb)},\"verdict\":$verdict_obj,\"evidence_status\":$evidence_obj,\"blocked\":{\"count\":${summary.blocked}},\"blocked_count\":${summary.blocked},\"unverified_count\":${summary.unverified},\"summary\":${std.json.encode(summary)},\"items\":[$items_json],\"total\":$icnt}"
 }
 
 priv fn build_execution_tree_json(state: PersistedState, pid: str) -> str {
@@ -1277,6 +1366,11 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
         }
         return rr(200, "OK", "{\"ok\":true,\"project_id\":${std.json.encode(dg_pid)},\"scenarios\":[$sitems],\"total\":$scnt}", state, false)
     }
+    let rpt_view_pid = extract_project_subpath(p, "/report/view")
+    if m == "GET" && rpt_view_pid != "" {
+        let .Some(pidx) = find_project_index(state.projects, rpt_view_pid) else { return rr_err(404, "Not Found", "project_not_found", state) }
+        return rr(200, "OK", build_report_view_json(state, rpt_view_pid, state.projects[pidx]), state, false)
+    }
     let rpt_pid = extract_project_subpath(p, "/report")
     if m == "GET" && rpt_pid != "" {
         let (ct, body) = build_report(state, rpt_pid, query_param(req.query, "part"))
@@ -1429,7 +1523,12 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
             let next = state.clone()
             let .Some(idx) = next.tasks.find_index({ t => t.id == tid }) else { return rr_err(404, "Not Found", "task_not_found", state) }
             let task = next.tasks[idx].clone()
-            if patch.expected_revision is .Some(v) && v != task.revision { return rr_err(409, "Conflict", "task_revision_changed", state) }
+            if patch.expected_revision is .Some(v) && v != task.revision {
+                return rr_err_code(409, "Conflict", "revision_conflict", "task_revision_changed", state)
+            }
+            if patch.revision is .Some(v) && v != task.revision {
+                return rr_err_code(409, "Conflict", "revision_conflict", "task_revision_changed", state)
+            }
             if patch.title is .Some(v) { task.title = v.trim().clone() }
             if task.title == "" { return rr_err(400, "Bad Request", "invalid_task_title", state) }
             if patch.enabled is .Some(v) { task.enabled = v }
@@ -1455,8 +1554,11 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
             let .Some(idx) = next.tasks.find_index({ t => t.id == tid }) else { return rr_err(404, "Not Found", "task_not_found", state) }
             if req.body != "" {
                 let guard = std.json.decode<TaskPatchBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
-                if guard.expected_data_id != .Some(data_id) || guard.expected_revision != .Some(next.tasks[idx].revision) {
-                    return rr_err(409, "Conflict", "task_revision_or_directory_changed", state)
+                let rev_mismatch = (match guard.expected_revision { .Some(v) => v != next.tasks[idx].revision, .None => false })
+                    || (match guard.revision { .Some(v) => v != next.tasks[idx].revision, .None => false })
+                let has_rev = (guard.expected_revision is .Some(_)) || (guard.revision is .Some(_))
+                if rev_mismatch || (guard.expected_data_id is .Some(d) && d != data_id) || (!has_rev && guard.expected_data_id != .Some(data_id)) {
+                    return rr_err_code(409, "Conflict", "revision_conflict", "task_revision_or_directory_changed", state)
                 }
             }
             let _ = next.tasks.remove(idx) ?? return rr_err(500, "Internal Server Error", "delete_failed", state)

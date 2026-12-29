@@ -1,0 +1,855 @@
+namespace autoskill_bin
+
+// ============================================================================
+// kb_search.blood — Legacy migration (B2), 3-way degradable search (B3),
+//                   and knowledge utilization metering (B4).
+//
+// Dependencies: cli/kb_files.blood, cli/security.blood, cli/store.blood
+// Security invariants:
+//   - Ripgrep is invoked with strictly separated argv (no shell).
+//   - FTS5 index lives in a separate DB (`knowledge_fts.db`); clearing or
+//     corrupting it never harms source Markdown files.
+//   - All searches are strictly scoped to one `project_id` root.
+// ============================================================================
+
+@derive(std.Json)
+priv struct KbSearchMigrateConflict {
+    item_id: str = ""
+    project_id: str = ""
+    path: str = ""
+    conflict_path: str = ""
+    existing_revision: str = ""
+    incoming_revision: str = ""
+    reason: str = ""
+}
+
+@derive(std.Json)
+priv struct KbSearchMigrateReport {
+    dry_run: bool = false
+    total: u64 = 0
+    created: u64 = 0
+    unchanged: u64 = 0
+    conflicted: u64 = 0
+    skipped: u64 = 0
+    exported_paths: Vec<str> = []
+    conflicts: Vec<KbSearchMigrateConflict> = []
+}
+
+@derive(std.Json)
+priv struct KbSearchQuery {
+    project_id: str = ""
+    query: str = ""
+    page: str = ""
+    status: str = ""
+    limit: u64 = 20
+}
+
+@derive(std.Json)
+priv struct KbSearchHit {
+    rel_path: str = ""
+    id: str = ""
+    doc_type: str = ""
+    status: str = ""
+    snippet: str = ""
+    content_revision: str = ""
+    score: u64 = 0
+    route: str = ""
+}
+
+@derive(std.Json)
+priv struct KbSearchResponse {
+    ok: bool = false
+    route_used: str = ""
+    degraded: bool = false
+    reason: str = ""
+    hits: Vec<KbSearchHit> = []
+}
+
+@derive(std.Json)
+priv struct KbSearchUtilEvent {
+    task_id: str = ""
+    knowledge_id: str = ""
+    knowledge_version: str = ""
+    stage: str = ""
+}
+
+@derive(std.Json)
+priv struct KbSearchUtilMetrics {
+    read_count: u64 = 0
+    matched_count: u64 = 0
+    used_count: u64 = 0
+    executed_count: u64 = 0
+    adoption_rate: Option<f64> = .None
+    matched_adoption: Option<f64> = .None
+    execution_conversion: Option<f64> = .None
+}
+
+// ============================================================================
+// Shared helpers
+// ============================================================================
+
+priv fn kb_search_safe_slug(raw: str, fallback: str) -> str {
+    let s = raw.trim()
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() && out.len() < 64 {
+        let b = s.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 46u8
+        if ok {
+            out.push(s[i..i + 1])
+        } else {
+            out.push("_")
+        }
+        i += 1
+    }
+    if out == "" || out == "." || out == ".." {
+        return fallback.clone()
+    }
+    out
+}
+
+priv fn kb_search_category_subdir(category: str) -> str {
+    let c = std.text.ascii_lower_str(category.trim())
+    if c == "flow" || c == "flows" { return "flows" }
+    if c == "example" || c == "examples" { return "examples" }
+    if c == "failure" || c == "failures" || c == "bug" { return "failures" }
+    "rules"
+}
+
+priv fn kb_search_short_rev(rev: str) -> str {
+    if rev.len() <= 8 { rev.clone() } else { rev[0..8].clone() }
+}
+
+priv fn kb_search_truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = s.floor_char_boundary(max_bytes)
+    s[0..cut].clone()
+}
+
+priv fn kb_search_has_non_ascii(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) >= 128u8 { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn kb_search_text_matches(haystack: str, needle: str) -> bool {
+    let q = needle.trim()
+    if q == "" { return true }
+    if haystack.contains(q) { return true }
+    let h_low = std.text.ascii_lower_str(haystack)
+    let q_low = std.text.ascii_lower_str(q)
+    h_low.contains(q_low)
+}
+
+priv fn kb_search_matches_filters(rel_path: str, doc: KbFileDoc, page: str, status: str) -> bool {
+    let st_filter = std.text.ascii_lower_str(status.trim())
+    if st_filter != "" && std.text.ascii_lower_str(doc.meta.status.trim()) != st_filter {
+        return false
+    }
+    let pg_filter = page.trim()
+    if pg_filter != "" {
+        let hit_path = kb_search_text_matches(rel_path, pg_filter)
+        let hit_id = kb_search_text_matches(doc.meta.id, pg_filter)
+        let hit_body = kb_search_text_matches(doc.body, pg_filter)
+        if !hit_path && !hit_id && !hit_body {
+            return false
+        }
+    }
+    true
+}
+
+priv fn kb_search_extract_snippet(body: str, query: str) -> str {
+    let norm = body.replace("\r\n", "\n").replace("\r", "\n")
+    let q = query.trim()
+    if q == "" {
+        return kb_search_truncate_utf8(norm.trim(), 240)
+    }
+    let lines = norm.split("\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line != "" && kb_search_text_matches(line, q) {
+            return kb_search_truncate_utf8(line, 240)
+        }
+        i += 1
+    }
+    kb_search_truncate_utf8(norm.trim(), 240)
+}
+
+priv fn kb_search_score_doc(rel_path: str, doc: KbFileDoc, query: str) -> u64 {
+    let q = query.trim()
+    if q == "" { return 1 }
+    let score: u64 = 0
+    if kb_search_text_matches(rel_path, q) { score += 30 }
+    if kb_search_text_matches(doc.meta.id, q) { score += 25 }
+    if doc.body.contains(q) { score += 15 }
+    if kb_search_text_matches(doc.body, q) { score += 10 }
+    let lines = doc.body.split("\n")
+    let i: u64 = 0
+    let hits: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if kb_search_text_matches(line, q) {
+            if line.starts_with("#") { score += 10 }
+            hits += 1
+        }
+        i += 1
+    }
+    let bonus = if hits > 10 { 10 } else { hits }
+    score + bonus
+}
+
+priv fn kb_search_sort_hits(mut hits: Vec<KbSearchHit>) {
+    let n = hits.len()
+    let i: u64 = 0
+    while i < n {
+        let j: u64 = i + 1
+        while j < n {
+            let swap = hits[j].score > hits[i].score
+                || (hits[j].score == hits[i].score && hits[j].rel_path < hits[i].rel_path)
+            if swap {
+                let tmp = hits[i].clone()
+                hits[i] = hits[j].clone()
+                hits[j] = tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+priv fn kb_search_trim_hits(mut hits: Vec<KbSearchHit>, limit: u64) -> Vec<KbSearchHit> {
+    let max_n = if limit == 0 { 20 } else { limit }
+    if hits.len() <= max_n { return hits.clone() }
+    let out: Vec<KbSearchHit> = []
+    let i: u64 = 0
+    while i < max_n {
+        out.push(hits[i].clone())
+        i += 1
+    }
+    out
+}
+
+// ============================================================================
+// B2: Legacy migration & failure archiving
+// ============================================================================
+
+// Exports legacy `KnowledgeItem` records into project Markdown files.
+// - `dry_run = true`: computes report without writing files.
+// - Idempotent: identical content at target path counts as `unchanged`.
+// - Conflict-safe: differing content or duplicate ID preserves both sides and
+//   records the diff in `report.conflicts`.
+priv fn kb_search_migrate_legacy(
+    data_dir: str,
+    items: Vec<KnowledgeItem>,
+    dry_run: bool,
+) -> KbSearchMigrateReport needs { std.sys.Fs } {
+    let report = KbSearchMigrateReport { dry_run: dry_run, total: items.len() }
+    let i: u64 = 0
+    while i < items.len() {
+        let item = items[i]
+        let pid = item.project_id.trim()
+        if !is_valid_id(pid) {
+            report.skipped += 1
+            i += 1
+            continue
+        }
+        let .Some(root) = kb_file_root(data_dir, pid) else {
+            report.skipped += 1
+            i += 1
+            continue
+        }
+        if !dry_run {
+            let init_res = kb_file_init_layout(data_dir, pid)
+            if !init_res.ok {
+                report.skipped += 1
+                i += 1
+                continue
+            }
+        }
+        let raw_id = if item.id.trim() == "" { "legacy_${i + 1}" } else { item.id.trim().clone() }
+        let safe_id = kb_search_safe_slug(raw_id, "legacy_${i + 1}")
+        let subdir = kb_search_category_subdir(item.category)
+        let target_rel = "$subdir/$safe_id.md"
+        let doc_type = if item.category.trim() == "" { "rule" } else { scrub_text(item.category, 64) }
+        let title = if item.title.trim() == "" { raw_id.clone() } else { scrub_text(item.title, 200) }
+        let body = "# $title\n\n${scrub_multiline(item.content, 65536)}\n"
+        let md_content = kb_file_serialize_doc(KbFileDoc {
+            meta: KbFileMeta {
+                id: raw_id.clone(),
+                doc_type: doc_type,
+                status: "pending_review",
+                source: "legacy_kb",
+                updated_at: "",
+            },
+            body: body,
+        })
+        let incoming_rev = kb_file_content_revision(md_content)
+        let target_full = std.path.join(root, target_rel)
+        let target_exists = kb_file_exists_any(target_full)
+        if target_exists {
+            let existing_opt = kb_file_read_checked(target_full)
+            let .Some(existing) = existing_opt else {
+                report.conflicted += 1
+                report.conflicts.push(KbSearchMigrateConflict {
+                    item_id: raw_id,
+                    project_id: pid.clone(),
+                    path: target_rel,
+                    conflict_path: "",
+                    existing_revision: "",
+                    incoming_revision: incoming_rev,
+                    reason: "target_unreadable_or_symlink",
+                })
+                i += 1
+                continue
+            }
+            let existing_rev = kb_file_content_revision(existing)
+            if existing_rev == incoming_rev {
+                report.unchanged += 1
+                i += 1
+                continue
+            }
+            let conflict_rel = "$subdir/$safe_id.conflict.${kb_search_short_rev(incoming_rev)}.md"
+            if !dry_run {
+                let c_doc = kb_file_serialize_doc(KbFileDoc {
+                    meta: KbFileMeta {
+                        id: "${raw_id}_conflict_${kb_search_short_rev(incoming_rev)}",
+                        doc_type: if item.category.trim() == "" { "rule" } else { scrub_text(item.category, 64) },
+                        status: "pending_review",
+                        source: "legacy_kb_conflict",
+                        updated_at: "",
+                    },
+                    body: "# $title (Conflict Copy)\n\n${scrub_multiline(item.content, 65536)}\n",
+                })
+                let _ = kb_file_save_checked(data_dir, pid, conflict_rel, c_doc, "")
+            }
+            report.conflicted += 1
+            report.conflicts.push(KbSearchMigrateConflict {
+                item_id: raw_id,
+                project_id: pid.clone(),
+                path: target_rel,
+                conflict_path: conflict_rel,
+                existing_revision: existing_rev,
+                incoming_revision: incoming_rev,
+                reason: "content_conflict",
+            })
+            i += 1
+            continue
+        }
+        // Check duplicate ID in a different active file.
+        if kb_file_find_duplicate_id(data_dir, pid, raw_id, target_rel) is .Some(dup_rel) {
+            let conflict_rel = "$subdir/$safe_id.conflict.${kb_search_short_rev(incoming_rev)}.md"
+            if !dry_run {
+                let c_doc = kb_file_serialize_doc(KbFileDoc {
+                    meta: KbFileMeta {
+                        id: "${raw_id}_conflict_${kb_search_short_rev(incoming_rev)}",
+                        doc_type: if item.category.trim() == "" { "rule" } else { scrub_text(item.category, 64) },
+                        status: "pending_review",
+                        source: "legacy_kb_conflict",
+                        updated_at: "",
+                    },
+                    body: "# $title (Duplicate ID Copy)\n\n${scrub_multiline(item.content, 65536)}\n",
+                })
+                let _ = kb_file_save_checked(data_dir, pid, conflict_rel, c_doc, "")
+            }
+            report.conflicted += 1
+            report.conflicts.push(KbSearchMigrateConflict {
+                item_id: raw_id,
+                project_id: pid.clone(),
+                path: dup_rel,
+                conflict_path: conflict_rel,
+                existing_revision: "",
+                incoming_revision: incoming_rev,
+                reason: "duplicate_id",
+            })
+            i += 1
+            continue
+        }
+        if !dry_run {
+            let saved = kb_file_save_checked(data_dir, pid, target_rel, md_content, "new")
+            if !saved.ok {
+                report.conflicted += 1
+                report.conflicts.push(KbSearchMigrateConflict {
+                    item_id: raw_id,
+                    project_id: pid.clone(),
+                    path: target_rel,
+                    conflict_path: saved.conflict_path,
+                    existing_revision: saved.current_revision,
+                    incoming_revision: incoming_rev,
+                    reason: saved.error,
+                })
+                i += 1
+                continue
+            }
+        }
+        report.created += 1
+        report.exported_paths.push(target_rel)
+        i += 1
+    }
+    report
+}
+
+// Archives a failure fact keyed by `(project_id, case_version, run_id)` to
+// prevent same-name overwrites across runs or case versions.
+priv fn kb_search_archive_failure(
+    data_dir: str,
+    project_id: str,
+    case_id: str,
+    case_version: str,
+    run_id: str,
+    summary: str,
+) -> KbFileResult needs { std.sys.Fs } {
+    if !is_valid_id(project_id) {
+        return kb_file_fail(400, "invalid_project_id", "")
+    }
+    let init_res = kb_file_init_layout(data_dir, project_id)
+    if !init_res.ok { return init_res }
+    let s_ver = kb_search_safe_slug(case_version, "v0")
+    let s_run = kb_search_safe_slug(run_id, "run_0")
+    let s_case = scrub_text(case_id, 128)
+    let rel_path = "failures/fail_${s_ver}_${s_run}.md"
+    let doc_id = "fail_${project_id}_${s_ver}_${s_run}"
+    let body = "# Failure: $s_case ($s_ver / $s_run)\n\n"
+    body.push("- project_id: $project_id\n")
+    body.push("- case_id: $s_case\n")
+    body.push("- case_version: $s_ver\n")
+    body.push("- run_id: $s_run\n\n")
+    body.push("${scrub_multiline(summary, 65536)}\n")
+    let md_content = kb_file_serialize_doc(KbFileDoc {
+        meta: KbFileMeta {
+            id: doc_id,
+            doc_type: "failure",
+            status: "pending_review",
+            source: "run:$s_run",
+            updated_at: "",
+        },
+        body: body,
+    })
+    let .Some(full) = kb_file_resolve_path(data_dir, project_id, rel_path) else {
+        return kb_file_fail(400, "path_outside_root", rel_path)
+    }
+    if kb_file_exists_any(full) {
+        if kb_file_read_checked(full) is .Some(existing) {
+            if kb_file_content_revision(existing) == kb_file_content_revision(md_content) {
+                return KbFileResult {
+                    ok: true,
+                    status: 200,
+                    error: "",
+                    path: rel_path,
+                    revision: kb_file_content_revision(existing),
+                    current_revision: "",
+                    conflict_path: "",
+                }
+            }
+        }
+        return kb_file_save_checked(data_dir, project_id, rel_path, md_content, "new")
+    }
+    kb_file_save_checked(data_dir, project_id, rel_path, md_content, "new")
+}
+
+// ============================================================================
+// B3: Three-way degradable search
+//   Route 1: ripgrep fixed-string (argv separated, no shell)
+//   Route 2: Blood raw text scan (UTF-8 exact substring / ASCII case-insensitive)
+//   Route 3: independent bsqlite FTS5 (unicode61) incremental & full rebuild
+// ============================================================================
+
+priv fn kb_search_fts_db_path(data_dir: str, project_id: str) -> Option<str> {
+    if data_dir.trim() == "" || !is_valid_id(project_id) { return .None }
+    let proj_dir = std.path.join(std.path.join(strip_trailing_slash(data_dir), "projects"), project_id)
+    .Some(std.path.join(proj_dir, "knowledge_fts.db"))
+}
+
+priv fn kb_search_fts_ensure_schema(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    let _ = db.exec(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS kb_fts USING fts5(rel_path UNINDEXED, doc_id, doc_type, status, content_revision UNINDEXED, body, tokenize='unicode61')"
+    ) ?? return false
+    true
+}
+
+priv fn kb_search_fts_escape_query(raw: str) -> str {
+    let clean = raw.trim().replace("\"", "\"\"")
+    "\"$clean\""
+}
+
+priv fn kb_search_fts_upsert(
+    data_dir: str,
+    project_id: str,
+    rel_path: str,
+) -> bool needs { std.sys.Fs } {
+    let .Some(db_path) = kb_search_fts_db_path(data_dir, project_id) else { return false }
+    let .Some(clean_rel) = kb_file_validate_rel_path(rel_path) else { return false }
+    if kb_file_is_archive_path(clean_rel) { return false }
+    let .Some(full) = kb_file_resolve_path(data_dir, project_id, clean_rel) else { return false }
+    let .Some(raw) = kb_file_read_checked(full) else { return false }
+    let doc = kb_file_parse_doc(raw)
+    let rev = kb_file_content_revision(raw)
+    let parent = std.path.parent(db_path) ?? return false
+    if !kb_file_ensure_dir(parent) { return false }
+    let db = bsqlite.Database.open_rw(db_path) ?? return false
+    defer db.close()
+    if !kb_search_fts_ensure_schema(mut db) { return false }
+    let _ = db.exec("BEGIN IMMEDIATE") ?? return false
+    let del_params = [bsqlite.OwnedVal.text(clean_rel.clone())]
+    let _ = db.exec_params("DELETE FROM kb_fts WHERE rel_path = ?", del_params) ?? return false
+    let ins_params = [
+        bsqlite.OwnedVal.text(clean_rel),
+        bsqlite.OwnedVal.text(doc.meta.id),
+        bsqlite.OwnedVal.text(doc.meta.doc_type),
+        bsqlite.OwnedVal.text(doc.meta.status),
+        bsqlite.OwnedVal.text(rev),
+        bsqlite.OwnedVal.text(doc.body),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO kb_fts (rel_path, doc_id, doc_type, status, content_revision, body) VALUES (?, ?, ?, ?, ?, ?)",
+        ins_params,
+    ) ?? return false
+    let _ = db.exec("COMMIT") ?? return false
+    true
+}
+
+priv fn kb_search_fts_clear(data_dir: str, project_id: str) -> bool needs { std.sys.Fs } {
+    let .Some(db_path) = kb_search_fts_db_path(data_dir, project_id) else { return false }
+    if !kb_file_exists_any(db_path) { return true }
+    let _removed = try { std.sys.Fs.remove(db_path)?; true } catch { std.sys.IoError { .. } => false }
+    _removed
+}
+
+priv fn kb_search_fts_rebuild(data_dir: str, project_id: str) -> bool needs { std.sys.Fs } {
+    let .Some(root) = kb_file_root(data_dir, project_id) else { return false }
+    let .Some(db_path) = kb_search_fts_db_path(data_dir, project_id) else { return false }
+    let parent = std.path.parent(db_path) ?? return false
+    if !kb_file_ensure_dir(parent) { return false }
+    let db = bsqlite.Database.open_rw(db_path) ?? return false
+    defer db.close()
+    if !kb_search_fts_ensure_schema(mut db) { return false }
+    let _ = db.exec("BEGIN IMMEDIATE") ?? return false
+    let _ = db.exec("DELETE FROM kb_fts") ?? return false
+    let files: Vec<str> = []
+    if kb_file_exists_any(root) {
+        kb_file_collect_md_files(root, "", mut files, 0)
+    }
+    let i: u64 = 0
+    while i < files.len() {
+        let rel = files[i]
+        let full = std.path.join(root, rel)
+        if kb_file_read_checked(full) is .Some(raw) {
+            let doc = kb_file_parse_doc(raw)
+            let rev = kb_file_content_revision(raw)
+            let params = [
+                bsqlite.OwnedVal.text(rel.clone()),
+                bsqlite.OwnedVal.text(doc.meta.id),
+                bsqlite.OwnedVal.text(doc.meta.doc_type),
+                bsqlite.OwnedVal.text(doc.meta.status),
+                bsqlite.OwnedVal.text(rev),
+                bsqlite.OwnedVal.text(doc.body),
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO kb_fts (rel_path, doc_id, doc_type, status, content_revision, body) VALUES (?, ?, ?, ?, ?, ?)",
+                params,
+            ) ?? return false
+        }
+        i += 1
+    }
+    let _ = db.exec("COMMIT") ?? return false
+    true
+}
+
+// Route 2: Pure Blood raw text scan (supports exact Chinese short words).
+priv fn kb_search_scan(data_dir: str, q: KbSearchQuery) -> KbSearchResponse needs { std.sys.Fs } {
+    let .Some(root) = kb_file_root(data_dir, q.project_id) else {
+        return KbSearchResponse { ok: false, route_used: "scan", degraded: false, reason: "invalid_project_id", hits: [] }
+    }
+    if !kb_file_exists_any(root) {
+        return KbSearchResponse { ok: true, route_used: "scan", degraded: false, reason: "", hits: [] }
+    }
+    let files: Vec<str> = []
+    kb_file_collect_md_files(root, "", mut files, 0)
+    let hits: Vec<KbSearchHit> = []
+    let needle = q.query.trim()
+    let i: u64 = 0
+    while i < files.len() {
+        let rel = files[i]
+        let full = std.path.join(root, rel)
+        if kb_file_read_checked(full) is .Some(raw) {
+            let doc = kb_file_parse_doc(raw)
+            if kb_search_matches_filters(rel, doc, q.page, q.status) {
+                let matched = needle == ""
+                    || kb_search_text_matches(rel, needle)
+                    || kb_search_text_matches(doc.meta.id, needle)
+                    || kb_search_text_matches(doc.body, needle)
+                if matched {
+                    hits.push(KbSearchHit {
+                        rel_path: rel.clone(),
+                        id: doc.meta.id.clone(),
+                        doc_type: doc.meta.doc_type.clone(),
+                        status: doc.meta.status.clone(),
+                        snippet: kb_search_extract_snippet(doc.body, needle),
+                        content_revision: kb_file_content_revision(raw),
+                        score: kb_search_score_doc(rel, doc, needle),
+                        route: "scan",
+                    })
+                }
+            }
+        }
+        i += 1
+    }
+    kb_search_sort_hits(mut hits)
+    KbSearchResponse {
+        ok: true,
+        route_used: "scan",
+        degraded: false,
+        reason: "",
+        hits: kb_search_trim_hits(mut hits, q.limit),
+    }
+}
+
+priv fn kb_search_extract_rg_rel_path(line: str, root: str) -> Option<str> {
+    let nr = strip_trailing_slash(root)
+    let prefix = nr.clone()
+    if !prefix.ends_with("/") { prefix.push("/") }
+    if !line.starts_with(prefix) { return .None }
+    let rest = line[prefix.len()..line.len()]
+    let col = rest.find(":") ?? rest.len()
+    let rel = rest[0..col].trim()
+    let .Some(clean_rel) = kb_file_validate_rel_path(rel) else { return .None }
+    if kb_file_is_archive_path(clean_rel) { return .None }
+    .Some(clean_rel)
+}
+
+// Route 1: ripgrep fixed-string search with strictly separated argv (no shell).
+// Returns .None if rg is unavailable or failed (caller should degrade to Route 2).
+priv fn kb_search_ripgrep(
+    data_dir: str,
+    q: KbSearchQuery,
+    rg_bin: str,
+) -> Option<KbSearchResponse> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(root) = kb_file_root(data_dir, q.project_id) else { return .None }
+    let needle = q.query.trim()
+    if needle == "" || !kb_file_exists_any(root) {
+        return .Some(kb_search_scan(data_dir, q))
+    }
+    let bin = if rg_bin.trim() == "" { "rg" } else { rg_bin.trim() }
+    let cmd = std.sys.command(bin)
+    cmd.args.push("--no-ignore")
+    cmd.args.push("--hidden")
+    cmd.args.push("--fixed-strings")
+    cmd.args.push("--")
+    cmd.args.push(needle.clone())
+    cmd.args.push(root.clone())
+    cmd.timeout_ns = 10_000_000_000
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let code: u8 = match out.status {
+        .Code { code } => code
+        .Signal { number } => 128 + number
+        .Unknown => 2
+    }
+    // ripgrep exit 0 = matches found, 1 = no matches, >=2 = error
+    if code >= 2 { return .None }
+    if code == 1 {
+        return .Some(KbSearchResponse { ok: true, route_used: "rg", degraded: false, reason: "", hits: [] })
+    }
+    let seen: Vec<str> = []
+    let hits: Vec<KbSearchHit> = []
+    let lines = out.stdout.replace("\r\n", "\n").split("\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        if kb_search_extract_rg_rel_path(line, root) is .Some(rel) {
+            if !seen.any({ s => s == rel }) {
+                seen.push(rel.clone())
+                let full = std.path.join(root, rel)
+                if kb_file_read_checked(full) is .Some(raw) {
+                    let doc = kb_file_parse_doc(raw)
+                    if kb_search_matches_filters(rel, doc, q.page, q.status) {
+                        hits.push(KbSearchHit {
+                            rel_path: rel.clone(),
+                            id: doc.meta.id.clone(),
+                            doc_type: doc.meta.doc_type.clone(),
+                            status: doc.meta.status.clone(),
+                            snippet: kb_search_extract_snippet(doc.body, needle),
+                            content_revision: kb_file_content_revision(raw),
+                            score: kb_search_score_doc(rel, doc, needle),
+                            route: "rg",
+                        })
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    kb_search_sort_hits(mut hits)
+    .Some(KbSearchResponse {
+        ok: true,
+        route_used: "rg",
+        degraded: false,
+        reason: "",
+        hits: kb_search_trim_hits(mut hits, q.limit),
+    })
+}
+
+// Route 3: independent bsqlite FTS5 (unicode61) query.
+// Returns .None if DB is missing/corrupt or FTS5 is unavailable.
+priv fn kb_search_fts_query(
+    data_dir: str,
+    q: KbSearchQuery,
+) -> Option<KbSearchResponse> needs { std.sys.Fs } {
+    let .Some(root) = kb_file_root(data_dir, q.project_id) else { return .None }
+    let .Some(db_path) = kb_search_fts_db_path(data_dir, q.project_id) else { return .None }
+    if !kb_file_exists_any(db_path) { return .None }
+    let needle = q.query.trim()
+    if needle == "" {
+        return .Some(kb_search_scan(data_dir, q))
+    }
+    // `unicode61` does not segment unspaced Chinese short words; degrade cleanly to scan.
+    if kb_search_has_non_ascii(needle) { return .None }
+    let db = bsqlite.Database.open(db_path) ?? return .None
+    defer db.close()
+    let fts_q = kb_search_fts_escape_query(needle)
+    let params = [bsqlite.OwnedVal.text(fts_q)]
+    let rs = db.query_params(
+        "SELECT rel_path, doc_id, doc_type, status, content_revision, body FROM kb_fts WHERE kb_fts MATCH ? LIMIT 100",
+        params,
+    ) ?? return .None
+    let hits: Vec<KbSearchHit> = []
+    let i: u64 = 0
+    while i < rs.len() {
+        let rel = (rs.cell(i, 0) ?? { i += 1; continue }).as_str() ?? { i += 1; continue }
+        let doc_id = (rs.cell(i, 1) ?? { i += 1; continue }).as_str() ?? ""
+        let doc_type = (rs.cell(i, 2) ?? { i += 1; continue }).as_str() ?? ""
+        let status = (rs.cell(i, 3) ?? { i += 1; continue }).as_str() ?? ""
+        let rev = (rs.cell(i, 4) ?? { i += 1; continue }).as_str() ?? ""
+        let body = (rs.cell(i, 5) ?? { i += 1; continue }).as_str() ?? ""
+        let .Some(clean_rel) = kb_file_validate_rel_path(rel) else { i += 1; continue }
+        if kb_file_is_archive_path(clean_rel) { i += 1; continue }
+        let doc = KbFileDoc {
+            meta: KbFileMeta { id: doc_id.clone(), doc_type: doc_type.clone(), status: status.clone(), source: "", updated_at: "" },
+            body: body.clone(),
+        }
+        if kb_search_matches_filters(clean_rel, doc, q.page, q.status) {
+            let full = std.path.join(root, clean_rel)
+            if kb_file_exists_any(full) {
+                hits.push(KbSearchHit {
+                    rel_path: clean_rel.clone(),
+                    id: doc_id.clone(),
+                    doc_type: doc_type.clone(),
+                    status: status.clone(),
+                    snippet: kb_search_extract_snippet(body, needle),
+                    content_revision: rev.clone(),
+                    score: kb_search_score_doc(clean_rel, doc, needle),
+                    route: "fts5",
+                })
+            }
+        }
+        i += 1
+    }
+    kb_search_sort_hits(mut hits)
+    .Some(KbSearchResponse {
+        ok: true,
+        route_used: "fts5",
+        degraded: false,
+        reason: "",
+        hits: kb_search_trim_hits(mut hits, q.limit),
+    })
+}
+
+// Unified degradable search entry point.
+// - `prefer_route == "fts5"`: tries FTS5 -> degrades to ripgrep -> degrades to scan.
+// - `prefer_route == "scan"`: runs pure Blood scan directly.
+// - default (`""` or `"rg"`): tries ripgrep -> degrades to scan.
+priv fn kb_search_execute(
+    data_dir: str,
+    q: KbSearchQuery,
+    rg_bin: str,
+    prefer_route: str,
+) -> KbSearchResponse needs { std.sys.Fs, std.sys.Process } {
+    if !is_valid_id(q.project_id) {
+        return KbSearchResponse { ok: false, route_used: "", degraded: false, reason: "invalid_project_id", hits: [] }
+    }
+    let route = std.text.ascii_lower_str(prefer_route.trim())
+    if route == "scan" {
+        return kb_search_scan(data_dir, q)
+    }
+    if route == "fts5" {
+        if kb_search_fts_query(data_dir, q) is .Some(res) {
+            return res
+        }
+        if kb_search_ripgrep(data_dir, q, rg_bin) is .Some(res) {
+            res.degraded = true
+            res.reason = "fts5_unavailable_fallback_rg"
+            return res
+        }
+        let res = kb_search_scan(data_dir, q)
+        res.degraded = true
+        res.reason = "fts5_and_rg_unavailable_fallback_scan"
+        return res
+    }
+    if kb_search_ripgrep(data_dir, q, rg_bin) is .Some(res) {
+        return res
+    }
+    let res = kb_search_scan(data_dir, q)
+    res.degraded = true
+    res.reason = "rg_unavailable_fallback_scan"
+    res
+}
+
+// ============================================================================
+// B4: Knowledge utilization metering
+// ============================================================================
+
+priv fn kb_search_ratio_opt(numer: u64, denom: u64) -> Option<f64> {
+    if denom == 0 { return .None }
+    .Some(numer.to_f64() / denom.to_f64())
+}
+
+// Deduplicates events within the same task by `(task_id, knowledge_id, knowledge_version, stage)`
+// and computes:
+//   - `adoption_rate = used / read`
+//   - `matched_adoption = used / matched`
+//   - `execution_conversion = executed / used`
+// Zero denominators return `Option.None` (N/A).
+priv fn kb_search_calc_utilization(events: Vec<KbSearchUtilEvent>) -> KbSearchUtilMetrics {
+    let seen_read: Vec<str> = []
+    let seen_matched: Vec<str> = []
+    let seen_used: Vec<str> = []
+    let seen_exec: Vec<str> = []
+    let i: u64 = 0
+    while i < events.len() {
+        let ev = events[i]
+        let stage = std.text.ascii_lower_str(ev.stage.trim())
+        let tid = ev.task_id.trim()
+        let kid = ev.knowledge_id.trim()
+        let kver = ev.knowledge_version.trim()
+        if tid != "" && kid != "" {
+            let key = "$tid\u{1f}$kid\u{1f}$kver"
+            if stage == "read" {
+                if !seen_read.any({ s => s == key }) { seen_read.push(key) }
+            } else if stage == "matched" {
+                if !seen_matched.any({ s => s == key }) { seen_matched.push(key) }
+            } else if stage == "used" {
+                if !seen_used.any({ s => s == key }) { seen_used.push(key) }
+            } else if stage == "executed" {
+                if !seen_exec.any({ s => s == key }) { seen_exec.push(key) }
+            }
+        }
+        i += 1
+    }
+    let read_n = seen_read.len()
+    let matched_n = seen_matched.len()
+    let used_n = seen_used.len()
+    let exec_n = seen_exec.len()
+    KbSearchUtilMetrics {
+        read_count: read_n,
+        matched_count: matched_n,
+        used_count: used_n,
+        executed_count: exec_n,
+        adoption_rate: kb_search_ratio_opt(used_n, read_n),
+        matched_adoption: kb_search_ratio_opt(used_n, matched_n),
+        execution_conversion: kb_search_ratio_opt(exec_n, used_n),
+    }
+}

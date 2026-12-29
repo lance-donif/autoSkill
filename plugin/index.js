@@ -1,10 +1,10 @@
 // Thin pure-JavaScript DeepSeek Harness (DSH 0.2–0.4) plugin host adapter for autoSkill Blood.
 // Blood (autoskill-blood) remains the single business backend; zero TypeScript is required.
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url));
@@ -403,3 +403,94 @@ export function apply(ctx, rawConfig) {
     };
   }, 'autoskill: blood dashboard lifecycle');
 }
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '::ffff:127.0.0.1', '[::1]']);
+
+export function isLoopbackAddress(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim().toLowerCase();
+  if (!trimmed) return false;
+  if (LOOPBACK_HOSTS.has(trimmed)) return true;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function verifyHostToken(provided, expected) {
+  if (typeof provided !== 'string' || typeof expected !== 'string') return false;
+  if (!provided || !expected) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+export function resolveScopedPath(baseDir, candidate) {
+  if (typeof baseDir !== 'string' || !baseDir.trim()) {
+    throw new Error('autoSkill 路径边界无效：缺少 baseDir');
+  }
+  if (typeof candidate !== 'string' || !candidate.trim() || candidate.includes('\0')) {
+    throw new Error('autoSkill 路径无效：已拒绝访问');
+  }
+  const base = resolve(baseDir);
+  const target = resolve(base, candidate);
+  if (target !== base && !target.startsWith(base + sep)) {
+    throw new Error('autoSkill 路径越界：已拒绝访问');
+  }
+  return target;
+}
+
+export function redactSensitiveText(input) {
+  if (typeof input !== 'string' || !input) return '';
+  return input
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]')
+    .replace(/((?:AUTOSKILL_HOST_TOKEN|x-autoskill-token|authorization)\s*[:=]\s*['"]?)[^\s'",;&]+/gi, '$1[REDACTED]')
+    .replace(/([?&](?:token|access_token|api_key|apikey|password|secret)=)[^&#\s]+/gi, '$1[REDACTED]')
+    .replace(/\b(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b/g, '[REDACTED]');
+}
+
+export function buildArtifactRetentionPolicy(projectId, workspace, retentionDays = 14) {
+  const safeProjectId = String(projectId ?? '').trim().replace(/[^A-Za-z0-9_-]+/g, '_');
+  if (!safeProjectId || safeProjectId === '.' || safeProjectId === '..') {
+    throw new Error('autoSkill 项目 ID 无效');
+  }
+  const days = Number.isInteger(retentionDays) ? Math.min(Math.max(retentionDays, 1), 365) : 14;
+  const artifactsDir = resolveScopedPath(workspace, join('artifacts', safeProjectId));
+  return {
+    project_id: safeProjectId,
+    artifacts_dir: artifactsDir,
+    screenshots_dir: resolveScopedPath(artifactsDir, 'screenshots'),
+    logs_dir: resolveScopedPath(artifactsDir, 'logs'),
+    traces_dir: resolveScopedPath(artifactsDir, 'traces'),
+    retention_days: days,
+    redact: true,
+  };
+}
+
+export function validateHostRequest({
+  host,
+  origin,
+  token,
+  expectedToken,
+  targetPath,
+  workspace,
+  allowExternal = false,
+} = {}) {
+  if (allowExternal) return { ok: false, reason: 'external_operation_denied' };
+  if (host !== undefined && !isLoopbackAddress(host)) return { ok: false, reason: 'non_loopback_host' };
+  if (origin !== undefined && !isLoopbackAddress(origin)) return { ok: false, reason: 'non_loopback_origin' };
+  if (!verifyHostToken(token, expectedToken)) return { ok: false, reason: 'invalid_host_token' };
+  if (targetPath !== undefined) {
+    try {
+      const resolvedPath = resolveScopedPath(workspace, targetPath);
+      return { ok: true, resolvedPath };
+    } catch {
+      return { ok: false, reason: 'path_out_of_scope' };
+    }
+  }
+  return { ok: true };
+}
+

@@ -122,3 +122,66 @@ test('export-report --view-json renders without SQLite, rejects empty recording_
   assert.deepEqual(Buffer.from(b64, 'base64'), xlsxBytes);
 });
 
+test('export-report --view-json passes through precomputed verdict, evidence_status, test_type, and summary without recomputation', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'autoskill-report-precomputed-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const viewPath = join(dir, 'precomputed-view.json');
+  const outDir = join(dir, 'out');
+  const view = {
+    project: { id: 'p-pre', name: '预计算视图项目', base_url: 'http://example.test' },
+    summary: {
+      cases: 3,
+      passed: 1,
+      failed: 0,
+      blocked: 1,
+      unverified: 1,
+      unrun: 0,
+      total_ui_steps: 12,
+      bugs: 0,
+      locator_issues: 0,
+      reported_runs: ['run-pre-1'],
+    },
+    cases: [
+      { id: 'c1', project_id: 'p-pre', title: '预判通过', kind: 'ui', test_type: '核心回归', verdict: 'passed', evidence_status: 'verified' },
+      { id: 'c2', project_id: 'p-pre', title: '预判阻塞', kind: 'ui', test_type: '权限校验', verdict: 'blocked', evidence_status: 'missing_secret' },
+      { id: 'c3', project_id: 'p-pre', title: '预判过期证据', kind: 'ui', verdict: 'stale_evidence', evidence_status: 'stale_evidence' },
+    ],
+    // Deliberately conflicting raw runs to prove --view-json trusts precomputed verdict/summary directly
+    recordings: [],
+    runs: [
+      { id: 'stale-run', project_id: 'p-pre', case_id: 'c1', recording_id: '', status: 'failed', reason: 'should_be_ignored' },
+    ],
+  };
+  await writeFile(viewPath, JSON.stringify(view), 'utf8');
+
+  const { stdout } = await execFileAsync(process.execPath, [REPORT_SCRIPT, '--view-json', viewPath, '--out-dir', outDir]);
+  const result = JSON.parse(stdout);
+  assert.equal(result.ok, true);
+  assert.equal(result.cases, 3);
+  assert.equal(result.passed, 1);
+  assert.equal(result.failed, 0);
+  assert.equal(result.blocked, 1);
+  assert.equal(result.unverified, 1);
+  assert.equal(result.unrun, 0);
+  assert.equal(result.total_ui_steps, 12);
+  assert.deepEqual(result.reported_runs, ['run-pre-1']);
+
+  const summaryMd = await readFile(join(outDir, '测试简报.md'), 'utf8');
+  assert.match(summaryMd, /通过 \*\*1\*\*/);
+  assert.match(summaryMd, /阻塞 \*\*1\*\*/);
+  assert.match(summaryMd, /待核实 \*\*1\*\*/);
+  assert.match(summaryMd, /\| 核心回归 \|/);
+  assert.match(summaryMd, /\| 权限校验 \|/);
+  assert.match(summaryMd, /\| unspecified \|/);
+  assert.match(summaryMd, /证据过期/);
+
+  const xlsxBytes = await readFile(join(outDir, '测试用例.xlsx'));
+  const files = unzipEntries(xlsxBytes);
+  const sheet = files.get('xl/worksheets/sheet1.xml');
+  assert.match(sheet, /证据状态：verified/);
+  assert.match(sheet, /证据状态：missing_secret/);
+  assert.match(sheet, /证据状态：stale_evidence/);
+});
+
+

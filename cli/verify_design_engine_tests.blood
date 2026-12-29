@@ -1,0 +1,243 @@
+namespace autoskill_bin
+
+// ============================================================================
+// verify_design_engine_tests.blood — Exhaustive C2 tests for design_engine.blood
+//
+// Verifies:
+//   1. Inspection interval 3-point BVA reproduces exact 7 values
+//   2. Orthogonal L4 (4 rows, 3 binary factors): every factor pair hits each
+//      level pair exactly 1 time
+//   3. Orthogonal L9 (9 rows, 4 ternary factors): every factor pair hits each
+//      level pair exactly 1 time
+//   4. Constrained mixed-level Pairwise: 100% valid pair coverage & 0 violations
+//   5. Decision table generation with rule_source, business_assertions, cleanup
+//   6. State transition testing (valid + invalid negative transitions)
+//   7. Plaintext credentials rejected; ${ENV:VAR_NAME} placeholders accepted
+// ============================================================================
+
+priv fn design_eng_test_oa_exact_once(
+    factors: Vec<design_eng_Factor>,
+    cases: Vec<design_eng_Case>
+) {
+    let n = factors.len()
+    let i: u64 = 0
+    while i < n {
+        let j = i + 1
+        while j < n {
+            for va in factors[i].values {
+                for vb in factors[j].values {
+                    let count: u64 = 0
+                    for c in cases {
+                        let ca = design_eng_find_kv_value(c.test_data, factors[i].name) ?? ""
+                        let cb = design_eng_find_kv_value(c.test_data, factors[j].name) ?? ""
+                        if ca == va && cb == vb {
+                            count += 1
+                        }
+                    }
+                    assert count == 1
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+test "design_engine: inspection interval 3-point BVA produces exact 7 values" {
+    let res = design_eng_int_bva(design_eng_IntSpec {
+        field: "interval_minutes",
+        min: 5,
+        max: 1440,
+        accept: "任务保存成功",
+        reject: "返回 422 拒绝保存",
+        rule_source: "REQ-INSPECT-001"
+    })
+    assert res.errors.len() == 0
+    assert res.cases.len() == 7
+
+    let expected_vals: Vec<str> = ["4", "5", "6", "1439", "1440", "1441", "722"]
+    let idx: u64 = 0
+    for ev in expected_vals {
+        let c = res.cases[idx].clone()
+        let v = design_eng_find_kv_value(c.test_data, "interval_minutes") ?? ""
+        assert v == ev
+        assert c.rule_source == "REQ-INSPECT-001"
+        assert c.status == "draft"
+        assert c.steps.len() > 0
+        assert c.business_assertions.len() == 1
+        assert c.cleanup.len() > 0
+        assert design_eng_case_is_secret_safe(c)
+        idx += 1
+    }
+    // Lower/upper out-of-range rejected; interior accepted
+    assert res.cases[0].business_assertions[0] == "返回 422 拒绝保存"
+    assert res.cases[1].business_assertions[0] == "任务保存成功"
+    assert res.cases[5].business_assertions[0] == "返回 422 拒绝保存"
+    assert res.cases[6].method == "等价类/有效"
+}
+
+test "design_engine: orthogonal L4 generates 4 rows with every pair exactly once" {
+    let factors: Vec<design_eng_Factor> = [
+        design_eng_Factor { name: "notify", values: ["true", "false"] },
+        design_eng_Factor { name: "retry", values: ["on", "off"] },
+        design_eng_Factor { name: "headless", values: ["yes", "no"] }
+    ]
+    let res = design_eng_orthogonal_l4(
+        factors,
+        "REQ-OA-L4",
+        "组合执行符合业务预期",
+        [],
+        []
+    )
+    assert res.errors.len() == 0
+    assert res.cases.len() == 4
+    design_eng_test_oa_exact_once(factors, res.cases)
+    assert res.cases[0].method == "正交 L4"
+    assert res.cases[0].status == "draft"
+}
+
+test "design_engine: orthogonal L9 generates 9 rows with every pair exactly once" {
+    let factors: Vec<design_eng_Factor> = [
+        design_eng_Factor { name: "env", values: ["dev", "staging", "prod"] },
+        design_eng_Factor { name: "channel", values: ["email", "webhook", "sms"] },
+        design_eng_Factor { name: "severity", values: ["low", "medium", "high"] },
+        design_eng_Factor { name: "format", values: ["json", "html", "text"] }
+    ]
+    let res = design_eng_orthogonal_l9(
+        factors,
+        "REQ-OA-L9",
+        "组合通知内容完整且格式正确",
+        [],
+        []
+    )
+    assert res.errors.len() == 0
+    assert res.cases.len() == 9
+    design_eng_test_oa_exact_once(factors, res.cases)
+    assert res.cases[0].method == "正交 L9"
+    assert res.cases[0].rule_source == "REQ-OA-L9"
+}
+
+test "design_engine: constrained mixed-level pairwise achieves 100% valid pair coverage and 0 violations" {
+    let factors: Vec<design_eng_Factor> = [
+        design_eng_Factor { name: "os", values: ["linux", "macos", "windows"] },
+        design_eng_Factor { name: "browser", values: ["chromium", "firefox", "webkit"] },
+        design_eng_Factor { name: "auth", values: ["cookie", "bearer"] },
+        design_eng_Factor { name: "locale", values: ["zh-CN", "en-US"] }
+    ]
+    let constraints: Vec<design_eng_Constraint> = [
+        design_eng_Constraint { factor_a: "os", value_a: "linux", factor_b: "browser", value_b: "webkit" },
+        design_eng_Constraint { factor_a: "os", value_a: "windows", factor_b: "browser", value_b: "webkit" },
+        design_eng_Constraint { factor_a: "browser", value_a: "firefox", factor_b: "auth", value_b: "bearer" }
+    ]
+    let res = design_eng_pairwise(
+        factors,
+        constraints,
+        "REQ-PAIRWISE-001",
+        "合法组合执行通过",
+        [],
+        []
+    )
+    assert res.errors.len() == 0
+    assert res.cases.len() > 0
+    let stats = design_eng_pairwise_stats(factors, constraints, res.cases)
+    assert stats.violations == 0
+    assert stats.total_valid_pairs > 0
+    assert stats.covered_valid_pairs == stats.total_valid_pairs
+}
+
+test "design_engine: decision table produces structured draft cases" {
+    let rows: Vec<design_eng_DecisionRow> = [
+        design_eng_DecisionRow {
+            id: "DT-AUTH-1",
+            conditions: [
+                design_eng_Kv { key: "role", value: "admin" },
+                design_eng_Kv { key: "api_token", value: r"${ENV:ADMIN_TOKEN}" }
+            ],
+            expected_actions: ["HTTP 200", "允许修改系统配置"],
+            rule_source: "REQ-AUTH-001"
+        },
+        design_eng_DecisionRow {
+            id: "DT-AUTH-2",
+            conditions: [
+                design_eng_Kv { key: "role", value: "viewer" },
+                design_eng_Kv { key: "api_token", value: r"${ENV:VIEWER_TOKEN}" }
+            ],
+            expected_actions: ["HTTP 403", "拒绝修改并记录审计日志"],
+            rule_source: "REQ-AUTH-001"
+        }
+    ]
+    let res = design_eng_decision_table(rows, "REQ-AUTH-001", [], [])
+    assert res.errors.len() == 0
+    assert res.cases.len() == 2
+    assert res.cases[0].method == "决策表"
+    assert res.cases[0].business_assertions.len() == 2
+    assert res.cases[1].id == "DT-AUTH-2"
+    assert design_eng_case_is_secret_safe(res.cases[0])
+}
+
+test "design_engine: state transitions emit both valid and invalid negative cases" {
+    let transitions: Vec<design_eng_Transition> = [
+        design_eng_Transition {
+            from_state: "draft",
+            event: "start_record",
+            to_state: "recording",
+            valid: true,
+            expected_assertion: "会话进入 recording 状态",
+            rule_source: "REQ-REC-SM"
+        },
+        design_eng_Transition {
+            from_state: "recording",
+            event: "finish",
+            to_state: "finalized",
+            valid: true,
+            expected_assertion: "会话固化为 finalized 并生成脚本",
+            rule_source: "REQ-REC-SM"
+        },
+        design_eng_Transition {
+            from_state: "finalized",
+            event: "undo",
+            to_state: "",
+            valid: false,
+            expected_assertion: "返回 409 拒绝回退",
+            rule_source: "REQ-REC-SM"
+        }
+    ]
+    let res = design_eng_state_transitions(transitions, "REQ-REC-SM", [])
+    assert res.errors.len() == 0
+    assert res.cases.len() == 3
+    assert res.cases[0].method == "状态转换(合法)"
+    assert res.cases[2].method == "状态转换(非法负例)"
+    assert res.cases[2].business_assertions[0] == "返回 409 拒绝回退"
+}
+
+test "design_engine: rejects plaintext credentials and only allows ENV placeholders" {
+    let bad_factor: Vec<design_eng_Factor> = [
+        design_eng_Factor { name: "password", values: ["hunter2-plain"] },
+        design_eng_Factor { name: "mode", values: ["fast", "slow"] }
+    ]
+    let res_bad = design_eng_pairwise(bad_factor, [], "REQ-SEC", "ok", [], [])
+    assert res_bad.errors.len() > 0
+    assert res_bad.cases.len() == 0
+
+    let bad_dt: Vec<design_eng_DecisionRow> = [
+        design_eng_DecisionRow {
+            conditions: [design_eng_Kv { key: "token", value: "sk-plaintext-123" }],
+            expected_actions: ["HTTP 401"],
+            rule_source: "REQ-SEC"
+        }
+    ]
+    let res_dt = design_eng_decision_table(bad_dt, "REQ-SEC", [], [])
+    assert res_dt.errors.len() > 0
+    assert res_dt.cases.len() == 0
+
+    let good_factor: Vec<design_eng_Factor> = [
+        design_eng_Factor { name: "password", values: [r"${ENV:TEST_PASS_A}", r"${ENV:TEST_PASS_B}"] },
+        design_eng_Factor { name: "mode", values: ["fast", "slow"] }
+    ]
+    let res_good = design_eng_pairwise(good_factor, [], "REQ-SEC", "ok", [], [])
+    assert res_good.errors.len() == 0
+    assert res_good.cases.len() > 0
+    for c in res_good.cases {
+        assert design_eng_case_is_secret_safe(c)
+    }
+}

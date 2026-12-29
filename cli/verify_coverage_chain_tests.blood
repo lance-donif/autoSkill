@@ -1,0 +1,225 @@
+namespace autoskill_bin
+
+// ============================================================================
+// verify_coverage_chain_tests.blood — C3 regression tests for coverage_chain.blood
+//
+// Covers:
+//   1. Full 6-layer link chain: Requirement -> TestObligation -> CaseVersion -> Step -> Assertion -> Evidence
+//   2. draft cases excluded from executed_count and designed_count
+//   3. Zero denominator returns .None and "N/A" (never fake 0% / 100%)
+//   4. blocked and unverified counted independently (never folded into unrun)
+//   5. No title lexical guessing (only explicit test_type / method)
+//   6. JSON serialization via cov_chain_to_json
+// ============================================================================
+
+test "cov_chain: 6-layer link connects Requirement to Evidence and computes exact rates" {
+    let reqs: Vec<cov_chain_Requirement> = [
+        cov_chain_Requirement { requirement_id: "req_auth", project_id: "p_cov", title: "Login flow" }
+    ]
+    let obs: Vec<cov_chain_TestObligation> = [
+        cov_chain_TestObligation { obligation_id: "ob_login_ok", project_id: "p_cov", requirement_id: "req_auth", test_type: "functional", method: "ui" },
+        cov_chain_TestObligation { obligation_id: "ob_login_bad", project_id: "p_cov", requirement_id: "req_auth", test_type: "negative", method: "api" }
+    ]
+    let cases: Vec<cov_chain_CaseVersion> = [
+        cov_chain_CaseVersion {
+            case_id: "c_login_ok",
+            project_id: "p_cov",
+            obligation_id: "ob_login_ok",
+            case_version: "v1",
+            recording_version: "r1",
+            title: "Valid login",
+            test_type: "functional",
+            method: "ui",
+            lifecycle: "finalized"
+        },
+        cov_chain_CaseVersion {
+            case_id: "c_login_bad",
+            project_id: "p_cov",
+            obligation_id: "ob_login_bad",
+            case_version: "v1",
+            api_version: "a1",
+            title: "Invalid password",
+            test_type: "negative",
+            method: "api",
+            lifecycle: "finalized"
+        }
+    ]
+    let steps: Vec<cov_chain_Step> = [
+        cov_chain_Step { step_id: "s1", project_id: "p_cov", case_id: "c_login_ok", case_version: "v1", index: 0, action: "fill" },
+        cov_chain_Step { step_id: "s2", project_id: "p_cov", case_id: "c_login_ok", case_version: "v1", index: 1, action: "click" },
+        cov_chain_Step { step_id: "s3", project_id: "p_cov", case_id: "c_login_bad", case_version: "v1", index: 0, action: "request" }
+    ]
+    let assertions: Vec<cov_chain_Assertion> = [
+        cov_chain_Assertion { assertion_id: "a1", project_id: "p_cov", case_id: "c_login_ok", case_version: "v1", step_id: "s2", kind: "ui_text" },
+        cov_chain_Assertion { assertion_id: "a2", project_id: "p_cov", case_id: "c_login_bad", case_version: "v1", step_id: "s3", kind: "json_check" }
+    ]
+    let evidences: Vec<cov_chain_Evidence> = [
+        cov_chain_Evidence { evidence_id: "e1", project_id: "p_cov", case_id: "c_login_ok", case_version: "v1", assertion_id: "a1", run_id: "run_1", recording_id: "rec_1", recording_version: "r1", status: "passed" }
+    ]
+    let recs: Vec<VerdictRecordingMeta> = [
+        VerdictRecordingMeta { recording_id: "rec_1", project_id: "p_cov", case_id: "c_login_ok", recording_version: "r1" },
+        VerdictRecordingMeta { recording_id: "rec_2", project_id: "p_cov", case_id: "c_login_bad", recording_version: "" }
+    ]
+    let runs: Vec<VerdictRunEvidence> = [
+        VerdictRunEvidence { run_id: "run_1", project_id: "p_cov", case_id: "c_login_ok", status: "passed", kind: "ui", recording_id: "rec_1", case_version: "v1", recording_version: "r1" },
+        VerdictRunEvidence { run_id: "run_2", project_id: "p_cov", case_id: "c_login_bad", status: "failed", reason: "assertion_failed", kind: "api", recording_id: "rec_2", case_version: "v1", api_version: "a1" }
+    ]
+
+    let sum = cov_chain_summarize("p_cov", reqs, obs, cases, steps, assertions, evidences, runs, recs)
+    assert sum.requirement_count == 1
+    assert sum.obligation_count == 2
+    assert sum.case_version_count == 2
+    assert sum.step_count == 3
+    assert sum.assertion_count == 2
+    assert sum.evidence_count == 1
+    assert sum.designed_count == 2
+    assert sum.executed_count == 2
+    assert sum.assertion_passed_count == 1
+    assert sum.failed_count == 1
+    assert sum.blocked_count == 0
+    assert sum.unrun_count == 0
+    assert sum.unverified_count == 0
+    assert sum.execution_rate_label == "100.00%"
+    assert sum.assertion_pass_rate_label == "50.00%"
+    assert sum.obligation_coverage_label == "50.00%"
+    assert sum.links.len() == 2
+    assert sum.links[0].requirement_id == "req_auth"
+    assert sum.links[0].obligation_id == "ob_login_ok"
+    assert sum.links[0].step_count == 2
+    assert sum.links[0].assertion_count == 1
+    assert sum.links[0].evidence_count == 1
+    assert sum.links[0].verdict == "passed"
+    assert sum.links[1].verdict == "failed"
+
+    let json = cov_chain_to_json(sum)
+    assert json.contains("\"designed_count\":2")
+    assert json.contains("\"assertion_passed_count\":1")
+    assert json.contains("\"execution_rate_label\":\"100.00%\"")
+}
+
+test "cov_chain: draft cases never count toward executed_count or designed_count" {
+    let reqs: Vec<cov_chain_Requirement> = []
+    let obs: Vec<cov_chain_TestObligation> = []
+    let cases: Vec<cov_chain_CaseVersion> = [
+        cov_chain_CaseVersion {
+            case_id: "c_draft",
+            project_id: "p_draft",
+            case_version: "v1",
+            recording_version: "r1",
+            title: "Draft case with passed run",
+            test_type: "functional",
+            method: "ui",
+            lifecycle: "draft"
+        }
+    ]
+    let steps: Vec<cov_chain_Step> = []
+    let assertions: Vec<cov_chain_Assertion> = []
+    let evidences: Vec<cov_chain_Evidence> = []
+    let recs: Vec<VerdictRecordingMeta> = [
+        VerdictRecordingMeta { recording_id: "rec_d", project_id: "p_draft", case_id: "c_draft", recording_version: "r1" }
+    ]
+    let runs: Vec<VerdictRunEvidence> = [
+        VerdictRunEvidence { run_id: "run_d", project_id: "p_draft", case_id: "c_draft", status: "passed", kind: "ui", recording_id: "rec_d", case_version: "v1", recording_version: "r1" }
+    ]
+
+    let sum = cov_chain_summarize("p_draft", reqs, obs, cases, steps, assertions, evidences, runs, recs)
+    assert sum.case_version_count == 1
+    assert sum.draft_count == 1
+    assert sum.designed_count == 0
+    assert sum.executed_count == 0
+    assert sum.assertion_passed_count == 0
+    assert sum.execution_rate_bps is .None
+    assert sum.assertion_pass_rate_bps is .None
+    assert sum.obligation_coverage_bps is .None
+    assert sum.execution_rate_label == "N/A"
+    assert sum.assertion_pass_rate_label == "N/A"
+    assert sum.obligation_coverage_label == "N/A"
+    assert sum.links[0].verdict == "draft"
+}
+
+test "cov_chain: zero denominators return None and N/A rather than fake 0% or 100%" {
+    let empty_reqs: Vec<cov_chain_Requirement> = []
+    let empty_obs: Vec<cov_chain_TestObligation> = []
+    let empty_cases: Vec<cov_chain_CaseVersion> = []
+    let empty_steps: Vec<cov_chain_Step> = []
+    let empty_asrt: Vec<cov_chain_Assertion> = []
+    let empty_ev: Vec<cov_chain_Evidence> = []
+    let empty_runs: Vec<VerdictRunEvidence> = []
+    let empty_recs: Vec<VerdictRecordingMeta> = []
+
+    let sum = cov_chain_summarize("p_empty", empty_reqs, empty_obs, empty_cases, empty_steps, empty_asrt, empty_ev, empty_runs, empty_recs)
+    assert sum.designed_count == 0
+    assert sum.executed_count == 0
+    assert sum.obligation_count == 0
+    assert sum.execution_rate_bps is .None
+    assert sum.assertion_pass_rate_bps is .None
+    assert sum.obligation_coverage_bps is .None
+    assert sum.execution_rate_label == "N/A"
+    assert sum.assertion_pass_rate_label == "N/A"
+    assert sum.obligation_coverage_label == "N/A"
+
+    let json = cov_chain_to_json(sum)
+    assert json.contains("\"execution_rate_label\":\"N/A\"")
+    assert json.contains("\"assertion_pass_rate_label\":\"N/A\"")
+    assert json.contains("\"obligation_coverage_label\":\"N/A\"")
+}
+
+test "cov_chain: blocked and unverified count independently and never fold into unrun" {
+    let reqs: Vec<cov_chain_Requirement> = []
+    let obs: Vec<cov_chain_TestObligation> = []
+    let cases: Vec<cov_chain_CaseVersion> = [
+        cov_chain_CaseVersion { case_id: "c_blk", project_id: "p_ind", case_version: "v1", test_type: "functional", method: "ui", lifecycle: "finalized" },
+        cov_chain_CaseVersion { case_id: "c_unv", project_id: "p_ind", case_version: "v1", test_type: "functional", method: "ui", lifecycle: "finalized" },
+        cov_chain_CaseVersion { case_id: "c_unr", project_id: "p_ind", case_version: "v1", test_type: "functional", method: "ui", lifecycle: "finalized" }
+    ]
+    let steps: Vec<cov_chain_Step> = []
+    let assertions: Vec<cov_chain_Assertion> = []
+    let evidences: Vec<cov_chain_Evidence> = []
+    let recs: Vec<VerdictRecordingMeta> = []
+    let runs: Vec<VerdictRunEvidence> = [
+        VerdictRunEvidence { run_id: "r_blk", project_id: "p_ind", case_id: "c_blk", status: "blocked", reason: "env_down", case_version: "v1" },
+        // Empty recording_id on passed run -> unverified, NOT passed and NOT unrun.
+        VerdictRunEvidence { run_id: "r_unv", project_id: "p_ind", case_id: "c_unv", status: "passed", recording_id: "", case_version: "v1" }
+    ]
+
+    let sum = cov_chain_summarize("p_ind", reqs, obs, cases, steps, assertions, evidences, runs, recs)
+    assert sum.designed_count == 3
+    assert sum.executed_count == 0
+    assert sum.blocked_count == 1
+    assert sum.unverified_count == 1
+    assert sum.unrun_count == 1
+    assert sum.executed_count + sum.blocked_count + sum.unverified_count + sum.unrun_count == sum.designed_count
+    assert sum.execution_rate_label == "0.00%"
+    // executed_count == 0 -> assertion pass rate MUST be N/A, never 0% or 100%.
+    assert sum.assertion_pass_rate_bps is .None
+    assert sum.assertion_pass_rate_label == "N/A"
+}
+
+test "cov_chain: classification never guesses from title keywords" {
+    let reqs: Vec<cov_chain_Requirement> = []
+    let obs: Vec<cov_chain_TestObligation> = []
+    let cases: Vec<cov_chain_CaseVersion> = [
+        cov_chain_CaseVersion {
+            case_id: "c_title_trap",
+            project_id: "p_lex",
+            case_version: "v1",
+            // Title contains "API", "security", "regression", "POST" — must NOT affect classification!
+            title: "API POST security regression SQL injection test",
+            test_type: "",
+            method: "",
+            lifecycle: "finalized"
+        }
+    ]
+    let steps: Vec<cov_chain_Step> = []
+    let assertions: Vec<cov_chain_Assertion> = []
+    let evidences: Vec<cov_chain_Evidence> = []
+    let recs: Vec<VerdictRecordingMeta> = []
+    let runs: Vec<VerdictRunEvidence> = []
+
+    let sum = cov_chain_summarize("p_lex", reqs, obs, cases, steps, assertions, evidences, runs, recs)
+    assert sum.by_type.len() == 1
+    assert sum.by_type[0].test_type == "unspecified"
+    assert sum.by_type[0].method == "unspecified"
+    assert sum.links[0].test_type == "unspecified"
+    assert sum.links[0].method == "unspecified"
+}
