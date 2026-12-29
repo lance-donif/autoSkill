@@ -1,0 +1,306 @@
+namespace autoskill_bin
+
+// ============================================================================
+// verify_knowledge_metrics_tests.blood — Unit tests & 6 Blood VM PBT properties
+// for T06 (cli/knowledge_metrics.blood).
+// ============================================================================
+
+priv fn km_test_make_ku(
+    pid: str,
+    per: str,
+    tid: str,
+    ak: str,
+    kid: str,
+    kver: str,
+    sid: str,
+    cid: str,
+    cver: str,
+    rid: str,
+    rst: str,
+) -> StoreKuRow {
+    StoreKuRow {
+        event_id: store_compute_ku_event_id(pid, per, tid, ak, kid, kver, sid, cid, cver, rid),
+        task_id: tid.clone(),
+        period: per.clone(),
+        project_id: pid.clone(),
+        knowledge_id: kid.clone(),
+        knowledge_version: kver.clone(),
+        snippet_id: sid.clone(),
+        case_id: cid.clone(),
+        case_version: cver.clone(),
+        run_id: rid.clone(),
+        action_kind: ak.clone(),
+        run_status: rst.clone(),
+        recorded_at: "2026-12-29T00:00:00Z"
+    }
+}
+
+priv fn km_test_make_dt(pid: str, per: str, tid: str) -> StoreDesignTaskRow {
+    StoreDesignTaskRow {
+        project_id: pid.clone(),
+        period: per.clone(),
+        design_task_id: tid.clone(),
+        idempotency_key: tid.clone(),
+        source: "rules_only",
+        kb_query_present: 1,
+        kb_result_count: 1,
+        recorded_at: "2026-12-29T00:00:00Z"
+    }
+}
+
+priv fn km_test_gen_chain(
+    pid: str,
+    per: str,
+    mut t: std.Tape,
+    max_tasks: u64,
+    mut dts: Vec<StoreDesignTaskRow>,
+    mut kus: Vec<StoreKuRow>,
+) {
+    let n = t.pick(max_tasks + 1)
+    let i: u64 = 0
+    while i < n {
+        let tid = "dt_$i"
+        dts.push(km_test_make_dt(pid, per, tid))
+        let stage = t.pick(5) // 0=D only, 1=R, 2=H, 3=A, 4=E
+        let kid = "kb_$i"
+        let kver = "kb1:v$i"
+        let sid = "snip_$i"
+        let cid = "c_$i"
+        let cver = "cs1:v$i"
+        let rid = "r_$i"
+        if stage >= 1 {
+            kus.push(km_test_make_ku(pid, per, tid, "retrieved", kid, kver, sid, "", "", "", ""))
+        }
+        if stage >= 2 {
+            kus.push(km_test_make_ku(pid, per, tid, "hit", kid, kver, sid, "", "", "", ""))
+        }
+        if stage >= 3 {
+            kus.push(km_test_make_ku(pid, per, tid, "adopted", kid, kver, sid, cid, cver, "", ""))
+        }
+        if stage >= 4 {
+            let st = ["passed", "failed", "blocked"][t.pick(3)]
+            kus.push(km_test_make_ku(pid, per, tid, "executed", kid, kver, sid, cid, cver, rid, st))
+        }
+        i += 1
+    }
+}
+
+test "kb_metrics: 4-task funnel yields exact 3/4, 2/3, 1/2, 1/1 and strict period validator" {
+    assert km_is_valid_period("2026-12")
+    assert km_is_valid_period("2026-01")
+    assert !km_is_valid_period("2026-00")
+    assert !km_is_valid_period("2026-13")
+    assert !km_is_valid_period("2026-1")
+    assert !km_is_valid_period("2026/12")
+    assert !km_is_valid_period("")
+
+    let dts: Vec<StoreDesignTaskRow> = [
+        km_test_make_dt("p", "2026-12", "t0"),
+        km_test_make_dt("p", "2026-12", "t1"),
+        km_test_make_dt("p", "2026-12", "t2"),
+        km_test_make_dt("p", "2026-12", "t3")
+    ]
+    let kus: Vec<StoreKuRow> = [
+        km_test_make_ku("p", "2026-12", "t1", "retrieved", "k1", "kb1:1", "s1", "", "", "", ""),
+        km_test_make_ku("p", "2026-12", "t2", "retrieved", "k2", "kb1:2", "s2", "", "", "", ""),
+        km_test_make_ku("p", "2026-12", "t3", "retrieved", "k3", "kb1:3", "s3", "", "", "", ""),
+        km_test_make_ku("p", "2026-12", "t2", "hit", "k2", "kb1:2", "s2", "", "", "", ""),
+        km_test_make_ku("p", "2026-12", "t3", "hit", "k3", "kb1:3", "s3", "", "", "", ""),
+        km_test_make_ku("p", "2026-12", "t3", "adopted", "k3", "kb1:3", "s3", "c3", "cs1:3", "", ""),
+        km_test_make_ku("p", "2026-12", "t3", "executed", "k3", "kb1:3", "s3", "c3", "cs1:3", "r3", "passed")
+    ]
+    let res = km_compute_core("p", "2026-12", dts, kus, KmRefState {}, false, false)
+    assert res.ok && res.status == "ok" && !res.reconciliation.halted
+    assert res.counts.design_tasks == 4
+    assert res.counts.retrieved_tasks == 3
+    assert res.counts.hit_tasks == 2
+    assert res.counts.adopted_tasks == 1
+    assert res.counts.executed_tasks == 1
+    assert res.retrieval_rate.numerator == 3 && res.retrieval_rate.denominator == 4
+    assert res.hit_rate.numerator == 2 && res.hit_rate.denominator == 3
+    assert res.adoption_rate.numerator == 1 && res.adoption_rate.denominator == 2
+    assert res.execution_linkage_rate.numerator == 1 && res.execution_linkage_rate.denominator == 1
+    assert res.run_outcomes.passed == 1
+}
+
+test "pbt: kb_metrics_duplicate_idempotence" (seed: u64, mut t: std.Tape) {
+    let dts: Vec<StoreDesignTaskRow> = []
+    let kus: Vec<StoreKuRow> = []
+    km_test_gen_chain("p_idem", "2026-12", mut t, 6, mut dts, mut kus)
+    let base = km_compute_core("p_idem", "2026-12", dts, kus, KmRefState {}, false, false)
+
+    let dts_dup = dts.clone()
+    let kus_dup = kus.clone()
+    let extra = t.pick(7)
+    let j: u64 = 0
+    while j < extra && kus.len() > 0 {
+        let idx = t.pick(kus.len())
+        kus_dup.push(kus[idx].clone())
+        j += 1
+    }
+    if dts.len() > 0 {
+        dts_dup.push(dts[0].clone())
+    }
+    // Reverse order to prove permutation invariance of event_set_digest and counts.
+    let kus_rev: Vec<StoreKuRow> = []
+    let k: u64 = kus_dup.len()
+    while k > 0 {
+        k -= 1
+        kus_rev.push(kus_dup[k].clone())
+    }
+    let dup_res = km_compute_core("p_idem", "2026-12", dts_dup, kus_rev, KmRefState {}, false, true)
+    assert dup_res.ok == base.ok
+    assert dup_res.status == base.status
+    assert dup_res.counts.design_tasks == base.counts.design_tasks
+    assert dup_res.counts.retrieved_tasks == base.counts.retrieved_tasks
+    assert dup_res.counts.hit_tasks == base.counts.hit_tasks
+    assert dup_res.counts.adopted_tasks == base.counts.adopted_tasks
+    assert dup_res.counts.executed_tasks == base.counts.executed_tasks
+    assert dup_res.reconciliation.event_set_digest == base.reconciliation.event_set_digest
+    assert dup_res.anomalies.len() == base.anomalies.len()
+}
+
+test "pbt: kb_metrics_rate_bounds" (seed: u64, mut t: std.Tape) {
+    let dts: Vec<StoreDesignTaskRow> = []
+    let kus: Vec<StoreKuRow> = []
+    km_test_gen_chain("p_b", "2026-12", mut t, 8, mut dts, mut kus)
+    let res = km_compute_core("p_b", "2026-12", dts, kus, KmRefState {}, false, false)
+    assert res.ok && !res.reconciliation.halted
+    assert res.counts.executed_tasks <= res.counts.adopted_tasks
+    assert res.counts.adopted_tasks <= res.counts.hit_tasks
+    assert res.counts.hit_tasks <= res.counts.retrieved_tasks
+    assert res.counts.retrieved_tasks <= res.counts.design_tasks
+    for ratio in [res.retrieval_rate, res.hit_rate, res.adoption_rate, res.execution_linkage_rate] {
+        assert ratio.numerator <= ratio.denominator
+        if ratio.rate is .Some(r) {
+            assert !ratio.unknown && r >= 0.0 && r <= 1.0
+        } else {
+            assert ratio.unknown && ratio.denominator == 0
+        }
+    }
+}
+
+test "pbt: kb_metrics_zero_denom_unknown" (seed: u64, mut t: std.Tape) {
+    let d_only = t.pick(5)
+    let dts: Vec<StoreDesignTaskRow> = []
+    let i: u64 = 0
+    while i < d_only {
+        dts.push(km_test_make_dt("p_z", "2026-12", "tz_$i"))
+        i += 1
+    }
+    let res = km_compute_core("p_z", "2026-12", dts, [], KmRefState {}, false, false)
+    assert res.ok && !res.reconciliation.halted
+    assert res.hit_rate.rate is .None && res.hit_rate.unknown && res.hit_rate.reason == "zero_denominator"
+    assert res.adoption_rate.rate is .None && res.adoption_rate.unknown && res.adoption_rate.reason == "zero_denominator"
+    assert res.execution_linkage_rate.rate is .None && res.execution_linkage_rate.unknown
+    if d_only == 0 {
+        assert res.status == "unknown"
+        assert res.retrieval_rate.rate is .None && res.retrieval_rate.unknown
+    } else {
+        assert res.status == "ok"
+        assert res.retrieval_rate.numerator == 0 && res.retrieval_rate.denominator == d_only
+        let .Some(rr_val) = res.retrieval_rate.rate else { assert false; return }
+        assert rr_val == 0.0 && !res.retrieval_rate.unknown
+    }
+}
+
+test "pbt: kb_metrics_anomaly_halt_adopted_gt_hit" (seed: u64, mut t: std.Tape) {
+    let dts: Vec<StoreDesignTaskRow> = []
+    let kus: Vec<StoreKuRow> = []
+    km_test_gen_chain("p_anom", "2026-12", mut t, 4, mut dts, mut kus)
+    let clean = km_compute_core("p_anom", "2026-12", dts, kus, KmRefState {}, false, false)
+    assert clean.ok && !clean.reconciliation.halted
+
+    let bad_kus = kus.clone()
+    let mode = t.pick(3)
+    if mode == 0 {
+        // Ghost adopted without hit snippet
+        bad_kus.push(km_test_make_ku("p_anom", "2026-12", "dt_ghost", "adopted", "k_ghost", "kb1:g", "s_g", "c_g", "cs1:g", "", ""))
+    } else if mode == 1 {
+        // Hit without retrieved snippet
+        bad_kus.push(km_test_make_ku("p_anom", "2026-12", "dt_h", "hit", "k_h", "kb1:h", "s_h", "", "", "", ""))
+    } else {
+        // Tampered event_id digest mismatch
+        let bad = km_test_make_ku("p_anom", "2026-12", "dt_tamper", "retrieved", "k_t", "kb1:t", "s_t", "", "", "", "")
+        bad.event_id = "0000000000000000000000000000000000000000000000000000000000000000"
+        bad_kus.push(bad)
+    }
+    let halted = km_compute_core("p_anom", "2026-12", dts, bad_kus, KmRefState {}, false, true)
+    assert !halted.ok && halted.status == "anomaly_halted" && halted.reconciliation.halted
+    assert halted.anomalies.len() > 0
+    assert halted.retrieval_rate.rate is .None && halted.retrieval_rate.unknown
+    assert halted.hit_rate.rate is .None && halted.hit_rate.unknown
+    assert halted.adoption_rate.rate is .None && halted.adoption_rate.unknown
+    assert halted.execution_linkage_rate.rate is .None && halted.execution_linkage_rate.unknown
+}
+
+test "pbt: kb_metrics_cross_project_and_period_isolation" (seed: u64, mut t: std.Tape) {
+    let dts_a: Vec<StoreDesignTaskRow> = []
+    let kus_a: Vec<StoreKuRow> = []
+    km_test_gen_chain("proj_a", "2026-12", mut t, 4, mut dts_a, mut kus_a)
+    let base = km_compute_core("proj_a", "2026-12", dts_a, kus_a, KmRefState {}, false, false)
+
+    let mixed_dts = dts_a.clone()
+    let mixed_kus = kus_a.clone()
+    // Same task IDs in proj_b and in proj_a/2027-01 (including ghost anomalies!) MUST NOT affect proj_a/2026-12.
+    km_test_gen_chain("proj_b", "2026-12", mut t, 4, mut mixed_dts, mut mixed_kus)
+    km_test_gen_chain("proj_a", "2027-01", mut t, 4, mut mixed_dts, mut mixed_kus)
+    mixed_kus.push(km_test_make_ku("proj_b", "2026-12", "dt_0", "adopted", "ghost", "kb1:x", "sx", "cx", "cs1:x", "", ""))
+    mixed_kus.push(km_test_make_ku("proj_a", "2027-01", "dt_0", "adopted", "ghost", "kb1:y", "sy", "cy", "cs1:y", "", ""))
+
+    let iso = km_compute_core("proj_a", "2026-12", mixed_dts, mixed_kus, KmRefState {}, false, false)
+    assert iso.ok == base.ok && iso.status == base.status
+    assert iso.counts.design_tasks == base.counts.design_tasks
+    assert iso.counts.retrieved_tasks == base.counts.retrieved_tasks
+    assert iso.counts.hit_tasks == base.counts.hit_tasks
+    assert iso.counts.adopted_tasks == base.counts.adopted_tasks
+    assert iso.counts.executed_tasks == base.counts.executed_tasks
+    assert iso.reconciliation.event_set_digest == base.reconciliation.event_set_digest
+}
+
+test "pbt: kb_metrics_delete_replay_reconciliation" (seed: u64, mut t: std.Tape) {
+    let extra_cases = t.pick(4)
+    let extra_runs = t.pick(4)
+    let dts: Vec<StoreDesignTaskRow> = [km_test_make_dt("p_dr", "2026-12", "t_main")]
+    let kus: Vec<StoreKuRow> = [
+        km_test_make_ku("p_dr", "2026-12", "t_main", "retrieved", "kb_main", "kb1:m", "sm", "", "", "", ""),
+        km_test_make_ku("p_dr", "2026-12", "t_main", "hit", "kb_main", "kb1:m", "sm", "", "", "", "")
+    ]
+    let active_cases: Vec<str> = []
+    let active_runs: Vec<str> = []
+    let total_cases = 1 + extra_cases
+    let ci: u64 = 0
+    while ci < total_cases {
+        let cid = "c_$ci"
+        kus.push(km_test_make_ku("p_dr", "2026-12", "t_main", "adopted", "kb_main", "kb1:m", "sm", cid, "cs1:$ci", "", ""))
+        if t.pick(2) == 1 {
+            active_cases.push(km_case_key(cid, "cs1:$ci"))
+        }
+        let ri: u64 = 0
+        while ri <= extra_runs {
+            let rid = "r_$(ci)_$ri"
+            let st = ["passed", "failed"][t.pick(2)]
+            kus.push(km_test_make_ku("p_dr", "2026-12", "t_main", "executed", "kb_main", "kb1:m", "sm", cid, "cs1:$ci", rid, st))
+            if t.pick(2) == 1 {
+                active_runs.push(rid)
+            }
+            ri += 1
+        }
+        ci += 1
+    }
+    let keep_kb = t.pick(2) == 1
+    let active_kb: Vec<str> = if keep_kb { ["kb_main"] } else { [] }
+    let refs = KmRefState {
+        active_knowledge_ids: active_kb,
+        active_case_keys: active_cases,
+        active_run_ids: active_runs,
+        other_period_task_ids: []
+    }
+    let res = km_compute_core("p_dr", "2026-12", dts, kus, refs, true, true)
+    assert res.ok && !res.reconciliation.halted
+    // Multi-case & multi-replay MUST still count the design task exactly once.
+    assert res.counts.adopted_tasks == 1
+    assert res.counts.executed_tasks == 1
+    assert res.reconciliation.active_adopted_cases + res.reconciliation.deleted_adopted_cases == total_cases
+    assert res.reconciliation.deleted_knowledge_refs == (if keep_kb { 0u64 } else { 1u64 })
+}

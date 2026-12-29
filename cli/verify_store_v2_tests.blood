@@ -15,15 +15,15 @@ priv fn store_v2_test_ddl_has(ddl: Vec<str>, needle: str) -> bool {
     false
 }
 
-test "store_v2: unified schema ddl covers 17 tables and 9 indexes" {
-    assert STORE_V2_SCHEMA_VERSION == 2
-    assert STORE_SCHEMA_VERSION == 2
+test "store_v2: unified schema ddl covers 18 tables and 11 indexes" {
+    assert STORE_V2_SCHEMA_VERSION == 3
+    assert STORE_SCHEMA_VERSION == 3
     let tbls = store_v2_table_ddl()
     let idxs = store_v2_index_ddl()
     let ddl = store_v2_schema_ddl()
-    assert tbls.len() == 17
-    assert idxs.len() == 9
-    assert ddl.len() == 26
+    assert tbls.len() == 18
+    assert idxs.len() == 11
+    assert ddl.len() == 29
 
     // Core + v2 tables
     for needle in [
@@ -43,7 +43,8 @@ test "store_v2: unified schema ddl covers 17 tables and 9 indexes" {
         "CREATE TABLE IF NOT EXISTS autoskill_run_steps",
         "CREATE TABLE IF NOT EXISTS autoskill_case_versions",
         "CREATE TABLE IF NOT EXISTS autoskill_assertions",
-        "CREATE TABLE IF NOT EXISTS autoskill_knowledge_usage"
+        "CREATE TABLE IF NOT EXISTS autoskill_knowledge_usage",
+        "CREATE TABLE IF NOT EXISTS autoskill_design_tasks"
     ] {
         assert store_v2_test_ddl_has(ddl, needle)
     }
@@ -60,7 +61,7 @@ test "store_v2: unified schema ddl covers 17 tables and 9 indexes" {
     assert store_v2_test_ddl_has(ddl, "version_scheme")
     assert store_v2_test_ddl_has(ddl, "parent_step_index")
 
-    // All 9 indexes
+    // All 11 indexes
     for idx in [
         "idx_cases_project",
         "idx_runs_project_case_status",
@@ -70,7 +71,9 @@ test "store_v2: unified schema ddl covers 17 tables and 9 indexes" {
         "idx_recordings_project_case_status",
         "idx_case_versions_lookup",
         "idx_ku_project_task_action",
-        "idx_ku_knowledge_ver"
+        "idx_ku_knowledge_ver",
+        "idx_ku_project_case_ver",
+        "idx_ku_run_id"
     ] {
         assert store_v2_test_ddl_has(ddl, idx)
     }
@@ -91,7 +94,7 @@ test "store_v2: checkpoint encode/decode round-trip and validation" {
         assert false
         return
     }
-    assert decoded.schema_version == 2
+    assert decoded.schema_version == 3
     assert decoded.checkpoint_id == "cp_001"
     assert decoded.revision == 42
     assert decoded.runs_count == 10
@@ -99,7 +102,7 @@ test "store_v2: checkpoint encode/decode round-trip and validation" {
     assert decoded.case_versions_count == 7
     assert decoded.updated_at == "2026-12-29T05:00:00Z"
 
-    let bad = "{\"schema_version\":2,\"checkpoint_id\":\"cp_bad\"}"
+    let bad = "{\"schema_version\":3,\"checkpoint_id\":\"cp_bad\"}"
     assert store_v2_decode_checkpoint(bad) is .None
 }
 
@@ -450,13 +453,13 @@ test "store_v2: composite PK isolation, ON DELETE RESTRICT, ON CONFLICT survival
         db2.close()
         assert step_n == 1
 
-        // 3. Downgrade refusal for future schema_version=3 and user_version=3.
+        // 3. Downgrade refusal for future schema_version=4 and user_version=4.
         let dir_f1 = std.test.TempDir.with_prefix("t02-fut1")?
         defer std.test.TempDir.close_quiet(move dir_f1)
         let f1_path = std.path.join(dir_f1.path(), "autoskill.db")
         assert save_state(dir_f1.path(), mut empty_state())
         let f1_db = try { store_open_writer(f1_path)? } catch { _ => { assert false; return } }
-        let _ = f1_db.exec("INSERT INTO autoskill_schema_meta (schema_version, checkpoint_id, state) VALUES (3, 'future', 'ready')") ?? { f1_db.close(); assert false; return }
+        let _ = f1_db.exec("INSERT INTO autoskill_schema_meta (schema_version, checkpoint_id, state) VALUES (4, 'future', 'ready')") ?? { f1_db.close(); assert false; return }
         f1_db.close()
         let (l_f1_ok, _, l_f1_err, _) = store_load_state_ex(dir_f1.path(), "auto")
         assert !l_f1_ok && l_f1_err is .FutureVersion
@@ -467,10 +470,59 @@ test "store_v2: composite PK isolation, ON DELETE RESTRICT, ON CONFLICT survival
         let f2_path = std.path.join(dir_f2.path(), "autoskill.db")
         assert save_state(dir_f2.path(), mut empty_state())
         let f2_db = try { store_open_writer(f2_path)? } catch { _ => { assert false; return } }
-        let _ = f2_db.exec("PRAGMA user_version = 3") ?? { f2_db.close(); assert false; return }
+        let _ = f2_db.exec("PRAGMA user_version = 4") ?? { f2_db.close(); assert false; return }
         f2_db.close()
         let (l_f2_ok, _, l_f2_err, _) = store_load_state_ex(dir_f2.path(), "auto")
         assert !l_f2_ok && l_f2_err is .FutureVersion
         assert !store_v2_migrate_state(f2_path, empty_state(), "cp_bad2")
+    }
+}
+
+test "store_v3: v2 -> v3 shadow migration preserves KU rows, accepts executed, rejects invalid stages" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("t06-v2v3")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "autoskill.db")
+        let st = empty_state()
+        st.projects.push(ProjectItem { id: "p3", name: "V3", base_url: "http://127.0.0.1:9000" })
+        assert save_state(dir.path(), mut st)
+
+        // Downgrade the table shape to legacy v2 (no 'executed' CHECK, no run_status, user_version=2, schema_version=2).
+        let db = try { store_open_writer(db_path)? } catch { _ => { assert false; return } }
+        let _ = db.exec("DROP TABLE IF EXISTS autoskill_design_tasks") ?? { db.close(); assert false; return }
+        let _ = db.exec("DROP TABLE IF EXISTS autoskill_knowledge_usage") ?? { db.close(); assert false; return }
+        let _ = db.exec("CREATE TABLE autoskill_knowledge_usage (event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL DEFAULT '', period TEXT NOT NULL DEFAULT '', project_id TEXT NOT NULL DEFAULT '', knowledge_id TEXT NOT NULL DEFAULT '', knowledge_version TEXT NOT NULL DEFAULT '', snippet_id TEXT NOT NULL DEFAULT '', case_id TEXT NOT NULL DEFAULT '', case_version TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', action_kind TEXT NOT NULL DEFAULT 'indexed' CHECK(action_kind IN ('indexed','retrieved','hit','adopted','rejected','unreferenced')), recorded_at TEXT NOT NULL DEFAULT '', UNIQUE (project_id, period, task_id, action_kind, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id))") ?? { db.close(); assert false; return }
+        let keep_eid = store_compute_ku_event_id("p3", "2026-12", "t_keep", "adopted", "kb_1", "kb1:abc", "snip_1", "c_1", "cs1:1", "")
+        let _ = db.exec_params(
+            "INSERT INTO autoskill_knowledge_usage (event_id, task_id, period, project_id, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id, action_kind, recorded_at) VALUES (?, 't_keep', '2026-12', 'p3', 'kb_1', 'kb1:abc', 'snip_1', 'c_1', 'cs1:1', '', 'adopted', '2026-12-29T00:00:00Z')",
+            [bsqlite.OwnedVal.text(keep_eid)]
+        ) ?? { db.close(); assert false; return }
+        let _ = db.exec("DELETE FROM autoskill_schema_meta") ?? { db.close(); assert false; return }
+        let _ = db.exec("INSERT INTO autoskill_schema_meta (schema_version, checkpoint_id, state) VALUES (2, 'cp_v2', 'ready')") ?? { db.close(); assert false; return }
+        let _ = db.exec("PRAGMA user_version = 2") ?? { db.close(); assert false; return }
+        db.close()
+
+        // Run shadow migration v2 -> v3.
+        let (m_ok, m_body) = store_migrate_shadow(dir.path(), "cp_v3_up", "2026-12-29T01:00:00Z")
+        assert m_ok && m_body.contains("\"schema_version\":3")
+
+        // Verify v3 shape, preserved historical row, 'executed' accepted, invalid stages rejected.
+        let db2 = try { store_open_writer(db_path)? } catch { _ => { assert false; return } }
+        assert (store_read_user_version(mut db2) ?? 0) == 3
+        assert store_table_exists(mut db2, "autoskill_design_tasks")
+        assert store_table_has_column(mut db2, "autoskill_knowledge_usage", "run_status")
+        let kept_n = store_v2_query_count(mut db2, "SELECT COUNT(*) FROM autoskill_knowledge_usage WHERE task_id = 't_keep' AND action_kind = 'adopted'") ?? 0
+        assert kept_n == 1
+        let exec_eid = store_compute_ku_event_id("p3", "2026-12", "t_keep", "executed", "kb_1", "kb1:abc", "snip_1", "c_1", "cs1:1", "r_1")
+        let (ins_ok, ins_chg, _) = store_insert_ku_tx(mut db2, StoreKuRow {
+            event_id: exec_eid, task_id: "t_keep", period: "2026-12", project_id: "p3",
+            knowledge_id: "kb_1", knowledge_version: "kb1:abc", snippet_id: "snip_1",
+            case_id: "c_1", case_version: "cs1:1", run_id: "r_1",
+            action_kind: "executed", run_status: "passed", recorded_at: "2026-12-29T01:05:00Z"
+        })
+        assert ins_ok && ins_chg
+        let bad_err = store_exec_err(mut db2, "INSERT INTO autoskill_knowledge_usage (event_id, action_kind) VALUES ('evt_bad_stage', 'used')")
+        db2.close()
+        assert bad_err is .Conflict || bad_err is .Validation || bad_err is .Io
     }
 }

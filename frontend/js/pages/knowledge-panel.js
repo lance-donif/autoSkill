@@ -223,6 +223,36 @@ function VerifiedHintsBanner({ projectId, hints }) {
         + (gap.recommendation || gap.suggestion ? ` — ${gap.recommendation || gap.suggestion}` : '')))));
 }
 
+function formatMetricBadge(label, metric) {
+  if (!metric) return h('span', { class: 'tag' }, `${label}：未知`);
+  const ratioText = `${metric.numerator}/${metric.denominator}`;
+  if (metric.unknown || metric.rate === null || metric.rate === undefined) {
+    const why = metric.reason === 'anomaly_halted' ? '异常停报' : '未知';
+    return h('span', { class: metric.reason === 'anomaly_halted' ? 'status blocked' : 'tag', title: `来源：${metric.source || ''}` }, `${label}：${why}（${ratioText}）`);
+  }
+  return h('span', { class: 'tag', title: `来源：${metric.source || ''}` }, `${label}：${ratioText}`);
+}
+
+function KnowledgeMetricsCard({ metrics, metricsError, onRecompute }) {
+  if (metricsError) {
+    return h('section', { class: 'card card-body', style: 'margin-bottom:16px', 'aria-label': '知识贡献指标' },
+      h('p', { class: 'error', role: 'alert' }, `知识贡献指标读取失败：${metricsError}`));
+  }
+  if (!metrics) return null;
+  const halted = metrics.status === 'anomaly_halted' || metrics.reconciliation?.halted;
+  const statusLabel = halted ? '异常停报' : (metrics.status === 'unknown' ? '未知' : '正常');
+  return h('section', { class: 'card card-body', style: 'margin-bottom:16px', 'aria-label': '知识贡献指标' },
+    h('div', { class: 'row wrap', style: 'gap:8px;align-items:center' },
+      h('span', { class: halted ? 'status blocked' : 'tag accent' }, `知识贡献（${metrics.period || ''}）：${statusLabel}`),
+      formatMetricBadge('检索率', metrics.retrieval_rate),
+      formatMetricBadge('命中率', metrics.hit_rate),
+      formatMetricBadge('采纳率', metrics.adoption_rate),
+      formatMetricBadge('执行关联', metrics.execution_linkage_rate),
+      h('span', { class: 'sub' }, `来源：${metrics.source || 'autoskill_knowledge_usage'}`),
+      h('span', { class: 'grow' }),
+      h('button', { type: 'button', class: 'btn sm', onClick: onRecompute }, '重算')));
+}
+
 export class KnowledgePanel extends Component {
   constructor(props) {
     super(props);
@@ -230,6 +260,7 @@ export class KnowledgePanel extends Component {
     this.state = {
       items, item: preferredFile(items, props.initialFileId), document: null, editing: '', dirty: false,
       query: '', matches: null, searchError: '', error: '', busy: false, hints: null,
+      metrics: null, metricsError: '',
     };
   }
 
@@ -250,6 +281,7 @@ export class KnowledgePanel extends Component {
     });
     void this.read(this.state.item);
     void this.loadHints();
+    void this.loadMetrics(false);
   }
 
   componentDidUpdate(previous) {
@@ -260,7 +292,10 @@ export class KnowledgePanel extends Component {
     this.setState(changed ? { items, item, document: null } : { items, item });
     if (changed) void this.read(item);
     if (this.state.query) this.search(this.state.query);
-    if (previous.data.project.id !== this.props.data.project.id) void this.loadHints();
+    if (previous.data.project.id !== this.props.data.project.id) {
+      void this.loadHints();
+      void this.loadMetrics(false);
+    }
   }
 
   componentWillUnmount() {
@@ -269,9 +304,33 @@ export class KnowledgePanel extends Component {
     this.readRequest?.abort();
     this.searchRequest?.abort();
     this.hintsRequest?.abort();
+    this.metricsRequest?.abort();
     clearTimeout(this.searchTimer);
     this.closed = true;
   }
+
+  loadMetrics = async (recompute) => {
+    this.metricsRequest?.abort();
+    const request = new AbortController();
+    this.metricsRequest = request;
+    const encoded = encodeURIComponent(this.props.data.project.id);
+    const url = recompute
+      ? `/projects/${encoded}/knowledge/metrics?recompute=1`
+      : `/projects/${encoded}/knowledge/metrics`;
+    try {
+      const data = await api(url, { signal: request.signal });
+      if (!request.signal.aborted && !this.closed) {
+        this.setState({ metrics: data, metricsError: '' });
+      }
+    } catch (error) {
+      if (request.signal.aborted || this.closed) return;
+      if (error.status === 409 && error.body && typeof error.body === 'object') {
+        this.setState({ metrics: error.body, metricsError: '' });
+      } else {
+        this.setState({ metrics: null, metricsError: error.message || 'unknown_error' });
+      }
+    }
+  };
 
   loadHints = async () => {
     this.hintsRequest?.abort();
@@ -479,6 +538,7 @@ export class KnowledgePanel extends Component {
           h('input', { type: 'file', accept: '.md', 'aria-label': '资料文件', hidden: true, ref: (input) => { this.fileInput = input; }, onChange: this.upload }))),
       searchError && h('p', { class: 'error', role: 'alert' }, searchError),
       h(VerifiedHintsBanner, { projectId: data.project.id, hints }),
+      h(KnowledgeMetricsCard, { metrics: this.state.metrics, metricsError: this.state.metricsError, onRecompute: () => void this.loadMetrics(true) }),
       h('div', { class: 'knowledge-columns' },
         h('nav', { class: 'card card-body knowledge-tree', 'aria-label': '知识目录' },
           h('div', { class: 'knowledge-tree-head' },

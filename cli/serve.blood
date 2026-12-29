@@ -2097,6 +2097,18 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                 resp_out = http_json_response(code, status_txt, rbody)
                             }
                         }
+                    } else if req.method == "GET" && extract_project_subpath(req.path, "/knowledge/metrics") != "" {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else {
+                            let km_pid = url_decode(extract_project_subpath(req.path, "/knowledge/metrics"))
+                            let km_period = url_decode(query_param(req.query, "period"))
+                            let km_recomp_s = std.text.ascii_lower_str(query_param(req.query, "recompute").trim())
+                            let km_recomp = km_recomp_s == "1" || km_recomp_s == "true"
+                            let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+                            let (kc, ks, kbody) = km_query_metrics_io(data_dir, km_pid, km_period, km_recomp, now_iso)
+                            resp_out = http_json_response(kc.to_u64(), ks, kbody)
+                        }
                     } else if req.method == "POST" && extract_project_subpath(req.path, "/design/generate") != "" {
                         if !validate_request_boundary(req.host, req.origin) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
@@ -2114,28 +2126,92 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             if res.dirty {
                                 let next_st = res.state.clone()
                                 let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
-                                let (s_ok, s_err, s_msg) = store_save_state_ex(data_dir, mut next_st, store_mode, now_iso)
-                                if !s_ok {
-                                    resp_out = store_err_http_response(s_err, s_msg)
-                                } else {
-                                    if req.method == "POST" && req.path == "/api/cases" {
-                                        let saved_c_opt: Option<CaseItem> = try { .Some(std.json.decode<CaseItem>(req.body)?) } catch { std.json.Bad { .. } => .None }
-                                        if saved_c_opt is .Some(saved_c) {
-                                            let _ = design_record_case_adopted_events(data_dir, saved_c.project_id, saved_c, req.body, now_iso)
+                                let adopt_opt: Option<(str, CaseItem)> = if req.method == "POST" && req.path == "/api/cases" {
+                                    let probe_opt: Option<CaseItem> = try { .Some(std.json.decode<CaseItem>(req.body)?) } catch { std.json.Bad { .. } => .None }
+                                    if probe_opt is .Some(probe) {
+                                        if find_case_index(next_st.cases, probe.project_id, probe.id) is .Some(cidx) {
+                                            let saved_c = next_st.cases[cidx].clone()
+                                            .Some((saved_c.project_id.clone(), saved_c))
+                                        } else {
+                                            .None
                                         }
-                                    } else if req.method == "PUT" && req.path.starts_with("/api/projects/") && req.path.contains("/cases/") && !req.path.ends_with("/script") {
-                                        let inner = req.path[14..req.path.len()].clone()
-                                        let parts = inner.split("/cases/")
-                                        if parts.len() == 2 && is_valid_id(parts[0]) && is_valid_id(parts[1]) {
-                                            if find_case_index(next_st.cases, parts[0], parts[1]) is .Some(cidx) {
-                                                let _ = design_record_case_adopted_events(data_dir, parts[0], next_st.cases[cidx], req.body, now_iso)
-                                            }
-                                        }
+                                    } else {
+                                        .None
                                     }
-                                    resp_out = res.response
+                                } else if req.method == "PUT" && req.path.starts_with("/api/projects/") && req.path.contains("/cases/") && !req.path.ends_with("/script") {
+                                    let inner = req.path[14..req.path.len()].clone()
+                                    let parts = inner.split("/cases/")
+                                    if parts.len() == 2 && is_valid_id(parts[0]) && is_valid_id(parts[1]) {
+                                        if find_case_index(next_st.cases, parts[0], parts[1]) is .Some(cidx) {
+                                            .Some((parts[0].clone(), next_st.cases[cidx].clone()))
+                                        } else {
+                                            .None
+                                        }
+                                    } else {
+                                        .None
+                                    }
+                                } else {
+                                    .None
+                                }
+                                let (s_ok, s_err, s_msg, s_http) = if adopt_opt is .Some((apid, acase)) && design_has_adoption_refs(req.body) {
+                                    store_save_state_with_adopted_ex(data_dir, mut next_st, store_mode, now_iso, apid, acase, req.body)
+                                } else {
+                                    let (o, e, m) = store_save_state_ex(data_dir, mut next_st, store_mode, now_iso)
+                                    (o, e, m, 0u16)
+                                }
+                                if !s_ok {
+                                    if s_http >= 400u16 {
+                                        let st_txt = if s_http == 422u16 { "Unprocessable Entity" } else if s_http == 400u16 { "Bad Request" } else if s_http == 409u16 { "Conflict" } else { "Error" }
+                                        resp_out = http_json_response(s_http.to_u64(), st_txt, "{\"ok\":false,\"error\":${std.json.encode(s_msg)},\"error_code\":${std.json.encode(s_msg)}}")
+                                    } else {
+                                        resp_out = store_err_http_response(s_err, s_msg)
+                                    }
+                                } else {
+                                    if req.method == "POST" && req.path == "/api/runs/finish" {
+                                        let fin_opt: Option<FinishRunBody> = try { .Some(std.json.decode<FinishRunBody>(req.body)?) } catch { std.json.Bad { .. } => .None }
+                                        if fin_opt is .Some(fin) {
+                                            if next_st.runs.find_index({ r => r.id == fin.id }) is .Some(ridx) {
+                                                let r = next_st.runs[ridx]
+                                                let (km_ok, _, km_err) = km_record_executed_for_run(data_dir, r.project_id, r.case_id, r.case_version, r.id, r.status, now_iso)
+                                                if !km_ok {
+                                                    resp_out = http_json_response(500, "Internal Server Error", "{\"ok\":false,\"error\":\"ku_executed_write_failed\",\"detail\":${std.json.encode(km_err)}}")
+                                                } else {
+                                                    resp_out = res.response
+                                                }
+                                            } else {
+                                                resp_out = res.response
+                                            }
+                                        } else {
+                                            resp_out = res.response
+                                        }
+                                    } else {
+                                        resp_out = res.response
+                                    }
                                 }
                             } else {
-                                resp_out = res.response
+                                // Handle unchanged PUT /api/projects/:pid/cases/:cid carrying knowledge_refs.
+                                if req.method == "PUT" && req.path.starts_with("/api/projects/") && req.path.contains("/cases/") && !req.path.ends_with("/script") && design_has_adoption_refs(req.body) && res.response.starts_with("HTTP/1.1 200") {
+                                    let inner = req.path[14..req.path.len()].clone()
+                                    let parts = inner.split("/cases/")
+                                    if parts.len() == 2 && is_valid_id(parts[0]) && is_valid_id(parts[1]) {
+                                        if find_case_index(res.state.cases, parts[0], parts[1]) is .Some(cidx) {
+                                            let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+                                            let (ad_ok, ad_code, ad_err) = design_record_case_adopted_events_checked(data_dir, parts[0], res.state.cases[cidx], req.body, now_iso)
+                                            if !ad_ok {
+                                                let st_txt = if ad_code == 422u16 { "Unprocessable Entity" } else if ad_code == 400u16 { "Bad Request" } else { "Error" }
+                                                resp_out = http_json_response(ad_code.to_u64(), st_txt, "{\"ok\":false,\"error\":${std.json.encode(ad_err)},\"error_code\":${std.json.encode(ad_err)}}")
+                                            } else {
+                                                resp_out = res.response
+                                            }
+                                        } else {
+                                            resp_out = res.response
+                                        }
+                                    } else {
+                                        resp_out = res.response
+                                    }
+                                } else {
+                                    resp_out = res.response
+                                }
                             }
                         } else { resp_out = store_err_http_response(l_err, l_msg) }
                     }

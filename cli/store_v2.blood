@@ -9,11 +9,11 @@ namespace autoskill_bin
 // zero DELETE FROM autoskill_knowledge_usage, zero hardcoded "v1" literals).
 // ============================================================================
 
-priv const STORE_V2_SCHEMA_VERSION: u64 = 2
+priv const STORE_V2_SCHEMA_VERSION: u64 = 3
 
 @derive(std.Json)
 priv struct StoreV2Checkpoint {
-    schema_version: u64 = 2
+    schema_version: u64 = 3
     checkpoint_id: str = ""
     revision: u64 = 0
     runs_count: u64 = 0
@@ -22,7 +22,7 @@ priv struct StoreV2Checkpoint {
     updated_at: str = ""
 }
 
-// Single authoritative DDL list (17 tables + 9 indexes) shared with cli/store.blood.
+// Single authoritative DDL list (18 tables + 11 indexes) shared with cli/store.blood.
 priv fn store_v2_schema_ddl() -> Vec<str> {
     store_v2_ddl()
 }
@@ -71,10 +71,13 @@ priv fn store_v2_upgrade_ku_table_if_draft(mut db: bsqlite.Database) -> bool nee
     let has_per = store_table_has_column(mut db, "autoskill_knowledge_usage", "period")
     let has_snip = store_table_has_column(mut db, "autoskill_knowledge_usage", "snippet_id")
     let has_rec = store_table_has_column(mut db, "autoskill_knowledge_usage", "recorded_at")
-    if has_eid && has_per && has_snip && has_rec { return true }
+    let has_rs = store_table_has_column(mut db, "autoskill_knowledge_usage", "run_status")
+    let ddl_sql = store_query_str(mut db, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'autoskill_knowledge_usage' LIMIT 1")
+    let has_exec = ddl_sql.contains("'executed'")
+    if has_eid && has_per && has_snip && has_rec && has_rs && has_exec { return true }
     let preserved = store_read_all_ku_rows(mut db)
     let _ = db.exec("ALTER TABLE autoskill_knowledge_usage RENAME TO autoskill_knowledge_usage_draft_old") ?? return false
-    let create_ku = "CREATE TABLE IF NOT EXISTS autoskill_knowledge_usage (event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL DEFAULT '', period TEXT NOT NULL DEFAULT '', project_id TEXT NOT NULL DEFAULT '', knowledge_id TEXT NOT NULL DEFAULT '', knowledge_version TEXT NOT NULL DEFAULT '', snippet_id TEXT NOT NULL DEFAULT '', case_id TEXT NOT NULL DEFAULT '', case_version TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', action_kind TEXT NOT NULL DEFAULT 'indexed' CHECK(action_kind IN ('indexed','retrieved','hit','adopted','rejected','unreferenced')), recorded_at TEXT NOT NULL DEFAULT '', UNIQUE (project_id, period, task_id, action_kind, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id))"
+    let create_ku = "CREATE TABLE IF NOT EXISTS autoskill_knowledge_usage (event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL DEFAULT '', period TEXT NOT NULL DEFAULT '', project_id TEXT NOT NULL DEFAULT '', knowledge_id TEXT NOT NULL DEFAULT '', knowledge_version TEXT NOT NULL DEFAULT '', snippet_id TEXT NOT NULL DEFAULT '', case_id TEXT NOT NULL DEFAULT '', case_version TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', action_kind TEXT NOT NULL DEFAULT 'indexed' CHECK(action_kind IN ('indexed','retrieved','hit','adopted','rejected','unreferenced','executed')), run_status TEXT NOT NULL DEFAULT '', recorded_at TEXT NOT NULL DEFAULT '', UNIQUE (project_id, period, task_id, action_kind, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id))"
     let _ = db.exec(create_ku) ?? return false
     for ku in preserved {
         let params = [
@@ -89,10 +92,11 @@ priv fn store_v2_upgrade_ku_table_if_draft(mut db: bsqlite.Database) -> bool nee
             bsqlite.OwnedVal.text(ku.case_version),
             bsqlite.OwnedVal.text(ku.run_id),
             bsqlite.OwnedVal.text(ku.action_kind),
+            bsqlite.OwnedVal.text(ku.run_status),
             bsqlite.OwnedVal.text(ku.recorded_at)
         ]
         let _ = db.exec_params(
-            "INSERT OR IGNORE INTO autoskill_knowledge_usage (event_id, task_id, period, project_id, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id, action_kind, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO autoskill_knowledge_usage (event_id, task_id, period, project_id, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id, action_kind, run_status, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params
         ) ?? return false
     }
@@ -195,7 +199,7 @@ priv fn store_v2_verify_roundtrip(db_path: str, state: PersistedState) -> bool n
     let uv = store_read_user_version(mut db) ?? return false
     if uv != STORE_V2_SCHEMA_VERSION { return false }
 
-    let meta_rs = db.query("SELECT schema_version, state FROM autoskill_schema_meta WHERE schema_version = 2 LIMIT 1") ?? return false
+    let meta_rs = db.query("SELECT schema_version, state FROM autoskill_schema_meta WHERE schema_version = 3 LIMIT 1") ?? return false
     if meta_rs.len() != 1 { return false }
     let meta_state = (meta_rs.cell(0, 1) ?? { return false }).as_str() ?? ""
     if meta_state != "ready" { return false }

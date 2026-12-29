@@ -162,13 +162,15 @@ test('kb-isolation: concurrent edit optimistic-lock 409 check and content_revisi
   assert.ok(conflictRes.hint && conflictRes.hint.length > 0);
 });
 
-test('kb-isolation: eval-kb-metrics.mjs verifies 30-query Top-5 hit rate, zero leaks, and 4/3/2 samples', () => {
+test('kb-isolation: eval-kb-metrics.mjs verifies live 30-query search, zero leaks, and 4-task funnel', () => {
   const raw = execFileSync(process.execPath, [EVAL_SCRIPT], {
+    env: { ...process.env, AUTOSKILL_BLOOD_BIN: BIN },
     encoding: 'utf8',
-    timeout: 15000,
+    timeout: 30000,
   });
   const report = JSON.parse(raw);
 
+  assert.equal(report.mode, 'live_blood_bin');
   assert.equal(report.kb_eval.queries, 30);
   assert.equal(report.kb_eval.top5_hits, 30);
   assert.equal(report.kb_eval.top5_hit_rate, 1);
@@ -176,11 +178,15 @@ test('kb-isolation: eval-kb-metrics.mjs verifies 30-query Top-5 hit rate, zero l
   assert.equal(report.kb_eval.cross_project_leaks, 0);
   assert.equal(report.kb_eval.deleted_leaks, 0);
 
-  assert.equal(report.standard_4_samples.read, 4);
-  assert.equal(report.standard_4_samples.matched, 3);
-  assert.equal(report.standard_4_samples.used, 2);
-  assert.equal(report.standard_4_samples.adoption_rate, '2/4');
-  assert.equal(report.standard_4_samples.matched_adoption, '2/3');
-  assert.equal(report.standard_4_samples.zero_denominator_display.adoption_rate, 'N/A');
-  assert.equal(report.standard_4_samples.zero_denominator_display.matched_adoption, 'N/A');
+  assert.equal(report.funnel_4_tasks.design_tasks, 4);
+  assert.equal(report.funnel_4_tasks.retrieved_tasks, 3);
+  assert.equal(report.funnel_4_tasks.hit_tasks, 2);
+  assert.equal(report.funnel_4_tasks.adopted_tasks, 1);
+  assert.equal(report.funnel_4_tasks.retrieval_rate, '3/4');
+  assert.equal(report.funnel_4_tasks.hit_rate, '2/3');
+  assert.equal(report.funnel_4_tasks.adoption_rate, '1/2');
+  assert.equal(report.funnel_4_tasks.empty_project_unknown.status, 'unknown');
+  assert.equal(report.funnel_4_tasks.empty_project_unknown.retrieval_rate, null);
+  assert.equal(report.funnel_4_tasks.empty_project_unknown.hit_rate, null);
+  assert.equal(report.funnel_4_tasks.empty_project_unknown.adoption_rate, null);
 });

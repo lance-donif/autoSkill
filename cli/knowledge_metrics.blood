@@ -1,0 +1,756 @@
+namespace autoskill_bin
+
+// ============================================================================
+// knowledge_metrics.blood — Canonical T06 knowledge contribution metrics,
+//                           reconciliation, anomaly halting, and lock-free
+//                           HTTP/CLI read path.
+//
+// Invariants:
+//   - Single source of truth: reads `autoskill_design_tasks` +
+//     `autoskill_knowledge_usage` via `store_open_reader` (NEVER acquires
+//     `.kb.lock` on reads).
+//   - Funnel sets per (project_id, period): E ⊆ A ⊆ H ⊆ R ⊆ D.
+//   - Deduplicates by unique (project_id, period, design_task_id).
+//   - Zero denominators, missing tables, or anomaly_halted return
+//     `rate: null, unknown: true` (never 0%, 100%, or NaN).
+//   - Reuses canonical `ku_evt:v1` event_id digest verification.
+//   - Rollback switch: `AUTOSKILL_KNOWLEDGE_METRICS_MODE=off|canonical`.
+// ============================================================================
+
+@derive(std.Json)
+priv struct KmRatio {
+    numerator: u64 = 0
+    denominator: u64 = 0
+    rate: Option<f64> = .None
+    unknown: bool = true
+    source: str = "autoskill_knowledge_usage"
+    reason: str = ""
+}
+
+@derive(std.Json)
+priv struct KmRunOutcomes {
+    passed: u64 = 0
+    failed: u64 = 0
+    blocked: u64 = 0
+    cancelled: u64 = 0
+    interrupted: u64 = 0
+    other: u64 = 0
+}
+
+@derive(std.Json)
+priv struct KmAnomaly {
+    code: str = ""
+    event_id: str = ""
+    task_id: str = ""
+    knowledge_id: str = ""
+    detail: str = ""
+}
+
+@derive(std.Json)
+priv struct KmWarning {
+    code: str = ""
+    count: u64 = 0
+    detail: str = ""
+}
+
+@derive(std.Json)
+priv struct KmReconciliation {
+    halted: bool = false
+    recomputed: bool = false
+    event_count_raw: u64 = 0
+    event_count_unique: u64 = 0
+    duplicates_dropped: u64 = 0
+    design_task_count: u64 = 0
+    event_set_digest: str = ""
+    active_adopted_cases: u64 = 0
+    deleted_adopted_cases: u64 = 0
+    deleted_knowledge_refs: u64 = 0
+    deleted_run_refs: u64 = 0
+    linked_runs: u64 = 0
+    cross_period_tasks: u64 = 0
+    warnings: Vec<KmWarning> = []
+}
+
+@derive(std.Json)
+priv struct KmCounts {
+    design_tasks: u64 = 0
+    retrieved_tasks: u64 = 0
+    hit_tasks: u64 = 0
+    adopted_tasks: u64 = 0
+    executed_tasks: u64 = 0
+}
+
+@derive(std.Json)
+priv struct KmResponse {
+    ok: bool = true
+    status: str = "ok"
+    mode: str = "canonical"
+    project_id: str = ""
+    period: str = ""
+    dedup_key: str = "(project_id, period, design_task_id)"
+    source: str = "autoskill_knowledge_usage"
+    counts: KmCounts = KmCounts {}
+    retrieval_rate: KmRatio = KmRatio {}
+    hit_rate: KmRatio = KmRatio {}
+    adoption_rate: KmRatio = KmRatio {}
+    execution_linkage_rate: KmRatio = KmRatio {}
+    run_outcomes: KmRunOutcomes = KmRunOutcomes {}
+    anomalies: Vec<KmAnomaly> = []
+    reconciliation: KmReconciliation = KmReconciliation {}
+}
+
+priv struct KmRefState {
+    active_knowledge_ids: Vec<str> = []
+    active_case_keys: Vec<str> = []
+    active_run_ids: Vec<str> = []
+    other_period_task_ids: Vec<str> = []
+}
+
+priv fn km_str_in(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn km_push_unique(mut xs: Vec<str>, val: str) -> bool {
+    if km_str_in(xs, val) { return false }
+    xs.push(val.clone())
+    true
+}
+
+priv fn km_sort_strs(mut xs: Vec<str>) {
+    let i: u64 = 0
+    while i < xs.len() {
+        let j = i + 1
+        while j < xs.len() {
+            if xs[j] < xs[i] {
+                let tmp = xs[i].clone()
+                xs[i] = xs[j].clone()
+                xs[j] = tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+priv fn km_is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+// Strict YYYY-MM calendar period validation (month 01..12).
+priv fn km_is_valid_period(raw: str) -> bool {
+    let s = raw.trim()
+    if s.len() != 7 { return false }
+    if !km_is_ascii_digit(s.byte(0)) || !km_is_ascii_digit(s.byte(1))
+        || !km_is_ascii_digit(s.byte(2)) || !km_is_ascii_digit(s.byte(3)) {
+        return false
+    }
+    if s.byte(4) != 45u8 { return false }
+    let m1 = s.byte(5)
+    let m2 = s.byte(6)
+    if !km_is_ascii_digit(m1) || !km_is_ascii_digit(m2) { return false }
+    let month = (m1 - 48u8).to_u64() * 10 + (m2 - 48u8).to_u64()
+    month >= 1 && month <= 12
+}
+
+priv fn km_normalize_mode(raw: str) -> str {
+    let m = std.text.ascii_lower_str(raw.trim())
+    if m == "off" || m == "disabled" { "off" } else { "canonical" }
+}
+
+priv fn km_mode_from_env() -> str needs { std.sys.Env } {
+    km_normalize_mode(std.sys.Env.var("AUTOSKILL_KNOWLEDGE_METRICS_MODE") ?? "")
+}
+
+priv fn km_normalize_run_status(raw: str) -> str {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s == "passed" || s == "pass" { return "passed" }
+    if s == "failed" || s == "fail" || s == "error" { return "failed" }
+    if s == "blocked" { return "blocked" }
+    if s == "cancelled" || s == "canceled" { return "cancelled" }
+    if s == "interrupted" { return "interrupted" }
+    if s == "" { return "other" }
+    s
+}
+
+priv fn km_ratio_build(numer: u64, denom: u64, source: str, halted: bool, missing_reason: str) -> KmRatio {
+    if halted {
+        return KmRatio { numerator: numer, denominator: denom, rate: .None, unknown: true, source: source.clone(), reason: "anomaly_halted" }
+    }
+    if missing_reason != "" {
+        return KmRatio { numerator: numer, denominator: denom, rate: .None, unknown: true, source: source.clone(), reason: missing_reason.clone() }
+    }
+    if denom == 0 {
+        return KmRatio { numerator: numer, denominator: 0, rate: .None, unknown: true, source: source.clone(), reason: "zero_denominator" }
+    }
+    KmRatio {
+        numerator: numer,
+        denominator: denom,
+        rate: .Some(numer.to_f64() / denom.to_f64()),
+        unknown: false,
+        source: source.clone(),
+        reason: ""
+    }
+}
+
+priv fn km_make_missing_response(project_id: str, period: str, reason: str, recomputed: bool) -> KmResponse {
+    let src_dt = "autoskill_design_tasks+autoskill_knowledge_usage"
+    let src_ku = "autoskill_knowledge_usage"
+    KmResponse {
+        ok: true,
+        status: "unknown",
+        mode: "canonical",
+        project_id: project_id.clone(),
+        period: period.clone(),
+        source: if recomputed { "recomputed_from_events" } else { "autoskill_knowledge_usage" },
+        retrieval_rate: km_ratio_build(0, 0, src_dt, false, reason),
+        hit_rate: km_ratio_build(0, 0, src_ku, false, reason),
+        adoption_rate: km_ratio_build(0, 0, src_ku, false, reason),
+        execution_linkage_rate: km_ratio_build(0, 0, src_ku, false, reason),
+        reconciliation: KmReconciliation {
+            halted: false,
+            recomputed: recomputed
+        }
+    }
+}
+
+priv fn km_snippet_key(tid: str, kid: str, kver: str, sid: str) -> str {
+    "$tid\u{1f}$kid\u{1f}$kver\u{1f}$sid"
+}
+
+priv fn km_adopted_key(tid: str, kid: str, kver: str, sid: str, cid: str, cver: str) -> str {
+    "$tid\u{1f}$kid\u{1f}$kver\u{1f}$sid\u{1f}$cid\u{1f}$cver"
+}
+
+priv fn km_case_key(cid: str, cver: str) -> str {
+    "$cid\u{1f}$cver"
+}
+
+// Pure aggregation, reconciliation, and anomaly-halting engine.
+// Filters strictly by (project_id, period) so cross-project and cross-period
+// rows never leak into metrics or anomalies.
+priv fn km_compute_core(
+    project_id: str,
+    period: str,
+    design_tasks: Vec<StoreDesignTaskRow>,
+    events: Vec<StoreKuRow>,
+    refs: KmRefState,
+    check_refs: bool,
+    recomputed: bool,
+) -> KmResponse {
+    let pid = project_id.trim()
+    let per = period.trim()
+    let anomalies: Vec<KmAnomaly> = []
+    if !km_is_valid_period(per) {
+        anomalies.push(KmAnomaly { code: "invalid_period", detail: "period must match YYYY-MM" })
+    }
+
+    // Build set D of unique design tasks for (project_id, period).
+    let d_tasks: Vec<str> = []
+    let cross_period_seen: Vec<str> = []
+    for dt in design_tasks {
+        if dt.project_id.trim() != pid { continue }
+        let dt_per = dt.period.trim()
+        let dt_tid = dt.design_task_id.trim()
+        if dt_per != per { continue }
+        if !km_is_valid_period(dt_per) {
+            anomalies.push(KmAnomaly { code: "invalid_period", task_id: dt_tid.clone(), detail: "design_task invalid period" })
+        }
+        if dt_tid == "" {
+            anomalies.push(KmAnomaly { code: "missing_design_task_id", detail: "autoskill_design_tasks row has empty design_task_id" })
+            continue
+        }
+        let _ = km_push_unique(mut d_tasks, dt_tid)
+        if km_str_in(refs.other_period_task_ids, dt_tid) {
+            let _ = km_push_unique(mut cross_period_seen, dt_tid)
+        }
+    }
+
+    // Filter + deduplicate events for (project_id, period).
+    let raw_in_scope: u64 = 0
+    let duplicates_dropped: u64 = 0
+    let seen_eids: Vec<str> = []
+    let seen_tuples: Vec<str> = []
+    let unique_events: Vec<StoreKuRow> = []
+    let digest_items: Vec<str> = []
+
+    for ev in events {
+        if ev.project_id.trim() != pid { continue }
+        let ev_ak = ev.action_kind.trim()
+        let ev_per = ev.period.trim()
+        // Repository-wide 'indexed' events have empty period and are excluded from period funnels.
+        if ev_ak == "indexed" && ev_per == "" { continue }
+        if ev_per != per { continue }
+
+        raw_in_scope += 1
+        let ev_tid = ev.task_id.trim()
+        let ev_kid = ev.knowledge_id.trim()
+        let ev_kver = ev.knowledge_version.trim()
+        let ev_sid = ev.snippet_id.trim()
+        let ev_cid = ev.case_id.trim()
+        let ev_cver = ev.case_version.trim()
+        let ev_rid = ev.run_id.trim()
+        let ev_rst = ev.run_status.trim()
+        let ev_eid = ev.event_id.trim()
+
+        if !store_is_valid_ku_action(ev_ak) {
+            anomalies.push(KmAnomaly { code: "invalid_action_kind", event_id: ev_eid.clone(), task_id: ev_tid.clone(), knowledge_id: ev_kid.clone(), detail: ev_ak.clone() })
+            continue
+        }
+
+        let want_eid = store_compute_ku_event_id(pid, ev_per, ev_tid, ev_ak, ev_kid, ev_kver, ev_sid, ev_cid, ev_cver, ev_rid)
+        if ev_eid != "" && ev_eid != want_eid {
+            anomalies.push(KmAnomaly { code: "event_id_digest_mismatch", event_id: ev_eid.clone(), task_id: ev_tid.clone(), knowledge_id: ev_kid.clone(), detail: "stored event_id != ku_evt:v1 digest" })
+        }
+        let eff_eid = if ev_eid != "" { ev_eid.clone() } else { want_eid.clone() }
+        let tup_key = "$ev_per\u{1f}$ev_tid\u{1f}$ev_ak\u{1f}$ev_kid\u{1f}$ev_kver\u{1f}$ev_sid\u{1f}$ev_cid\u{1f}$ev_cver\u{1f}$ev_rid"
+        if km_str_in(seen_eids, eff_eid) || km_str_in(seen_tuples, tup_key) {
+            duplicates_dropped += 1
+            continue
+        }
+        seen_eids.push(eff_eid.clone())
+        seen_tuples.push(tup_key)
+        digest_items.push("ku:$eff_eid")
+        unique_events.push(StoreKuRow {
+            event_id: eff_eid,
+            task_id: ev_tid,
+            period: ev_per,
+            project_id: pid.clone(),
+            knowledge_id: ev_kid,
+            knowledge_version: ev_kver,
+            snippet_id: ev_sid,
+            case_id: ev_cid,
+            case_version: ev_cver,
+            run_id: ev_rid,
+            action_kind: ev_ak,
+            run_status: ev_rst,
+            recorded_at: ev.recorded_at.trim()
+        })
+    }
+
+    for dt_id in d_tasks {
+        digest_items.push("dt:$pid:$per:$dt_id")
+    }
+    km_sort_strs(mut digest_items)
+    let event_set_digest = sha256_hex_str(canon_frame("km_evt_set:v1", digest_items))
+
+    // Index stages in order: retrieved -> hit -> adopted -> executed.
+    let r_tasks: Vec<str> = []
+    let h_tasks: Vec<str> = []
+    let a_tasks: Vec<str> = []
+    let e_tasks: Vec<str> = []
+    let r_snips: Vec<str> = []
+    let h_snips: Vec<str> = []
+    let a_snips: Vec<str> = []
+    let deleted_kb_seen: Vec<str> = []
+    let active_case_seen: Vec<str> = []
+    let deleted_case_seen: Vec<str> = []
+    let seen_runs: Vec<str> = []
+    let deleted_run_seen: Vec<str> = []
+    let outcomes = KmRunOutcomes {}
+
+    // Pass 1: validate required fields & build retrieved/hit/adopted sets.
+    for ev in unique_events {
+        if ev.action_kind == "indexed" { continue }
+        if !km_is_valid_period(ev.period) {
+            anomalies.push(KmAnomaly { code: "invalid_period", event_id: ev.event_id.clone(), task_id: ev.task_id.clone(), detail: ev.period.clone() })
+        }
+        if ev.task_id == "" {
+            anomalies.push(KmAnomaly { code: "missing_design_task_id", event_id: ev.event_id.clone(), knowledge_id: ev.knowledge_id.clone(), detail: ev.action_kind.clone() })
+            continue
+        }
+        if km_str_in(refs.other_period_task_ids, ev.task_id) {
+            let _ = km_push_unique(mut cross_period_seen, ev.task_id)
+        }
+        let needs_kver = ev.action_kind == "retrieved" || ev.action_kind == "hit" || ev.action_kind == "adopted" || ev.action_kind == "executed"
+        if needs_kver && ev.knowledge_version == "" {
+            anomalies.push(KmAnomaly { code: "missing_knowledge_version", event_id: ev.event_id.clone(), task_id: ev.task_id.clone(), knowledge_id: ev.knowledge_id.clone(), detail: ev.action_kind.clone() })
+        }
+        if ev.action_kind == "retrieved" {
+            let _ = km_push_unique(mut r_tasks, ev.task_id)
+            let _ = km_push_unique(mut r_snips, km_snippet_key(ev.task_id, ev.knowledge_id, ev.knowledge_version, ev.snippet_id))
+            if check_refs && ev.knowledge_id != "" && !km_str_in(refs.active_knowledge_ids, ev.knowledge_id) {
+                let _ = km_push_unique(mut deleted_kb_seen, ev.knowledge_id)
+            }
+        } else if ev.action_kind == "hit" {
+            let _ = km_push_unique(mut h_tasks, ev.task_id)
+            let _ = km_push_unique(mut h_snips, km_snippet_key(ev.task_id, ev.knowledge_id, ev.knowledge_version, ev.snippet_id))
+            if check_refs && ev.knowledge_id != "" && !km_str_in(refs.active_knowledge_ids, ev.knowledge_id) {
+                let _ = km_push_unique(mut deleted_kb_seen, ev.knowledge_id)
+            }
+        } else if ev.action_kind == "adopted" {
+            if ev.case_id == "" {
+                anomalies.push(KmAnomaly { code: "adopted_missing_case_id", event_id: ev.event_id.clone(), task_id: ev.task_id.clone(), knowledge_id: ev.knowledge_id.clone(), detail: "adopted row requires case_id" })
+            } else if check_refs {
+                let ck = km_case_key(ev.case_id, ev.case_version)
+                if km_str_in(refs.active_case_keys, ck) || km_str_in(refs.active_case_keys, ev.case_id) {
+                    let _ = km_push_unique(mut active_case_seen, ev.case_id)
+                } else {
+                    let _ = km_push_unique(mut deleted_case_seen, ev.case_id)
+                }
+            } else {
+                let _ = km_push_unique(mut active_case_seen, ev.case_id)
+            }
+            if check_refs && ev.knowledge_id != "" && !km_str_in(refs.active_knowledge_ids, ev.knowledge_id) {
+                let _ = km_push_unique(mut deleted_kb_seen, ev.knowledge_id)
+            }
+            let _ = km_push_unique(mut a_tasks, ev.task_id)
+            let _ = km_push_unique(mut a_snips, km_adopted_key(ev.task_id, ev.knowledge_id, ev.knowledge_version, ev.snippet_id, ev.case_id, ev.case_version))
+        } else if ev.action_kind == "executed" {
+            if ev.run_id == "" || ev.case_id == "" {
+                anomalies.push(KmAnomaly { code: "executed_missing_run_or_case", event_id: ev.event_id.clone(), task_id: ev.task_id.clone(), knowledge_id: ev.knowledge_id.clone(), detail: "executed row requires run_id and case_id" })
+            }
+            let _ = km_push_unique(mut e_tasks, ev.task_id)
+            if ev.run_id != "" && km_push_unique(mut seen_runs, ev.run_id) {
+                if check_refs && !km_str_in(refs.active_run_ids, ev.run_id) {
+                    let _ = km_push_unique(mut deleted_run_seen, ev.run_id)
+                }
+                let st = km_normalize_run_status(ev.run_status)
+                if st == "passed" { outcomes.passed += 1 }
+                else if st == "failed" { outcomes.failed += 1 }
+                else if st == "blocked" { outcomes.blocked += 1 }
+                else if st == "cancelled" { outcomes.cancelled += 1 }
+                else if st == "interrupted" { outcomes.interrupted += 1 }
+                else { outcomes.other += 1 }
+            }
+        }
+    }
+
+    // Pass 2: enforce strict funnel subset linkage E ⊆ A ⊆ H ⊆ R ⊆ D.
+    for ev in unique_events {
+        if ev.task_id == "" { continue }
+        if ev.action_kind == "retrieved" {
+            if !km_str_in(d_tasks, ev.task_id) {
+                anomalies.push(KmAnomaly { code: "retrieved_without_design_task", event_id: ev.event_id.clone(), task_id: ev.task_id.clone(), knowledge_id: ev.knowledge_id.clone(), detail: "retrieved task missing from autoskill_design_tasks" })
+            }
+        } else if ev.action_kind == "hit" {
+            let sk = km_snippet_key(ev.task_id, ev.knowledge_id, ev.knowledge_version, ev.snippet_id)
+            if !km_str_in(r_snips, sk) {
+                anomalies.push(KmAnomaly { code: "hit_without_retrieved_snippet", event_id: ev.event_id.clone(), task_id: ev.task_id.clone(), knowledge_id: ev.knowledge_id.clone(), detail: "hit snippet missing matching retrieved event" })
+            }
+        } else if ev.action_kind == "adopted" {
+            let sk = km_snippet_key(ev.task_id, ev.knowledge_id, ev.knowledge_version, ev.snippet_id)
+            if !km_str_in(h_snips, sk) {
+                anomalies.push(KmAnomaly { code: "adopted_without_hit_snippet", event_id: ev.event_id.clone(), task_id: ev.task_id.clone(), knowledge_id: ev.knowledge_id.clone(), detail: "adopted snippet missing matching hit event" })
+            }
+        } else if ev.action_kind == "executed" {
+            let ak = km_adopted_key(ev.task_id, ev.knowledge_id, ev.knowledge_version, ev.snippet_id, ev.case_id, ev.case_version)
+            if !km_str_in(a_snips, ak) {
+                anomalies.push(KmAnomaly { code: "executed_without_adopted_snippet", event_id: ev.event_id.clone(), task_id: ev.task_id.clone(), knowledge_id: ev.knowledge_id.clone(), detail: "executed event missing matching adopted link" })
+            }
+        }
+    }
+
+    let n_d = d_tasks.len()
+    let n_r = r_tasks.len()
+    let n_h = h_tasks.len()
+    let n_a = a_tasks.len()
+    let n_e = e_tasks.len()
+
+    if n_r > n_d { anomalies.push(KmAnomaly { code: "retrieved_gt_total", detail: "retrieved=$n_r > design_tasks=$n_d" }) }
+    if n_h > n_r { anomalies.push(KmAnomaly { code: "hit_gt_retrieved", detail: "hit=$n_h > retrieved=$n_r" }) }
+    if n_a > n_h { anomalies.push(KmAnomaly { code: "adopted_gt_hit", detail: "adopted=$n_a > hit=$n_h" }) }
+    if n_e > n_a { anomalies.push(KmAnomaly { code: "executed_gt_adopted", detail: "executed=$n_e > adopted=$n_a" }) }
+
+    let halted = anomalies.len() > 0
+    let warnings: Vec<KmWarning> = []
+    if deleted_kb_seen.len() > 0 {
+        warnings.push(KmWarning { code: "deleted_knowledge_refs", count: deleted_kb_seen.len(), detail: "historical events reference removed knowledge docs" })
+    }
+    if deleted_case_seen.len() > 0 {
+        warnings.push(KmWarning { code: "deleted_case_refs", count: deleted_case_seen.len(), detail: "historical adoptions reference deleted cases" })
+    }
+    if deleted_run_seen.len() > 0 {
+        warnings.push(KmWarning { code: "deleted_run_refs", count: deleted_run_seen.len(), detail: "executed rows reference deleted runs (run_status preserved)" })
+    }
+    if cross_period_seen.len() > 0 {
+        warnings.push(KmWarning { code: "cross_period_task", count: cross_period_seen.len(), detail: "design_task_id also appears in another period" })
+    }
+
+    let status = if halted {
+        "anomaly_halted"
+    } else if n_d == 0 {
+        "unknown"
+    } else {
+        "ok"
+    }
+    let src_dt = "autoskill_design_tasks+autoskill_knowledge_usage"
+    let src_ku = "autoskill_knowledge_usage"
+
+    KmResponse {
+        ok: !halted,
+        status: status,
+        mode: "canonical",
+        project_id: pid,
+        period: per,
+        source: if recomputed { "recomputed_from_events" } else { "autoskill_knowledge_usage" },
+        counts: KmCounts {
+            design_tasks: n_d,
+            retrieved_tasks: n_r,
+            hit_tasks: n_h,
+            adopted_tasks: n_a,
+            executed_tasks: n_e
+        },
+        retrieval_rate: km_ratio_build(n_r, n_d, src_dt, halted, ""),
+        hit_rate: km_ratio_build(n_h, n_r, src_ku, halted, ""),
+        adoption_rate: km_ratio_build(n_a, n_h, src_ku, halted, ""),
+        execution_linkage_rate: km_ratio_build(n_e, n_a, src_ku, halted, ""),
+        run_outcomes: outcomes,
+        anomalies: anomalies,
+        reconciliation: KmReconciliation {
+            halted: halted,
+            recomputed: recomputed,
+            event_count_raw: raw_in_scope,
+            event_count_unique: unique_events.len(),
+            duplicates_dropped: duplicates_dropped,
+            design_task_count: n_d,
+            event_set_digest: event_set_digest,
+            active_adopted_cases: active_case_seen.len(),
+            deleted_adopted_cases: deleted_case_seen.len(),
+            deleted_knowledge_refs: deleted_kb_seen.len(),
+            deleted_run_refs: deleted_run_seen.len(),
+            linked_runs: seen_runs.len(),
+            cross_period_tasks: cross_period_seen.len(),
+            warnings: warnings
+        }
+    }
+}
+
+priv fn km_query_str_col(mut db: bsqlite.Database, sql: str, project_id: str) -> Vec<str> needs { std.sys.Fs } {
+    let ids: Vec<str> = []
+    let rows = db.query_params(sql, [bsqlite.OwnedVal.text(project_id)]) ?? return ids
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows.cell(i, 0) is .Some(c) {
+            let id = c.as_str() ?? ""
+            if id != "" { let _ = km_push_unique(mut ids, id) }
+        }
+        i += 1
+    }
+    ids
+}
+
+priv fn km_query_active_cases(mut db: bsqlite.Database, project_id: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if !store_table_exists(mut db, "autoskill_cases") { return out }
+    let rows = db.query_params(
+        "SELECT id, payload_json FROM autoskill_cases WHERE project_id = ?",
+        [bsqlite.OwnedVal.text(project_id)]
+    ) ?? return out
+    let ci: u64 = 0
+    while ci < rows.len() {
+        let cid = (rows.cell(ci, 0) ?? { ci += 1; continue }).as_str() ?? ""
+        let raw = (rows.cell(ci, 1) ?? { ci += 1; continue }).as_str() ?? ""
+        if cid != "" {
+            let _ = km_push_unique(mut out, cid)
+            let citem_opt: Option<CaseItem> = try { .Some(std.json.decode<CaseItem>(raw)?) } catch { std.json.Bad { .. } => .None }
+            if citem_opt is .Some(citem) {
+                let _ = km_push_unique(mut out, km_case_key(cid, canon_case_version(citem)))
+            }
+        }
+        ci += 1
+    }
+    out
+}
+
+priv fn km_collect_active_kb_ids(data_dir: str, project_id: str, mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } {
+    let ids: Vec<str> = if store_table_exists(mut db, "autoskill_knowledge") {
+        km_query_str_col(mut db, "SELECT id FROM autoskill_knowledge WHERE project_id = ?", project_id)
+    } else {
+        []
+    }
+    if is_valid_id(project_id) && kb_safe_path(data_dir, "projects/$project_id/knowledge", true) {
+        if kb_file_root(data_dir, project_id) is .Some(root) {
+            if kb_file_exists_any(root) {
+                let files: Vec<str> = []
+                kb_file_collect_md_files(root, "", mut files, 0)
+                for rel in files {
+                    if rel.len() > 3 && rel.ends_with(".md") {
+                        let id = rel[0..rel.len() - 3].clone()
+                        let _ = km_push_unique(mut ids, id)
+                    }
+                }
+            }
+        }
+    }
+    ids
+}
+
+// Lock-free read of knowledge contribution metrics directly from bsqlite.
+// NEVER acquires `.kb.lock`.
+priv fn km_query_metrics_io(
+    data_dir: str,
+    project_id: str,
+    period_raw: str,
+    recomputed: bool,
+    now_iso: str,
+) -> (u16, str, str) needs { std.sys.Fs, std.sys.Env } {
+    let mode = km_mode_from_env()
+    if mode == "off" {
+        return (503u16, "Service Unavailable", "{\"ok\":false,\"status\":\"disabled\",\"mode\":\"off\",\"error\":\"knowledge_metrics_disabled\"}")
+    }
+    let pid = project_id.trim()
+    if !is_valid_id(pid) {
+        return (400u16, "Bad Request", "{\"ok\":false,\"error\":\"invalid_project_id\"}")
+    }
+    let eff_period = if period_raw.trim() != "" {
+        period_raw.trim().clone()
+    } else if now_iso.len() >= 7 && now_iso.byte(4) == 45u8 {
+        now_iso[0..7].clone()
+    } else {
+        ""
+    }
+    if !km_is_valid_period(eff_period) {
+        return (400u16, "Bad Request", "{\"ok\":false,\"error\":\"invalid_period\",\"hint\":\"Expected YYYY-MM\"}")
+    }
+
+    let db_path = std.path.join(data_dir, "autoskill.db")
+    if !kb_file_exists_any(db_path) {
+        return (404u16, "Not Found", "{\"ok\":false,\"error\":\"project_not_found\"}")
+    }
+    let db = store_open_reader(db_path) ?? return (503u16, "Unavailable", "{\"ok\":false,\"error\":\"db_read_failed\"}")
+    defer db.close()
+
+    if !store_table_exists(mut db, "autoskill_projects") {
+        let resp = km_make_missing_response(pid, eff_period, "table_missing", recomputed)
+        return (200u16, "OK", std.json.encode(resp))
+    }
+    let p_rs = db.query_params(
+        "SELECT id FROM autoskill_projects WHERE id = ? LIMIT 1",
+        [bsqlite.OwnedVal.text(pid)]
+    ) ?? return (503u16, "Unavailable", "{\"ok\":false,\"error\":\"db_read_failed\"}")
+    if p_rs.len() == 0 {
+        return (404u16, "Not Found", "{\"ok\":false,\"error\":\"project_not_found\"}")
+    }
+
+    let has_ku = store_table_exists(mut db, "autoskill_knowledge_usage")
+    let has_dt = store_table_exists(mut db, "autoskill_design_tasks")
+    if !has_ku || !has_dt {
+        let resp = km_make_missing_response(pid, eff_period, "table_missing", recomputed)
+        return (200u16, "OK", std.json.encode(resp))
+    }
+
+    let all_dt = store_read_all_design_tasks(mut db)
+    let all_ku = store_read_all_ku_rows(mut db)
+
+    let active_kb = km_collect_active_kb_ids(data_dir, pid, mut db)
+    let active_cases = km_query_active_cases(mut db, pid)
+    let active_runs: Vec<str> = if store_table_exists(mut db, "autoskill_runs") {
+        km_query_str_col(mut db, "SELECT id FROM autoskill_runs WHERE project_id = ?", pid)
+    } else {
+        []
+    }
+    let other_per_tasks: Vec<str> = []
+    for dt in all_dt {
+        if dt.project_id.trim() == pid && dt.period.trim() != eff_period && dt.design_task_id.trim() != "" {
+            let _ = km_push_unique(mut other_per_tasks, dt.design_task_id.trim())
+        }
+    }
+    for ev in all_ku {
+        if ev.project_id.trim() == pid && ev.period.trim() != "" && ev.period.trim() != eff_period && ev.task_id.trim() != "" {
+            let _ = km_push_unique(mut other_per_tasks, ev.task_id.trim())
+        }
+    }
+
+    let refs = KmRefState {
+        active_knowledge_ids: active_kb,
+        active_case_keys: active_cases,
+        active_run_ids: active_runs,
+        other_period_task_ids: other_per_tasks
+    }
+    let resp = km_compute_core(pid, eff_period, all_dt, all_ku, refs, true, recomputed)
+    let code: u16 = if resp.reconciliation.halted { 409u16 } else { 200u16 }
+    let status_txt = if resp.reconciliation.halted { "Conflict" } else { "OK" }
+    (code, status_txt, std.json.encode(resp))
+}
+
+// Terminal run linkage: look up prior 'adopted' rows for (project_id, case_id, case_version)
+// and INSERT OR IGNORE corresponding 'executed' rows with run_id + run_status snapshot.
+priv fn km_record_executed_for_run(
+    data_dir: str,
+    project_id: str,
+    case_id: str,
+    case_version: str,
+    run_id: str,
+    run_status: str,
+    now_iso: str,
+) -> (bool, u64, str) needs { std.sys.Fs } {
+    let norm_status = km_normalize_run_status(run_status)
+    if norm_status == "running" || norm_status == "queued" || norm_status == "claimed" {
+        return (true, 0, "")
+    }
+    let pid = project_id.trim()
+    let cid = case_id.trim()
+    let cver = case_version.trim()
+    let rid = run_id.trim()
+    if pid == "" || cid == "" || rid == "" { return (true, 0, "") }
+
+    let db_path = std.path.join(data_dir, "autoskill.db")
+    if !kb_file_exists_any(db_path) { return (false, 0, "db_not_found") }
+    let db = try { store_open_writer(db_path)? } catch { e => return (false, 0, store_err_code(e)) }
+    defer db.close()
+    if !store_table_exists(mut db, "autoskill_knowledge_usage") {
+        return (false, 0, "ku_table_missing")
+    }
+    let ddl_sql = store_query_str(mut db, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'autoskill_knowledge_usage' LIMIT 1")
+    if !ddl_sql.contains("'executed'") {
+        return (false, 0, "ku_schema_v3_required")
+    }
+
+    let rows = if cver != "" {
+        db.query_params(
+            "SELECT DISTINCT task_id, period, knowledge_id, knowledge_version, snippet_id, case_version FROM autoskill_knowledge_usage WHERE project_id = ? AND case_id = ? AND case_version = ? AND action_kind = 'adopted'",
+            [bsqlite.OwnedVal.text(pid), bsqlite.OwnedVal.text(cid), bsqlite.OwnedVal.text(cver)]
+        ) ?? return (false, 0, "ku_query_failed")
+    } else {
+        db.query_params(
+            "SELECT DISTINCT task_id, period, knowledge_id, knowledge_version, snippet_id, case_version FROM autoskill_knowledge_usage WHERE project_id = ? AND case_id = ? AND action_kind = 'adopted'",
+            [bsqlite.OwnedVal.text(pid), bsqlite.OwnedVal.text(cid)]
+        ) ?? return (false, 0, "ku_query_failed")
+    }
+    if rows.len() == 0 { return (true, 0, "") }
+
+    let beg_err = store_exec_err(mut db, "BEGIN IMMEDIATE")
+    if !(beg_err is .None) { return (false, 0, store_err_code(beg_err)) }
+    let inserted_n: u64 = 0
+    let i: u64 = 0
+    while i < rows.len() {
+        let tid = (rows.cell(i, 0) ?? { i += 1; continue }).as_str() ?? ""
+        let per = (rows.cell(i, 1) ?? { i += 1; continue }).as_str() ?? ""
+        let kid = (rows.cell(i, 2) ?? { i += 1; continue }).as_str() ?? ""
+        let kver = (rows.cell(i, 3) ?? { i += 1; continue }).as_str() ?? ""
+        let sid = (rows.cell(i, 4) ?? { i += 1; continue }).as_str() ?? ""
+        let row_cver = (rows.cell(i, 5) ?? { i += 1; continue }).as_str() ?? ""
+        let eff_cver = if row_cver != "" { row_cver } else { cver.clone() }
+        let ku = StoreKuRow {
+            event_id: store_compute_ku_event_id(pid, per, tid, "executed", kid, kver, sid, cid, eff_cver, rid),
+            task_id: tid,
+            period: per,
+            project_id: pid.clone(),
+            knowledge_id: kid,
+            knowledge_version: kver,
+            snippet_id: sid,
+            case_id: cid.clone(),
+            case_version: eff_cver,
+            run_id: rid.clone(),
+            action_kind: "executed",
+            run_status: norm_status.clone(),
+            recorded_at: now_iso.clone()
+        }
+        let (ok, ins, err_c) = store_insert_ku_tx(mut db, ku)
+        if !ok {
+            let _rb = store_exec_err(mut db, "ROLLBACK")
+            return (false, 0, err_c)
+        }
+        if ins { inserted_n += 1 }
+        i += 1
+    }
+    let com_err = store_exec_err(mut db, "COMMIT")
+    if !(com_err is .None) {
+        let _rb = store_exec_err(mut db, "ROLLBACK")
+        return (false, 0, store_err_code(com_err))
+    }
+    (true, inserted_n, "")
+}

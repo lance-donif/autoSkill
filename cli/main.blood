@@ -14,7 +14,7 @@ priv fn help_text() -> str {
     s.push("  load <project> <case> [requests] [concurrency]\n")
     s.push("  replay <project> <case> <run_id>\n")
     s.push("  inventory list <project> | scan <project> <page_id> <url>\n")
-    s.push("  kb list [project] | upsert <project> <category> <title> <content> | search <project> <query> | delete <id> | scrub <text>\n")
+    s.push("  kb list [project] | upsert <project> <category> <title> <content> | search <project> <query> | metrics <project> [--period YYYY-MM] [--recompute] | delete <id> | scrub <text>\n")
     s.push("  design validate <spec.json> | generate <spec.json> [--project <pid>] [--kb-query <q>] [--route rg|fts5|scan] [--task-id <id>] [--period <period>] [--ai off|intranet_openai]\n")
     s.push("  context [project_id] [data_dir]\n")
     s.push("  pw | run-pw <subcommand> [args...]\n")

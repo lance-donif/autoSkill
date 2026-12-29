@@ -111,6 +111,14 @@ test('structured /design/generate reads live Markdown KB, deduplicates T06 usage
     '---\nid: qty-rule\ndoc_type: rule\nstatus: confirmed\nsource: manual\n---\n# Quantity Rule\n\nqty must be integer in [1, 10]\n',
     'utf8',
   );
+  // Also upsert a structured design-example so anti-gaming hit detection records a real hit (not query-string inflation).
+  await api('knowledge/upsert', {
+    id: 'ex-qty-5',
+    project_id: 'p',
+    category: 'design-example',
+    title: 'Qty example 3',
+    content: '{"field":"qty","value":3}',
+  });
 
   // Context CLI must refresh from disk Markdown
   const binary = resolve(process.env.AUTOSKILL_BLOOD_BIN || 'autoskill-blood');
@@ -139,15 +147,16 @@ test('structured /design/generate reads live Markdown KB, deduplicates T06 usage
   assert.equal(r1.source, 'rules_only');
   assert.equal(r1.design_task_id, 'dt-live-1');
   assert.equal(r1.period, '2026-12');
-  assert.equal(r1.total, 7);
-  assert.ok(r1.knowledge_refs.length >= 1);
-  const hitRef = r1.knowledge_refs[0];
+  assert.equal(r1.total, 8);
+  assert.ok(r1.knowledge_refs.length >= 2);
+  const hitRef = r1.knowledge_refs.find(r => r.knowledge_id === 'ex-qty-5');
+  assert.ok(hitRef, 'expected ex-qty-5 in knowledge_refs');
   assert.ok(hitRef.snippet_id.startsWith('snip_'));
   assert.ok(hitRef.knowledge_version.startsWith('kb1:'));
 
   // Retry with identical design_task_id -> idempotent event_id PK, zero duplicate KU rows
   const r2 = await api('projects/p/design/generate', payload);
-  assert.equal(r2.total, 7);
+  assert.equal(r2.total, 8);
 
   // Save a case referencing the hit snippet -> records `adopted` row in autoskill_knowledge_usage
   await api('cases', {
@@ -171,8 +180,9 @@ test('structured /design/generate reads live Markdown KB, deduplicates T06 usage
   const retRows = kuRows.filter(r => r.action_kind === 'retrieved');
   const hitRows = kuRows.filter(r => r.action_kind === 'hit');
   const adoRows = kuRows.filter(r => r.action_kind === 'adopted');
-  assert.equal(retRows.length, 1);
+  assert.equal(retRows.length, 2);
   assert.equal(hitRows.length, 1);
+  assert.equal(hitRows[0].knowledge_id, 'ex-qty-5');
   assert.equal(adoRows.length, 1);
   assert.equal(adoRows[0].case_id, 'c-qty-1');
   assert.equal(adoRows[0].snippet_id, hitRef.snippet_id);

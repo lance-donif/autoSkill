@@ -672,6 +672,15 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
         kb_project_cache(mut latest)
     }
     if !save_state(data_dir, mut latest) { return (3, "{\"error\":\"db_write_failed\"}") }
+    let exec_cver = if latest.runs.find_index({ r => r.id == run_id }) is .Some(ridx) {
+        latest.runs[ridx].case_version.clone()
+    } else {
+        ""
+    }
+    let (km_ok, _, km_err) = km_record_executed_for_run(data_dir, project_id, case_id, exec_cver, run_id, status, now_iso)
+    if !km_ok {
+        return (3, "{\"error\":\"ku_executed_write_failed\",\"detail\":${std.json.encode(km_err)}}")
+    }
     let clean_reason = scrub_text(reason, 400)
     let body = "{\"id\":${std.json.encode(run_id)},\"project_id\":${std.json.encode(project_id)},\"case_id\":${std.json.encode(case_id)},\"kind\":\"$kind\",\"status\":\"$status\",\"completed_steps\":$actual_steps,\"reason\":${std.json.encode(clean_reason)},\"screenshots\":${std.json.encode(screenshots)}}"
     (if status == "passed" { 0 } else { 1 }, body)

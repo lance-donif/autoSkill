@@ -78,6 +78,7 @@ priv struct DesignForbiddenCombo {
 priv struct DesignKnowledgeSummary {
     read: u64 = 0
     eligible: u64 = 0
+    eligible_ids: Vec<str> = []
     used: Vec<str> = []
     adoption: Option<f64> = .None
 }
@@ -1835,6 +1836,7 @@ priv fn design_generate_core(
     // KB design-example augmentation (project-scoped, data-only, never alters expected oracle)
     let kb_read: u64 = 0
     let kb_eligible: u64 = 0
+    let kb_eligible_ids: Vec<str> = []
     let kb_used: Vec<str> = []
     if req.include_kb_examples && req.project_id.trim() != "" {
         for item in kb_items {
@@ -1845,6 +1847,9 @@ priv fn design_generate_core(
             let s0 = int_specs[0]
             let .Some(val) = design_eng_parse_kb_example_value(item.content, s0.field) else { continue }
             kb_eligible += 1
+            if !design_eng_str_in_vec(kb_eligible_ids, item.id) {
+                kb_eligible_ids.push(item.id.clone())
+            }
             let val_s = "$val"
             if design_eng_str_in_vec(seen_bva_vals, val_s) { continue }
             seen_bva_vals.push(val_s.clone())
@@ -1904,6 +1909,7 @@ priv fn design_generate_core(
             knowledge_summary: DesignKnowledgeSummary {
                 read: kb_read,
                 eligible: kb_eligible,
+                eligible_ids: kb_eligible_ids,
                 used: kb_used,
                 adoption: kb_search_ratio_opt(kb_used.len(), kb_read)
             },
@@ -1933,6 +1939,7 @@ priv fn design_generate_core(
         knowledge_summary: DesignKnowledgeSummary {
             read: kb_read,
             eligible: kb_eligible,
+            eligible_ids: kb_eligible_ids,
             used: kb_used,
             adoption: kb_adoption
         },

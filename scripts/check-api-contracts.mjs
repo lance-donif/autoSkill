@@ -64,6 +64,7 @@ const BLOOD_ROUTES = [
   ['DELETE', '/api/projects/:id/cases/:id', '"/cases/"'],
   ['GET', '/api/projects/:id/cases/:id/script', '"/script"'],
   ['GET', '/api/projects/:id/knowledge', 'extract_project_subpath(p, "/knowledge")'],
+  ['GET', '/api/projects/:id/knowledge/metrics', '"/knowledge/metrics"'],
   ['GET', '/api/projects/:id/knowledge-search', '"/knowledge-search"'],
   ['GET', '/api/projects/:id/report', 'extract_project_subpath(p, "/report")'],
   ['GET', '/api/projects/:id/report/view', 'build_report_view_json'],

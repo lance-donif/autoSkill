@@ -6,7 +6,7 @@ namespace autoskill_bin
 // backup + shadow-DB migration, integrity verification, and rollback.
 // ============================================================================
 
-priv const STORE_SCHEMA_VERSION: u64 = 2
+priv const STORE_SCHEMA_VERSION: u64 = 3
 priv const STORE_BUSY_TIMEOUT_MS: i64 = 5000
 priv const STORE_WAL_FRAME_WARN_THRESHOLD: i64 = 200000
 
@@ -314,7 +314,19 @@ priv struct StoreKuRow {
     case_version: str
     run_id: str
     action_kind: str
+    run_status: str = ""
     recorded_at: str
+}
+
+priv struct StoreDesignTaskRow {
+    project_id: str
+    period: str
+    design_task_id: str
+    idempotency_key: str = ""
+    source: str = ""
+    kb_query_present: i64 = 0
+    kb_result_count: i64 = 0
+    recorded_at: str = ""
 }
 
 priv struct StoreRunStepRow {
@@ -627,7 +639,8 @@ priv fn store_v2_table_ddl() -> Vec<str> {
         "CREATE TABLE IF NOT EXISTS autoskill_run_steps (run_id TEXT NOT NULL, step_index INTEGER NOT NULL, parent_step_index INTEGER NOT NULL DEFAULT -1, role TEXT NOT NULL DEFAULT '', action TEXT NOT NULL, status TEXT NOT NULL, evidence_path TEXT NOT NULL DEFAULT '', error_code TEXT NOT NULL DEFAULT '', recorded_at TEXT NOT NULL DEFAULT '', PRIMARY KEY (run_id, step_index), FOREIGN KEY (run_id) REFERENCES autoskill_runs(id) ON DELETE RESTRICT)",
         "CREATE TABLE IF NOT EXISTS autoskill_case_versions (project_id TEXT NOT NULL, case_id TEXT NOT NULL, version TEXT NOT NULL, edit_revision TEXT NOT NULL DEFAULT '', definition_hash TEXT NOT NULL, api_version TEXT NOT NULL DEFAULT '', finalized_at TEXT NOT NULL DEFAULT '', PRIMARY KEY (project_id, case_id, version))",
         "CREATE TABLE IF NOT EXISTS autoskill_assertions (project_id TEXT NOT NULL, case_id TEXT NOT NULL, case_version TEXT NOT NULL, assertion_index INTEGER NOT NULL, kind TEXT NOT NULL, expected TEXT NOT NULL, PRIMARY KEY (project_id, case_id, case_version, assertion_index), FOREIGN KEY (project_id, case_id, case_version) REFERENCES autoskill_case_versions(project_id, case_id, version) ON DELETE RESTRICT)",
-        "CREATE TABLE IF NOT EXISTS autoskill_knowledge_usage (event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL DEFAULT '', period TEXT NOT NULL DEFAULT '', project_id TEXT NOT NULL DEFAULT '', knowledge_id TEXT NOT NULL DEFAULT '', knowledge_version TEXT NOT NULL DEFAULT '', snippet_id TEXT NOT NULL DEFAULT '', case_id TEXT NOT NULL DEFAULT '', case_version TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', action_kind TEXT NOT NULL DEFAULT 'indexed' CHECK(action_kind IN ('indexed','retrieved','hit','adopted','rejected','unreferenced')), recorded_at TEXT NOT NULL DEFAULT '', UNIQUE (project_id, period, task_id, action_kind, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id))"
+        "CREATE TABLE IF NOT EXISTS autoskill_knowledge_usage (event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL DEFAULT '', period TEXT NOT NULL DEFAULT '', project_id TEXT NOT NULL DEFAULT '', knowledge_id TEXT NOT NULL DEFAULT '', knowledge_version TEXT NOT NULL DEFAULT '', snippet_id TEXT NOT NULL DEFAULT '', case_id TEXT NOT NULL DEFAULT '', case_version TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', action_kind TEXT NOT NULL DEFAULT 'indexed' CHECK(action_kind IN ('indexed','retrieved','hit','adopted','rejected','unreferenced','executed')), run_status TEXT NOT NULL DEFAULT '', recorded_at TEXT NOT NULL DEFAULT '', UNIQUE (project_id, period, task_id, action_kind, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id))",
+        "CREATE TABLE IF NOT EXISTS autoskill_design_tasks (project_id TEXT NOT NULL, period TEXT NOT NULL, design_task_id TEXT NOT NULL, idempotency_key TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '', kb_query_present INTEGER NOT NULL DEFAULT 0, kb_result_count INTEGER NOT NULL DEFAULT 0, recorded_at TEXT NOT NULL DEFAULT '', PRIMARY KEY (project_id, period, design_task_id))"
     ]
 }
 
@@ -641,7 +654,9 @@ priv fn store_v2_index_ddl() -> Vec<str> {
         "CREATE INDEX IF NOT EXISTS idx_recordings_project_case_status ON autoskill_recordings(project_id, case_id, status)",
         "CREATE INDEX IF NOT EXISTS idx_case_versions_lookup ON autoskill_case_versions(project_id, case_id, edit_revision)",
         "CREATE INDEX IF NOT EXISTS idx_ku_project_task_action ON autoskill_knowledge_usage(project_id, task_id, action_kind)",
-        "CREATE INDEX IF NOT EXISTS idx_ku_knowledge_ver ON autoskill_knowledge_usage(knowledge_id, knowledge_version)"
+        "CREATE INDEX IF NOT EXISTS idx_ku_knowledge_ver ON autoskill_knowledge_usage(knowledge_id, knowledge_version)",
+        "CREATE INDEX IF NOT EXISTS idx_ku_project_case_ver ON autoskill_knowledge_usage(project_id, case_id, case_version)",
+        "CREATE INDEX IF NOT EXISTS idx_ku_run_id ON autoskill_knowledge_usage(run_id)"
     ]
 }
 
@@ -682,7 +697,7 @@ priv fn store_ensure_v2_meta_and_user_ver(mut db: bsqlite.Database, checkpoint_i
         "INSERT INTO autoskill_schema_meta (schema_version, checkpoint_id, source_format, source_rev, backup_path, backup_sha256, state_digest, state, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(schema_version) DO UPDATE SET checkpoint_id = excluded.checkpoint_id, source_format = excluded.source_format, source_rev = excluded.source_rev, backup_path = excluded.backup_path, backup_sha256 = excluded.backup_sha256, state_digest = excluded.state_digest, state = excluded.state, updated_at = excluded.updated_at",
         params
     ) ?? return false
-    let _ = db.exec("PRAGMA user_version = 2") ?? return false
+    let _ = db.exec("PRAGMA user_version = 3") ?? return false
     true
 }
 
@@ -778,6 +793,7 @@ priv fn store_table_has_column(mut db: bsqlite.Database, table: str, col: str) -
         else if table == "autoskill_inventory" { "PRAGMA table_info(autoskill_inventory)" }
         else if table == "autoskill_recordings" { "PRAGMA table_info(autoskill_recordings)" }
         else if table == "autoskill_knowledge_usage" { "PRAGMA table_info(autoskill_knowledge_usage)" }
+        else if table == "autoskill_design_tasks" { "PRAGMA table_info(autoskill_design_tasks)" }
         else if table == "autoskill_case_versions" { "PRAGMA table_info(autoskill_case_versions)" }
         else if table == "autoskill_run_steps" { "PRAGMA table_info(autoskill_run_steps)" }
         else if table == "autoskill_schema_meta" { "PRAGMA table_info(autoskill_schema_meta)" }
@@ -1390,6 +1406,134 @@ priv fn store_insert_ku_indexed_ignore(mut db: bsqlite.Database, kb: KnowledgeIt
     true
 }
 
+priv fn store_is_valid_ku_action(action_kind: str) -> bool {
+    action_kind == "indexed"
+        || action_kind == "retrieved"
+        || action_kind == "hit"
+        || action_kind == "adopted"
+        || action_kind == "rejected"
+        || action_kind == "unreferenced"
+        || action_kind == "executed"
+}
+
+priv fn store_last_changes(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } {
+    store_query_u64(mut db, "SELECT changes()") ?? 0
+}
+
+priv fn store_insert_ku_tx(mut db: bsqlite.Database, r: StoreKuRow) -> (bool, bool, str) needs { std.sys.Fs } {
+    let tid = r.task_id.trim()
+    let per = r.period.trim()
+    let pid = r.project_id.trim()
+    let kid = r.knowledge_id.trim()
+    let kver = r.knowledge_version.trim()
+    let sid = r.snippet_id.trim()
+    let cid = r.case_id.trim()
+    let cver = r.case_version.trim()
+    let rid = r.run_id.trim()
+    let ak = r.action_kind.trim()
+    let rst = r.run_status.trim()
+    let rat = r.recorded_at.trim()
+    if !store_is_valid_ku_action(ak) {
+        return (false, false, "invalid_action_kind")
+    }
+    let eid = if r.event_id.trim() != "" {
+        r.event_id.trim().clone()
+    } else {
+        store_compute_ku_event_id(pid, per, tid, ak, kid, kver, sid, cid, cver, rid)
+    }
+    let has_rs = store_table_has_column(mut db, "autoskill_knowledge_usage", "run_status")
+    let ins_res: Option<bool> = try {
+        if has_rs {
+            let params = [
+                bsqlite.OwnedVal.text(eid),
+                bsqlite.OwnedVal.text(tid),
+                bsqlite.OwnedVal.text(per),
+                bsqlite.OwnedVal.text(pid),
+                bsqlite.OwnedVal.text(kid),
+                bsqlite.OwnedVal.text(kver),
+                bsqlite.OwnedVal.text(sid),
+                bsqlite.OwnedVal.text(cid),
+                bsqlite.OwnedVal.text(cver),
+                bsqlite.OwnedVal.text(rid),
+                bsqlite.OwnedVal.text(ak),
+                bsqlite.OwnedVal.text(rst),
+                bsqlite.OwnedVal.text(rat)
+            ]
+            let _ = db.exec_params(
+                "INSERT OR IGNORE INTO autoskill_knowledge_usage (event_id, task_id, period, project_id, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id, action_kind, run_status, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params
+            )?
+        } else {
+            let params = [
+                bsqlite.OwnedVal.text(eid),
+                bsqlite.OwnedVal.text(tid),
+                bsqlite.OwnedVal.text(per),
+                bsqlite.OwnedVal.text(pid),
+                bsqlite.OwnedVal.text(kid),
+                bsqlite.OwnedVal.text(kver),
+                bsqlite.OwnedVal.text(sid),
+                bsqlite.OwnedVal.text(cid),
+                bsqlite.OwnedVal.text(cver),
+                bsqlite.OwnedVal.text(rid),
+                bsqlite.OwnedVal.text(ak),
+                bsqlite.OwnedVal.text(rat)
+            ]
+            let _ = db.exec_params(
+                "INSERT OR IGNORE INTO autoskill_knowledge_usage (event_id, task_id, period, project_id, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id, action_kind, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params
+            )?
+        }
+        .Some(true)
+    } catch {
+        e => {
+            let _msg = "$e"
+            .None
+        }
+    }
+    if ins_res is .None {
+        return (false, false, "ku_insert_failed")
+    }
+    (true, store_last_changes(mut db) > 0, "")
+}
+
+priv fn store_insert_design_task_tx(mut db: bsqlite.Database, row: StoreDesignTaskRow) -> (bool, bool, str) needs { std.sys.Fs } {
+    if !store_table_exists(mut db, "autoskill_design_tasks") {
+        return (false, false, "design_tasks_table_missing")
+    }
+    let pid = row.project_id.trim()
+    let per = row.period.trim()
+    let tid = row.design_task_id.trim()
+    if pid == "" || per == "" || tid == "" {
+        return (false, false, "invalid_design_task_row")
+    }
+    let params = [
+        bsqlite.OwnedVal.text(pid),
+        bsqlite.OwnedVal.text(per),
+        bsqlite.OwnedVal.text(tid),
+        bsqlite.OwnedVal.text(row.idempotency_key.trim()),
+        bsqlite.OwnedVal.text(row.source.trim()),
+        bsqlite.OwnedVal.Int(row.kb_query_present),
+        bsqlite.OwnedVal.Int(row.kb_result_count),
+        bsqlite.OwnedVal.text(row.recorded_at.trim())
+    ]
+    let ins_res: Option<bool> = try {
+        let _ = db.exec_params(
+            "INSERT OR IGNORE INTO autoskill_design_tasks (project_id, period, design_task_id, idempotency_key, source, kb_query_present, kb_result_count, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params
+        )?
+        .Some(true)
+    } catch {
+        e => {
+            let _msg = "$e"
+            .None
+        }
+    }
+    if ins_res is .None {
+        return (false, false, "design_task_insert_failed")
+    }
+    (true, store_last_changes(mut db) > 0, "")
+}
+
 priv fn store_read_existing_str_ids(mut db: bsqlite.Database, sql: str) -> Option<Vec<str>> needs { std.sys.Fs } {
     let rs = db.query(sql) ?? return .None
     let out: Vec<str> = []
@@ -1897,76 +2041,82 @@ priv fn store_save_v2_contents(mut db: bsqlite.Database, state: PersistedState, 
     (true, .None, "")
 }
 
-priv fn store_save_state_ex(data_dir: str, mut state: PersistedState, store_mode: str, now_iso: str) -> (bool, StoreError, str) needs { std.sys.Fs } {
+priv fn store_save_state_inner_ex(
+    data_dir: str,
+    mut state: PersistedState,
+    store_mode: str,
+    now_iso: str,
+    adopt_opt: Option<(str, CaseItem, str)>,
+) -> (bool, StoreError, str, u16) needs { std.sys.Fs } {
     let mode = normalize_store_mode(store_mode)
-    if mode == "readonly_legacy" { return (false, .MigrationRequired, "readonly_legacy") }
-    std.sys.Fs.make_dir_all(data_dir) ?? return (false, .Io, "db_dir_failed")
+    if mode == "readonly_legacy" { return (false, .MigrationRequired, "readonly_legacy", 0u16) }
+    std.sys.Fs.make_dir_all(data_dir) ?? return (false, .Io, "db_dir_failed", 0u16)
     let db_path = std.path.join(data_dir, "autoskill.db")
     let enable_wal = mode != "legacy_v1"
-    let db = try { store_open_writer_ex(db_path, false)? } catch { open_err => return (false, open_err, store_err_code(open_err)) }
+    let db = try { store_open_writer_ex(db_path, false)? } catch { open_err => return (false, open_err, store_err_code(open_err), 0u16) }
     let (pre_fmt, _, _, _) = store_detect_format_db(mut db)
     if pre_fmt is .FutureUnsupported {
         db.close()
-        return (false, .FutureVersion, "future_schema_version")
+        return (false, .FutureVersion, "future_schema_version", 0u16)
     }
     if pre_fmt is .LegacyKv {
         db.close()
-        return (false, .MigrationRequired, "migration_required")
+        return (false, .MigrationRequired, "migration_required", 0u16)
     }
     if pre_fmt is .CorruptOrUnknown {
         db.close()
-        return (false, .Corrupt, "db_corrupt_or_unknown")
+        return (false, .Corrupt, "db_corrupt_or_unknown", 0u16)
     }
     if pre_fmt is .V1Normalized && mode == "require_v2" {
         db.close()
-        return (false, .MigrationRequired, "migration_required")
+        return (false, .MigrationRequired, "migration_required", 0u16)
     }
     if enable_wal {
         let jm_err = store_exec_err(mut db, "PRAGMA journal_mode = WAL")
         if !(jm_err is .None) {
             db.close()
-            return (false, jm_err, store_err_code(jm_err))
+            return (false, jm_err, store_err_code(jm_err), 0u16)
         }
         let sy_err = store_exec_err(mut db, "PRAGMA synchronous = FULL")
         if !(sy_err is .None) {
             db.close()
-            return (false, sy_err, store_err_code(sy_err))
+            return (false, sy_err, store_err_code(sy_err), 0u16)
         }
     }
     let beg_err = store_exec_err(mut db, "BEGIN IMMEDIATE")
     if !(beg_err is .None) {
         db.close()
-        return (false, beg_err, store_err_code(beg_err))
+        return (false, beg_err, store_err_code(beg_err), 0u16)
     }
     let (fmt, _, _, _) = store_detect_format_db(mut db)
     if fmt is .FutureUnsupported {
         store_rollback_and_close(move db)
-        return (false, .FutureVersion, "future_schema_version")
+        return (false, .FutureVersion, "future_schema_version", 0u16)
     }
     if fmt is .LegacyKv {
         store_rollback_and_close(move db)
-        return (false, .MigrationRequired, "migration_required")
+        return (false, .MigrationRequired, "migration_required", 0u16)
     }
     if fmt is .CorruptOrUnknown {
         store_rollback_and_close(move db)
-        return (false, .Corrupt, "db_corrupt_or_unknown")
+        return (false, .Corrupt, "db_corrupt_or_unknown", 0u16)
     }
     if fmt is .V1Normalized && mode == "require_v2" {
         store_rollback_and_close(move db)
-        return (false, .MigrationRequired, "migration_required")
+        return (false, .MigrationRequired, "migration_required", 0u16)
     }
     let is_v2 = false
     if fmt is .EmptyNew {
         if mode == "legacy_v1" {
             if !store_init_normalized(mut db) {
                 store_rollback_and_close(move db)
-                return (false, .Io, "db_init_failed")
+                return (false, .Io, "db_init_failed", 0u16)
             }
             is_v2 = false
         } else {
             if !store_init_v2_schema(mut db) {
                 store_rollback_and_close(move db)
-                return (false, .Io, "db_init_failed")
+                return (false, .Io, "db_init_failed", 0u16)
             }
             is_v2 = true
         }
@@ -1978,43 +2128,67 @@ priv fn store_save_state_ex(data_dir: str, mut state: PersistedState, store_mode
 
     let cur_rev = store_read_rev_tx(mut db) ?? {
         store_rollback_and_close(move db)
-        return (false, .Corrupt, "db_read_failed")
+        return (false, .Corrupt, "db_read_failed", 0u16)
     }
     if cur_rev != state.revision {
         store_rollback_and_close(move db)
-        return (false, .Conflict, "revision_conflict")
+        return (false, .Conflict, "revision_conflict", 0u16)
     }
     if state.revision == 18446744073709551615 || state.revision >= 9223372036854775807 {
         store_rollback_and_close(move db)
-        return (false, .Limit, "revision_overflow")
+        return (false, .Limit, "revision_overflow", 0u16)
     }
     let next_rev = state.revision + 1
 
     let (w_ok, w_err, w_msg) = store_save_v2_contents(mut db, state, is_v2, now_iso)
     if !w_ok {
         store_rollback_and_close(move db)
-        return (false, w_err, w_msg)
+        return (false, w_err, w_msg, 0u16)
+    }
+    if adopt_opt is .Some((adopt_pid, adopt_case, adopt_body)) {
+        let (ad_ok, ad_code, ad_err) = design_validate_and_insert_adopted_tx(mut db, adopt_pid, adopt_case, adopt_body, now_iso)
+        if !ad_ok {
+            store_rollback_and_close(move db)
+            return (false, .Validation, ad_err, ad_code)
+        }
     }
     if !store_write_revision_watermark(mut db, next_rev, cur_rev, now_iso) {
         store_rollback_and_close(move db)
-        return (false, .Io, "revision_write_failed")
+        return (false, .Io, "revision_write_failed", 0u16)
     }
     if fmt is .EmptyNew && is_v2 {
         let next_snap = state.clone()
         next_snap.revision = next_rev
         if !store_ensure_v2_meta_and_user_ver(mut db, "init", "empty_new", 0, "", "", store_state_digest(next_snap), now_iso) {
             store_rollback_and_close(move db)
-            return (false, .Io, "schema_meta_write_failed")
+            return (false, .Io, "schema_meta_write_failed", 0u16)
         }
     }
     let com_err = store_exec_err(mut db, "COMMIT")
     if !(com_err is .None) {
         store_rollback_and_close(move db)
-        return (false, com_err, store_err_code(com_err))
+        return (false, com_err, store_err_code(com_err), 0u16)
     }
     db.close()
     state.revision = next_rev
-    (true, .None, "")
+    (true, .None, "", 200u16)
+}
+
+priv fn store_save_state_ex(data_dir: str, mut state: PersistedState, store_mode: str, now_iso: str) -> (bool, StoreError, str) needs { std.sys.Fs } {
+    let (ok, err, msg, _) = store_save_state_inner_ex(data_dir, mut state, store_mode, now_iso, .None)
+    (ok, err, msg)
+}
+
+priv fn store_save_state_with_adopted_ex(
+    data_dir: str,
+    mut state: PersistedState,
+    store_mode: str,
+    now_iso: str,
+    adopt_pid: str,
+    adopt_case: CaseItem,
+    adopt_raw_body: str,
+) -> (bool, StoreError, str, u16) needs { std.sys.Fs } {
+    store_save_state_inner_ex(data_dir, mut state, store_mode, now_iso, .Some((adopt_pid.clone(), adopt_case.clone(), adopt_raw_body.clone())))
 }
 
 priv fn save_state(data_dir: str, mut state: PersistedState) -> bool needs { std.sys.Fs } {
@@ -2033,7 +2207,10 @@ priv fn store_read_all_ku_rows(mut db: bsqlite.Database) -> Vec<StoreKuRow> need
     let has_per = store_table_has_column(mut db, "autoskill_knowledge_usage", "period")
     let has_snip = store_table_has_column(mut db, "autoskill_knowledge_usage", "snippet_id")
     let has_rec = store_table_has_column(mut db, "autoskill_knowledge_usage", "recorded_at")
-    let sql = if has_eid && has_per && has_snip && has_rec {
+    let has_rs = store_table_has_column(mut db, "autoskill_knowledge_usage", "run_status")
+    let sql = if has_eid && has_per && has_snip && has_rec && has_rs {
+        "SELECT event_id, task_id, period, project_id, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id, action_kind, run_status, recorded_at FROM autoskill_knowledge_usage"
+    } else if has_eid && has_per && has_snip && has_rec {
         "SELECT event_id, task_id, period, project_id, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id, action_kind, recorded_at FROM autoskill_knowledge_usage"
     } else {
         "SELECT task_id, project_id, knowledge_id, knowledge_version, case_id, case_version, run_id, action_kind FROM autoskill_knowledge_usage"
@@ -2041,7 +2218,23 @@ priv fn store_read_all_ku_rows(mut db: bsqlite.Database) -> Vec<StoreKuRow> need
     let rs = db.query(sql) ?? return out
     let i: u64 = 0
     while i < rs.len() {
-        if has_eid && has_per && has_snip && has_rec {
+        if has_eid && has_per && has_snip && has_rec && has_rs {
+            let eid = (rs.cell(i, 0) ?? { i += 1; continue }).as_str() ?? ""
+            let tid = (rs.cell(i, 1) ?? { i += 1; continue }).as_str() ?? ""
+            let per = (rs.cell(i, 2) ?? { i += 1; continue }).as_str() ?? ""
+            let pid = (rs.cell(i, 3) ?? { i += 1; continue }).as_str() ?? ""
+            let kid = (rs.cell(i, 4) ?? { i += 1; continue }).as_str() ?? ""
+            let kver = (rs.cell(i, 5) ?? { i += 1; continue }).as_str() ?? ""
+            let snip = (rs.cell(i, 6) ?? { i += 1; continue }).as_str() ?? ""
+            let cid = (rs.cell(i, 7) ?? { i += 1; continue }).as_str() ?? ""
+            let cver = (rs.cell(i, 8) ?? { i += 1; continue }).as_str() ?? ""
+            let rid = (rs.cell(i, 9) ?? { i += 1; continue }).as_str() ?? ""
+            let ak = (rs.cell(i, 10) ?? { i += 1; continue }).as_str() ?? "indexed"
+            let rst = (rs.cell(i, 11) ?? { i += 1; continue }).as_str() ?? ""
+            let rat = (rs.cell(i, 12) ?? { i += 1; continue }).as_str() ?? ""
+            let eff_eid = if eid != "" { eid } else { store_compute_ku_event_id(pid, per, tid, ak, kid, kver, snip, cid, cver, rid) }
+            out.push(StoreKuRow { event_id: eff_eid, task_id: tid, period: per, project_id: pid, knowledge_id: kid, knowledge_version: kver, snippet_id: snip, case_id: cid, case_version: cver, run_id: rid, action_kind: ak, run_status: rst, recorded_at: rat })
+        } else if has_eid && has_per && has_snip && has_rec {
             let eid = (rs.cell(i, 0) ?? { i += 1; continue }).as_str() ?? ""
             let tid = (rs.cell(i, 1) ?? { i += 1; continue }).as_str() ?? ""
             let per = (rs.cell(i, 2) ?? { i += 1; continue }).as_str() ?? ""
@@ -2055,7 +2248,7 @@ priv fn store_read_all_ku_rows(mut db: bsqlite.Database) -> Vec<StoreKuRow> need
             let ak = (rs.cell(i, 10) ?? { i += 1; continue }).as_str() ?? "indexed"
             let rat = (rs.cell(i, 11) ?? { i += 1; continue }).as_str() ?? ""
             let eff_eid = if eid != "" { eid } else { store_compute_ku_event_id(pid, per, tid, ak, kid, kver, snip, cid, cver, rid) }
-            out.push(StoreKuRow { event_id: eff_eid, task_id: tid, period: per, project_id: pid, knowledge_id: kid, knowledge_version: kver, snippet_id: snip, case_id: cid, case_version: cver, run_id: rid, action_kind: ak, recorded_at: rat })
+            out.push(StoreKuRow { event_id: eff_eid, task_id: tid, period: per, project_id: pid, knowledge_id: kid, knowledge_version: kver, snippet_id: snip, case_id: cid, case_version: cver, run_id: rid, action_kind: ak, run_status: "", recorded_at: rat })
         } else {
             let tid = (rs.cell(i, 0) ?? { i += 1; continue }).as_str() ?? ""
             let pid = (rs.cell(i, 1) ?? { i += 1; continue }).as_str() ?? ""
@@ -2066,8 +2259,28 @@ priv fn store_read_all_ku_rows(mut db: bsqlite.Database) -> Vec<StoreKuRow> need
             let rid = (rs.cell(i, 6) ?? { i += 1; continue }).as_str() ?? ""
             let ak = (rs.cell(i, 7) ?? { i += 1; continue }).as_str() ?? "indexed"
             let eff_eid = store_compute_ku_event_id(pid, "", tid, ak, kid, kver, "", cid, cver, rid)
-            out.push(StoreKuRow { event_id: eff_eid, task_id: tid, period: "", project_id: pid, knowledge_id: kid, knowledge_version: kver, snippet_id: "", case_id: cid, case_version: cver, run_id: rid, action_kind: ak, recorded_at: "" })
+            out.push(StoreKuRow { event_id: eff_eid, task_id: tid, period: "", project_id: pid, knowledge_id: kid, knowledge_version: kver, snippet_id: "", case_id: cid, case_version: cver, run_id: rid, action_kind: ak, run_status: "", recorded_at: "" })
         }
+        i += 1
+    }
+    out
+}
+
+priv fn store_read_all_design_tasks(mut db: bsqlite.Database) -> Vec<StoreDesignTaskRow> needs { std.sys.Fs } {
+    let out: Vec<StoreDesignTaskRow> = []
+    if !store_table_exists(mut db, "autoskill_design_tasks") { return out }
+    let rs = db.query("SELECT project_id, period, design_task_id, idempotency_key, source, kb_query_present, kb_result_count, recorded_at FROM autoskill_design_tasks") ?? return out
+    let i: u64 = 0
+    while i < rs.len() {
+        let pid = (rs.cell(i, 0) ?? { i += 1; continue }).as_str() ?? ""
+        let per = (rs.cell(i, 1) ?? { i += 1; continue }).as_str() ?? ""
+        let tid = (rs.cell(i, 2) ?? { i += 1; continue }).as_str() ?? ""
+        let ik = (rs.cell(i, 3) ?? { i += 1; continue }).as_str() ?? ""
+        let src = (rs.cell(i, 4) ?? { i += 1; continue }).as_str() ?? ""
+        let qp = (rs.cell(i, 5) ?? { i += 1; continue }).as_i64() ?? 0
+        let rc = (rs.cell(i, 6) ?? { i += 1; continue }).as_i64() ?? 0
+        let rat = (rs.cell(i, 7) ?? { i += 1; continue }).as_str() ?? ""
+        out.push(StoreDesignTaskRow { project_id: pid, period: per, design_task_id: tid, idempotency_key: ik, source: src, kb_query_present: qp, kb_result_count: rc, recorded_at: rat })
         i += 1
     }
     out
@@ -2484,20 +2697,23 @@ priv fn store_migrate_shadow(data_dir: str, checkpoint_id: str, now_iso: str) ->
     }
     let pre_digest = store_state_digest(src_state)
 
-    // Idempotent no-op when already V2 with matching checkpoint_id and digest and full columns.
+    // Idempotent no-op when already v3 with matching checkpoint_id, digest, and full v3 columns/tables.
     if src_fmt is .V2 && src_cp == cp && src_uv == STORE_SCHEMA_VERSION {
-        let cur_digest = store_query_str(mut src_db, "SELECT state_digest FROM autoskill_schema_meta WHERE schema_version = 2 LIMIT 1")
+        let cur_digest = store_query_str(mut src_db, "SELECT state_digest FROM autoskill_schema_meta WHERE schema_version = 3 LIMIT 1")
         let full_ku = store_table_has_column(mut src_db, "autoskill_knowledge_usage", "event_id")
             && store_table_has_column(mut src_db, "autoskill_knowledge_usage", "period")
+            && store_table_has_column(mut src_db, "autoskill_knowledge_usage", "run_status")
+            && store_table_exists(mut src_db, "autoskill_design_tasks")
             && store_table_has_column(mut src_db, "autoskill_tasks", "worker_status")
             && store_table_has_column(mut src_db, "autoskill_runs", "version_scheme")
         if full_ku && cur_digest == pre_digest {
             src_db.close()
-            return (true, "{\"ok\":true,\"idempotent\":true,\"schema_version\":2,\"checkpoint_id\":${std.json.encode(cp)},\"state_digest\":${std.json.encode(pre_digest)}}")
+            return (true, "{\"ok\":true,\"idempotent\":true,\"schema_version\":3,\"checkpoint_id\":${std.json.encode(cp)},\"state_digest\":${std.json.encode(pre_digest)}}")
         }
     }
 
     let ku_rows = store_read_all_ku_rows(mut src_db)
+    let dt_rows = store_read_all_design_tasks(mut src_db)
     let step_rows = store_read_all_run_steps(mut src_db)
     let task_extras = store_read_all_task_extras(mut src_db)
     let run_extras = store_read_all_run_extras(mut src_db)
@@ -2682,7 +2898,7 @@ priv fn store_migrate_shadow(data_dir: str, checkpoint_id: str, now_iso: str) ->
             return (false, "{\"ok\":false,\"error\":\"shadow_steps_copy_failed\"}")
         }
     }
-    // Preserve ALL pre-existing knowledge usage rows (including non-'indexed' events!).
+    // Preserve ALL pre-existing knowledge usage rows (including non-'indexed' and 'executed' events + run_status snapshot!).
     for ku in ku_rows {
         let params = [
             bsqlite.OwnedVal.text(ku.event_id),
@@ -2696,15 +2912,25 @@ priv fn store_migrate_shadow(data_dir: str, checkpoint_id: str, now_iso: str) ->
             bsqlite.OwnedVal.text(ku.case_version),
             bsqlite.OwnedVal.text(ku.run_id),
             bsqlite.OwnedVal.text(ku.action_kind),
+            bsqlite.OwnedVal.text(ku.run_status),
             bsqlite.OwnedVal.text(ku.recorded_at)
         ]
         let _ = tmp_db.exec_params(
-            "INSERT OR IGNORE INTO autoskill_knowledge_usage (event_id, task_id, period, project_id, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id, action_kind, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO autoskill_knowledge_usage (event_id, task_id, period, project_id, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id, action_kind, run_status, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params
         ) ?? {
             store_rollback_and_close(move tmp_db)
             let _ = store_remove_if_exists(tmp_path)
             return (false, "{\"ok\":false,\"error\":\"shadow_ku_copy_failed\"}")
+        }
+    }
+    // Preserve ALL pre-existing design task denominator rows.
+    for dt in dt_rows {
+        let (dt_ok, _, _) = store_insert_design_task_tx(mut tmp_db, dt)
+        if !dt_ok {
+            store_rollback_and_close(move tmp_db)
+            let _ = store_remove_if_exists(tmp_path)
+            return (false, "{\"ok\":false,\"error\":\"shadow_design_tasks_copy_failed\"}")
         }
     }
     if !store_write_revision_watermark(mut tmp_db, src_state.revision, src_state.revision, now_iso) {
@@ -2744,7 +2970,7 @@ priv fn store_migrate_shadow(data_dir: str, checkpoint_id: str, now_iso: str) ->
         return (false, "{\"ok\":false,\"error\":\"shadow_readback_failed\"}")
     }
     let post_digest = store_state_digest(post_state)
-    // Verify pre_ids subset post_ids for knowledge_usage events.
+    // Verify pre_ids subset post_ids for knowledge_usage events and design_tasks rows.
     let post_ku_ids = store_read_existing_str_ids(mut v_db, "SELECT event_id FROM autoskill_knowledge_usage") ?? []
     for ku in ku_rows {
         if !post_ku_ids.contains(ku.event_id) {
@@ -2752,6 +2978,12 @@ priv fn store_migrate_shadow(data_dir: str, checkpoint_id: str, now_iso: str) ->
             let _ = store_remove_if_exists(tmp_path)
             return (false, "{\"ok\":false,\"error\":\"ku_event_lost\",\"event_id\":${std.json.encode(ku.event_id)}}")
         }
+    }
+    let post_dt_n = store_query_u64(mut v_db, "SELECT COUNT(*) FROM autoskill_design_tasks") ?? 0
+    if post_dt_n < dt_rows.len() {
+        v_db.close()
+        let _ = store_remove_if_exists(tmp_path)
+        return (false, "{\"ok\":false,\"error\":\"design_task_row_lost\"}")
     }
     v_db.close()
 
@@ -2788,7 +3020,7 @@ priv fn store_migrate_shadow(data_dir: str, checkpoint_id: str, now_iso: str) ->
         return (false, "{\"ok\":false,\"error\":\"shadow_cutover_rename_failed\"}")
     }
     let _ = store_sync_dir(data_dir)
-    (true, "{\"ok\":true,\"idempotent\":false,\"schema_version\":2,\"checkpoint_id\":${std.json.encode(cp)},\"source_format\":${std.json.encode(src_fmt_name)},\"backup_path\":${std.json.encode(backup_path)},\"manifest_path\":${std.json.encode(manifest_path)},\"backup_sha256\":${std.json.encode(bak_sha)},\"state_digest\":${std.json.encode(pre_digest)}}")
+    (true, "{\"ok\":true,\"idempotent\":false,\"schema_version\":3,\"checkpoint_id\":${std.json.encode(cp)},\"source_format\":${std.json.encode(src_fmt_name)},\"backup_path\":${std.json.encode(backup_path)},\"manifest_path\":${std.json.encode(manifest_path)},\"backup_sha256\":${std.json.encode(bak_sha)},\"state_digest\":${std.json.encode(pre_digest)}}")
 }
 
 priv fn store_verify_db_cli(data_dir: str) -> (bool, str) needs { std.sys.Fs } {

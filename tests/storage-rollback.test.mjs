@@ -122,7 +122,7 @@ test('storage rollback: legacy autoskill_kv is read-only compatible, rejects wri
   assert.equal(mig1.code, 0, mig1.stdout);
   const mig1Json = JSON.parse(mig1.stdout);
   assert.equal(mig1Json.ok, true);
-  assert.equal(mig1Json.schema_version, 2);
+  assert.equal(mig1Json.schema_version, 3);
   assert.equal(mig1Json.source_format, 'legacy_kv');
   assert.ok(existsSync(mig1Json.backup_path));
   assert.ok(existsSync(mig1Json.manifest_path));
@@ -132,14 +132,14 @@ test('storage rollback: legacy autoskill_kv is read-only compatible, rejects wri
   assert.equal(manifest.backup_sha256, mig1Json.backup_sha256);
   assert.equal(manifest.source_revision, initial.revision);
 
-  // Verify live migrated DB has user_version=2, schema_version=2, integrity_check=ok, and 17+ tables.
+  // Verify live migrated DB has user_version=3, schema_version=3, integrity_check=ok, and 18+ tables.
   {
     const db = new DatabaseSync(dbPath, { readOnly: true });
     try {
-      assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 2);
+      assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 3);
       assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
-      const meta = db.prepare('SELECT schema_version, checkpoint_id, state FROM autoskill_schema_meta WHERE schema_version=2').get();
-      assert.equal(meta.schema_version, 2);
+      const meta = db.prepare('SELECT schema_version, checkpoint_id, state FROM autoskill_schema_meta WHERE schema_version=3').get();
+      assert.equal(meta.schema_version, 3);
       assert.equal(meta.checkpoint_id, 'cp_t02_001');
       assert.equal(meta.state, 'ready');
     } finally {
@@ -283,36 +283,36 @@ test('storage rollback: db migrate refusal, db verify, and db rollback backup ar
   assert.equal(sha(extBak), extBakShaBefore, 'db rollback must never mutate external rollback-journal backup');
   assert.equal(sha(join(dTarget, 'autoskill.db')), extBakShaBefore);
 
-  // 3. user_version=3 future DB: both db verify and db migrate fail closed without mutating bytes.
-  const dUv = join(dir, 'uv3');
+  // 3. user_version=4 future DB: both db verify and db migrate fail closed without mutating bytes.
+  const dUv = join(dir, 'uv4');
   execFileSync('mkdir', ['-p', dUv]);
   const uvDb = join(dUv, 'autoskill.db');
   {
     const db = new DatabaseSync(uvDb);
     db.exec('CREATE TABLE autoskill_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
-    db.exec('PRAGMA user_version = 3');
+    db.exec('PRAGMA user_version = 4');
     db.close();
   }
   const uvShaBefore = sha(uvDb);
   const uvVer = runCli(['db', 'verify', '--data-dir', dUv]);
   assert.equal(uvVer.code, 3);
-  assert.equal(sha(uvDb), uvShaBefore, 'db verify must not mutate user_version=3 db');
+  assert.equal(sha(uvDb), uvShaBefore, 'db verify must not mutate user_version=4 db');
   const uvMig = runCli(['db', 'migrate', '--data-dir', dUv, '--checkpoint', 'cp_refuse_uv']);
   assert.equal(uvMig.code, 3);
-  assert.equal(sha(uvDb), uvShaBefore, 'db migrate refusal must not mutate user_version=3 db');
+  assert.equal(sha(uvDb), uvShaBefore, 'db migrate refusal must not mutate user_version=4 db');
 
-  // 4. schema_version=3 future DB: db migrate refusal leaves bytes untouched.
-  const dSv = join(dir, 'sv3');
+  // 4. schema_version=4 future DB: db migrate refusal leaves bytes untouched.
+  const dSv = join(dir, 'sv4');
   execFileSync('mkdir', ['-p', dSv]);
   const svDb = join(dSv, 'autoskill.db');
   {
     const db = new DatabaseSync(svDb);
     db.exec('CREATE TABLE autoskill_schema_meta (schema_version INTEGER PRIMARY KEY, checkpoint_id TEXT NOT NULL, state TEXT NOT NULL)');
-    db.exec("INSERT INTO autoskill_schema_meta VALUES (3, 'fut', 'ready')");
+    db.exec("INSERT INTO autoskill_schema_meta VALUES (4, 'fut', 'ready')");
     db.close();
   }
   const svShaBefore = sha(svDb);
   const svMig = runCli(['db', 'migrate', '--data-dir', dSv, '--checkpoint', 'cp_refuse_sv']);
   assert.equal(svMig.code, 3);
-  assert.equal(sha(svDb), svShaBefore, 'db migrate refusal must not mutate schema_version=3 db');
+  assert.equal(sha(svDb), svShaBefore, 'db migrate refusal must not mutate schema_version=4 db');
 });

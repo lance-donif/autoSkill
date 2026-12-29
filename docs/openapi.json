@@ -108,6 +108,39 @@
           "knowledge_events": { "type": "object" }
         }
       },
+      "KnowledgeMetricsRatio": {
+        "type": "object",
+        "required": ["numerator", "denominator", "rate", "unknown", "source"],
+        "properties": {
+          "numerator": { "type": "integer" },
+          "denominator": { "type": "integer" },
+          "rate": { "type": ["number", "null"] },
+          "unknown": { "type": "boolean" },
+          "source": { "type": "string" },
+          "reason": { "type": "string" }
+        }
+      },
+      "KnowledgeMetricsResponse": {
+        "type": "object",
+        "required": ["ok", "status", "project_id", "period", "counts", "retrieval_rate", "hit_rate", "adoption_rate", "execution_linkage_rate", "reconciliation"],
+        "properties": {
+          "ok": { "type": "boolean" },
+          "status": { "type": "string", "enum": ["ok", "unknown", "anomaly_halted"] },
+          "mode": { "type": "string" },
+          "project_id": { "type": "string" },
+          "period": { "type": "string" },
+          "dedup_key": { "type": "string" },
+          "source": { "type": "string" },
+          "counts": { "type": "object" },
+          "retrieval_rate": { "$ref": "#/components/schemas/KnowledgeMetricsRatio" },
+          "hit_rate": { "$ref": "#/components/schemas/KnowledgeMetricsRatio" },
+          "adoption_rate": { "$ref": "#/components/schemas/KnowledgeMetricsRatio" },
+          "execution_linkage_rate": { "$ref": "#/components/schemas/KnowledgeMetricsRatio" },
+          "run_outcomes": { "type": "object" },
+          "anomalies": { "type": "array", "items": { "type": "object" } },
+          "reconciliation": { "type": "object" }
+        }
+      },
       "ErrorResponse": {
         "type": "object",
         "required": [
@@ -1123,6 +1156,55 @@
           "501": {
             "$ref": "#/components/responses/NotImplemented"
           }
+        }
+      }
+    },
+    "/api/projects/{pid}/knowledge/metrics": {
+      "get": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Compute lock-free project knowledge contribution metrics (T06) with anomaly halting",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "period",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])$" }
+          },
+          {
+            "name": "recompute",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "enum": ["0", "1", "true", "false"] }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Knowledge contribution metrics (status=ok or unknown)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/KnowledgeMetricsResponse" }
+              }
+            }
+          },
+          "400": { "description": "Invalid project_id or period" },
+          "404": { "description": "Project not found" },
+          "409": {
+            "description": "Anomaly halted (reporting stopped; all rates null/unknown)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/KnowledgeMetricsResponse" }
+              }
+            }
+          },
+          "503": { "description": "Metrics disabled (AUTOSKILL_KNOWLEDGE_METRICS_MODE=off)" }
         }
       }
     },
