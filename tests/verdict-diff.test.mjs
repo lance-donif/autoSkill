@@ -1,0 +1,322 @@
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const BLOOD_BIN = process.env.AUTOSKILL_BLOOD_BIN || '/tmp/autoskill-bin/autoskill-blood';
+const EXPORT_SCRIPT = resolve('skills/autoskill/scripts/export-report.mjs');
+
+function seedAutoskillDb(dataDir, state) {
+  const dbPath = join(dataDir, 'autoskill.db');
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('CREATE TABLE IF NOT EXISTS autoskill_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+    const stmt = db.prepare("INSERT OR REPLACE INTO autoskill_kv (key, value) VALUES ('state', ?)");
+    stmt.run(JSON.stringify(state));
+  } finally {
+    db.close();
+  }
+}
+
+async function startServeWithDataDir(t, dataDir) {
+  const child = spawn(BLOOD_BIN, ['serve', '0', '0', dataDir], {
+    env: { ...process.env, AUTOSKILL_DATA_DIR: dataDir, AUTOSKILL_HOST_TOKEN: '' },
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  t.after(async () => {
+    if (child.exitCode === null && child.pid) {
+      child.kill();
+      await once(child, 'close');
+    }
+  });
+  const lines = createInterface({ input: child.stdout });
+  const [line] = await once(lines, 'line', { signal: AbortSignal.timeout(8000) });
+  const info = JSON.parse(line);
+  return { base: `http://127.0.0.1:${info.port}` };
+}
+
+test('4-way consistency: HTTP coverage/matrix, report/view, and export-report --view-json agree on A1 regression snapshot', async (t) => {
+  if (!existsSync(BLOOD_BIN)) {
+    t.skip(`autoskill-blood binary not found at ${BLOOD_BIN}`);
+    return;
+  }
+
+  const dataDir = await mkdtemp(join(tmpdir(), 'autoskill-verdict-diff-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+
+  const pid = 'p-a1-diff';
+  const snapshot = {
+    revision: 1,
+    loads: [],
+    projects: [
+      {
+        id: pid,
+        name: 'A1 四端一致性回归',
+        base_url: 'http://127.0.0.1:9999',
+        environments: [],
+        active_environment_id: '',
+        active_account_id: '',
+        accounts: [],
+      },
+    ],
+    cases: [
+      {
+        id: 'c-pass',
+        project_id: pid,
+        title: '有效录制通过用例',
+        kind: 'ui',
+        oracle_status: 200,
+        json_checks: 0,
+        side_effects: 0,
+        folder_id: '',
+      },
+      {
+        id: 'c-stale-unrun',
+        project_id: pid,
+        title: '旧录制通过后改断言重定稿用例',
+        kind: 'ui',
+        oracle_status: 200,
+        json_checks: 0,
+        side_effects: 0,
+        folder_id: '',
+      },
+      {
+        id: 'c-blocked',
+        project_id: pid,
+        title: '环境受阻用例',
+        kind: 'ui',
+        oracle_status: 200,
+        json_checks: 0,
+        side_effects: 0,
+        folder_id: '',
+      },
+      {
+        id: 'c-empty-rec',
+        project_id: pid,
+        title: '空 recording_id 异常运行用例',
+        kind: 'ui',
+        oracle_status: 200,
+        json_checks: 0,
+        side_effects: 0,
+        folder_id: '',
+      },
+    ],
+    recordings: [
+      {
+        id: 'rec-pass-v1',
+        project_id: pid,
+        case_id: 'c-pass',
+        title: '有效录制',
+        status: 'finalized',
+        steps: [{ label: '打开首页', action: 'goto', by: 'url', target: '/', value: '/' }],
+        generated_script: '',
+        browser_session: '',
+        activity_revision: 1,
+      },
+      {
+        id: 'rec-stale-v2',
+        project_id: pid,
+        case_id: 'c-stale-unrun',
+        title: '重定稿后新录制',
+        status: 'finalized',
+        steps: [{ label: '校验新断言', action: 'assert', by: 'text', target: 'body', value: 'ok' }],
+        generated_script: '',
+        browser_session: '',
+        activity_revision: 2,
+      },
+      {
+        id: 'rec-empty-v1',
+        project_id: pid,
+        case_id: 'c-empty-rec',
+        title: '空录制引用基准',
+        status: 'finalized',
+        steps: [{ label: '点击提交', action: 'click', by: 'role', target: 'submit', value: '' }],
+        generated_script: '',
+        browser_session: '',
+        activity_revision: 1,
+      },
+    ],
+    runs: [
+      {
+        id: 'run-pass-1',
+        project_id: pid,
+        case_id: 'c-pass',
+        status: 'passed',
+        reason: 'ok',
+        kind: 'ui',
+        recording_id: 'rec-pass-v1',
+        completed_steps: 1,
+        report_exported: false,
+      },
+      {
+        id: 'run-blocked-1',
+        project_id: pid,
+        case_id: 'c-blocked',
+        status: 'blocked',
+        reason: 'env_login_required',
+        kind: 'ui',
+        recording_id: '',
+        completed_steps: 0,
+        report_exported: false,
+      },
+      {
+        id: 'run-empty-rec-1',
+        project_id: pid,
+        case_id: 'c-empty-rec',
+        status: 'passed',
+        reason: 'ok',
+        kind: 'ui',
+        recording_id: '',
+        completed_steps: 1,
+        report_exported: false,
+      },
+    ],
+    knowledge: [],
+    inventory: [],
+    folders: [],
+    tasks: [],
+    secrets: [],
+    settings: {
+      theme: 'system',
+      browser: 'system',
+      loopback_only: true,
+      default_timeout_ms: 30000,
+      runner: 'playwright-cli',
+      headed: true,
+      sync_dir: '',
+      error_dir: '',
+      dsh_compaction: { enabled: false, tier: '128k' },
+      jev: { enabled: false, url: '', model: '', auto: true, configured: false },
+    },
+  };
+
+  seedAutoskillDb(dataDir, snapshot);
+
+  const { base } = await startServeWithDataDir(t, dataDir);
+
+  // 1) Read HTTP coverage matrix
+  const matrixRes = await fetch(`${base}/api/projects/${pid}/coverage/matrix`, {
+    signal: AbortSignal.timeout(8000),
+  });
+  assert.equal(matrixRes.status, 200);
+  const matrix = await matrixRes.json();
+
+  // 2) Read HTTP report/view
+  const viewRes = await fetch(`${base}/api/projects/${pid}/report/view`, {
+    signal: AbortSignal.timeout(8000),
+  });
+  assert.equal(viewRes.status, 200);
+  const view = await viewRes.json();
+
+  // Verify coverage/matrix and report/view agree identically on all verdict counts.
+  assert.equal(matrix.ok, true);
+  assert.equal(view.ok, true);
+  assert.equal(matrix.total, 4);
+  assert.equal(view.total, 4);
+  assert.equal(matrix.passed_count, 1);
+  assert.equal(matrix.failed_count, 0);
+  assert.equal(matrix.blocked_count, 1);
+  assert.equal(matrix.unrun_count, 1);
+  assert.equal(matrix.unverified_count, 1);
+
+  assert.equal(view.verdict.passed, matrix.passed_count);
+  assert.equal(view.verdict.failed, matrix.failed_count);
+  assert.equal(view.verdict.blocked, matrix.blocked_count);
+  assert.equal(view.verdict.unrun, matrix.unrun_count);
+  assert.equal(view.verdict.unverified, matrix.unverified_count);
+  assert.equal(view.blocked_count, matrix.blocked_count);
+  assert.equal(view.unverified_count, matrix.unverified_count);
+
+  const matrixByCase = new Map(matrix.items.map((it) => [it.case_id, it]));
+  const viewByCase = new Map(view.items.map((it) => [it.case_id, it]));
+  for (const cid of ['c-pass', 'c-stale-unrun', 'c-blocked', 'c-empty-rec']) {
+    assert.equal(matrixByCase.get(cid).verdict, viewByCase.get(cid).verdict, `verdict mismatch on ${cid}`);
+    assert.equal(matrixByCase.get(cid).evidence_status, viewByCase.get(cid).evidence_status, `evidence_status mismatch on ${cid}`);
+    assert.equal(matrixByCase.get(cid).matched_run_id, viewByCase.get(cid).matched_run_id, `matched_run_id mismatch on ${cid}`);
+    assert.equal(matrixByCase.get(cid).matched_recording_id, viewByCase.get(cid).matched_recording_id, `matched_recording_id mismatch on ${cid}`);
+  }
+  assert.equal(matrixByCase.get('c-pass').verdict, 'passed');
+  assert.equal(matrixByCase.get('c-pass').evidence_status, 'verified');
+  assert.equal(matrixByCase.get('c-stale-unrun').verdict, 'unrun');
+  assert.equal(matrixByCase.get('c-blocked').verdict, 'blocked');
+  assert.equal(matrixByCase.get('c-empty-rec').verdict, 'unverified');
+  assert.equal(matrixByCase.get('c-empty-rec').evidence_status, 'missing_recording');
+  assert.equal(matrixByCase.get('c-empty-rec').matched_run_id, '');
+
+  // 3) Export report using live report/view JSON via --view-json
+  const viewPath = join(dataDir, 'report-view.json');
+  const outFromView = join(dataDir, 'export-from-view');
+  await writeFile(viewPath, JSON.stringify(view), 'utf8');
+  const { stdout: exportViewStdout } = await execFileAsync(process.execPath, [
+    EXPORT_SCRIPT,
+    '--view-json',
+    viewPath,
+    '--out-dir',
+    outFromView,
+  ]);
+  const exportedView = JSON.parse(exportViewStdout);
+  assert.equal(exportedView.ok, true);
+  assert.equal(exportedView.cases, matrix.total);
+  assert.equal(exportedView.passed, matrix.passed_count);
+  assert.equal(exportedView.failed, matrix.failed_count);
+  assert.equal(exportedView.blocked, matrix.blocked_count);
+  assert.equal(exportedView.unverified, matrix.unverified_count);
+  assert.equal(exportedView.unrun, matrix.unrun_count);
+
+  const summaryMd = await readFile(join(outFromView, '测试简报.md'), 'utf8');
+  assert.match(summaryMd, /通过 \*\*1\*\*/);
+  assert.match(summaryMd, /阻塞 \*\*1\*\*/);
+  assert.match(summaryMd, /待核实 \*\*1\*\*/);
+  assert.match(summaryMd, /未执行 \*\*1\*\*/);
+
+  // 4) Precomputed stale_evidence export check: old passed recording after re-finalization must not count as passed
+  const staleViewPath = join(dataDir, 'stale-view.json');
+  const outFromStale = join(dataDir, 'export-from-stale');
+  const staleView = {
+    project: view.project,
+    summary: {
+      cases: 3,
+      passed: 0,
+      failed: 0,
+      blocked: 1,
+      unverified: 1,
+      unrun: 1,
+      bugs: 0,
+      locator_issues: 0,
+      reported_runs: [],
+    },
+    cases: [
+      { id: 'c-stale', project_id: pid, title: '旧录制通过后改断言重定稿', kind: 'ui', verdict: 'stale_evidence', evidence_status: 'stale_evidence' },
+      { id: 'c-blk', project_id: pid, title: '阻塞用例', kind: 'ui', verdict: 'blocked', evidence_status: 'missing_recording' },
+      { id: 'c-unv', project_id: pid, title: '空 recording_id 异常运行', kind: 'ui', verdict: 'unverified', evidence_status: 'missing_recording' },
+    ],
+    recordings: [],
+    runs: [
+      { id: 'run-old-pass', project_id: pid, case_id: 'c-stale', status: 'passed', recording_id: 'rec-old-v1' },
+      { id: 'run-empty-rec', project_id: pid, case_id: 'c-unv', status: 'passed', recording_id: '' },
+    ],
+  };
+  await writeFile(staleViewPath, JSON.stringify(staleView), 'utf8');
+  const { stdout: exportStaleStdout } = await execFileAsync(process.execPath, [
+    EXPORT_SCRIPT,
+    '--view-json',
+    staleViewPath,
+    '--out-dir',
+    outFromStale,
+  ]);
+  const exportedStale = JSON.parse(exportStaleStdout);
+  assert.equal(exportedStale.ok, true);
+  assert.equal(exportedStale.passed, 0);
+  assert.equal(exportedStale.blocked, 1);
+  assert.equal(exportedStale.unverified, 1);
+  assert.equal(exportedStale.unrun, 1);
+  assert.deepEqual(exportedStale.reported_runs, []);
+});

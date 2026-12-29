@@ -88,7 +88,7 @@ test "mod_load_main: banner version and format invariants" {
             && b1.contains("0.3.0")
             && b1.contains("single-cli")
             && b1.contains("bsqlite")
-            && b1.contains("playwright-cli")
+            && b1.contains("agent-browser")
             && b1.contains("api-replay")
             && b1.contains("blood 0.0.25")
     }

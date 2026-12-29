@@ -1,18 +1,96 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { start } from '../../tests/support/server.mjs';
 
-test('scheduled UI case stops at a failed preview, then completes twice with fresh evidence', { timeout: 240000 }, async t => {
-  let broken = true;
-  const orders = [];
+function openOrderDb(t) {
+  const dbDir = mkdtempSync(join('/tmp', 'autoskill-browser-db-'));
+  const dbPath = join(dbDir, 'orders.db');
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA busy_timeout = 5000;');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS orders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      item TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'buyer',
+      status TEXT NOT NULL DEFAULT 'pending_review',
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS audit_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      order_id INTEGER NOT NULL,
+      actor_role TEXT NOT NULL,
+      action TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+  `);
+  t.after(() => {
+    try { db.close(); } catch { /* ignore */ }
+    rmSync(dbDir, { recursive: true, force: true });
+  });
+  return { db, dbPath };
+}
+
+function listOrders(db) {
+  return db.prepare('SELECT id, item, role, status FROM orders ORDER BY id ASC').all();
+}
+
+function startTargetSite(t, db, getBroken) {
+  const insertOrder = db.prepare(
+    'INSERT INTO orders (item, role, status, created_at) VALUES (?, ?, ?, ?)',
+  );
+  const updateStatus = db.prepare('UPDATE orders SET status = ? WHERE id = ?');
+  const insertAudit = db.prepare(
+    'INSERT INTO audit_log (order_id, actor_role, action, note, created_at) VALUES (?, ?, ?, ?, ?)',
+  );
+  const getOrder = db.prepare('SELECT id, item, role, status FROM orders WHERE id = ?');
+
   const site = createServer((req, res) => {
-    if (req.url.startsWith('/submit?')) {
-      orders.push(new URLSearchParams(req.url.split('?')[1]).get('item'));
+    const parsed = new URL(req.url, 'http://127.0.0.1');
+    if (parsed.pathname === '/submit') {
+      const item = parsed.searchParams.get('item') || '';
+      const role = parsed.searchParams.get('role') || 'buyer';
+      const now = new Date().toISOString();
+      const info = insertOrder.run(item, role, 'pending_review', now);
+      insertAudit.run(Number(info.lastInsertRowid), role, 'submit', item, now);
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
       res.end('已保存');
       return;
     }
+    if (parsed.pathname === '/review') {
+      const id = Number(parsed.searchParams.get('id'));
+      const role = parsed.searchParams.get('role') || '';
+      const action = parsed.searchParams.get('action') || '';
+      const order = getOrder.get(id);
+      if (!order) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'order_not_found' }));
+        return;
+      }
+      if (role !== 'reviewer') {
+        insertAudit.run(id, role || 'unknown', 'review_denied', `forbidden:${action}`, new Date().toISOString());
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'reviewer_role_required' }));
+        return;
+      }
+      if (!['approve', 'reject'].includes(action)) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'invalid_action' }));
+        return;
+      }
+      const nextStatus = action === 'approve' ? 'approved' : 'rejected';
+      updateStatus.run(nextStatus, id);
+      insertAudit.run(id, role, action, nextStatus, new Date().toISOString());
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id, status: nextStatus }));
+      return;
+    }
+    const broken = getBroken();
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
     res.end(`<main><input id="customer"><select id="plan"><option>basic</option><option>pro</option></select>
       <button id="preview">预览</button><p id="summary"></p>
@@ -31,9 +109,63 @@ test('scheduled UI case stops at a failed preview, then completes twice with fre
         };
       </script>`);
   });
+
   site.listen(0, '127.0.0.1');
-  await once(site, 'listening');
   t.after(() => site.close());
+  return site;
+}
+
+test('SQLite order store enforces cross-role review and recovery after interrupted write', async t => {
+  const { db } = openOrderDb(t);
+  const site = startTargetSite(t, db, () => false);
+  await once(site, 'listening');
+  const url = 'http://127.0.0.1:' + site.address().port;
+
+  // Buyer submits an order
+  const submitRes = await fetch(`${url}/submit?item=${encodeURIComponent('小红/basic')}&role=buyer`);
+  assert.equal(submitRes.status, 200);
+  const [created] = listOrders(db);
+  assert.equal(created.status, 'pending_review');
+
+  // Cross-role guard: buyer cannot review/approve own order
+  const deniedRes = await fetch(`${url}/review?id=${created.id}&role=buyer&action=approve`);
+  assert.equal(deniedRes.status, 403);
+  assert.equal(listOrders(db)[0].status, 'pending_review');
+
+  // Reviewer approves the order
+  const approveRes = await fetch(`${url}/review?id=${created.id}&role=reviewer&action=approve`);
+  assert.equal(approveRes.status, 200);
+  const approved = await approveRes.json();
+  assert.equal(approved.status, 'approved');
+  assert.equal(listOrders(db)[0].status, 'approved');
+
+  // Interrupted write rollback leaves order count unchanged, then clean retry succeeds
+  const beforeCount = listOrders(db).length;
+  db.exec('BEGIN IMMEDIATE');
+  db.prepare('INSERT INTO orders (item, role, status, created_at) VALUES (?, ?, ?, ?)').run(
+    '中断订单/pro',
+    'buyer',
+    'pending_review',
+    new Date().toISOString(),
+  );
+  db.exec('ROLLBACK');
+  assert.equal(listOrders(db).length, beforeCount);
+
+  const retryRes = await fetch(`${url}/submit?item=${encodeURIComponent('恢复订单/pro')}&role=buyer`);
+  assert.equal(retryRes.status, 200);
+  assert.equal(listOrders(db).length, beforeCount + 1);
+
+  const auditCount = db.prepare('SELECT COUNT(*) AS n FROM audit_log').get().n;
+  assert.equal(auditCount, 4);
+  t.diagnostic(JSON.stringify({ orders: listOrders(db).length, audit_log: auditCount }));
+});
+
+test('scheduled UI case stops at a failed preview, then completes twice with fresh SQLite evidence', { timeout: 240000 }, async t => {
+  let broken = true;
+  const { db, dbPath } = openOrderDb(t);
+  const site = startTargetSite(t, db, () => broken);
+  await once(site, 'listening');
+
   const { api, base } = await start(t);
   const url = 'http://127.0.0.1:' + site.address().port;
   const item = '小明/pro';
@@ -79,7 +211,8 @@ test('scheduled UI case stops at a failed preview, then completes twice with fre
       const image = await fetch(base + '/api/runs/' + run.id + '/screenshots/9');
       assert.equal(Buffer.from(await image.arrayBuffer()).toString('hex', 0, 8), '89504e470d0a1a0a');
     }
+    const orders = listOrders(db).map(o => o.item);
     assert.deepEqual(orders, Array(ids.size - 1).fill(item));
-    t.diagnostic(JSON.stringify({ status, completed: row.completed_steps, orders: orders.length }));
+    t.diagnostic(JSON.stringify({ dbPath, status, completed: row.completed_steps, orders: orders.length }));
   }
 });
