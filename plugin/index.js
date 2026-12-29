@@ -288,6 +288,34 @@ export function apply(ctx, rawConfig) {
     }
     return { dashboard_origin: dashboardOrigin, status: serverState };
   };
+  const checkHostBoundary = (req) => {
+    if (!req) return { ok: true };
+    const headers = req.headers;
+    const readHeader = (k) => (typeof headers?.get === 'function' ? headers.get(k) : headers?.[k] ?? headers?.[k.toLowerCase()]);
+    const hostHdr = readHeader('host');
+    const originHdr = readHeader('origin');
+    const remote = req.socket?.remoteAddress || req.ip;
+    const hostName = typeof hostHdr === 'string' ? hostHdr.replace(/:\d+$/, '') : undefined;
+    if (hostName && !isLoopbackAddress(hostName)) return { ok: false, reason: 'non_loopback_host' };
+    if (originHdr && !isLoopbackAddress(originHdr)) return { ok: false, reason: 'non_loopback_origin' };
+    if (remote && !isLoopbackAddress(remote)) return { ok: false, reason: 'non_loopback_remote' };
+    const expectedToken = cfg.hostToken;
+    if (expectedToken && headers) {
+      const auth = readHeader('authorization');
+      const tokenHdr = readHeader('x-autoskill-token') || (typeof auth === 'string' && auth.startsWith('Bearer ') ? auth.slice(7) : undefined);
+      if (tokenHdr !== undefined && !verifyHostToken(tokenHdr, expectedToken)) {
+        return { ok: false, reason: 'invalid_host_token' };
+      }
+    }
+    return { ok: true };
+  };
+  const safeStatus = async () => {
+    const payload = await status();
+    return {
+      dashboard_origin: redactSensitiveText(payload.dashboard_origin),
+      status: redactSensitiveText(payload.status),
+    };
+  };
   const registerHostRoute = (host) => {
     if (disposed || routeRegistered) return;
     const connection = host.connection?.fetch;
@@ -296,9 +324,17 @@ export function apply(ctx, rawConfig) {
     const cleanup = connection?.register
       ? connection.register({
           path: '/api/autoskill.host', methods: ['GET'], requestBody: 'buffered',
-          fetch: async () => Response.json(await status(), { headers: NO_STORE_HEADERS }),
+          fetch: async (req) => {
+            const check = checkHostBoundary(req);
+            if (!check.ok) return Response.json({ error: check.reason }, { status: 403, headers: NO_STORE_HEADERS });
+            return Response.json(await safeStatus(), { headers: NO_STORE_HEADERS });
+          },
         })
-      : registrar.get('/api/autoskill.host', async (_req, res) => sendJson(res, 200, await status()));
+      : registrar.get('/api/autoskill.host', async (req, res) => {
+          const check = checkHostBoundary(req);
+          if (!check.ok) return sendJson(res, 403, { error: check.reason });
+          return sendJson(res, 200, await safeStatus());
+        });
     routeRegistered = true;
     return () => {
       routeRegistered = false;

@@ -12,229 +12,639 @@
     }
   ],
   "tags": [
-    { "name": "knowledge", "description": "Project knowledge CRUD and Chinese-aware substring search" },
-    { "name": "tasks", "description": "Scheduled and manual run tasks with optimistic revision checks" },
-    { "name": "runs", "description": "Execution runs, state transitions, and screenshots" },
-    { "name": "coverage", "description": "Coverage matrix and inventory gap analysis" },
-    { "name": "execution-tree", "description": "Execution tree (explicitly reports missing parent/child step evidence)" },
-    { "name": "reports", "description": "JSON, Markdown, Bug list, and XLSX test reports" },
-    { "name": "unimplemented", "description": "Legacy or deferred endpoints returning explicit 501 Not Implemented" }
+    {
+      "name": "knowledge",
+      "description": "Project knowledge CRUD and Chinese-aware substring search"
+    },
+    {
+      "name": "tasks",
+      "description": "Scheduled and manual run tasks with optimistic revision checks"
+    },
+    {
+      "name": "runs",
+      "description": "Execution runs, state transitions, and screenshots"
+    },
+    {
+      "name": "coverage",
+      "description": "Coverage matrix and inventory gap analysis"
+    },
+    {
+      "name": "execution-tree",
+      "description": "Execution tree (explicitly reports missing parent/child step evidence)"
+    },
+    {
+      "name": "reports",
+      "description": "JSON, Markdown, Bug list, and XLSX test reports"
+    },
+    {
+      "name": "unimplemented",
+      "description": "Legacy or deferred endpoints returning explicit 501 Not Implemented"
+    },
+    {
+      "name": "system",
+      "description": "Server status, dashboard, revision polling, SSE events, diagnostics, and sync"
+    },
+    {
+      "name": "projects",
+      "description": "Project management, folders, inventory, and cases"
+    },
+    {
+      "name": "settings",
+      "description": "Settings, secrets metadata, and data import/export"
+    },
+    {
+      "name": "load-tests",
+      "description": "API load testing endpoints"
+    },
+    {
+      "name": "recordings",
+      "description": "UI recording sessions and scripts"
+    }
   ],
   "components": {
     "schemas": {
       "ErrorResponse": {
         "type": "object",
-        "required": ["error"],
+        "required": [
+          "error"
+        ],
         "properties": {
-          "error": { "type": "string" },
-          "error_code": { "type": "string" }
+          "error": {
+            "type": "string"
+          },
+          "error_code": {
+            "type": "string"
+          }
         }
       },
       "NotImplementedResponse": {
         "type": "object",
-        "required": ["error", "error_code"],
+        "required": [
+          "error",
+          "error_code"
+        ],
         "properties": {
-          "error": { "type": "string" },
-          "error_code": { "type": "string", "const": "not_implemented" }
+          "error": {
+            "type": "string"
+          },
+          "error_code": {
+            "type": "string",
+            "const": "not_implemented"
+          }
         }
       },
       "ConflictResponse": {
         "type": "object",
-        "required": ["error"],
+        "required": [
+          "error"
+        ],
         "properties": {
-          "error": { "type": "string" },
+          "error": {
+            "type": "string"
+          },
           "error_code": {
             "type": "string",
-            "examples": ["revision_conflict", "project_isolation_conflict"]
+            "examples": [
+              "revision_conflict",
+              "project_isolation_conflict"
+            ]
           }
         }
       },
       "KnowledgeDocument": {
         "type": "object",
-        "required": ["id", "project_id", "name", "title", "category", "content", "sha256", "content_revision", "download_url", "text"],
+        "required": [
+          "id",
+          "project_id",
+          "name",
+          "title",
+          "category",
+          "content",
+          "sha256",
+          "content_revision",
+          "download_url",
+          "text"
+        ],
         "properties": {
-          "id": { "type": "string" },
-          "project_id": { "type": "string" },
-          "name": { "type": "string" },
-          "file": { "type": "string" },
-          "title": { "type": "string" },
-          "category": { "type": "string", "const": "knowledge" },
-          "kb_category": { "type": "string" },
-          "content": { "type": "string" },
-          "sha256": { "type": "string", "description": "Hex SHA-256 of content" },
-          "content_revision": { "type": "string", "description": "Matches sha256 for optimistic concurrency checks" },
-          "download_url": { "type": "string" },
-          "text": { "type": "boolean" }
+          "id": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "file": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string",
+            "const": "knowledge"
+          },
+          "kb_category": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string",
+            "description": "Hex SHA-256 of content"
+          },
+          "content_revision": {
+            "type": "string",
+            "description": "Matches sha256 for optimistic concurrency checks"
+          },
+          "download_url": {
+            "type": "string"
+          },
+          "text": {
+            "type": "boolean"
+          }
         }
       },
       "KnowledgeListResponse": {
         "type": "object",
-        "required": ["items", "total"],
+        "required": [
+          "items",
+          "total"
+        ],
         "properties": {
           "items": {
             "type": "array",
-            "items": { "$ref": "#/components/schemas/KnowledgeDocument" }
+            "items": {
+              "$ref": "#/components/schemas/KnowledgeDocument"
+            }
           },
-          "total": { "type": "integer", "minimum": 0 }
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          }
         }
       },
       "KnowledgeCreateRequest": {
         "type": "object",
-        "required": ["content"],
+        "required": [
+          "content"
+        ],
         "properties": {
-          "id": { "type": "string" },
-          "name": { "type": "string" },
-          "title": { "type": "string" },
-          "category": { "type": "string", "default": "general" },
-          "content": { "type": "string" }
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string",
+            "default": "general"
+          },
+          "content": {
+            "type": "string"
+          }
         }
       },
       "KnowledgeUpdateRequest": {
         "type": "object",
-        "required": ["content"],
+        "required": [
+          "content"
+        ],
         "properties": {
-          "name": { "type": "string" },
-          "title": { "type": "string" },
-          "category": { "type": "string" },
-          "content": { "type": "string" },
-          "expected_hash": { "type": "string" },
-          "content_revision": { "type": "string" }
+          "name": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "expected_hash": {
+            "type": "string"
+          },
+          "content_revision": {
+            "type": "string"
+          }
         }
       },
       "KnowledgeDeleteRequest": {
         "type": "object",
         "properties": {
-          "expected_hash": { "type": "string" },
-          "content_revision": { "type": "string" }
+          "expected_hash": {
+            "type": "string"
+          },
+          "content_revision": {
+            "type": "string"
+          }
         }
       },
       "TaskItem": {
         "type": "object",
         "properties": {
-          "id": { "type": "string" },
-          "project_id": { "type": "string" },
-          "title": { "type": "string" },
-          "case_ids": { "type": "array", "items": { "type": "string" } },
-          "enabled": { "type": "boolean" },
-          "headed": { "type": "boolean" },
-          "environment_id": { "type": "string" },
-          "account_id": { "type": "string" },
-          "revision": { "type": "integer" },
-          "next_due": { "type": "string" }
+          "id": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "case_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "headed": {
+            "type": "boolean"
+          },
+          "environment_id": {
+            "type": "string"
+          },
+          "account_id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "next_due": {
+            "type": "string"
+          }
         }
       },
       "CoverageRow": {
         "type": "object",
-        "required": ["case_id", "title", "kind", "status", "verdict", "evidence_status"],
+        "required": [
+          "case_id",
+          "title",
+          "kind",
+          "status",
+          "verdict",
+          "evidence_status"
+        ],
         "properties": {
-          "case_id": { "type": "string" },
-          "title": { "type": "string" },
-          "kind": { "type": "string" },
-          "status": { "type": "string" },
-          "verdict": { "type": "string", "enum": ["passed", "failed", "blocked", "unrun", "unverified"] },
-          "evidence_status": { "type": "string", "enum": ["verified", "stale_evidence", "missing_recording", "unattributed"] },
-          "matched_run_id": { "type": "string" },
-          "matched_recording_id": { "type": "string" },
-          "reason": { "type": "string" },
-          "historical_passed_count": { "type": "integer", "minimum": 0 },
-          "historical_failed_count": { "type": "integer", "minimum": 0 },
-          "historical_blocked_count": { "type": "integer", "minimum": 0 }
+          "case_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "verdict": {
+            "type": "string",
+            "enum": [
+              "passed",
+              "failed",
+              "blocked",
+              "unrun",
+              "unverified"
+            ]
+          },
+          "evidence_status": {
+            "type": "string",
+            "enum": [
+              "verified",
+              "stale_evidence",
+              "missing_recording",
+              "unattributed"
+            ]
+          },
+          "matched_run_id": {
+            "type": "string"
+          },
+          "matched_recording_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "historical_passed_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "historical_failed_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "historical_blocked_count": {
+            "type": "integer",
+            "minimum": 0
+          }
         }
       },
       "CoverageMatrixResponse": {
         "type": "object",
-        "required": ["ok", "project_id", "verdict", "evidence_status", "blocked_count", "unverified_count", "items", "total"],
+        "required": [
+          "ok",
+          "project_id",
+          "verdict",
+          "evidence_status",
+          "blocked_count",
+          "unverified_count",
+          "items",
+          "total"
+        ],
         "properties": {
-          "ok": { "type": "boolean" },
-          "project_id": { "type": "string" },
-          "verdict": { "type": "string", "enum": ["passed", "failed", "blocked", "unrun", "unverified"] },
-          "evidence_status": { "type": "string", "enum": ["verified", "stale_evidence", "missing_recording", "unattributed"] },
-          "blocked_count": { "type": "integer", "minimum": 0 },
-          "unverified_count": { "type": "integer", "minimum": 0 },
-          "passed_count": { "type": "integer", "minimum": 0 },
-          "failed_count": { "type": "integer", "minimum": 0 },
-          "unrun_count": { "type": "integer", "minimum": 0 },
-          "summary": { "type": "object" },
-          "blocked": { "type": "object", "properties": { "count": { "type": "integer" } } },
-          "unverified": { "type": "object", "properties": { "count": { "type": "integer" } } },
-          "items": { "type": "array", "items": { "$ref": "#/components/schemas/CoverageRow" } },
-          "total": { "type": "integer", "minimum": 0 }
+          "ok": {
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "verdict": {
+            "type": "string",
+            "enum": [
+              "passed",
+              "failed",
+              "blocked",
+              "unrun",
+              "unverified"
+            ]
+          },
+          "evidence_status": {
+            "type": "string",
+            "enum": [
+              "verified",
+              "stale_evidence",
+              "missing_recording",
+              "unattributed"
+            ]
+          },
+          "blocked_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unverified_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "passed_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "failed_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unrun_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "summary": {
+            "type": "object"
+          },
+          "blocked": {
+            "type": "object",
+            "properties": {
+              "count": {
+                "type": "integer"
+              }
+            }
+          },
+          "unverified": {
+            "type": "object",
+            "properties": {
+              "count": {
+                "type": "integer"
+              }
+            }
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CoverageRow"
+            }
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          }
         }
       },
       "ReportViewResponse": {
         "type": "object",
-        "required": ["ok", "project_id", "project", "cases", "recordings", "runs", "verdict", "evidence_status", "blocked", "items", "total"],
+        "required": [
+          "ok",
+          "project_id",
+          "project",
+          "cases",
+          "recordings",
+          "runs",
+          "verdict",
+          "evidence_status",
+          "blocked",
+          "items",
+          "total"
+        ],
         "properties": {
-          "ok": { "type": "boolean" },
-          "project_id": { "type": "string" },
-          "project": { "type": "object" },
-          "cases": { "type": "array", "items": { "type": "object" } },
-          "recordings": { "type": "array", "items": { "type": "object" } },
-          "runs": { "type": "array", "items": { "type": "object" } },
-          "inventory": { "type": "array", "items": { "type": "object" } },
-          "knowledge": { "type": "array", "items": { "type": "object" } },
+          "ok": {
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "project": {
+            "type": "object"
+          },
+          "cases": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "recordings": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "runs": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "inventory": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "knowledge": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
           "verdict": {
             "type": "object",
             "properties": {
-              "passed": { "type": "integer" },
-              "failed": { "type": "integer" },
-              "blocked": { "type": "integer" },
-              "unrun": { "type": "integer" },
-              "unverified": { "type": "integer" },
-              "total_cases": { "type": "integer" }
+              "passed": {
+                "type": "integer"
+              },
+              "failed": {
+                "type": "integer"
+              },
+              "blocked": {
+                "type": "integer"
+              },
+              "unrun": {
+                "type": "integer"
+              },
+              "unverified": {
+                "type": "integer"
+              },
+              "total_cases": {
+                "type": "integer"
+              }
             }
           },
           "evidence_status": {
             "type": "object",
             "properties": {
-              "verified": { "type": "integer" },
-              "stale_evidence": { "type": "integer" },
-              "missing_recording": { "type": "integer" },
-              "unattributed": { "type": "integer" }
+              "verified": {
+                "type": "integer"
+              },
+              "stale_evidence": {
+                "type": "integer"
+              },
+              "missing_recording": {
+                "type": "integer"
+              },
+              "unattributed": {
+                "type": "integer"
+              }
             }
           },
-          "blocked": { "type": "object", "properties": { "count": { "type": "integer" } } },
-          "blocked_count": { "type": "integer" },
-          "unverified_count": { "type": "integer" },
-          "summary": { "type": "object" },
-          "items": { "type": "array", "items": { "type": "object" } },
-          "total": { "type": "integer" }
+          "blocked": {
+            "type": "object",
+            "properties": {
+              "count": {
+                "type": "integer"
+              }
+            }
+          },
+          "blocked_count": {
+            "type": "integer"
+          },
+          "unverified_count": {
+            "type": "integer"
+          },
+          "summary": {
+            "type": "object"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "total": {
+            "type": "integer"
+          }
         }
       },
       "ExecutionTreeResponse": {
         "type": "object",
-        "required": ["ok", "project_id", "tree", "has_step_evidence", "reason", "summary", "items", "total"],
+        "required": [
+          "ok",
+          "project_id",
+          "tree",
+          "has_step_evidence",
+          "reason",
+          "summary",
+          "items",
+          "total"
+        ],
         "properties": {
-          "ok": { "type": "boolean" },
-          "project_id": { "type": "string" },
+          "ok": {
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          },
           "tree": {
             "type": "array",
             "description": "Empty when parent/child step evidence is not available; flat matrix rows are never disguised as tree nodes.",
-            "items": { "type": "object" }
+            "items": {
+              "type": "object"
+            }
           },
-          "has_step_evidence": { "type": "boolean" },
-          "reason": { "type": "string" },
+          "has_step_evidence": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          },
           "summary": {
             "type": "object",
             "properties": {
-              "total_cases": { "type": "integer" },
-              "tree_nodes": { "type": "integer" }
+              "total_cases": {
+                "type": "integer"
+              },
+              "tree_nodes": {
+                "type": "integer"
+              }
             }
           },
-          "items": { "type": "array", "items": { "$ref": "#/components/schemas/CoverageRow" } },
-          "total": { "type": "integer" }
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CoverageRow"
+            }
+          },
+          "total": {
+            "type": "integer"
+          }
         }
       },
       "ReportSummaryResponse": {
         "type": "object",
-        "required": ["ok", "project_id", "passed", "failed", "product_bugs", "locator_issues"],
+        "required": [
+          "ok",
+          "project_id",
+          "passed",
+          "failed",
+          "product_bugs",
+          "locator_issues"
+        ],
         "properties": {
-          "ok": { "type": "boolean" },
-          "project_id": { "type": "string" },
-          "passed": { "type": "integer" },
-          "failed": { "type": "integer" },
-          "product_bugs": { "type": "integer" },
-          "locator_issues": { "type": "integer" }
+          "ok": {
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "passed": {
+            "type": "integer"
+          },
+          "failed": {
+            "type": "integer"
+          },
+          "product_bugs": {
+            "type": "integer"
+          },
+          "locator_issues": {
+            "type": "integer"
+          }
         }
       }
     },
@@ -243,7 +653,9 @@
         "description": "Optimistic concurrency or project isolation conflict",
         "content": {
           "application/json": {
-            "schema": { "$ref": "#/components/schemas/ConflictResponse" }
+            "schema": {
+              "$ref": "#/components/schemas/ConflictResponse"
+            }
           }
         }
       },
@@ -251,7 +663,9 @@
         "description": "Endpoint is explicitly not implemented in cli/serve.blood",
         "content": {
           "application/json": {
-            "schema": { "$ref": "#/components/schemas/NotImplementedResponse" }
+            "schema": {
+              "$ref": "#/components/schemas/NotImplementedResponse"
+            }
           }
         }
       },
@@ -259,7 +673,9 @@
         "description": "Resource not found",
         "content": {
           "application/json": {
-            "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
           }
         }
       }
@@ -268,56 +684,97 @@
   "paths": {
     "/api/project-materials": {
       "get": {
-        "tags": ["knowledge"],
+        "tags": [
+          "knowledge"
+        ],
         "summary": "List projects with materials",
         "responses": {
-          "200": { "description": "Projects index" }
+          "200": {
+            "description": "Projects index"
+          }
         }
       }
     },
     "/api/project-materials/{pid}": {
       "get": {
-        "tags": ["knowledge"],
+        "tags": [
+          "knowledge"
+        ],
         "summary": "List knowledge items for a project with project metadata",
         "parameters": [
-          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
-          "200": { "description": "Project knowledge bundle including sha256, content_revision, download_url" },
-          "404": { "$ref": "#/components/responses/NotFound" }
+          "200": {
+            "description": "Project knowledge bundle including sha256, content_revision, download_url"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
         }
       }
     },
     "/api/project-materials/{pid}/knowledge": {
       "get": {
-        "tags": ["knowledge"],
+        "tags": [
+          "knowledge"
+        ],
         "summary": "List project knowledge documents",
         "parameters": [
-          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
           "200": {
             "description": "Knowledge document list",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/KnowledgeListResponse" }
+                "schema": {
+                  "$ref": "#/components/schemas/KnowledgeListResponse"
+                }
               }
             }
           },
-          "404": { "$ref": "#/components/responses/NotFound" }
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
         }
       },
       "post": {
-        "tags": ["knowledge"],
+        "tags": [
+          "knowledge"
+        ],
         "summary": "Create a project knowledge document",
         "parameters": [
-          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/KnowledgeCreateRequest" }
+              "schema": {
+                "$ref": "#/components/schemas/KnowledgeCreateRequest"
+              }
             }
           }
         },
@@ -326,47 +783,91 @@
             "description": "Created knowledge document",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/KnowledgeDocument" }
+                "schema": {
+                  "$ref": "#/components/schemas/KnowledgeDocument"
+                }
               }
             }
           },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "409": { "$ref": "#/components/responses/Conflict" }
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
         }
       }
     },
     "/api/project-materials/{pid}/knowledge/{kid}": {
       "get": {
-        "tags": ["knowledge"],
+        "tags": [
+          "knowledge"
+        ],
         "summary": "Get a single knowledge document (project-isolated)",
         "parameters": [
-          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } },
-          { "name": "kid", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "kid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
           "200": {
             "description": "Knowledge document detail",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/KnowledgeDocument" }
+                "schema": {
+                  "$ref": "#/components/schemas/KnowledgeDocument"
+                }
               }
             }
           },
-          "404": { "$ref": "#/components/responses/NotFound" }
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
         }
       },
       "put": {
-        "tags": ["knowledge"],
+        "tags": [
+          "knowledge"
+        ],
         "summary": "Update a knowledge document with content_revision/expected_hash check",
         "parameters": [
-          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } },
-          { "name": "kid", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "kid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/KnowledgeUpdateRequest" }
+              "schema": {
+                "$ref": "#/components/schemas/KnowledgeUpdateRequest"
+              }
             }
           }
         },
@@ -375,62 +876,122 @@
             "description": "Updated knowledge document",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/KnowledgeDocument" }
+                "schema": {
+                  "$ref": "#/components/schemas/KnowledgeDocument"
+                }
               }
             }
           },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "409": { "$ref": "#/components/responses/Conflict" }
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
         }
       },
       "delete": {
-        "tags": ["knowledge"],
+        "tags": [
+          "knowledge"
+        ],
         "summary": "Delete a project knowledge document (project-isolated, optional revision guard)",
         "parameters": [
-          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } },
-          { "name": "kid", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "kid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "requestBody": {
           "required": false,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/KnowledgeDeleteRequest" }
+              "schema": {
+                "$ref": "#/components/schemas/KnowledgeDeleteRequest"
+              }
             }
           }
         },
         "responses": {
-          "200": { "description": "Deletion confirmation" },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "409": { "$ref": "#/components/responses/Conflict" }
+          "200": {
+            "description": "Deletion confirmation"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
         }
       }
     },
     "/api/project-materials/{pid}/knowledge/raw": {
       "post": {
-        "tags": ["knowledge", "unimplemented"],
+        "tags": [
+          "knowledge",
+          "unimplemented"
+        ],
         "summary": "Raw multipart material upload (not implemented in Blood CLI)",
         "parameters": [
-          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
-          "501": { "$ref": "#/components/responses/NotImplemented" }
+          "501": {
+            "$ref": "#/components/responses/NotImplemented"
+          }
         }
       }
     },
     "/api/projects/{pid}/knowledge-search": {
       "get": {
-        "tags": ["knowledge"],
+        "tags": [
+          "knowledge"
+        ],
         "summary": "Search project knowledge with URL-decoded UTF-8/Chinese substring matching",
         "parameters": [
-          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } },
-          { "name": "q", "in": "query", "required": false, "schema": { "type": "string" } }
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
           "200": {
             "description": "Search results in unified {items, total} envelope",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/KnowledgeListResponse" }
+                "schema": {
+                  "$ref": "#/components/schemas/KnowledgeListResponse"
+                }
               }
             }
           }
@@ -439,125 +1000,256 @@
     },
     "/api/tasks": {
       "get": {
-        "tags": ["tasks"],
+        "tags": [
+          "tasks"
+        ],
         "summary": "List tasks",
         "responses": {
-          "200": { "description": "Tasks list with data_id, items, total" }
+          "200": {
+            "description": "Tasks list with data_id, items, total"
+          }
         }
       },
       "post": {
-        "tags": ["tasks"],
+        "tags": [
+          "tasks"
+        ],
         "summary": "Create a task",
         "responses": {
           "200": {
             "description": "Created task",
             "content": {
-              "application/json": { "schema": { "$ref": "#/components/schemas/TaskItem" } }
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskItem"
+                }
+              }
             }
           },
-          "400": { "description": "Invalid task payload or rule" }
+          "400": {
+            "description": "Invalid task payload or rule"
+          }
         }
       }
     },
     "/api/tasks/{tid}": {
       "patch": {
-        "tags": ["tasks"],
+        "tags": [
+          "tasks"
+        ],
         "summary": "Update a task with expected_revision/revision optimistic lock check (aligned with formal/TaskLifecycle.lean)",
         "parameters": [
-          { "name": "tid", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "tid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
           "200": {
             "description": "Updated task",
             "content": {
-              "application/json": { "schema": { "$ref": "#/components/schemas/TaskItem" } }
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskItem"
+                }
+              }
             }
           },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "409": { "$ref": "#/components/responses/Conflict" }
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
         }
       },
       "delete": {
-        "tags": ["tasks"],
+        "tags": [
+          "tasks"
+        ],
         "summary": "Delete a task with expected_revision/revision and expected_data_id guard (409 revision_conflict on mismatch)",
         "parameters": [
-          { "name": "tid", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "tid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
-          "200": { "description": "Deleted task confirmation" },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "409": { "$ref": "#/components/responses/Conflict" }
+          "200": {
+            "description": "Deleted task confirmation"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      },
+      "get": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "Get a single scheduled task by ID",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
         }
       }
     },
     "/api/tasks/{tid}/run": {
       "post": {
-        "tags": ["tasks"],
+        "tags": [
+          "tasks"
+        ],
         "summary": "Trigger immediate execution of a task",
         "parameters": [
-          { "name": "tid", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "tid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
-          "200": { "description": "Task run result" },
-          "404": { "$ref": "#/components/responses/NotFound" }
+          "200": {
+            "description": "Task run result"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
         }
       }
     },
     "/api/runs": {
       "get": {
-        "tags": ["runs"],
+        "tags": [
+          "runs"
+        ],
         "summary": "List runs",
         "responses": {
-          "200": { "description": "Runs list {items, total}" }
+          "200": {
+            "description": "Runs list {items, total}"
+          }
         }
       },
       "post": {
-        "tags": ["runs"],
+        "tags": [
+          "runs"
+        ],
         "summary": "Create or execute a run batch",
         "responses": {
-          "200": { "description": "Run launch result" },
-          "400": { "description": "Invalid run payload" }
+          "200": {
+            "description": "Run launch result"
+          },
+          "400": {
+            "description": "Invalid run payload"
+          }
         }
       }
     },
     "/api/runs/{id}": {
       "get": {
-        "tags": ["runs"],
+        "tags": [
+          "runs"
+        ],
         "summary": "Get run details",
         "parameters": [
-          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
-          "200": { "description": "Run details with results" },
-          "404": { "$ref": "#/components/responses/NotFound" }
+          "200": {
+            "description": "Run details with results"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
         }
       }
     },
     "/api/runs/{id}/error-pack": {
       "get": {
-        "tags": ["runs", "unimplemented"],
+        "tags": [
+          "runs",
+          "unimplemented"
+        ],
         "summary": "Run error pack download (not implemented in Blood CLI)",
         "parameters": [
-          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
-          "501": { "$ref": "#/components/responses/NotImplemented" }
+          "501": {
+            "$ref": "#/components/responses/NotImplemented"
+          }
         }
       }
     },
     "/api/projects/{pid}/coverage/matrix": {
       "get": {
-        "tags": ["coverage"],
+        "tags": [
+          "coverage"
+        ],
         "summary": "Get project coverage matrix",
         "parameters": [
-          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
           "200": {
             "description": "Coverage matrix",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/CoverageMatrixResponse" }
+                "schema": {
+                  "$ref": "#/components/schemas/CoverageMatrixResponse"
+                }
               }
             }
           }
@@ -566,30 +1258,52 @@
     },
     "/api/projects/{pid}/coverage/gaps": {
       "get": {
-        "tags": ["coverage"],
+        "tags": [
+          "coverage"
+        ],
         "summary": "Get uncovered inventory control gaps",
         "parameters": [
-          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
-          "200": { "description": "Gap list {ok, project_id, gaps, total}" }
+          "200": {
+            "description": "Gap list {ok, project_id, gaps, total}"
+          }
         }
       }
     },
     "/api/projects/{pid}/execution-tree": {
       "get": {
-        "tags": ["execution-tree"],
+        "tags": [
+          "execution-tree"
+        ],
         "summary": "Get project execution tree",
         "description": "Returns tree: [] and has_step_evidence: false when parent/child step evidence is absent; never disguises flat matrix rows as a tree.",
         "parameters": [
-          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
           "200": {
             "description": "Explicit execution tree response",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/ExecutionTreeResponse" }
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionTreeResponse"
+                }
               }
             }
           }
@@ -598,35 +1312,63 @@
     },
     "/api/projects/{pid}/report/view": {
       "get": {
-        "tags": ["reports"],
+        "tags": [
+          "reports"
+        ],
         "summary": "Get unified Blood-computed JSON report view with verdict, evidence_status, and independent blocked counts (for export-report.mjs --view-json)",
         "parameters": [
-          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
           "200": {
             "description": "Unified report view",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/ReportViewResponse" }
+                "schema": {
+                  "$ref": "#/components/schemas/ReportViewResponse"
+                }
               }
             }
           },
-          "404": { "$ref": "#/components/responses/NotFound" }
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
         }
       }
     },
     "/api/projects/{pid}/report": {
       "get": {
-        "tags": ["reports"],
+        "tags": [
+          "reports"
+        ],
         "summary": "Get project test report (JSON summary, Markdown report, or Bugs Markdown)",
         "parameters": [
-          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } },
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
           {
             "name": "part",
             "in": "query",
             "required": false,
-            "schema": { "type": "string", "enum": ["markdown", "bugs"] }
+            "schema": {
+              "type": "string",
+              "enum": [
+                "markdown",
+                "bugs"
+              ]
+            }
           }
         ],
         "responses": {
@@ -634,10 +1376,14 @@
             "description": "Report content",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/ReportSummaryResponse" }
+                "schema": {
+                  "$ref": "#/components/schemas/ReportSummaryResponse"
+                }
               },
               "text/markdown": {
-                "schema": { "type": "string" }
+                "schema": {
+                  "type": "string"
+                }
               }
             }
           }
@@ -646,82 +1392,1063 @@
     },
     "/api/projects/{pid}/report/xlsx": {
       "post": {
-        "tags": ["reports"],
+        "tags": [
+          "reports"
+        ],
         "summary": "Export project test report as base64 XLSX",
         "parameters": [
-          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
-          "200": { "description": "JSON containing base64 xlsx string" },
-          "404": { "$ref": "#/components/responses/NotFound" }
+          "200": {
+            "description": "JSON containing base64 xlsx string"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
         }
       }
     },
     "/api/projects/{pid}/postman": {
       "get": {
-        "tags": ["reports", "unimplemented"],
+        "tags": [
+          "reports",
+          "unimplemented"
+        ],
         "summary": "Postman export (not implemented in Blood CLI)",
         "parameters": [
-          { "name": "pid", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
-          "501": { "$ref": "#/components/responses/NotImplemented" }
+          "501": {
+            "$ref": "#/components/responses/NotImplemented"
+          }
         }
       }
     },
     "/api/data/export": {
       "get": {
-        "tags": ["reports"],
+        "tags": [
+          "reports"
+        ],
         "summary": "Export full JSON state snapshot",
         "responses": {
-          "200": { "description": "JSON snapshot" }
+          "200": {
+            "description": "JSON snapshot"
+          }
         }
       },
       "post": {
-        "tags": ["unimplemented"],
+        "tags": [
+          "unimplemented"
+        ],
         "summary": "ZIP export unsupported in Blood CLI",
         "responses": {
-          "501": { "$ref": "#/components/responses/NotImplemented" }
+          "501": {
+            "$ref": "#/components/responses/NotImplemented"
+          }
         }
       }
     },
     "/api/data/import": {
       "post": {
-        "tags": ["reports"],
+        "tags": [
+          "reports"
+        ],
         "summary": "Import JSON state snapshot (legacy directory import returns 501)",
         "responses": {
-          "200": { "description": "Import succeeded" },
-          "409": { "$ref": "#/components/responses/Conflict" },
-          "501": { "$ref": "#/components/responses/NotImplemented" }
+          "200": {
+            "description": "Import succeeded"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "501": {
+            "$ref": "#/components/responses/NotImplemented"
+          }
         }
       }
     },
     "/api/sync/export": {
       "post": {
-        "tags": ["unimplemented"],
+        "tags": [
+          "unimplemented"
+        ],
         "summary": "Sync export unsupported in Blood CLI",
-        "responses": { "501": { "$ref": "#/components/responses/NotImplemented" } }
+        "responses": {
+          "501": {
+            "$ref": "#/components/responses/NotImplemented"
+          }
+        }
       }
     },
     "/api/sync/import": {
       "post": {
-        "tags": ["unimplemented"],
+        "tags": [
+          "unimplemented"
+        ],
         "summary": "Sync import unsupported in Blood CLI",
-        "responses": { "501": { "$ref": "#/components/responses/NotImplemented" } }
+        "responses": {
+          "501": {
+            "$ref": "#/components/responses/NotImplemented"
+          }
+        }
       }
     },
     "/api/sync/scan": {
       "post": {
-        "tags": ["unimplemented"],
+        "tags": [
+          "unimplemented"
+        ],
         "summary": "Sync scan unsupported in Blood CLI",
-        "responses": { "501": { "$ref": "#/components/responses/NotImplemented" } }
+        "responses": {
+          "501": {
+            "$ref": "#/components/responses/NotImplemented"
+          }
+        }
       }
     },
     "/api/system/apply-patch": {
       "post": {
-        "tags": ["unimplemented"],
+        "tags": [
+          "unimplemented"
+        ],
         "summary": "Apply patch unsupported in Blood CLI",
-        "responses": { "501": { "$ref": "#/components/responses/NotImplemented" } }
+        "responses": {
+          "501": {
+            "$ref": "#/components/responses/NotImplemented"
+          }
+        }
+      }
+    },
+    "/api/status": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Get server status and store metadata",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/dashboard": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Get dashboard summary metrics and recent runs",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/state-revision": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Get current state revision for polling",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/events": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Server-Sent Events stream for workspace updates",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/settings": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Get workspace UI and runtime settings",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Update workspace settings with optimistic data_id guard",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/data/status": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Get SQLite data directory status and row counts",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/data/clear": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Clear workspace data",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/diagnostics": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Get runtime diagnostics status",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Run offline bundle and environment verification",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/diagnostics/{id}": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Get diagnostic job result by ID",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/diagnostics/logs/download": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Download runtime NDJSON logs",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/sync": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Get sync status",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/sync/conflicts": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "List sync conflicts",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "List all projects",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Create or upsert a project",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{pid}": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Get project details by ID",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Update project metadata or active context",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Delete project and cascade child records",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{pid}/inventory": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "List scanned UI inventory pages for a project",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{pid}/folders": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "List case folders for a project",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Create a case folder",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{pid}/cases/{cid}": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Get case details",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Update case definition",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Delete a case",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{pid}/cases/{cid}/script": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Get generated replay script for a case",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/case-definitions/{pid}/{cid}": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Get editable case definition",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/cases": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "List all cases across projects",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/knowledge": {
+      "get": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "List knowledge entries",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/knowledge/search": {
+      "get": {
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Search knowledge entries",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/recordings": {
+      "get": {
+        "tags": [
+          "recordings"
+        ],
+        "summary": "List recording sessions",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/results": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "List run results summary",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{id}/screenshots/{n}": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Fetch step screenshot PNG for a run",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/load-tests": {
+      "get": {
+        "tags": [
+          "load-tests"
+        ],
+        "summary": "List API load test history",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "load-tests"
+        ],
+        "summary": "Execute an API load test",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/secrets": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "List secret metadata (values never returned)",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Upsert secret metadata",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/secrets/{name}": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Get single secret metadata",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Upsert single secret metadata by name",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Delete secret metadata by name",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/platform-accounts": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "List platform accounts",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
       }
     }
   }

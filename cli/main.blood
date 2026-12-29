@@ -1,7 +1,7 @@
 namespace autoskill_bin
 
 priv fn banner() -> str {
-    "autoSkill-blood 0.3.0 (single-cli, bsqlite, agent-browser, api-replay, blood 0.0.25)\n"
+    "autoSkill-blood 0.3.0 (single-cli, bsqlite, agent-browser, api-replay, blood 0.0.26)\n"
 }
 
 priv fn help_text() -> str {

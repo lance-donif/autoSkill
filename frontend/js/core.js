@@ -78,7 +78,11 @@ export function icon(name, cls) {
   return svg;
 }
 
-let runScreenshotResolver = (run, _row, name) => `/api/runs/${run.id}/files/${encodeURIComponent(name)}`;
+let runScreenshotResolver = (run, _row, name) => {
+  const stepMatch = String(name ?? '').match(/^step-(\d+)\.png$/i);
+  const seg = stepMatch ? stepMatch[1] : String(name ?? '');
+  return `/api/runs/${encodeURIComponent(run.id)}/screenshots/${encodeURIComponent(seg)}`;
+};
 export function setRunScreenshotResolver(resolve) { runScreenshotResolver = resolve; }
 export function resolveRunScreenshot(run, row, name) { return runScreenshotResolver(run, row, name); }
 
