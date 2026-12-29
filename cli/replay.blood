@@ -134,12 +134,15 @@ priv fn save_ui_progress(data_dir: str, run_id: str, completed: u64) -> bool nee
     save_state(data_dir, mut state)
 }
 
-priv fn run_ui_replay(data_dir: str, run_id: str, steps: Vec<RecordedStep>, headed: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn run_ui_replay(data_dir: str, run_id: str, steps: Vec<RecordedStep>, headed: bool) -> (str, u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let base_session = "replay-$run_id"
     let state_dir = std.path.join(data_dir, "browser-states")
     let ctx = ab_ctx_new(base_session, state_dir, 16)
     defer { let _ = ab_run_cleanup(mut ctx) }
     let saw_goto = false
+    let current_role = "default"
+    let active_parent: i64 = -1
+    let emitted_steps: u64 = 0
     let i: u64 = 0
     while i < steps.len() {
         let st = steps[i]
@@ -154,144 +157,183 @@ priv fn run_ui_replay(data_dir: str, run_id: str, steps: Vec<RecordedStep>, head
             target: step_target.clone(),
             value: step_val.clone(),
         }
+        let step_idx_i64 = i.to_i64()
+        let parent_for_step = active_parent
+        let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+        let ev_path = ""
+        let step_ok = false
+        let fail_code = ""
+        let fail_msg = ""
 
         // Complex business flow primitives
         if act == "setup" {
             if !ab_setup_var_from_step(mut ctx, st.target, step_val) {
-                return format_ui_failure(i, st, "setup_invalid_var", st.target)
+                fail_code = "setup_invalid_var"
+                fail_msg = format_ui_failure(i, st, "setup_invalid_var", st.target)
+            } else {
+                step_ok = true
             }
-            i += 1
-            if i < steps.len() && !save_ui_progress(data_dir, run_id, i) { return "replay_progress_interrupted" }
-            continue
-        }
-        if act == "cleanup" {
+        } else if act == "cleanup" {
             ab_register_cleanup(mut ctx, expanded_step)
-            i += 1
-            if i < steps.len() && !save_ui_progress(data_dir, run_id, i) { return "replay_progress_interrupted" }
-            continue
-        }
-        if act == "switch_role" {
+            step_ok = true
+        } else if act == "switch_role" {
+            parent_for_step = -1
+            let next_role_label = scrub_text(step_val, 64)
             let (sw_ok, _next_s, sw_cmds) = ab_build_switch_role_commands(mut ctx, step_val)
             if !sw_ok {
-                return format_ui_failure(i, st, "invalid_role_session", step_val)
-            }
-            if sw_cmds.len() > 0 {
+                fail_code = "invalid_role_session"
+                fail_msg = format_ui_failure(i, st, "invalid_role_session", step_val)
+            } else if sw_cmds.len() > 0 {
                 let (r_ok, timed_out, r_out, r_err) = ab_exec_commands(ctx.session, sw_cmds, 15_000_000_000)
                 if !r_ok {
-                    let code = if timed_out { "replay_timeout" } else { "switch_role_failed" }
+                    fail_code = if timed_out { "replay_timeout" } else { "switch_role_failed" }
                     let detail = if r_err.trim() != "" { r_err } else { r_out }
-                    return format_ui_failure(i, st, code, detail)
+                    fail_msg = format_ui_failure(i, st, fail_code, detail)
+                } else {
+                    current_role = if next_role_label != "" { next_role_label } else { "role" }
+                    active_parent = step_idx_i64
+                    step_ok = true
                 }
+            } else {
+                current_role = if next_role_label != "" { next_role_label } else { "role" }
+                active_parent = step_idx_i64
+                step_ok = true
             }
-            i += 1
-            if i < steps.len() && !save_ui_progress(data_dir, run_id, i) { return "replay_progress_interrupted" }
-            continue
-        }
-        if act == "extract_var" {
+        } else if act == "extract_var" {
             let cmd = ab_extract_var_cmd(ctx.session, st.by, step_target)
             if cmd.len() == 0 {
-                return format_ui_failure(i, st, "unstable_or_invalid_locator", step_target)
+                fail_code = "unstable_or_invalid_locator"
+                fail_msg = format_ui_failure(i, st, fail_code, step_target)
+            } else {
+                let payload = ab_strip_session_prefix(cmd, ctx.session)
+                let (r_ok, timed_out, r_out, r_err) = ab_exec_with_cleanup(ctx.session, payload, 15_000_000_000)
+                if !r_ok {
+                    fail_code = if timed_out { "replay_timeout" } else if r_err == "agent_browser_spawn_failed" { "agent_browser_spawn_failed" } else { "extract_var_failed" }
+                    fail_msg = format_ui_failure(i, st, fail_code, if r_err.trim() != "" { r_err } else { r_out })
+                } else if !ab_apply_extracted_var(mut ctx, step_val, r_out) {
+                    fail_code = "extract_var_invalid_name"
+                    fail_msg = format_ui_failure(i, st, fail_code, step_val)
+                } else {
+                    step_ok = true
+                }
             }
-            let payload = ab_strip_session_prefix(cmd, ctx.session)
-            let (r_ok, timed_out, r_out, r_err) = ab_exec_with_cleanup(ctx.session, payload, 15_000_000_000)
-            if !r_ok {
-                let code = if timed_out { "replay_timeout" } else if r_err == "agent_browser_spawn_failed" { "agent_browser_spawn_failed" } else { "extract_var_failed" }
-                return format_ui_failure(i, st, code, if r_err.trim() != "" { r_err } else { r_out })
+        } else if act == "screenshot" {
+            let timeout_ns: u64 = 15_000_000_000
+            let path = screenshot_path(data_dir, run_id, i + 1, true) ?? ""
+            if path == "" {
+                fail_code = "screenshot_directory_failed"
+                fail_msg = "screenshot_directory_failed"
+            } else {
+                let taken = try { let _ = std.sys.Fs.lstat(path)?; true } catch { std.sys.IoError { .. } => false }
+                if taken {
+                    fail_code = "screenshot_already_exists"
+                    fail_msg = "screenshot_already_exists"
+                } else {
+                    let shot_step = RecordedStep {
+                        label: st.label.clone(),
+                        action: "screenshot",
+                        by: st.by.clone(),
+                        target: step_target.clone(),
+                        value: path.clone(),
+                    }
+                    let cmds = ab_step_to_commands(shot_step, ctx.session, false, false)
+                    if cmds.len() == 0 {
+                        fail_code = "unstable_or_invalid_locator"
+                        fail_msg = format_ui_failure(i, st, fail_code, step_target)
+                    } else {
+                        let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
+                        step_ok = r_ok && (read_screenshot(path) is .Some(_))
+                        if step_ok {
+                            ev_path = "screenshots/$run_id/step-${i + 1}.png"
+                        } else {
+                            fail_code = if r_to { "agent_browser_timeout" } else if r_err == "agent_browser_spawn_failed" { r_err.clone() } else { "step_screenshot_failed" }
+                            let detail = if r_err.trim() != "" { r_err } else { r_out }
+                            fail_msg = format_ui_failure(i, st, fail_code, detail)
+                        }
+                    }
+                }
             }
-            if !ab_apply_extracted_var(mut ctx, step_val, r_out) {
-                return format_ui_failure(i, st, "extract_var_invalid_name", step_val)
-            }
-            i += 1
-            if i < steps.len() && !save_ui_progress(data_dir, run_id, i) { return "replay_progress_interrupted" }
-            continue
-        }
-
-        // Standard UI replay actions routed through agent-browser native commands
-        let ok = false
-        let timed_out = false
-        let err = ""
-        let out_msg = ""
-        let timeout_ns: u64 = if act == "goto" || act == "reload" { 30_000_000_000 } else { 15_000_000_000 }
-
-        if act == "screenshot" {
-            let path = screenshot_path(data_dir, run_id, i + 1, true) ?? return "screenshot_directory_failed"
-            let taken = try { let _ = std.sys.Fs.lstat(path)?; true } catch { std.sys.IoError { .. } => false }
-            if taken { return "screenshot_already_exists" }
-            let shot_step = RecordedStep {
-                label: st.label.clone(),
-                action: "screenshot",
-                by: st.by.clone(),
-                target: step_target.clone(),
-                value: path.clone(),
-            }
-            let cmds = ab_step_to_commands(shot_step, ctx.session, false, false)
-            if cmds.len() == 0 {
-                return format_ui_failure(i, st, "unstable_or_invalid_locator", step_target)
-            }
-            let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
-            ok = r_ok && (read_screenshot(path) is .Some(_))
-            timed_out = r_to
-            out_msg = r_out
-            err = r_err
         } else if act == "dismiss_modal" {
-            // Safe eval fallback preserved exclusively for dismiss_modal
+            let timeout_ns: u64 = 15_000_000_000
             let cmds = ab_step_to_commands(expanded_step, ctx.session, false, false)
             let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
-            ok = r_ok && (r_out == "\"dismissed\"" || r_out == "\"noop\"" || r_out == "dismissed" || r_out == "noop")
-            timed_out = r_to
-            out_msg = r_out
-            err = r_err
-        } else if act == "assert_visible" {
+            step_ok = r_ok && (r_out == "\"dismissed\"" || r_out == "\"noop\"" || r_out == "dismissed" || r_out == "noop")
+            if !step_ok {
+                fail_code = if r_to { "agent_browser_timeout" } else if r_err == "agent_browser_spawn_failed" { r_err.clone() } else { "step_dismiss_modal_failed" }
+                let detail = if r_err.trim() != "" { r_err } else { r_out }
+                fail_msg = format_ui_failure(i, st, fail_code, detail)
+            }
+        } else if act == "assert_visible" || act == "assert_text" {
+            let timeout_ns: u64 = 15_000_000_000
             let cmds = ab_step_to_commands(expanded_step, ctx.session, false, false)
             if cmds.len() == 0 {
-                return format_ui_failure(i, st, "unstable_or_invalid_locator", step_target)
+                fail_code = "unstable_or_invalid_locator"
+                fail_msg = format_ui_failure(i, st, fail_code, step_target)
+            } else {
+                let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
+                if !r_ok {
+                    fail_code = if r_to { "replay_timeout" }
+                        else if r_err == "agent_browser_spawn_failed" { "agent_browser_spawn_failed" }
+                        else if r_out.contains("frame") { "iframe_context_timeout" }
+                        else if r_out.contains("not found") { "locator_not_found" }
+                        else if act == "assert_visible" { "assert_visible_failed" }
+                        else { "assert_text_failed" }
+                    let detail = if r_err.trim() != "" { r_err } else { r_out }
+                    fail_msg = format_ui_failure(i, st, fail_code, detail)
+                } else {
+                    step_ok = true
+                }
             }
-            let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
-            if !r_ok {
-                let code = if r_to { "replay_timeout" } else if r_err == "agent_browser_spawn_failed" { "agent_browser_spawn_failed" } else if r_out.contains("frame") { "iframe_context_timeout" } else if r_out.contains("not found") { "locator_not_found" } else { "assert_visible_failed" }
-                let detail = if r_err.trim() != "" { r_err } else { r_out }
-                return format_ui_failure(i, st, code, detail)
-            }
-            ok = true
-        } else if act == "assert_text" {
-            let cmds = ab_step_to_commands(expanded_step, ctx.session, false, false)
-            if cmds.len() == 0 {
-                return format_ui_failure(i, st, "unstable_or_invalid_locator", step_target)
-            }
-            let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
-            if !r_ok {
-                let code = if r_to { "replay_timeout" } else if r_err == "agent_browser_spawn_failed" { "agent_browser_spawn_failed" } else if r_out.contains("frame") { "iframe_context_timeout" } else if r_out.contains("not found") { "locator_not_found" } else { "assert_text_failed" }
-                let detail = if r_err.trim() != "" { r_err } else { r_out }
-                return format_ui_failure(i, st, code, detail)
-            }
-            ok = true
         } else {
+            let timeout_ns: u64 = if act == "goto" || act == "reload" { 30_000_000_000 } else { 15_000_000_000 }
             let is_first_goto = act == "goto" && !saw_goto
             if act == "goto" { saw_goto = true }
             let cmds = ab_step_to_commands(expanded_step, ctx.session, is_first_goto, headed)
             if cmds.len() == 0 {
-                return format_ui_failure(i, st, "unstable_or_invalid_locator", step_target)
+                fail_code = "unstable_or_invalid_locator"
+                fail_msg = format_ui_failure(i, st, fail_code, step_target)
+            } else {
+                let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
+                if !r_ok {
+                    fail_code = if r_to { "agent_browser_timeout" }
+                        else if r_err == "agent_browser_spawn_failed" { r_err.clone() }
+                        else if r_out.contains("frame_not_ready") { "iframe_context_timeout" }
+                        else if r_out.contains("element_not_found") { "locator_not_found" }
+                        else { "step_${act}_failed" }
+                    let detail = if r_err.trim() != "" && r_err != "step_${act}_failed" { r_err } else { r_out }
+                    fail_msg = format_ui_failure(i, st, fail_code, detail)
+                } else {
+                    step_ok = true
+                }
             }
-            let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
-            ok = r_ok
-            timed_out = r_to
-            out_msg = r_out
-            err = r_err
         }
 
-        if !ok {
-            let code = if timed_out { "agent_browser_timeout" }
-                else if err == "agent_browser_spawn_failed" { err.clone() }
-                else if out_msg.contains("frame_not_ready") { "iframe_context_timeout" }
-                else if out_msg.contains("element_not_found") { "locator_not_found" }
-                else { "step_${act}_failed" }
-            let detail = if err.trim() != "" && err != "step_${act}_failed" { err } else { out_msg }
-            return format_ui_failure(i, st, code, detail)
+        // Persist step immediately after execution (NEVER hold a DB tx while browser runs).
+        // Never persist raw fill/select values or headers — only scrubbed action/role/error_code/evidence_path.
+        let (ws_ok, _, _) = store_upsert_run_step(data_dir, StoreRunStepRow {
+            run_id: run_id.clone(),
+            step_index: step_idx_i64,
+            parent_step_index: parent_for_step,
+            role: current_role.clone(),
+            action: act.clone(),
+            status: if step_ok { "passed" } else { "failed" },
+            evidence_path: ev_path,
+            error_code: if step_ok { "" } else { scrub_text(fail_code, 200) },
+            recorded_at: now_iso
+        }, "auto")
+        if !ws_ok {
+            return ("step_write_failed", emitted_steps)
+        }
+        emitted_steps += 1
+        if !step_ok {
+            return (fail_msg, emitted_steps)
         }
         i += 1
-        if i < steps.len() && !save_ui_progress(data_dir, run_id, i) { return "replay_progress_interrupted" }
+        if i < steps.len() && !save_ui_progress(data_dir, run_id, i) {
+            return ("replay_progress_interrupted", emitted_steps)
+        }
     }
-    ""
+    ("", emitted_steps)
 }
 
 priv fn resolve_api_url(project_base: str, spec: ApiSpec) -> str {
@@ -324,6 +366,10 @@ priv fn run_api_replay(project_base: str, spec: ApiSpec) -> str needs { std.sys.
     request_checked(project_base, expanded_spec(spec), 15_000)
 }
 
+priv fn run_api_replay_with_steps(project_base: str, spec: ApiSpec, run_id: str, recorded_at: str) -> (str, Vec<StoreRunStepRow>) needs { std.sys.Env, http.Client } {
+    request_checked_with_steps(project_base, expanded_spec(spec), 15_000, run_id, recorded_at)
+}
+
 priv fn expanded_spec(spec: ApiSpec) -> ApiSpec needs { std.sys.Env } {
     let result = spec.clone()
     result.headers = []
@@ -335,22 +381,41 @@ priv fn expanded_spec(spec: ApiSpec) -> ApiSpec needs { std.sys.Env } {
 }
 
 priv fn request_checked(project_base: str, spec: ApiSpec, timeout: u64) -> str needs { http.Client } {
+    let (err, _) = request_checked_with_steps(project_base, spec, timeout, "", "")
+    err
+}
+
+priv fn request_checked_with_steps(project_base: str, spec: ApiSpec, timeout: u64, run_id: str, recorded_at: str) -> (str, Vec<StoreRunStepRow>) needs { http.Client } {
+    let step_rows: Vec<StoreRunStepRow> = []
+    let emit_steps = run_id != ""
     let full_url = resolve_api_url(project_base, spec)
-    if !is_http_url(full_url) { return "invalid_api_url" }
+    if !is_http_url(full_url) {
+        if emit_steps {
+            step_rows.push(StoreRunStepRow { run_id: run_id.clone(), step_index: 0, parent_step_index: -1, role: "api", action: "http_request", status: "failed", evidence_path: "", error_code: "invalid_api_url", recorded_at: recorded_at.clone() })
+        }
+        return ("invalid_api_url", step_rows)
+    }
     let m = std.text.ascii_upper_str(spec.method.trim())
     let req = if m == "GET" { http.ClientRequest.get(full_url) }
         else if m == "POST" { http.ClientRequest.post(full_url) }
         else if m == "PUT" { http.ClientRequest.put(full_url) }
         else if m == "PATCH" { http.ClientRequest.patch(full_url) }
         else if m == "DELETE" { http.ClientRequest.delete(full_url) }
-        else { return "invalid_api_method" }
+        else {
+            if emit_steps {
+                step_rows.push(StoreRunStepRow { run_id: run_id.clone(), step_index: 0, parent_step_index: -1, role: "api", action: "http_request", status: "failed", evidence_path: "", error_code: "invalid_api_method", recorded_at: recorded_at.clone() })
+            }
+            return ("invalid_api_method", step_rows)
+        }
     for h in spec.headers {
         let hval = h.value.clone()
         req = req.with_header(h.name, hval) catch {
-            http.InvalidHeader.EmptyName => return "invalid_api_header"
-            http.InvalidHeader.BadNameByte { .. } => return "invalid_api_header"
-            http.InvalidHeader.BadValueByte { .. } => return "invalid_api_header"
-            http.InvalidHeader.EmptyBearerToken => return "invalid_api_header"
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => {
+                if emit_steps {
+                    step_rows.push(StoreRunStepRow { run_id: run_id.clone(), step_index: 0, parent_step_index: -1, role: "api", action: "http_request", status: "failed", evidence_path: "", error_code: "invalid_api_header", recorded_at: recorded_at.clone() })
+                }
+                return ("invalid_api_header", step_rows)
+            }
         }
     }
     if spec.body != "" {
@@ -364,23 +429,105 @@ priv fn request_checked(project_base: str, spec: ApiSpec, timeout: u64) -> str n
     }
     let bounded = req.with_timeout(http.ClientTimeout { total_ms: timeout }).with_max_response_bytes(4 * 1024 * 1024)
     let resp = http.Client.execute(bounded) catch {
-        http.ClientError.Request { .. } => return "api_request_failed"
-        http.ClientError.Response { status, .. } => return "api_response_error: status $status"
-    }
-    let actual_status = resp.status.to_u64()
-    if actual_status != spec.expect_status {
-        return "api_status_mismatch: expected ${spec.expect_status} got $actual_status"
-    }
-    let text = resp.text() ?? return "api_invalid_response_body"
-    for needle in spec.expect_contains {
-        if needle != "" && !text.contains(needle) { return "api_body_missing_expected" }
-    }
-    if spec.expect_json_key.trim() != "" {
-        if !check_api_json_assertion(text, spec.expect_json_key.trim(), spec.expect_json_value) {
-            return "api_json_assertion_failed"
+        http.ClientError.Request { .. } => {
+            if emit_steps {
+                step_rows.push(StoreRunStepRow { run_id: run_id.clone(), step_index: 0, parent_step_index: -1, role: "api", action: "http_request", status: "failed", evidence_path: "", error_code: "api_request_failed", recorded_at: recorded_at.clone() })
+            }
+            return ("api_request_failed", step_rows)
+        }
+        http.ClientError.Response { status, .. } => {
+            let err = "api_response_error: status $status"
+            if emit_steps {
+                step_rows.push(StoreRunStepRow { run_id: run_id.clone(), step_index: 0, parent_step_index: -1, role: "api", action: "http_request", status: "failed", evidence_path: "", error_code: err.clone(), recorded_at: recorded_at.clone() })
+            }
+            return (err, step_rows)
         }
     }
-    ""
+    let actual_status = resp.status.to_u64()
+    if emit_steps {
+        step_rows.push(StoreRunStepRow { run_id: run_id.clone(), step_index: 0, parent_step_index: -1, role: "api", action: "http_request", status: "passed", evidence_path: "", error_code: "", recorded_at: recorded_at.clone() })
+    }
+    let next_idx: i64 = 1
+    let status_ok = actual_status == spec.expect_status
+    if emit_steps {
+        step_rows.push(StoreRunStepRow {
+            run_id: run_id.clone(),
+            step_index: next_idx,
+            parent_step_index: 0,
+            role: "api",
+            action: "assert_status",
+            status: if status_ok { "passed" } else { "failed" },
+            evidence_path: "",
+            error_code: if status_ok { "" } else { "api_status_mismatch: expected ${spec.expect_status} got $actual_status" },
+            recorded_at: recorded_at.clone()
+        })
+        next_idx += 1
+    }
+    if !status_ok {
+        if emit_steps {
+            step_rows[0].status = "failed"
+            step_rows[0].error_code = "api_status_mismatch"
+        }
+        return ("api_status_mismatch: expected ${spec.expect_status} got $actual_status", step_rows)
+    }
+    let text = resp.text() ?? {
+        if emit_steps {
+            step_rows[0].status = "failed"
+            step_rows[0].error_code = "api_invalid_response_body"
+        }
+        return ("api_invalid_response_body", step_rows)
+    }
+    let ci: u64 = 0
+    for needle in spec.expect_contains {
+        if needle == "" { continue }
+        let matched = text.contains(needle)
+        if emit_steps {
+            step_rows.push(StoreRunStepRow {
+                run_id: run_id.clone(),
+                step_index: next_idx,
+                parent_step_index: 0,
+                role: "api",
+                action: "body_contains:$ci",
+                status: if matched { "passed" } else { "failed" },
+                evidence_path: "",
+                error_code: if matched { "" } else { "api_body_missing_expected" },
+                recorded_at: recorded_at.clone()
+            })
+            next_idx += 1
+        }
+        if !matched {
+            if emit_steps {
+                step_rows[0].status = "failed"
+                step_rows[0].error_code = "api_body_missing_expected"
+            }
+            return ("api_body_missing_expected", step_rows)
+        }
+        ci += 1
+    }
+    if spec.expect_json_key.trim() != "" {
+        let matched = check_api_json_assertion(text, spec.expect_json_key.trim(), spec.expect_json_value)
+        if emit_steps {
+            step_rows.push(StoreRunStepRow {
+                run_id: run_id.clone(),
+                step_index: next_idx,
+                parent_step_index: 0,
+                role: "api",
+                action: "json_eq",
+                status: if matched { "passed" } else { "failed" },
+                evidence_path: "",
+                error_code: if matched { "" } else { "api_json_assertion_failed" },
+                recorded_at: recorded_at.clone()
+            })
+        }
+        if !matched {
+            if emit_steps {
+                step_rows[0].status = "failed"
+                step_rows[0].error_code = "api_json_assertion_failed"
+            }
+            return ("api_json_assertion_failed", step_rows)
+        }
+    }
+    ("", step_rows)
 }
 
 priv struct ReplayTarget {
@@ -392,7 +539,7 @@ priv struct ReplayTarget {
     run_id: str
 }
 
-priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, http.Client } {
+priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, http.Client } {
     let project_id = target.project_id
     let case_id = target.case_id
     let run_id = target.run_id
@@ -472,19 +619,37 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
     })
     if !ok_start { return (2, "{\"error\":${std.json.encode(start_err)}}") }
     if !save_state(data_dir, mut state) { return (3, "{\"error\":\"db_write_failed\"}") }
-    let reason = if api_spec is .Some(spec) {
-        run_api_replay(project_base, spec)
+    let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+    let reason = ""
+    let actual_steps: u64 = 0
+    if api_spec is .Some(spec) {
+        let (api_err, api_step_rows) = run_api_replay_with_steps(project_base, spec, run_id, now_iso)
+        let (ws_ok, _, _) = store_upsert_run_steps_batch(data_dir, api_step_rows, "auto")
+        if !ws_ok {
+            reason = "step_write_failed"
+        } else {
+            reason = api_err
+        }
+        actual_steps = api_step_rows.len()
     } else {
-        run_ui_replay(data_dir, run_id, ui_steps, target.headed)
+        let (ui_err, ui_emitted) = run_ui_replay(data_dir, run_id, ui_steps, target.headed)
+        reason = ui_err
+        actual_steps = ui_emitted
     }
     let status = if reason == "" { "passed" } else { "failed" }
     let .Some(latest) = load_state(data_dir) else { return (3, "{\"error\":\"db_read_failed\"}") }
     let (finished, outcome) = finish_run_record(mut latest, run_id, status, reason)
     if !finished { return (1, "{\"error\":${std.json.encode(outcome)}}") }
     let screenshots: Vec<str> = []
-    if kind == "ui" {
-        if latest.runs.find_index({ r => r.id == run_id }) is .Some(idx) {
-            if status == "passed" { latest.runs[idx].completed_steps = ui_steps.len() }
+    if latest.runs.find_index({ r => r.id == run_id }) is .Some(idx) {
+        latest.runs[idx].completed_steps = if kind == "api" {
+            actual_steps
+        } else if status == "passed" {
+            ui_steps.len()
+        } else {
+            actual_steps
+        }
+        if kind == "ui" {
             let i: u64 = 0
             while i < latest.runs[idx].completed_steps && i < ui_steps.len() {
                 if ui_steps[i].action == "screenshot" { screenshots.push("screenshots/$run_id/step-${i + 1}.png") }
@@ -495,15 +660,16 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
     if status == "failed" {
         let _ = kb_upsert(mut latest, KnowledgeItem {
             id: "kb_fail_$case_id", project_id: project_id.clone(), category: "failure",
-            title: "回放失败：$case_id", content: reason.clone()
+            title: "回放失败：$case_id", content: scrub_text(reason, 400)
         })
     }
     if !save_state(data_dir, mut latest) { return (3, "{\"error\":\"db_write_failed\"}") }
-    let body = "{\"id\":${std.json.encode(run_id)},\"project_id\":${std.json.encode(project_id)},\"case_id\":${std.json.encode(case_id)},\"kind\":\"$kind\",\"status\":\"$status\",\"reason\":${std.json.encode(reason)},\"screenshots\":${std.json.encode(screenshots)}}"
+    let clean_reason = scrub_text(reason, 400)
+    let body = "{\"id\":${std.json.encode(run_id)},\"project_id\":${std.json.encode(project_id)},\"case_id\":${std.json.encode(case_id)},\"kind\":\"$kind\",\"status\":\"$status\",\"completed_steps\":$actual_steps,\"reason\":${std.json.encode(clean_reason)},\"screenshots\":${std.json.encode(screenshots)}}"
     (if status == "passed" { 0 } else { 1 }, body)
 }
 
-priv fn replay_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, http.Client, std.sys.Stdio } {
+priv fn replay_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, http.Client, std.sys.Stdio } {
     if args.len() != 4 {
         let _ = write_json_line("usage: autoskill-blood replay <project> <case> <run_id>")
         return 2
@@ -512,7 +678,7 @@ priv fn replay_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Env, std
         project_id: args[1].clone(), case_id: args[2].clone(), run_id: args[3].clone()
     })
     let out_body = if code <= 1 {
-        let exported = export_and_mark_report(data_dir, args[1])
+        let exported = export_and_mark_report_for_run(data_dir, args[1], args[3])
         let trimmed = body.trim()
         if trimmed.len() > 1 && trimmed.ends_with("}") {
             "${trimmed[0..trimmed.len() - 1]},\"report_exported\":$exported}"

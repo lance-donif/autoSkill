@@ -192,8 +192,34 @@ pub fn main() -> u8 {
                 let _ = write_json_line("{\"ok\":false,\"error\":\"usage: autoskill-blood report <project> [out_dir] [meta.json]\"}")
                 return 2
             }
-            let cmd = report_command(default_dir, args[1])
-            if args.len() >= 3 { cmd.args.push(args[2].clone()) }
+            let pid = args[1].clone()
+            let .Some(state) = load_state(default_dir) else {
+                let _ = write_json_line("{\"ok\":false,\"error\":\"db_read_failed\"}")
+                return 3
+            }
+            let .Some(pidx) = find_project_index(state.projects, pid) else {
+                let _ = write_json_line("{\"ok\":false,\"error\":\"project_not_found\",\"project_id\":${std.json.encode(pid)}}")
+                return 3
+            }
+            let vmode = normalize_version_mode(std.sys.Env.var("AUTOSKILL_VERSION_READ_MODE") ?? "")
+            let ev_mode = normalize_evidence_view_mode(std.sys.Env.var("AUTOSKILL_EVIDENCE_VIEW_MODE") ?? "")
+            let snap = build_evidence_snapshot(default_dir, state, pid, vmode, ev_mode)
+            let view_json = ev_report_view_json(state, snap, state.projects[pidx])
+            let tmp_view = std.path.join(default_dir, ".report-view-${pid}-${std.sys.Clock.wall().ns}.json")
+            defer { let _ = store_remove_if_exists(tmp_view) }
+            let wrote = try { std.sys.Fs.write_atomic(tmp_view, view_json)?; true } catch { std.sys.IoError { .. } => false }
+            if !wrote {
+                let _ = write_json_line("{\"ok\":false,\"error\":\"report_view_write_failed\"}")
+                return 3
+            }
+            let cmd = report_command_with_view(tmp_view, pid)
+            if args.len() >= 3 {
+                cmd.args.push("--out-dir")
+                cmd.args.push(args[2].clone())
+            } else {
+                cmd.args.push("--out-dir")
+                cmd.args.push(std.path.join(std.path.join(default_dir, "reports"), pid))
+            }
             if args.len() == 4 { cmd.args.push(args[3].clone()) }
             let out = std.sys.Process.run_status(cmd) catch {
                 std.sys.IoError { .. } => {
@@ -208,7 +234,7 @@ pub fn main() -> u8 {
                 .Signal { number } => 128 + number
                 .Unknown => 1
             }
-            if code == 0 && !out.timed_out { mark_reported_runs(default_dir, args[1], out.stdout.trim()) }
+            if code == 0 && !out.timed_out { let _ = mark_reported_runs(default_dir, pid, out.stdout.trim()) }
             return if out.timed_out { 124 } else { code }
         }
         if verb == "doctor" {
@@ -245,16 +271,26 @@ priv fn report_command(data_dir: str, pid: str) -> std.sys.Command needs { std.s
     cmd
 }
 
+priv fn report_command_with_view(view_path: str, pid: str) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command(node_bin())
+    cmd.args.push(bundle_path("skills/autoskill/scripts/export-report.mjs"))
+    cmd.args.push("--view-json")
+    cmd.args.push(view_path.clone())
+    cmd.args.push(pid.clone())
+    cmd.timeout_ns = 30_000_000_000
+    cmd
+}
+
 @derive(std.Json)
 priv struct ReportReceipt {
     reported_runs: Vec<str>
 }
 
 // Only tag runs actually included in a successful three-file CLI export.
-priv fn mark_reported_runs(data_dir: str, pid: str, receipt: str) needs { std.sys.Fs } {
-    let report = std.json.decode<ReportReceipt>(receipt) ?? return
-    if report.reported_runs.len() == 0 { return }
-    let .Some(state) = load_state(data_dir) else { return }
+priv fn mark_reported_runs(data_dir: str, pid: str, receipt: str) -> Vec<str> needs { std.sys.Fs } {
+    let report = std.json.decode<ReportReceipt>(receipt) ?? return []
+    if report.reported_runs.len() == 0 { return [] }
+    let .Some(state) = load_state(data_dir) else { return [] }
     let changed = false
     let i: u64 = 0
     while i < state.runs.len() {
@@ -266,12 +302,25 @@ priv fn mark_reported_runs(data_dir: str, pid: str, receipt: str) needs { std.sy
         i += 1
     }
     if changed { let _ = save_state(data_dir, mut state) }
+    report.reported_runs
 }
 
-priv fn export_and_mark_report(data_dir: str, pid: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let cmd = report_command(data_dir, pid)
+priv fn export_and_mark_report_ex(data_dir: str, pid: str) -> (bool, Vec<str>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(state) = load_state(data_dir) else { return (false, []) }
+    let .Some(pidx) = find_project_index(state.projects, pid) else { return (false, []) }
+    let vmode = normalize_version_mode(std.sys.Env.var("AUTOSKILL_VERSION_READ_MODE") ?? "")
+    let ev_mode = normalize_evidence_view_mode(std.sys.Env.var("AUTOSKILL_EVIDENCE_VIEW_MODE") ?? "")
+    let snap = build_evidence_snapshot(data_dir, state, pid, vmode, ev_mode)
+    let view_json = ev_report_view_json(state, snap, state.projects[pidx])
+    let tmp_view = std.path.join(data_dir, ".report-view-${pid}-${std.sys.Clock.wall().ns}.json")
+    defer { let _ = store_remove_if_exists(tmp_view) }
+    let wrote = try { std.sys.Fs.write_atomic(tmp_view, view_json)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { return (false, []) }
+    let cmd = report_command_with_view(tmp_view, pid)
+    cmd.args.push("--out-dir")
+    cmd.args.push(std.path.join(std.path.join(data_dir, "reports"), pid))
     let out = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { .. } => return false
+        std.sys.IoError { .. } => return (false, [])
     }
     let code: u8 = match out.status {
         .Code { code } => code
@@ -279,8 +328,18 @@ priv fn export_and_mark_report(data_dir: str, pid: str) -> bool needs { std.sys.
         .Unknown => 1
     }
     if !out.timed_out && code == 0 {
-        mark_reported_runs(data_dir, pid, out.stdout.trim())
-        return true
+        let marked = mark_reported_runs(data_dir, pid, out.stdout.trim())
+        return (true, marked)
     }
-    false
+    (false, [])
+}
+
+priv fn export_and_mark_report(data_dir: str, pid: str) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (ok, _) = export_and_mark_report_ex(data_dir, pid)
+    ok
+}
+
+priv fn export_and_mark_report_for_run(data_dir: str, pid: str, run_id: str) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (ok, reported) = export_and_mark_report_ex(data_dir, pid)
+    ok && reported.contains(run_id)
 }

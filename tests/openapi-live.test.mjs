@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const BIN = process.env.AUTOSKILL_BIN || '/tmp/autoskill-bin/autoskill-blood';
+const BIN = process.env.AUTOSKILL_BLOOD_BIN || process.env.AUTOSKILL_BIN || '/tmp/autoskill-bin/autoskill-blood';
 
 function startServer(dataDir) {
   return new Promise((resolve, reject) => {
@@ -197,7 +197,7 @@ test('live server enforces knowledge CRUD, 409 revision conflicts, Chinese searc
     });
     assert.equal(cAdd.status, 200, cAdd.text);
 
-    // Execution tree must NOT disguise flat matrix as a tree
+    // Execution tree must NOT disguise flat matrix as a tree when no step rows exist
     const tree = await reqJson(baseUrl, '/api/projects/proj_a/execution-tree');
     assert.equal(tree.status, 200, tree.text);
     assert.equal(tree.json.has_step_evidence, false);
@@ -205,6 +205,26 @@ test('live server enforces knowledge CRUD, 409 revision conflicts, Chinese searc
     assert.equal(tree.json.reason, 'no_parent_child_step_evidence');
     assert.equal(tree.json.summary.total_cases, 1);
     assert.equal(tree.json.summary.tree_nodes, 0);
+
+    // Positive check: once a run has real autoskill_run_steps rows, execution-tree MUST return a real tree
+    const { DatabaseSync } = await import('node:sqlite');
+    const sStart = await reqJson(baseUrl, '/api/runs/start', {
+      method: 'POST',
+      body: { id: 'run_tree_1', project_id: 'proj_a', case_id: 'c1', status: 'running', reason: '', kind: 'ui' },
+    });
+    assert.equal(sStart.status, 200, sStart.text);
+    const dbTree = new DatabaseSync(join(dataDir, 'autoskill.db'));
+    dbTree.prepare("INSERT INTO autoskill_run_steps (run_id, step_index, parent_step_index, role, action, status, evidence_path, error_code, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run('run_tree_1', 0, -1, 'default', 'goto', 'passed', '', '', '2026-12-29T00:00:00Z');
+    dbTree.prepare("INSERT INTO autoskill_run_steps (run_id, step_index, parent_step_index, role, action, status, evidence_path, error_code, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run('run_tree_1', 1, 0, 'admin', 'click', 'passed', '', '', '2026-12-29T00:00:01Z');
+    dbTree.close();
+    const treePos = await reqJson(baseUrl, '/api/projects/proj_a/execution-tree');
+    assert.equal(treePos.status, 200, treePos.text);
+    assert.equal(treePos.json.has_step_evidence, true);
+    assert.equal(treePos.json.summary.tree_nodes, 2);
+    assert.equal(treePos.json.tree.length, 1);
+    assert.equal(treePos.json.tree[0].node_id, 'run_tree_1:0');
+    assert.equal(treePos.json.tree[0].children.length, 1);
+    assert.equal(treePos.json.tree[0].children[0].node_id, 'run_tree_1:1');
 
     // Coverage matrix unified verdict fields
     const matrix = await reqJson(baseUrl, '/api/projects/proj_a/coverage/matrix');

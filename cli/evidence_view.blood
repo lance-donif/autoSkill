@@ -1,0 +1,1053 @@
+namespace autoskill_bin
+
+// ============================================================================
+// evidence_view.blood — Single authoritative read model & hardened iterative
+// step-tree reconstructor for T03 (执行证据).
+//
+// Feeds ALL 7 consumers identically:
+//   1. GET /api/projects/:id/coverage/matrix
+//   2. GET /api/projects/:id/report/view
+//   3. GET /api/projects/:id/report
+//   4. GET /api/projects/:id/execution-tree
+//   5. GET /api/runs/:id
+//   6. CLI `autoskill-blood report`
+//   7. HTTP `POST /api/projects/:id/report/xlsx`
+//
+// Zero recursion, HashDoS-safe integer binary search, 3-color cycle break at
+// min step_index, CSR child lists, bounded explicit-stack JSON serialization,
+// and strict secret redaction on every user/step string.
+// ============================================================================
+
+priv const EV_TREE_MAX_DEPTH: u64 = 64
+priv const EV_TREE_MAX_NODES: u64 = 1000
+
+priv fn normalize_evidence_view_mode(raw: str) -> str {
+    if raw.trim() == "legacy" { "legacy" } else { "canonical" }
+}
+
+priv fn ev_is_valid_step_status(raw: str) -> bool {
+    let s = std.text.ascii_lower_str(raw.trim())
+    s == "passed" || s == "failed" || s == "blocked" || s == "skipped"
+        || s == "running" || s == "queued" || s == "cancelled"
+}
+
+priv fn ev_scrub_step_row(row: StoreRunStepRow) -> StoreRunStepRow {
+    StoreRunStepRow {
+        run_id: scrub_text(row.run_id, 64),
+        step_index: row.step_index,
+        parent_step_index: row.parent_step_index,
+        role: scrub_text(row.role, 64),
+        action: scrub_text(row.action, 128),
+        status: scrub_text(row.status, 32),
+        evidence_path: scrub_text(row.evidence_path, 240),
+        error_code: scrub_text(row.error_code, 200),
+        recorded_at: scrub_text(row.recorded_at, 64)
+    }
+}
+
+priv struct EvStepGraph {
+    run_id: str
+    nodes: Vec<StoreRunStepRow>
+    eff_parent_pos: Vec<i64>
+    anomaly: Vec<str>
+    head: Vec<i64>
+    tail: Vec<i64>
+    next_sib: Vec<i64>
+    roots: Vec<u64>
+    total_raw_rows: u64
+    unique_nodes: u64
+    duplicate_rows_dropped: u64
+    invalid_status_count: u64
+    orphan_count: u64
+    cycle_break_count: u64
+    emitted_nodes: u64
+    omitted_nodes: u64
+    truncated: bool
+    max_depth: u64
+    max_nodes: u64
+}
+
+priv fn ev_find_sorted_step_pos(nodes: Vec<StoreRunStepRow>, target: i64) -> Option<u64> {
+    let n = nodes.len()
+    if n == 0 { return .None }
+    // O(1) fast-path for contiguous dense 0..n-1 step indices.
+    if target >= 0 && nodes[0].step_index == 0 {
+        let last = nodes[n - 1].step_index
+        if last >= 0 && last.to_u64() == n - 1 && target.to_u64() < n {
+            return .Some(target.to_u64())
+        }
+    }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let v = nodes[mid].step_index
+        if v == target {
+            return .Some(mid)
+        } else if v < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+// Single shared graph builder (zero duplication between stats & JSON serializer).
+// All inputs are scrubbed; parent/cycle anomalies are preserved and counted honestly.
+priv fn ev_build_step_graph(run_id: str, raw: Vec<StoreRunStepRow>, max_depth: u64, max_nodes: u64) -> EvStepGraph {
+    let eff_max_depth = if max_depth == 0 { 1u64 } else { max_depth }
+    let eff_max_nodes = if max_nodes == 0 { 1u64 } else { max_nodes }
+    let raw_len = raw.len()
+    if raw_len == 0 {
+        return EvStepGraph {
+            run_id: scrub_text(run_id, 64),
+            nodes: [],
+            eff_parent_pos: [],
+            anomaly: [],
+            head: [],
+            tail: [],
+            next_sib: [],
+            roots: [],
+            total_raw_rows: 0,
+            unique_nodes: 0,
+            duplicate_rows_dropped: 0,
+            invalid_status_count: 0,
+            orphan_count: 0,
+            cycle_break_count: 0,
+            emitted_nodes: 0,
+            omitted_nodes: 0,
+            truncated: false,
+            max_depth: eff_max_depth,
+            max_nodes: eff_max_nodes
+        }
+    }
+
+    // 1. Canonical sort by (step_index ASC, arrival_order ASC) — input order invariant.
+    let sorted_idx: Vec<(i64, u64)> = []
+    let ri: u64 = 0
+    while ri < raw_len {
+        sorted_idx.push((raw[ri].step_index, ri))
+        ri += 1
+    }
+    sorted_idx.sort_by { a, b =>
+        let c = a.0.cmp(b.0)
+        if c is .Equal { a.1.cmp(b.1) } else { c }
+    }
+
+    // 2. Deterministic dedup by step_index (last arrival wins; count dropped duplicates).
+    let nodes: Vec<StoreRunStepRow> = []
+    let dup_dropped: u64 = 0
+    let invalid_status_n: u64 = 0
+    let si: u64 = 0
+    while si < sorted_idx.len() {
+        let (_, orig_i) = sorted_idx[si]
+        if si + 1 < sorted_idx.len() && sorted_idx[si + 1].0 == sorted_idx[si].0 {
+            dup_dropped += 1
+        } else {
+            let clean = ev_scrub_step_row(raw[orig_i])
+            if !ev_is_valid_step_status(clean.status) {
+                invalid_status_n += 1
+            }
+            nodes.push(clean)
+        }
+        si += 1
+    }
+
+    let n = nodes.len()
+    let eff_parent_pos: Vec<i64> = []
+    let anomaly: Vec<str> = []
+    let orphan_n: u64 = 0
+
+    // 3. Safe parent index resolution (HashDoS-immune binary search + dense fast-path).
+    let i: u64 = 0
+    while i < n {
+        let p = nodes[i].parent_step_index
+        if p == -1 {
+            eff_parent_pos.push(-1)
+            anomaly.push("")
+        } else if p < -1 {
+            eff_parent_pos.push(-1)
+            anomaly.push("invalid_parent_index")
+            orphan_n += 1
+        } else if p == nodes[i].step_index {
+            eff_parent_pos.push(-1)
+            anomaly.push("self_cycle")
+            orphan_n += 1
+        } else if ev_find_sorted_step_pos(nodes, p) is .Some(ppos) {
+            if ppos <= 9223372036854775807u64 {
+                eff_parent_pos.push(ppos.to_i64())
+                anomaly.push("")
+            } else {
+                eff_parent_pos.push(-1)
+                anomaly.push("invalid_parent_index")
+                orphan_n += 1
+            }
+        } else {
+            eff_parent_pos.push(-1)
+            anomaly.push("missing_parent")
+            orphan_n += 1
+        }
+        i += 1
+    }
+
+    // 4. Iterative O(N) 3-color cycle detection (0=unvisited, 1=visiting, 2=acyclic).
+    // Functional graph (out-degree <= 1): breaking smallest step_index in each cycle yields a valid forest.
+    let color: Vec<u8> = []
+    let ci: u64 = 0
+    while ci < n { color.push(0u8); ci += 1 }
+    let cycle_breaks: u64 = 0
+    let start: u64 = 0
+    while start < n {
+        if color[start] != 0u8 {
+            start += 1
+            continue
+        }
+        let path: Vec<u64> = []
+        let cur: i64 = if start <= 9223372036854775807u64 { start.to_i64() } else { -1 }
+        while cur >= 0 {
+            let cu = cur.to_u64()
+            if cu >= n { break }
+            if color[cu] == 2u8 { break }
+            if color[cu] == 1u8 {
+                let min_pos = cu
+                let k = path.len()
+                while k > 0 {
+                    k -= 1
+                    let pk = path[k]
+                    if pk < min_pos { min_pos = pk }
+                    if pk == cu { break }
+                }
+                eff_parent_pos[min_pos] = -1
+                anomaly[min_pos] = "cycle_broken"
+                cycle_breaks += 1
+                break
+            }
+            color[cu] = 1u8
+            path.push(cu)
+            cur = eff_parent_pos[cu]
+        }
+        let pi: u64 = 0
+        while pi < path.len() {
+            color[path[pi]] = 2u8
+            pi += 1
+        }
+        start += 1
+    }
+
+    // 5. Build CSR child adjacency lists in O(N); siblings remain in canonical step_index ASC order.
+    let head: Vec<i64> = []
+    let tail: Vec<i64> = []
+    let next_sib: Vec<i64> = []
+    let roots: Vec<u64> = []
+    let bi: u64 = 0
+    while bi < n {
+        head.push(-1)
+        tail.push(-1)
+        next_sib.push(-1)
+        bi += 1
+    }
+    let li: u64 = 0
+    while li < n {
+        let ep = eff_parent_pos[li]
+        if ep < 0 {
+            roots.push(li)
+        } else {
+            let pu = ep.to_u64()
+            let li_i64 = if li <= 9223372036854775807u64 { li.to_i64() } else { -1 }
+            if li_i64 >= 0 && pu < n {
+                if head[pu] < 0 {
+                    head[pu] = li_i64
+                    tail[pu] = li_i64
+                } else {
+                    let prev_t = tail[pu].to_u64()
+                    next_sib[prev_t] = li_i64
+                    tail[pu] = li_i64
+                }
+            }
+        }
+        li += 1
+    }
+
+    // 6. Compute exact emitted/omitted counts using the same iterative traversal rules.
+    let emitted_n: u64 = 0
+    let truncated = false
+    let stack: Vec<(u64, u64)> = []
+    let rj = roots.len()
+    while rj > 0 {
+        rj -= 1
+        stack.push((roots[rj], 0))
+    }
+    while stack.len() > 0 {
+        let (pos, depth) = stack.pop() ?? break
+        if depth > eff_max_depth || emitted_n >= eff_max_nodes {
+            truncated = true
+            continue
+        }
+        emitted_n += 1
+        if depth == u64.MAX {
+            truncated = true
+            continue
+        }
+        let next_d = depth + 1
+        let ch_list: Vec<u64> = []
+        let ch = head[pos]
+        while ch >= 0 {
+            let chu = ch.to_u64()
+            if chu >= n { break }
+            ch_list.push(chu)
+            ch = next_sib[chu]
+        }
+        if ch_list.len() > 0 {
+            if next_d > eff_max_depth || emitted_n >= eff_max_nodes {
+                truncated = true
+            } else {
+                let rc = ch_list.len()
+                while rc > 0 {
+                    rc -= 1
+                    stack.push((ch_list[rc], next_d))
+                }
+            }
+        }
+    }
+    let omitted_n = if n >= emitted_n { n - emitted_n } else { 0 }
+    if omitted_n > 0 { truncated = true }
+
+    EvStepGraph {
+        run_id: scrub_text(run_id, 64),
+        nodes: nodes,
+        eff_parent_pos: eff_parent_pos,
+        anomaly: anomaly,
+        head: head,
+        tail: tail,
+        next_sib: next_sib,
+        roots: roots,
+        total_raw_rows: raw_len,
+        unique_nodes: n,
+        duplicate_rows_dropped: dup_dropped,
+        invalid_status_count: invalid_status_n,
+        orphan_count: orphan_n,
+        cycle_break_count: cycle_breaks,
+        emitted_nodes: emitted_n,
+        omitted_nodes: omitted_n,
+        truncated: truncated,
+        max_depth: eff_max_depth,
+        max_nodes: eff_max_nodes
+    }
+}
+
+priv fn ev_graph_is_corrupted(g: EvStepGraph) -> bool {
+    g.orphan_count > 0 || g.cycle_break_count > 0 || g.duplicate_rows_dropped > 0 || g.invalid_status_count > 0
+}
+
+// Single iterative explicit-stack canonical JSON serializer for one run's graph.
+// Returns (json_array_of_root_nodes, emitted_count, omitted_count, truncated).
+priv fn ev_serialize_graph_nodes_json(g: EvStepGraph, case_id: str) -> (str, u64, u64, bool) {
+    if g.nodes.len() == 0 {
+        return ("[]", 0, 0, false)
+    }
+    let safe_cid = scrub_text(case_id, 128)
+    let out = "["
+    // frame: (kind: 0=open, 1=close, pos, depth, is_first_sibling)
+    let frames: Vec<(u8, u64, u64, bool)> = []
+    let rj = g.roots.len()
+    while rj > 0 {
+        rj -= 1
+        frames.push((0u8, g.roots[rj], 0, rj == 0))
+    }
+    let emitted: u64 = 0
+    let truncated = false
+    let n = g.nodes.len()
+    while frames.len() > 0 {
+        let (kind, pos, depth, is_first) = frames.pop() ?? break
+        if kind == 1u8 {
+            out.push("]}")
+            continue
+        }
+        if depth > g.max_depth || emitted >= g.max_nodes {
+            truncated = true
+            continue
+        }
+        if !is_first { out.push(",") }
+        let st = g.nodes[pos]
+        let an = g.anomaly[pos]
+        let node_id = "${st.run_id}:${st.step_index}"
+        let node_kind = if st.role != "" { st.role.clone() } else { st.action.clone() }
+        let lbl = if st.role != "" { "${st.role}:${st.action}" } else { st.action.clone() }
+        out.push("{\"node_id\":${std.json.encode(node_id)},\"node_kind\":${std.json.encode(node_kind)},\"label\":${std.json.encode(lbl)},\"route_pattern\":\"\",\"reused_by_count\":0,\"cases\":[${std.json.encode(safe_cid)}],\"run_id\":${std.json.encode(st.run_id)},\"step_index\":${st.step_index},\"parent_step_index\":${st.parent_step_index},\"role\":${std.json.encode(st.role)},\"action\":${std.json.encode(st.action)},\"status\":${std.json.encode(st.status)},\"error_code\":${std.json.encode(st.error_code)},\"evidence_path\":${std.json.encode(st.evidence_path)},\"recorded_at\":${std.json.encode(st.recorded_at)},\"anomaly\":${std.json.encode(an)},\"children\":[")
+        emitted += 1
+        frames.push((1u8, pos, depth, is_first))
+        if depth == u64.MAX {
+            truncated = true
+            continue
+        }
+        let next_d = depth + 1
+        let ch_list: Vec<u64> = []
+        let ch = g.head[pos]
+        while ch >= 0 {
+            let chu = ch.to_u64()
+            if chu >= n { break }
+            ch_list.push(chu)
+            ch = g.next_sib[chu]
+        }
+        if ch_list.len() > 0 {
+            if next_d > g.max_depth || emitted >= g.max_nodes {
+                truncated = true
+            } else {
+                let rc = ch_list.len()
+                while rc > 0 {
+                    rc -= 1
+                    frames.push((0u8, ch_list[rc], next_d, rc == 0))
+                }
+            }
+        }
+    }
+    out.push("]")
+    let omitted = if n >= emitted { n - emitted } else { 0 }
+    if omitted > 0 { truncated = true }
+    (out, emitted, omitted, truncated)
+}
+
+// ============================================================================
+// Single Authoritative ProjectEvidenceSnapshot
+// ============================================================================
+
+priv struct EvCaseRow {
+    case_id: str
+    title: str
+    kind: str
+    latest_raw_status: str
+    status: str
+    verdict: str
+    evidence_status: str
+    step_evidence_status: str
+    evidence_complete: bool
+    case_version: str
+    recording_version: str
+    api_version: str
+    config_version: str
+    matched_run_id: str
+    matched_recording_id: str
+    reason: str
+    step_count: u64
+    assertion_count: u64
+    historical_passed_count: u64
+    historical_failed_count: u64
+    historical_blocked_count: u64
+    orphan_count: u64
+    cycle_break_count: u64
+    duplicate_rows_dropped: u64
+    invalid_status_count: u64
+}
+
+priv struct ProjectEvidenceSnapshot {
+    project_id: str
+    version_mode: str
+    evidence_view_mode: str
+    rows: Vec<EvCaseRow>
+    passed_count: u64
+    failed_count: u64
+    blocked_count: u64
+    unrun_count: u64
+    unverified_count: u64
+    evidence_complete_count: u64
+    stale_evidence_count: u64
+    missing_recording_count: u64
+    missing_step_evidence_count: u64
+    corrupted_evidence_count: u64
+    unattributed_count: u64
+    product_bugs: u64
+    locator_issues: u64
+    total_ui_steps: u64
+    total_step_rows: u64
+    total_assertion_rows: u64
+    run_graphs: Vec<EvStepGraph>
+    run_case_ids: Vec<(str, str)>
+    tree_nodes: u64
+    omitted_nodes: u64
+    orphan_count: u64
+    cycle_break_count: u64
+    duplicate_rows_dropped: u64
+    invalid_status_count: u64
+    truncated: bool
+    has_step_evidence: bool
+    tree_reason: str
+    cov_summary: cov_chain_Summary
+}
+
+priv fn ev_sort_str_list(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for it in items { out.push(it.clone()) }
+    out.sort_by { a, b =>
+        let c = canon_utf8_cmp(a, b)
+        if c < 0 { Ordering.Less } else if c > 0 { Ordering.Greater } else { Ordering.Equal }
+    }
+    out
+}
+
+priv fn ev_partition_steps_by_run(all_steps: Vec<StoreRunStepRow>) -> Vec<(str, Vec<StoreRunStepRow>)> {
+    let out: Vec<(str, Vec<StoreRunStepRow>)> = []
+    if all_steps.len() == 0 { return out }
+    let idx: Vec<(str, u64)> = []
+    let i: u64 = 0
+    while i < all_steps.len() {
+        idx.push((all_steps[i].run_id.clone(), i))
+        i += 1
+    }
+    idx.sort_by { a, b =>
+        let c = canon_utf8_cmp(a.0, b.0)
+        if c < 0 { Ordering.Less } else if c > 0 { Ordering.Greater } else { a.1.cmp(b.1) }
+    }
+    let pos: u64 = 0
+    while pos < idx.len() {
+        let cur_rid = idx[pos].0.clone()
+        let bucket: Vec<StoreRunStepRow> = []
+        while pos < idx.len() && idx[pos].0 == cur_rid {
+            bucket.push(all_steps[idx[pos].1].clone())
+            pos += 1
+        }
+        out.push((cur_rid, bucket))
+    }
+    out
+}
+
+priv fn ev_find_graph_index(graphs: Vec<EvStepGraph>, run_id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < graphs.len() {
+        if graphs[i].run_id == run_id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn ev_find_run_case_id(pairs: Vec<(str, str)>, run_id: str) -> str {
+    for (rid, cid) in pairs {
+        if rid == run_id { return cid.clone() }
+    }
+    ""
+}
+
+priv fn build_evidence_snapshot(
+    data_dir: str,
+    state: PersistedState,
+    pid: str,
+    version_mode: str,
+    evidence_view_mode: str
+) -> ProjectEvidenceSnapshot needs { std.sys.Fs } {
+    let vmode = normalize_version_mode(version_mode)
+    let ev_mode = normalize_evidence_view_mode(evidence_view_mode)
+    let raw_steps = if ev_mode == "legacy" { [] } else { store_read_run_steps_for_project(data_dir, pid) }
+    let raw_assertions = store_read_assertions_for_project(data_dir, pid)
+    build_evidence_snapshot_from_rows(state, pid, vmode, ev_mode, raw_steps, raw_assertions)
+}
+
+priv fn build_evidence_snapshot_from_rows(
+    state: PersistedState,
+    pid: str,
+    version_mode: str,
+    evidence_view_mode: str,
+    raw_steps: Vec<StoreRunStepRow>,
+    raw_assertions: Vec<StoreAssertionRow>
+) -> ProjectEvidenceSnapshot {
+    let vmode = normalize_version_mode(version_mode)
+    let ev_mode = normalize_evidence_view_mode(evidence_view_mode)
+    let vsum = compute_project_verdict_summary_mode(state, pid, vmode)
+
+    let run_case_ids: Vec<(str, str)> = []
+    for r in state.runs {
+        if r.project_id == pid {
+            run_case_ids.push((r.id.clone(), r.case_id.clone()))
+        }
+    }
+
+    // Build per-run step graphs in canonical run_id ASC order (partitioned by run_id first!).
+    let graphs: Vec<EvStepGraph> = []
+    let total_tree_nodes: u64 = 0
+    let total_omitted: u64 = 0
+    let total_orphans: u64 = 0
+    let total_cycles: u64 = 0
+    let total_dups: u64 = 0
+    let total_invalid_st: u64 = 0
+    let any_truncated = false
+    if ev_mode != "legacy" && raw_steps.len() > 0 {
+        let partitioned = ev_partition_steps_by_run(raw_steps)
+        let remaining_budget = EV_TREE_MAX_NODES
+        for (rid, r_rows) in partitioned {
+            let cap = if remaining_budget > 0 { remaining_budget } else { 1u64 }
+            let g = ev_build_step_graph(rid, r_rows, EV_TREE_MAX_DEPTH, cap)
+            if remaining_budget >= g.emitted_nodes {
+                remaining_budget -= g.emitted_nodes
+            } else {
+                remaining_budget = 0
+            }
+            total_tree_nodes += g.emitted_nodes
+            total_omitted += g.omitted_nodes
+            total_orphans += g.orphan_count
+            total_cycles += g.cycle_break_count
+            total_dups += g.duplicate_rows_dropped
+            total_invalid_st += g.invalid_status_count
+            if g.truncated { any_truncated = true }
+            graphs.push(g)
+        }
+    }
+
+    // Count assertions per (case_id, case_version) via pure sorted index pairs.
+    let asrt_case_pairs: Vec<(str, u64)> = []
+    let cov_assertions: Vec<cov_chain_Assertion> = []
+    let ai: u64 = 0
+    while ai < raw_assertions.len() {
+        let a = raw_assertions[ai]
+        if a.project_id == pid {
+            asrt_case_pairs.push((cov_chain_case_key(a.case_id, a.case_version), ai))
+            cov_assertions.push(cov_chain_Assertion {
+                assertion_id: "${a.case_id}:${a.case_version}:${a.assertion_index}",
+                project_id: pid.clone(),
+                case_id: a.case_id.clone(),
+                case_version: a.case_version.clone(),
+                step_id: "",
+                kind: a.kind.clone()
+            })
+        }
+        ai += 1
+    }
+    cov_chain_sort_pairs_u64(mut asrt_case_pairs)
+
+    // Build coverage_chain.blood inputs from real store records.
+    let cov_cases: Vec<cov_chain_CaseVersion> = []
+    let cov_recs: Vec<VerdictRecordingMeta> = []
+    let cov_runs: Vec<VerdictRunEvidence> = []
+    let cov_steps: Vec<cov_chain_Step> = []
+    let cov_evidences: Vec<cov_chain_Evidence> = []
+    let proj = ProjectItem { id: pid.clone(), name: "", base_url: "" }
+    if find_project_index(state.projects, pid) is .Some(pidx) {
+        proj = state.projects[pidx].clone()
+    }
+    let cfg_ver = if vmode == "legacy_v1" { "" } else { canon_config_version(state.settings, proj) }
+    for rec in state.recordings {
+        if rec.project_id != pid { continue }
+        cov_recs.push(VerdictRecordingMeta {
+            recording_id: rec.id.clone(),
+            project_id: rec.project_id.clone(),
+            case_id: rec.case_id.clone(),
+            recording_version: if vmode == "legacy_v1" { "" } else { canon_recording_version(rec) },
+            status: rec.status.clone()
+        })
+    }
+    for r in state.runs {
+        if r.project_id != pid { continue }
+        cov_runs.push(verdict_run_from_store_cfg(
+            r,
+            if vmode == "legacy_v1" { "" } else { r.case_version.clone() },
+            if vmode == "legacy_v1" { "" } else { r.recording_version.clone() },
+            if vmode == "legacy_v1" { "" } else { r.api_version.clone() },
+            if vmode == "legacy_v1" { "" } else { r.config_version.clone() }
+        ))
+    }
+    for g in graphs {
+        let g_cid = ev_find_run_case_id(run_case_ids, g.run_id)
+        let g_cver = ""
+        for r in state.runs {
+            if r.id == g.run_id {
+                g_cver = if vmode == "legacy_v1" { "" } else { r.case_version.clone() }
+                break
+            }
+        }
+        for st in g.nodes {
+            cov_steps.push(cov_chain_Step {
+                step_id: "${st.run_id}:${st.step_index}",
+                project_id: pid.clone(),
+                case_id: g_cid.clone(),
+                case_version: g_cver.clone(),
+                index: if st.step_index >= 0 { st.step_index.to_u64() } else { 0 },
+                action: st.action.clone()
+            })
+            if ev_is_valid_step_status(st.status) {
+                cov_evidences.push(cov_chain_Evidence {
+                    evidence_id: "${st.run_id}:${st.step_index}",
+                    project_id: pid.clone(),
+                    case_id: g_cid.clone(),
+                    case_version: g_cver.clone(),
+                    assertion_id: "",
+                    run_id: st.run_id.clone(),
+                    status: st.status.clone(),
+                    reason: st.error_code.clone()
+                })
+            }
+        }
+    }
+
+    let rows: Vec<EvCaseRow> = []
+    let passed_n: u64 = 0
+    let failed_n: u64 = 0
+    let blocked_n: u64 = 0
+    let unrun_n: u64 = 0
+    let unverified_n: u64 = 0
+    let ev_complete_n: u64 = 0
+    let stale_n: u64 = 0
+    let missing_rec_n: u64 = 0
+    let missing_step_n: u64 = 0
+    let corrupt_n: u64 = 0
+    let unattr_n: u64 = 0
+    let prod_bugs: u64 = 0
+    let loc_issues: u64 = 0
+    let total_ui_steps: u64 = 0
+
+    for c in state.cases {
+        if c.project_id != pid { continue }
+        let c_ver = if vmode == "legacy_v1" { "" } else { canon_case_version(c) }
+        let rec_ver = if vmode == "legacy_v1" { "" } else if canon_latest_finalized_recording(state.recordings, pid, c.id) is .Some(ri) {
+            canon_recording_version(state.recordings[ri])
+        } else { "" }
+        let api_ver = if vmode == "legacy_v1" || c.kind != "api" { "" } else { canon_api_version(c.api) }
+        cov_cases.push(cov_chain_CaseVersion {
+            case_id: c.id.clone(),
+            project_id: pid.clone(),
+            case_version: c_ver.clone(),
+            recording_version: rec_ver.clone(),
+            api_version: api_ver.clone(),
+            config_version: cfg_ver.clone(),
+            title: c.title.clone(),
+            test_type: "",
+            method: c.kind.clone(),
+            lifecycle: "finalized"
+        })
+
+        let latest_raw = "unrun"
+        let ri = state.runs.len()
+        while ri > 0 {
+            ri -= 1
+            if state.runs[ri].project_id == pid && state.runs[ri].case_id == c.id {
+                latest_raw = state.runs[ri].status.clone()
+                break
+            }
+        }
+
+        let v_verdict = "unrun"
+        let v_ev = "missing_recording"
+        let v_run_id = ""
+        let v_rec_id = ""
+        let v_reason = ""
+        let v_cv = c_ver.clone()
+        let v_rv = rec_ver.clone()
+        let v_av = api_ver.clone()
+        let v_cfg = cfg_ver.clone()
+        let v_hp: u64 = 0
+        let v_hf: u64 = 0
+        let v_hb: u64 = 0
+        for vr in vsum.results {
+            if vr.case_id == c.id {
+                v_verdict = vr.current_version_verdict.clone()
+                v_ev = vr.evidence_status.clone()
+                v_run_id = vr.matched_run_id.clone()
+                v_rec_id = vr.matched_recording_id.clone()
+                v_reason = scrub_text(vr.reason, 400)
+                v_cv = vr.case_version.clone()
+                v_rv = vr.recording_version.clone()
+                v_av = vr.api_version.clone()
+                v_cfg = vr.config_version.clone()
+                v_hp = vr.historical_passed_count
+                v_hf = vr.historical_failed_count
+                v_hb = vr.historical_blocked_count
+                break
+            }
+        }
+
+        let c_step_n: u64 = 0
+        let c_orphans: u64 = 0
+        let c_cycles: u64 = 0
+        let c_dups: u64 = 0
+        let c_inv_st: u64 = 0
+        let step_ev_status = "missing_evidence"
+        let ev_complete = false
+        let eff_verdict = v_verdict.clone()
+        let eff_ev = v_ev.clone()
+
+        if ev_mode == "legacy" {
+            step_ev_status = "legacy_skipped"
+            ev_complete = (v_verdict == "passed" || v_verdict == "failed") && v_ev == "verified"
+        } else if v_run_id != "" {
+            if ev_find_graph_index(graphs, v_run_id) is .Some(gi) {
+                let g = graphs[gi]
+                c_step_n = g.unique_nodes
+                c_orphans = g.orphan_count
+                c_cycles = g.cycle_break_count
+                c_dups = g.duplicate_rows_dropped
+                c_inv_st = g.invalid_status_count
+                if c.kind == "ui" { total_ui_steps += g.unique_nodes }
+                if ev_graph_is_corrupted(g) {
+                    step_ev_status = "corrupted_evidence"
+                    eff_ev = "corrupted_evidence"
+                    eff_verdict = "unverified"
+                    ev_complete = false
+                    if v_reason == "" { v_reason = "corrupted_step_evidence" }
+                } else {
+                    step_ev_status = "verified"
+                    ev_complete = (eff_verdict == "passed" || eff_verdict == "failed") && eff_ev == "verified"
+                }
+            } else {
+                // Matched run exists, but 0 step rows persisted in autoskill_run_steps.
+                step_ev_status = "missing_evidence"
+                ev_complete = false
+                if eff_verdict == "passed" {
+                    eff_verdict = "unverified"
+                    eff_ev = "missing_evidence"
+                    if v_reason == "" { v_reason = "missing_step_evidence" }
+                }
+            }
+        } else {
+            step_ev_status = if v_ev == "stale_evidence" { "stale_evidence" } else { "missing_evidence" }
+            ev_complete = false
+        }
+
+        if eff_verdict == "passed" { passed_n += 1 }
+        else if eff_verdict == "failed" {
+            failed_n += 1
+            if is_locator_or_timing_reason(v_reason) { loc_issues += 1 } else { prod_bugs += 1 }
+        }
+        else if eff_verdict == "blocked" { blocked_n += 1 }
+        else if eff_verdict == "unverified" { unverified_n += 1 }
+        else { unrun_n += 1 }
+
+        if ev_complete { ev_complete_n += 1 }
+        if eff_ev == "stale_evidence" { stale_n += 1 }
+        else if eff_ev == "missing_recording" { missing_rec_n += 1 }
+        else if eff_ev == "missing_evidence" { missing_step_n += 1 }
+        else if eff_ev == "corrupted_evidence" { corrupt_n += 1 }
+        else if eff_ev == "unattributed" { unattr_n += 1 }
+
+        if step_ev_status == "missing_evidence" && eff_ev != "missing_evidence" && v_run_id != "" {
+            missing_step_n += 1
+        }
+
+        let ck = cov_chain_case_key(c.id, v_cv)
+        let c_asrt_n = cov_chain_bsearch_pair_count(asrt_case_pairs, ck)
+
+        rows.push(EvCaseRow {
+            case_id: c.id.clone(),
+            title: scrub_text(c.title, 200),
+            kind: c.kind.clone(),
+            latest_raw_status: latest_raw,
+            status: eff_verdict.clone(),
+            verdict: eff_verdict,
+            evidence_status: eff_ev,
+            step_evidence_status: step_ev_status,
+            evidence_complete: ev_complete,
+            case_version: v_cv,
+            recording_version: v_rv,
+            api_version: v_av,
+            config_version: v_cfg,
+            matched_run_id: v_run_id,
+            matched_recording_id: v_rec_id,
+            reason: v_reason,
+            step_count: c_step_n,
+            assertion_count: c_asrt_n,
+            historical_passed_count: v_hp,
+            historical_failed_count: v_hf,
+            historical_blocked_count: v_hb,
+            orphan_count: c_orphans,
+            cycle_break_count: c_cycles,
+            duplicate_rows_dropped: c_dups,
+            invalid_status_count: c_inv_st
+        })
+    }
+
+    let empty_reqs: Vec<cov_chain_Requirement> = []
+    let empty_obs: Vec<cov_chain_TestObligation> = []
+    let cov_sum = cov_chain_summarize(
+        pid, empty_reqs, empty_obs, cov_cases, cov_steps, cov_assertions, cov_evidences, cov_runs, cov_recs
+    )
+
+    let has_tree = ev_mode != "legacy" && total_tree_nodes > 0
+    let t_reason = if ev_mode == "legacy" {
+        "legacy_evidence_view_mode"
+    } else if !has_tree {
+        "no_parent_child_step_evidence"
+    } else if total_orphans > 0 || total_cycles > 0 || total_dups > 0 || total_invalid_st > 0 {
+        "reconstructed_with_anomalies"
+    } else if any_truncated {
+        "truncated_to_budget"
+    } else {
+        "ok"
+    }
+
+    ProjectEvidenceSnapshot {
+        project_id: pid.clone(),
+        version_mode: vmode,
+        evidence_view_mode: ev_mode,
+        rows: rows,
+        passed_count: passed_n,
+        failed_count: failed_n,
+        blocked_count: blocked_n,
+        unrun_count: unrun_n,
+        unverified_count: unverified_n,
+        evidence_complete_count: ev_complete_n,
+        stale_evidence_count: stale_n,
+        missing_recording_count: missing_rec_n,
+        missing_step_evidence_count: missing_step_n,
+        corrupted_evidence_count: corrupt_n,
+        unattributed_count: unattr_n,
+        product_bugs: prod_bugs,
+        locator_issues: loc_issues,
+        total_ui_steps: total_ui_steps,
+        total_step_rows: raw_steps.len(),
+        total_assertion_rows: raw_assertions.len(),
+        run_graphs: graphs,
+        run_case_ids: run_case_ids,
+        tree_nodes: total_tree_nodes,
+        omitted_nodes: total_omitted,
+        orphan_count: total_orphans,
+        cycle_break_count: total_cycles,
+        duplicate_rows_dropped: total_dups,
+        invalid_status_count: total_invalid_st,
+        truncated: any_truncated,
+        has_step_evidence: has_tree,
+        tree_reason: t_reason,
+        cov_summary: cov_sum
+    }
+}
+
+priv fn ev_row_json(r: EvCaseRow) -> str {
+    "{\"case_id\":${std.json.encode(r.case_id)},\"title\":${std.json.encode(r.title)},\"kind\":${std.json.encode(r.kind)},\"status\":${std.json.encode(r.status)},\"latest_raw_status\":${std.json.encode(r.latest_raw_status)},\"verdict\":${std.json.encode(r.verdict)},\"evidence_status\":${std.json.encode(r.evidence_status)},\"step_evidence_status\":${std.json.encode(r.step_evidence_status)},\"evidence_complete\":${r.evidence_complete},\"case_version\":${std.json.encode(r.case_version)},\"recording_version\":${std.json.encode(r.recording_version)},\"api_version\":${std.json.encode(r.api_version)},\"config_version\":${std.json.encode(r.config_version)},\"matched_run_id\":${std.json.encode(r.matched_run_id)},\"matched_recording_id\":${std.json.encode(r.matched_recording_id)},\"reason\":${std.json.encode(r.reason)},\"step_count\":${r.step_count},\"assertion_count\":${r.assertion_count},\"historical_passed_count\":${r.historical_passed_count},\"historical_failed_count\":${r.historical_failed_count},\"historical_blocked_count\":${r.historical_blocked_count},\"orphan_count\":${r.orphan_count},\"cycle_break_count\":${r.cycle_break_count},\"duplicate_rows_dropped\":${r.duplicate_rows_dropped},\"invalid_status_count\":${r.invalid_status_count}}"
+}
+
+priv fn ev_top_verdict(snap: ProjectEvidenceSnapshot) -> str {
+    if snap.failed_count > 0 { "failed" }
+    else if snap.blocked_count > 0 { "blocked" }
+    else if snap.unverified_count > 0 { "unverified" }
+    else if snap.passed_count > 0 && snap.unrun_count == 0 { "passed" }
+    else { "unrun" }
+}
+
+priv fn ev_top_evidence_status(snap: ProjectEvidenceSnapshot) -> str {
+    if snap.corrupted_evidence_count > 0 { "corrupted_evidence" }
+    else if snap.stale_evidence_count > 0 { "stale_evidence" }
+    else if snap.missing_step_evidence_count > 0 { "missing_evidence" }
+    else if snap.unattributed_count > 0 { "unattributed" }
+    else if snap.missing_recording_count > 0 { "missing_recording" }
+    else { "verified" }
+}
+
+priv fn ev_coverage_matrix_json(snap: ProjectEvidenceSnapshot) -> str {
+    let rows_json = ""
+    let i: u64 = 0
+    while i < snap.rows.len() {
+        if i > 0 { rows_json.push(",") }
+        rows_json.push(ev_row_json(snap.rows[i]))
+        i += 1
+    }
+    let count = snap.rows.len()
+    let summary_obj = "{\"cases_total\":$count,\"cases\":$count,\"passed_count\":${snap.passed_count},\"failed_count\":${snap.failed_count},\"blocked_count\":${snap.blocked_count},\"unrun_count\":${snap.unrun_count},\"unverified_count\":${snap.unverified_count},\"evidence_complete_count\":${snap.evidence_complete_count},\"stale_evidence_count\":${snap.stale_evidence_count},\"missing_recording_count\":${snap.missing_recording_count},\"missing_step_evidence_count\":${snap.missing_step_evidence_count},\"corrupted_evidence_count\":${snap.corrupted_evidence_count},\"unattributed_count\":${snap.unattributed_count},\"total_step_rows\":${snap.total_step_rows},\"total_assertion_rows\":${snap.total_assertion_rows},\"orphan_count\":${snap.orphan_count},\"cycle_break_count\":${snap.cycle_break_count},\"duplicate_rows_dropped\":${snap.duplicate_rows_dropped},\"invalid_status_count\":${snap.invalid_status_count}}"
+    "{\"ok\":true,\"project_id\":${std.json.encode(snap.project_id)},\"version_mode\":${std.json.encode(snap.version_mode)},\"evidence_view_mode\":${std.json.encode(snap.evidence_view_mode)},\"verdict\":${std.json.encode(ev_top_verdict(snap))},\"evidence_status\":${std.json.encode(ev_top_evidence_status(snap))},\"blocked_count\":${snap.blocked_count},\"unverified_count\":${snap.unverified_count},\"passed_count\":${snap.passed_count},\"failed_count\":${snap.failed_count},\"unrun_count\":${snap.unrun_count},\"missing_step_evidence_count\":${snap.missing_step_evidence_count},\"corrupted_evidence_count\":${snap.corrupted_evidence_count},\"summary\":$summary_obj,\"blocked\":{\"count\":${snap.blocked_count}},\"unverified\":{\"count\":${snap.unverified_count}},\"coverage_chain\":${cov_chain_to_json(snap.cov_summary)},\"items\":[$rows_json],\"total\":$count}"
+}
+
+priv fn ev_execution_tree_json(snap: ProjectEvidenceSnapshot) -> str {
+    let rows_json = ""
+    let i: u64 = 0
+    while i < snap.rows.len() {
+        if i > 0 { rows_json.push(",") }
+        rows_json.push(ev_row_json(snap.rows[i]))
+        i += 1
+    }
+    let tree_json = "["
+    let ti: u64 = 0
+    let emitted_total: u64 = 0
+    let omitted_total: u64 = 0
+    let any_trunc = snap.truncated
+    if snap.has_step_evidence {
+        for g in snap.run_graphs {
+            let cid = ev_find_run_case_id(snap.run_case_ids, g.run_id)
+            let (g_json, g_emit, g_omit, g_trunc) = ev_serialize_graph_nodes_json(g, cid)
+            emitted_total += g_emit
+            omitted_total += g_omit
+            if g_trunc { any_trunc = true }
+            if g_emit == 0 { continue }
+            // Strip outer '[' and ']' to concatenate root nodes cleanly into forest array.
+            if g_json.len() > 2 {
+                let inner = g_json[1..g_json.len() - 1]
+                if ti > 0 { tree_json.push(",") }
+                tree_json.push(inner)
+                ti += 1
+            }
+        }
+    }
+    tree_json.push("]")
+    let count = snap.rows.len()
+    "{\"ok\":true,\"project_id\":${std.json.encode(snap.project_id)},\"version_mode\":${std.json.encode(snap.version_mode)},\"evidence_view_mode\":${std.json.encode(snap.evidence_view_mode)},\"tree\":$tree_json,\"has_step_evidence\":${snap.has_step_evidence},\"reason\":${std.json.encode(snap.tree_reason)},\"summary\":{\"total_cases\":$count,\"tree_nodes\":$emitted_total,\"omitted_nodes\":$omitted_total,\"orphan_count\":${snap.orphan_count},\"cycle_break_count\":${snap.cycle_break_count},\"duplicate_rows_dropped\":${snap.duplicate_rows_dropped},\"invalid_status_count\":${snap.invalid_status_count},\"truncated\":$any_trunc},\"items\":[$rows_json],\"total\":$count}"
+}
+
+priv fn ev_report_view_json(state: PersistedState, snap: ProjectEvidenceSnapshot, proj: ProjectItem) -> str {
+    let pid = snap.project_id
+    let p_recs: Vec<RecordingSession> = []
+    let p_runs: Vec<RunItem> = []
+    let p_inv: Vec<InventoryEntry> = []
+    let p_kb = kb_list(state, pid)
+    for rec in state.recordings { if rec.project_id == pid { p_recs.push(rec.clone()) } }
+    for r in state.runs { if r.project_id == pid { p_runs.push(r.clone()) } }
+    for inv in state.inventory { if inv.project_id == pid { p_inv.push(inv.clone()) } }
+
+    let items_json = ""
+    let cases_json = ""
+    let reported_runs_json = ""
+    let rr_cnt: u64 = 0
+    let i: u64 = 0
+    while i < snap.rows.len() {
+        let row = snap.rows[i]
+        if i > 0 {
+            items_json.push(",")
+            cases_json.push(",")
+        }
+        items_json.push(ev_row_json(row))
+        let api_json = "null"
+        if find_case_index(state.cases, pid, row.case_id) is .Some(ci) {
+            api_json = std.json.encode(state.cases[ci].api)
+        }
+        // Mirror canonical verdict/evidence_status/step_evidence_status/reason onto cases[] for tolerant readers.
+        cases_json.push("{\"id\":${std.json.encode(row.case_id)},\"project_id\":${std.json.encode(pid)},\"title\":${std.json.encode(row.title)},\"kind\":${std.json.encode(row.kind)},\"verdict\":${std.json.encode(row.verdict)},\"evidence_status\":${std.json.encode(row.evidence_status)},\"step_evidence_status\":${std.json.encode(row.step_evidence_status)},\"evidence_complete\":${row.evidence_complete},\"reason\":${std.json.encode(row.reason)},\"matched_run_id\":${std.json.encode(row.matched_run_id)},\"api\":$api_json}")
+        if (row.verdict == "passed" || row.verdict == "failed") && row.matched_run_id != "" {
+            if rr_cnt > 0 { reported_runs_json.push(",") }
+            reported_runs_json.push(std.json.encode(row.matched_run_id))
+            rr_cnt += 1
+        }
+        i += 1
+    }
+    let count = snap.rows.len()
+    let verdict_obj = "{\"passed\":${snap.passed_count},\"failed\":${snap.failed_count},\"blocked\":${snap.blocked_count},\"unrun\":${snap.unrun_count},\"unverified\":${snap.unverified_count},\"total_cases\":$count}"
+    let evidence_obj = "{\"verified\":${snap.evidence_complete_count},\"stale_evidence\":${snap.stale_evidence_count},\"missing_recording\":${snap.missing_recording_count},\"missing_evidence\":${snap.missing_step_evidence_count},\"corrupted_evidence\":${snap.corrupted_evidence_count},\"unattributed\":${snap.unattributed_count}}"
+    let summary_obj = "{\"project_id\":${std.json.encode(pid)},\"total_cases\":$count,\"cases\":$count,\"passed\":${snap.passed_count},\"failed\":${snap.failed_count},\"blocked\":${snap.blocked_count},\"unrun\":${snap.unrun_count},\"unverified\":${snap.unverified_count},\"verified_evidence\":${snap.evidence_complete_count},\"stale_evidence\":${snap.stale_evidence_count},\"missing_recording\":${snap.missing_recording_count},\"missing_step_evidence_count\":${snap.missing_step_evidence_count},\"corrupted_evidence_count\":${snap.corrupted_evidence_count},\"unattributed\":${snap.unattributed_count},\"bugs\":${snap.product_bugs},\"locator_issues\":${snap.locator_issues},\"total_ui_steps\":${snap.total_ui_steps},\"reported_runs\":[$reported_runs_json]}"
+    "{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"version_mode\":${std.json.encode(snap.version_mode)},\"evidence_view_mode\":${std.json.encode(snap.evidence_view_mode)},\"project\":${std.json.encode(proj)},\"cases\":[$cases_json],\"recordings\":${std.json.encode(p_recs)},\"runs\":${std.json.encode(p_runs)},\"inventory\":${std.json.encode(p_inv)},\"knowledge\":${std.json.encode(p_kb)},\"verdict\":$verdict_obj,\"evidence_status\":$evidence_obj,\"blocked\":{\"count\":${snap.blocked_count}},\"blocked_count\":${snap.blocked_count},\"unverified_count\":${snap.unverified_count},\"missing_step_evidence_count\":${snap.missing_step_evidence_count},\"corrupted_evidence_count\":${snap.corrupted_evidence_count},\"summary\":$summary_obj,\"coverage_chain\":${cov_chain_to_json(snap.cov_summary)},\"items\":[$items_json],\"total\":$count}"
+}
+
+priv fn ev_build_report_response(snap: ProjectEvidenceSnapshot, part: str) -> (str, str) {
+    let bugs = ""
+    let locator_issues = ""
+    for r in snap.rows {
+        if r.verdict == "failed" {
+            let clean_reason = scrub_text(r.reason, 400)
+            if is_locator_or_timing_reason(clean_reason) {
+                locator_issues.push("- `${r.case_id}` (${r.matched_run_id}): $clean_reason\n")
+            } else {
+                bugs.push("- `${r.case_id}` (${r.matched_run_id}): $clean_reason\n")
+            }
+        }
+    }
+    if part == "markdown" {
+        return ("text/markdown; charset=utf-8", "# Test Report: ${snap.project_id}\n\n- Version Mode: ${snap.version_mode}\n- Evidence View Mode: ${snap.evidence_view_mode}\n- Passed: ${snap.passed_count}\n- Failed: ${snap.failed_count}\n- Blocked: ${snap.blocked_count}\n- Unverified: ${snap.unverified_count}\n- Unrun: ${snap.unrun_count}\n- Missing Step Evidence: ${snap.missing_step_evidence_count}\n- Corrupted Evidence: ${snap.corrupted_evidence_count}\n- Product Bug Candidates: ${snap.product_bugs}\n- Script / Locator Issues (Non-Product): ${snap.locator_issues}\n\n## Product Bug Candidates\n$bugs\n## Script / Locator Issues (Non-Product)\n$locator_issues")
+    }
+    if part == "bugs" {
+        return ("text/markdown; charset=utf-8", "# Bugs: ${snap.project_id}\n\n## Product Bug Candidates (${snap.product_bugs})\n$bugs\n## Script / Locator Issues — Non-Product (${snap.locator_issues})\n$locator_issues")
+    }
+    ("application/json; charset=utf-8", "{\"ok\":true,\"project_id\":${std.json.encode(snap.project_id)},\"version_mode\":${std.json.encode(snap.version_mode)},\"evidence_view_mode\":${std.json.encode(snap.evidence_view_mode)},\"passed\":${snap.passed_count},\"failed\":${snap.failed_count},\"blocked\":${snap.blocked_count},\"unverified\":${snap.unverified_count},\"unrun\":${snap.unrun_count},\"missing_step_evidence_count\":${snap.missing_step_evidence_count},\"corrupted_evidence_count\":${snap.corrupted_evidence_count},\"product_bugs\":${snap.product_bugs},\"locator_issues\":${snap.locator_issues}}")
+}
+
+priv fn ev_run_steps_json(steps: Vec<StoreRunStepRow>) -> str {
+    let out = "["
+    let i: u64 = 0
+    while i < steps.len() {
+        let s = ev_scrub_step_row(steps[i])
+        if i > 0 { out.push(",") }
+        out.push("{\"run_id\":${std.json.encode(s.run_id)},\"step_index\":${s.step_index},\"parent_step_index\":${s.parent_step_index},\"role\":${std.json.encode(s.role)},\"action\":${std.json.encode(s.action)},\"status\":${std.json.encode(s.status)},\"evidence_path\":${std.json.encode(s.evidence_path)},\"error_code\":${std.json.encode(s.error_code)},\"recorded_at\":${std.json.encode(s.recorded_at)},\"text\":${std.json.encode(if s.role != "" { "${s.role}:${s.action}" } else { s.action })},\"error\":${std.json.encode(s.error_code)}}")
+        i += 1
+    }
+    out.push("]")
+    out
+}

@@ -223,3 +223,207 @@ test "cov_chain: classification never guesses from title keywords" {
     assert sum.links[0].test_type == "unspecified"
     assert sum.links[0].method == "unspecified"
 }
+
+test "cov_chain: config_version mismatch marks run stale instead of passed" {
+    let reqs: Vec<cov_chain_Requirement> = []
+    let obs: Vec<cov_chain_TestObligation> = []
+    let cases: Vec<cov_chain_CaseVersion> = [
+        cov_chain_CaseVersion {
+            case_id: "c_cfg",
+            project_id: "p_cfg",
+            case_version: "cs1:aaa",
+            recording_version: "rc1:bbb",
+            config_version: "cfg1:new",
+            test_type: "functional",
+            method: "ui",
+            lifecycle: "finalized"
+        }
+    ]
+    let recs: Vec<VerdictRecordingMeta> = [
+        VerdictRecordingMeta { recording_id: "rec_1", project_id: "p_cfg", case_id: "c_cfg", recording_version: "rc1:bbb" }
+    ]
+    let runs: Vec<VerdictRunEvidence> = [
+        VerdictRunEvidence {
+            run_id: "r_old_cfg", project_id: "p_cfg", case_id: "c_cfg", status: "passed",
+            kind: "ui", recording_id: "rec_1", case_version: "cs1:aaa", recording_version: "rc1:bbb", config_version: "cfg1:old"
+        }
+    ]
+    let sum = cov_chain_summarize("p_cfg", reqs, obs, cases, [], [], [], runs, recs)
+    assert sum.executed_count == 0 && sum.assertion_passed_count == 0
+    assert sum.unrun_count == 1
+    assert sum.links[0].evidence_status == "stale_evidence"
+}
+
+test "cov_chain: FK link validation ignores orphan assertions and unlinked/empty-status evidence" {
+    let cases: Vec<cov_chain_CaseVersion> = [
+        cov_chain_CaseVersion { case_id: "c_fk", project_id: "p_fk", case_version: "cs1:1", recording_version: "rc1:1", test_type: "functional", method: "ui", lifecycle: "finalized" }
+    ]
+    let steps: Vec<cov_chain_Step> = [
+        cov_chain_Step { step_id: "s_real", project_id: "p_fk", case_id: "c_fk", case_version: "cs1:1", index: 0, action: "click" }
+    ]
+    let assertions: Vec<cov_chain_Assertion> = [
+        cov_chain_Assertion { assertion_id: "a_real", project_id: "p_fk", case_id: "c_fk", case_version: "cs1:1", step_id: "s_real", kind: "ui_text" },
+        cov_chain_Assertion { assertion_id: "a_orphan", project_id: "p_fk", case_id: "c_fk", case_version: "cs1:1", step_id: "s_missing", kind: "ui_text" }
+    ]
+    let evidences: Vec<cov_chain_Evidence> = [
+        cov_chain_Evidence { evidence_id: "e_ok", project_id: "p_fk", case_id: "c_fk", case_version: "cs1:1", assertion_id: "a_real", run_id: "r_match", status: "passed" },
+        cov_chain_Evidence { evidence_id: "e_orphan_asrt", project_id: "p_fk", case_id: "c_fk", case_version: "cs1:1", assertion_id: "a_orphan", run_id: "r_match", status: "passed" },
+        cov_chain_Evidence { evidence_id: "e_wrong_run", project_id: "p_fk", case_id: "c_fk", case_version: "cs1:1", assertion_id: "a_real", run_id: "r_other", status: "passed" },
+        cov_chain_Evidence { evidence_id: "e_empty_st", project_id: "p_fk", case_id: "c_fk", case_version: "cs1:1", assertion_id: "a_real", run_id: "r_match", status: "" }
+    ]
+    let recs: Vec<VerdictRecordingMeta> = [
+        VerdictRecordingMeta { recording_id: "rec_1", project_id: "p_fk", case_id: "c_fk", recording_version: "rc1:1" }
+    ]
+    let runs: Vec<VerdictRunEvidence> = [
+        VerdictRunEvidence { run_id: "r_match", project_id: "p_fk", case_id: "c_fk", status: "passed", kind: "ui", recording_id: "rec_1", case_version: "cs1:1", recording_version: "rc1:1" }
+    ]
+    let sum = cov_chain_summarize("p_fk", [], [], cases, steps, assertions, evidences, runs, recs)
+    assert sum.assertion_count == 1
+    assert sum.links[0].assertion_count == 1
+    assert sum.links[0].evidence_count == 1
+}
+
+test "cov_chain: rate_bps handles extreme u64 values without overflow" {
+    assert cov_chain_rate_bps(0, 0) is .None
+    let huge = u64.MAX - 10
+    if cov_chain_rate_bps(huge / 2, huge) is .Some(v) {
+        assert v >= 4999 && v <= 5001
+    } else {
+        assert false
+    }
+    assert cov_chain_rate_bps(huge, huge) is .Some(10000)
+}
+
+test "pbt: exec_tree_acyclic" (seed: u64, mut t: std.Tape) {
+    let n = 1u64 + t.pick(12)
+    let rows: Vec<StoreRunStepRow> = []
+    let i: u64 = 0
+    while i < n {
+        let pick_p = t.pick(n + 2)
+        let parent: i64 = if pick_p == 0 { -1 } else if pick_p == n + 1 { i.to_i64() } else { (pick_p - 1).to_i64() }
+        rows.push(StoreRunStepRow {
+            run_id: "r_pbt", step_index: i.to_i64(), parent_step_index: parent,
+            role: "u", action: "op", status: "passed", evidence_path: "", error_code: "", recorded_at: ""
+        })
+        i += 1
+    }
+    let g = ev_build_step_graph("r_pbt", rows, 64, 1000)
+    // After cycle breaking, following eff_parent_pos from every node MUST reach -1 in <= n steps.
+    let u: u64 = 0
+    while u < g.nodes.len() {
+        let cur = u.to_i64()
+        let hops: u64 = 0
+        while cur >= 0 {
+            assert hops <= g.nodes.len()
+            cur = g.eff_parent_pos[cur.to_u64()]
+            hops += 1
+        }
+        u += 1
+    }
+    assert g.emitted_nodes == g.unique_nodes
+}
+
+test "pbt: exec_tree_permutation_invariant" (seed: u64, mut t: std.Tape) {
+    let n = 2u64 + t.pick(10)
+    let base: Vec<StoreRunStepRow> = []
+    let i: u64 = 0
+    while i < n {
+        let p: i64 = if i == 0 { -1 } else { t.pick(i).to_i64() }
+        base.push(StoreRunStepRow {
+            run_id: "r_perm", step_index: i.to_i64(), parent_step_index: p,
+            role: "u", action: "act_$i", status: "passed", evidence_path: "", error_code: "", recorded_at: ""
+        })
+        i += 1
+    }
+    // Fisher-Yates shuffle copy
+    let shuf: Vec<StoreRunStepRow> = []
+    for r in base { shuf.push(r.clone()) }
+    let k = shuf.len()
+    while k > 1 {
+        let j = t.pick(k)
+        k -= 1
+        let tmp = shuf[k].clone()
+        shuf[k] = shuf[j].clone()
+        shuf[j] = tmp
+    }
+    let ga = ev_build_step_graph("r_perm", base, 64, 1000)
+    let gb = ev_build_step_graph("r_perm", shuf, 64, 1000)
+    let (ja, _, _, _) = ev_serialize_graph_nodes_json(ga, "c1")
+    let (jb, _, _, _) = ev_serialize_graph_nodes_json(gb, "c1")
+    assert ja == jb
+}
+
+test "pbt: exec_tree_orphan_surfacing" (seed: u64, mut t: std.Tape) {
+    let mode = t.pick(3)
+    let bad_parent: i64 = if mode == 0 { -5 } else if mode == 1 { 9999 } else { 7 }
+    let rows: Vec<StoreRunStepRow> = [
+        StoreRunStepRow { run_id: "r_orp", step_index: 7, parent_step_index: bad_parent, role: "u", action: "op", status: "passed", evidence_path: "", error_code: "", recorded_at: "" }
+    ]
+    let g = ev_build_step_graph("r_orp", rows, 64, 1000)
+    assert g.orphan_count == 1
+    assert ev_graph_is_corrupted(g)
+    assert g.anomaly[0] != ""
+    let (json, emitted, omitted, _) = ev_serialize_graph_nodes_json(g, "c1")
+    assert emitted == 1 && omitted == 0
+    assert json.contains(g.anomaly[0])
+}
+
+test "pbt: exec_tree_count_conservation" (seed: u64, mut t: std.Tape) {
+    let n = 1u64 + t.pick(20)
+    let max_d = 1u64 + t.pick(10)
+    let max_n = 1u64 + t.pick(n + 5)
+    let rows: Vec<StoreRunStepRow> = []
+    let i: u64 = 0
+    while i < n {
+        let p: i64 = if i == 0 { -1 } else { (i - 1).to_i64() }
+        rows.push(StoreRunStepRow {
+            run_id: "r_cons", step_index: i.to_i64(), parent_step_index: p,
+            role: "u", action: "s", status: "passed", evidence_path: "", error_code: "", recorded_at: ""
+        })
+        i += 1
+    }
+    let g = ev_build_step_graph("r_cons", rows, max_d, max_n)
+    let (_, emitted, omitted, _) = ev_serialize_graph_nodes_json(g, "c1")
+    assert emitted == g.emitted_nodes
+    assert omitted == g.omitted_nodes
+    assert emitted + omitted == g.unique_nodes
+}
+
+test "pbt: exec_tree_secret_redaction" (seed: u64, mut t: std.Tape) {
+    // Include >64 distinct secrets to verify guard bypass is eliminated!
+    let count = 70u64 + t.pick(8)
+    let blob = ""
+    let i: u64 = 0
+    while i < count {
+        blob.push("password=PW_CANARY_$i ")
+        i += 1
+    }
+    blob.push("Bearer BEARER_TAIL_CANARY Authorization: Basic BASIC_TAIL_CANARY Cookie: sid=COOKIE_TAIL_CANARY ")
+    blob.push(r"${ENV:ENV_TAIL_CANARY} {{SECRET:SEC_TAIL_CANARY}} ")
+    blob.push("{\"api_key\":\"JKEY_TAIL_CANARY\",\"token\":\"JTOK_TAIL_CANARY\"}")
+    let scrubbed = scrub_text(blob, 4096)
+    assert !scrubbed.contains("PW_CANARY_0")
+    assert !scrubbed.contains("PW_CANARY_69")
+    assert !scrubbed.contains("BEARER_TAIL_CANARY")
+    assert !scrubbed.contains("BASIC_TAIL_CANARY")
+    assert !scrubbed.contains("COOKIE_TAIL_CANARY")
+    assert !scrubbed.contains("ENV_TAIL_CANARY")
+    assert !scrubbed.contains("SEC_TAIL_CANARY")
+    assert !scrubbed.contains("JKEY_TAIL_CANARY")
+    assert !scrubbed.contains("JTOK_TAIL_CANARY")
+    // Also verify redaction through ev_build_step_graph -> ev_serialize_graph_nodes_json
+    let g = ev_build_step_graph("r_sec", [
+        StoreRunStepRow {
+            run_id: "r_sec", step_index: 0, parent_step_index: -1,
+            role: "user", action: "login", status: "failed",
+            evidence_path: "", error_code: blob, recorded_at: ""
+        }
+    ], 64, 1000)
+    let (json, _, _, _) = ev_serialize_graph_nodes_json(g, "c_sec")
+    assert !json.contains("PW_CANARY_69")
+    assert !json.contains("BEARER_TAIL_CANARY")
+    assert !json.contains("COOKIE_TAIL_CANARY")
+    assert !json.contains("ENV_TAIL_CANARY")
+    assert !json.contains("JKEY_TAIL_CANARY")
+}
+

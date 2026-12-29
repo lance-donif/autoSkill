@@ -324,8 +324,26 @@
               "verified",
               "stale_evidence",
               "missing_recording",
+              "missing_evidence",
+              "corrupted_evidence",
               "unattributed"
             ]
+          },
+          "step_evidence_status": {
+            "type": "string",
+            "enum": [
+              "verified",
+              "missing_evidence",
+              "corrupted_evidence",
+              "stale_evidence",
+              "legacy_skipped"
+            ]
+          },
+          "evidence_complete": {
+            "type": "boolean"
+          },
+          "latest_raw_status": {
+            "type": "string"
           },
           "matched_run_id": {
             "type": "string"
@@ -611,13 +629,51 @@
             "type": "array",
             "description": "Empty when parent/child step evidence is not available; flat matrix rows are never disguised as tree nodes.",
             "items": {
-              "type": "object"
+              "type": "object",
+              "required": [
+                "node_id",
+                "node_kind",
+                "label",
+                "cases",
+                "children"
+              ],
+              "properties": {
+                "node_id": { "type": "string" },
+                "node_kind": { "type": "string" },
+                "label": { "type": "string" },
+                "route_pattern": { "type": "string" },
+                "reused_by_count": { "type": "integer", "minimum": 0 },
+                "cases": {
+                  "type": "array",
+                  "items": { "type": "string" }
+                },
+                "run_id": { "type": "string" },
+                "step_index": { "type": "integer" },
+                "parent_step_index": { "type": "integer" },
+                "role": { "type": "string" },
+                "action": { "type": "string" },
+                "status": { "type": "string" },
+                "error_code": { "type": "string" },
+                "evidence_path": { "type": "string" },
+                "recorded_at": { "type": "string" },
+                "anomaly": { "type": "string" },
+                "children": {
+                  "type": "array",
+                  "items": { "type": "object" }
+                }
+              }
             }
           },
           "has_step_evidence": {
             "type": "boolean"
           },
           "reason": {
+            "type": "string"
+          },
+          "version_mode": {
+            "type": "string"
+          },
+          "evidence_view_mode": {
             "type": "string"
           },
           "summary": {
@@ -628,6 +684,24 @@
               },
               "tree_nodes": {
                 "type": "integer"
+              },
+              "omitted_nodes": {
+                "type": "integer"
+              },
+              "orphan_count": {
+                "type": "integer"
+              },
+              "cycle_break_count": {
+                "type": "integer"
+              },
+              "duplicate_rows_dropped": {
+                "type": "integer"
+              },
+              "invalid_status_count": {
+                "type": "integer"
+              },
+              "truncated": {
+                "type": "boolean"
               }
             }
           },
@@ -659,10 +733,31 @@
           "project_id": {
             "type": "string"
           },
+          "version_mode": {
+            "type": "string"
+          },
+          "evidence_view_mode": {
+            "type": "string"
+          },
           "passed": {
             "type": "integer"
           },
           "failed": {
+            "type": "integer"
+          },
+          "blocked": {
+            "type": "integer"
+          },
+          "unverified": {
+            "type": "integer"
+          },
+          "unrun": {
+            "type": "integer"
+          },
+          "missing_step_evidence_count": {
+            "type": "integer"
+          },
+          "corrupted_evidence_count": {
             "type": "integer"
           },
           "product_bugs": {

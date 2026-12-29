@@ -601,7 +601,8 @@ function buildEvidenceIndex(coverage) {
 function collectSubtreeCases(node, out) {
   if (!node) return;
   for (const leaf of node.cases || []) {
-    if (leaf?.case_id) out.add(leaf.case_id);
+    const cid = typeof leaf === 'string' ? leaf : leaf?.case_id;
+    if (cid) out.add(cid);
   }
   for (const child of node.children || []) {
     collectSubtreeCases(child, out);
@@ -643,6 +644,8 @@ function ExecutionTree({ project, data, selectedId, choose }) {
       },
       v('span', { class: 'tag', style: 'font-size:10px;padding:1px 4px' }, node.node_kind || 'page'),
       v('span', { class: 'grow ellipsis' }, node.label || node.node_id),
+      node.anomaly && v('span', { class: 'tag', style: 'font-size:10px;padding:1px 4px', title: node.anomaly }, node.anomaly),
+      node.status && v('span', { class: 'sub num', title: `状态: ${node.status}` }, node.status),
       v('span', { class: 'sub num', title: `被 ${node.reused_by_count} 条下游用例复用` }, `共用 · ${node.reused_by_count}`))),
     ...(node.children || []).flatMap((child) => renderNode(child, depth + 1)),
   ];

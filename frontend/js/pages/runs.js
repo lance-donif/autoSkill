@@ -869,7 +869,7 @@ function uiAttemptSections(run, row, eager = false) {
   return sections;
 }
 
-const stepStates = { done: '已完成', pass: '已完成', failed: '失败', fail: '失败', running: '执行中', not_run: '未执行' };
+const stepStates = { done: '已完成', pass: '已完成', passed: '已完成', failed: '失败', fail: '失败', blocked: '受阻', skipped: '跳过', cancelled: '已取消', running: '执行中', queued: '排队中', not_run: '未执行' };
 const NAV_STEP_VERBS = new Set(['打开', '刷新页面', '新建标签页', '切换标签页', '关闭标签页', '跟随新窗口或关闭返回']);
 const RUN_STEP_VERB_RE = /^(打开|刷新页面|点击|双击|悬停|输入|逐字输入|按键|勾选|取消勾选|选择|等待出现|等待消失|新建标签页|切换标签页|关闭标签页|跟随新窗口或关闭返回|识别验证码并填入)\s+(.*)$/;
 

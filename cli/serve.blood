@@ -575,55 +575,8 @@ priv fn compute_project_verdict_summary(state: PersistedState, pid: str) -> Cove
 }
 
 priv fn build_coverage_matrix_json_mode(state: PersistedState, pid: str, version_mode: str) -> str {
-    let summary = compute_project_verdict_summary_mode(state, pid, version_mode)
-    let rows = ""
-    let count: u64 = 0
-    for c in state.cases {
-        if c.project_id != pid { continue }
-        let st = "unrun"
-        let i = state.runs.len()
-        while i > 0 {
-            i -= 1
-            if state.runs[i].project_id == pid && state.runs[i].case_id == c.id {
-                st = state.runs[i].status.clone()
-                break
-            }
-        }
-        let v_verdict = "unrun"
-        let v_evidence = "missing_recording"
-        let v_run_id = ""
-        let v_rec_id = ""
-        let v_reason = ""
-        let v_case_ver = ""
-        let v_rec_ver = ""
-        let v_api_ver = ""
-        let v_cfg_ver = ""
-        let v_hp: u64 = 0
-        let v_hf: u64 = 0
-        let v_hb: u64 = 0
-        for vr in summary.results {
-            if vr.case_id == c.id {
-                v_verdict = vr.current_version_verdict.clone()
-                v_evidence = vr.evidence_status.clone()
-                v_run_id = vr.matched_run_id.clone()
-                v_rec_id = vr.matched_recording_id.clone()
-                v_reason = vr.reason.clone()
-                v_case_ver = vr.case_version.clone()
-                v_rec_ver = vr.recording_version.clone()
-                v_api_ver = vr.api_version.clone()
-                v_cfg_ver = vr.config_version.clone()
-                v_hp = vr.historical_passed_count
-                v_hf = vr.historical_failed_count
-                v_hb = vr.historical_blocked_count
-                break
-            }
-        }
-        if count > 0 { rows.push(",") }
-        rows.push("{\"case_id\":${std.json.encode(c.id)},\"title\":${std.json.encode(c.title)},\"kind\":${std.json.encode(c.kind)},\"status\":\"$st\",\"verdict\":${std.json.encode(v_verdict)},\"evidence_status\":${std.json.encode(v_evidence)},\"case_version\":${std.json.encode(v_case_ver)},\"recording_version\":${std.json.encode(v_rec_ver)},\"api_version\":${std.json.encode(v_api_ver)},\"config_version\":${std.json.encode(v_cfg_ver)},\"matched_run_id\":${std.json.encode(v_run_id)},\"matched_recording_id\":${std.json.encode(v_rec_id)},\"reason\":${std.json.encode(v_reason)},\"historical_passed_count\":$v_hp,\"historical_failed_count\":$v_hf,\"historical_blocked_count\":$v_hb}")
-        count += 1
-    }
-    let summary_obj = "{\"cases_total\":$count,\"passed_count\":${summary.passed},\"failed_count\":${summary.failed},\"blocked_count\":${summary.blocked},\"unrun_count\":${summary.unrun},\"unverified_count\":${summary.unverified},\"evidence_complete_count\":${summary.verified_evidence},\"stale_evidence_count\":${summary.stale_evidence},\"missing_recording_count\":${summary.missing_recording},\"unattributed_count\":${summary.unattributed}}"
-    "{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"version_mode\":${std.json.encode(version_mode)},\"verdict\":${std.json.encode(if summary.failed > 0 { "failed" } else if summary.blocked > 0 { "blocked" } else if summary.unverified > 0 { "unverified" } else if summary.passed > 0 && summary.unrun == 0 { "passed" } else { "unrun" })},\"evidence_status\":${std.json.encode(if summary.stale_evidence > 0 { "stale_evidence" } else if summary.unattributed > 0 { "unattributed" } else if summary.missing_recording > 0 { "missing_recording" } else { "verified" })},\"blocked_count\":${summary.blocked},\"unverified_count\":${summary.unverified},\"passed_count\":${summary.passed},\"failed_count\":${summary.failed},\"unrun_count\":${summary.unrun},\"summary\":$summary_obj,\"blocked\":{\"count\":${summary.blocked}},\"unverified\":{\"count\":${summary.unverified}},\"items\":[$rows],\"total\":$count}"
+    let snap = build_evidence_snapshot_from_rows(state, pid, version_mode, "legacy", [], [])
+    ev_coverage_matrix_json(snap)
 }
 
 priv fn build_coverage_matrix_json(state: PersistedState, pid: str) -> str {
@@ -631,49 +584,8 @@ priv fn build_coverage_matrix_json(state: PersistedState, pid: str) -> str {
 }
 
 priv fn build_report_view_json_mode(state: PersistedState, pid: str, proj: ProjectItem, version_mode: str) -> str {
-    let summary = compute_project_verdict_summary_mode(state, pid, version_mode)
-    let p_cases: Vec<CaseItem> = []
-    let p_recs: Vec<RecordingSession> = []
-    let p_runs: Vec<RunItem> = []
-    let p_inv: Vec<InventoryEntry> = []
-    let p_kb = kb_list(state, pid)
-    for c in state.cases { if c.project_id == pid { p_cases.push(c.clone()) } }
-    for rec in state.recordings { if rec.project_id == pid { p_recs.push(rec.clone()) } }
-    for r in state.runs { if r.project_id == pid { p_runs.push(r.clone()) } }
-    for inv in state.inventory { if inv.project_id == pid { p_inv.push(inv.clone()) } }
-    let items_json = ""
-    let icnt: u64 = 0
-    for c in p_cases {
-        let v_verdict = "unrun"
-        let v_evidence = "missing_recording"
-        let v_run_id = ""
-        let v_rec_id = ""
-        let v_reason = ""
-        let v_case_ver = ""
-        let v_rec_ver = ""
-        let v_api_ver = ""
-        let v_cfg_ver = ""
-        for vr in summary.results {
-            if vr.case_id == c.id {
-                v_verdict = vr.current_version_verdict.clone()
-                v_evidence = vr.evidence_status.clone()
-                v_run_id = vr.matched_run_id.clone()
-                v_rec_id = vr.matched_recording_id.clone()
-                v_reason = vr.reason.clone()
-                v_case_ver = vr.case_version.clone()
-                v_rec_ver = vr.recording_version.clone()
-                v_api_ver = vr.api_version.clone()
-                v_cfg_ver = vr.config_version.clone()
-                break
-            }
-        }
-        if icnt > 0 { items_json.push(",") }
-        items_json.push("{\"case_id\":${std.json.encode(c.id)},\"title\":${std.json.encode(c.title)},\"kind\":${std.json.encode(c.kind)},\"verdict\":${std.json.encode(v_verdict)},\"evidence_status\":${std.json.encode(v_evidence)},\"case_version\":${std.json.encode(v_case_ver)},\"recording_version\":${std.json.encode(v_rec_ver)},\"api_version\":${std.json.encode(v_api_ver)},\"config_version\":${std.json.encode(v_cfg_ver)},\"matched_run_id\":${std.json.encode(v_run_id)},\"matched_recording_id\":${std.json.encode(v_rec_id)},\"reason\":${std.json.encode(v_reason)}}")
-        icnt += 1
-    }
-    let verdict_obj = "{\"passed\":${summary.passed},\"failed\":${summary.failed},\"blocked\":${summary.blocked},\"unrun\":${summary.unrun},\"unverified\":${summary.unverified},\"total_cases\":${summary.total_cases}}"
-    let evidence_obj = "{\"verified\":${summary.verified_evidence},\"stale_evidence\":${summary.stale_evidence},\"missing_recording\":${summary.missing_recording},\"unattributed\":${summary.unattributed}}"
-    "{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"version_mode\":${std.json.encode(version_mode)},\"project\":${std.json.encode(proj)},\"cases\":${std.json.encode(p_cases)},\"recordings\":${std.json.encode(p_recs)},\"runs\":${std.json.encode(p_runs)},\"inventory\":${std.json.encode(p_inv)},\"knowledge\":${std.json.encode(p_kb)},\"verdict\":$verdict_obj,\"evidence_status\":$evidence_obj,\"blocked\":{\"count\":${summary.blocked}},\"blocked_count\":${summary.blocked},\"unverified_count\":${summary.unverified},\"summary\":${std.json.encode(summary)},\"items\":[$items_json],\"total\":$icnt}"
+    let snap = build_evidence_snapshot_from_rows(state, pid, version_mode, "legacy", [], [])
+    ev_report_view_json(state, snap, proj)
 }
 
 priv fn build_report_view_json(state: PersistedState, pid: str, proj: ProjectItem) -> str {
@@ -681,24 +593,8 @@ priv fn build_report_view_json(state: PersistedState, pid: str, proj: ProjectIte
 }
 
 priv fn build_execution_tree_json(state: PersistedState, pid: str) -> str {
-    let rows = ""
-    let count: u64 = 0
-    for c in state.cases {
-        if c.project_id != pid { continue }
-        let st = "unrun"
-        let i = state.runs.len()
-        while i > 0 {
-            i -= 1
-            if state.runs[i].project_id == pid && state.runs[i].case_id == c.id {
-                st = state.runs[i].status.clone()
-                break
-            }
-        }
-        if count > 0 { rows.push(",") }
-        rows.push("{\"case_id\":${std.json.encode(c.id)},\"title\":${std.json.encode(c.title)},\"kind\":${std.json.encode(c.kind)},\"status\":\"$st\"}")
-        count += 1
-    }
-    "{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"tree\":[],\"has_step_evidence\":false,\"reason\":\"no_parent_child_step_evidence\",\"summary\":{\"total_cases\":$count,\"tree_nodes\":0},\"items\":[$rows],\"total\":$count}"
+    let snap = build_evidence_snapshot_from_rows(state, pid, "canonical", "canonical", [], [])
+    ev_execution_tree_json(snap)
 }
 
 priv fn is_locator_or_timing_reason(reason: str) -> bool {
@@ -719,11 +615,12 @@ priv fn build_report(state: PersistedState, pid: str, part: str) -> (str, str) {
         if r.status == "passed" { p += 1 }
         else if r.status == "failed" {
             f += 1
-            if is_locator_or_timing_reason(r.reason) {
+            let clean_r = scrub_text(r.reason, 400)
+            if is_locator_or_timing_reason(clean_r) {
                 loc_f += 1
-                locator_issues.push("- `${r.case_id}` (${r.id}): ${r.reason}\n")
+                locator_issues.push("- `${r.case_id}` (${r.id}): $clean_r\n")
             } else {
-                bugs.push("- `${r.case_id}` (${r.id}): ${r.reason}\n")
+                bugs.push("- `${r.case_id}` (${r.id}): $clean_r\n")
             }
         }
     }
@@ -822,11 +719,14 @@ priv fn dashboard_flow(state: PersistedState) -> str {
 }
 
 priv fn run_state_json(status: str) -> str {
-    let pass: u64 = if status == "passed" { 1 } else { 0 }
-    let fail: u64 = if status == "failed" { 1 } else { 0 }
-    let phase = if pass + fail > 0 { "completed" } else { status.clone() }
-    let outcome = if pass == 1 { "pass" } else if fail == 1 { "fail" } else { "not_run" }
-    "{\"phase\":${std.json.encode(phase)},\"outcome\":\"$outcome\",\"passed\":$pass,\"failed\":$fail,\"blocked\":0,\"unexecuted\":${1 - pass - fail}}"
+    let norm = normalize_run_status(status)
+    let pass: u64 = if norm == "passed" { 1 } else { 0 }
+    let fail: u64 = if norm == "failed" { 1 } else { 0 }
+    let blocked: u64 = if norm == "blocked" { 1 } else { 0 }
+    let phase = if pass + fail + blocked > 0 { "completed" } else if status.trim() == "unverified" { "unverified" } else { norm.clone() }
+    let outcome = if pass == 1 { "pass" } else if fail == 1 { "fail" } else if blocked == 1 { "blocked" } else if status.trim() == "unverified" { "unverified" } else { "not_run" }
+    let unexec: u64 = if pass + fail + blocked > 0 { 0 } else { 1 }
+    "{\"phase\":${std.json.encode(phase)},\"outcome\":${std.json.encode(outcome)},\"passed\":$pass,\"failed\":$fail,\"blocked\":$blocked,\"unexecuted\":$unexec}"
 }
 
 priv fn run_list_item(r: RunItem, projects: Vec<ProjectItem>) -> str {
@@ -1042,17 +942,20 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
         for r in state.runs {
             if r.id != rid { continue }
             let base = run_list_item(r, state.projects)
-            let rp: u64 = if r.status == "passed" { 1 } else { 0 }
-            let rf: u64 = if r.status == "failed" { 1 } else { 0 }
-            let not_run: u64 = 1 - rp - rf
+            let norm = normalize_run_status(r.status)
+            let rp: u64 = if norm == "passed" { 1 } else { 0 }
+            let rf: u64 = if norm == "failed" { 1 } else { 0 }
+            let rb: u64 = if norm == "blocked" { 1 } else { 0 }
+            let not_run: u64 = if rp + rf + rb > 0 { 0 } else { 1 }
             let case_title = r.case_id.clone()
             if find_case_index(state.cases, r.project_id, r.case_id) is .Some(ci) {
                 case_title = state.cases[ci].title.clone()
             }
-            let rstatus = if rp == 1 { "Pass" } else if rf == 1 { "Fail" } else if r.status == "running" { "Running" }
-                else if r.status == "queued" { "Queued" } else { r.status.clone() }
-            let result_item = "{\"id\":${std.json.encode(r.id)},\"case_id\":${std.json.encode(r.case_id)},\"case_title\":${std.json.encode(case_title)},\"kind\":${std.json.encode(r.kind)},\"status\":${std.json.encode(rstatus)},\"reason\":${std.json.encode(r.reason)},\"duration_ms\":0,\"state\":${run_state_json(r.status)},\"detail\":{}}"
-            let body = "${base[0..base.len() - 1]},\"blocked\":0,\"unverified\":0,\"not_run\":$not_run,\"recording_id\":${std.json.encode(r.recording_id)},\"completed_steps\":${r.completed_steps},\"report_exported\":${r.report_exported},\"results\":[$result_item]}"
+            let rstatus = if rp == 1 { "Pass" } else if rf == 1 { "Fail" } else if rb == 1 { "Blocked" } else if norm == "running" { "Running" }
+                else if norm == "queued" { "Queued" } else { r.status.clone() }
+            let clean_reason = scrub_text(r.reason, 400)
+            let result_item = "{\"id\":${std.json.encode(r.id)},\"case_id\":${std.json.encode(r.case_id)},\"case_title\":${std.json.encode(case_title)},\"kind\":${std.json.encode(r.kind)},\"status\":${std.json.encode(rstatus)},\"reason\":${std.json.encode(clean_reason)},\"duration_ms\":0,\"state\":${run_state_json(r.status)},\"detail\":{\"steps\":[],\"assertions\":[]}}"
+            let body = "${base[0..base.len() - 1]},\"blocked\":$rb,\"unverified\":0,\"not_run\":$not_run,\"recording_id\":${std.json.encode(r.recording_id)},\"completed_steps\":${r.completed_steps},\"report_exported\":${r.report_exported},\"steps\":[],\"verdict\":${std.json.encode(norm)},\"evidence_status\":\"missing_evidence\",\"step_evidence_status\":\"missing_evidence\",\"results\":[$result_item]}"
             if recording_for_run(state, r) is .Some(idx) {
                 let flow = ui_flow(state, state.recordings[idx], rid)
                 return rr(200, "OK", "${body[0..body.len() - 1]},\"flow\":${std.json.encode(flow)}}", state, false)
@@ -1794,9 +1697,98 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
     rr_err(404, "Not Found", "not_found", state)
 }
 
-priv fn workbook_response(data_dir: str, pid: str) -> str needs { std.sys.Process, std.sys.Env } {
+priv fn build_run_detail_with_evidence(
+    data_dir: str,
+    state: PersistedState,
+    rid: str,
+    version_mode: str,
+    evidence_view_mode: str
+) -> (u64, str, str) needs { std.sys.Fs } {
+    for r in state.runs {
+        if r.id != rid { continue }
+        let snap = build_evidence_snapshot(data_dir, state, r.project_id, version_mode, evidence_view_mode)
+        let steps = store_read_run_steps_for_run(data_dir, rid)
+        let steps_json = ev_run_steps_json(steps)
+        let case_title = r.case_id.clone()
+        if find_case_index(state.cases, r.project_id, r.case_id) is .Some(ci) {
+            case_title = scrub_text(state.cases[ci].title, 200)
+        }
+        let eff_verdict = normalize_run_status(r.status)
+        let eff_ev = if steps.len() > 0 { "verified" } else { "missing_evidence" }
+        let eff_step_ev = if steps.len() > 0 { "verified" } else { "missing_evidence" }
+        let eff_reason = scrub_text(r.reason, 400)
+        let asrts_json = "["
+        let acnt: u64 = 0
+        let raw_asrts = store_read_assertions_for_project(data_dir, r.project_id)
+        for a in raw_asrts {
+            if a.case_id == r.case_id && (r.case_version == "" || a.case_version == r.case_version) {
+                if acnt > 0 { asrts_json.push(",") }
+                asrts_json.push("{\"name\":${std.json.encode(scrub_text(a.kind, 64))},\"expected\":${std.json.encode(scrub_text(a.expected, 200))},\"actual\":\"\",\"passed\":null,\"status\":\"recorded\"}")
+                acnt += 1
+            }
+        }
+        asrts_json.push("]")
+        for row in snap.rows {
+            if row.case_id == r.case_id && row.matched_run_id == rid {
+                eff_verdict = row.verdict.clone()
+                eff_ev = row.evidence_status.clone()
+                eff_step_ev = row.step_evidence_status.clone()
+                if row.reason != "" { eff_reason = scrub_text(row.reason, 400) }
+                break
+            }
+        }
+        if evidence_view_mode != "legacy" && steps.len() > 0 {
+            let g = ev_build_step_graph(rid, steps, EV_TREE_MAX_DEPTH, EV_TREE_MAX_NODES)
+            if ev_graph_is_corrupted(g) {
+                eff_step_ev = "corrupted_evidence"
+                eff_ev = "corrupted_evidence"
+                eff_verdict = "unverified"
+                if eff_reason == "" { eff_reason = "corrupted_step_evidence" }
+            }
+        } else if evidence_view_mode != "legacy" && steps.len() == 0 {
+            eff_step_ev = "missing_evidence"
+            if eff_verdict == "passed" {
+                eff_verdict = "unverified"
+                eff_ev = "missing_evidence"
+                if eff_reason == "" { eff_reason = "missing_step_evidence" }
+            }
+        }
+        let base = run_list_item(r, state.projects)
+        let rp: u64 = if eff_verdict == "passed" { 1 } else { 0 }
+        let rf: u64 = if eff_verdict == "failed" { 1 } else { 0 }
+        let rb: u64 = if eff_verdict == "blocked" { 1 } else { 0 }
+        let ru: u64 = if eff_verdict == "unverified" { 1 } else { 0 }
+        let not_run: u64 = if rp + rf + rb + ru > 0 { 0 } else { 1 }
+        let rstatus = if rp == 1 { "Pass" } else if rf == 1 { "Fail" } else if rb == 1 { "Blocked" } else if ru == 1 { "Unverified" } else if r.status == "running" { "Running" } else if r.status == "queued" { "Queued" } else { r.status.clone() }
+        let state_json = run_state_json(eff_verdict)
+        let result_item = "{\"id\":${std.json.encode(r.id)},\"case_id\":${std.json.encode(r.case_id)},\"case_title\":${std.json.encode(case_title)},\"kind\":${std.json.encode(r.kind)},\"status\":${std.json.encode(rstatus)},\"verdict\":${std.json.encode(eff_verdict)},\"evidence_status\":${std.json.encode(eff_ev)},\"step_evidence_status\":${std.json.encode(eff_step_ev)},\"reason\":${std.json.encode(eff_reason)},\"duration_ms\":0,\"state\":$state_json,\"detail\":{\"steps\":$steps_json,\"assertions\":$asrts_json}}"
+        let completed_eff = if steps.len() > 0 { steps.len() } else { r.completed_steps }
+        let body = "${base[0..base.len() - 1]},\"version_mode\":${std.json.encode(version_mode)},\"evidence_view_mode\":${std.json.encode(evidence_view_mode)},\"verdict\":${std.json.encode(eff_verdict)},\"evidence_status\":${std.json.encode(eff_ev)},\"step_evidence_status\":${std.json.encode(eff_step_ev)},\"blocked\":$rb,\"unverified\":$ru,\"not_run\":$not_run,\"recording_id\":${std.json.encode(r.recording_id)},\"completed_steps\":$completed_eff,\"report_exported\":${r.report_exported},\"steps\":$steps_json,\"results\":[$result_item]}"
+        if recording_for_run(state, r) is .Some(idx) {
+            let flow = ui_flow(state, state.recordings[idx], rid)
+            return (200, "OK", "${body[0..body.len() - 1]},\"flow\":${std.json.encode(flow)}}")
+        }
+        return (200, "OK", body)
+    }
+    (404, "Not Found", "{\"error\":\"run_not_found\"}")
+}
+
+priv fn workbook_response_mode(data_dir: str, pid: str, version_mode: str, evidence_view_mode: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } {
     if !is_valid_id(pid) { return http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}") }
-    let cmd = report_command(data_dir, pid)
+    let (l_ok, state, l_err, l_msg) = store_load_state_ex(data_dir, "auto")
+    if !l_ok { return store_err_http_response(l_err, l_msg) }
+    let .Some(pidx) = find_project_index(state.projects, pid) else {
+        return http_json_response(404, "Not Found", "{\"error\":\"project_not_found\"}")
+    }
+    let snap = build_evidence_snapshot(data_dir, state, pid, version_mode, evidence_view_mode)
+    let view_json = ev_report_view_json(state, snap, state.projects[pidx])
+    let tmp_view = std.path.join(data_dir, ".report-view-${pid}-${std.sys.Clock.wall().ns}.json")
+    defer { let _ = store_remove_if_exists(tmp_view) }
+    let wrote = try { std.sys.Fs.write_atomic(tmp_view, view_json)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        return http_json_response(500, "Error", "{\"error\":\"report_view_write_failed\"}")
+    }
+    let cmd = report_command_with_view(tmp_view, pid)
     cmd.args.push("--stdout-xlsx")
     let out = std.sys.Process.run_status(cmd) ?? return http_json_response(500, "Error", "{\"error\":\"report_spawn_failed\"}")
     if out.status is .Code { code } && !out.timed_out {
@@ -1806,6 +1798,12 @@ priv fn workbook_response(data_dir: str, pid: str) -> str needs { std.sys.Proces
         }
     }
     http_json_response(500, "Error", "{\"error\":\"report_export_failed\"}")
+}
+
+priv fn workbook_response(data_dir: str, pid: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let version_mode = normalize_version_mode(std.sys.Env.var("AUTOSKILL_VERSION_READ_MODE") ?? "")
+    let ev_mode = normalize_evidence_view_mode(std.sys.Env.var("AUTOSKILL_EVIDENCE_VIEW_MODE") ?? "")
+    workbook_response_mode(data_dir, pid, version_mode, ev_mode)
 }
 
 priv fn store_err_http_response(err: StoreError, msg: str) -> str {
@@ -1823,9 +1821,10 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
     let token = std.sys.Env.var("AUTOSKILL_HOST_TOKEN") ?? ""
     let ui_dir = std.sys.Env.var("AUTOSKILL_UI_DIR") ?? "frontend"
     let version_mode = normalize_version_mode(std.sys.Env.var("AUTOSKILL_VERSION_READ_MODE") ?? "")
+    let evidence_view_mode = normalize_evidence_view_mode(std.sys.Env.var("AUTOSKILL_EVIDENCE_VIEW_MODE") ?? "")
     let store_mode = normalize_store_mode(std.sys.Env.var("AUTOSKILL_STORE_MODE") ?? "")
     let bound_port = std.sys.Net.local_port(listener) ?? port
-    let _ = write_json_line("{\"event\":\"listening\",\"port\":$bound_port,\"store\":\"bsqlite\",\"ui_dir\":${std.json.encode(ui_dir)},\"version_mode\":${std.json.encode(version_mode)},\"store_mode\":${std.json.encode(store_mode)}}")
+    let _ = write_json_line("{\"event\":\"listening\",\"port\":$bound_port,\"store\":\"bsqlite\",\"ui_dir\":${std.json.encode(ui_dir)},\"version_mode\":${std.json.encode(version_mode)},\"evidence_view_mode\":${std.json.encode(evidence_view_mode)},\"store_mode\":${std.json.encode(store_mode)}}")
     let served: u64 = 0
     let tick: u64 = 0
     let pending = false
@@ -1927,7 +1926,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
                         } else {
                             let pid = extract_project_subpath(req.path, "/report/xlsx")
-                            resp_out = workbook_response(data_dir, pid)
+                            resp_out = workbook_response_mode(data_dir, pid, version_mode, evidence_view_mode)
                         }
                     } else if req.method == "POST" && req.path == "/api/load-tests" {
                         if !validate_request_boundary(req.host, req.origin) {
@@ -2037,6 +2036,40 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                 resp_out = http_json_response(200, "OK", "{\"revision\":$rev}")
                             } else {
                                 resp_out = store_err_http_response(r_err, r_msg)
+                            }
+                        }
+                    } else if req.method == "GET" && (extract_project_subpath(req.path, "/coverage/matrix") != "" || extract_project_subpath(req.path, "/execution-tree") != "" || extract_project_subpath(req.path, "/report/view") != "" || extract_project_subpath(req.path, "/report") != "" || (req.path.starts_with("/api/runs/") && req.path.len() > 10 && !req.path.ends_with("/error-pack"))) {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else {
+                            let (l_ok, fresh, l_err, l_msg) = store_load_state_ex(data_dir, store_mode)
+                            if !l_ok {
+                                resp_out = store_err_http_response(l_err, l_msg)
+                            } else if extract_project_subpath(req.path, "/coverage/matrix") != "" {
+                                let pid = extract_project_subpath(req.path, "/coverage/matrix")
+                                let snap = build_evidence_snapshot(data_dir, fresh, pid, version_mode, evidence_view_mode)
+                                resp_out = http_json_response(200, "OK", ev_coverage_matrix_json(snap))
+                            } else if extract_project_subpath(req.path, "/execution-tree") != "" {
+                                let pid = extract_project_subpath(req.path, "/execution-tree")
+                                let snap = build_evidence_snapshot(data_dir, fresh, pid, version_mode, evidence_view_mode)
+                                resp_out = http_json_response(200, "OK", ev_execution_tree_json(snap))
+                            } else if extract_project_subpath(req.path, "/report/view") != "" {
+                                let pid = extract_project_subpath(req.path, "/report/view")
+                                if find_project_index(fresh.projects, pid) is .Some(pidx) {
+                                    let snap = build_evidence_snapshot(data_dir, fresh, pid, version_mode, evidence_view_mode)
+                                    resp_out = http_json_response(200, "OK", ev_report_view_json(fresh, snap, fresh.projects[pidx]))
+                                } else {
+                                    resp_out = http_json_response(404, "Not Found", "{\"error\":\"project_not_found\"}")
+                                }
+                            } else if extract_project_subpath(req.path, "/report") != "" {
+                                let pid = extract_project_subpath(req.path, "/report")
+                                let snap = build_evidence_snapshot(data_dir, fresh, pid, version_mode, evidence_view_mode)
+                                let (ct, body) = ev_build_report_response(snap, query_param(req.query, "part"))
+                                resp_out = http_typed_response(200, "OK", ct, body)
+                            } else {
+                                let rid = req.path[10..req.path.len()].clone()
+                                let (code, status_txt, rbody) = build_run_detail_with_evidence(data_dir, fresh, rid, version_mode, evidence_view_mode)
+                                resp_out = http_json_response(code, status_txt, rbody)
                             }
                         }
                     } else {

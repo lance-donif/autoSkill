@@ -39,6 +39,7 @@ priv struct cov_chain_CaseVersion {
     case_version: str = ""
     recording_version: str = ""
     api_version: str = ""
+    config_version: str = ""
     // Display only. NEVER used to infer test_type or method.
     title: str = ""
     test_type: str = ""
@@ -152,8 +153,26 @@ priv fn cov_chain_is_draft(lifecycle: str) -> bool {
 
 priv fn cov_chain_rate_bps(numerator: u64, denominator: u64) -> Option<u64> {
     if denominator == 0 { return .None }
-    if numerator > denominator { return .Some(10000) }
-    .Some((numerator * 10000 + denominator / 2) / denominator)
+    if numerator >= denominator { return .Some(10000) }
+    // Overflow-safe computation for all u64 inputs.
+    if numerator <= u64.MAX / 10000 {
+        let prod = numerator * 10000
+        let half = denominator / 2
+        if prod <= u64.MAX - half {
+            return .Some((prod + half) / denominator)
+        }
+        return .Some(prod / denominator)
+    }
+    let q = numerator / denominator
+    let r = numerator % denominator
+    let base = if q >= 1 { 10000u64 } else { 0u64 }
+    let scaled = if r <= u64.MAX / 10000 {
+        (r * 10000) / denominator
+    } else {
+        (r / (denominator / 10000))
+    }
+    let total = base + scaled
+    .Some(if total > 10000 { 10000 } else { total })
 }
 
 priv fn cov_chain_format_rate_label(bps: Option<u64>) -> str {
@@ -164,75 +183,21 @@ priv fn cov_chain_format_rate_label(bps: Option<u64>) -> str {
     "${whole}.${frac_str}%"
 }
 
-priv fn cov_chain_find_obligation(
-    obligations: Vec<cov_chain_TestObligation>,
-    project_id: str,
-    obligation_id: str
-) -> Option<cov_chain_TestObligation> {
-    let target = obligation_id.trim()
-    if target == "" { return .None }
-    for o in obligations {
-        if o.project_id == project_id && o.obligation_id.trim() == target {
-            return .Some(o.clone())
-        }
-    }
-    .None
-}
-
-priv fn cov_chain_count_steps(
-    steps: Vec<cov_chain_Step>,
-    project_id: str,
-    case_id: str,
-    case_version: str
-) -> u64 {
-    let n: u64 = 0
+priv fn cov_chain_case_key(case_id: str, case_version: str) -> str {
     let cv = case_version.trim()
-    for s in steps {
-        if s.project_id == project_id && s.case_id == case_id && s.case_version.trim() == cv {
-            n += 1
-        }
-    }
-    n
+    "${case_id.len()}:$case_id|${cv.len()}:$cv"
 }
 
-priv fn cov_chain_count_assertions(
-    assertions: Vec<cov_chain_Assertion>,
-    project_id: str,
-    case_id: str,
-    case_version: str
-) -> u64 {
-    let n: u64 = 0
+priv fn cov_chain_step_key(case_id: str, case_version: str, step_id: str) -> str {
     let cv = case_version.trim()
-    for a in assertions {
-        if a.project_id == project_id && a.case_id == case_id && a.case_version.trim() == cv {
-            n += 1
-        }
-    }
-    n
+    let sid = step_id.trim()
+    "${case_id.len()}:$case_id|${cv.len()}:$cv|${sid.len()}:$sid"
 }
 
-priv fn cov_chain_count_evidences(
-    evidences: Vec<cov_chain_Evidence>,
-    project_id: str,
-    case_id: str,
-    case_version: str
-) -> u64 {
-    let n: u64 = 0
+priv fn cov_chain_asrt_key(case_id: str, case_version: str, assertion_id: str) -> str {
     let cv = case_version.trim()
-    for e in evidences {
-        if e.project_id == project_id && e.case_id == case_id && e.case_version.trim() == cv {
-            n += 1
-        }
-    }
-    n
-}
-
-priv fn cov_chain_find_bucket(
-    buckets: Vec<cov_chain_TypeBreakdown>,
-    test_type: str,
-    method: str
-) -> Option<u64> {
-    buckets.find_index { b => b.test_type == test_type && b.method == method }
+    let aid = assertion_id.trim()
+    "${case_id.len()}:$case_id|${cv.len()}:$cv|${aid.len()}:$aid"
 }
 
 priv fn cov_chain_resolve_verdict_kind(test_type: str, method: str) -> str {
@@ -243,11 +208,67 @@ priv fn cov_chain_resolve_verdict_kind(test_type: str, method: str) -> str {
     "ui"
 }
 
-priv fn cov_chain_has_string(items: Vec<str>, target: str) -> bool {
-    for it in items {
-        if it == target { return true }
+priv fn cov_chain_ord(a: str, b: str) -> Ordering {
+    let c = canon_utf8_cmp(a, b)
+    if c < 0 { Ordering.Less } else if c > 0 { Ordering.Greater } else { Ordering.Equal }
+}
+
+priv fn cov_chain_sort_pairs_u64(mut items: Vec<(str, u64)>) {
+    items.sort_by { a, b =>
+        let c = cov_chain_ord(a.0, b.0)
+        if c is .Equal { a.1.cmp(b.1) } else { c }
+    }
+}
+
+priv fn cov_chain_sort_str_keys(mut items: Vec<str>) -> Vec<str> {
+    items.sort_by { a, b => cov_chain_ord(a, b) }
+    let out: Vec<str> = []
+    for s in items {
+        if out.len() == 0 || out[out.len() - 1] != s {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+priv fn cov_chain_bsearch_str(sorted: Vec<str>, target: str) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let c = canon_utf8_cmp(sorted[mid], target)
+        if c == 0 { return true }
+        else if c < 0 { lo = mid + 1 }
+        else { hi = mid }
     }
     false
+}
+
+priv fn cov_chain_bsearch_pair_first(sorted: Vec<(str, u64)>, target: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if canon_utf8_cmp(sorted[mid].0, target) < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < sorted.len() && sorted[lo].0 == target {
+        .Some(lo)
+    } else {
+        .None
+    }
+}
+
+priv fn cov_chain_bsearch_pair_count(sorted: Vec<(str, u64)>, target: str) -> u64 {
+    let .Some(start) = cov_chain_bsearch_pair_first(sorted, target) else { return 0 }
+    let i = start
+    while i < sorted.len() && sorted[i].0 == target {
+        i += 1
+    }
+    i - start
 }
 
 priv fn cov_chain_summarize(
@@ -262,23 +283,100 @@ priv fn cov_chain_summarize(
     recordings: Vec<VerdictRecordingMeta>
 ) -> cov_chain_Summary {
     let summary = cov_chain_Summary { project_id: project_id.clone() }
-    let covered_obligations: Vec<str> = []
+    let covered_ob_raw: Vec<str> = []
+
+    let ob_pairs: Vec<(str, u64)> = []
+    let step_key_raw: Vec<str> = []
+    let step_case_pairs: Vec<(str, u64)> = []
+    let asrt_key_raw: Vec<str> = []
+    let asrt_case_pairs: Vec<(str, u64)> = []
+    let ev_case_pairs: Vec<(str, u64)> = []
+    let runs_case_pairs: Vec<(str, u64)> = []
+    let recs_case_pairs: Vec<(str, u64)> = []
 
     for req in requirements {
         if req.project_id == project_id { summary.requirement_count += 1 }
     }
-    for ob in obligations {
-        if ob.project_id == project_id { summary.obligation_count += 1 }
+    let oi: u64 = 0
+    while oi < obligations.len() {
+        let ob = obligations[oi]
+        if ob.project_id == project_id {
+            summary.obligation_count += 1
+            let ok_id = ob.obligation_id.trim().clone()
+            if ok_id != "" { ob_pairs.push((ok_id, oi)) }
+        }
+        oi += 1
     }
-    for st in steps {
-        if st.project_id == project_id { summary.step_count += 1 }
+    cov_chain_sort_pairs_u64(mut ob_pairs)
+
+    let sti: u64 = 0
+    while sti < steps.len() {
+        let st = steps[sti]
+        if st.project_id == project_id {
+            summary.step_count += 1
+            step_case_pairs.push((cov_chain_case_key(st.case_id, st.case_version), sti))
+            if st.step_id.trim() != "" {
+                step_key_raw.push(cov_chain_step_key(st.case_id, st.case_version, st.step_id))
+            }
+        }
+        sti += 1
     }
-    for asrt in assertions {
-        if asrt.project_id == project_id { summary.assertion_count += 1 }
+    let step_set = cov_chain_sort_str_keys(mut step_key_raw)
+    cov_chain_sort_pairs_u64(mut step_case_pairs)
+
+    let ai: u64 = 0
+    while ai < assertions.len() {
+        let asrt = assertions[ai]
+        if asrt.project_id == project_id {
+            // FK check: assertion must link to an existing step when step_id is non-empty.
+            let sid = asrt.step_id.trim()
+            let step_ok = sid == "" || cov_chain_bsearch_str(step_set, cov_chain_step_key(asrt.case_id, asrt.case_version, sid))
+            if step_ok {
+                summary.assertion_count += 1
+                asrt_case_pairs.push((cov_chain_case_key(asrt.case_id, asrt.case_version), ai))
+                if asrt.assertion_id.trim() != "" {
+                    asrt_key_raw.push(cov_chain_asrt_key(asrt.case_id, asrt.case_version, asrt.assertion_id))
+                }
+            }
+        }
+        ai += 1
     }
-    for ev in evidences {
-        if ev.project_id == project_id { summary.evidence_count += 1 }
+    let asrt_set = cov_chain_sort_str_keys(mut asrt_key_raw)
+    cov_chain_sort_pairs_u64(mut asrt_case_pairs)
+
+    let ei: u64 = 0
+    while ei < evidences.len() {
+        let ev = evidences[ei]
+        if ev.project_id == project_id {
+            // FK check: evidence must reference a real linked assertion and have a non-empty status.
+            let aid = ev.assertion_id.trim()
+            let link_ok = ev.status.trim() != "" && (aid == "" || cov_chain_bsearch_str(asrt_set, cov_chain_asrt_key(ev.case_id, ev.case_version, aid)))
+            if link_ok {
+                summary.evidence_count += 1
+                ev_case_pairs.push((cov_chain_case_key(ev.case_id, ev.case_version), ei))
+            }
+        }
+        ei += 1
     }
+    cov_chain_sort_pairs_u64(mut ev_case_pairs)
+
+    let rni: u64 = 0
+    while rni < runs.len() {
+        if runs[rni].project_id == project_id {
+            runs_case_pairs.push((runs[rni].case_id.clone(), rni))
+        }
+        rni += 1
+    }
+    cov_chain_sort_pairs_u64(mut runs_case_pairs)
+
+    let rci: u64 = 0
+    while rci < recordings.len() {
+        if recordings[rci].project_id == project_id {
+            recs_case_pairs.push((recordings[rci].case_id.clone(), rci))
+        }
+        rci += 1
+    }
+    cov_chain_sort_pairs_u64(mut recs_case_pairs)
 
     for c in cases {
         if c.project_id != project_id { continue }
@@ -288,10 +386,13 @@ priv fn cov_chain_summarize(
         let ob_id = c.obligation_id.trim().clone()
         let ob_type = ""
         let ob_method = ""
-        if cov_chain_find_obligation(obligations, project_id, ob_id) is .Some(ob) {
-            req_id = ob.requirement_id.clone()
-            ob_type = ob.test_type.clone()
-            ob_method = ob.method.clone()
+        if ob_id != "" {
+            if cov_chain_bsearch_pair_first(ob_pairs, ob_id) is .Some(opi_slot) {
+                let ob = obligations[ob_pairs[opi_slot].1]
+                req_id = ob.requirement_id.clone()
+                ob_type = ob.test_type.clone()
+                ob_method = ob.method.clone()
+            }
         }
 
         // Explicit classification only: CaseVersion.test_type/method -> Obligation.test_type/method -> "unspecified".
@@ -299,12 +400,12 @@ priv fn cov_chain_summarize(
         let eff_type = cov_chain_normalize_explicit(if c.test_type.trim() != "" { c.test_type } else { ob_type })
         let eff_method = cov_chain_normalize_explicit(if c.method.trim() != "" { c.method } else { ob_method })
 
-        let step_n = cov_chain_count_steps(steps, project_id, c.case_id, c.case_version)
-        let asrt_n = cov_chain_count_assertions(assertions, project_id, c.case_id, c.case_version)
-        let ev_n = cov_chain_count_evidences(evidences, project_id, c.case_id, c.case_version)
+        let ck = cov_chain_case_key(c.case_id, c.case_version)
+        let step_n = cov_chain_bsearch_pair_count(step_case_pairs, ck)
+        let asrt_n = cov_chain_bsearch_pair_count(asrt_case_pairs, ck)
 
         let bucket_idx: u64 = 0
-        if cov_chain_find_bucket(summary.by_type, eff_type, eff_method) is .Some(idx) {
+        if summary.by_type.find_index({ b => b.test_type == eff_type && b.method == eff_method }) is .Some(idx) {
             bucket_idx = idx
         } else {
             bucket_idx = summary.by_type.len()
@@ -316,6 +417,7 @@ priv fn cov_chain_summarize(
 
         // Draft cases are excluded from designed_count and executed_count.
         if cov_chain_is_draft(c.lifecycle) {
+            let ev_n_draft = cov_chain_bsearch_pair_count(ev_case_pairs, ck)
             summary.draft_count += 1
             summary.by_type[bucket_idx].draft_count += 1
             summary.links.push(cov_chain_LinkRecord {
@@ -328,7 +430,7 @@ priv fn cov_chain_summarize(
                 method: eff_method,
                 step_count: step_n,
                 assertion_count: asrt_n,
-                evidence_count: ev_n,
+                evidence_count: ev_n_draft,
                 verdict: "draft",
                 evidence_status: "draft"
             })
@@ -341,9 +443,39 @@ priv fn cov_chain_summarize(
             kind: cov_chain_resolve_verdict_kind(eff_type, eff_method),
             case_version: c.case_version.clone(),
             recording_version: c.recording_version.clone(),
-            api_version: c.api_version.clone()
+            api_version: c.api_version.clone(),
+            config_version: c.config_version.clone()
         }
-        let vres = verdict_evaluate_case(snap, runs, recordings)
+        let case_runs: Vec<VerdictRunEvidence> = []
+        if cov_chain_bsearch_pair_first(runs_case_pairs, c.case_id) is .Some(rs_pos) {
+            let k = rs_pos
+            while k < runs_case_pairs.len() && runs_case_pairs[k].0 == c.case_id {
+                case_runs.push(runs[runs_case_pairs[k].1].clone())
+                k += 1
+            }
+        }
+        let case_recs: Vec<VerdictRecordingMeta> = []
+        if cov_chain_bsearch_pair_first(recs_case_pairs, c.case_id) is .Some(rc_pos) {
+            let k = rc_pos
+            while k < recs_case_pairs.len() && recs_case_pairs[k].0 == c.case_id {
+                case_recs.push(recordings[recs_case_pairs[k].1].clone())
+                k += 1
+            }
+        }
+        let vres = verdict_evaluate_case(snap, case_runs, case_recs)
+
+        // Count only evidence linked to the matched run (or any valid linked evidence when no run matched).
+        let ev_n: u64 = 0
+        if cov_chain_bsearch_pair_first(ev_case_pairs, ck) is .Some(ev_pos) {
+            let k = ev_pos
+            while k < ev_case_pairs.len() && ev_case_pairs[k].0 == ck {
+                let ev = evidences[ev_case_pairs[k].1]
+                if vres.matched_run_id == "" || ev.run_id == vres.matched_run_id {
+                    ev_n += 1
+                }
+                k += 1
+            }
+        }
 
         summary.designed_count += 1
         summary.by_type[bucket_idx].designed_count += 1
@@ -353,8 +485,8 @@ priv fn cov_chain_summarize(
             summary.assertion_passed_count += 1
             summary.by_type[bucket_idx].executed_count += 1
             summary.by_type[bucket_idx].assertion_passed_count += 1
-            if ob_id != "" && !cov_chain_has_string(covered_obligations, ob_id) {
-                covered_obligations.push(ob_id.clone())
+            if ob_id != "" {
+                covered_ob_raw.push(ob_id.clone())
             }
         } else if vres.current_version_verdict == "failed" {
             summary.executed_count += 1
@@ -390,6 +522,7 @@ priv fn cov_chain_summarize(
         })
     }
 
+    let covered_obligations = cov_chain_sort_str_keys(mut covered_ob_raw)
     summary.execution_rate_bps = cov_chain_rate_bps(summary.executed_count, summary.designed_count)
     summary.assertion_pass_rate_bps = cov_chain_rate_bps(summary.assertion_passed_count, summary.executed_count)
     summary.obligation_coverage_bps = cov_chain_rate_bps(covered_obligations.len(), summary.obligation_count)

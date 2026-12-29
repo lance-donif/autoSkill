@@ -77,6 +77,7 @@ function seedAutoskillDb(dataDir, state) {
       'CREATE TABLE IF NOT EXISTS autoskill_tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, claim_token TEXT NOT NULL DEFAULT \'\', lease_until TEXT NOT NULL DEFAULT \'\', payload_json TEXT NOT NULL)',
       'CREATE TABLE IF NOT EXISTS autoskill_secrets (name TEXT PRIMARY KEY, project_id TEXT NOT NULL, payload_json TEXT NOT NULL)',
       'CREATE TABLE IF NOT EXISTS autoskill_loads (seq INTEGER PRIMARY KEY, project_id TEXT NOT NULL, payload_json TEXT NOT NULL)',
+      'CREATE TABLE IF NOT EXISTS autoskill_run_steps (run_id TEXT NOT NULL, step_index INTEGER NOT NULL, parent_step_index INTEGER NOT NULL DEFAULT -1, role TEXT NOT NULL DEFAULT \'\', action TEXT NOT NULL, status TEXT NOT NULL, evidence_path TEXT NOT NULL DEFAULT \'\', error_code TEXT NOT NULL DEFAULT \'\', recorded_at TEXT NOT NULL DEFAULT \'\', PRIMARY KEY (run_id, step_index))',
     ];
     for (const ddl of ddls) db.exec(ddl);
     db.prepare("INSERT OR REPLACE INTO autoskill_meta (key, value) VALUES ('settings', ?)").run(JSON.stringify(state.settings || {}));
@@ -87,6 +88,8 @@ function seedAutoskillDb(dataDir, state) {
     for (const c of state.cases || []) insCase.run(c.id, c.project_id || '', JSON.stringify(c));
     const insRun = db.prepare('INSERT OR REPLACE INTO autoskill_runs (id, project_id, case_id, status, completed_steps, payload_json) VALUES (?, ?, ?, ?, ?, ?)');
     for (const r of state.runs || []) insRun.run(r.id, r.project_id || '', r.case_id || '', r.status || '', Number(r.completed_steps || 0), JSON.stringify(r));
+    const insStep = db.prepare('INSERT OR REPLACE INTO autoskill_run_steps (run_id, step_index, parent_step_index, role, action, status, evidence_path, error_code, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+    for (const st of state.run_steps || []) insStep.run(st.run_id, Number(st.step_index), Number(st.parent_step_index ?? -1), st.role || '', st.action || '', st.status || '', st.evidence_path || '', st.error_code || '', st.recorded_at || '');
     const insKb = db.prepare('INSERT OR REPLACE INTO autoskill_knowledge (id, project_id, payload_json) VALUES (?, ?, ?)');
     for (const k of state.knowledge || []) insKb.run(k.id, k.project_id || '', JSON.stringify(k));
     const insRec = db.prepare('INSERT OR REPLACE INTO autoskill_recordings (id, project_id, payload_json) VALUES (?, ?, ?)');
@@ -349,6 +352,19 @@ test('4-way consistency: HTTP coverage/matrix, report/view, and export-report --
       report_exported: false,
     },
   ];
+  snapshot.run_steps = [
+    {
+      run_id: 'run-pass-1',
+      step_index: 0,
+      parent_step_index: -1,
+      role: 'default',
+      action: 'goto',
+      status: 'passed',
+      evidence_path: '',
+      error_code: '',
+      recorded_at: '2026-12-29T00:00:00Z',
+    },
+  ];
 
   seedAutoskillDb(dataDir, snapshot);
 
@@ -480,3 +496,103 @@ test('4-way consistency: HTTP coverage/matrix, report/view, and export-report --
   assert.equal(exportedStale.unrun, 1);
   assert.deepEqual(exportedStale.reported_runs, []);
 });
+
+test('T03 evidence parity: missing_evidence downgrades passed, corrupted_evidence flags anomalies, legacy rollback preserves raw rows', async (t) => {
+  if (!existsSync(BLOOD_BIN)) {
+    t.skip(`autoskill-blood binary not found at ${BLOOD_BIN}`);
+    return;
+  }
+  const dataDir = await mkdtemp(join(tmpdir(), 'autoskill-t03-parity-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const pid = 'p-t03-ev';
+  const settings = {
+    theme: 'system', browser: 'system', loopback_only: true, default_timeout_ms: 30000,
+    runner: 'playwright-cli', headed: true, sync_dir: '', error_dir: '',
+    dsh_compaction: { enabled: false, tier: '128k' },
+    jev: { enabled: false, url: '', model: '', auto: true, configured: false },
+  };
+  const project = { id: pid, name: 'T03 Evidence', base_url: 'http://127.0.0.1:9999', environments: [], active_environment_id: '', active_account_id: '', accounts: [] };
+  const cMissing = { id: 'c-miss', project_id: pid, title: 'Missing steps pass', kind: 'ui', oracle_status: 200, json_checks: 0, side_effects: 0, folder_id: '' };
+  const cCorrupt = { id: 'c-corr', project_id: pid, title: 'Corrupt cycle pass', kind: 'ui', oracle_status: 200, json_checks: 0, side_effects: 0, folder_id: '' };
+  const rMiss = { id: 'rec-m', project_id: pid, case_id: 'c-miss', title: 'm', status: 'finalized', steps: [{ label: 'go', action: 'goto', by: 'url', target: '/', value: '/' }], generated_script: '', browser_session: '', activity_revision: 1 };
+  const rCorr = { id: 'rec-c', project_id: pid, case_id: 'c-corr', title: 'c', status: 'finalized', steps: [{ label: 'go', action: 'goto', by: 'url', target: '/', value: '/' }], generated_script: '', browser_session: '', activity_revision: 1 };
+  const cfgVer = canonCfgVer(settings, project);
+  seedAutoskillDb(dataDir, {
+    revision: 1,
+    settings,
+    projects: [project],
+    cases: [cMissing, cCorrupt],
+    recordings: [rMiss, rCorr],
+    runs: [
+      { id: 'run-miss', project_id: pid, case_id: 'c-miss', status: 'passed', reason: '', kind: 'ui', recording_id: 'rec-m', completed_steps: 0, report_exported: false, case_version: canonCaseVer(cMissing), recording_version: canonRecVer(rMiss), api_version: '', config_version: cfgVer, version_scheme: 'AUTOSKILL_CANON_V1' },
+      { id: 'run-corr', project_id: pid, case_id: 'c-corr', status: 'passed', reason: '', kind: 'ui', recording_id: 'rec-c', completed_steps: 2, report_exported: false, case_version: canonCaseVer(cCorrupt), recording_version: canonRecVer(rCorr), api_version: '', config_version: cfgVer, version_scheme: 'AUTOSKILL_CANON_V1' },
+    ],
+    run_steps: [
+      // Deliberate 2-cycle: 0 -> 1 -> 0
+      { run_id: 'run-corr', step_index: 0, parent_step_index: 1, role: 'u', action: 'goto', status: 'passed' },
+      { run_id: 'run-corr', step_index: 1, parent_step_index: 0, role: 'u', action: 'click', status: 'passed' },
+    ],
+  });
+
+  // Canonical mode
+  const { base } = await startServeWithDataDir(t, dataDir);
+  const [mRes, rRes, tRes, vRes] = await Promise.all([
+    fetch(`${base}/api/projects/${pid}/coverage/matrix`).then((r) => r.json()),
+    fetch(`${base}/api/projects/${pid}/report`).then((r) => r.json()),
+    fetch(`${base}/api/projects/${pid}/execution-tree`).then((r) => r.json()),
+    fetch(`${base}/api/projects/${pid}/report/view`).then((r) => r.json()),
+  ]);
+  assert.equal(mRes.evidence_view_mode, 'canonical');
+  assert.equal(mRes.passed_count, 0);
+  assert.equal(mRes.unverified_count, 2);
+  assert.equal(rRes.passed, 0);
+  assert.equal(rRes.unverified, 2);
+  assert.equal(vRes.verdict.passed, 0);
+  assert.equal(vRes.verdict.unverified, 2);
+  assert.equal(mRes.missing_step_evidence_count, 1);
+  assert.equal(mRes.corrupted_evidence_count, 1);
+  assert.equal(tRes.has_step_evidence, true);
+  assert.equal(tRes.summary.cycle_break_count, 1);
+
+  const byId = new Map(mRes.items.map((x) => [x.case_id, x]));
+  assert.equal(byId.get('c-miss').verdict, 'unverified');
+  assert.equal(byId.get('c-miss').evidence_status, 'missing_evidence');
+  assert.equal(byId.get('c-corr').verdict, 'unverified');
+  assert.equal(byId.get('c-corr').evidence_status, 'corrupted_evidence');
+
+  // CLI report matches HTTP exactly
+  const outCli = join(dataDir, 'cli-out');
+  const { stdout: cliOut } = await execFileAsync(BLOOD_BIN, ['report', pid, outCli], {
+    env: { ...process.env, AUTOSKILL_DATA_DIR: dataDir },
+  });
+  const cliSum = JSON.parse(cliOut);
+  assert.equal(cliSum.passed, 0);
+  assert.equal(cliSum.unverified, 2);
+
+  // Legacy rollback mode preserves raw rows and skips step downgrading
+  const legChild = spawn(BLOOD_BIN, ['serve', '0', '0', dataDir], {
+    env: { ...process.env, AUTOSKILL_DATA_DIR: dataDir, AUTOSKILL_HOST_TOKEN: '', AUTOSKILL_EVIDENCE_VIEW_MODE: 'legacy' },
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  t.after(async () => {
+    if (legChild.exitCode === null && legChild.pid) {
+      legChild.kill();
+      await once(legChild, 'close');
+    }
+  });
+  const [legLine] = await once(createInterface({ input: legChild.stdout }), 'line', { signal: AbortSignal.timeout(8000) });
+  const legBase = `http://127.0.0.1:${JSON.parse(legLine).port}`;
+  const legMatrix = await fetch(`${legBase}/api/projects/${pid}/coverage/matrix`).then((r) => r.json());
+  const legTree = await fetch(`${legBase}/api/projects/${pid}/execution-tree`).then((r) => r.json());
+  assert.equal(legMatrix.evidence_view_mode, 'legacy');
+  assert.equal(legMatrix.passed_count, 2);
+  assert.equal(legTree.has_step_evidence, false);
+  assert.deepEqual(legTree.tree, []);
+
+  // Raw autoskill_run_steps rows MUST remain untouched after legacy rollback
+  const dbCheck = new DatabaseSync(join(dataDir, 'autoskill.db'), { readOnly: true });
+  const stepN = dbCheck.prepare('SELECT COUNT(*) AS n FROM autoskill_run_steps').get().n;
+  dbCheck.close();
+  assert.equal(stepN, 2);
+});
+

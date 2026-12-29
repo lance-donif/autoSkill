@@ -107,95 +107,202 @@ priv fn verify_host_bearer(expected: str, auth_header: str) -> bool {
     constant_time_eq(expected, auth_header[7..auth_header.len()])
 }
 
+priv fn is_secret_delim(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 34 || b == 39 || b == 44 || b == 59 || b == 38 || b == 41 || b == 93 || b == 125 || b == 92
+}
+
+priv fn secret_token_end(rest: str, start: u64) -> u64 {
+    if rest[start..rest.len()].starts_with("[REDACTED]") {
+        return start + 10
+    }
+    let i = start
+    while i < rest.len() {
+        if is_secret_delim(rest.byte(i)) { break }
+        i += 1
+    }
+    i
+}
+
 priv fn redact_span(s: str, open: str, close: str) -> str {
     let out = ""
     let rest = s.clone()
-    let guard: u64 = 0
-    while guard < 128 {
+    while true {
         let start = rest.find(open) ?? { out.push(rest); return out }
         out.push(rest[0..start])
         let tail = rest[start..rest.len()]
         let end = tail.find(close) ?? { out.push(tail); return out }
         out.push("[REDACTED]")
         let next = start + end + close.len()
+        if next <= start { out.push(tail); return out }
         rest = rest[next..rest.len()].clone()
-        guard += 1
     }
-    out.push(rest)
     out
 }
 
 priv fn redact_bearer(s: str) -> str {
     let out = ""
     let rest = s.clone()
-    let guard: u64 = 0
-    while guard < 64 {
+    while true {
         let lo = std.text.ascii_lower_str(rest)
         let pos = lo.find("bearer ") ?? { out.push(rest); return out }
         out.push(rest[0..pos])
         out.push("Bearer [REDACTED]")
-        let i = pos + 7
+        let i = secret_token_end(rest, pos + 7)
+        rest = rest[i..rest.len()].clone()
+    }
+    out
+}
+
+priv fn redact_basic_auth(s: str) -> str {
+    let out = ""
+    let rest = s.clone()
+    while true {
+        let lo = std.text.ascii_lower_str(rest)
+        let pos = lo.find("authorization: basic ") ?? { out.push(rest); return out }
+        out.push(rest[0..pos])
+        out.push("Authorization: Basic [REDACTED]")
+        let i = secret_token_end(rest, pos + 21)
+        rest = rest[i..rest.len()].clone()
+    }
+    out
+}
+
+priv fn redact_cookie_header(s: str, key: str, label: str) -> str {
+    let out = ""
+    let rest = s.clone()
+    while true {
+        let lo = std.text.ascii_lower_str(rest)
+        let pos = lo.find(key) ?? { out.push(rest); return out }
+        out.push(rest[0..pos])
+        out.push(label)
+        out.push("[REDACTED]")
+        let i = pos + key.len()
         while i < rest.len() {
             let b = rest.byte(i)
-            if b == 32 || b == 9 || b == 10 || b == 13 || b == 34 || b == 39 || b == 44 || b == 59 { break }
-            i += 1
+            if b == 32 || b == 9 { i += 1 } else { break }
+        }
+        if rest[i..rest.len()].starts_with("[REDACTED]") {
+            i += 10
+        } else {
+            while i < rest.len() {
+                let b = rest.byte(i)
+                if b == 10 || b == 13 || b == 59 || b == 34 || b == 39 || b == 44 || b == 125 || b == 93 || b == 41 { break }
+                i += 1
+            }
         }
         rest = rest[i..rest.len()].clone()
-        guard += 1
     }
-    out.push(rest)
     out
 }
 
 priv fn redact_kv_secret(s: str, key: str) -> str {
     let out = ""
     let rest = s.clone()
-    let guard: u64 = 0
-    while guard < 64 {
+    while true {
         let lo = std.text.ascii_lower_str(rest)
         let pos = lo.find(key) ?? { out.push(rest); return out }
         out.push(rest[0..pos + key.len()])
         out.push("[REDACTED]")
-        let i = pos + key.len()
+        let i = secret_token_end(rest, pos + key.len())
+        rest = rest[i..rest.len()].clone()
+    }
+    out
+}
+
+priv fn redact_json_kv_secret(s: str, key: str) -> str {
+    let out = ""
+    let rest = s.clone()
+    while true {
+        let lo = std.text.ascii_lower_str(rest)
+        let pos = lo.find(key) ?? { out.push(rest); return out }
+        let after_key = pos + key.len()
+        let i = after_key
         while i < rest.len() {
             let b = rest.byte(i)
-            if b == 32 || b == 9 || b == 10 || b == 13 || b == 34 || b == 39 || b == 44 || b == 59 || b == 38 { break }
+            if b == 32 || b == 9 || b == 10 || b == 13 { i += 1 } else { break }
+        }
+        if i >= rest.len() || rest.byte(i) != 58 {
+            // Not followed by ':' — advance safely without altering.
+            out.push(rest[0..after_key])
+            rest = rest[after_key..rest.len()].clone()
+            continue
+        }
+        i += 1
+        while i < rest.len() {
+            let b = rest.byte(i)
+            if b == 32 || b == 9 || b == 10 || b == 13 { i += 1 } else { break }
+        }
+        out.push(rest[0..i])
+        if i < rest.len() && rest.byte(i) == 34 {
+            out.push("\"[REDACTED]\"")
             i += 1
+            while i < rest.len() {
+                let b = rest.byte(i)
+                if b == 92 && i + 1 < rest.len() {
+                    i += 2
+                    continue
+                }
+                if b == 34 {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+        } else {
+            out.push("[REDACTED]")
+            i = secret_token_end(rest, i)
         }
         rest = rest[i..rest.len()].clone()
-        guard += 1
     }
-    out.push(rest)
     out
 }
 
 priv fn neutralize_script_tag(s: str) -> str {
     let out = ""
     let rest = s.clone()
-    let guard: u64 = 0
-    while guard < 64 {
+    while true {
         let lo = std.text.ascii_lower_str(rest)
         let pos = lo.find("<script") ?? { out.push(rest); return out }
         out.push(rest[0..pos])
         out.push("<\\script")
         rest = rest[pos + 7..rest.len()].clone()
-        guard += 1
     }
-    out.push(rest)
     out
+}
+
+priv fn redact_all_secrets(raw: str) -> str {
+    let s = redact_span(raw, "{{SECRET:", "}}")
+    s = redact_span(s, r"${ENV:", "}")
+    s = redact_span(s, r"${TOTP:", "}")
+    s = redact_bearer(s)
+    s = redact_basic_auth(s)
+    s = redact_cookie_header(s, "set-cookie:", "Set-Cookie: ")
+    s = redact_cookie_header(s, "cookie:", "Cookie: ")
+    s = redact_kv_secret(s, "token=")
+    s = redact_kv_secret(s, "api_key=")
+    s = redact_kv_secret(s, "apikey=")
+    s = redact_kv_secret(s, "password=")
+    s = redact_kv_secret(s, "passwd=")
+    s = redact_kv_secret(s, "pwd=")
+    s = redact_kv_secret(s, "client_secret=")
+    s = redact_kv_secret(s, "secret=")
+    for jk in [
+        "\"password\"", "\"passwd\"", "\"pwd\"",
+        "\"token\"", "\"access_token\"", "\"refresh_token\"",
+        "\"api_key\"", "\"apikey\"",
+        "\"secret\"", "\"client_secret\"",
+        "\"authorization\"", "\"cookie\"", "\"set-cookie\""
+    ] {
+        s = redact_json_kv_secret(s, jk)
+    }
+    s = s.replace("-->", "-- >")
+    neutralize_script_tag(s)
 }
 
 priv fn scrub_text(raw: str, max_len: u64) -> str {
     let s = raw.replace("\0", "").replace("\r", " ").replace("\n", " ").replace("\t", " ").trim()
     while s.contains("  ") { s = s.replace("  ", " ") }
-    s = redact_span(s, "{{SECRET:", "}}")
-    s = redact_span(s, r"${ENV:", "}")
-    s = redact_span(s, r"${TOTP:", "}")
-    s = redact_bearer(s)
-    s = redact_kv_secret(s, "token=")
-    s = redact_kv_secret(s, "api_key=")
-    s = s.replace("-->", "-- >")
-    s = neutralize_script_tag(s)
+    s = redact_all_secrets(s)
     if s.len() > max_len {
         if max_len <= 3 {
             let cut = s.floor_char_boundary(max_len)
@@ -211,14 +318,7 @@ priv fn scrub_text(raw: str, max_len: u64) -> str {
 
 priv fn scrub_multiline(raw: str, max_len: u64) -> str {
     let s = raw.replace("\0", "").replace("\r\n", "\n").replace("\r", "\n")
-    s = redact_span(s, "{{SECRET:", "}}")
-    s = redact_span(s, r"${ENV:", "}")
-    s = redact_span(s, r"${TOTP:", "}")
-    s = redact_bearer(s)
-    s = redact_kv_secret(s, "token=")
-    s = redact_kv_secret(s, "api_key=")
-    s = s.replace("-->", "-- >")
-    s = neutralize_script_tag(s)
+    s = redact_all_secrets(s)
     if s.len() > max_len {
         if max_len <= 3 {
             let cut = s.floor_char_boundary(max_len)
@@ -292,7 +392,7 @@ priv fn normalize_run_status(s: str) -> str {
 }
 
 priv fn is_terminal_status(s: str) -> bool {
-    s == "passed" || s == "failed" || s == "cancelled"
+    s == "passed" || s == "failed" || s == "blocked" || s == "cancelled"
 }
 
 priv fn pass_rate_bps(passed: u64, failed: u64) -> Option<u64> {

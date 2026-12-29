@@ -15,7 +15,7 @@ test('skill report counts only current evidence and partitions failures', t => {
   const dir = mkdtempSync(join(tmpdir(), 'autoskill-report-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const state = { projects: [{ id: 'p', name: 'P' }], cases: [], recordings: [], runs: [] };
-  const expected = { passed: 0, failed: 0, unrun: 0, bugs: 0, locator_issues: 0, reported_runs: [] };
+  const expected = { passed: 0, failed: 0, blocked: 0, unrun: 0, bugs: 0, locator_issues: 0, reported_runs: [] };
   const rows = [];
   const labels = { passed: '通过', failed: '失败', blocked: '阻塞', other: '未执行' };
   const reasons = ['assert_text_failed', 'locator_not_found', 'iframe_context_timeout',
@@ -43,7 +43,9 @@ test('skill report counts only current evidence and partitions failures', t => {
 
         const visible = link === 'unlinked' || link === 'current' ? status : 'other';
         const terminal = visible === 'passed' || visible === 'failed';
-        expected[terminal ? visible : 'unrun']++;
+        if (terminal) expected[visible]++;
+        else if (visible === 'blocked') expected.blocked++;
+        else expected.unrun++;
         if (link === 'current' && terminal) expected.reported_runs.push(run.id);
         const locator = reason !== 'assert_text_failed';
         if (visible === 'failed') expected[locator ? 'locator_issues' : 'bugs']++;

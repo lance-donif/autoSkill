@@ -227,13 +227,27 @@ function buildXlsx(sheetName, headers, rows) {
 // ---------- Human-readable prose sanitizer (ZERO xpath/css/testid/@ref/secrets) ----------
 const SECRET_PATTERNS = [
   /\{\{SECRET:[^}]*\}\}/g,
+  /\$\{ENV:[^}]*\}/g,
   /\$\{TOTP:[^}]*\}/g,
-  /Bearer\s+[A-Za-z0-9._\-]{6,}/gi,
+  /Bearer\s+[^\s"'`,;&)\]}\\]+/gi,
+  /Authorization:\s*Basic\s+[^\s"'`,;&)\]}\\]+/gi,
+  /(Set-Cookie|Cookie):\s*[^;\r\n"',}\])]+/gi,
+  /\b(client_secret|password|passwd|pwd|api_key|apikey|access_token|refresh_token|token|secret)=([^\s"'`,;&)\]}\\]+)/gi,
+  /"(password|passwd|pwd|token|access_token|refresh_token|api_key|apikey|secret|client_secret|authorization|cookie|set-cookie)"\s*:\s*"(?:\\.|[^"\\])*"/gi,
+  /"(password|passwd|pwd|token|access_token|refresh_token|api_key|apikey|secret|client_secret|authorization|cookie|set-cookie)"\s*:\s*([^\s"',}\])]+)/gi,
 ];
 
 function scrubSecrets(s) {
   let out = String(s ?? '');
-  for (const re of SECRET_PATTERNS) out = out.replace(re, '[已脱敏]');
+  out = out.replace(/\{\{SECRET:[^}]*\}\}/g, '[已脱敏]');
+  out = out.replace(/\$\{ENV:[^}]*\}/g, '[已脱敏]');
+  out = out.replace(/\$\{TOTP:[^}]*\}/g, '[已脱敏]');
+  out = out.replace(/Bearer\s+[^\s"'`,;&)\]}\\]+/gi, 'Bearer [已脱敏]');
+  out = out.replace(/Authorization:\s*Basic\s+[^\s"'`,;&)\]}\\]+/gi, 'Authorization: Basic [已脱敏]');
+  out = out.replace(/(Set-Cookie|Cookie):\s*[^;\r\n"',}\])]+/gi, '$1: [已脱敏]');
+  out = out.replace(/\b(client_secret|password|passwd|pwd|api_key|apikey|access_token|refresh_token|token|secret)=([^\s"'`,;&)\]}\\]+)/gi, '$1=[已脱敏]');
+  out = out.replace(/"(password|passwd|pwd|token|access_token|refresh_token|api_key|apikey|secret|client_secret|authorization|cookie|set-cookie)"\s*:\s*"(?:\\.|[^"\\])*"/gi, '"$1":"[已脱敏]"');
+  out = out.replace(/"(password|passwd|pwd|token|access_token|refresh_token|api_key|apikey|secret|client_secret|authorization|cookie|set-cookie)"\s*:\s*([^\s"',}\])]+)/gi, (m, k, v) => (v.startsWith('"') ? m : `"${k}":[已脱敏]`));
   return out;
 }
 
@@ -444,9 +458,21 @@ let streamXlsx = args.stdoutXlsx;
 let state;
 let precomputedSummary = null;
 
+let precomputedItemsByCase = new Map();
+
 if (args.viewJsonPath) {
-  const raw = JSON.parse(readFileSync(args.viewJsonPath, 'utf8'));
+  const rawText = args.viewJsonPath === '-'
+    ? readFileSync(0, 'utf8')
+    : readFileSync(args.viewJsonPath, 'utf8');
+  const raw = JSON.parse(rawText);
   precomputedSummary = raw && typeof raw.summary === 'object' && raw.summary !== null ? raw.summary : null;
+  if (Array.isArray(raw?.items)) {
+    for (const it of raw.items) {
+      if (it && typeof it.case_id === 'string' && it.case_id.trim()) {
+        precomputedItemsByCase.set(it.case_id.trim(), it);
+      }
+    }
+  }
   if (raw.project && !Array.isArray(raw.projects)) {
     state = {
       projects: [raw.project],
@@ -580,23 +606,42 @@ let totalUiSteps = 0;
 
 cases.forEach((c, idx) => {
   const cm = caseMetaMap.get(c.id) || {};
-  const hasPrecomputedVerdict = Boolean(args.viewJsonPath && typeof c.verdict === 'string' && c.verdict.trim());
+  const preItem = precomputedItemsByCase.get(c.id) || null;
+  const effVerdictRaw = preItem && typeof preItem.verdict === 'string' && preItem.verdict.trim()
+    ? preItem.verdict.trim()
+    : (args.viewJsonPath && typeof c.verdict === 'string' && c.verdict.trim() ? c.verdict.trim() : '');
+  const effEvidenceStatus = preItem && typeof preItem.evidence_status === 'string' && preItem.evidence_status.trim()
+    ? preItem.evidence_status.trim()
+    : (typeof c.evidence_status === 'string' ? c.evidence_status.trim() : '');
+  const effMatchedRunId = preItem && typeof preItem.matched_run_id === 'string'
+    ? preItem.matched_run_id.trim()
+    : (typeof c.matched_run_id === 'string' ? c.matched_run_id.trim() : '');
+  const hasPrecomputedVerdict = Boolean(args.viewJsonPath && effVerdictRaw);
   const rec = hasPrecomputedVerdict ? null : latestRec(c.id);
   const candidate = hasPrecomputedVerdict ? null : latestRun(c.id);
   let run = null;
   let st = '未执行';
   if (hasPrecomputedVerdict) {
-    st = verdictZh(c.verdict) || c.verdict.trim();
+    st = verdictZh(effVerdictRaw) || effVerdictRaw;
+    if (effMatchedRunId && (effVerdictRaw === 'passed' || effVerdictRaw === 'failed')) {
+      reportedRuns.push(effMatchedRunId);
+    }
   } else {
     const candidateRecId = typeof candidate?.recording_id === 'string' ? candidate.recording_id.trim() : '';
     const hasValidRecId = candidateRecId.length > 0;
-    // Empty recording_id is never a valid match for a recorded case or a run without matching recording.
-    run = candidate && hasValidRecId
-      ? (rec && candidateRecId === rec.id ? candidate : null)
-      : (!args.viewJsonPath && candidate && candidate.recording_id === undefined
-          ? candidate
-          : (!rec && c.kind === 'api' && candidate && candidate.recording_id === undefined ? candidate : null));
-    if (run && hasValidRecId && ['passed', 'failed'].includes(run.status)) reportedRuns.push(run.id);
+    const isApiCase = c.kind === 'api';
+    const isBlockedRun = String(candidate?.status || '').toLowerCase() === 'blocked';
+    const isBlockedUnrecorded = isBlockedRun && !hasValidRecId;
+    // API cases and unrecorded blocked runs do not require a UI recording_id.
+    // UI passed/failed/blocked runs WITH a recording_id MUST match the finalized recording_id.
+    run = !candidate
+      ? null
+      : (isApiCase || isBlockedUnrecorded)
+        ? candidate
+        : hasValidRecId
+          ? (rec && candidateRecId === rec.id ? candidate : null)
+          : (!args.viewJsonPath && candidate.recording_id === undefined ? candidate : null);
+    if (run && (hasValidRecId || isApiCase) && ['passed', 'failed'].includes(run.status)) reportedRuns.push(run.id);
     st = run ? statusZh(run.status) : '未执行';
   }
   if (st === '通过') passCount++;
@@ -630,13 +675,13 @@ cases.forEach((c, idx) => {
     }
   }
 
-  const rawReason = String(run?.reason ?? c.reason ?? '');
+  const rawReason = scrubSecrets(String(preItem?.reason ?? run?.reason ?? c.reason ?? ''));
   const isLocatorIssue = /^(iframe_context_timeout|locator_not_found|replay_timeout|playwright_cli_)/.test(rawReason);
   let bugId = cm.bug_id || '';
   if (st === '失败' && !isLocatorIssue && !bugId) {
     bugId = `BUG-${String(bugs.length + 1).padStart(3, '0')}`;
   }
-  const actualText = cm.actual || (c.actual ? String(c.actual) : (run ? humanizeReason(run.reason) : (hasPrecomputedVerdict ? (rawReason ? humanizeReason(rawReason) : st) : '尚未执行')));
+  const actualText = scrubSecrets(cm.actual || (c.actual ? String(c.actual) : (run ? humanizeReason(run.reason) : (hasPrecomputedVerdict ? (rawReason ? humanizeReason(rawReason) : st) : '尚未执行'))));
   if (st === '失败') {
     const entry = {
       id: isLocatorIssue ? `LOC-${String(locatorIssues.length + 1).padStart(3, '0')}` : bugId,
@@ -646,15 +691,13 @@ cases.forEach((c, idx) => {
       module: cm.module || (c.kind === 'api' ? '核心接口' : '核心流程'),
       steps: stripTechnicalLocators(stepsText),
       expected: stripTechnicalLocators(expectedText),
-      actual: actualText,
+      actual: stripTechnicalLocators(actualText),
     };
     if (isLocatorIssue) locatorIssues.push(entry);
     else bugs.push(entry);
   }
 
-  const evidenceNote = typeof c.evidence_status === 'string' && c.evidence_status.trim()
-    ? `证据状态：${c.evidence_status.trim()}`
-    : '';
+  const evidenceNote = effEvidenceStatus ? `证据状态：${effEvidenceStatus}` : '';
   const defaultNote = [rec ? `共 ${rec.steps.length} 步自动校验` : '', evidenceNote].filter(Boolean).join(' · ');
 
   xlsxRows.push([
@@ -687,12 +730,12 @@ if (streamXlsx) {
 mkdirSync(outDir, { recursive: true });
 writeFileSync(xlsxPath, workbook);
 
-const finalCases = precomputedSummary?.cases ?? cases.length;
+const finalCases = precomputedSummary?.total_cases ?? precomputedSummary?.cases ?? cases.length;
 const finalPassed = precomputedSummary?.passed ?? passCount;
 const finalFailed = precomputedSummary?.failed ?? failCount;
 const finalBlocked = precomputedSummary?.blocked ?? blockedCount;
 const finalUnverified = precomputedSummary?.unverified ?? unverifiedCount;
-const finalUnrun = precomputedSummary?.unrun ?? (args.viewJsonPath ? unrunCount : (unrunCount + blockedCount));
+const finalUnrun = precomputedSummary?.unrun ?? unrunCount;
 const finalTotalUiSteps = precomputedSummary?.total_ui_steps ?? totalUiSteps;
 const finalBugs = precomputedSummary?.bugs ?? bugs.length;
 const finalLocatorIssues = precomputedSummary?.locator_issues ?? locatorIssues.length;

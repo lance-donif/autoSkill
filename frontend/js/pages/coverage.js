@@ -27,8 +27,12 @@ const EXECUTION_LABELS = {
   failed: ['fail', '失败', 'x'],
   blocked: ['blocked', '受阻', 'blocked'],
   unverified: ['idle', '未验证', 'info'],
+  missing_evidence: ['idle', '缺步骤证据', 'warn'],
+  corrupted_evidence: ['fail', '证据异常', 'x'],
   stale: ['blocked', '证据过期', 'warn'],
+  stale_evidence: ['blocked', '证据过期', 'warn'],
   not_run: ['idle', '未执行', 'info'],
+  unrun: ['idle', '未执行', 'info'],
   not_replayed: ['idle', '未冷启回放', 'info'],
   not_automatable: ['idle', '人工用例', 'info'],
   undesigned: ['idle', '未设计', 'info'],
@@ -67,6 +71,8 @@ function readSummaryBadges(matrix) {
     unknownScope: matrix?.unknown_scope?.count ?? summary.unknown_scope_count ?? 0,
     excluded: matrix?.excluded?.count ?? summary.excluded_count ?? 0,
     evidenceComplete: summary.evidence_complete_count ?? 0,
+    missingStepEvidence: matrix?.missing_step_evidence_count ?? summary.missing_step_evidence_count ?? 0,
+    corruptedEvidence: matrix?.corrupted_evidence_count ?? summary.corrupted_evidence_count ?? 0,
     casesTotal: summary.cases_total ?? 0,
   };
 }
@@ -81,12 +87,12 @@ function normalizeSingleTraceRow(row, index) {
     scenario_name: row.scenario_name || '',
     method: row.method || row.technique || row.design_method || '—',
     case_id: row.case_id || row.case || '',
-    execution: String(row.execution || row.execution_status || 'not_run').toLowerCase(),
-    assertion: String(assertionRaw).toLowerCase(),
+    execution: String(row.verdict || row.execution || row.execution_status || row.status || 'not_run').toLowerCase(),
+    assertion: String(row.step_evidence_status || assertionRaw).toLowerCase(),
     replay: String(row.replay || row.replay_status || 'not_replayed').toLowerCase(),
     evidence_complete: Boolean(row.evidence_complete),
     out_of_scope: Boolean(row.out_of_scope),
-    run_id: row.run_id || '',
+    run_id: row.matched_run_id || row.run_id || '',
   };
 }
 
@@ -182,7 +188,9 @@ function OutcomeBadges({ badges }) {
     h('span', { class: 'status idle' }, h(Glyph, { name: 'info' }), `待核实 ${fmtNumber(badges.unverified)}`),
     h('span', { class: 'tag action' }, `未知范围 ${fmtNumber(badges.unknownScope)}`),
     h('span', { class: 'tag' }, `排除项 ${fmtNumber(badges.excluded)}`),
-    h('span', { class: 'tag accent' }, `证据完整 ${fmtNumber(badges.evidenceComplete)} / ${fmtNumber(badges.casesTotal)}`));
+    h('span', { class: 'tag accent' }, `证据完整 ${fmtNumber(badges.evidenceComplete)} / ${fmtNumber(badges.casesTotal)}`),
+    badges.missingStepEvidence > 0 && h('span', { class: 'status idle', role: 'status' }, h(Glyph, { name: 'info' }), `缺步骤证据 ${fmtNumber(badges.missingStepEvidence)}`),
+    badges.corruptedEvidence > 0 && h('span', { class: 'status fail', role: 'alert' }, h(Glyph, { name: 'x' }), `证据异常 ${fmtNumber(badges.corruptedEvidence)}`));
 }
 
 function matchesRowFilter(row, filter) {
