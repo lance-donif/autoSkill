@@ -465,7 +465,7 @@ priv fn kb_search_fts_db_path(data_dir: str, project_id: str) -> Option<str> {
 
 priv fn kb_search_fts_ensure_schema(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
     let _ = db.exec(
-        "CREATE VIRTUAL TABLE IF NOT EXISTS kb_fts USING fts5(rel_path UNINDEXED, doc_id, doc_type, status, content_revision UNINDEXED, body, tokenize='unicode61')"
+        "CREATE VIRTUAL TABLE IF NOT EXISTS kb_fts USING fts5(rel_path, doc_id, doc_type, status, content_revision, body, tokenize='unicode61')"
     ) ?? return false
     true
 }
@@ -634,6 +634,9 @@ priv fn kb_search_ripgrep(
     }
     let bin = if rg_bin.trim() == "" { "rg" } else { rg_bin.trim() }
     let cmd = std.sys.command(bin)
+    cmd.args.push("--no-config")
+    cmd.args.push("--ignore-case")
+    cmd.args.push("--files-with-matches")
     cmd.args.push("--no-ignore")
     cmd.args.push("--hidden")
     cmd.args.push("--fixed-strings")
@@ -713,7 +716,7 @@ priv fn kb_search_fts_query(
     let fts_q = kb_search_fts_escape_query(needle)
     let params = [bsqlite.OwnedVal.text(fts_q)]
     let rs = db.query_params(
-        "SELECT rel_path, doc_id, doc_type, status, content_revision, body FROM kb_fts WHERE kb_fts MATCH ? LIMIT 100",
+        "SELECT rel_path, doc_id, doc_type, status, content_revision, body FROM kb_fts WHERE kb_fts MATCH ?",
         params,
     ) ?? return .None
     let hits: Vec<KbSearchHit> = []

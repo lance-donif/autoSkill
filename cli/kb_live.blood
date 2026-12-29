@@ -1,0 +1,216 @@
+namespace autoskill_bin
+
+// The SQLite projection carries display metadata only. Each read reloads bytes
+// from Markdown. A durable per-project marker prevents deleted files from
+// being imported again from the legacy projection after a restart.
+priv fn kb_safe_path(base: str, rel: str, dir: bool) -> bool needs { std.sys.Fs } {
+    let path = base.clone()
+    let parts = rel.split("/")
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i]
+        if seg == "" || seg == "." || seg == ".." || seg.contains("\\") || seg.contains(":") || kb_file_has_control_char(seg) { return false }
+        path = std.path.join(path, seg)
+        i += 1
+        if kb_file_exists_any(path) {
+            let st = std.sys.Fs.lstat(path) ?? return false
+            if i < parts.len() || dir {
+                if !(st.kind is .Dir) { return false }
+            } else if !(st.kind is .File) { return false }
+        }
+    }
+    true
+}
+
+priv fn kb_unlock(move fd: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.close(move fd) ?? return
+}
+
+priv fn kb_rel(id: str) -> str {
+    if id.ends_with(".md") { id.clone() } else { "$id.md" }
+}
+
+priv fn kb_live_path(dir: str, pid: str, id: str) -> bool needs { std.sys.Fs } {
+    let rel = kb_rel(id)
+    if !is_valid_id(pid) || id.contains("%") || id.trim() == "" || id == "." || id == ".." || id.ends_with("/") || id.ends_with("/..") || id.ends_with("/.") || kb_file_is_archive_path(rel) { return false }
+    if !(kb_file_validate_rel_path(rel) is .Some(_)) { return false }
+    kb_safe_path(dir, "projects/$pid/knowledge/$rel", false)
+}
+
+priv fn kb_prepare(dir: str, pid: str, legacy: Vec<KnowledgeItem>) -> bool needs { std.sys.Fs } {
+    let .Some(root) = kb_file_root(dir, pid) else { return false }
+    if !kb_safe_path(dir, "projects/$pid/knowledge", true) || !kb_safe_path(dir, "projects/$pid/.kb-migrated.json", false) { return false }
+    let marker = std.path.join(std.path.join(std.path.join(dir, "projects"), pid), ".kb-migrated.json")
+    if kb_file_exists_any(marker) { return true }
+    if !kb_file_ensure_dir(root) { return false }
+    let migrated: Vec<str> = []
+    for item in legacy {
+        if item.project_id != pid { continue }
+        if !kb_live_path(dir, pid, item.id) { return false }
+        let rel = kb_rel(item.id)
+        let path = std.path.join(root, rel)
+        let rev = kb_file_content_revision(item.content)
+        if !kb_file_exists_any(path) {
+            if !kb_file_save_checked(dir, pid, rel, item.content, "new").ok { return false }
+        }
+        let .Some(raw) = kb_file_read_checked(path) else { return false }
+        let actual = kb_file_content_revision(raw)
+        migrated.push("$rel $rev $actual")
+    }
+    std.sys.Fs.write_atomic(marker, std.json.encode(migrated)) ?? return false
+    true
+}
+
+priv fn kb_refresh(dir: str, mut state: PersistedState) -> bool needs { std.sys.Fs } {
+    if !kb_safe_path(dir, "projects", true) { return false }
+    let ids: Vec<str> = []
+    for k in state.knowledge {
+        if is_valid_id(k.project_id) && !ids.any({ s => s == k.project_id }) { ids.push(k.project_id.clone()) }
+    }
+    let projects = std.path.join(dir, "projects")
+    if kb_file_exists_any(projects) {
+        let dirs = std.sys.Fs.list(projects) ?? return false
+        for entry in dirs {
+            let pid = entry.name
+            if is_valid_id(pid) && !ids.any({ s => s == pid }) && kb_safe_path(dir, "projects/$pid/knowledge", true) && kb_file_exists_any(std.path.join(std.path.join(projects, pid), "knowledge")) { ids.push(pid.clone()) }
+        }
+    }
+    let items: Vec<KnowledgeItem> = []
+    for pid in ids {
+        if !kb_prepare(dir, pid, state.knowledge) { return false }
+        let .Some(root) = kb_file_root(dir, pid) else { return false }
+        let files: Vec<str> = []
+        kb_file_collect_md_files(root, "", mut files, 0)
+        for rel in files {
+            if !kb_live_path(dir, pid, rel) { return false }
+            let .Some(raw) = kb_file_read_checked(std.path.join(root, rel)) else { return false }
+            let id = rel[0..rel.len() - 3].clone()
+            let item = KnowledgeItem { id: id.clone(), project_id: pid.clone(), category: "general", title: id.clone(), content: raw }
+            if state.knowledge.find_index({ k => k.project_id == pid && kb_rel(k.id) == rel }) is .Some(idx) {
+                item.title = state.knowledge[idx].title.clone()
+                item.category = state.knowledge[idx].category.clone()
+                item.id = state.knowledge[idx].id.clone()
+            }
+            items.push(item)
+        }
+    }
+    state.knowledge = items
+    true
+}
+
+priv fn kb_apply_one(dir: str, before: Vec<KnowledgeItem>, after: Vec<KnowledgeItem>) -> KbFileResult needs { std.sys.Fs } {
+    for k in after {
+        let rev = "new"
+        if before.find_index({ old => old.id == k.id && old.project_id == k.project_id }) is .Some(i) {
+            if k.content == before[i].content { continue }
+            rev = kb_file_content_revision(before[i].content)
+        }
+        if !kb_live_path(dir, k.project_id, k.id) || !kb_prepare(dir, k.project_id, before) { return kb_file_fail(400, "invalid_path", k.id) }
+        return kb_file_save_checked(dir, k.project_id, kb_rel(k.id), k.content, rev)
+    }
+    for k in before {
+        if !after.any({ n => n.id == k.id && n.project_id == k.project_id }) {
+            if !kb_live_path(dir, k.project_id, k.id) || !kb_safe_path(dir, "projects/${k.project_id}/knowledge/.archive/${kb_rel(k.id)}", false) { return kb_file_fail(400, "invalid_path", k.id) }
+            return kb_file_archive_delete(dir, k.project_id, kb_rel(k.id), kb_file_content_revision(k.content))
+        }
+    }
+    KbFileResult { ok: true, status: 200 }
+}
+
+priv fn kb_index_safe(dir: str, pid: str) -> bool needs { std.sys.Fs } {
+    if !is_valid_id(pid) { return false }
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        if !kb_safe_path(dir, "projects/$pid/knowledge_fts.db$suffix", false) { return false }
+    }
+    true
+}
+
+// Native MATCH is token-based. Check every candidate against the authoritative
+// file, supplement substring/path hits and drop deleted or stale indexed rows.
+priv fn kb_live_search(dir: str, items: Vec<KnowledgeItem>, pid: str, query: str, route: str, panel: bool) -> str needs { std.sys.Fs, std.sys.Process } {
+    let q = KbSearchQuery { project_id: pid.clone(), query: query.clone(), limit: items.len() + 1 }
+    let choice = if route == "fts5" && !kb_index_safe(dir, pid) { "rg" } else { route }
+    let result = kb_search_execute(dir, q, "rg", choice)
+    let matches: Vec<KnowledgeItem> = []
+    let supplemental: u64 = 0
+    let native: u64 = 0
+    for hit in result.hits {
+        if items.find_index({ k => k.project_id == pid && kb_rel(k.id) == hit.rel_path }) is .Some(idx) {
+            let k = items[idx]
+            if kb_file_content_revision(k.content) == hit.content_revision
+                && (kb_search_text_matches(k.content, query) || kb_search_text_matches(k.title, query) || kb_search_text_matches(k.category, query) || kb_search_text_matches(k.id, query)) {
+                matches.push(k.clone())
+                native += 1
+            }
+        }
+    }
+    for item in items {
+        if item.project_id != pid || matches.any({ k => k.id == item.id }) { continue }
+        if !kb_search_text_matches(item.content, query) && !kb_search_text_matches(item.title, query) && !kb_search_text_matches(item.category, query) && !kb_search_text_matches(item.id, query) { continue }
+        supplemental += 1
+        matches.push(item.clone())
+    }
+    let i: u64 = 0
+    while i < matches.len() {
+        let j = i + 1
+        while j < matches.len() {
+            if matches[j].id < matches[i].id {
+                let tmp = matches[i].clone()
+                matches[i] = matches[j].clone()
+                matches[j] = tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+    let json = if panel { knowledge_list_json(matches) } else { "{\"items\":${std.json.encode(matches)},\"total\":${matches.len()}}" }
+    let fields = json[0..json.len() - 1]
+    "$fields,\"route_used\":${std.json.encode(result.route_used)},\"degraded\":${result.degraded},\"reason\":${std.json.encode(result.reason)},\"native\":$native,\"supplemental\":$supplemental}"
+}
+
+priv fn kb_live_route(req: HttpRequest, stored: PersistedState, token: str, dir: str, mode: str, store_mode: str) -> RouteResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let p = req.path
+    if !(p.starts_with("/api/knowledge") || p.starts_with("/api/project-materials/") || p.starts_with("/api/projects/") && p.contains("/knowledge")) {
+        return route_request_with_mode(req, stored, token, dir, mode)
+    }
+    if !validate_request_boundary(req.host, req.origin) { return rr_err(403, "Forbidden", "untrusted_host_or_origin", stored) }
+    if store_mode == "readonly_legacy" || store_inspect_status(dir).format == "legacy_kv" {
+        if req.method == "GET" { return route_request_with_mode(req, stored, token, dir, mode) }
+        return rr_err(503, "Unavailable", "readonly_store", stored)
+    }
+    if req.method != "GET" {
+        if token != "" && !verify_host_bearer(token, req.auth) { return rr_err(401, "Unauthorized", "invalid_or_missing_bearer_token", stored) }
+    }
+    if !kb_safe_path(dir, ".kb.lock", false) { return rr_err(400, "Bad Request", "invalid_lock_path", stored) }
+    let fd = std.sys.Fs.open(std.path.join(dir, ".kb.lock"), .Append) ?? return rr_err(500, "Error", "lock_failed", stored)
+    defer kb_unlock(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) ?? return rr_err(409, "Conflict", "kb_busy", stored)
+    let (ok, state, _, _) = store_load_state_ex(dir, store_mode)
+    if !ok { return rr_err(503, "Unavailable", "kb_reload_failed", stored) }
+    if !kb_refresh(dir, mut state) { return rr_err(400, "Bad Request", "invalid_knowledge_root", stored) }
+    let pid = url_decode(extract_project_subpath(p, "/knowledge-search"))
+    if req.method == "GET" && pid != "" {
+        if !is_valid_id(pid) || !kb_safe_path(dir, "projects/$pid/knowledge", true) { return rr_err(400, "Bad Request", "invalid_project_id", stored) }
+        let body = kb_live_search(dir, state.knowledge, pid, url_decode(query_param(req.query, "q")), query_param(req.query, "route"), true)
+        return rr(200, "OK", body, stored, false)
+    }
+    let res = route_request_with_mode(req, state, token, dir, mode)
+    if !res.dirty { return res }
+    let r = kb_apply_one(dir, state.knowledge, res.state.knowledge)
+    if !r.ok { return rr(r.status, "Error", std.json.encode(r), stored, false) }
+    let next = res.state.clone()
+    kb_project_cache(mut next)
+    let (saved, err, detail) = store_save_state_ex(dir, mut next, store_mode, std.time.format_rfc3339(std.sys.Clock.wall()))
+    if !saved { return RouteResult { response: store_err_http_response(err, detail), state: stored.clone(), dirty: false } }
+    RouteResult { response: res.response.clone(), state: next, dirty: false }
+}
+
+// Schema v2 still keys its legacy display cache by ID alone. Ambiguous IDs
+// remain exclusively in their respective Markdown roots, never last-writer-wins.
+priv fn kb_project_cache(mut state: PersistedState) {
+    let projected: Vec<KnowledgeItem> = []
+    for item in state.knowledge {
+        if !state.knowledge.any({ k => k.id == item.id && k.project_id != item.project_id }) { projected.push(item.clone()) }
+    }
+    state.knowledge = projected
+}

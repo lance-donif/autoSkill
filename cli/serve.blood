@@ -25,6 +25,8 @@ priv enum ReadOutcome {
 
 @derive(std.Json)
 priv struct IdReq {
+    project_id: str = ""
+    expected_revision: str = ""
     id: str
 }
 
@@ -977,6 +979,10 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
     }
     if m == "POST" && p == "/api/knowledge/upsert" {
         let parsed = std.json.decode<KbUpsertBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        if !is_valid_id(parsed.project_id) { return rr_err(400, "Bad Request", "invalid_project_id", state) }
+        if parsed.id.trim() != "" && state.knowledge.any({ k => k.id == parsed.id.trim() && k.project_id != parsed.project_id }) {
+            return rr_err(409, "Conflict", "project_isolation_conflict", state)
+        }
         let exp_rev = parsed.expected_revision.trim()
         if exp_rev != "" {
             if state.knowledge.find_index({ k => k.id == parsed.id.trim() }) is .Some(kidx) {
@@ -998,7 +1004,11 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
     if m == "DELETE" && p == "/api/knowledge" {
         let parsed = std.json.decode<IdReq>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
         let next = state.clone()
-        if !kb_delete(mut next, parsed.id) { return rr_err(404, "Not Found", "kb_not_found", state) }
+        if state.knowledge.find_index({ k => k.id == parsed.id && (parsed.project_id == "" || k.project_id == parsed.project_id) }) is .Some(idx) {
+            if parsed.project_id == "" && state.knowledge.any({ k => k.id == parsed.id && k.project_id != state.knowledge[idx].project_id }) { return rr_err(409, "Conflict", "ambiguous_knowledge_id", state) }
+            if parsed.expected_revision != "" && parsed.expected_revision != kb_file_content_revision(state.knowledge[idx].content) { return rr_err(409, "Conflict", "revision_conflict", state) }
+        }
+        if !kb_delete_scoped(mut next, parsed.id, parsed.project_id) { return rr_err(404, "Not Found", "kb_not_found", state) }
         return rr(200, "OK", "{\"ok\":true,\"deleted\":${std.json.encode(parsed.id)}}", next, true)
     }
     if m == "GET" && p == "/api/recordings" {
@@ -1234,6 +1244,7 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
                 }
                 if m == "POST" {
                     let body = std.json.decode<PmKnowledgeCreateBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+                    if body.name != "" && !(kb_file_validate_rel_path(body.name) is .Some(_)) { return rr_err(400, "Bad Request", "invalid_path", state) }
                     let raw_id = if body.id.trim() != "" {
                         body.id.trim().clone()
                     } else if body.name.trim() != "" {
@@ -1244,6 +1255,7 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
                     }
                     if raw_id != "" {
                         if state.knowledge.find_index({ k => k.id == raw_id }) is .Some(eidx) {
+                            if state.knowledge[eidx].project_id == pm_pid { return rr_err(409, "Conflict", "already_exists", state) }
                             if state.knowledge[eidx].project_id != pm_pid {
                                 return rr_err_code(409, "Conflict", "project_isolation_conflict", "knowledge_id_belongs_to_other_project", state)
                             }
@@ -1306,7 +1318,7 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
                         }
                     }
                     let next = state.clone()
-                    if !kb_delete(mut next, kid) { return rr_err(404, "Not Found", "knowledge_not_found", state) }
+                    if !kb_delete_scoped(mut next, kid, pm_pid) { return rr_err(404, "Not Found", "knowledge_not_found", state) }
                     return rr(200, "OK", "{\"ok\":true,\"deleted\":${std.json.encode(kid)},\"project_id\":${std.json.encode(pm_pid)}}", next, true)
                 }
             }
@@ -2075,7 +2087,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                     } else {
                         let (l_ok, fresh, l_err, l_msg) = store_load_state_ex(data_dir, store_mode)
                         if l_ok {
-                            let res = route_request_with_mode(req, fresh, token, data_dir, version_mode)
+                            let res = kb_live_route(req, fresh, token, data_dir, version_mode, store_mode)
                             if res.dirty {
                                 let next_st = res.state.clone()
                                 let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())

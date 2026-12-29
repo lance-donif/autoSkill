@@ -658,10 +658,18 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
         }
     }
     if status == "failed" {
+        if !kb_safe_path(data_dir, ".kb.lock", false) { return (3, "{\"error\":\"invalid_lock_path\"}") }
+        let fd = std.sys.Fs.open(std.path.join(data_dir, ".kb.lock"), .Append) ?? return (3, "{\"error\":\"kb_lock_failed\"}")
+        defer kb_unlock(move fd)
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking) ?? return (3, "{\"error\":\"kb_busy\"}")
+        if !kb_refresh(data_dir, mut latest) { return (3, "{\"error\":\"kb_refresh_failed\"}") }
+        let before = latest.knowledge.clone()
         let _ = kb_upsert(mut latest, KnowledgeItem {
-            id: "kb_fail_$case_id", project_id: project_id.clone(), category: "failure",
+            id: "kb_fail_${project_id}_${case_id}_$run_id", project_id: project_id.clone(), category: "failure",
             title: "回放失败：$case_id", content: scrub_text(reason, 400)
         })
+        if !kb_apply_one(data_dir, before, latest.knowledge).ok { return (3, "{\"error\":\"kb_write_failed\"}") }
+        kb_project_cache(mut latest)
     }
     if !save_state(data_dir, mut latest) { return (3, "{\"error\":\"db_write_failed\"}") }
     let clean_reason = scrub_text(reason, 400)

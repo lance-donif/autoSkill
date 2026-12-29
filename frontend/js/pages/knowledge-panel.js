@@ -231,7 +231,10 @@ export class KnowledgePanel extends Component {
       items, item: preferredFile(items, props.initialFileId), document: null, editing: '', dirty: false,
       query: '', matches: null, searchError: '', error: '', busy: false, hints: null,
     };
-    this.endpoint = '/project-materials/' + encodeURIComponent(props.data.project.id) + '/knowledge';
+  }
+
+  get endpoint() {
+    return '/project-materials/' + encodeURIComponent(this.props.data.project.id) + '/knowledge';
   }
 
   componentDidMount() {
@@ -357,7 +360,7 @@ export class KnowledgePanel extends Component {
       if (this.closed) return;
       this.setState(({ items }) => ({
         items: [...items.filter((entry) => entry.id !== item.id), item], item, editing: '', dirty: false,
-        document: { id: item.id, file: 'knowledge/' + item.name, content, content_revision: item.content_revision ?? item.sha256 },
+        document: { id: item.id, file: 'knowledge/' + item.name, content: item.content ?? content, content_revision: item.content_revision ?? item.sha256 },
       }));
       this.search(this.state.query);
       toast('知识已保存');
@@ -422,11 +425,13 @@ export class KnowledgePanel extends Component {
     input.value = '';
     if (!file) return;
     this.setState({ busy: true });
-    const body = new FormData();
-    body.append('file', file);
-    const query = new URLSearchParams({ expected_workspace: this.props.data.workspace_identity });
+    const endpoint = this.endpoint;
     try {
-      const item = await api(this.endpoint + '/raw?' + query, { method: 'POST', body });
+      if (!markdown(file.name)) throw new Error('请选择 UTF-8 Markdown 文件');
+      if (file.size > 2 * 1024 * 1024) throw new Error('知识文件不能超过 2 MiB');
+      const content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await file.arrayBuffer());
+      if (this.closed || endpoint !== this.endpoint) return;
+      const item = await api(endpoint, { method: 'POST', body: { name: file.name, content } });
       if (this.closed) return;
       this.setState(({ items }) => ({ items: [...items.filter((entry) => entry.id !== item.id), item] }));
       this.select(item);
@@ -471,7 +476,7 @@ export class KnowledgePanel extends Component {
           h('input', { class: 'input', type: 'search', 'aria-label': '搜索知识', placeholder: '搜索知识',
             value: query, onInput: (event) => this.search(event.currentTarget.value) }),
           h('button', { class: 'btn', disabled: busy || !!editing, onClick: () => this.fileInput.click() }, '上传资料'),
-          h('input', { type: 'file', 'aria-label': '资料文件', hidden: true, ref: (input) => { this.fileInput = input; }, onChange: this.upload }))),
+          h('input', { type: 'file', accept: '.md', 'aria-label': '资料文件', hidden: true, ref: (input) => { this.fileInput = input; }, onChange: this.upload }))),
       searchError && h('p', { class: 'error', role: 'alert' }, searchError),
       h(VerifiedHintsBanner, { projectId: data.project.id, hints }),
       h('div', { class: 'knowledge-columns' },
