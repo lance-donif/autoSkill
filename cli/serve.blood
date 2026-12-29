@@ -1062,8 +1062,14 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
             next.settings.dsh_compaction = DshCompactionSetting { enabled: dc.enabled, tier: dc.tier.clone() }
         }
         if patch.jev is .Some(jv) {
+            if jv.url is .Some(v) {
+                let (u_ok, u_err) = jev_validate_url(v)
+                if !u_ok {
+                    return rr_err(400, "Bad Request", u_err, state)
+                }
+                next.settings.jev.url = v.trim().clone()
+            }
             if jv.enabled is .Some(v) { next.settings.jev.enabled = v }
-            if jv.url is .Some(v) { next.settings.jev.url = v.clone() }
             if jv.model is .Some(v) { next.settings.jev.model = v.clone() }
             if jv.auto is .Some(v) { next.settings.jev.auto = v }
             // Never persist raw API keys in autoskill.db; track configured flag only.
@@ -1428,16 +1434,23 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
     if m == "GET" && et_pid != "" { return rr(200, "OK", build_execution_tree_json(state, et_pid), state, false) }
     let dg_pid = extract_project_subpath(p, "/design/generate")
     if m == "POST" && dg_pid != "" {
-        let sitems = ""
-        let scnt: u64 = 0
-        for inv in state.inventory {
-            if inv.project_id != dg_pid { continue }
-            if scnt > 0 { sitems.push(",") }
-            let pg = inv.snapshot.page.page_id.clone()
-            sitems.push("{\"page_id\":${std.json.encode(pg)},\"title\":${std.json.encode("验证页面: $pg")},\"url\":${std.json.encode(inv.snapshot.page.url)},\"controls\":${inv.snapshot.controls.len()}}")
-            scnt += 1
+        if !is_valid_id(dg_pid) { return rr_err(400, "Bad Request", "invalid_project_id", state) }
+        if find_project_index(state.projects, dg_pid) is .None { return rr_err(404, "Not Found", "project_not_found", state) }
+        if design_is_empty_summary_body(req.body) {
+            return rr(200, "OK", design_build_legacy_summary_json(state, dg_pid), state, false)
         }
-        return rr(200, "OK", "{\"ok\":true,\"project_id\":${std.json.encode(dg_pid)},\"scenarios\":[$sitems],\"total\":$scnt}", state, false)
+        let .Some(dreq) = design_try_parse_request(req.body, dg_pid) else {
+            return rr_err(400, "Bad Request", "invalid_json", state)
+        }
+        if dreq.design_task_id.trim() != "" && !is_valid_id(dreq.design_task_id.trim()) {
+            return rr_err(400, "Bad Request", "invalid_design_task_id", state)
+        }
+        let proj_kb: Vec<KnowledgeItem> = []
+        for k in state.knowledge {
+            if k.project_id == dg_pid { proj_kb.push(k.clone()) }
+        }
+        let dresp = design_generate_core(dreq, [], proj_kb, "rules_only", "", "")
+        return rr(if dresp.ok { 200 } else { 400 }, if dresp.ok { "OK" } else { "Bad Request" }, std.json.encode(dresp), state, false)
     }
     let rpt_view_pid = extract_project_subpath(p, "/report/view")
     if m == "GET" && rpt_view_pid != "" {
@@ -2084,6 +2097,16 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                 resp_out = http_json_response(code, status_txt, rbody)
                             }
                         }
+                    } else if req.method == "POST" && extract_project_subpath(req.path, "/design/generate") != "" {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else if token != "" && !verify_host_bearer(token, req.auth) {
+                            resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
+                        } else {
+                            let dg_pid = extract_project_subpath(req.path, "/design/generate")
+                            let (dc, ds, dbody) = design_execute_io(data_dir, dg_pid, req.body, store_mode)
+                            resp_out = http_json_response(dc, ds, dbody)
+                        }
                     } else {
                         let (l_ok, fresh, l_err, l_msg) = store_load_state_ex(data_dir, store_mode)
                         if l_ok {
@@ -2095,6 +2118,20 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                 if !s_ok {
                                     resp_out = store_err_http_response(s_err, s_msg)
                                 } else {
+                                    if req.method == "POST" && req.path == "/api/cases" {
+                                        let saved_c_opt: Option<CaseItem> = try { .Some(std.json.decode<CaseItem>(req.body)?) } catch { std.json.Bad { .. } => .None }
+                                        if saved_c_opt is .Some(saved_c) {
+                                            let _ = design_record_case_adopted_events(data_dir, saved_c.project_id, saved_c, req.body, now_iso)
+                                        }
+                                    } else if req.method == "PUT" && req.path.starts_with("/api/projects/") && req.path.contains("/cases/") && !req.path.ends_with("/script") {
+                                        let inner = req.path[14..req.path.len()].clone()
+                                        let parts = inner.split("/cases/")
+                                        if parts.len() == 2 && is_valid_id(parts[0]) && is_valid_id(parts[1]) {
+                                            if find_case_index(next_st.cases, parts[0], parts[1]) is .Some(cidx) {
+                                                let _ = design_record_case_adopted_events(data_dir, parts[0], next_st.cases[cidx], req.body, now_iso)
+                                            }
+                                        }
+                                    }
                                     resp_out = res.response
                                 }
                             } else {

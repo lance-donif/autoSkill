@@ -63,6 +63,51 @@
   ],
   "components": {
     "schemas": {
+      "DesignGenerateRequest": {
+        "type": "object",
+        "properties": {
+          "design_task_id": { "type": "string" },
+          "period": { "type": "string" },
+          "prompt": { "type": "string" },
+          "query": { "type": "string" },
+          "route": { "type": "string", "enum": ["rg", "fts5", "scan"] },
+          "ai_mode": { "type": "string", "enum": ["off", "intranet_openai"] },
+          "rule_spec": { "type": "object" },
+          "int_spec": { "type": "object" },
+          "factors": { "type": "array", "items": { "type": "object" } },
+          "constraints": { "type": "array", "items": { "type": "object" } },
+          "decision_rows": { "type": "array", "items": { "type": "object" } },
+          "transitions": { "type": "array", "items": { "type": "object" } },
+          "preconditions": { "type": "array", "items": { "type": "string" } },
+          "include_kb_examples": { "type": "boolean" }
+        }
+      },
+      "DesignGenerateResponse": {
+        "type": "object",
+        "required": ["ok", "project_id", "source", "total"],
+        "properties": {
+          "ok": { "type": "boolean" },
+          "error": { "type": "string" },
+          "project_id": { "type": "string" },
+          "design_task_id": { "type": "string" },
+          "period": { "type": "string" },
+          "source": { "type": "string", "enum": ["inventory_summary", "rules_only", "ai_assisted", "rules_fallback"] },
+          "fallback_reason": { "type": "string" },
+          "ai_error_detail": { "type": "string" },
+          "scenarios": { "type": "array", "items": { "type": "object" } },
+          "cases": { "type": "array", "items": { "type": "object" } },
+          "total": { "type": "integer" },
+          "validation_issues": { "type": "array", "items": { "type": "object" } },
+          "errors": { "type": "array", "items": { "type": "string" } },
+          "uncompletable_pairs": { "type": "array", "items": { "type": "string" } },
+          "forbidden_combos": { "type": "array", "items": { "type": "object" } },
+          "preconditions": { "type": "array", "items": { "type": "string" } },
+          "knowledge_refs": { "type": "array", "items": { "type": "object" } },
+          "knowledge_summary": { "type": "object" },
+          "pairwise_stats": { "type": ["object", "null"] },
+          "knowledge_events": { "type": "object" }
+        }
+      },
       "ErrorResponse": {
         "type": "object",
         "required": [
@@ -1424,6 +1469,77 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ExecutionTreeResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{pid}/design/generate": {
+      "post": {
+        "tags": [
+          "design"
+        ],
+        "summary": "Generate deterministic or intranet-AI-assisted test cases",
+        "description": "Empty body {} returns deterministic KB-invariant inventory_summary for backward compatibility. Structured payloads run rules_design + design_engine over live project Markdown KB with optional intranet OpenAI-compatible AI extraction and graceful rules_fallback.",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DesignGenerateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Generated draft cases or inventory summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DesignGenerateResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation or constraint error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Knowledge base lock busy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }

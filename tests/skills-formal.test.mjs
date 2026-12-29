@@ -175,6 +175,7 @@ test('skills formal: cross-platform entrypoints and scripts exist and .mjs pass 
     'autoskill.ps1',
     'scripts/export-report.mjs',
     'scripts/captcha-marrow.mjs',
+    'scripts/design-cases.mjs',
   ];
   for (const rel of requiredFiles) {
     const full = join(autoskillRoot, rel);
@@ -182,7 +183,7 @@ test('skills formal: cross-platform entrypoints and scripts exist and .mjs pass 
     assert.ok(statSync(full).size > 0, `Empty required entrypoint/script: ${rel}`);
   }
 
-  for (const scriptRel of ['scripts/export-report.mjs', 'scripts/captcha-marrow.mjs']) {
+  for (const scriptRel of ['scripts/export-report.mjs', 'scripts/captcha-marrow.mjs', 'scripts/design-cases.mjs']) {
     const full = join(autoskillRoot, scriptRel);
     execFileSync(process.execPath, ['--check', full], { stdio: 'pipe' });
   }

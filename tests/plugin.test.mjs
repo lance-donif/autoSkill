@@ -130,6 +130,13 @@ test('buildRuntimeEnv enforces allowlist and sets AUTOSKILL_HOST_TOKEN', t => {
   process.env = {
     PATH: '/usr/bin',
     HOME: '/tmp/home',
+    AUTOSKILL_RG_BIN: '/usr/bin/rg',
+    AUTOSKILL_AI_MODE: 'off',
+    AUTOSKILL_AI_BASE_URL: 'http://127.0.0.1:11434',
+    AUTOSKILL_AI_MODEL: 'local-m',
+    AUTOSKILL_AI_TIMEOUT_MS: '5000',
+    AUTOSKILL_AI_ALLOWED_HOSTS: 'llm.internal',
+    AUTOSKILL_AI_API_KEY: 'sk-env-only-never-forwarded',
     OPENAI_API_KEY: 'sk-should-not-leak',
     AWS_SECRET_ACCESS_KEY: 'aws-secret',
     UNRELATED_TOKEN: 'secret-token',
@@ -139,6 +146,13 @@ test('buildRuntimeEnv enforces allowlist and sets AUTOSKILL_HOST_TOKEN', t => {
   assert.equal(generated.PATH, '/usr/bin');
   assert.equal(generated.HOME, '/tmp/home');
   assert.equal(generated.AUTOSKILL_DATA_DIR, '/tmp/ws-a');
+  assert.equal(generated.AUTOSKILL_RG_BIN, '/usr/bin/rg');
+  assert.equal(generated.AUTOSKILL_AI_MODE, 'off');
+  assert.equal(generated.AUTOSKILL_AI_BASE_URL, 'http://127.0.0.1:11434');
+  assert.equal(generated.AUTOSKILL_AI_MODEL, 'local-m');
+  assert.equal(generated.AUTOSKILL_AI_TIMEOUT_MS, '5000');
+  assert.equal(generated.AUTOSKILL_AI_ALLOWED_HOSTS, 'llm.internal');
+  assert.equal('AUTOSKILL_AI_API_KEY' in generated, false);
   assert.equal('OPENAI_API_KEY' in generated, false);
   assert.equal('AWS_SECRET_ACCESS_KEY' in generated, false);
   assert.equal('UNRELATED_TOKEN' in generated, false);

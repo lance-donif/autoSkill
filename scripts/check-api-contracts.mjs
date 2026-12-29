@@ -51,7 +51,7 @@ const BLOOD_ROUTES = [
   ['GET', '/api/projects/:id/coverage/matrix', '"/coverage/matrix"'],
   ['GET', '/api/projects/:id/coverage/gaps', '"/coverage/gaps"'],
   ['GET', '/api/projects/:id/execution-tree', 'build_execution_tree_json'],
-  ['POST', '/api/projects/:id/design/generate', '"/design/generate"'],
+  ['POST', '/api/projects/:id/design/generate', 'design_generate_core'],
   ['PUT', '/api/projects/:id/active-context', '"/active-context"'],
   ['PUT', '/api/projects/:id/environments', '"/environments"'],
   ['GET', '/api/projects/:id/folders', '"/folders"'],

@@ -13,21 +13,29 @@ priv fn design_eng_vec1(item: str) -> Vec<str> {
     v
 }
 
+priv fn design_eng_norm_key(s: str) -> str {
+    std.text.ascii_lower_str(s.trim())
+}
+
 // ============================================================================
-// design_engine.blood — Deterministic test design engine (C2)
+// design_engine.blood — Hardened deterministic test design engine (T05 / C2)
 //
 // Pure, deterministic algorithms for test case drafting:
 //   1. Equivalence class partitioning (等价类划分)
-//   2. Three-point boundary value analysis (三点边界值分析, reproduces 7 values)
-//   3. Decision table generation (决策表)
+//   2. Three-point boundary value analysis (三点边界值分析, overflow-safe)
+//   3. Decision table generation (决策表, conflict & dup-id checked)
 //   4. Orthogonal arrays L4 (4 rows) & L9 (9 rows) over GF(q)
-//   5. Constrained mixed-level Pairwise (受约束两两组合, 100% valid pair cover)
+//   5. Constrained mixed-level Pairwise (bitmap + bounded backtrack, 0 silent partial)
 //   6. State transition testing (状态转换, valid + invalid negative cases)
+//   7. Unified pure facade `design_generate_core` (zero IO, explicit provenance)
 //
 // Every generated draft case carries explicit rule_source, method, test_data
 // (plaintext credentials forbidden — only ${ENV:VAR_NAME} placeholders allowed),
-// steps, business_assertions, cleanup, and status = "draft".
+// steps, business_assertions, preconditions, assertions, cleanup, and status = "draft".
 // ============================================================================
+
+priv const DESIGN_ENG_PAIRWISE_MAX_ROWS: u64 = 1024
+priv const DESIGN_ENG_BACKTRACK_BUDGET: u64 = 4096
 
 @derive(std.Json)
 priv struct design_eng_Kv {
@@ -36,14 +44,60 @@ priv struct design_eng_Kv {
 }
 
 @derive(std.Json)
+priv struct DesignAssertion {
+    kind: str = "business"
+    expected: str
+    source: str = ""
+}
+
+@derive(std.Json)
+priv struct DesignKnowledgeRef {
+    knowledge_id: str = ""
+    knowledge_version: str = ""
+    snippet_id: str = ""
+    rel_path: str = ""
+    content_revision: str = ""
+    snippet: str = ""
+    title: str = ""
+    category: str = ""
+    doc_type: str = ""
+    status: str = ""
+    score: u64 = 0
+}
+
+@derive(std.Json)
+priv struct DesignForbiddenCombo {
+    factor_a: str
+    value_a: str
+    factor_b: str
+    value_b: str
+    reason: str = ""
+}
+
+@derive(std.Json)
+priv struct DesignKnowledgeSummary {
+    read: u64 = 0
+    eligible: u64 = 0
+    used: Vec<str> = []
+    adoption: Option<f64> = .None
+}
+
+@derive(std.Json)
 priv struct design_eng_Case {
     id: str
     rule_source: str
     method: str
     test_data: Vec<design_eng_Kv> = []
+    preconditions: Vec<str> = []
     steps: Vec<str> = []
     business_assertions: Vec<str> = []
+    assertions: Vec<DesignAssertion> = []
     cleanup: Vec<str> = []
+    knowledge_id: str = ""
+    knowledge_version: str = ""
+    snippet_id: str = ""
+    source: str = "rules_only"
+    design_task_id: str = ""
     status: str = "draft"
 }
 
@@ -104,13 +158,108 @@ priv struct design_eng_PairwiseStats {
 priv struct design_eng_Result {
     cases: Vec<design_eng_Case> = []
     errors: Vec<str> = []
+    uncompletable_pairs: Vec<str> = []
+    truncated: bool = false
+    stats: Option<design_eng_PairwiseStats> = .None
+}
+
+@derive(std.Json)
+priv struct DesignGenerateRequest {
+    project_id: str = ""
+    design_task_id: str = ""
+    period: str = ""
+    prompt: str = ""
+    query: str = ""
+    route: str = "rg"
+    ai_mode: str = ""
+    rule_spec: Option<RuleSpec> = .None
+    int_spec: Option<design_eng_IntSpec> = .None
+    factors: Vec<design_eng_Factor> = []
+    constraints: Vec<design_eng_Constraint> = []
+    decision_rows: Vec<design_eng_DecisionRow> = []
+    transitions: Vec<design_eng_Transition> = []
+    default_rule_source: str = ""
+    default_accept: str = ""
+    default_reject: str = ""
+    default_steps: Vec<str> = []
+    default_cleanup: Vec<str> = []
+    preconditions: Vec<str> = []
+    include_kb_examples: bool = true
+    expected_existing_rule: Option<RuleSpec> = .None
+}
+
+@derive(std.Json)
+priv struct DesignScenarioSummary {
+    page_id: str
+    title: str
+    url: str
+    controls: u64 = 0
+}
+
+@derive(std.Json)
+priv struct DesignKnowledgeEventSummary {
+    retrieved: u64 = 0
+    hit: u64 = 0
+    adopted: u64 = 0
+    period: str = ""
+    design_task_id: str = ""
+}
+
+@derive(std.Json)
+priv struct DesignGenerateResponse {
+    ok: bool = true
+    error: str = ""
+    project_id: str = ""
+    design_task_id: str = ""
+    period: str = ""
+    source: str = "rules_only"
+    fallback_reason: str = ""
+    ai_error_detail: str = ""
+    scenarios: Vec<DesignScenarioSummary> = []
+    cases: Vec<design_eng_Case> = []
+    total: u64 = 0
+    validation_issues: Vec<RuleValidationIssue> = []
+    errors: Vec<str> = []
+    uncompletable_pairs: Vec<str> = []
+    forbidden_combos: Vec<DesignForbiddenCombo> = []
+    preconditions: Vec<str> = []
+    knowledge_refs: Vec<DesignKnowledgeRef> = []
+    knowledge_summary: DesignKnowledgeSummary = DesignKnowledgeSummary {}
+    pairwise_stats: Option<design_eng_PairwiseStats> = .None
+    knowledge_events: DesignKnowledgeEventSummary = DesignKnowledgeEventSummary {}
 }
 
 // ----------------------------------------------------------------------------
-// Credential safety checks (reuses rules_design.blood helpers)
+// Safe checked i64 arithmetic (prevents overflow at i64.MIN / i64.MAX)
+// ----------------------------------------------------------------------------
+
+priv fn design_eng_checked_add_i64(a: i64, b: i64) -> Option<i64> {
+    if b > 0 && a > i64.MAX - b { return .None }
+    if b < 0 && a < i64.MIN - b { return .None }
+    .Some(a + b)
+}
+
+priv fn design_eng_checked_sub_i64(a: i64, b: i64) -> Option<i64> {
+    if b > 0 && a < i64.MIN + b { return .None }
+    if b < 0 && a > i64.MAX + b { return .None }
+    .Some(a - b)
+}
+
+priv fn design_eng_checked_abs_i64(v: i64) -> Option<i64> {
+    if v == i64.MIN { return .None }
+    if v < 0 { .Some(0 - v) } else { .Some(v) }
+}
+
+priv fn design_eng_abs_i64(v: i64) -> i64 {
+    design_eng_checked_abs_i64(v) ?? i64.MAX
+}
+
+// ----------------------------------------------------------------------------
+// Credential safety checks (reuses hardened rules_design.blood helpers)
 // ----------------------------------------------------------------------------
 
 priv fn design_eng_kv_is_secret_safe(kv: design_eng_Kv) -> bool {
+    if rule_spec_contains_plaintext_secret_literal(kv.key) { return false }
     let v = kv.value.trim()
     if v == "" { return true }
     if rule_spec_is_env_placeholder(v) { return true }
@@ -126,10 +275,22 @@ priv fn design_eng_data_is_secret_safe(data: Vec<design_eng_Kv>) -> bool {
     true
 }
 
+priv fn design_eng_vec_is_secret_safe(xs: Vec<str>) -> bool {
+    for x in xs {
+        if rule_spec_contains_plaintext_secret_literal(x) { return false }
+    }
+    true
+}
+
 priv fn design_eng_case_is_secret_safe(c: design_eng_Case) -> bool {
     if !design_eng_data_is_secret_safe(c.test_data) { return false }
-    for st in c.steps {
-        if rule_spec_contains_plaintext_secret_literal(st) { return false }
+    if !design_eng_vec_is_secret_safe(c.steps) { return false }
+    if !design_eng_vec_is_secret_safe(c.preconditions) { return false }
+    if !design_eng_vec_is_secret_safe(c.business_assertions) { return false }
+    if !design_eng_vec_is_secret_safe(c.cleanup) { return false }
+    if rule_spec_contains_plaintext_secret_literal(c.rule_source) { return false }
+    for a in c.assertions {
+        if rule_spec_contains_plaintext_secret_literal(a.expected) { return false }
     }
     true
 }
@@ -150,6 +311,18 @@ priv fn design_eng_sanitize_data(data: Vec<design_eng_Kv>) -> Vec<design_eng_Kv>
     out
 }
 
+priv fn design_eng_make_assertions(texts: Vec<str>, source: str) -> Vec<DesignAssertion> {
+    let out: Vec<DesignAssertion> = []
+    for t in texts {
+        out.push(DesignAssertion {
+            kind: "business",
+            expected: t.clone(),
+            source: source.clone()
+        })
+    }
+    out
+}
+
 priv fn design_eng_build_case(
     prefix: str,
     idx: u64,
@@ -165,9 +338,16 @@ priv fn design_eng_build_case(
         rule_source: rule_source.clone(),
         method: method.clone(),
         test_data: test_data.clone(),
+        preconditions: [],
         steps: steps.clone(),
         business_assertions: business_assertions.clone(),
+        assertions: design_eng_make_assertions(business_assertions, rule_source),
         cleanup: cleanup.clone(),
+        knowledge_id: "",
+        knowledge_version: "",
+        snippet_id: "",
+        source: "rules_only",
+        design_task_id: "",
         status: "draft"
     }
 }
@@ -179,21 +359,96 @@ priv fn design_eng_contains_i64(xs: Vec<i64>, target: i64) -> bool {
     false
 }
 
-priv fn design_eng_abs_i64(v: i64) -> i64 {
-    if v < 0 { 0 - v } else { v }
+priv fn design_eng_str_in_vec(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
 }
 
 priv fn design_eng_find_kv_value(data: Vec<design_eng_Kv>, key: str) -> Option<str> {
+    let target = design_eng_norm_key(key)
     for kv in data {
-        if kv.key == key { return .Some(kv.value.clone()) }
+        if design_eng_norm_key(kv.key) == target { return .Some(kv.value.clone()) }
     }
     .None
 }
 
+priv fn design_eng_has_duplicate_str(xs: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < xs.len() {
+        let xi = xs[i].trim()
+        let j = i + 1
+        while j < xs.len() {
+            if xi == xs[j].trim() { return true }
+            j += 1
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn design_eng_has_duplicate_factor_name(factors: Vec<design_eng_Factor>) -> bool {
+    let i: u64 = 0
+    while i < factors.len() {
+        let ni = design_eng_norm_key(factors[i].name)
+        let j = i + 1
+        while j < factors.len() {
+            if ni == design_eng_norm_key(factors[j].name) { return true }
+            j += 1
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn design_eng_find_factor_index(factors: Vec<design_eng_Factor>, raw_name: str) -> Option<u64> {
+    let norm = design_eng_norm_key(raw_name)
+    let i: u64 = 0
+    while i < factors.len() {
+        if design_eng_norm_key(factors[i].name) == norm { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn design_eng_find_level_index(f: design_eng_Factor, raw_val: str) -> Option<u64> {
+    let v = raw_val.trim()
+    let i: u64 = 0
+    while i < f.values.len() {
+        if f.values[i].trim() == v { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn design_eng_normalize_factors(factors: Vec<design_eng_Factor>) -> Vec<design_eng_Factor> {
+    let out: Vec<design_eng_Factor> = []
+    for f in factors {
+        let vals: Vec<str> = []
+        for v in f.values { vals.push(v.trim().clone()) }
+        out.push(design_eng_Factor { name: f.name.trim().clone(), values: vals })
+    }
+    out
+}
+
+priv fn design_eng_normalize_constraints(constraints: Vec<design_eng_Constraint>) -> Vec<design_eng_Constraint> {
+    let out: Vec<design_eng_Constraint> = []
+    for c in constraints {
+        out.push(design_eng_Constraint {
+            factor_a: c.factor_a.trim().clone(),
+            value_a: c.value_a.trim().clone(),
+            factor_b: c.factor_b.trim().clone(),
+            value_b: c.value_b.trim().clone()
+        })
+    }
+    out
+}
+
 // ----------------------------------------------------------------------------
 // 1 & 2. Equivalence class partitioning + Three-point boundary value analysis
-// Reproduces the exact 7 values from skills/autoskill/scripts/design-cases.mjs:
 //   [min - 1, min, min + 1, max - 1, max, max + 1, middle] (deduplicated)
+//   Overflow-safe across full i64 range.
 // ----------------------------------------------------------------------------
 
 priv fn design_eng_int_bva(spec: design_eng_IntSpec) -> design_eng_Result {
@@ -201,27 +456,50 @@ priv fn design_eng_int_bva(spec: design_eng_IntSpec) -> design_eng_Result {
     if spec.field.trim() == "" {
         errors.push("field must not be empty")
     }
-    if spec.accept.trim() == "" || spec.reject.trim() == "" || spec.accept == spec.reject {
+    if rule_spec_contains_plaintext_secret_literal(spec.field) {
+        errors.push("plaintext credential detected in field name")
+    }
+    if spec.accept.trim() == "" || spec.reject.trim() == "" || spec.accept.trim() == spec.reject.trim() {
         errors.push("accept and reject assertions must be non-empty and distinct")
     }
     if spec.rule_source.trim() == "" {
         errors.push("rule_source must not be empty")
     }
+    if rule_spec_contains_plaintext_secret_literal(spec.rule_source)
+        || rule_spec_contains_plaintext_secret_literal(spec.accept)
+        || rule_spec_contains_plaintext_secret_literal(spec.reject)
+        || !design_eng_vec_is_secret_safe(spec.steps)
+        || !design_eng_vec_is_secret_safe(spec.cleanup) {
+        errors.push("plaintext credential detected in int_spec text fields")
+    }
     if spec.min > spec.max {
         errors.push("min must be <= max")
+    }
+    let min_m1 = design_eng_checked_sub_i64(spec.min, 1)
+    let min_p1 = design_eng_checked_add_i64(spec.min, 1)
+    let max_m1 = design_eng_checked_sub_i64(spec.max, 1)
+    let max_p1 = design_eng_checked_add_i64(spec.max, 1)
+    let span = design_eng_checked_sub_i64(spec.max, spec.min)
+    if min_m1 is .None || min_p1 is .None || max_m1 is .None || max_p1 is .None || span is .None {
+        errors.push("integer overflow in boundary value calculation")
     }
     if errors.len() > 0 {
         return design_eng_Result { cases: [], errors: errors }
     }
 
-    let middle = spec.min + (spec.max - spec.min) / 2
+    let min_m1_v = min_m1 ?? 0
+    let min_p1_v = min_p1 ?? 0
+    let max_m1_v = max_m1 ?? 0
+    let max_p1_v = max_p1 ?? 0
+    let span_v = span ?? 0
+    let middle = design_eng_checked_add_i64(spec.min, span_v / 2) ?? spec.min
     let candidates: Vec<i64> = [
-        spec.min - 1,
+        min_m1_v,
         spec.min,
-        spec.min + 1,
-        spec.max - 1,
+        min_p1_v,
+        max_m1_v,
         spec.max,
-        spec.max + 1,
+        max_p1_v,
         middle
     ]
 
@@ -240,8 +518,16 @@ priv fn design_eng_int_bva(spec: design_eng_IntSpec) -> design_eng_Result {
         } else {
             "有效"
         }
-        let d_min = design_eng_abs_i64(val - spec.min)
-        let d_max = design_eng_abs_i64(val - spec.max)
+        let diff_min = design_eng_checked_sub_i64(val, spec.min)
+        let diff_max = design_eng_checked_sub_i64(val, spec.max)
+        let d_min = match diff_min {
+            .Some(dm) => design_eng_checked_abs_i64(dm) ?? i64.MAX
+            .None => i64.MAX
+        }
+        let d_max = match diff_max {
+            .Some(dx) => design_eng_checked_abs_i64(dx) ?? i64.MAX
+            .None => i64.MAX
+        }
         let near = if d_min < d_max { d_min } else { d_max }
         let method = if near <= 1 {
             "等价类/$group + 边界值"
@@ -282,8 +568,34 @@ priv fn design_eng_int_bva(spec: design_eng_IntSpec) -> design_eng_Result {
 }
 
 // ----------------------------------------------------------------------------
-// 3. Decision table generation
+// 3. Decision table generation (all-or-nothing on errors, conflict checked)
 // ----------------------------------------------------------------------------
+
+priv fn design_eng_condition_signature(conds: Vec<design_eng_Kv>) -> str {
+    let pairs: Vec<str> = []
+    for kv in conds {
+        pairs.push("${design_eng_norm_key(kv.key)}=${kv.value.trim()}")
+    }
+    let sorted = canon_sort_strs_dedup(pairs)
+    let out = ""
+    for p in sorted {
+        if out != "" { out.push("\u{1f}") }
+        out.push(p)
+    }
+    out
+}
+
+priv fn design_eng_actions_signature(actions: Vec<str>) -> str {
+    let norm: Vec<str> = []
+    for a in actions { norm.push(a.trim().clone()) }
+    let sorted = canon_sort_strs_dedup(norm)
+    let out = ""
+    for a in sorted {
+        if out != "" { out.push("\u{1f}") }
+        out.push(a)
+    }
+    out
+}
 
 priv fn design_eng_decision_table(
     rows: Vec<design_eng_DecisionRow>,
@@ -293,49 +605,108 @@ priv fn design_eng_decision_table(
 ) -> design_eng_Result {
     let cases: Vec<design_eng_Case> = []
     let errors: Vec<str> = []
+    let seen_ids: Vec<str> = []
+    let seen_conds: Vec<str> = []
+    let seen_acts: Vec<str> = []
 
+    if !design_eng_vec_is_secret_safe(default_steps)
+        || !design_eng_vec_is_secret_safe(default_cleanup)
+        || rule_spec_contains_plaintext_secret_literal(default_rule_source) {
+        errors.push("plaintext credential detected in decision table defaults")
+    }
+
+    let def_src = default_rule_source.clone()
     let i: u64 = 0
     for r in rows {
-        let src = if r.rule_source.trim() != "" { r.rule_source.clone() } else { default_rule_source.clone() }
+        let row_idx = i
+        i += 1
+        let src = if r.rule_source.trim() != "" { r.rule_source } else { def_src }
         if src.trim() == "" {
-            errors.push("decision row $i missing rule_source")
+            errors.push("decision row $row_idx missing rule_source")
+            continue
+        }
+        if rule_spec_contains_plaintext_secret_literal(src) {
+            errors.push("decision row $row_idx contains plaintext credential in rule_source")
             continue
         }
         if r.expected_actions.len() == 0 {
-            errors.push("decision row $i missing expected_actions")
+            errors.push("decision row $row_idx missing expected_actions")
+            continue
+        }
+        if !design_eng_vec_is_secret_safe(r.expected_actions) {
+            errors.push("decision row $row_idx contains plaintext credential in expected_actions")
+            continue
+        }
+        if !design_eng_vec_is_secret_safe(r.cleanup) {
+            errors.push("decision row $row_idx contains plaintext credential in cleanup")
             continue
         }
         if !design_eng_data_is_secret_safe(r.conditions) {
-            errors.push("decision row $i contains plaintext credential in conditions")
+            errors.push("decision row $row_idx contains plaintext credential in conditions")
             continue
         }
-        let cid = if r.id.trim() != "" { r.id.clone() } else { "DT$(cases.len() + 1)" }
+        let cid = if r.id.trim() != "" { r.id.trim().clone() } else { "DT${cases.len() + 1}" }
+        if design_eng_str_in_vec(seen_ids, cid) {
+            errors.push("decision row $row_idx duplicate id: $cid")
+            continue
+        }
+        seen_ids.push(cid.clone())
+        let c_sig = design_eng_condition_signature(r.conditions)
+        let a_sig = design_eng_actions_signature(r.expected_actions)
+        let dup_idx: Option<u64> = .None
+        let si: u64 = 0
+        while si < seen_conds.len() {
+            if seen_conds[si] == c_sig {
+                dup_idx = .Some(si)
+                break
+            }
+            si += 1
+        }
+        if dup_idx is .Some(di) {
+            if seen_acts[di] != a_sig {
+                errors.push("decision row $row_idx conflicts with row $di on identical conditions")
+                continue
+            }
+        } else {
+            seen_conds.push(c_sig)
+            seen_acts.push(a_sig)
+        }
         let steps = if default_steps.len() > 0 {
-            default_steps.clone()
+            design_eng_copy_vec(default_steps)
         } else {
             design_eng_vec1("按决策表条件组合执行请求并核对业务断言")
         }
         let cleanup = if r.cleanup.len() > 0 {
-            r.cleanup.clone()
+            design_eng_copy_vec(r.cleanup)
         } else if default_cleanup.len() > 0 {
             design_eng_copy_vec(default_cleanup)
         } else {
             design_eng_vec1("恢复前置状态")
         }
-        cases.push(design_eng_Case {
+        let c = design_eng_Case {
             id: cid,
-            rule_source: src,
+            rule_source: src.clone(),
             method: "决策表",
             test_data: r.conditions.clone(),
+            preconditions: [],
             steps: steps,
             business_assertions: r.expected_actions.clone(),
+            assertions: design_eng_make_assertions(r.expected_actions, src),
             cleanup: cleanup,
+            knowledge_id: "",
+            knowledge_version: "",
+            snippet_id: "",
+            source: "rules_only",
+            design_task_id: "",
             status: "draft"
-        })
-        i += 1
+        }
+        cases.push(c)
     }
 
-    design_eng_Result { cases: cases, errors: errors }
+    if errors.len() > 0 {
+        return design_eng_Result { cases: [], errors: errors }
+    }
+    design_eng_Result { cases: cases, errors: [] }
 }
 
 // ----------------------------------------------------------------------------
@@ -343,37 +714,10 @@ priv fn design_eng_decision_table(
 // OA(q^2, q+1, q, 2): columns = [x, y, (x + y) % q, (x + 2*y) % q]
 // ----------------------------------------------------------------------------
 
-priv fn design_eng_has_duplicate_str(xs: Vec<str>) -> bool {
-    let i: u64 = 0
-    while i < xs.len() {
-        let j = i + 1
-        while j < xs.len() {
-            if xs[i] == xs[j] { return true }
-            j += 1
-        }
-        i += 1
-    }
-    false
-}
-
-priv fn design_eng_has_duplicate_factor_name(factors: Vec<design_eng_Factor>) -> bool {
-    let i: u64 = 0
-    while i < factors.len() {
-        let ni = std.text.ascii_lower_str(factors[i].name.trim())
-        let j = i + 1
-        while j < factors.len() {
-            let nj = std.text.ascii_lower_str(factors[j].name.trim())
-            if ni == nj { return true }
-            j += 1
-        }
-        i += 1
-    }
-    false
-}
-
-priv fn design_eng_orthogonal(
+priv fn design_eng_orthogonal_with_reserved(
     q: u64,
     factors: Vec<design_eng_Factor>,
+    reserved_field: str,
     rule_source: str,
     accept_assertion: str,
     steps: Vec<str>,
@@ -389,15 +733,28 @@ priv fn design_eng_orthogonal(
     if accept_assertion.trim() == "" {
         errors.push("accept_assertion must not be empty")
     }
-    if factors.len() < 2 || factors.len() > q + 1 {
+    if rule_spec_contains_plaintext_secret_literal(rule_source)
+        || rule_spec_contains_plaintext_secret_literal(accept_assertion)
+        || !design_eng_vec_is_secret_safe(steps)
+        || !design_eng_vec_is_secret_safe(cleanup) {
+        errors.push("plaintext credential detected in orthogonal array metadata")
+    }
+    let norm_factors = design_eng_normalize_factors(factors)
+    if norm_factors.len() < 2 || norm_factors.len() > q + 1 {
         errors.push("factor count must be between 2 and q+1")
     }
-    if design_eng_has_duplicate_factor_name(factors) {
+    if design_eng_has_duplicate_factor_name(norm_factors) {
         errors.push("duplicate factor name")
     }
-    for f in factors {
-        if f.name.trim() == "" {
+    let reserved_norm = design_eng_norm_key(reserved_field)
+    for f in norm_factors {
+        if f.name == "" {
             errors.push("factor name must not be empty")
+        } else if reserved_norm != "" && design_eng_norm_key(f.name) == reserved_norm {
+            errors.push("factor $(f.name) collides with integer field $reserved_field")
+        }
+        if rule_spec_contains_plaintext_secret_literal(f.name) {
+            errors.push("plaintext credential detected in factor name $(f.name)")
         }
         if f.values.len() != q {
             errors.push("factor $(f.name) must have exactly $q levels")
@@ -406,7 +763,9 @@ priv fn design_eng_orthogonal(
             errors.push("factor $(f.name) contains duplicate level values")
         }
         for v in f.values {
-            if !design_eng_kv_is_secret_safe(design_eng_Kv { key: f.name.clone(), value: v.clone() }) {
+            if v == "" {
+                errors.push("factor $(f.name) contains blank level value")
+            } else if !design_eng_kv_is_secret_safe(design_eng_Kv { key: f.name.clone(), value: v.clone() }) {
                 errors.push("plaintext credential detected in factor $(f.name)")
             }
         }
@@ -418,12 +777,12 @@ priv fn design_eng_orthogonal(
     let size = q * q
     let method = "正交 L$size"
     let default_steps = if steps.len() > 0 {
-        steps.clone()
+        design_eng_copy_vec(steps)
     } else {
         design_eng_vec1("按正交组合参数执行请求")
     }
     let default_cleanup = if cleanup.len() > 0 {
-        cleanup.clone()
+        design_eng_copy_vec(cleanup)
     } else {
         design_eng_vec1("清理测试记录")
     }
@@ -436,7 +795,7 @@ priv fn design_eng_orthogonal(
             let cols: Vec<u64> = [x, y, (x + y) % q, (x + 2 * y) % q]
             let data: Vec<design_eng_Kv> = []
             let fi: u64 = 0
-            for f in factors {
+            for f in norm_factors {
                 let level_idx = cols[fi]
                 data.push(design_eng_Kv {
                     key: f.name.clone(),
@@ -462,6 +821,17 @@ priv fn design_eng_orthogonal(
     design_eng_Result { cases: cases, errors: [] }
 }
 
+priv fn design_eng_orthogonal(
+    q: u64,
+    factors: Vec<design_eng_Factor>,
+    rule_source: str,
+    accept_assertion: str,
+    steps: Vec<str>,
+    cleanup: Vec<str>
+) -> design_eng_Result {
+    design_eng_orthogonal_with_reserved(q, factors, "", rule_source, accept_assertion, steps, cleanup)
+}
+
 priv fn design_eng_orthogonal_l4(
     factors: Vec<design_eng_Factor>,
     rule_source: str,
@@ -469,7 +839,7 @@ priv fn design_eng_orthogonal_l4(
     steps: Vec<str>,
     cleanup: Vec<str>
 ) -> design_eng_Result {
-    design_eng_orthogonal(2, factors, rule_source, accept_assertion, steps, cleanup)
+    design_eng_orthogonal_with_reserved(2, factors, "", rule_source, accept_assertion, steps, cleanup)
 }
 
 priv fn design_eng_orthogonal_l9(
@@ -479,12 +849,30 @@ priv fn design_eng_orthogonal_l9(
     steps: Vec<str>,
     cleanup: Vec<str>
 ) -> design_eng_Result {
-    design_eng_orthogonal(3, factors, rule_source, accept_assertion, steps, cleanup)
+    design_eng_orthogonal_with_reserved(3, factors, "", rule_source, accept_assertion, steps, cleanup)
 }
 
 // ----------------------------------------------------------------------------
-// 5. Constrained mixed-level Pairwise
+// 5. Constrained mixed-level Pairwise (bitmap + bounded backtrack, 0 silent partial)
 // ----------------------------------------------------------------------------
+
+priv fn design_eng_level_forbidden_unary(
+    factors: Vec<design_eng_Factor>,
+    constraints: Vec<design_eng_Constraint>,
+    i: u64,
+    vi: u64
+) -> bool {
+    let fa = design_eng_norm_key(factors[i].name)
+    let va = factors[i].values[vi].trim()
+    for c in constraints {
+        let ca = design_eng_norm_key(c.factor_a)
+        let cb = design_eng_norm_key(c.factor_b)
+        if ca == cb && ca == fa && c.value_a.trim() == va && c.value_b.trim() == va {
+            return true
+        }
+    }
+    false
+}
 
 priv fn design_eng_pair_forbidden(
     factors: Vec<design_eng_Factor>,
@@ -494,13 +882,19 @@ priv fn design_eng_pair_forbidden(
     j: u64,
     vj: u64
 ) -> bool {
-    let fa = factors[i].name.clone()
-    let va = factors[i].values[vi].clone()
-    let fb = factors[j].name.clone()
-    let vb = factors[j].values[vj].clone()
+    if design_eng_level_forbidden_unary(factors, constraints, i, vi) { return true }
+    if design_eng_level_forbidden_unary(factors, constraints, j, vj) { return true }
+    let fa = design_eng_norm_key(factors[i].name)
+    let va = factors[i].values[vi].trim()
+    let fb = design_eng_norm_key(factors[j].name)
+    let vb = factors[j].values[vj].trim()
     for c in constraints {
-        if (c.factor_a == fa && c.value_a == va && c.factor_b == fb && c.value_b == vb)
-            || (c.factor_a == fb && c.value_a == vb && c.factor_b == fa && c.value_b == va) {
+        let ca = design_eng_norm_key(c.factor_a)
+        let cb = design_eng_norm_key(c.factor_b)
+        let cva = c.value_a.trim()
+        let cvb = c.value_b.trim()
+        if (ca == fa && cva == va && cb == fb && cvb == vb)
+            || (ca == fb && cva == vb && cb == fa && cvb == va) {
             return true
         }
     }
@@ -516,6 +910,9 @@ priv fn design_eng_is_row_valid(
     let i: u64 = 0
     while i < n {
         if row[i] >= 0 {
+            if design_eng_level_forbidden_unary(factors, constraints, i, row[i].to_u64()) {
+                return false
+            }
             let j = i + 1
             while j < n {
                 if row[j] >= 0 {
@@ -531,43 +928,115 @@ priv fn design_eng_is_row_valid(
     true
 }
 
-priv fn design_eng_pair_key(i: u64, vi: u64, j: u64, vj: u64) -> str {
-    "$i:$vi|$j:$vj"
-}
-
-priv fn design_eng_str_in_vec(xs: Vec<str>, target: str) -> bool {
-    for x in xs {
-        if x == target { return true }
+priv fn design_eng_pair_slot_table(factors: Vec<design_eng_Factor>) -> (Vec<u64>, u64) {
+    let n = factors.len()
+    let offsets: Vec<u64> = []
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let j: u64 = 0
+        while j < n {
+            offsets.push(total)
+            if j > i {
+                total += factors[i].values.len() * factors[j].values.len()
+            }
+            j += 1
+        }
+        i += 1
     }
-    false
+    (offsets, total)
 }
 
-// Deterministic backtracking completion for a partial row so complex mutual
-// exclusion graphs never emit a violating combination.
+priv fn design_eng_pair_slot(
+    factors: Vec<design_eng_Factor>,
+    offsets: Vec<u64>,
+    i: u64,
+    vi: u64,
+    j: u64,
+    vj: u64
+) -> u64 {
+    let n = factors.len()
+    let a = if i < j { i } else { j }
+    let va = if i < j { vi } else { vj }
+    let b = if i < j { j } else { i }
+    let vb = if i < j { vj } else { vi }
+    offsets[a * n + b] + va * factors[b].values.len() + vb
+}
+
+priv fn design_eng_pair_label(factors: Vec<design_eng_Factor>, i: u64, vi: u64, j: u64, vj: u64) -> str {
+    "${factors[i].name}=${factors[i].values[vi]} & ${factors[j].name}=${factors[j].values[vj]}"
+}
+
+priv fn design_eng_bool_vec(len: u64) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let i: u64 = 0
+    while i < len { out.push(false); i += 1 }
+    out
+}
+
+priv fn design_eng_validate_constraints(
+    factors: Vec<design_eng_Factor>,
+    constraints: Vec<design_eng_Constraint>,
+    mut errors: Vec<str>
+) {
+    let ci: u64 = 0
+    for c in constraints {
+        let idx = ci
+        ci += 1
+        if rule_spec_contains_plaintext_secret_literal(c.factor_a)
+            || rule_spec_contains_plaintext_secret_literal(c.value_a)
+            || rule_spec_contains_plaintext_secret_literal(c.factor_b)
+            || rule_spec_contains_plaintext_secret_literal(c.value_b) {
+            errors.push("constraint $idx contains plaintext credential")
+            continue
+        }
+        let .Some(fa_idx) = design_eng_find_factor_index(factors, c.factor_a) else {
+            errors.push("constraint $idx references unknown factor: $(c.factor_a)")
+            continue
+        }
+        let .Some(fb_idx) = design_eng_find_factor_index(factors, c.factor_b) else {
+            errors.push("constraint $idx references unknown factor: $(c.factor_b)")
+            continue
+        }
+        if design_eng_find_level_index(factors[fa_idx], c.value_a) is .None {
+            errors.push("constraint $idx references unknown level $(c.value_a) for factor $(c.factor_a)")
+        }
+        if design_eng_find_level_index(factors[fb_idx], c.value_b) is .None {
+            errors.push("constraint $idx references unknown level $(c.value_b) for factor $(c.factor_b)")
+        }
+        if fa_idx == fb_idx && c.value_a.trim() != c.value_b.trim() {
+            errors.push("constraint $idx self-constraint must reference identical level values for $(c.factor_a)")
+        }
+    }
+}
+
+// Deterministic bounded backtracking completion using Vec<bool> covered bitmap.
+// Returns (completed, budget_exhausted).
 priv fn design_eng_complete_row(
     factors: Vec<design_eng_Factor>,
     constraints: Vec<design_eng_Constraint>,
+    offsets: Vec<u64>,
     mut row: Vec<i64>,
-    covered: Vec<str>,
-    idx: u64
-) -> bool {
+    covered: Vec<bool>,
+    idx: u64,
+    mut nodes_used: u64,
+    budget: u64
+) -> (bool, bool) {
+    if nodes_used >= budget {
+        return (false, true)
+    }
+    nodes_used += 1
     let n = factors.len()
     if idx >= n {
-        return design_eng_is_row_valid(factors, constraints, row)
+        return (design_eng_is_row_valid(factors, constraints, row), false)
     }
     if row[idx] >= 0 {
-        return design_eng_complete_row(factors, constraints, mut row, covered, idx + 1)
+        return design_eng_complete_row(factors, constraints, offsets, mut row, covered, idx + 1, mut nodes_used, budget)
     }
 
-    // Score each allowed level by number of newly covered pairs with assigned factors.
     let vcount = factors[idx].values.len()
-    let used: Vec<bool> = []
-    let u: u64 = 0
-    while u < vcount {
-        used.push(false)
-        u += 1
-    }
-
+    let used = design_eng_bool_vec(vcount)
+    let hit_budget = false
     let picked: u64 = 0
     while picked < vcount {
         let best_v: u64 = 0
@@ -582,12 +1051,8 @@ priv fn design_eng_complete_row(
                     let p: u64 = 0
                     while p < n {
                         if p != idx && row[p] >= 0 {
-                            let pk = if p < idx {
-                                design_eng_pair_key(p, row[p].to_u64(), idx, v)
-                            } else {
-                                design_eng_pair_key(idx, v, p, row[p].to_u64())
-                            }
-                            if !design_eng_str_in_vec(covered, pk) {
+                            let slot = design_eng_pair_slot(factors, offsets, p, row[p].to_u64(), idx, v)
+                            if !covered[slot] {
                                 score += 1
                             }
                         }
@@ -604,23 +1069,28 @@ priv fn design_eng_complete_row(
         }
         if !found {
             row[idx] = -1
-            return false
+            return (false, hit_budget)
         }
         used[best_v] = true
         row[idx] = best_v.to_i64()
-        if design_eng_complete_row(factors, constraints, mut row, covered, idx + 1) {
-            return true
+        let (ok, exh) = design_eng_complete_row(factors, constraints, offsets, mut row, covered, idx + 1, mut nodes_used, budget)
+        if ok {
+            return (true, false)
+        }
+        if exh {
+            hit_budget = true
         }
         picked += 1
     }
 
     row[idx] = -1
-    false
+    (false, hit_budget)
 }
 
-priv fn design_eng_pairwise(
+priv fn design_eng_pairwise_with_reserved(
     factors: Vec<design_eng_Factor>,
     constraints: Vec<design_eng_Constraint>,
+    reserved_field: str,
     rule_source: str,
     accept_assertion: str,
     steps: Vec<str>,
@@ -633,68 +1103,94 @@ priv fn design_eng_pairwise(
     if accept_assertion.trim() == "" {
         errors.push("accept_assertion must not be empty")
     }
-    if factors.len() < 2 {
+    if rule_spec_contains_plaintext_secret_literal(rule_source)
+        || rule_spec_contains_plaintext_secret_literal(accept_assertion)
+        || !design_eng_vec_is_secret_safe(steps)
+        || !design_eng_vec_is_secret_safe(cleanup) {
+        errors.push("plaintext credential detected in pairwise metadata")
+    }
+    let norm_factors = design_eng_normalize_factors(factors)
+    let norm_constraints = design_eng_normalize_constraints(constraints)
+    if norm_factors.len() < 2 {
         errors.push("pairwise requires at least 2 factors")
     }
-    if design_eng_has_duplicate_factor_name(factors) {
+    if design_eng_has_duplicate_factor_name(norm_factors) {
         errors.push("duplicate factor name")
     }
-    for f in factors {
-        if f.name.trim() == "" || f.values.len() == 0 {
+    let reserved_norm = design_eng_norm_key(reserved_field)
+    for f in norm_factors {
+        if f.name == "" || f.values.len() == 0 {
             errors.push("each factor must have a name and at least 1 level")
+        }
+        if reserved_norm != "" && design_eng_norm_key(f.name) == reserved_norm {
+            errors.push("factor $(f.name) collides with integer field $reserved_field")
+        }
+        if rule_spec_contains_plaintext_secret_literal(f.name) {
+            errors.push("plaintext credential detected in factor name $(f.name)")
         }
         if design_eng_has_duplicate_str(f.values) {
             errors.push("factor $(f.name) contains duplicate level values")
         }
         for v in f.values {
-            if !design_eng_kv_is_secret_safe(design_eng_Kv { key: f.name.clone(), value: v.clone() }) {
+            if v == "" {
+                errors.push("factor $(f.name) contains blank level value")
+            } else if !design_eng_kv_is_secret_safe(design_eng_Kv { key: f.name.clone(), value: v.clone() }) {
                 errors.push("plaintext credential detected in factor $(f.name)")
             }
         }
+    }
+    if errors.len() == 0 {
+        design_eng_validate_constraints(norm_factors, norm_constraints, mut errors)
     }
     if errors.len() > 0 {
         return design_eng_Result { cases: [], errors: errors }
     }
 
-    let n = factors.len()
-    let covered: Vec<str> = []
-    let skipped: Vec<str> = []
+    let n = norm_factors.len()
+    let (offsets, slot_count) = design_eng_pair_slot_table(norm_factors)
+    let covered = design_eng_bool_vec(slot_count)
+    let skipped = design_eng_bool_vec(slot_count)
+    let uncompletable: Vec<str> = []
     let cases: Vec<design_eng_Case> = []
+    let truncated = false
+
     let default_steps = if steps.len() > 0 {
-        steps.clone()
+        design_eng_copy_vec(steps)
     } else {
         design_eng_vec1("按受约束 Pairwise 组合参数执行请求")
     }
     let default_cleanup = if cleanup.len() > 0 {
-        cleanup.clone()
+        design_eng_copy_vec(cleanup)
     } else {
         design_eng_vec1("清理测试记录")
     }
 
     let guard: u64 = 0
-    while guard < 1024 {
+    while guard < DESIGN_ENG_PAIRWISE_MAX_ROWS {
         let seed_found = false
         let si: u64 = 0
         let svi: u64 = 0
         let sj: u64 = 0
         let svj: u64 = 0
+        let seed_slot: u64 = 0
 
         let i: u64 = 0
         while i < n && !seed_found {
             let j = i + 1
             while j < n && !seed_found {
                 let vi: u64 = 0
-                while vi < factors[i].values.len() && !seed_found {
+                while vi < norm_factors[i].values.len() && !seed_found {
                     let vj: u64 = 0
-                    while vj < factors[j].values.len() && !seed_found {
-                        if !design_eng_pair_forbidden(factors, constraints, i, vi, j, vj) {
-                            let pk = design_eng_pair_key(i, vi, j, vj)
-                            if !design_eng_str_in_vec(covered, pk) && !design_eng_str_in_vec(skipped, pk) {
+                    while vj < norm_factors[j].values.len() && !seed_found {
+                        if !design_eng_pair_forbidden(norm_factors, norm_constraints, i, vi, j, vj) {
+                            let slot = design_eng_pair_slot(norm_factors, offsets, i, vi, j, vj)
+                            if !covered[slot] && !skipped[slot] {
                                 seed_found = true
                                 si = i
                                 svi = vi
                                 sj = j
                                 svj = vj
+                                seed_slot = slot
                             }
                         }
                         vj += 1
@@ -719,8 +1215,16 @@ priv fn design_eng_pairwise(
         row[si] = svi.to_i64()
         row[sj] = svj.to_i64()
 
-        if !design_eng_complete_row(factors, constraints, mut row, covered, 0) {
-            skipped.push(design_eng_pair_key(si, svi, sj, svj))
+        let nodes_used: u64 = 0
+        let (ok, exh) = design_eng_complete_row(norm_factors, norm_constraints, offsets, mut row, covered, 0, mut nodes_used, DESIGN_ENG_BACKTRACK_BUDGET)
+        if !ok {
+            if exh {
+                truncated = true
+                errors.push("pairwise_truncated: backtrack budget exhausted while resolving ${design_eng_pair_label(norm_factors, si, svi, sj, svj)}")
+                break
+            }
+            skipped[seed_slot] = true
+            uncompletable.push(design_eng_pair_label(norm_factors, si, svi, sj, svj))
             guard += 1
             continue
         }
@@ -730,8 +1234,8 @@ priv fn design_eng_pairwise(
         while fi < n {
             let val_idx = row[fi].to_u64()
             data.push(design_eng_Kv {
-                key: factors[fi].name.clone(),
-                value: factors[fi].values[val_idx].clone()
+                key: norm_factors[fi].name.clone(),
+                value: norm_factors[fi].values[val_idx].clone()
             })
             fi += 1
         }
@@ -740,10 +1244,8 @@ priv fn design_eng_pairwise(
         while p < n {
             let q = p + 1
             while q < n {
-                let pk = design_eng_pair_key(p, row[p].to_u64(), q, row[q].to_u64())
-                if !design_eng_str_in_vec(covered, pk) {
-                    covered.push(pk)
-                }
+                let slot = design_eng_pair_slot(norm_factors, offsets, p, row[p].to_u64(), q, row[q].to_u64())
+                covered[slot] = true
                 q += 1
             }
             p += 1
@@ -762,7 +1264,89 @@ priv fn design_eng_pairwise(
         guard += 1
     }
 
-    design_eng_Result { cases: cases, errors: [] }
+    if !truncated && guard >= DESIGN_ENG_PAIRWISE_MAX_ROWS {
+        // Check if any valid unskipped pair remains uncovered; never return silent partial!
+        let remaining = false
+        let i: u64 = 0
+        while i < n && !remaining {
+            let j = i + 1
+            while j < n && !remaining {
+                let vi: u64 = 0
+                while vi < norm_factors[i].values.len() && !remaining {
+                    let vj: u64 = 0
+                    while vj < norm_factors[j].values.len() && !remaining {
+                        if !design_eng_pair_forbidden(norm_factors, norm_constraints, i, vi, j, vj) {
+                            let slot = design_eng_pair_slot(norm_factors, offsets, i, vi, j, vj)
+                            if !covered[slot] && !skipped[slot] {
+                                remaining = true
+                            }
+                        }
+                        vj += 1
+                    }
+                    vi += 1
+                }
+                j += 1
+            }
+            i += 1
+        }
+        if remaining {
+            truncated = true
+            errors.push("pairwise_truncated: row guard limit reached before covering all valid pairs")
+        }
+    }
+
+    if truncated {
+        return design_eng_Result {
+            cases: [],
+            errors: errors,
+            uncompletable_pairs: uncompletable,
+            truncated: true,
+            stats: .None
+        }
+    }
+
+    if cases.len() == 0 {
+        errors.push("unsatisfiable_constraints: no valid combination satisfies all constraints")
+        return design_eng_Result {
+            cases: [],
+            errors: errors,
+            uncompletable_pairs: uncompletable,
+            truncated: false,
+            stats: .Some(design_eng_pairwise_stats(norm_factors, norm_constraints, []))
+        }
+    }
+
+    let stats = design_eng_pairwise_stats(norm_factors, norm_constraints, cases)
+    design_eng_Result {
+        cases: cases,
+        errors: [],
+        uncompletable_pairs: uncompletable,
+        truncated: false,
+        stats: .Some(stats)
+    }
+}
+
+priv fn design_eng_pairwise(
+    factors: Vec<design_eng_Factor>,
+    constraints: Vec<design_eng_Constraint>,
+    rule_source: str,
+    accept_assertion: str,
+    steps: Vec<str>,
+    cleanup: Vec<str>
+) -> design_eng_Result {
+    design_eng_pairwise_with_reserved(factors, constraints, "", rule_source, accept_assertion, steps, cleanup)
+}
+
+priv fn design_eng_constraint_canon_key(c: design_eng_Constraint) -> str {
+    let fa = design_eng_norm_key(c.factor_a)
+    let va = c.value_a.trim()
+    let fb = design_eng_norm_key(c.factor_b)
+    let vb = c.value_b.trim()
+    if fa < fb || (fa == fb && va <= vb) {
+        "$fa=$va|$fb=$vb"
+    } else {
+        "$fb=$vb|$fa=$va"
+    }
 }
 
 priv fn design_eng_pairwise_stats(
@@ -775,12 +1359,25 @@ priv fn design_eng_pairwise_stats(
     let covered_valid: u64 = 0
     let violations: u64 = 0
 
+    // Deduplicate symmetric constraints so violations are never double-counted.
+    let dedup_cons: Vec<design_eng_Constraint> = []
+    let seen_ck: Vec<str> = []
+    for con in constraints {
+        let ck = design_eng_constraint_canon_key(con)
+        if !design_eng_str_in_vec(seen_ck, ck) {
+            seen_ck.push(ck)
+            dedup_cons.push(con.clone())
+        }
+    }
+
     for cas in cases {
-        for con in constraints {
-            let va = design_eng_find_kv_value(cas.test_data, con.factor_a) ?? ""
-            let vb = design_eng_find_kv_value(cas.test_data, con.factor_b) ?? ""
-            if va == con.value_a && vb == con.value_b {
-                violations += 1
+        for con in dedup_cons {
+            let opt_a = design_eng_find_kv_value(cas.test_data, con.factor_a)
+            let opt_b = design_eng_find_kv_value(cas.test_data, con.factor_b)
+            if opt_a is .Some(va) && opt_b is .Some(vb) {
+                if va.trim() == con.value_a.trim() && vb.trim() == con.value_b.trim() {
+                    violations += 1
+                }
             }
         }
     }
@@ -793,17 +1390,19 @@ priv fn design_eng_pairwise_stats(
             while vi < factors[i].values.len() {
                 let vj: u64 = 0
                 while vj < factors[j].values.len() {
-                    if !design_eng_pair_forbidden(factors, constraints, i, vi, j, vj) {
+                    if !design_eng_pair_forbidden(factors, dedup_cons, i, vi, j, vj) {
                         total_valid += 1
-                        let target_a = factors[i].values[vi].clone()
-                        let target_b = factors[j].values[vj].clone()
+                        let target_a = factors[i].values[vi].trim()
+                        let target_b = factors[j].values[vj].trim()
                         let hit = false
                         for cas in cases {
-                            let ca = design_eng_find_kv_value(cas.test_data, factors[i].name) ?? ""
-                            let cb = design_eng_find_kv_value(cas.test_data, factors[j].name) ?? ""
-                            if ca == target_a && cb == target_b {
-                                hit = true
-                                break
+                            let opt_ca = design_eng_find_kv_value(cas.test_data, factors[i].name)
+                            let opt_cb = design_eng_find_kv_value(cas.test_data, factors[j].name)
+                            if opt_ca is .Some(ca) && opt_cb is .Some(cb) {
+                                if ca.trim() == target_a && cb.trim() == target_b {
+                                    hit = true
+                                    break
+                                }
                             }
                         }
                         if hit { covered_valid += 1 }
@@ -835,22 +1434,66 @@ priv fn design_eng_state_transitions(
 ) -> design_eng_Result {
     let cases: Vec<design_eng_Case> = []
     let errors: Vec<str> = []
+    let seen_keys: Vec<str> = []
+    let seen_sigs: Vec<str> = []
 
+    if !design_eng_vec_is_secret_safe(default_cleanup)
+        || rule_spec_contains_plaintext_secret_literal(default_rule_source) {
+        errors.push("plaintext credential detected in state transition defaults")
+    }
+
+    let def_src = default_rule_source.clone()
     let i: u64 = 0
     for tr in transitions {
-        let src = if tr.rule_source.trim() != "" { tr.rule_source } else { default_rule_source }
+        let row_idx = i
+        i += 1
+        let src = if tr.rule_source.trim() != "" { tr.rule_source } else { def_src }
         if tr.from_state.trim() == "" || tr.event.trim() == "" {
-            errors.push("transition $i missing from_state or event")
+            errors.push("transition $row_idx missing from_state or event")
+            continue
+        }
+        if tr.valid && tr.to_state.trim() == "" {
+            errors.push("transition $row_idx valid transition must declare non-empty to_state")
             continue
         }
         if src.trim() == "" {
-            errors.push("transition $i missing rule_source")
+            errors.push("transition $row_idx missing rule_source")
             continue
         }
         if tr.expected_assertion.trim() == "" {
-            errors.push("transition $i missing expected_assertion")
+            errors.push("transition $row_idx missing expected_assertion")
             continue
         }
+        if rule_spec_contains_plaintext_secret_literal(tr.from_state)
+            || rule_spec_contains_plaintext_secret_literal(tr.event)
+            || rule_spec_contains_plaintext_secret_literal(tr.to_state)
+            || rule_spec_contains_plaintext_secret_literal(tr.expected_assertion)
+            || rule_spec_contains_plaintext_secret_literal(src)
+            || !design_eng_vec_is_secret_safe(tr.cleanup) {
+            errors.push("transition $row_idx contains plaintext credential")
+            continue
+        }
+        let tk = "${design_eng_norm_key(tr.from_state)}\u{1f}${design_eng_norm_key(tr.event)}"
+        let ts = "${if tr.valid { "valid" } else { "invalid" }}\u{1f}${design_eng_norm_key(tr.to_state)}"
+        let dup_idx: Option<u64> = .None
+        let si: u64 = 0
+        while si < seen_keys.len() {
+            if seen_keys[si] == tk {
+                dup_idx = .Some(si)
+                break
+            }
+            si += 1
+        }
+        if dup_idx is .Some(di) {
+            if seen_sigs[di] != ts {
+                errors.push("transition $row_idx conflicts with transition $di on identical (from_state, event)")
+                continue
+            }
+        } else {
+            seen_keys.push(tk)
+            seen_sigs.push(ts)
+        }
+
         let method = if tr.valid { "状态转换(合法)" } else { "状态转换(非法负例)" }
         let data: Vec<design_eng_Kv> = [
             design_eng_Kv { key: "from_state", value: tr.from_state.clone() },
@@ -865,7 +1508,7 @@ priv fn design_eng_state_transitions(
             "从状态 $(tr.from_state) 触发非法事件 $(tr.event)，确认拒绝且状态保持 $(tr.from_state)"
         }
         let cleanup = if tr.cleanup.len() > 0 {
-            tr.cleanup.clone()
+            design_eng_copy_vec(tr.cleanup)
         } else if default_cleanup.len() > 0 {
             design_eng_copy_vec(default_cleanup)
         } else {
@@ -881,8 +1524,418 @@ priv fn design_eng_state_transitions(
             [tr.expected_assertion.clone()],
             cleanup
         ))
-        i += 1
     }
 
-    design_eng_Result { cases: cases, errors: errors }
+    if errors.len() > 0 {
+        return design_eng_Result { cases: [], errors: errors }
+    }
+    design_eng_Result { cases: cases, errors: [] }
+}
+
+// ----------------------------------------------------------------------------
+// 7. Single pure facade: design_generate_core (ZERO IO)
+// ----------------------------------------------------------------------------
+
+priv fn design_eng_inventory_scenarios(state: PersistedState, pid: str) -> Vec<DesignScenarioSummary> {
+    let out: Vec<DesignScenarioSummary> = []
+    for inv in state.inventory {
+        if inv.project_id != pid { continue }
+        let pg = inv.snapshot.page.page_id.clone()
+        out.push(DesignScenarioSummary {
+            page_id: pg.clone(),
+            title: "验证页面: $pg",
+            url: inv.snapshot.page.url.clone(),
+            controls: inv.snapshot.controls.len()
+        })
+    }
+    out
+}
+
+priv fn design_eng_parse_kb_example_value(raw: str, target_field: str) -> Option<i64> {
+    let trimmed = raw.trim()
+    if !trimmed.starts_with("{") { return .None }
+    let parsed = try {
+        let doc = std.json.Cursor.new(trimmed)
+        let f_opt = doc.opt_field("field")?
+        let v_opt = doc.opt_field("value")?
+        match (f_opt, v_opt) {
+            (.Some(fc), .Some(vc)) => {
+                let f = fc.as_str()?
+                if design_eng_norm_key(f) != design_eng_norm_key(target_field) {
+                    .None
+                } else {
+                    .Some(vc.as_i64()?)
+                }
+            }
+            _ => .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    parsed
+}
+
+priv fn design_eng_rule_spec_accept_reject(spec: RuleSpec, fallback_accept: str, fallback_reject: str) -> (str, str) {
+    let accept = fallback_accept.trim().clone()
+    let reject = fallback_reject.trim().clone()
+    for exp in spec.expected_outcomes {
+        let desc = exp.description.trim()
+        if desc == "" { continue }
+        let low = std.text.ascii_lower_str("${exp.condition} $desc")
+        if reject == "" && (low.contains("reject") || low.contains("拒绝") || low.contains("失败") || low.contains("越界") || low.contains("400") || low.contains("422") || low.contains("invalid") || low.contains("< ") || low.contains("> ")) {
+            reject = desc.clone()
+        } else if accept == "" {
+            accept = desc.clone()
+        }
+    }
+    if accept == "" && spec.expected_outcomes.len() > 0 {
+        accept = spec.expected_outcomes[0].description.trim().clone()
+    }
+    if reject == "" && accept != "" {
+        reject = "拒绝非法输入并保持业务状态不变"
+    }
+    (accept, reject)
+}
+
+priv fn design_eng_is_valid_source(s: str) -> bool {
+    s == "inventory_summary" || s == "rules_only" || s == "ai_assisted" || s == "rules_fallback"
+}
+
+priv fn design_generate_core(
+    req: DesignGenerateRequest,
+    kb_refs: Vec<DesignKnowledgeRef>,
+    kb_items: Vec<KnowledgeItem>,
+    source: str,
+    fallback_reason: str,
+    ai_error_detail: str
+) -> DesignGenerateResponse {
+    let eff_source = if design_eng_is_valid_source(source) { source.clone() } else { "rules_only" }
+    let eff_fallback = fallback_reason.trim().clone()
+    let eff_detail = if ai_error_detail.trim() != "" { scrub_text(ai_error_detail, 200) } else { "" }
+    let task_id = req.design_task_id.trim().clone()
+    let period = req.period.trim().clone()
+    let errors: Vec<str> = []
+    let validation_issues: Vec<RuleValidationIssue> = []
+    let cases: Vec<design_eng_Case> = []
+    let uncompletable: Vec<str> = []
+    let forbidden: Vec<DesignForbiddenCombo> = []
+    let preconditions: Vec<str> = design_eng_copy_vec(req.preconditions)
+    let pw_stats: Option<design_eng_PairwiseStats> = .None
+
+    if !design_eng_vec_is_secret_safe(preconditions) {
+        errors.push("plaintext credential detected in preconditions")
+    }
+
+    let default_src = req.default_rule_source.trim().clone()
+    let default_accept = req.default_accept.trim().clone()
+    let default_reject = req.default_reject.trim().clone()
+    let int_specs: Vec<design_eng_IntSpec> = []
+    let factors: Vec<design_eng_Factor> = []
+    for f in req.factors { factors.push(f.clone()) }
+    let constraints: Vec<design_eng_Constraint> = []
+    for c in req.constraints {
+        constraints.push(c.clone())
+        forbidden.push(DesignForbiddenCombo {
+            factor_a: c.factor_a.trim().clone(),
+            value_a: c.value_a.trim().clone(),
+            factor_b: c.factor_b.trim().clone(),
+            value_b: c.value_b.trim().clone(),
+            reason: "explicit_constraint"
+        })
+    }
+
+    if req.rule_spec is .Some(spec) {
+        let issues = match req.expected_existing_rule {
+            .Some(existing) => rule_spec_validate_against(spec, existing)
+            .None => rule_spec_validate(spec)
+        }
+        for iss in issues { validation_issues.push(iss.clone()) }
+        if rule_spec_has_errors(issues) {
+            return DesignGenerateResponse {
+                ok: false,
+                error: "rule_validation_failed",
+                project_id: req.project_id.clone(),
+                design_task_id: task_id,
+                period: period,
+                source: eff_source,
+                fallback_reason: eff_fallback,
+                ai_error_detail: eff_detail,
+                validation_issues: validation_issues,
+                errors: ["rule_validation_failed"],
+                knowledge_refs: kb_refs.clone(),
+                preconditions: preconditions,
+                forbidden_combos: forbidden
+            }
+        }
+        if default_src == "" {
+            default_src = if spec.requirement_id.trim() != "" { spec.requirement_id.trim().clone() } else { spec.knowledge_source.trim().clone() }
+        }
+        for pre in spec.preconditions {
+            if !design_eng_str_in_vec(preconditions, pre) {
+                preconditions.push(pre.clone())
+            }
+        }
+        let (spec_acc, spec_rej) = design_eng_rule_spec_accept_reject(spec, default_accept, default_reject)
+        default_accept = spec_acc
+        default_reject = spec_rej
+        for dom in spec.input_domains {
+            let dt = std.text.ascii_lower_str(dom.data_type.trim())
+            if (dt == "int" || dt == "number") && dom.has_min && dom.has_max {
+                int_specs.push(design_eng_IntSpec {
+                    field: dom.name.trim().clone(),
+                    min: dom.min_value,
+                    max: dom.max_value,
+                    accept: default_accept.clone(),
+                    reject: default_reject.clone(),
+                    rule_source: default_src.clone(),
+                    steps: design_eng_copy_vec(req.default_steps),
+                    cleanup: design_eng_copy_vec(req.default_cleanup)
+                })
+            } else if dt == "enum" && dom.enum_values.len() > 0 {
+                factors.push(design_eng_Factor {
+                    name: dom.name.trim().clone(),
+                    values: design_eng_copy_vec(dom.enum_values)
+                })
+            } else if dt == "bool" && dom.enum_values.len() == 0 {
+                factors.push(design_eng_Factor {
+                    name: dom.name.trim().clone(),
+                    values: ["true", "false"]
+                })
+            }
+        }
+    }
+
+    if req.int_spec is .Some(ispec) {
+        let filled = ispec.clone()
+        if filled.rule_source.trim() == "" { filled.rule_source = default_src.clone() }
+        if filled.accept.trim() == "" { filled.accept = default_accept.clone() }
+        if filled.reject.trim() == "" { filled.reject = default_reject.clone() }
+        if filled.steps.len() == 0 { filled.steps = design_eng_copy_vec(req.default_steps) }
+        if filled.cleanup.len() == 0 { filled.cleanup = design_eng_copy_vec(req.default_cleanup) }
+        int_specs.push(filled)
+    }
+
+    let primary_field = if int_specs.len() > 0 { int_specs[0].field.clone() } else { "" }
+
+    // 1 & 2. Integer BVA + equivalence classes
+    let seen_bva_vals: Vec<str> = []
+    for ispec in int_specs {
+        let bva_res = design_eng_int_bva(ispec)
+        if bva_res.errors.len() > 0 {
+            for e in bva_res.errors { errors.push(e.clone()) }
+        } else {
+            for c in bva_res.cases {
+                let c_out = c.clone()
+                c_out.preconditions = design_eng_copy_vec(preconditions)
+                c_out.source = eff_source.clone()
+                c_out.design_task_id = task_id.clone()
+                if ispec.field == primary_field {
+                    if design_eng_find_kv_value(c_out.test_data, primary_field) is .Some(v) {
+                        seen_bva_vals.push(v)
+                    }
+                }
+                cases.push(c_out)
+            }
+        }
+    }
+
+    // 3. Decision table
+    if req.decision_rows.len() > 0 {
+        let dt_res = design_eng_decision_table(req.decision_rows, default_src, req.default_steps, req.default_cleanup)
+        if dt_res.errors.len() > 0 {
+            for e in dt_res.errors { errors.push(e.clone()) }
+        } else {
+            for c in dt_res.cases {
+                let c_out = c.clone()
+                c_out.preconditions = design_eng_copy_vec(preconditions)
+                c_out.source = eff_source.clone()
+                c_out.design_task_id = task_id.clone()
+                cases.push(c_out)
+            }
+        }
+    }
+
+    // 4 & 5. Factors: orthogonal L4/L9 when unconstrained uniform q in {2,3}, else constrained Pairwise
+    if factors.len() >= 2 {
+        let norm_f = design_eng_normalize_factors(factors)
+        let q = norm_f[0].values.len()
+        let uniform = norm_f.len() <= q + 1 && (q == 2 || q == 3)
+        if uniform {
+            for f in norm_f {
+                if f.values.len() != q { uniform = false; break }
+            }
+        }
+        let comb_accept = if default_accept != "" {
+            default_accept.clone()
+        } else if int_specs.len() > 0 {
+            int_specs[0].accept.clone()
+        } else {
+            "组合执行符合业务预期"
+        }
+        let comb_src = if default_src != "" {
+            default_src.clone()
+        } else if int_specs.len() > 0 {
+            int_specs[0].rule_source.clone()
+        } else {
+            ""
+        }
+        let comb_res = if constraints.len() == 0 && uniform {
+            design_eng_orthogonal_with_reserved(q, norm_f, primary_field, comb_src, comb_accept, req.default_steps, req.default_cleanup)
+        } else {
+            design_eng_pairwise_with_reserved(norm_f, constraints, primary_field, comb_src, comb_accept, req.default_steps, req.default_cleanup)
+        }
+        if comb_res.errors.len() > 0 {
+            for e in comb_res.errors { errors.push(e.clone()) }
+        }
+        for up in comb_res.uncompletable_pairs { uncompletable.push(up.clone()) }
+        pw_stats = comb_res.stats
+        if comb_res.errors.len() == 0 {
+            // Attach midpoint of primary int_spec when available to mirror design-cases.mjs semantics.
+            let mid_opt: Option<str> = if int_specs.len() > 0 {
+                let s0 = int_specs[0]
+                let span_opt = design_eng_checked_sub_i64(s0.max, s0.min)
+                match span_opt {
+                    .Some(sp) => .Some("${design_eng_checked_add_i64(s0.min, sp / 2) ?? s0.min}")
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+            for c in comb_res.cases {
+                let c_out = c.clone()
+                if mid_opt is .Some(mid_str) {
+                    if design_eng_find_kv_value(c_out.test_data, primary_field) is .None {
+                        c_out.test_data.push(design_eng_Kv { key: primary_field.clone(), value: mid_str.clone() })
+                    }
+                }
+                c_out.preconditions = design_eng_copy_vec(preconditions)
+                c_out.source = eff_source.clone()
+                c_out.design_task_id = task_id.clone()
+                cases.push(c_out)
+            }
+        }
+    }
+
+    // 6. State transitions
+    if req.transitions.len() > 0 {
+        let st_res = design_eng_state_transitions(req.transitions, default_src, req.default_cleanup)
+        if st_res.errors.len() > 0 {
+            for e in st_res.errors { errors.push(e.clone()) }
+        } else {
+            for c in st_res.cases {
+                let c_out = c.clone()
+                c_out.preconditions = design_eng_copy_vec(preconditions)
+                c_out.source = eff_source.clone()
+                c_out.design_task_id = task_id.clone()
+                cases.push(c_out)
+            }
+        }
+    }
+
+    // KB design-example augmentation (project-scoped, data-only, never alters expected oracle)
+    let kb_read: u64 = 0
+    let kb_eligible: u64 = 0
+    let kb_used: Vec<str> = []
+    if req.include_kb_examples && req.project_id.trim() != "" {
+        for item in kb_items {
+            if item.project_id != req.project_id { continue }
+            kb_read += 1
+            if int_specs.len() == 0 { continue }
+            if item.category != "design-example" || item.id.trim() == "" { continue }
+            let s0 = int_specs[0]
+            let .Some(val) = design_eng_parse_kb_example_value(item.content, s0.field) else { continue }
+            kb_eligible += 1
+            let val_s = "$val"
+            if design_eng_str_in_vec(seen_bva_vals, val_s) { continue }
+            seen_bva_vals.push(val_s.clone())
+            kb_used.push(item.id.clone())
+            let exp = if val < s0.min || val > s0.max { s0.reject.clone() } else { s0.accept.clone() }
+            let steps = if s0.steps.len() > 0 {
+                design_eng_copy_vec(s0.steps)
+            } else {
+                design_eng_vec1("输入 $(s0.field)=$val 并提交")
+            }
+            let cleanup = if s0.cleanup.len() > 0 {
+                design_eng_copy_vec(s0.cleanup)
+            } else {
+                design_eng_vec1("清理测试产生的数据（如有）")
+            }
+            let kc = design_eng_build_case(
+                "D",
+                cases.len() + 1,
+                s0.rule_source,
+                "知识库回归",
+                [design_eng_Kv { key: s0.field.clone(), value: val_s }],
+                steps,
+                [exp],
+                cleanup
+            )
+            kc.preconditions = design_eng_copy_vec(preconditions)
+            kc.knowledge_id = item.id.clone()
+            kc.knowledge_version = canon_knowledge_version(item)
+            for kr in kb_refs {
+                if kr.knowledge_id == item.id {
+                    kc.snippet_id = kr.snippet_id.clone()
+                    break
+                }
+            }
+            kc.source = eff_source.clone()
+            kc.design_task_id = task_id.clone()
+            cases.push(kc)
+        }
+    }
+
+    if errors.len() > 0 {
+        return DesignGenerateResponse {
+            ok: false,
+            error: errors[0].clone(),
+            project_id: req.project_id.clone(),
+            design_task_id: task_id,
+            period: period,
+            source: eff_source,
+            fallback_reason: eff_fallback,
+            ai_error_detail: eff_detail,
+            validation_issues: validation_issues,
+            errors: errors,
+            uncompletable_pairs: uncompletable,
+            forbidden_combos: forbidden,
+            preconditions: preconditions,
+            knowledge_refs: kb_refs.clone(),
+            knowledge_summary: DesignKnowledgeSummary {
+                read: kb_read,
+                eligible: kb_eligible,
+                used: kb_used,
+                adoption: kb_search_ratio_opt(kb_used.len(), kb_read)
+            },
+            pairwise_stats: pw_stats
+        }
+    }
+
+    // Re-number primary draft IDs deterministically if generated cases exist.
+    let kb_adoption = kb_search_ratio_opt(kb_used.len(), kb_read)
+    DesignGenerateResponse {
+        ok: true,
+        error: "",
+        project_id: req.project_id.clone(),
+        design_task_id: task_id,
+        period: period,
+        source: eff_source,
+        fallback_reason: eff_fallback,
+        ai_error_detail: eff_detail,
+        cases: cases,
+        total: cases.len(),
+        validation_issues: validation_issues,
+        errors: [],
+        uncompletable_pairs: uncompletable,
+        forbidden_combos: forbidden,
+        preconditions: preconditions,
+        knowledge_refs: kb_refs.clone(),
+        knowledge_summary: DesignKnowledgeSummary {
+            read: kb_read,
+            eligible: kb_eligible,
+            used: kb_used,
+            adoption: kb_adoption
+        },
+        pairwise_stats: pw_stats
+    }
 }

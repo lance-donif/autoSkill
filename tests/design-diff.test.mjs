@@ -1,43 +1,24 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { design as jsDesign } from '../skills/autoskill/scripts/design-cases.mjs';
 
 const repoRoot = resolve(new URL('..', import.meta.url).pathname);
 const intervalSpec = JSON.parse(readFileSync(resolve(repoRoot, 'scripts/task-check/interval.json'), 'utf8'));
-const bloodEngineSrc = readFileSync(resolve(repoRoot, 'cli/design_engine.blood'), 'utf8');
-const bloodTestSrc = readFileSync(resolve(repoRoot, 'cli/verify_design_engine_tests.blood'), 'utf8');
+const BLOOD_BIN = process.env.AUTOSKILL_BLOOD_BIN || '';
 
-function runDesignCasesCli(specPath) {
-  const out = execFileSync(
-    process.execPath,
-    ['skills/autoskill/scripts/design-cases.mjs', specPath],
-    { cwd: repoRoot, encoding: 'utf8' }
-  );
-  return JSON.parse(out);
-}
-
-function bloodIntBva(min, max) {
-  const middle = min + Math.floor((max - min) / 2);
-  const candidates = [min - 1, min, min + 1, max - 1, max, max + 1, middle];
-  return [...new Set(candidates)];
-}
-
-function bloodOrthogonalRows(q, factors) {
-  const names = Object.keys(factors);
-  const rows = [];
-  for (let x = 0; x < q; x++) {
-    for (let y = 0; y < q; y++) {
-      const cols = [x, y, (x + y) % q, (x + 2 * y) % q];
-      const row = {};
-      for (let i = 0; i < names.length; i++) {
-        row[names[i]] = factors[names[i]][cols[i]];
-      }
-      rows.push(row);
-    }
-  }
-  return rows;
+function ensureBloodBinary(dir) {
+  if (BLOOD_BIN) return resolve(BLOOD_BIN);
+  const out = join(dir, 'autoskill-blood');
+  execFileSync('blood', ['build', 'autoskill_bin.main', '--dev', '-o', out], {
+    cwd: resolve(repoRoot, 'cli'),
+    env: process.env,
+    stdio: 'pipe',
+  });
+  return out;
 }
 
 function assertExactOncePairs(factors, rows) {
@@ -48,7 +29,7 @@ function assertExactOncePairs(factors, rows) {
       const b = names[j];
       for (const va of factors[a]) {
         for (const vb of factors[b]) {
-          const hits = rows.filter(r => r[a] === va && r[b] === vb).length;
+          const hits = rows.filter(r => String(r[a]) === String(va) && String(r[b]) === String(vb)).length;
           assert.equal(hits, 1, `Expected (${a}=${va}, ${b}=${vb}) exactly once, got ${hits}`);
         }
       }
@@ -56,229 +37,147 @@ function assertExactOncePairs(factors, rows) {
   }
 }
 
-function constrainedPairwise(factors, constraints) {
-  const n = factors.length;
-  const pairForbidden = (i, vi, j, vj) => {
-    const fa = factors[i].name;
-    const va = factors[i].values[vi];
-    const fb = factors[j].name;
-    const vb = factors[j].values[vj];
-    return constraints.some(c =>
-      (c.factor_a === fa && c.value_a === va && c.factor_b === fb && c.value_b === vb) ||
-      (c.factor_a === fb && c.value_a === vb && c.factor_b === fa && c.value_b === va)
-    );
-  };
-  const isRowValid = row => {
-    for (let i = 0; i < n; i++) {
-      if (row[i] < 0) continue;
-      for (let j = i + 1; j < n; j++) {
-        if (row[j] < 0) continue;
-        if (pairForbidden(i, row[i], j, row[j])) return false;
-      }
-    }
-    return true;
-  };
-  const key = (i, vi, j, vj) => `${i}:${vi}|${j}:${vj}`;
-  const covered = new Set();
-  const skipped = new Set();
-  const rows = [];
-
-  const complete = (row, idx) => {
-    if (idx >= n) return isRowValid(row);
-    if (row[idx] >= 0) return complete(row, idx + 1);
-    const vcount = factors[idx].values.length;
-    const used = new Array(vcount).fill(false);
-    for (let picked = 0; picked < vcount; picked++) {
-      let bestV = -1;
-      let bestScore = -1;
-      for (let v = 0; v < vcount; v++) {
-        if (used[v]) continue;
-        row[idx] = v;
-        if (!isRowValid(row)) continue;
-        let score = 0;
-        for (let p = 0; p < n; p++) {
-          if (p === idx || row[p] < 0) continue;
-          const pk = p < idx ? key(p, row[p], idx, v) : key(idx, v, p, row[p]);
-          if (!covered.has(pk)) score++;
-        }
-        if (bestV < 0 || score > bestScore) {
-          bestV = v;
-          bestScore = score;
-        }
-      }
-      if (bestV < 0) {
-        row[idx] = -1;
-        return false;
-      }
-      used[bestV] = true;
-      row[idx] = bestV;
-      if (complete(row, idx + 1)) return true;
-    }
-    row[idx] = -1;
-    return false;
-  };
-
-  for (let guard = 0; guard < 1024; guard++) {
-    let seed = null;
-    for (let i = 0; i < n && !seed; i++) {
-      for (let j = i + 1; j < n && !seed; j++) {
-        for (let vi = 0; vi < factors[i].values.length && !seed; vi++) {
-          for (let vj = 0; vj < factors[j].values.length && !seed; vj++) {
-            const pk = key(i, vi, j, vj);
-            if (!pairForbidden(i, vi, j, vj) && !covered.has(pk) && !skipped.has(pk)) {
-              seed = { i, vi, j, vj, pk };
-            }
-          }
-        }
-      }
-    }
-    if (!seed) break;
-    const row = new Array(n).fill(-1);
-    row[seed.i] = seed.vi;
-    row[seed.j] = seed.vj;
-    if (!complete(row, 0)) {
-      skipped.add(seed.pk);
-      continue;
-    }
-    const obj = {};
-    for (let fi = 0; fi < n; fi++) {
-      obj[factors[fi].name] = factors[fi].values[row[fi]];
-    }
-    for (let p = 0; p < n; p++) {
-      for (let q = p + 1; q < n; q++) {
-        covered.add(key(p, row[p], q, row[q]));
-      }
-    }
-    rows.push(obj);
-  }
-
-  let totalValid = 0;
-  let coveredValid = 0;
-  let violations = 0;
-  for (const r of rows) {
-    for (const c of constraints) {
-      if (r[c.factor_a] === c.value_a && r[c.factor_b] === c.value_b) violations++;
-    }
-  }
-  for (let i = 0; i < n; i++) {
-    for (let j = i + 1; j < n; j++) {
-      for (let vi = 0; vi < factors[i].values.length; vi++) {
-        for (let vj = 0; vj < factors[j].values.length; vj++) {
-          if (pairForbidden(i, vi, j, vj)) continue;
-          totalValid++;
-          const hit = rows.some(r => r[factors[i].name] === factors[i].values[vi] && r[factors[j].name] === factors[j].values[vj]);
-          if (hit) coveredValid++;
-        }
-      }
-    }
-  }
-  return { rows, stats: { totalValid, coveredValid, violations } };
+function rowToDataMap(c) {
+  const out = {};
+  for (const kv of c.test_data || []) out[kv.key] = kv.value;
+  return out;
 }
 
-test('design-diff: interval.json 7 BVA values and L4 orthogonal array match Blood design_engine', () => {
-  const jsRows = runDesignCasesCli('scripts/task-check/interval.json');
-  assert.equal(jsRows.length, 11);
+test('design-diff: compiled Blood CLI matches design-cases.mjs on interval.json BVA and L4', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'autoskill-design-diff-'));
+  try {
+    const bin = ensureBloodBinary(tmp);
+    const jsRows = jsDesign(intervalSpec);
+    assert.equal(jsRows.length, 11);
 
-  const jsBva = jsRows.slice(0, 7);
-  const jsBvaValues = jsBva.map(r => r.data.minutes);
-  const bloodBvaValues = bloodIntBva(intervalSpec.min, intervalSpec.max);
-  assert.deepEqual(jsBvaValues, [0, 1, 2, 525599, 525600, 525601, 262800]);
-  assert.deepEqual(jsBvaValues, bloodBvaValues);
+    const bloodOut = execFileSync(bin, ['design', 'generate', resolve(repoRoot, 'scripts/task-check/interval.json')], {
+      encoding: 'utf8',
+      env: { ...process.env, AUTOSKILL_AI_MODE: 'off' },
+    });
+    const bloodResp = JSON.parse(bloodOut);
+    assert.equal(bloodResp.ok, true);
+    assert.equal(bloodResp.source, 'rules_only');
+    assert.equal(bloodResp.fallback_reason, '');
+    assert.equal(bloodResp.cases.length, 11);
 
-  // Also verify Blood unit test's 5..1440 interval produces exact 7 values.
-  assert.deepEqual(bloodIntBva(5, 1440), [4, 5, 6, 1439, 1440, 1441, 722]);
-  assert.match(bloodTestSrc, /\["4", "5", "6", "1439", "1440", "1441", "722"\]/);
+    // Diff all 7 BVA values against JS reference.
+    const jsBvaVals = jsRows.slice(0, 7).map(r => String(r.data.minutes));
+    const bloodBvaVals = bloodResp.cases.slice(0, 7).map(c => rowToDataMap(c).minutes);
+    assert.deepEqual(bloodBvaVals, [0, 1, 2, 525599, 525600, 525601, 262800].map(String));
+    assert.deepEqual(bloodBvaVals, jsBvaVals);
 
-  // Diff L4 (4 rows) against JS design-cases.mjs output.
-  const jsL4 = jsRows.filter(r => r.method === '正交 L4');
-  assert.equal(jsL4.length, 4);
-  const bloodL4 = bloodOrthogonalRows(2, intervalSpec.factors);
-  assert.equal(bloodL4.length, 4);
-  assert.deepEqual(
-    jsL4.map(r => ({
-      enabled: r.data.enabled,
-      headed: r.data.headed,
-      edit: r.data.edit
-    })),
-    bloodL4
-  );
-  assertExactOncePairs(intervalSpec.factors, jsL4.map(r => r.data));
-  assertExactOncePairs(intervalSpec.factors, bloodL4);
+    // Diff all 4 L4 orthogonal rows (exact level tuples + exact-once pair coverage).
+    const jsL4 = jsRows.filter(r => r.method === '正交 L4').map(r => ({
+      minutes: String(r.data.minutes),
+      enabled: String(r.data.enabled),
+      headed: String(r.data.headed),
+      edit: String(r.data.edit),
+    }));
+    const bloodL4 = bloodResp.cases.filter(c => c.method === '正交 L4').map(rowToDataMap);
+    assert.equal(bloodL4.length, 4);
+    assert.deepEqual(bloodL4, jsL4);
+    assertExactOncePairs(intervalSpec.factors, bloodL4);
+
+    // CLI delegation through design-cases.mjs with AUTOSKILL_BLOOD_BIN emits parity metadata.
+    const delegated = JSON.parse(execFileSync(
+      process.execPath,
+      ['skills/autoskill/scripts/design-cases.mjs', 'scripts/task-check/interval.json'],
+      { cwd: repoRoot, encoding: 'utf8', env: { ...process.env, AUTOSKILL_BLOOD_BIN: bin, AUTOSKILL_AI_MODE: 'off' } },
+    ));
+    assert.equal(delegated.length, 11);
+    assert.deepEqual(delegated.map(r => r.data), jsRows.map(r => r.data));
+    for (const row of delegated) {
+      assert.equal(row.source, 'rules_only');
+      assert.equal(row.status, 'draft');
+      assert.ok(Array.isArray(row.steps) && row.steps.length > 0);
+      assert.ok(Array.isArray(row.business_assertions) && row.business_assertions.length > 0);
+      assert.ok(Array.isArray(row.cleanup) && row.cleanup.length > 0);
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
-test('design-diff: L9 (9 rows) and constrained mixed-level Pairwise cover 100% valid pairs with 0 violations', () => {
-  const l9Factors = {
-    env: ['dev', 'staging', 'prod'],
-    channel: ['email', 'webhook', 'sms'],
-    severity: ['low', 'medium', 'high'],
-    format: ['json', 'html', 'text']
-  };
-  const l9Rows = bloodOrthogonalRows(3, l9Factors);
-  assert.equal(l9Rows.length, 9);
-  assertExactOncePairs(l9Factors, l9Rows);
-  assert.match(bloodEngineSrc, /let cols: Vec<u64> = \[x, y, \(x \+ y\) % q, \(x \+ 2 \* y\) % q\]/);
+test('design-diff: compiled Blood CLI covers L9 and constrained mixed-level Pairwise with 0 violations', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'autoskill-design-diff-pw-'));
+  try {
+    const bin = ensureBloodBinary(tmp);
+    const l9SpecPath = join(tmp, 'l9.json');
+    const l9Factors = {
+      env: ['dev', 'staging', 'prod'],
+      channel: ['email', 'webhook', 'sms'],
+      severity: ['low', 'medium', 'high'],
+      format: ['json', 'html', 'text'],
+    };
+    writeFileSync(l9SpecPath, JSON.stringify({
+      factors: Object.entries(l9Factors).map(([name, values]) => ({ name, values })),
+      default_rule_source: 'REQ-OA-L9',
+      default_accept: '组合通知内容完整',
+    }));
+    const l9Resp = JSON.parse(execFileSync(bin, ['design', 'generate', l9SpecPath], {
+      encoding: 'utf8',
+      env: { ...process.env, AUTOSKILL_AI_MODE: 'off' },
+    }));
+    assert.equal(l9Resp.ok, true);
+    assert.equal(l9Resp.cases.length, 9);
+    assertExactOncePairs(l9Factors, l9Resp.cases.map(rowToDataMap));
 
-  // Exact fixture from cli/verify_design_engine_tests.blood
-  const pwFactors = [
-    { name: 'os', values: ['linux', 'macos', 'windows'] },
-    { name: 'browser', values: ['chromium', 'firefox', 'webkit'] },
-    { name: 'auth', values: ['cookie', 'bearer'] },
-    { name: 'locale', values: ['zh-CN', 'en-US'] }
-  ];
-  const pwConstraints = [
-    { factor_a: 'os', value_a: 'linux', factor_b: 'browser', value_b: 'webkit' },
-    { factor_a: 'os', value_a: 'windows', factor_b: 'browser', value_b: 'webkit' },
-    { factor_a: 'browser', value_a: 'firefox', factor_b: 'auth', value_b: 'bearer' }
-  ];
-  const { rows, stats } = constrainedPairwise(pwFactors, pwConstraints);
-  assert.ok(rows.length > 0);
-  assert.equal(stats.violations, 0);
-  assert.equal(stats.coveredValid, stats.totalValid);
-  assert.ok(stats.totalValid > 0);
-  assert.match(bloodTestSrc, /assert stats\.violations == 0/);
-  assert.match(bloodTestSrc, /assert stats\.covered_valid_pairs == stats\.total_valid_pairs/);
+    const pwSpecPath = join(tmp, 'pw.json');
+    writeFileSync(pwSpecPath, JSON.stringify({
+      factors: [
+        { name: 'os', values: ['linux', 'macos', 'windows'] },
+        { name: 'browser', values: ['chromium', 'firefox', 'webkit'] },
+        { name: 'auth', values: ['cookie', 'bearer'] },
+        { name: 'locale', values: ['zh-CN', 'en-US'] },
+      ],
+      constraints: [
+        { factor_a: 'OS', value_a: 'linux', factor_b: 'browser', value_b: 'webkit' },
+        { factor_a: 'os', value_a: 'windows', factor_b: 'BROWSER', value_b: 'webkit' },
+        { factor_a: 'browser', value_a: 'firefox', factor_b: 'auth', value_b: 'bearer' },
+      ],
+      default_rule_source: 'REQ-PW-DIFF',
+      default_accept: '合法组合执行通过',
+    }));
+    const pwResp = JSON.parse(execFileSync(bin, ['design', 'generate', pwSpecPath], {
+      encoding: 'utf8',
+      env: { ...process.env, AUTOSKILL_AI_MODE: 'off' },
+    }));
+    assert.equal(pwResp.ok, true);
+    assert.ok(pwResp.cases.length > 0);
+    assert.equal(pwResp.pairwise_stats.violations, 0);
+    assert.equal(pwResp.pairwise_stats.covered_valid_pairs, pwResp.pairwise_stats.total_valid_pairs);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
-test('design-diff: generated cases carry required metadata and leak zero plaintext credentials', () => {
-  const jsRows = runDesignCasesCli('scripts/task-check/interval.json');
-  const rawJs = JSON.stringify(jsRows);
-  assert.doesNotMatch(rawJs, /hunter2-plain|sk-plaintext|sk-live|Bearer\s+[A-Za-z0-9._-]+/i);
+test('design-diff: generated cases leak zero plaintext credentials and reject forbidden sources', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'autoskill-design-diff-sec-'));
+  try {
+    const bin = ensureBloodBinary(tmp);
+    const badPath = join(tmp, 'bad.json');
+    writeFileSync(badPath, JSON.stringify({
+      requirement_id: 'REQ-BAD',
+      title: 'bad',
+      expected_outcomes: [{ description: 'ok', expected_source: 'observed_response' }],
+    }));
+    assert.throws(() => execFileSync(bin, ['design', 'validate', badPath], { encoding: 'utf8', stdio: 'pipe' }));
 
-  for (const row of jsRows) {
-    assert.ok(typeof row.method === 'string' && row.method.trim().length > 0);
-    assert.ok(typeof row.expected === 'string' && row.expected.trim().length > 0);
-    assert.equal(row.status, 'draft');
-  }
+    const secretPath = join(tmp, 'secret.json');
+    writeFileSync(secretPath, JSON.stringify({
+      requirement_id: 'REQ-SEC',
+      title: 'password=${ENV:SAFE} api_key=sk-live-secret12345',
+      expected_outcomes: [{ description: 'ok', expected_source: 'requirement' }],
+    }));
+    assert.throws(() => execFileSync(bin, ['design', 'validate', secretPath], { encoding: 'utf8', stdio: 'pipe' }));
 
-  // Verify Blood design_eng_Case contract carries all required fields.
-  for (const field of [
-    'rule_source: str',
-    'method: str',
-    'test_data: Vec<design_eng_Kv>',
-    'steps: Vec<str>',
-    'business_assertions: Vec<str>',
-    'cleanup: Vec<str>',
-    'status: str = "draft"'
-  ]) {
-    assert.ok(bloodEngineSrc.includes(field), `Missing field in design_eng_Case: ${field}`);
-  }
-  assert.ok(bloodEngineSrc.includes('rule_spec_is_env_placeholder'));
-  assert.ok(bloodEngineSrc.includes('rule_spec_contains_plaintext_secret_literal'));
-
-  // Run Blood unit tests when blood CLI is installed.
-  const bloodOut = execFileSync(
-    'blood',
-    ['test', '-k', 'design_engine'],
-    {
+    const bloodOut = execFileSync('blood', ['test', '-k', 'design_engine'], {
       cwd: resolve(repoRoot, 'cli'),
       encoding: 'utf8',
-      env: {
-        ...process.env,
-        BLOOD_HOME: process.env.BLOOD_HOME || '/tmp/blood-home',
-        XDG_CACHE_HOME: process.env.XDG_CACHE_HOME || '/tmp/blood-cache',
-        TMPDIR: process.env.TMPDIR || '/tmp'
-      }
-    }
-  );
-  assert.match(bloodOut, /passed=7\s+failed=0\s+skipped=0\s+refused=0/);
+      env: process.env,
+    });
+    assert.match(bloodOut, /failed=0\s+skipped=0\s+refused=0/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

@@ -1,6 +1,9 @@
 // Draft test data for an integer field and independent categorical factors.
 // The caller supplies the business oracles. This script never marks a case passed.
-import { readFileSync } from 'node:fs';
+// Exports `design()` and `withKnowledge()` for JS callers; CLI delegates to
+// `autoskill-blood design` when AUTOSKILL_BLOOD_BIN is available.
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -40,7 +43,6 @@ export function design(spec) {
   return rows;
 }
 
-
 // Consume project-scoped context as data only. The verified spec remains the oracle.
 export function withKnowledge(spec, context) {
   if (!spec.project_id || context.project_id !== spec.project_id || !Array.isArray(context.kb)) {
@@ -69,9 +71,84 @@ export function withKnowledge(spec, context) {
     adoption: entries.length ? used.length / entries.length : null } };
 }
 
+function coerceScalar(raw, refTypes) {
+  if (refTypes.has('boolean') && (raw === 'true' || raw === 'false')) return raw === 'true';
+  if (refTypes.has('number') && /^-?\d+$/.test(raw)) return Number(raw);
+  return raw;
+}
+
+function adaptBloodCasesToRows(bloodResp, spec) {
+  const refTypes = new Map();
+  refTypes.set(spec.field, new Set(['number']));
+  if (spec.factors && typeof spec.factors === 'object') {
+    for (const [k, vals] of Object.entries(spec.factors)) {
+      refTypes.set(k, new Set((vals || []).map(v => typeof v)));
+    }
+  }
+  return (bloodResp.cases || []).map((c, idx) => {
+    const data = {};
+    for (const kv of c.test_data || []) {
+      const types = refTypes.get(kv.key) || new Set();
+      data[kv.key] = coerceScalar(kv.value, types);
+    }
+    const row = {
+      id: 'D' + (idx + 1),
+      method: c.method,
+      data,
+      expected: (c.business_assertions || [])[0] ?? '',
+      source: c.source || bloodResp.source || 'rules_only',
+      rule_source: c.rule_source || '',
+      steps: c.steps || [],
+      business_assertions: c.business_assertions || [],
+      cleanup: c.cleanup || [],
+      status: c.status || 'draft',
+    };
+    if (c.knowledge_id) row.knowledge_id = c.knowledge_id;
+    return row;
+  });
+}
+
+function delegateToBlood(specPath, spec, context) {
+  const bin = process.env.AUTOSKILL_BLOOD_BIN;
+  if (!bin || !existsSync(bin)) return null;
+  // When --context is piped directly without AUTOSKILL_DATA_DIR, keep JS withKnowledge()
+  // exact so piped synthetic contexts remain supported.
+  if (context && !process.env.AUTOSKILL_DATA_DIR) return null;
+  try {
+    const args = ['design', 'generate', specPath];
+    if (context && spec.project_id) {
+      args.push('--project', spec.project_id);
+    }
+    const out = execFileSync(bin, args, { encoding: 'utf8', env: process.env });
+    const parsed = JSON.parse(out);
+    if (!parsed || parsed.ok !== true) return null;
+    const rows = adaptBloodCasesToRows(parsed, spec);
+    if (context) {
+      const ks = parsed.knowledge_summary || { read: 0, eligible: 0, used: [], adoption: null };
+      return {
+        rows,
+        knowledge: {
+          read: ks.read ?? 0,
+          eligible: ks.eligible ?? 0,
+          used: ks.used ?? [],
+          adoption: ks.adoption ?? null,
+        },
+      };
+    }
+    return rows;
+  } catch {
+    return null;
+  }
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const spec = JSON.parse(readFileSync(process.argv[2], 'utf8'));
-  const result = process.argv[3] === '--context'
-    ? withKnowledge(spec, JSON.parse(readFileSync(0, 'utf8'))) : design(spec);
+  const specPath = process.argv[2];
+  const spec = JSON.parse(readFileSync(specPath, 'utf8'));
+  const hasCtx = process.argv[3] === '--context';
+  const context = hasCtx ? JSON.parse(readFileSync(0, 'utf8')) : null;
+  const delegated = delegateToBlood(specPath, spec, context);
+  const result = delegated !== null
+    ? delegated
+    : (hasCtx ? withKnowledge(spec, context) : design(spec));
   console.log(JSON.stringify(result, null, 2));
 }

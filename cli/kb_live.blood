@@ -125,21 +125,76 @@ priv fn kb_index_safe(dir: str, pid: str) -> bool needs { std.sys.Fs } {
     true
 }
 
+@derive(std.Json)
+priv struct KbLiveHit {
+    rel_path: str = ""
+    id: str = ""
+    doc_type: str = ""
+    status: str = ""
+    snippet: str = ""
+    snippet_id: str = ""
+    content_revision: str = ""
+    knowledge_version: str = ""
+    score: u64 = 0
+    route: str = ""
+    title: str = ""
+    category: str = ""
+    content: str = ""
+}
+
+priv struct KbLiveSearchResult {
+    items: Vec<KnowledgeItem> = []
+    hits: Vec<KbLiveHit> = []
+    route_used: str = ""
+    degraded: bool = false
+    reason: str = ""
+    native: u64 = 0
+    supplemental: u64 = 0
+}
+
+priv fn kb_compute_snippet_id(rel_path: str, content_revision: str, snippet: str) -> str {
+    let hex = sha256_hex_str(canon_frame("snip:v1", [
+        rel_path.clone(),
+        content_revision.clone(),
+        snippet.trim().clone()
+    ]))
+    let prefix = if hex.len() > 16 { hex[0..16].clone() } else { hex }
+    "snip_$prefix"
+}
+
 // Native MATCH is token-based. Check every candidate against the authoritative
 // file, supplement substring/path hits and drop deleted or stale indexed rows.
-priv fn kb_live_search(dir: str, items: Vec<KnowledgeItem>, pid: str, query: str, route: str, panel: bool) -> str needs { std.sys.Fs, std.sys.Process } {
+priv fn kb_live_search_typed(dir: str, items: Vec<KnowledgeItem>, pid: str, query: str, route: str) -> KbLiveSearchResult needs { std.sys.Fs, std.sys.Process } {
     let q = KbSearchQuery { project_id: pid.clone(), query: query.clone(), limit: items.len() + 1 }
     let choice = if route == "fts5" && !kb_index_safe(dir, pid) { "rg" } else { route }
     let result = kb_search_execute(dir, q, "rg", choice)
     let matches: Vec<KnowledgeItem> = []
+    let typed_hits: Vec<KbLiveHit> = []
     let supplemental: u64 = 0
     let native: u64 = 0
     for hit in result.hits {
         if items.find_index({ k => k.project_id == pid && kb_rel(k.id) == hit.rel_path }) is .Some(idx) {
             let k = items[idx]
-            if kb_file_content_revision(k.content) == hit.content_revision
+            let rev = kb_file_content_revision(k.content)
+            if rev == hit.content_revision
                 && (kb_search_text_matches(k.content, query) || kb_search_text_matches(k.title, query) || kb_search_text_matches(k.category, query) || kb_search_text_matches(k.id, query)) {
                 matches.push(k.clone())
+                let snip = if hit.snippet != "" { hit.snippet.clone() } else { kb_search_extract_snippet(k.content, query) }
+                typed_hits.push(KbLiveHit {
+                    rel_path: hit.rel_path.clone(),
+                    id: k.id.clone(),
+                    doc_type: hit.doc_type.clone(),
+                    status: hit.status.clone(),
+                    snippet: snip.clone(),
+                    snippet_id: kb_compute_snippet_id(hit.rel_path, rev, snip),
+                    content_revision: rev,
+                    knowledge_version: canon_knowledge_version(k),
+                    score: hit.score,
+                    route: hit.route.clone(),
+                    title: k.title.clone(),
+                    category: k.category.clone(),
+                    content: k.content.clone()
+                })
                 native += 1
             }
         }
@@ -149,6 +204,25 @@ priv fn kb_live_search(dir: str, items: Vec<KnowledgeItem>, pid: str, query: str
         if !kb_search_text_matches(item.content, query) && !kb_search_text_matches(item.title, query) && !kb_search_text_matches(item.category, query) && !kb_search_text_matches(item.id, query) { continue }
         supplemental += 1
         matches.push(item.clone())
+        let rel = kb_rel(item.id)
+        let rev = kb_file_content_revision(item.content)
+        let parsed = kb_file_parse_doc(item.content)
+        let snip = kb_search_extract_snippet(parsed.body, query)
+        typed_hits.push(KbLiveHit {
+            rel_path: rel.clone(),
+            id: item.id.clone(),
+            doc_type: parsed.meta.doc_type.clone(),
+            status: parsed.meta.status.clone(),
+            snippet: snip.clone(),
+            snippet_id: kb_compute_snippet_id(rel, rev, snip),
+            content_revision: rev,
+            knowledge_version: canon_knowledge_version(item),
+            score: kb_search_score_doc(rel, parsed, query),
+            route: "scan",
+            title: item.title.clone(),
+            category: item.category.clone(),
+            content: item.content.clone()
+        })
     }
     let i: u64 = 0
     while i < matches.len() {
@@ -163,9 +237,37 @@ priv fn kb_live_search(dir: str, items: Vec<KnowledgeItem>, pid: str, query: str
         }
         i += 1
     }
-    let json = if panel { knowledge_list_json(matches) } else { "{\"items\":${std.json.encode(matches)},\"total\":${matches.len()}}" }
+    let hi: u64 = 0
+    while hi < typed_hits.len() {
+        let hj = hi + 1
+        while hj < typed_hits.len() {
+            let swap = typed_hits[hj].score > typed_hits[hi].score
+                || (typed_hits[hj].score == typed_hits[hi].score && typed_hits[hj].id < typed_hits[hi].id)
+            if swap {
+                let tmp = typed_hits[hi].clone()
+                typed_hits[hi] = typed_hits[hj].clone()
+                typed_hits[hj] = tmp
+            }
+            hj += 1
+        }
+        hi += 1
+    }
+    KbLiveSearchResult {
+        items: matches,
+        hits: typed_hits,
+        route_used: result.route_used,
+        degraded: result.degraded,
+        reason: result.reason,
+        native: native,
+        supplemental: supplemental
+    }
+}
+
+priv fn kb_live_search(dir: str, items: Vec<KnowledgeItem>, pid: str, query: str, route: str, panel: bool) -> str needs { std.sys.Fs, std.sys.Process } {
+    let typed = kb_live_search_typed(dir, items, pid, query, route)
+    let json = if panel { knowledge_list_json(typed.items) } else { "{\"items\":${std.json.encode(typed.items)},\"total\":${typed.items.len()}}" }
     let fields = json[0..json.len() - 1]
-    "$fields,\"route_used\":${std.json.encode(result.route_used)},\"degraded\":${result.degraded},\"reason\":${std.json.encode(result.reason)},\"native\":$native,\"supplemental\":$supplemental}"
+    "$fields,\"route_used\":${std.json.encode(typed.route_used)},\"degraded\":${typed.degraded},\"reason\":${std.json.encode(typed.reason)},\"native\":${typed.native},\"supplemental\":${typed.supplemental}}"
 }
 
 priv fn kb_live_route(req: HttpRequest, stored: PersistedState, token: str, dir: str, mode: str, store_mode: str) -> RouteResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {

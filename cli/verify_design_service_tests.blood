@@ -1,0 +1,462 @@
+namespace autoskill_bin
+
+// ============================================================================
+// verify_design_service_tests.blood — T05 unit regressions + 8 VM PBT properties
+//
+// Covers every hardening item:
+//   - i64 overflow protection on BVA bounds
+//   - All 6 Pairwise fixes (norm, unknown refs, self-constraint, uncompletable,
+//     unsatisfiable, Option+symmetric stats, IntSpec.field collision)
+//   - Decision table & state transition all-or-nothing, row indices, conflicts
+//   - OA L4/L9 blank level, trim dup, reserved field collision
+//   - expected_source allowlist & multi-occurrence inline secret scanner
+//   - jev.url & intranet AI URL allowlist & http.Client.Stub fallback matrix
+//   - Pure /design/generate route (404, empty inventory_summary, structured 200/400)
+//   - 8 VM PBT properties (pbt: design_*, factors <=4, levels <=3)
+// ============================================================================
+
+test "design: int_bva rejects i64 overflow bounds and plaintext metadata" {
+    let ovf_min = design_eng_int_bva(design_eng_IntSpec {
+        field: "x", min: i64.MIN, max: 10, accept: "ok", reject: "bad", rule_source: "REQ-OVF"
+    })
+    assert ovf_min.cases.len() == 0 && ovf_min.errors.len() > 0
+
+    let ovf_max = design_eng_int_bva(design_eng_IntSpec {
+        field: "x", min: -10, max: i64.MAX, accept: "ok", reject: "bad", rule_source: "REQ-OVF"
+    })
+    assert ovf_max.cases.len() == 0 && ovf_max.errors.len() > 0
+
+    let ovf_span = design_eng_int_bva(design_eng_IntSpec {
+        field: "x", min: i64.MIN + 5, max: i64.MAX - 5, accept: "ok", reject: "bad", rule_source: "REQ-OVF"
+    })
+    assert ovf_span.cases.len() == 0 && ovf_span.errors.len() > 0
+
+    let bad_sec = design_eng_int_bva(design_eng_IntSpec {
+        field: "x", min: 1, max: 5, accept: "ok", reject: "bad", rule_source: "REQ-S",
+        steps: ["call with api_key=leakvalue123"]
+    })
+    assert bad_sec.cases.len() == 0 && bad_sec.errors.len() > 0
+}
+
+test "design: pairwise enforces case-insensitive norm, unknown ref rejection, self-constraints, uncompletable and unsatisfiable" {
+    let factors: Vec<design_eng_Factor> = [
+        design_eng_Factor { name: "OS", values: ["linux", "macos"] },
+        design_eng_Factor { name: "browser", values: ["chromium", "webkit"] },
+        design_eng_Factor { name: "auth", values: ["cookie", "bearer"] }
+    ]
+    // Case-insensitive constraint ("os" matches "OS") must forbid (linux, webkit)
+    let cons: Vec<design_eng_Constraint> = [
+        design_eng_Constraint { factor_a: "os", value_a: "linux", factor_b: "BROWSER", value_b: "webkit" }
+    ]
+    let res = design_eng_pairwise(factors, cons, "REQ-PW", "ok", [], [])
+    assert res.errors.len() == 0 && res.cases.len() > 0
+    let stats = design_eng_pairwise_stats(factors, [
+        design_eng_Constraint { factor_a: "os", value_a: "linux", factor_b: "browser", value_b: "webkit" },
+        design_eng_Constraint { factor_a: "browser", value_a: "webkit", factor_b: "os", value_b: "linux" }
+    ], res.cases)
+    assert stats.violations == 0
+    assert stats.covered_valid_pairs == stats.total_valid_pairs
+
+    // Option-based stats must NOT treat missing factor as empty string match!
+    let empty_val_cons: Vec<design_eng_Constraint> = [
+        design_eng_Constraint { factor_a: "missing_f", value_a: "", factor_b: "other_f", value_b: "" }
+    ]
+    let st_opt = design_eng_pairwise_stats(factors, empty_val_cons, res.cases)
+    assert st_opt.violations == 0
+
+    // Unknown factor/level rejected
+    let bad_ref = design_eng_pairwise(factors, [
+        design_eng_Constraint { factor_a: "unknown", value_a: "x", factor_b: "os", value_b: "linux" }
+    ], "REQ-PW", "ok", [], [])
+    assert bad_ref.cases.len() == 0 && bad_ref.errors.len() > 0
+
+    let bad_lvl = design_eng_pairwise(factors, [
+        design_eng_Constraint { factor_a: "os", value_a: "bsd", factor_b: "browser", value_b: "webkit" }
+    ], "REQ-PW", "ok", [], [])
+    assert bad_lvl.cases.len() == 0 && bad_lvl.errors.len() > 0
+
+    // Self-constraint unary filter (os=linux forbidden) vs invalid self-constraint (os=linux & os=macos)
+    let unary = design_eng_pairwise(factors, [
+        design_eng_Constraint { factor_a: "os", value_a: "linux", factor_b: "os", value_b: "linux" }
+    ], "REQ-PW", "ok", [], [])
+    assert unary.errors.len() == 0 && unary.cases.len() > 0
+    for c in unary.cases {
+        assert (design_eng_find_kv_value(c.test_data, "os") ?? "") != "linux"
+    }
+    let bad_self = design_eng_pairwise(factors, [
+        design_eng_Constraint { factor_a: "os", value_a: "linux", factor_b: "os", value_b: "macos" }
+    ], "REQ-PW", "ok", [], [])
+    assert bad_self.cases.len() == 0 && bad_self.errors.len() > 0
+
+    // 3-way uncompletable pair: (a=0, b=0) is allowed directly, but c=0 clashes with a=0 and c=1 clashes with b=0
+    let f3: Vec<design_eng_Factor> = [
+        design_eng_Factor { name: "a", values: ["0", "1"] },
+        design_eng_Factor { name: "b", values: ["0", "1"] },
+        design_eng_Factor { name: "c", values: ["0", "1"] }
+    ]
+    let c3: Vec<design_eng_Constraint> = [
+        design_eng_Constraint { factor_a: "a", value_a: "0", factor_b: "c", value_b: "0" },
+        design_eng_Constraint { factor_a: "b", value_a: "0", factor_b: "c", value_b: "1" }
+    ]
+    let r3 = design_eng_pairwise(f3, c3, "REQ-3W", "ok", [], [])
+    assert r3.errors.len() == 0 && r3.cases.len() > 0
+    assert r3.uncompletable_pairs.len() == 1
+    assert r3.uncompletable_pairs[0] == "a=0 & b=0"
+
+    // Unsatisfiable constraints -> explicit error, 0 cases
+    let unsat = design_eng_pairwise(
+        [design_eng_Factor { name: "a", values: ["0"] }, design_eng_Factor { name: "b", values: ["0"] }],
+        [design_eng_Constraint { factor_a: "a", value_a: "0", factor_b: "b", value_b: "0" }],
+        "REQ-UNSAT", "ok", [], []
+    )
+    assert unsat.cases.len() == 0 && unsat.errors.len() > 0
+    assert unsat.errors[0].contains("unsatisfiable_constraints")
+
+    // Reserved IntSpec field collision rejected
+    let col = design_eng_pairwise_with_reserved(factors, [], "OS", "REQ-COL", "ok", [], [])
+    assert col.cases.len() == 0 && col.errors.len() > 0
+}
+
+test "design: decision table and state transitions enforce all-or-nothing, row index, conflicts, and secrets" {
+    let dt_err = design_eng_decision_table([
+        design_eng_DecisionRow { id: "R0", conditions: [], expected_actions: [], rule_source: "REQ-DT" },
+        design_eng_DecisionRow { id: "R1", conditions: [design_eng_Kv { key: "k", value: "v" }], expected_actions: ["ok"], rule_source: "REQ-DT" },
+        design_eng_DecisionRow { id: "R1", conditions: [design_eng_Kv { key: "k", value: "v2" }], expected_actions: ["ok"], rule_source: "REQ-DT" }
+    ], "REQ-DT", [], [])
+    assert dt_err.cases.len() == 0
+    assert dt_err.errors.len() == 2
+    assert dt_err.errors[0].contains("row 0")
+    assert dt_err.errors[1].contains("row 2") && dt_err.errors[1].contains("duplicate id")
+
+    let dt_conflict = design_eng_decision_table([
+        design_eng_DecisionRow { id: "A", conditions: [design_eng_Kv { key: "role", value: "user" }], expected_actions: ["200"], rule_source: "REQ-DT" },
+        design_eng_DecisionRow { id: "B", conditions: [design_eng_Kv { key: "ROLE", value: "user" }], expected_actions: ["403"], rule_source: "REQ-DT" }
+    ], "REQ-DT", [], [])
+    assert dt_conflict.cases.len() == 0 && dt_conflict.errors[0].contains("conflicts")
+
+    let st_err = design_eng_state_transitions([
+        design_eng_Transition { from_state: "a", event: "go", to_state: "", valid: true, expected_assertion: "ok", rule_source: "REQ-ST" },
+        design_eng_Transition { from_state: "a", event: "go", to_state: "b", valid: true, expected_assertion: "ok", rule_source: "REQ-ST" },
+        design_eng_Transition { from_state: "a", event: "go", to_state: "c", valid: true, expected_assertion: "ok", rule_source: "REQ-ST" }
+    ], "REQ-ST", [])
+    assert st_err.cases.len() == 0
+    assert st_err.errors[0].contains("transition 0")
+    assert st_err.errors[1].contains("transition 2")
+
+    let st_sec = design_eng_state_transitions([
+        design_eng_Transition { from_state: "draft", event: "Bearer realtoken99", to_state: "done", valid: true, expected_assertion: "ok", rule_source: "REQ-ST" }
+    ], "REQ-ST", [])
+    assert st_sec.cases.len() == 0 && st_sec.errors.len() > 0
+
+    // OA rejects blank level and trim-duplicate
+    let oa_blank = design_eng_orthogonal_l4([
+        design_eng_Factor { name: "a", values: ["x", "  "] },
+        design_eng_Factor { name: "b", values: ["1", "2"] }
+    ], "REQ-OA", "ok", [], [])
+    assert oa_blank.cases.len() == 0 && oa_blank.errors.len() > 0
+    let oa_dup = design_eng_orthogonal_l4([
+        design_eng_Factor { name: "a", values: ["x", " x "] },
+        design_eng_Factor { name: "b", values: ["1", "2"] }
+    ], "REQ-OA", "ok", [], [])
+    assert oa_dup.cases.len() == 0 && oa_dup.errors.len() > 0
+}
+
+test "design: expected_source allowlist, multi-occurrence secret scanner, and jev.url guard" {
+    let bad_src = RuleSpec {
+        requirement_id: "REQ-SRC",
+        title: "Unknown source",
+        expected_outcomes: [RuleExpected { description: "ok", expected_source: "ai_guess", origin: "ai_proposed" }],
+        origin: "ai_proposed",
+        confirmed: false
+    }
+    let issues = rule_spec_validate(bad_src)
+    assert rule_spec_has_issue_code(issues, "invalid_expected_source")
+
+    // Multi-occurrence: harmless ${ENV:...} BEFORE plaintext secret must still be caught!
+    assert rule_spec_contains_plaintext_secret_literal(r"password=${ENV:SAFE} password=leaked123")
+    assert rule_spec_contains_plaintext_secret_literal("x api_key=abc123def")
+    assert rule_spec_contains_plaintext_secret_literal("note passwd: secretvalue")
+    assert rule_spec_contains_plaintext_secret_literal("cfg private_key=pemdata")
+    assert rule_spec_contains_plaintext_secret_literal("Authorization: Basic dXNlcjpwYXNz")
+    assert rule_spec_contains_plaintext_secret_literal("prefix sk-1234567890abcdef")
+    assert rule_spec_contains_plaintext_secret_literal("prefix ghp_1234567890abcdef")
+    assert rule_spec_contains_plaintext_secret_literal("prefix AKIAIOSFODNN7EXAMPLE")
+    assert rule_spec_contains_plaintext_secret_literal("wrap {{SECRET:MY_TOK}}")
+    assert !rule_spec_contains_plaintext_secret_literal(r"password=${ENV:SAFE_A} token=${ENV:SAFE_B}")
+    assert !rule_spec_contains_plaintext_secret_literal("basic auth mode enabled")
+
+    let (ok1, _) = jev_validate_url("https://jev.test")
+    assert ok1
+    let (ok2, _) = jev_validate_url("https://jev.test/v1?api_key=leak")
+    assert !ok2
+    let (ok3, _) = jev_validate_url("https://user:pass@jev.test/v1")
+    assert !ok3
+    let (ok4, _) = jev_validate_url("https://jev.test/v1?token=abc")
+    assert !ok4
+
+    // PUT /api/settings rejects jev.url with query secret
+    let st = empty_state()
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let bad_set = route_request(
+            parse_http_request("PUT /api/settings HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"jev\":{\"url\":\"https://jev.test?api_key=secret123\"}}"),
+            st, "", "/tmp/as-test"
+        )
+        assert !bad_set.dirty && bad_set.response.starts_with("HTTP/1.1 400")
+    }
+}
+
+test "design: intranet AI URL guard and http.Client.Stub fallback matrix" {
+    let (u1, _) = ai_validate_intranet_url("http://127.0.0.1:11434/v1/chat/completions", [])
+    assert u1
+    let (u2, _) = ai_validate_intranet_url("http://10.20.30.40:8000/v1/chat/completions", [])
+    assert u2
+    let (u3, _) = ai_validate_intranet_url("http://172.16.5.1/v1/chat/completions", [])
+    assert u3
+    let (u4, _) = ai_validate_intranet_url("http://192.168.1.9/v1/chat/completions", [])
+    assert u4
+    let (u5, _) = ai_validate_intranet_url("http://llm.internal.local/v1/chat/completions", ["llm.internal.local"])
+    assert u5
+    let (u_pub, _) = ai_validate_intranet_url("https://api.openai.com/v1/chat/completions", [])
+    assert !u_pub
+    let (u_q, _) = ai_validate_intranet_url("http://127.0.0.1:8000/v1?api_key=leak", [])
+    assert !u_q
+
+    let kb_refs: Vec<DesignKnowledgeRef> = [
+        DesignKnowledgeRef {
+            knowledge_id: "kb-1",
+            knowledge_version: "kb1:abc",
+            snippet_id: "snip_0011223344556677",
+            rel_path: "rules/r.md",
+            snippet: "qty must be 1..10"
+        }
+    ]
+    let cfg = AiConfig {
+        mode: "intranet_openai",
+        base_url: "http://127.0.0.1:18080",
+        model: "local-qwen",
+        api_key: "",
+        timeout_ms: 2000,
+        allowed_hosts: []
+    }
+
+    // 1. Valid extraction + exact allowlisted citation -> ai_assisted (forced unconfirmed)
+    let good_json = r#"{"choices":[{"message":{"content":"{\"rule_spec\":{\"requirement_id\":\"REQ-AI-1\",\"title\":\"Qty rule\",\"input_domains\":[{\"name\":\"qty\",\"data_type\":\"int\",\"has_min\":true,\"min_value\":1,\"has_max\":true,\"max_value\":10}],\"expected_outcomes\":[{\"description\":\"Accept 1..10\",\"expected_source\":\"confirmed_kb\",\"confirmed\":true,\"origin\":\"manual\"}],\"origin\":\"manual\",\"confirmed\":true},\"knowledge_refs\":[{\"knowledge_id\":\"kb-1\",\"knowledge_version\":\"kb1:abc\",\"snippet_id\":\"snip_0011223344556677\"}]}"}}]}"#
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(http.StubRoute.any(http.StubMatch.Any, http.StubReply.Ok { status: 200u16, body: std.bytes.of_str(good_json) }))) } {
+        let out = ai_extract_rule_spec("qty 1..10", kb_refs, cfg)
+        assert out.ok && out.source == "ai_assisted" && out.fallback_reason == ""
+        assert out.cited_refs.len() == 1 && out.cited_refs[0].snippet_id == "snip_0011223344556677"
+        let .Some(sp) = out.rule_spec else { assert false; return }
+        assert !sp.confirmed && sp.origin == "ai_proposed"
+        assert !sp.expected_outcomes[0].confirmed && sp.expected_outcomes[0].origin == "ai_proposed"
+    }
+
+    // 2. Hallucinated citation -> ai_citation_invalid
+    let bad_cite = r#"{"choices":[{"message":{"content":"{\"rule_spec\":{\"requirement_id\":\"REQ-AI-2\",\"title\":\"Qty rule\",\"expected_outcomes\":[{\"description\":\"Accept\",\"expected_source\":\"spec\"}]},\"knowledge_refs\":[{\"knowledge_id\":\"kb-fake\",\"knowledge_version\":\"kb1:xyz\",\"snippet_id\":\"snip_fake\"}]}"}}]}"#
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(http.StubRoute.any(http.StubMatch.Any, http.StubReply.Ok { status: 200u16, body: std.bytes.of_str(bad_cite) }))) } {
+        let out = ai_extract_rule_spec("qty", kb_refs, cfg)
+        assert !out.ok && out.source == "rules_fallback" && out.fallback_reason == "ai_citation_invalid"
+    }
+
+    // 3. 302 redirect -> ai_url_rejected
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(http.StubRoute.any(http.StubMatch.Any, http.StubReply.Ok { status: 302u16, body: std.bytes.of_str("") }))) } {
+        let out = ai_extract_rule_spec("qty", kb_refs, cfg)
+        assert !out.ok && out.source == "rules_fallback" && out.fallback_reason == "ai_url_rejected"
+    }
+
+    // 4. Malformed JSON -> ai_malformed_json
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(http.StubRoute.any(http.StubMatch.Any, http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("{not-json") }))) } {
+        let out = ai_extract_rule_spec("qty", kb_refs, cfg)
+        assert !out.ok && out.source == "rules_fallback" && out.fallback_reason == "ai_malformed_json"
+    }
+
+    // 5. HTTP 500 -> ai_http_error
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(http.StubRoute.any(http.StubMatch.Any, http.StubReply.Ok { status: 500u16, body: std.bytes.of_str("err") }))) } {
+        let out = ai_extract_rule_spec("qty", kb_refs, cfg)
+        assert !out.ok && out.source == "rules_fallback" && out.fallback_reason == "ai_http_error"
+    }
+
+    // 6. Plaintext secret in AI output -> ai_secret_rejected
+    let sec_json = r#"{"choices":[{"message":{"content":"{\"rule_spec\":{\"requirement_id\":\"REQ-AI-3\",\"title\":\"api_key=sk-live-secret12345\",\"expected_outcomes\":[{\"description\":\"ok\",\"expected_source\":\"spec\"}]},\"knowledge_refs\":[]}"}}]}"#
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(http.StubRoute.any(http.StubMatch.Any, http.StubReply.Ok { status: 200u16, body: std.bytes.of_str(sec_json) }))) } {
+        let out = ai_extract_rule_spec("qty", kb_refs, cfg)
+        assert !out.ok && out.source == "rules_fallback" && out.fallback_reason == "ai_secret_rejected"
+    }
+
+    // 7. observed_response in AI output -> ai_rule_validation_failed
+    let obs_json = r#"{"choices":[{"message":{"content":"{\"rule_spec\":{\"requirement_id\":\"REQ-AI-4\",\"title\":\"bad\",\"expected_outcomes\":[{\"description\":\"ok\",\"expected_source\":\"observed_response\"}]},\"knowledge_refs\":[]}"}}]}"#
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(http.StubRoute.any(http.StubMatch.Any, http.StubReply.Ok { status: 200u16, body: std.bytes.of_str(obs_json) }))) } {
+        let out = ai_extract_rule_spec("qty", kb_refs, cfg)
+        assert !out.ok && out.source == "rules_fallback" && out.fallback_reason == "ai_rule_validation_failed"
+    }
+}
+
+test "design: pure /design/generate enforces 404, empty summary compat, and structured 200/400" {
+    provide { std.sys.Clock = std.sys.Clock.Fixed } {
+        let st = empty_state()
+        let r404 = route_request(parse_http_request("POST /api/projects/missing/design/generate HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{}"), st, "", "/tmp/as-test")
+        assert r404.response.starts_with("HTTP/1.1 404")
+
+        let st2 = route_request(parse_http_request("POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"p1\",\"name\":\"Demo\",\"base_url\":\"http://127.0.0.1\"}"), st, "", "/tmp/as-test").state
+        let rempty = route_request(parse_http_request("POST /api/projects/p1/design/generate HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{}"), st2, "", "/tmp/as-test")
+        assert rempty.response.starts_with("HTTP/1.1 200") && rempty.response.contains("\"source\":\"inventory_summary\"")
+
+        let rstruct = route_request(parse_http_request("POST /api/projects/p1/design/generate HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"design_task_id\":\"dt1\",\"int_spec\":{\"field\":\"qty\",\"min\":1,\"max\":10,\"accept\":\"ok\",\"reject\":\"err\",\"rule_source\":\"REQ-1\"}}"), st2, "", "/tmp/as-test")
+        assert rstruct.response.starts_with("HTTP/1.1 200") && rstruct.response.contains("\"source\":\"rules_only\"") && rstruct.response.contains("\"total\":7")
+
+        let rbad = route_request(parse_http_request("POST /api/projects/p1/design/generate HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"rule_spec\":{\"requirement_id\":\"R\",\"title\":\"T\",\"expected_outcomes\":[{\"description\":\"ok\",\"expected_source\":\"observed_response\"}]}}"), st2, "", "/tmp/as-test")
+        assert rbad.response.starts_with("HTTP/1.1 400") && rbad.response.contains("forbidden_observed_response_source")
+    }
+}
+
+// ============================================================================
+// 8 VM PBT properties (pbt: design_*, factors <=4, levels <=3)
+// ============================================================================
+
+test "pbt: design_int_bva values are unique, bounded, and match accept/reject oracle" (seed: u64, mut t: std.Tape) {
+    let min_v = (t.pick(200).to_i64()) - 50
+    let span = t.pick(120).to_i64()
+    let max_v = min_v + span
+    let res = design_eng_int_bva(design_eng_IntSpec {
+        field: "qty", min: min_v, max: max_v, accept: "ACCEPT", reject: "REJECT", rule_source: "REQ-PBT-BVA"
+    })
+    assert res.errors.len() == 0
+    assert res.cases.len() >= 3 && res.cases.len() <= 7
+    let seen: Vec<i64> = []
+    for c in res.cases {
+        let s = design_eng_find_kv_value(c.test_data, "qty") ?? ""
+        let v = std.num.parse_i64(s) ?? { assert false; return }
+        assert !design_eng_contains_i64(seen, v)
+        seen.push(v)
+        let exp = if v < min_v || v > max_v { "REJECT" } else { "ACCEPT" }
+        assert c.business_assertions[0] == exp
+        assert c.status == "draft"
+    }
+}
+
+test "pbt: design_int_bva rejects inverted and overflow bounds cleanly" (seed: u64, mut t: std.Tape) {
+    let mode = t.pick(3)
+    let (mn, mx) = if mode == 0 {
+        (i64.MIN, t.pick(10).to_i64())
+    } else if mode == 1 {
+        (-(t.pick(10).to_i64()), i64.MAX)
+    } else {
+        let a = t.pick(50).to_i64() + 10
+        (a, a - (t.pick(9).to_i64() + 1))
+    }
+    let res = design_eng_int_bva(design_eng_IntSpec {
+        field: "n", min: mn, max: mx, accept: "ok", reject: "no", rule_source: "REQ-PBT-OVF"
+    })
+    assert res.cases.len() == 0 && res.errors.len() > 0
+}
+
+test "pbt: design_orthogonal covers every level pair exactly once" (seed: u64, mut t: std.Tape) {
+    let q = if t.pick(2) == 0 { 2u64 } else { 3u64 }
+    let nf = 2u64 + t.pick(q)
+    let names: Vec<str> = ["f0", "f1", "f2", "f3"]
+    let factors: Vec<design_eng_Factor> = []
+    let i: u64 = 0
+    while i < nf {
+        let vals: Vec<str> = if q == 2 { ["a", "b"] } else { ["a", "b", "c"] }
+        factors.push(design_eng_Factor { name: names[i].clone(), values: vals })
+        i += 1
+    }
+    let res = design_eng_orthogonal(q, factors, "REQ-PBT-OA", "ok", [], [])
+    assert res.errors.len() == 0 && res.cases.len() == q * q
+    design_eng_test_oa_exact_once(factors, res.cases)
+}
+
+test "pbt: design_pairwise satisfies random constraints with zero violations" (seed: u64, mut t: std.Tape) {
+    let nf = 2u64 + t.pick(3)
+    let names: Vec<str> = ["A", "B", "C", "D"]
+    let factors: Vec<design_eng_Factor> = []
+    let i: u64 = 0
+    while i < nf {
+        let lv = 2u64 + t.pick(2)
+        let vals: Vec<str> = if lv == 2 { ["0", "1"] } else { ["0", "1", "2"] }
+        factors.push(design_eng_Factor { name: names[i].clone(), values: vals })
+        i += 1
+    }
+    let cons: Vec<design_eng_Constraint> = []
+    let nc = t.pick(3)
+    let ci: u64 = 0
+    while ci < nc {
+        let fa = t.pick(nf)
+        let fb = t.pick(nf)
+        if fa != fb {
+            let va = factors[fa].values[t.pick(factors[fa].values.len())].clone()
+            let vb = factors[fb].values[t.pick(factors[fb].values.len())].clone()
+            let fn_a = if t.pick(2) == 0 { std.text.ascii_lower_str(factors[fa].name) } else { factors[fa].name.clone() }
+            cons.push(design_eng_Constraint { factor_a: fn_a, value_a: va, factor_b: factors[fb].name.clone(), value_b: vb })
+        }
+        ci += 1
+    }
+    let res = design_eng_pairwise(factors, cons, "REQ-PBT-PW", "ok", [], [])
+    assert !res.truncated
+    if res.cases.len() > 0 {
+        assert res.errors.len() == 0
+        let st = design_eng_pairwise_stats(factors, cons, res.cases)
+        assert st.violations == 0
+        assert st.covered_valid_pairs + res.uncompletable_pairs.len() == st.total_valid_pairs
+    } else {
+        assert res.errors.len() > 0
+    }
+}
+
+test "pbt: design_pairwise_stats symmetric dedup never double-counts" (seed: u64, mut t: std.Tape) {
+    let f_a = ["x", "y"][t.pick(2)].clone()
+    let f_b = ["1", "2"][t.pick(2)].clone()
+    let c1 = design_eng_Constraint { factor_a: "a", value_a: f_a.clone(), factor_b: "b", value_b: f_b.clone() }
+    let c2 = design_eng_Constraint { factor_a: "B", value_a: f_b.clone(), factor_b: "A", value_b: f_a.clone() }
+    let factors: Vec<design_eng_Factor> = [
+        design_eng_Factor { name: "a", values: ["x", "y"] },
+        design_eng_Factor { name: "b", values: ["1", "2"] }
+    ]
+    let sample_case = design_eng_build_case(
+        "T", 1, "REQ", "m",
+        [design_eng_Kv { key: "a", value: f_a.clone() }, design_eng_Kv { key: "b", value: f_b.clone() }],
+        ["s"], ["ok"], ["c"]
+    )
+    let st_one = design_eng_pairwise_stats(factors, [c1.clone()], [sample_case.clone()])
+    let st_two = design_eng_pairwise_stats(factors, [c1, c2], [sample_case])
+    assert st_one.violations == 1
+    assert st_two.violations == st_one.violations
+}
+
+test "pbt: design_decision_and_transitions are all-or-nothing on errors" (seed: u64, mut t: std.Tape) {
+    let bad_first = t.pick(2) == 0
+    let r_good = design_eng_DecisionRow { id: "OK", conditions: [design_eng_Kv { key: "k", value: "v" }], expected_actions: ["200"], rule_source: "R" }
+    let r_bad = design_eng_DecisionRow { id: "BAD", conditions: [], expected_actions: [], rule_source: "R" }
+    let rows: Vec<design_eng_DecisionRow> = if bad_first { [r_bad, r_good] } else { [r_good, r_bad] }
+    let dt_res = design_eng_decision_table(rows, "R", [], [])
+    assert dt_res.errors.len() == 1 && dt_res.cases.len() == 0
+
+    let t_good = design_eng_Transition { from_state: "a", event: "e1", to_state: "b", valid: true, expected_assertion: "ok", rule_source: "R" }
+    let t_bad = design_eng_Transition { from_state: "a", event: "e2", to_state: "", valid: true, expected_assertion: "ok", rule_source: "R" }
+    let trs: Vec<design_eng_Transition> = if bad_first { [t_bad, t_good] } else { [t_good, t_bad] }
+    let st_res = design_eng_state_transitions(trs, "R", [])
+    assert st_res.errors.len() == 1 && st_res.cases.len() == 0
+}
+
+test "pbt: design_secret_scanner catches inline secrets even after safe env placeholder" (seed: u64, mut t: std.Tape) {
+    let k = ["password=", "passwd:", "secret=", "token:", "api_key=", "apikey:", "private_key="][t.pick(7)]
+    let lead = ["", "note ", "a; "][t.pick(3)]
+    let safe1 = r"${ENV:SAFE_ONE}"
+    let safe2 = r"${ENV:SAFE_TWO}"
+    let raw = "password=$safe1 $lead${k}plainval99"
+    assert rule_spec_contains_plaintext_secret_literal(raw)
+    let safe_only = "password=$safe1 $lead$k$safe2"
+    assert !rule_spec_contains_plaintext_secret_literal(safe_only)
+}
+
+test "pbt: design_ai_url_guard blocks public hosts and query secrets" (seed: u64, mut t: std.Tape) {
+    let pub_host = ["api.openai.com", "example.com", "8.8.8.8", "172.32.0.1", "192.169.0.1"][t.pick(5)]
+    let scheme = if t.pick(2) == 0 { "https://" } else { "http://" }
+    let (ok_pub, _) = ai_validate_intranet_url("$scheme$pub_host/v1/chat/completions", [])
+    assert !ok_pub
+    let local_host = ["127.0.0.1:8000", "localhost:11434", "10.0.0.5", "172.16.1.2", "192.168.10.20"][t.pick(5)]
+    let q_sec = ["api_key", "token", "key", "secret", "access_token"][t.pick(5)]
+    let (ok_sec, _) = ai_validate_intranet_url("$scheme$local_host/v1?$q_sec=abc", [])
+    assert !ok_sec
+    let (ok_clean, _) = ai_validate_intranet_url("$scheme$local_host/v1", [])
+    assert ok_clean
+}

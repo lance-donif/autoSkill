@@ -63,6 +63,16 @@ priv fn rule_spec_is_valid_origin(origin: str) -> bool {
     o == "manual" || o == "file_import" || o == "ai_proposed"
 }
 
+priv fn rule_spec_is_valid_expected_source(source: str) -> bool {
+    let s = std.text.ascii_lower_str(source.trim())
+    s == "requirement"
+        || s == "spec"
+        || s == "api_contract"
+        || s == "business_rule"
+        || s == "confirmed_kb"
+        || s == "manual"
+}
+
 priv fn rule_spec_is_env_placeholder(raw: str) -> bool {
     let s = raw.trim()
     if !s.starts_with(r"${ENV:") || !s.ends_with("}") {
@@ -88,50 +98,164 @@ priv fn rule_spec_is_credential_name(name: str) -> bool {
         || low.contains("private_key")
 }
 
-priv fn rule_spec_has_inline_credential_kv(raw: str, key: str) -> bool {
-    let low = std.text.ascii_lower_str(raw)
-    let pos = low.find(key) ?? return false
-    let rest = raw[(pos + key.len())..raw.len()].trim()
-    if rest == "" { return false }
-    let val = if rest.starts_with("=") || rest.starts_with(":") {
-        rest[1..rest.len()].trim()
-    } else {
-        rest
+priv fn rule_spec_is_ident_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+}
+
+priv fn rule_spec_first_secret_token(raw_after_delim: str) -> str {
+    let val = raw_after_delim.trim()
+    if val == "" { return "" }
+    if val.starts_with(r"${ENV:") {
+        let close = val.find("}") ?? val.len()
+        let end = if close < val.len() { close + 1 } else { val.len() }
+        return val[0..end].clone()
     }
-    if val == "" { return false }
-    let first_tok = if val.starts_with("\"") || val.starts_with("'") {
+    if val.starts_with("\"") || val.starts_with("'") {
         let q = val[0..1]
         let inner = val[1..val.len()]
         let end_q = inner.find(q) ?? inner.len()
-        inner[0..end_q].clone()
-    } else {
-        let sp = val.find(" ") ?? val.len()
-        let sc = val.find(";") ?? val.len()
-        let cm = val.find(",") ?? val.len()
-        let end = if sp < sc { sp } else { sc }
-        let end = if cm < end { cm } else { end }
-        val[0..end].clone()
+        return inner[0..end_q].clone()
     }
-    if first_tok == "" { return false }
-    !rule_spec_is_env_placeholder(first_tok)
+    let i: u64 = 0
+    while i < val.len() {
+        let b = val.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 59u8 || b == 44u8 || b == 38u8 || b == 41u8 || b == 93u8 || b == 125u8 || b == 34u8 || b == 39u8 {
+            break
+        }
+        i += 1
+    }
+    val[0..i].clone()
+}
+
+// Checks ALL occurrences of `key` (not just the first) so a harmless `${ENV:...}`
+// placeholder earlier in the string cannot mask a later plaintext secret.
+priv fn rule_spec_has_inline_credential_kv(raw: str, key: str) -> bool {
+    let low = std.text.ascii_lower_str(raw)
+    let key_low = std.text.ascii_lower_str(key)
+    let klen = key_low.len()
+    if klen == 0 { return false }
+    let offset: u64 = 0
+    while offset < low.len() {
+        let slice = low[offset..low.len()]
+        let rel = slice.find(key_low) ?? return false
+        let pos = offset + rel
+        // Allow non-line-start, but avoid matching inside a longer identifier suffix unless it's JSON quoted or preceded by non-ident.
+        let boundary_ok = if pos == 0 {
+            true
+        } else {
+            let prev = low.byte(pos - 1)
+            !rule_spec_is_ident_char(prev)
+        }
+        let after_pos = pos + klen
+        if boundary_ok && after_pos < raw.len() {
+            let rest = raw[after_pos..raw.len()].trim()
+            if rest != "" {
+                let first_tok = rule_spec_first_secret_token(rest)
+                if first_tok != "" && !rule_spec_is_env_placeholder(first_tok) {
+                    return true
+                }
+            }
+        }
+        offset = after_pos
+    }
+    false
+}
+
+priv fn rule_spec_has_prefix_token(raw: str, prefix: str, min_tail_len: u64, require_non_ident_before: bool) -> bool {
+    let low = std.text.ascii_lower_str(raw)
+    let plow = std.text.ascii_lower_str(prefix)
+    let plen = plow.len()
+    let offset: u64 = 0
+    while offset < low.len() {
+        let slice = low[offset..low.len()]
+        let rel = slice.find(plow) ?? return false
+        let pos = offset + rel
+        let boundary_ok = if !require_non_ident_before || pos == 0 {
+            true
+        } else {
+            !rule_spec_is_ident_char(low.byte(pos - 1))
+        }
+        let after_pos = pos + plen
+        if boundary_ok && after_pos < raw.len() {
+            let tok = rule_spec_first_secret_token(raw[after_pos..raw.len()])
+            if tok != "" && tok.len() >= min_tail_len && !rule_spec_is_env_placeholder(tok) {
+                return true
+            }
+        }
+        offset = after_pos
+    }
+    false
+}
+
+priv fn rule_spec_has_bearer_or_basic(raw: str) -> bool {
+    let low = std.text.ascii_lower_str(raw)
+    if rule_spec_has_prefix_token(raw, "authorization: bearer ", 1, false) { return true }
+    if rule_spec_has_prefix_token(raw, "authorization: basic ", 1, false) { return true }
+    if rule_spec_has_prefix_token(raw, "bearer ", 1, true) { return true }
+    if rule_spec_has_prefix_token(raw, "basic ", 4, true) {
+        // Guard against plain prose like "basic auth" / "basic mode" — only flag Base64-like tokens or colon pairs.
+        let offset: u64 = 0
+        while offset < low.len() {
+            let rel = low[offset..low.len()].find("basic ") ?? break
+            let pos = offset + rel
+            let boundary_ok = if pos == 0 { true } else { !rule_spec_is_ident_char(low.byte(pos - 1)) }
+            let after_pos = pos + 6
+            if boundary_ok && after_pos < raw.len() {
+                let tok = rule_spec_first_secret_token(raw[after_pos..raw.len()])
+                if tok != "" && !rule_spec_is_env_placeholder(tok) {
+                    let has_upper = false
+                    let has_digit = false
+                    let has_special = false
+                    let ti: u64 = 0
+                    while ti < tok.len() {
+                        let b = tok.byte(ti)
+                        if b >= 65u8 && b <= 90u8 { has_upper = true }
+                        else if b >= 48u8 && b <= 57u8 { has_digit = true }
+                        else if b == 61u8 || b == 43u8 || b == 47u8 || b == 58u8 { has_special = true }
+                        ti += 1
+                    }
+                    if has_special || (has_upper && has_digit && tok.len() >= 8) {
+                        return true
+                    }
+                }
+            }
+            offset = after_pos
+        }
+    }
+    false
+}
+
+priv fn rule_spec_has_secret_prefix(raw: str) -> bool {
+    let low = std.text.ascii_lower_str(raw)
+    if low.contains("{{secret:") { return true }
+    if rule_spec_has_prefix_token(raw, "sk-", 8, true) { return true }
+    if rule_spec_has_prefix_token(raw, "ghp_", 8, true) { return true }
+    if rule_spec_has_prefix_token(raw, "akia", 12, true) { return true }
+    false
 }
 
 priv fn rule_spec_contains_plaintext_secret_literal(raw: str) -> bool {
     let s = raw.trim()
     if s == "" { return false }
     if rule_spec_is_env_placeholder(s) { return false }
-    let low = std.text.ascii_lower_str(s)
-    if low.starts_with("bearer ") {
-        let tok = s[7..s.len()].trim()
-        if tok != "" && !rule_spec_is_env_placeholder(tok) { return true }
+    if rule_spec_has_bearer_or_basic(s) { return true }
+    if rule_spec_has_secret_prefix(s) { return true }
+    for key in [
+        "password=", "password:",
+        "passwd=", "passwd:",
+        "secret=", "secret:",
+        "token=", "token:",
+        "api_key=", "api_key:",
+        "apikey=", "apikey:",
+        "private_key=", "private_key:"
+    ] {
+        if rule_spec_has_inline_credential_kv(s, key) { return true }
     }
-    if rule_spec_has_inline_credential_kv(s, "password=") { return true }
-    if rule_spec_has_inline_credential_kv(s, "password:") { return true }
-    if rule_spec_has_inline_credential_kv(s, "secret=") { return true }
-    if rule_spec_has_inline_credential_kv(s, "secret:") { return true }
-    if rule_spec_has_inline_credential_kv(s, "token=") { return true }
-    if rule_spec_has_inline_credential_kv(s, "token:") { return true }
     false
+}
+
+priv fn rule_spec_is_secret_safe_text(raw: str) -> bool {
+    !rule_spec_contains_plaintext_secret_literal(raw)
 }
 
 priv fn rule_spec_push_issue(
@@ -340,6 +464,33 @@ priv fn rule_spec_validate(spec: RuleSpec) -> Vec<RuleValidationIssue> {
                 "$ep.expected_source",
                 "Deriving expected outcomes from observed_response is strictly forbidden"
             )
+        } else if !rule_spec_is_valid_expected_source(src) {
+            rule_spec_push_issue(
+                mut issues,
+                "invalid_expected_source",
+                "error",
+                "$ep.expected_source",
+                "expected_source must be one of requirement, spec, api_contract, business_rule, confirmed_kb, or manual"
+            )
+        }
+
+        if rule_spec_contains_plaintext_secret_literal(exp.description) {
+            rule_spec_push_issue(
+                mut issues,
+                "plaintext_credential",
+                "error",
+                "$ep.description",
+                "Plaintext credential detected in expected outcome description; use $${ENV:VAR_NAME} placeholder"
+            )
+        }
+        if rule_spec_contains_plaintext_secret_literal(exp.condition) {
+            rule_spec_push_issue(
+                mut issues,
+                "plaintext_credential",
+                "error",
+                "$ep.condition",
+                "Plaintext credential detected in expected outcome condition; use $${ENV:VAR_NAME} placeholder"
+            )
         }
 
         let exp_origin = std.text.ascii_lower_str(exp.origin.trim())
@@ -370,6 +521,30 @@ priv fn rule_spec_validate(spec: RuleSpec) -> Vec<RuleValidationIssue> {
         }
 
         xi += 1
+    }
+
+    if rule_spec_contains_plaintext_secret_literal(spec.title) {
+        rule_spec_push_issue(mut issues, "plaintext_credential", "error", "title", "Plaintext credential detected in title")
+    }
+    if rule_spec_contains_plaintext_secret_literal(spec.page_or_endpoint) {
+        rule_spec_push_issue(mut issues, "plaintext_credential", "error", "page_or_endpoint", "Plaintext credential detected in page_or_endpoint")
+    }
+    if rule_spec_contains_plaintext_secret_literal(spec.knowledge_source) {
+        rule_spec_push_issue(mut issues, "plaintext_credential", "error", "knowledge_source", "Plaintext credential detected in knowledge_source")
+    }
+    let pi: u64 = 0
+    for pre in spec.preconditions {
+        if rule_spec_contains_plaintext_secret_literal(pre) {
+            rule_spec_push_issue(mut issues, "plaintext_credential", "error", "preconditions[$pi]", "Plaintext credential detected in precondition")
+        }
+        pi += 1
+    }
+    let sei: u64 = 0
+    for se in spec.side_effects {
+        if rule_spec_contains_plaintext_secret_literal(se) {
+            rule_spec_push_issue(mut issues, "plaintext_credential", "error", "side_effects[$sei]", "Plaintext credential detected in side_effect")
+        }
+        sei += 1
     }
 
     let seen_names: Vec<str> = []
