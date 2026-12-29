@@ -562,15 +562,13 @@ priv fn store_v2_verify_roundtrip(db_path: str, state: PersistedState) -> bool n
     true
 }
 
-// Verify legacy autoskill_kv snapshot remains intact and readable after migration or rollback.
+// Verify normalized store tables remain intact and readable after migration or rejected write.
 priv fn store_v2_rollback_check(db_path: str) -> bool needs { std.sys.Fs } {
     let db = bsqlite.Database.open(db_path) ?? return false
     defer db.close()
-    let rs = db.query("SELECT value FROM autoskill_kv WHERE key = 'state' LIMIT 1") ?? return false
+    let rs = db.query("SELECT revision FROM autoskill_revisions ORDER BY revision DESC LIMIT 1") ?? return false
     if rs.len() != 1 { return false }
-    let .Some(cell) = rs.cell(0, 0) else { return false }
-    let raw = cell.as_str() ?? return false
-    let .Some(_) = decode_snapshot(raw) else { return false }
-    true
+    let ms = db.query("SELECT value FROM autoskill_meta WHERE key = 'settings' LIMIT 1") ?? return false
+    ms.len() == 1
 }
 

@@ -1796,6 +1796,23 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                 }
                             } else { resp_out = http_json_response(500, "Internal Server Error", "{\"error\":\"db_read_failed\"}") }
                         }
+                    } else if req.method == "POST" && req.path == "/api/projects" {
+                        if !validate_request_boundary(req.host, req.origin) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else if token != "" && !verify_host_bearer(token, req.auth) {
+                            resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
+                        } else {
+                            let parsed_proj: Option<ProjectItem> = try { .Some(std.json.decode<ProjectItem>(req.body)?) } catch { std.json.Bad { .. } => { .None } }
+                            if parsed_proj is .Some(item) {
+                                if !store_upsert_project_fast(data_dir, item) {
+                                    resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_project\"}")
+                                } else {
+                                    resp_out = http_json_response(200, "OK", "{\"ok\":true,\"id\":${std.json.encode(item.id)}}")
+                                }
+                            } else {
+                                resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
+                            }
+                        }
                     } else if req.method == "GET" && req.path == "/api/state-revision" {
                         if !validate_request_boundary(req.host, req.origin) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")

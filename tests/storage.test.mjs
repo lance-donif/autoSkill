@@ -39,11 +39,12 @@ test('invalid stored state cannot be overwritten by settings', async t=>{
     const readMeta=()=>hasV2()
       ? db.prepare('SELECT schema_version, checkpoint_id FROM autoskill_schema_meta LIMIT 1').get()
       : null;
-    const read=()=>db.prepare("SELECT value FROM autoskill_kv WHERE key='state'").get().value;
-    const data=JSON.parse(read());
-    data.settings.browser={mode:'unexpected'};
-    const bad=JSON.stringify(data);
-    db.prepare("UPDATE autoskill_kv SET value=? WHERE key='state'").run(bad);
+    const read=()=>{
+      const row=db.prepare("SELECT value FROM autoskill_meta WHERE key='settings' LIMIT 1").get();
+      return row ? String(row.value) : '';
+    };
+    const bad=JSON.stringify({browser:{mode:'unexpected'}});
+    db.prepare("INSERT OR REPLACE INTO autoskill_meta (key, value) VALUES ('settings', ?)").run(bad);
     await api('settings',{theme:'dark'},500,'PUT');
     assert.equal(read(),bad);
     if (hasV2()) assert.equal(readMeta()?.schema_version, 2);

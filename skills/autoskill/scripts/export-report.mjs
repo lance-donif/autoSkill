@@ -481,9 +481,24 @@ if (args.viewJsonPath) {
   const dbPath = join(dataDir, 'autoskill.db');
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    const row = db.prepare("SELECT value FROM autoskill_kv WHERE key='state'").get();
-    if (!row) throw new Error('empty_database');
-    state = JSON.parse(String(row.value));
+    const readRows = (tbl, order = 'rowid ASC') =>
+      db.prepare(`SELECT payload_json FROM ${tbl} ORDER BY ${order}`).all().map((r) => JSON.parse(String(r.payload_json)));
+    const revRow = db.prepare('SELECT revision FROM autoskill_revisions ORDER BY revision DESC LIMIT 1').get();
+    const setRow = db.prepare("SELECT value FROM autoskill_meta WHERE key='settings' LIMIT 1").get();
+    state = {
+      revision: revRow ? Number(revRow.revision) : 0,
+      settings: setRow ? JSON.parse(String(setRow.value)) : {},
+      projects: readRows('autoskill_projects'),
+      cases: readRows('autoskill_cases'),
+      runs: readRows('autoskill_runs'),
+      knowledge: readRows('autoskill_knowledge'),
+      recordings: readRows('autoskill_recordings'),
+      inventory: readRows('autoskill_inventory'),
+      folders: readRows('autoskill_folders'),
+      tasks: readRows('autoskill_tasks'),
+      secrets: readRows('autoskill_secrets'),
+      loads: readRows('autoskill_loads', 'seq ASC'),
+    };
   } finally {
     db.close();
   }
