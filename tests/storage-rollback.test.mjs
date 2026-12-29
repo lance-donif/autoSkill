@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -115,7 +116,8 @@ test('storage rollback: legacy autoskill_kv is read-only compatible, rejects wri
     }
   }
 
-  // 2. Atomic shadow-DB migration via real CLI `db migrate` produces verified backup + manifest.
+  // 2. Atomic shadow-DB migration via real CLI `db migrate` produces verified backup + manifest preserving untouched source bytes.
+  const origSourceSha = createHash('sha256').update(readFileSync(dbPath)).digest('hex');
   const mig1 = runCli(['db', 'migrate', '--data-dir', dir, '--checkpoint', 'cp_t02_001']);
   assert.equal(mig1.code, 0, mig1.stdout);
   const mig1Json = JSON.parse(mig1.stdout);
@@ -125,6 +127,8 @@ test('storage rollback: legacy autoskill_kv is read-only compatible, rejects wri
   assert.ok(existsSync(mig1Json.backup_path));
   assert.ok(existsSync(mig1Json.manifest_path));
   const manifest = JSON.parse(readFileSync(mig1Json.manifest_path, 'utf8'));
+  assert.equal(manifest.source_sha256, origSourceSha, 'backup manifest must record untouched pre-migration source SHA-256');
+  assert.equal(manifest.backup_sha256, origSourceSha, 'rollback-journal backup must be byte-identical to pre-migration source');
   assert.equal(manifest.backup_sha256, mig1Json.backup_sha256);
   assert.equal(manifest.source_revision, initial.revision);
 
@@ -250,4 +254,65 @@ test('storage rollback: bsqlite-native SIGKILL mid-write recovery and AUTOSKILL_
     assert.ok(listRes.items.some((x) => x.id === 'p_after'));
     assert.ok(committed >= 1);
   }
+});
+
+test('storage rollback: db migrate refusal, db verify, and db rollback backup are strictly non-mutating (SHA-256 unchanged)', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'autoskill-t02-nomut-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sha = (p) => createHash('sha256').update(readFileSync(p)).digest('hex');
+
+  // 1. Rollback-journal legacy_kv: db verify must not mutate bytes or flip journal_mode to WAL.
+  const dKv = join(dir, 'kv');
+  execFileSync('mkdir', ['-p', dKv]);
+  const kvDb = join(dKv, 'autoskill.db');
+  seedLegacyKvDb(kvDb);
+  const kvShaBefore = sha(kvDb);
+  const kvVer = runCli(['db', 'verify', '--data-dir', dKv]);
+  assert.equal(kvVer.code, 0, kvVer.stdout);
+  assert.equal(sha(kvDb), kvShaBefore, 'db verify must not mutate rollback-journal legacy_kv db');
+
+  // 2. External rollback-journal backup: db rollback succeeds exit 0 and leaves backup byte-identical.
+  const extBak = join(dir, 'external-rollback-backup.db');
+  copyFileSync(kvDb, extBak);
+  const extBakShaBefore = sha(extBak);
+  const dTarget = join(dir, 'target');
+  execFileSync('mkdir', ['-p', dTarget]);
+  const rb = runCli(['db', 'rollback', '--backup', extBak, '--data-dir', dTarget]);
+  assert.equal(rb.code, 0, rb.stdout);
+  assert.equal(JSON.parse(rb.stdout).ok, true);
+  assert.equal(sha(extBak), extBakShaBefore, 'db rollback must never mutate external rollback-journal backup');
+  assert.equal(sha(join(dTarget, 'autoskill.db')), extBakShaBefore);
+
+  // 3. user_version=3 future DB: both db verify and db migrate fail closed without mutating bytes.
+  const dUv = join(dir, 'uv3');
+  execFileSync('mkdir', ['-p', dUv]);
+  const uvDb = join(dUv, 'autoskill.db');
+  {
+    const db = new DatabaseSync(uvDb);
+    db.exec('CREATE TABLE autoskill_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+    db.exec('PRAGMA user_version = 3');
+    db.close();
+  }
+  const uvShaBefore = sha(uvDb);
+  const uvVer = runCli(['db', 'verify', '--data-dir', dUv]);
+  assert.equal(uvVer.code, 3);
+  assert.equal(sha(uvDb), uvShaBefore, 'db verify must not mutate user_version=3 db');
+  const uvMig = runCli(['db', 'migrate', '--data-dir', dUv, '--checkpoint', 'cp_refuse_uv']);
+  assert.equal(uvMig.code, 3);
+  assert.equal(sha(uvDb), uvShaBefore, 'db migrate refusal must not mutate user_version=3 db');
+
+  // 4. schema_version=3 future DB: db migrate refusal leaves bytes untouched.
+  const dSv = join(dir, 'sv3');
+  execFileSync('mkdir', ['-p', dSv]);
+  const svDb = join(dSv, 'autoskill.db');
+  {
+    const db = new DatabaseSync(svDb);
+    db.exec('CREATE TABLE autoskill_schema_meta (schema_version INTEGER PRIMARY KEY, checkpoint_id TEXT NOT NULL, state TEXT NOT NULL)');
+    db.exec("INSERT INTO autoskill_schema_meta VALUES (3, 'fut', 'ready')");
+    db.close();
+  }
+  const svShaBefore = sha(svDb);
+  const svMig = runCli(['db', 'migrate', '--data-dir', dSv, '--checkpoint', 'cp_refuse_sv']);
+  assert.equal(svMig.code, 3);
+  assert.equal(sha(svDb), svShaBefore, 'db migrate refusal must not mutate schema_version=3 db');
 });

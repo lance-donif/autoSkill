@@ -1379,7 +1379,36 @@ priv fn store_upsert_project_fast_ex(data_dir: str, item: ProjectItem, store_mod
     std.sys.Fs.make_dir_all(data_dir) ?? return (false, .Io, "db_dir_failed")
     let db_path = std.path.join(data_dir, "autoskill.db")
     let enable_wal = mode != "legacy_v1"
-    let db = try { store_open_writer_ex(db_path, enable_wal)? } catch { open_err => return (false, open_err, store_err_code(open_err)) }
+    let db = try { store_open_writer_ex(db_path, false)? } catch { open_err => return (false, open_err, store_err_code(open_err)) }
+    let (pre_fmt, _, _, _) = store_detect_format_db(mut db)
+    if pre_fmt is .FutureUnsupported {
+        db.close()
+        return (false, .FutureVersion, "future_schema_version")
+    }
+    if pre_fmt is .LegacyKv {
+        db.close()
+        return (false, .MigrationRequired, "migration_required")
+    }
+    if pre_fmt is .CorruptOrUnknown {
+        db.close()
+        return (false, .Corrupt, "db_corrupt_or_unknown")
+    }
+    if pre_fmt is .V1Normalized && mode == "require_v2" {
+        db.close()
+        return (false, .MigrationRequired, "migration_required")
+    }
+    if enable_wal {
+        let jm_err = store_exec_err(mut db, "PRAGMA journal_mode = WAL")
+        if !(jm_err is .None) {
+            db.close()
+            return (false, jm_err, store_err_code(jm_err))
+        }
+        let sy_err = store_exec_err(mut db, "PRAGMA synchronous = FULL")
+        if !(sy_err is .None) {
+            db.close()
+            return (false, sy_err, store_err_code(sy_err))
+        }
+    }
     let beg_err = store_exec_err(mut db, "BEGIN IMMEDIATE")
     if !(beg_err is .None) {
         db.close()
@@ -1805,7 +1834,36 @@ priv fn store_save_state_ex(data_dir: str, mut state: PersistedState, store_mode
     std.sys.Fs.make_dir_all(data_dir) ?? return (false, .Io, "db_dir_failed")
     let db_path = std.path.join(data_dir, "autoskill.db")
     let enable_wal = mode != "legacy_v1"
-    let db = try { store_open_writer_ex(db_path, enable_wal)? } catch { open_err => return (false, open_err, store_err_code(open_err)) }
+    let db = try { store_open_writer_ex(db_path, false)? } catch { open_err => return (false, open_err, store_err_code(open_err)) }
+    let (pre_fmt, _, _, _) = store_detect_format_db(mut db)
+    if pre_fmt is .FutureUnsupported {
+        db.close()
+        return (false, .FutureVersion, "future_schema_version")
+    }
+    if pre_fmt is .LegacyKv {
+        db.close()
+        return (false, .MigrationRequired, "migration_required")
+    }
+    if pre_fmt is .CorruptOrUnknown {
+        db.close()
+        return (false, .Corrupt, "db_corrupt_or_unknown")
+    }
+    if pre_fmt is .V1Normalized && mode == "require_v2" {
+        db.close()
+        return (false, .MigrationRequired, "migration_required")
+    }
+    if enable_wal {
+        let jm_err = store_exec_err(mut db, "PRAGMA journal_mode = WAL")
+        if !(jm_err is .None) {
+            db.close()
+            return (false, jm_err, store_err_code(jm_err))
+        }
+        let sy_err = store_exec_err(mut db, "PRAGMA synchronous = FULL")
+        if !(sy_err is .None) {
+            db.close()
+            return (false, sy_err, store_err_code(sy_err))
+        }
+    }
     let beg_err = store_exec_err(mut db, "BEGIN IMMEDIATE")
     if !(beg_err is .None) {
         db.close()
@@ -2129,7 +2187,8 @@ priv fn store_migrate_shadow(data_dir: str, checkpoint_id: str, now_iso: str) ->
     if !(std.sys.Fs.exists(db_path) ?? false) {
         return (false, "{\"ok\":false,\"error\":\"db_not_found\"}")
     }
-    let src_db = try { store_open_writer(db_path)? } catch { open_err => return (false, "{\"ok\":false,\"error\":${std.json.encode(store_err_code(open_err))}}") }
+    // Strictly read-only open before format/integrity validation so refusals and rollback-journal backups never mutate source bytes.
+    let src_db = try { store_open_reader(db_path)? } catch { open_err => return (false, "{\"ok\":false,\"error\":${std.json.encode(store_err_code(open_err))}}") }
 
     let (src_fmt, src_sv, src_uv, src_cp) = store_detect_format_db(mut src_db)
     if src_fmt is .FutureUnsupported {
@@ -2176,10 +2235,15 @@ priv fn store_migrate_shadow(data_dir: str, checkpoint_id: str, now_iso: str) ->
     let task_extras = store_read_all_task_extras(mut src_db)
     let run_extras = store_read_all_run_extras(mut src_db)
     let src_fmt_name = store_format_name(src_fmt)
-
-    // Quiesce WAL into main db before taking file backup copy (bsqlite does not support VACUUM INTO).
-    let _ = store_checkpoint_truncate(mut src_db)
+    let src_jm = std.text.ascii_lower_str(store_query_str(mut src_db, "PRAGMA journal_mode"))
     src_db.close()
+
+    // Only checkpoint sources that are already in WAL mode; never convert rollback-journal sources before backup.
+    if src_jm == "wal" {
+        let ck_db = try { store_open_writer_ex(db_path, false)? } catch { ck_err => return (false, "{\"ok\":false,\"error\":${std.json.encode(store_err_code(ck_err))}}") }
+        let _ = store_checkpoint_truncate(mut ck_db)
+        ck_db.close()
+    }
 
     // Check composite-PK uniqueness before writing shadow DB.
     let seen_cases: Vec<(str, str)> = []
@@ -2465,7 +2529,8 @@ priv fn store_verify_db_cli(data_dir: str) -> (bool, str) needs { std.sys.Fs } {
     if !(std.sys.Fs.exists(db_path) ?? false) {
         return (false, "{\"ok\":false,\"error\":\"db_not_found\"}")
     }
-    let db = try { store_open_writer(db_path)? } catch { err => return (false, "{\"ok\":false,\"error\":${std.json.encode(store_err_code(err))}}") }
+    // Strictly read-only open: db verify must never flip journal_mode or mutate target bytes.
+    let db = try { store_open_reader(db_path)? } catch { err => return (false, "{\"ok\":false,\"error\":${std.json.encode(store_err_code(err))}}") }
     let (fmt, sv, uv, cp) = store_detect_format_db(mut db)
     if fmt is .FutureUnsupported {
         db.close()
@@ -2512,7 +2577,8 @@ priv fn store_rollback_from_backup(data_dir: str, backup_path: str, stamp: str) 
     if expected_sha != "" && actual_sha != expected_sha {
         return (false, "{\"ok\":false,\"error\":\"backup_sha_mismatch\"}")
     }
-    let bdb = try { store_open_writer(backup_path)? } catch { berr => return (false, "{\"ok\":false,\"error\":\"backup_open_failed\",\"detail\":${std.json.encode(store_err_code(berr))}}") }
+    // Strictly read-only open: db rollback must never mutate backup file bytes before hashing/restoring.
+    let bdb = try { store_open_reader(backup_path)? } catch { berr => return (false, "{\"ok\":false,\"error\":\"backup_open_failed\",\"detail\":${std.json.encode(store_err_code(berr))}}") }
     let (bic_ok, bic_msg) = store_verify_db_integrity(mut bdb)
     bdb.close()
     if !bic_ok {
