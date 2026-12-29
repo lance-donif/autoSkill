@@ -166,7 +166,7 @@ autoskill project delete <项目ID>
 按返回的 `error` / `reason` 排查；只重试可安全重复的步骤，提交结果不明时先检查业务状态。
 
 - **入口不可用**：核对上方注入的本机 CLI 入口或本目录 `autoskill` / `autoskill.cmd` / `autoskill.ps1`。
-- **`doctor` 退出码**：`0` 全部就绪；`3` 未找到浏览器（检查 `AUTOSKILL_BROWSER_PATH`）；`4` 数据目录不可写（检查 `AUTOSKILL_DATA_DIR` 权限）；`5` 未找到 `@playwright/cli`（检查 `AUTOSKILL_PW_BIN` 或依赖）。验证码运行时仅体现在 JSON 中，不影响退出码。
+- **`doctor` 退出码**：`0` 全部就绪；`3` 未找到浏览器（检查 `AUTOSKILL_BROWSER_PATH`）；`4` 数据目录不可写（检查 `AUTOSKILL_DATA_DIR` 权限）；`5` 未找到 `agent-browser`（检查 `AUTOSKILL_BROWSER_CLI_BIN` / `AUTOSKILL_PW_BIN` 或离线依赖）。验证码运行时仅体现在 JSON 中，不影响退出码。
 - **端口 / 仪表盘无进度**：`serve` 与 `ui` 等价；核对 `AUTOSKILL_DATA_DIR` 与项目筛选，端口冲突改用 `autoskill serve 0 0`（随机端口、不限请求数）并按返回地址访问。
 - **数据库异常（`db_read_failed` / `db_write_failed`）**：库文件不存在会初始化空库，**不会**报 `db_read_failed`；仅在文件不可读/锁定/损坏、存储状态缺失或快照 JSON 缺必备字段时触发（exit `3`）。请通过 CLI（`autoskill context` / `autoskill case list`）或 HTTP API（`/api/data/status`、`/api/data/export`）检查状态，不要直接以 SQL 查询底层内部表；检查权限与并发写入，严禁清库。
 - **录制错误**：`recording_id_exists` 同任务若仍为 `recording` 状态直接 `autoskill record step <旧ID>` 续录（已结束/取消则换新 ID）；`record stop` 与 `record finish` 等价；`invalid_step_in_batch` 为原子拒绝不部分写入，按从零开始的 `index` 修正 JSON 整批重交；单步录错用 `autoskill record undo <录制ID>`（网页状态不回退）；无法继续时 `autoskill record cancel <录制ID>` 并 `autoskill pw close`。

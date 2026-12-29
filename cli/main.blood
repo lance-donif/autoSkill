@@ -65,6 +65,15 @@ priv fn bundle_path(rel: str) -> str needs { std.sys.Env } {
     if std.sys.Env.var_non_empty("AUTOSKILL_ROOT") is .Some(root) {
         return std.path.join(root, rel)
     }
+    if std.sys.Env.var_non_empty("AUTOSKILL_BUNDLE_DIR") is .Some(root) {
+        return std.path.join(root, rel)
+    }
+    if std.sys.Env.var_non_empty("AUTOSKILL_UI_DIR") is .Some(ui) {
+        let trimmed = strip_trailing_slash(ui)
+        if trimmed.ends_with("/frontend") && trimmed.len() > 9 {
+            return std.path.join(trimmed[0..trimmed.len() - 9].clone(), rel)
+        }
+    }
     rel.clone()
 }
 

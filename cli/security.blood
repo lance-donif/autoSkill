@@ -147,6 +147,28 @@ priv fn redact_bearer(s: str) -> str {
     out
 }
 
+priv fn redact_kv_secret(s: str, key: str) -> str {
+    let out = ""
+    let rest = s.clone()
+    let guard: u64 = 0
+    while guard < 64 {
+        let lo = std.text.ascii_lower_str(rest)
+        let pos = lo.find(key) ?? { out.push(rest); return out }
+        out.push(rest[0..pos + key.len()])
+        out.push("[REDACTED]")
+        let i = pos + key.len()
+        while i < rest.len() {
+            let b = rest.byte(i)
+            if b == 32 || b == 9 || b == 10 || b == 13 || b == 34 || b == 39 || b == 44 || b == 59 || b == 38 { break }
+            i += 1
+        }
+        rest = rest[i..rest.len()].clone()
+        guard += 1
+    }
+    out.push(rest)
+    out
+}
+
 priv fn neutralize_script_tag(s: str) -> str {
     let out = ""
     let rest = s.clone()
@@ -170,6 +192,8 @@ priv fn scrub_text(raw: str, max_len: u64) -> str {
     s = redact_span(s, r"${ENV:", "}")
     s = redact_span(s, r"${TOTP:", "}")
     s = redact_bearer(s)
+    s = redact_kv_secret(s, "token=")
+    s = redact_kv_secret(s, "api_key=")
     s = s.replace("-->", "-- >")
     s = neutralize_script_tag(s)
     if s.len() > max_len {
@@ -191,6 +215,8 @@ priv fn scrub_multiline(raw: str, max_len: u64) -> str {
     s = redact_span(s, r"${ENV:", "}")
     s = redact_span(s, r"${TOTP:", "}")
     s = redact_bearer(s)
+    s = redact_kv_secret(s, "token=")
+    s = redact_kv_secret(s, "api_key=")
     s = s.replace("-->", "-- >")
     s = neutralize_script_tag(s)
     if s.len() > max_len {

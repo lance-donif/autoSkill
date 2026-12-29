@@ -555,6 +555,10 @@ priv fn delete_project(mut state: PersistedState, pid: str) -> bool {
     while i > 0 { i -= 1; if state.inventory[i].project_id == pid { let _ = state.inventory.remove(i) ?? return true } }
     i = state.folders.len()
     while i > 0 { i -= 1; if state.folders[i].project_id == pid { let _ = state.folders.remove(i) ?? return true } }
+    i = state.knowledge.len()
+    while i > 0 { i -= 1; if state.knowledge[i].project_id == pid { let _ = state.knowledge.remove(i) ?? return true } }
+    i = state.secrets.len()
+    while i > 0 { i -= 1; if state.secrets[i].project_id == pid { let _ = state.secrets.remove(i) ?? return true } }
     true
 }
 

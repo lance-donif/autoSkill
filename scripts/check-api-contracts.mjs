@@ -77,10 +77,12 @@ const BLOOD_ROUTES = [
   ['POST', '/api/tasks', '"/api/tasks"'],
   ['GET', '/api/tasks', '"/api/tasks"'],
   ['PATCH', '/api/tasks/:id', '"/api/tasks/"'],
+  ['GET', '/api/tasks/:id', '"/api/tasks/"'],
   ['DELETE', '/api/tasks/:id', '"/api/tasks/"'],
   ['POST', '/api/tasks/:id/run', 'ends_with("/run")'],
   ['GET', '/api/secrets', '"/api/secrets"'],
   ['GET', '/api/secrets/:id', '"/api/secrets/"'],
+  ['PUT', '/api/secrets/:id', '"/api/secrets/"'],
   ['DELETE', '/api/secrets/:id', '"/api/secrets/"'],
   ['GET', '/api/settings', '"/api/settings"'],
   ['PUT', '/api/settings', '"/api/settings"'],
@@ -104,7 +106,6 @@ const BLOOD_ROUTES = [
 
 // Known frontend-only legacy or unimplemented dynamic expressions that are NOT active Blood CLI routes.
 const KNOWN_DEFERRED_CALLS = new Set([
-  'PUT /api/secrets/:id', // secret value write not exposed in serve.blood PUT handler yet
   'GET /api/projects/:id/postman', // explicitly returns 501 not_implemented
   'GET /api/runs/:id/error-pack', // explicitly returns 501 not_implemented
   'POST /api/project-materials/:id/knowledge/raw', // explicitly returns 501 not_implemented

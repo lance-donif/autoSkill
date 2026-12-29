@@ -16,13 +16,13 @@ function Invoke-VerifiedCli([int]$ExpectedCode, [string[]]$Argv) {
 }
 try {
     $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-    if (!$env:AUTOSKILL_PW_BIN) {
-        $localPw = if ($IsWindows) { Join-Path $repo 'node_modules/.bin/playwright-cli.cmd' } else { Join-Path $repo 'node_modules/.bin/playwright-cli' }
-        if (Test-Path -LiteralPath $localPw) {
-            $env:AUTOSKILL_PW_BIN = $localPw
+    if (!$env:AUTOSKILL_BROWSER_CLI_BIN -and !$env:AUTOSKILL_PW_BIN) {
+        $localAb = if ($IsWindows) { Join-Path $repo 'vendor/win32-x64/agent-browser.exe' } else { Join-Path $repo 'vendor/linux-x64/bin/agent-browser' }
+        if (Test-Path -LiteralPath $localAb) {
+            $env:AUTOSKILL_BROWSER_CLI_BIN = $localAb
         } else {
-            $cmd = Get-Command playwright-cli -ErrorAction Stop
-            $env:AUTOSKILL_PW_BIN = $cmd.Source
+            $cmd = Get-Command agent-browser -ErrorAction Stop
+            $env:AUTOSKILL_BROWSER_CLI_BIN = $cmd.Source
         }
     }
     if (!$env:AUTOSKILL_BROWSER_PATH) {
@@ -73,7 +73,7 @@ try {
             if ($runs.total -ne 3 -or ($runs.items | Where-Object id -eq 'good').status -ne 'passed' -or
                 ($runs.items | Where-Object id -eq 'bad').status -ne 'failed' -or
                 ($runs.items | Where-Object id -eq 'api_good').status -ne 'passed') { throw 'Persisted verdicts differ' }
-            Write-Output "Browser + API replay OK (direct bsqlite + playwright-cli, persisted)"
+            Write-Output "Browser + API replay OK (direct bsqlite + agent-browser, persisted)"
         } finally {
             if (!$server.HasExited) { $server.Kill($true); $server.WaitForExit() }
             $server.Dispose()

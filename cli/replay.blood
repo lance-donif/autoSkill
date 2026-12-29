@@ -296,7 +296,12 @@ priv fn run_ui_replay(data_dir: str, run_id: str, steps: Vec<RecordedStep>, head
 
 priv fn resolve_api_url(project_base: str, spec: ApiSpec) -> str {
     let raw = spec.url.trim()
-    if raw != "" { return raw.clone() }
+    if raw != "" {
+        if is_http_url(raw) { return raw.clone() }
+        let base = strip_trailing_slash(project_base.trim())
+        if base == "" { return raw.clone() }
+        return if raw.starts_with("/") { "$base$raw" } else { "$base/$raw" }
+    }
     let base = strip_trailing_slash(project_base.trim())
     let p = spec.path.trim()
     if p == "" { return "" }

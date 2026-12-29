@@ -1,6 +1,6 @@
 # autoSkill
 
-**单一 Blood CLI（`bsqlite` + `http` + `@playwright/cli`）驱动的 Web / API 自动化测试、录制回放与知识库工具。**
+**单一 Blood CLI（`bsqlite` + `http` + `agent-browser`）驱动的 Web / API 自动化测试、录制回放与知识库工具。**
 
 无需常驻后端即可通过统一 CLI 完成建项目、控件盘点、录制用例、UI / API 回放与失败知识沉淀；需要图形界面时按需启动极薄 `serve`/`ui` 托管纯 HTML/CSS/JS 前端。
 
@@ -10,7 +10,7 @@
 
 ## 目录结构
 
-- **`cli/`**：唯一 Blood 包 `autoskill_bin`，直连 `bsqlite`（`autoskill.db`）存储与知识库（`kb`），内置 Blood `http` 客户端做原生 API 回放，经 [`microsoft/playwright-cli`](https://github.com/microsoft/playwright-cli)（`@playwright/cli`）转发所有浏览器操作。
+- **`cli/`**：唯一 Blood 包 `autoskill_bin`，直连 `bsqlite`（`autoskill.db`）存储与知识库（`kb`），内置 Blood `http` 客户端做原生 API 回放，经 [`vercel-labs/agent-browser`](https://github.com/vercel-labs/agent-browser)（`agent-browser`）驱动所有浏览器操作。
 - **`frontend/`**：纯 HTML/CSS/JS 仪表盘静态资源（零 TypeScript，由 `serve`/`ui` 托管并转发 `/api/*`）。
 - **`skills/autoskill/`**：面向 AI 的技能文档（`SKILL.md` 与 `references/`）、CLI 入口脚本（`autoskill` / `autoskill.cmd` / `autoskill.ps1`）与内置靶场示例（`examples/shop-demo` 等）。
 
@@ -19,7 +19,7 @@
 ## 环境要求与安装
 
 - **Blood** `0.0.25`（+ `clang` + `lld`）
-- **Node.js** `>=24` 与 **pnpm**（用于安装 `@playwright/cli` 浏览器子进程）
+- **Node.js** `>=24` 与原生 **`agent-browser`**（离线脚本与浏览器自动化子进程）
 - 本地 Chromium / Chrome（可通过 `AUTOSKILL_BROWSER_PATH` 指定可执行文件路径）
 
 ```sh

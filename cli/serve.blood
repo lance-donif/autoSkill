@@ -1076,6 +1076,14 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
             for x in state.secrets { if x.name == sname { return rr(200, "OK", std.json.encode(x), state, false) } }
             return rr_err(404, "Not Found", "secret_not_found", state)
         }
+        if m == "PUT" {
+            if !is_valid_var_name(sname) { return rr_err(400, "Bad Request", "invalid_secret_name", state) }
+            let s = std.json.decode<SecretUpsertBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+            let next = state.clone()
+            let meta = SecretMetaItem { name: sname.clone(), kind: s.kind.clone(), description: scrub_text(s.description, 200), project_id: s.project_id.clone(), updated_at: s.updated_at.clone(), has_value: s.value != "" }
+            if next.secrets.find_index({ x => x.name == sname }) is .Some(idx) { next.secrets[idx] = meta.clone() } else { next.secrets.push(meta.clone()) }
+            return rr(200, "OK", std.json.encode(meta), next, true)
+        }
     }
     if m == "GET" && p == "/api/tasks" { return rr(200, "OK", "{\"data_id\":${std.json.encode(data_id)},\"items\":${std.json.encode(state.tasks)},\"total\":${state.tasks.len()}}", state, false) }
     if m == "POST" && p == "/api/tasks" {
@@ -1530,6 +1538,10 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
     }
     if p.starts_with("/api/tasks/") && p.len() > 11 && !p[11..p.len()].contains("/") {
         let tid = p[11..p.len()].clone()
+        if m == "GET" {
+            let .Some(idx) = state.tasks.find_index({ t => t.id == tid }) else { return rr_err(404, "Not Found", "task_not_found", state) }
+            return rr(200, "OK", std.json.encode(state.tasks[idx]), state, false)
+        }
         if m == "PATCH" {
             let patch = std.json.decode<TaskPatchBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
             let next = state.clone()
