@@ -152,8 +152,8 @@ impl verify.Model<ModRecModelState, ModRecAct> for ModRecModel {
             let script = st.recordings[0].generated_script
             if st.recordings[0].status != "finalized"
                 || st.cases.len() != 1
-                || !script.starts_with("# playwright-cli replay script:")
-                || !script.ends_with("playwright-cli close\n") {
+                || !script.starts_with("# agent-browser replay script:")
+                || !script.ends_with("agent-browser close\n") {
                 broken.push(verify.FailureId.invariant("mod_record", verify.FailureKind.Custom("finalized_state_corrupted")))
             }
             // Finish is idempotent (200, dirty == false); step/undo/cancel must be 409
@@ -290,8 +290,8 @@ test "mod_record: compile_recording_script enforces header, open/goto, and close
     verify.property(verify.TrialOptions { name: "mod_rec_compile_script", seed: 1205u64, trials: 120u64 }) { mut t =>
         let raw_title = ["Demo\nFlow", "Line1\r\nLine2", "Plain Title"][t.pick(3)]
         let empty_script = compile_recording_script(raw_title.clone(), [])
-        let empty_ok = empty_script.starts_with("# playwright-cli replay script: ")
-            && empty_script.ends_with("playwright-cli close\n")
+        let empty_ok = empty_script.starts_with("# agent-browser replay script: ")
+            && empty_script.ends_with("agent-browser close\n")
             && !empty_script.contains("\r")
 
         let steps: Vec<RecordedStep> = [
@@ -304,15 +304,15 @@ test "mod_record: compile_recording_script enforces header, open/goto, and close
             RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1:8787/next" }
         ]
         let script = compile_recording_script(raw_title, steps)
-        let lines_ok = script.starts_with("# playwright-cli replay script: ")
-            && script.ends_with("playwright-cli close\n")
-            && script.contains("playwright-cli open \"http://127.0.0.1:8787/\"\n")
-            && script.contains("playwright-cli goto \"http://127.0.0.1:8787/next\"\n")
-            && script.contains("playwright-cli reload\n")
-            && script.contains("--filename=step-3.png\n")
-            && script.contains("playwright-cli dialog-accept \"ok-prompt\"\n")
-            && script.contains("playwright-cli dialog-dismiss\n")
-            && script.contains("playwright-cli press \"Enter\"\n")
+        let lines_ok = script.starts_with("# agent-browser replay script: ")
+            && script.ends_with("agent-browser close\n")
+            && script.contains("agent-browser open \"http://127.0.0.1:8787/\"\n")
+            && script.contains("agent-browser goto \"http://127.0.0.1:8787/next\"\n")
+            && script.contains("agent-browser reload\n")
+            && script.contains("agent-browser screenshot \"#app\" \"step-3.png\"\n")
+            && script.contains("agent-browser dialog accept \"ok-prompt\"\n")
+            && script.contains("agent-browser dialog dismiss\n")
+            && script.contains("agent-browser press \"Enter\"\n")
             && !script.contains("\r")
 
         empty_ok && lines_ok
@@ -354,7 +354,7 @@ test "mod_record: latest_case_script returns latest finalized script only" {
         let own = latest_case_script(st, "lp1", "lc1")
         let other = latest_case_script(st, "lp2", "lc1")
         let own_ok = match own {
-            .Some(s) => s.contains(url2) && s.ends_with("playwright-cli close\n"),
+            .Some(s) => s.contains(url2) && s.ends_with("agent-browser close\n"),
             .None => false,
         }
         own_ok && (other is .None)
@@ -556,8 +556,8 @@ impl verify.Model<ModRecPipeState, ModRecPipeAct> for ModRecPipeModel {
         }
         let compiled_steps: Vec<RecordedStep> = st.recordings[0].steps.clone()
         let script = compile_recording_script("Pipe Verify", compiled_steps)
-        if !script.starts_with("# playwright-cli replay script: Pipe Verify\n")
-            || !script.ends_with("playwright-cli close\n")
+        if !script.starts_with("# agent-browser replay script: Pipe Verify\n")
+            || !script.ends_with("agent-browser close\n")
             || script.contains("\r")
             || script.contains(".ssh")
             || script.contains(".env")
@@ -565,24 +565,24 @@ impl verify.Model<ModRecPipeState, ModRecPipeAct> for ModRecPipeModel {
             || script.contains(".pem") {
             broken.push(verify.FailureId.invariant("mod_record_pipe", verify.FailureKind.Custom("script_envelope_or_leak")))
         }
-        // First step must compile to navigation (`playwright-cli open ...`)
+        // First step must compile to navigation (`agent-browser open ...`)
         if s.stage >= 1u8 {
-            if !script.starts_with("# playwright-cli replay script: Pipe Verify\nplaywright-cli open \"http://127.0.0.1:8787/\"\n") {
+            if !script.starts_with("# agent-browser replay script: Pipe Verify\nagent-browser open \"http://127.0.0.1:8787/\"\n") {
                 broken.push(verify.FailureId.invariant("mod_record_pipe", verify.FailureKind.Custom("first_step_not_open_nav")))
             }
         }
         // Middle step must preserve exact action compilation
         if s.stage >= 2u8 {
             let mid_ok = if s.mid_kind == 1u8 {
-                script.contains("playwright-cli click \"#btn\"\n")
+                script.contains("agent-browser click \"#btn\"\n")
             } else if s.mid_kind == 2u8 {
-                script.contains("playwright-cli fill \"#inp\" \"hello\"\n")
+                script.contains("agent-browser fill \"#inp\" \"hello\"\n")
             } else if s.mid_kind == 3u8 {
-                script.contains("playwright-cli select \"#sel\" \"opt1\"\n")
+                script.contains("agent-browser select \"#sel\" \"opt1\"\n")
             } else if s.mid_kind == 4u8 {
-                script.contains("playwright-cli press \"Enter\"\n")
+                script.contains("agent-browser press \"Enter\"\n")
             } else {
-                script.contains("playwright-cli screenshot \"css=#panel\" --filename=step-2.png\n")
+                script.contains("agent-browser screenshot \"#panel\" \"step-2.png\"\n")
             }
             if !mid_ok {
                 broken.push(verify.FailureId.invariant("mod_record_pipe", verify.FailureKind.Custom("middle_step_compile_mismatch")))
@@ -598,9 +598,8 @@ impl verify.Model<ModRecPipeState, ModRecPipeAct> for ModRecPipeModel {
             }
             if st.recordings[0].status != "finalized"
                 || st.cases.len() != 1
-                || !gen.contains("playwright-cli --raw eval --format=json ")
-                || !gen.contains("assert_text: ")
-                || !gen.ends_with("playwright-cli close\n")
+                || (!gen.contains("agent-browser get text ") && !gen.contains("agent-browser eval "))
+                || !gen.ends_with("agent-browser close\n")
                 || !saved_ok {
                 broken.push(verify.FailureId.invariant("mod_record_pipe", verify.FailureKind.Custom("final_assert_missing_or_unsaved")))
             }
@@ -771,7 +770,7 @@ impl verify.Model<ModRecLivenessState, ModRecLivenessAct> for ModRecLivenessMode
             }
         } else if s.phase == 3u8 {
             let ok = match latest {
-                .Some(sc) => sc.starts_with("# playwright-cli replay script:") && sc.ends_with("playwright-cli close\n"),
+                .Some(sc) => sc.starts_with("# agent-browser replay script:") && sc.ends_with("agent-browser close\n"),
                 .None => false,
             }
             if !ok {
@@ -779,7 +778,7 @@ impl verify.Model<ModRecLivenessState, ModRecLivenessAct> for ModRecLivenessMode
             }
         } else if s.phase == 4u8 || s.phase == 5u8 {
             let ok = match latest {
-                .Some(sc) => sc.contains("http://127.0.0.1/s1") && sc.ends_with("playwright-cli close\n"),
+                .Some(sc) => sc.contains("http://127.0.0.1/s1") && sc.ends_with("agent-browser close\n"),
                 .None => false,
             }
             if !ok {
@@ -789,7 +788,7 @@ impl verify.Model<ModRecLivenessState, ModRecLivenessAct> for ModRecLivenessMode
             let ok = match latest {
                 .Some(sc) => {
                     let has_s2 = if s.has_step == 1u8 { sc.contains("http://127.0.0.1/s2") } else { true }
-                    !sc.contains("http://127.0.0.1/s1") && has_s2 && sc.ends_with("playwright-cli close\n")
+                    !sc.contains("http://127.0.0.1/s1") && has_s2 && sc.ends_with("agent-browser close\n")
                 },
                 .None => false,
             }

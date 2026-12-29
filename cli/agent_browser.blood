@@ -528,15 +528,26 @@ priv fn ab_force_close(session: str) needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     }
 }
 
-priv fn ab_exec_with_cleanup(session: str, args: Vec<str>, timeout_ns: u64) -> (bool, bool, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn ab_exec_with_stdin(session: str, args: Vec<str>, stdin_text: str, timeout_ns: u64) -> (bool, bool, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let s_trim = session.trim()
+    let env_list = if s_trim != "" {
+        let (sess_ok, checked_env, sess_err) = ab_env_for_session_checked(s_trim)
+        if !sess_ok {
+            return (false, false, "", sess_err)
+        }
+        checked_env
+    } else {
+        ab_env_for_session("")
+    }
     let res = ab_resolve_bin()
     let cmd = ab_command_for_resolution(res)
-    let sargs = ab_session_args(session)
+    let sargs = ab_session_args(s_trim)
     for a in sargs { cmd.args.push(a.clone()) }
     for a in args { cmd.args.push(a.clone()) }
-    cmd.env = .Some(ab_env_for_session(session))
+    cmd.env = .Some(env_list)
+    let use_pipe = stdin_text != ""
     let options = std.sys.SpawnOptions {
-        stdin: std.sys.StdinMode.Null,
+        stdin: if use_pipe { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null },
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Capture,
         own_group: true,
@@ -545,6 +556,20 @@ priv fn ab_exec_with_cleanup(session: str, args: Vec<str>, timeout_ns: u64) -> (
     }
     let child = std.sys.spawn_io(cmd, options) catch {
         std.sys.IoError { .. } => return (false, false, "", "agent_browser_spawn_failed")
+    }
+    if use_pipe {
+        let wrote: bool = try {
+            child.write_all(std.bytes.of_str(stdin_text).view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        child.close_stdin()
+        if !wrote {
+            child.abort()
+            ab_force_close(session)
+            return (false, false, "", "agent_browser_stdin_failed")
+        }
     }
     let waited = child.wait_within(timeout_ns) catch {
         std.sys.IoError { .. } => {
@@ -575,6 +600,10 @@ priv fn ab_exec_with_cleanup(session: str, args: Vec<str>, timeout_ns: u64) -> (
     (true, false, out.stdout.trim(), out.stderr)
 }
 
+priv fn ab_exec_with_cleanup(session: str, args: Vec<str>, timeout_ns: u64) -> (bool, bool, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    ab_exec_with_stdin(session, args, "", timeout_ns)
+}
+
 priv fn ab_strip_session_prefix(args: Vec<str>, session: str) -> Vec<str> {
     if session != "" && args.len() >= 2 && args[0] == "--session" && args[1] == session {
         let out: Vec<str> = []
@@ -588,9 +617,115 @@ priv fn ab_strip_session_prefix(args: Vec<str>, session: str) -> Vec<str> {
     args.clone()
 }
 
+priv fn ab_is_frame_batch(cmds: Vec<Vec<str>>, session: str) -> bool {
+    if cmds.len() <= 1 { return false }
+    for c in cmds {
+        let payload = ab_strip_session_prefix(c, session)
+        if payload.len() >= 2 && payload[0] == "frame" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ab_bytes_to_str(bs: [u8]) -> str {
+    let v: Vec<u8> = []
+    for b in bs { v.push(b) }
+    std.text.from_utf8(v) ?? ""
+}
+
+priv fn ab_extract_batch_result_value(item: std.json.Cursor) -> str {
+    let res_opt: Option<std.json.Cursor> = try { item.opt_field("result")? } catch { std.json.Bad { .. } => .None }
+    let .Some(res) = res_opt else { return "" }
+    let txt_opt: Option<str> = try { res.opt_str("text")? } catch { std.json.Bad { .. } => .None }
+    if txt_opt is .Some(t) { return t }
+    let vis_opt: Option<bool> = try { res.opt_bool("visible")? } catch { std.json.Bad { .. } => .None }
+    if vis_opt is .Some(v) { return if v { "true" } else { "false" } }
+    let inner_opt: Option<std.json.Cursor> = try { res.opt_field("result")? } catch { std.json.Bad { .. } => .None }
+    if inner_opt is .Some(iv) {
+        let kind_opt: Option<std.json.Kind> = try { .Some(iv.kind()?) } catch { std.json.Bad { .. } => .None }
+        if kind_opt is .Some(.Str) {
+            let s_opt: Option<str> = try { .Some(iv.as_str()?) } catch { std.json.Bad { .. } => .None }
+            return s_opt ?? ""
+        }
+        if kind_opt is .Some(.Bool) {
+            let b_opt: Option<bool> = try { .Some(iv.as_bool()?) } catch { std.json.Bad { .. } => .None }
+            return match b_opt {
+                .Some(true) => "true",
+                .Some(false) => "false",
+                .None => "",
+            }
+        }
+        let raw_opt: Option<str> = try { .Some(ab_bytes_to_str(iv.raw()?)) } catch { std.json.Bad { .. } => .None }
+        if raw_opt is .Some(r) { return r }
+    }
+    let fallback_opt: Option<str> = try { .Some(ab_bytes_to_str(res.raw()?)) } catch { std.json.Bad { .. } => .None }
+    fallback_opt ?? ""
+}
+
+priv fn ab_parse_batch_json_output(raw_stdout: str) -> (bool, str, str) {
+    let trimmed = raw_stdout.trim()
+    if trimmed == "" { return (false, "", "empty_batch_output") }
+    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+    let kind_opt: Option<std.json.Kind> = try { .Some(cur.kind()?) } catch { std.json.Bad { .. } => .None }
+    let .Some(.Array) = kind_opt else { return (false, trimmed.clone(), "invalid_batch_json") }
+    let last_action_out = ""
+    let count: u64 = 0
+    while true {
+        let elem_opt: Option<std.json.Cursor> = try { cur.next_elem()? } catch { std.json.Bad { .. } => return (false, trimmed.clone(), "invalid_batch_json") }
+        let .Some(item) = elem_opt else { break }
+        count += 1
+        let ok_opt: Option<bool> = try { item.opt_bool("success")? } catch { std.json.Bad { .. } => .None }
+        if !(ok_opt is .Some(true)) {
+            let err_opt: Option<str> = try { item.opt_str("error")? } catch { std.json.Bad { .. } => .None }
+            let emsg = err_opt ?? "batch_command_failed"
+            return (false, "", emsg)
+        }
+        let is_frame_cmd = {
+            let cmd_opt: Option<std.json.Cursor> = try { item.opt_field("command")? } catch { std.json.Bad { .. } => .None }
+            if cmd_opt is .Some(cc) {
+                let cc_mut = cc
+                let f0_opt: Option<std.json.Cursor> = try { cc_mut.next_elem()? } catch { std.json.Bad { .. } => .None }
+                if f0_opt is .Some(f0) {
+                    let s0_opt: Option<str> = try { .Some(f0.as_str()?) } catch { std.json.Bad { .. } => .None }
+                    match s0_opt {
+                        .Some(s0) => s0 == "frame",
+                        .None => false,
+                    }
+                } else { false }
+            } else { false }
+        }
+        if !is_frame_cmd {
+            last_action_out = ab_extract_batch_result_value(item)
+        }
+    }
+    if count == 0 { return (false, "", "empty_batch_output") }
+    (true, last_action_out, "")
+}
+
 priv fn ab_exec_commands(session: str, cmds: Vec<Vec<str>>, timeout_ns: u64) -> (bool, bool, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if cmds.len() == 0 {
         return (false, false, "", "empty_command_list")
+    }
+    if ab_is_frame_batch(cmds, session) {
+        let json = "["
+        let i: u64 = 0
+        while i < cmds.len() {
+            if i > 0 { json.push(",") }
+            let payload = ab_strip_session_prefix(cmds[i], session)
+            json.push(ab_encode_str_array(payload))
+            i += 1
+        }
+        json.push("]")
+        let (b_ok, timed_out, b_out, b_err) = ab_exec_with_stdin(session, ["batch", "--bail", "--json"], json, timeout_ns)
+        if !b_ok {
+            return (false, timed_out, b_out, b_err)
+        }
+        let (p_ok, val_out, p_err) = ab_parse_batch_json_output(b_out)
+        if !p_ok {
+            return (false, false, b_out, p_err)
+        }
+        return (true, false, val_out, b_err)
     }
     let last_out = ""
     let last_err = ""
@@ -624,9 +759,33 @@ priv struct ab_FlowVar {
     value: str
 }
 
+priv struct ab_CleanupEntry {
+    role: str
+    session: str
+    step: RecordedStep
+}
+
+priv struct ab_CleanupResult {
+    role: str
+    session: str
+    ok: bool
+    error_code: str
+}
+
+@derive(std.Json)
+priv struct ab_BoundedBranchSpec {
+    cond_by: str = ""
+    cond_target: str = ""
+    cond_var: str = ""
+    cond_equals: str = ""
+    then_steps: Vec<RecordedStep> = []
+    else_steps: Vec<RecordedStep> = []
+}
+
 priv struct ab_FlowContext {
     session: str
     base_session: str
+    current_role: str = "default"
     state_dir: str = ""
     vars: Vec<ab_FlowVar> = []
     runtime_secrets: Vec<str> = []
@@ -634,22 +793,24 @@ priv struct ab_FlowContext {
     branch_steps_used: u64 = 0
     active_roles: Vec<str> = []
     cleanup_steps: Vec<RecordedStep> = []
+    cleanup_entries: Vec<ab_CleanupEntry> = []
     cleanup_executed: bool = false
 }
 
 priv fn ab_ctx_new(session: str, state_dir: str, max_branch_steps: u64) -> ab_FlowContext {
     let s = session.trim().clone()
-    let cap = if max_branch_steps == 0 { 1u64 } else { max_branch_steps }
     ab_FlowContext {
         session: s.clone(),
         base_session: s,
+        current_role: "default",
         state_dir: state_dir.trim().clone(),
         vars: [],
         runtime_secrets: [],
-        max_branch_steps: cap,
+        max_branch_steps: max_branch_steps,
         branch_steps_used: 0,
         active_roles: [],
         cleanup_steps: [],
+        cleanup_entries: [],
         cleanup_executed: false,
     }
 }
@@ -761,6 +922,71 @@ priv fn ab_role_session_name(base_session: str, role: str) -> str {
     "${b[0..cut]}-$r"
 }
 
+priv fn ab_branch_mode_enabled() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("AUTOSKILL_REPLAY_BRANCH_MODE") is .Some(raw) {
+        return std.text.ascii_lower_str(raw.trim()) == "on"
+    }
+    false
+}
+
+priv fn ab_ensure_private_dir_one(path: str) -> bool needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) ?? false
+    if exists {
+        let st = std.sys.Fs.lstat(path) ?? return false
+        return st.kind is .Dir
+    }
+    let ok: bool = try {
+        std.sys.Fs.create_dir_mode(path, 448u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.exists(path) ?? false
+        }
+    }
+    ok
+}
+
+priv fn ab_ensure_private_state_dir(data_dir: str, project_id: str, run_id: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_valid_id(project_id) || !is_valid_id(run_id) { return .None }
+    let d0 = std.path.join(data_dir, "browser-states")
+    let d1 = std.path.join(d0, project_id)
+    let d2 = std.path.join(d1, run_id)
+    if !ab_ensure_private_dir_one(d0) { return .None }
+    if !ab_ensure_private_dir_one(d1) { return .None }
+    if !ab_ensure_private_dir_one(d2) { return .None }
+    .Some(d2)
+}
+
+priv fn ab_chmod_private_file(path: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .Windows { return true }
+    if path.trim() == "" || !(std.sys.Fs.exists(path) ?? false) { return false }
+    let cmd = std.sys.command("chmod")
+    cmd.args.push("600")
+    cmd.args.push(path.clone())
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, options) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let waited = child.wait_within(5_000_000_000) catch {
+        std.sys.IoError { .. } => { child.abort(); return false }
+    }
+    let .Some(_ex) = waited else { child.abort(); return false }
+    let out = child.close() catch {
+        std.sys.IoError { .. } => return false
+    }
+    match out.status {
+        .Code { code } => code == 0
+        _ => false
+    }
+}
+
 priv fn ab_role_state_path(state_dir: str, role: str) -> str {
     let d = state_dir.trim()
     let r = role.trim()
@@ -768,25 +994,20 @@ priv fn ab_role_state_path(state_dir: str, role: str) -> str {
     std.path.join(d, "role-$r.json")
 }
 
-priv fn ab_build_switch_role_commands(mut ctx: ab_FlowContext, target_role: str) -> (bool, str, Vec<Vec<str>>) {
+priv fn ab_build_switch_role_commands(ctx: ab_FlowContext, target_role: str) -> (bool, str, Vec<Vec<str>>) {
     let r = target_role.trim()
     if !is_valid_id(r) { return (false, "", []) }
     let next_session = ab_role_session_name(ctx.base_session, r)
     if next_session == "" { return (false, "", []) }
     let cmds: Vec<Vec<str>> = []
     if ctx.state_dir != "" && ctx.session != "" {
-        let save_p = ab_role_state_path(ctx.state_dir, ctx.session)
+        let save_role = if is_valid_id(ctx.current_role) { ctx.current_role.clone() } else { "default" }
+        let save_p = ab_role_state_path(ctx.state_dir, save_role)
         if save_p != "" {
             let scmd = ab_state_save_args(ctx.session, save_p)
             if scmd.len() > 0 { cmds.push(scmd) }
         }
     }
-    let seen = false
-    for existing in ctx.active_roles {
-        if existing == next_session { seen = true; break }
-    }
-    if !seen { ctx.active_roles.push(next_session.clone()) }
-    ctx.session = next_session.clone()
     if ctx.state_dir != "" {
         let load_p = ab_role_state_path(ctx.state_dir, r)
         if load_p != "" {
@@ -795,6 +1016,82 @@ priv fn ab_build_switch_role_commands(mut ctx: ab_FlowContext, target_role: str)
         }
     }
     (true, next_session, cmds)
+}
+
+priv fn ab_commit_switch_role(mut ctx: ab_FlowContext, target_role: str, next_session: str) {
+    let r = target_role.trim()
+    if !is_valid_id(r) || !is_valid_id(next_session) { return }
+    let seen = false
+    for existing in ctx.active_roles {
+        if existing == next_session { seen = true; break }
+    }
+    if !seen { ctx.active_roles.push(next_session.clone()) }
+    ctx.current_role = r.clone()
+    ctx.session = next_session.clone()
+}
+
+priv fn ab_parse_bounded_branch(raw: str) -> Option<ab_BoundedBranchSpec> {
+    let t = raw.trim()
+    if !t.starts_with("{") { return .None }
+    try { .Some(std.json.decode<ab_BoundedBranchSpec>(t)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn ab_validate_bounded_branch_spec(spec: ab_BoundedBranchSpec) -> bool {
+    let cb = std.text.ascii_lower_str(spec.cond_by.trim())
+    let cond_ok = if cb == "var" {
+        is_valid_var_name(spec.cond_var.trim())
+    } else if cb == "css" || cb == "xpath" || cb == "testid" || cb == "placeholder" || cb == "role" || cb == "label" || cb == "text" {
+        ab_is_stable_locator(cb, spec.cond_target)
+    } else {
+        false
+    }
+    if !cond_ok { return false }
+    if spec.then_steps.len() > 16 || spec.else_steps.len() > 16 { return false }
+    for st in spec.then_steps {
+        let a = std.text.ascii_lower_str(st.action.trim())
+        if a == "bounded_branch" || a == "switch_role" || !validate_recorded_step(st) { return false }
+    }
+    for st in spec.else_steps {
+        let a = std.text.ascii_lower_str(st.action.trim())
+        if a == "bounded_branch" || a == "switch_role" || !validate_recorded_step(st) { return false }
+    }
+    true
+}
+
+priv fn ab_resolve_cleanup_step(st: RecordedStep) -> Option<RecordedStep> {
+    let act = std.text.ascii_lower_str(st.action.trim())
+    if act != "cleanup" {
+        if act == "bounded_branch" { return .None }
+        return .Some(st.clone())
+    }
+    let val = st.value.trim()
+    if val.starts_with("{") {
+        let inner: Option<RecordedStep> = try { .Some(std.json.decode<RecordedStep>(val)?) } catch { std.json.Bad { .. } => .None }
+        let .Some(decoded) = inner else { return .None }
+        let inner_act = std.text.ascii_lower_str(decoded.action.trim())
+        if inner_act == "cleanup" || inner_act == "bounded_branch" || inner_act == "switch_role" { return .None }
+        return .Some(decoded)
+    }
+    let by = std.text.ascii_lower_str(st.by.trim())
+    if by == "goto" || by == "press" || by == "reload" || by == "dismiss_modal" || by == "dialog" {
+        return .Some(RecordedStep {
+            label: st.label.clone(),
+            action: by,
+            by: "",
+            target: st.target.clone(),
+            value: st.value.clone(),
+        })
+    }
+    if (by == "css" || by == "xpath" || by == "testid" || by == "role" || by == "label" || by == "placeholder" || by == "text") && st.target.trim() != "" {
+        return .Some(RecordedStep {
+            label: st.label.clone(),
+            action: "click",
+            by: by,
+            target: st.target.clone(),
+            value: st.value.clone(),
+        })
+    }
+    .None
 }
 
 priv fn ab_check_branch_budget(mut ctx: ab_FlowContext, steps_requested: u64) -> (bool, str) {
@@ -825,6 +1122,11 @@ priv fn ab_bounded_branch_steps(
 
 priv fn ab_register_cleanup(mut ctx: ab_FlowContext, step: RecordedStep) {
     ctx.cleanup_steps.push(step.clone())
+    ctx.cleanup_entries.push(ab_CleanupEntry {
+        role: ctx.current_role.clone(),
+        session: ctx.session.clone(),
+        step: step.clone(),
+    })
 }
 
 priv fn ab_cleanup_sessions(ctx: ab_FlowContext) -> Vec<str> {
@@ -835,6 +1137,11 @@ priv fn ab_cleanup_sessions(ctx: ab_FlowContext) -> Vec<str> {
         let seen = for s in out { if s == rs { break true } } else { false }
         if !seen { out.push(rs.clone()) }
     }
+    for ent in ctx.cleanup_entries {
+        if ent.session == "" { continue }
+        let seen = for s in out { if s == ent.session { break true } } else { false }
+        if !seen { out.push(ent.session.clone()) }
+    }
     if ctx.session != "" {
         let seen = for s in out { if s == ctx.session { break true } } else { false }
         if !seen { out.push(ctx.session.clone()) }
@@ -842,27 +1149,47 @@ priv fn ab_cleanup_sessions(ctx: ab_FlowContext) -> Vec<str> {
     out
 }
 
-priv fn ab_run_cleanup(mut ctx: ab_FlowContext) -> (bool, u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn ab_force_close_all_sessions(mut ctx: ab_FlowContext) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if ctx.cleanup_executed { return }
+    let sessions = ab_cleanup_sessions(ctx)
+    for s in sessions {
+        ab_force_close(s)
+    }
+    ctx.cleanup_executed = true
+}
+
+priv fn ab_run_cleanup_detailed(mut ctx: ab_FlowContext) -> (bool, Vec<ab_CleanupResult>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let all_ok = true
-    let ran: u64 = 0
+    let results: Vec<ab_CleanupResult> = []
     let i: u64 = 0
-    while i < ctx.cleanup_steps.len() {
-        let st = ctx.cleanup_steps[i]
-        let expanded = RecordedStep {
-            label: st.label.clone(),
-            action: st.action.clone(),
-            by: st.by.clone(),
-            target: ab_ctx_expand_vars(ctx, st.target),
-            value: ab_ctx_expand_vars(ctx, st.value),
-        }
-        let cmds = ab_step_to_commands(expanded, ctx.session, false, false)
-        if cmds.len() == 0 {
-            all_ok = false
+    while i < ctx.cleanup_entries.len() {
+        let ent = ctx.cleanup_entries[i]
+        let resolved_opt = ab_resolve_cleanup_step(ent.step)
+        if resolved_opt is .Some(raw_inner) {
+            let expanded = RecordedStep {
+                label: raw_inner.label.clone(),
+                action: raw_inner.action.clone(),
+                by: raw_inner.by.clone(),
+                target: ab_ctx_expand_vars(ctx, raw_inner.target),
+                value: ab_ctx_expand_vars(ctx, raw_inner.value),
+            }
+            let cmds = ab_step_to_commands(expanded, ent.session, false, false)
+            if cmds.len() == 0 {
+                all_ok = false
+                results.push(ab_CleanupResult { role: ent.role.clone(), session: ent.session.clone(), ok: false, error_code: "cleanup_failed" })
+            } else {
+                let (ok, _to, _out, _err) = ab_exec_commands(ent.session, cmds, 15_000_000_000)
+                if !ok {
+                    all_ok = false
+                    results.push(ab_CleanupResult { role: ent.role.clone(), session: ent.session.clone(), ok: false, error_code: "cleanup_failed" })
+                } else {
+                    results.push(ab_CleanupResult { role: ent.role.clone(), session: ent.session.clone(), ok: true, error_code: "" })
+                }
+            }
         } else {
-            let (ok, _to, _out, _err) = ab_exec_commands(ctx.session, cmds, 15_000_000_000)
-            if !ok { all_ok = false }
+            all_ok = false
+            results.push(ab_CleanupResult { role: ent.role.clone(), session: ent.session.clone(), ok: false, error_code: "cleanup_failed" })
         }
-        ran += 1
         i += 1
     }
     let sessions = ab_cleanup_sessions(ctx)
@@ -870,5 +1197,10 @@ priv fn ab_run_cleanup(mut ctx: ab_FlowContext) -> (bool, u64) needs { std.sys.E
         ab_force_close(s)
     }
     ctx.cleanup_executed = true
-    (all_ok, ran)
+    (all_ok, results)
+}
+
+priv fn ab_run_cleanup(mut ctx: ab_FlowContext) -> (bool, u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (ok, results) = ab_run_cleanup_detailed(mut ctx)
+    (ok, results.len())
 }

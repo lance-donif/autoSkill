@@ -54,7 +54,7 @@ test "bsqlite persistence round-trip increments revision and preserves data" {
     }
 }
 
-test "recording state machine is idempotent, emits playwright-cli script, and guards replay" {
+test "recording state machine is idempotent, emits agent-browser script, and guards replay" {
     let st = empty_state()
     let (c1, _, d1) = rec_start(mut st, StartRecBody { id: "r1", project_id: "demo", case_id: "c1", title: "First" })
     assert c1 == 200 && d1
@@ -63,7 +63,7 @@ test "recording state machine is idempotent, emits playwright-cli script, and gu
     let (c3, _, _) = rec_step(mut st, "r1", RecordedStep { action: "assert_text", by: "testid", target: "ok", value: "ready" })
     assert c3 == 200
     let (c4, b4, d4) = rec_finish(mut st, "r1")
-    assert c4 == 200 && d4 && b4.contains("playwright-cli") && st.cases.len() == 1
+    assert c4 == 200 && d4 && b4.contains("agent-browser") && st.cases.len() == 1
     let (c5, b5, d5) = rec_finish(mut st, "r1")
     assert c5 == 200 && !d5 && b5 == b4
     let (cu, _, _) = rec_undo(mut st, "r1")
@@ -106,8 +106,8 @@ test "recording state machine is idempotent, emits playwright-cli script, and gu
         RecordedStep { action: "press", by: "", target: "", value: "Escape" },
         RecordedStep { action: "dismiss_modal", by: "", target: "", value: "" }
     ])
-    assert modal_scr.contains("dialog-dismiss") && modal_scr.contains("press \"Escape\"") && modal_scr.contains("dismiss_modal")
-    assert !modal_scr.contains("--format=json #") && modal_scr.contains("closest(dialog)")
+    assert modal_scr.contains("dialog dismiss") && modal_scr.contains("press \"Escape\"") && modal_scr.contains("closest(dialog)")
+    assert !modal_scr.contains("--format=json #") && modal_scr.contains("agent-browser eval")
 }
 
 test "screenshot steps are scoped, need a final oracle and keep private fields off the dashboard" {
@@ -123,7 +123,7 @@ test "screenshot steps are scoped, need a final oracle and keep private fields o
     rec.steps.push(check)
     assert replay_valid_steps(rec)
     let script = compile_recording_script(rec.title, rec.steps)
-    assert script.contains("screenshot \"css=#target\" --filename=step-2.png")
+    assert script.contains("agent-browser screenshot \"#target\" \"step-2.png\"")
     let st = empty_state()
     st.recordings.push(rec.clone())
     let desc = dashboard_flow(st)

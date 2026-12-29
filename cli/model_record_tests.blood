@@ -39,7 +39,7 @@ test "model: recording close order and latest finalized script" {
                     if newer == "finalized" || older == "finalized" {
                         let title = if newer == "finalized" { "newer" } else { "older" }
                         let text = match script { .Some(s) => s, .None => "" }
-                        assert text == "# playwright-cli replay script: $title\nplaywright-cli close\n"
+                        assert text == "# agent-browser replay script: $title\nagent-browser close\n"
                     } else {
                         assert script is .None
                     }

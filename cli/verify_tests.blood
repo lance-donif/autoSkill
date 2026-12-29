@@ -589,7 +589,7 @@ test "verify: record validate_recorded_step and compile_recording_script" {
             && !validate_recorded_step(bad_upload)
             && validate_recorded_step(s_goto)
             && validate_recorded_step(s_assert)
-            && script.contains("playwright-cli open")
+            && script.contains("agent-browser open")
             && script.contains("done")
             && !script.contains("Demo\nFlow")
     }

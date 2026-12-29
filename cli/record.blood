@@ -25,9 +25,30 @@ priv fn is_sensitive_upload(path: str) -> bool {
 priv fn validate_recorded_step(step: RecordedStep) -> bool {
     let act = std.text.ascii_lower_str(step.action.trim())
     if act == "goto" {
-        return is_http_url(step.value) && !is_sensitive_upload(step.value)
+        return is_http_url_or_var_template(step.value) && !is_sensitive_upload(step.value)
     }
     if act == "reload" { return true }
+    if act == "setup" {
+        return is_valid_var_name(step.target.trim()) && !step.value.contains("\u{0}") && !is_sensitive_upload(step.target)
+    }
+    if act == "cleanup" {
+        let inner_opt = ab_resolve_cleanup_step(step)
+        let .Some(inner) = inner_opt else { return false }
+        return validate_recorded_step(inner)
+    }
+    if act == "switch_role" {
+        return is_valid_id(step.value.trim())
+    }
+    if act == "extract_var" {
+        return ab_is_stable_locator(step.by, step.target)
+            && is_valid_var_name(step.value.trim())
+            && !is_sensitive_upload(step.target)
+    }
+    if act == "bounded_branch" {
+        let spec_opt = ab_parse_bounded_branch(step.value)
+        let .Some(spec) = spec_opt else { return false }
+        return ab_validate_bounded_branch_spec(spec)
+    }
     if act == "screenshot" {
         let sel = step.target.trim()
         return std.text.ascii_lower_str(step.by.trim()) == "css" && step.value == "" && sel != "" && !sel.starts_with("-")
@@ -39,7 +60,7 @@ priv fn validate_recorded_step(step: RecordedStep) -> bool {
     }
     if act == "press" {
         let k = step.value.trim()
-        return k != "" && !has_shell_metachar(k)
+        return k != "" && !k.starts_with("-") && !has_shell_metachar(k)
     }
     if act == "dismiss_modal" {
         if step.target.trim() == "" { return true }
@@ -70,50 +91,84 @@ priv fn command_arg(value: str) -> str {
     "'$escaped'"
 }
 
+priv fn format_ab_cmd_line(args: Vec<str>) -> str {
+    let out = "agent-browser"
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        out.push(" ")
+        let is_kw = i == 0
+            || (i == 1 && args.len() >= 2 && (args[0] == "dialog" || args[0] == "get" || args[0] == "is" || args[0] == "find" || args[0] == "state"))
+            || (i == 3 && args.len() >= 4 && args[0] == "find" && (a == "click" || a == "fill" || a == "select"))
+        if is_kw && !has_shell_metachar(a) && !a.contains(" ") {
+            out.push(a)
+        } else {
+            out.push(command_arg(a))
+        }
+        i += 1
+    }
+    out.push("\n")
+    out
+}
+
 priv fn compile_recording_script(title: str, steps: Vec<RecordedStep>) -> str {
     let safe_title = title.replace("\n", " ").replace("\r", " ")
-    let out = "# playwright-cli replay script: $safe_title\n"
+    let out = "# agent-browser replay script: $safe_title\n"
+    let saw_goto = false
     let i: u64 = 0
     while i < steps.len() {
         let st = steps[i]
         let act = std.text.ascii_lower_str(st.action.trim())
-        if act == "goto" {
-            let cmd = if i == 0 { "open" } else { "goto" }
-            out.push("playwright-cli $cmd ${command_arg(st.value)}\n")
-        } else if act == "reload" {
-            out.push("playwright-cli reload\n")
-        } else if act == "screenshot" {
-            let selector = "css=${st.target}"
-            out.push("playwright-cli screenshot ${command_arg(selector)} --filename=step-${i + 1}.png\n")
-        } else if act == "dialog" {
-            if std.text.ascii_lower_str(st.value.trim()) == "dismiss" {
-                out.push("playwright-cli dialog-dismiss\n")
-            } else if st.target.trim() != "" {
-                out.push("playwright-cli dialog-accept ${command_arg(st.target)}\n")
+        if act == "setup" {
+            out.push("# setup var ${st.target.trim()}\n")
+        } else if act == "cleanup" {
+            out.push("# cleanup ${st.by.trim()} ${st.target.trim()}\n")
+        } else if act == "switch_role" {
+            out.push("# switch_role ${st.value.trim()}\n")
+        } else if act == "bounded_branch" {
+            out.push("# bounded_branch (AUTOSKILL_REPLAY_BRANCH_MODE=on)\n")
+        } else if act == "extract_var" {
+            let ecmd = ab_extract_var_cmd("", st.by, st.target)
+            if ecmd.len() > 0 {
+                out.push(format_ab_cmd_line(ecmd))
             } else {
-                out.push("playwright-cli dialog-accept\n")
+                out.push("# extract_var ${st.value.trim()}\n")
             }
-        } else if act == "press" {
-            out.push("playwright-cli press ${command_arg(st.value)}\n")
+        } else if act == "screenshot" {
+            let shot_step = RecordedStep {
+                label: st.label.clone(),
+                action: "screenshot",
+                by: st.by.clone(),
+                target: st.target.clone(),
+                value: "step-${i + 1}.png",
+            }
+            let cmds = ab_step_to_commands(shot_step, "", false, false)
+            if cmds.len() > 0 {
+                for c in cmds { out.push(format_ab_cmd_line(c)) }
+            } else {
+                out.push("agent-browser screenshot ${command_arg(st.target)} \"step-${i + 1}.png\"\n")
+            }
+        } else if act == "goto" {
+            let is_first = !saw_goto
+            saw_goto = true
+            let gcmd: Vec<str> = [if is_first { "open" } else { "goto" }, st.value.clone()]
+            out.push(format_ab_cmd_line(gcmd))
         } else {
-            let direct = act == "click" || act == "fill" || act == "select"
-            let arg: Option<str> = if direct { pw_target_arg(st.by, st.target) } else { .None }
-            if arg is .Some(tgt) {
-                out.push("playwright-cli $act ${command_arg(tgt)}")
-                if act != "click" { out.push(" ${command_arg(st.value)}") }
-                out.push("\n")
+            let cmds = ab_step_to_commands(st, "", false, false)
+            if cmds.len() > 0 {
+                for c in cmds { out.push(format_ab_cmd_line(c)) }
             } else {
                 let expr = if act == "dismiss_modal" { dismiss_modal_js(st) }
                     else if act == "assert_visible" { visible_js(st) }
                     else if act == "assert_text" { text_js(st) }
                     else { interaction_js(st, st.value) }
-                let js = "async () => { const result = await ($expr)(); if (!['ok','dismissed','noop','autoskill:verified'].includes(result)) throw Error('$act: ' + result); return result; }"
-                out.push("playwright-cli --raw eval --format=json ${command_arg(js)}\n")
+                let js = if act == "dismiss_modal" { expr } else { "(async () => { const result = await ($expr)(); if (!['ok','dismissed','noop','autoskill:verified'].includes(result)) throw Error('$act: ' + result); return result; })()" }
+                out.push("agent-browser eval ${command_arg(js)}\n")
             }
         }
         i += 1
     }
-    out.push("playwright-cli close\n")
+    out.push("agent-browser close\n")
     out
 }
 
