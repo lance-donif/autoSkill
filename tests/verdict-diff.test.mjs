@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
@@ -13,6 +14,51 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 const BLOOD_BIN = process.env.AUTOSKILL_BLOOD_BIN || '/tmp/autoskill-bin/autoskill-blood';
 const EXPORT_SCRIPT = resolve('skills/autoskill/scripts/export-report.mjs');
+
+function canonNetstringDigest(prefix, domain, fields) {
+  let frame = `AUTOSKILL_CANON_V1\n${domain}\n${fields.length}\n`;
+  for (const f of fields) {
+    const s = String(f);
+    frame += `${Buffer.byteLength(s, 'utf8')}:${s},`;
+  }
+  return `${prefix}:${createHash('sha256').update(frame, 'utf8').digest('hex')}`;
+}
+
+function canonCaseVer(c) {
+  return canonNetstringDigest('cs1', 'case:v1', [
+    c.project_id,
+    c.id,
+    (c.kind || 'ui').trim().toLowerCase(),
+    String(c.oracle_status ?? 200),
+    String(c.json_checks ?? 0),
+    String(c.side_effects ?? 0),
+    '',
+  ]);
+}
+
+function canonRecVer(rec) {
+  const fields = [rec.project_id, rec.case_id, String(rec.steps.length)];
+  for (const st of rec.steps) {
+    fields.push((st.action || '').trim().toLowerCase());
+    fields.push((st.by || '').trim().toLowerCase());
+    fields.push((st.target || '').trim());
+    fields.push(st.value || '');
+  }
+  return canonNetstringDigest('rc1', 'recording:v1', fields);
+}
+
+function canonCfgVer(settings, proj) {
+  return canonNetstringDigest('cfg1', 'config:v1', [
+    settings.loopback_only ? 'true' : 'false',
+    String(settings.default_timeout_ms ?? 30000),
+    (settings.runner || 'playwright-cli').trim().toLowerCase(),
+    settings.headed ? 'true' : 'false',
+    (settings.browser || 'system').trim(),
+    proj.active_environment_id || '',
+    proj.base_url || '',
+    proj.active_account_id || '',
+  ]);
+}
 
 function seedAutoskillDb(dataDir, state) {
   const dbPath = join(dataDir, 'autoskill.db');
@@ -134,6 +180,16 @@ test('4-way consistency: HTTP coverage/matrix, report/view, and export-report --
         side_effects: 0,
         folder_id: '',
       },
+      {
+        id: 'c-legacy-unattr',
+        project_id: pid,
+        title: '旧版无版本字段历史通过用例',
+        kind: 'ui',
+        oracle_status: 200,
+        json_checks: 0,
+        side_effects: 0,
+        folder_id: '',
+      },
     ],
     recordings: [
       {
@@ -148,12 +204,23 @@ test('4-way consistency: HTTP coverage/matrix, report/view, and export-report --
         activity_revision: 1,
       },
       {
+        id: 'rec-stale-old-v1',
+        project_id: pid,
+        case_id: 'c-stale-unrun',
+        title: '重定稿前旧录制',
+        status: 'finalized',
+        steps: [{ label: '旧断言', action: 'assert_text', by: 'text', target: 'body', value: 'old' }],
+        generated_script: '',
+        browser_session: '',
+        activity_revision: 1,
+      },
+      {
         id: 'rec-stale-v2',
         project_id: pid,
         case_id: 'c-stale-unrun',
         title: '重定稿后新录制',
         status: 'finalized',
-        steps: [{ label: '校验新断言', action: 'assert', by: 'text', target: 'body', value: 'ok' }],
+        steps: [{ label: '校验新断言', action: 'assert_text', by: 'text', target: 'body', value: 'ok' }],
         generated_script: '',
         browser_session: '',
         activity_revision: 2,
@@ -169,42 +236,19 @@ test('4-way consistency: HTTP coverage/matrix, report/view, and export-report --
         browser_session: '',
         activity_revision: 1,
       },
-    ],
-    runs: [
       {
-        id: 'run-pass-1',
+        id: 'rec-legacy-v1',
         project_id: pid,
-        case_id: 'c-pass',
-        status: 'passed',
-        reason: 'ok',
-        kind: 'ui',
-        recording_id: 'rec-pass-v1',
-        completed_steps: 1,
-        report_exported: false,
-      },
-      {
-        id: 'run-blocked-1',
-        project_id: pid,
-        case_id: 'c-blocked',
-        status: 'blocked',
-        reason: 'env_login_required',
-        kind: 'ui',
-        recording_id: '',
-        completed_steps: 0,
-        report_exported: false,
-      },
-      {
-        id: 'run-empty-rec-1',
-        project_id: pid,
-        case_id: 'c-empty-rec',
-        status: 'passed',
-        reason: 'ok',
-        kind: 'ui',
-        recording_id: '',
-        completed_steps: 1,
-        report_exported: false,
+        case_id: 'c-legacy-unattr',
+        title: '旧版录制',
+        status: 'finalized',
+        steps: [{ label: '打开', action: 'goto', by: 'url', target: '/', value: '/' }],
+        generated_script: '',
+        browser_session: '',
+        activity_revision: 1,
       },
     ],
+    runs: [],
     knowledge: [],
     inventory: [],
     folders: [],
@@ -223,6 +267,88 @@ test('4-way consistency: HTTP coverage/matrix, report/view, and export-report --
       jev: { enabled: false, url: '', model: '', auto: true, configured: false },
     },
   };
+
+  const cfgVer = canonCfgVer(snapshot.settings, snapshot.projects[0]);
+  const byCase = new Map(snapshot.cases.map((c) => [c.id, c]));
+  const byRec = new Map(snapshot.recordings.map((rc) => [rc.id, rc]));
+  snapshot.runs = [
+    {
+      id: 'run-pass-1',
+      project_id: pid,
+      case_id: 'c-pass',
+      status: 'passed',
+      reason: 'ok',
+      kind: 'ui',
+      recording_id: 'rec-pass-v1',
+      completed_steps: 1,
+      report_exported: false,
+      case_version: canonCaseVer(byCase.get('c-pass')),
+      recording_version: canonRecVer(byRec.get('rec-pass-v1')),
+      api_version: '',
+      config_version: cfgVer,
+      version_scheme: 'AUTOSKILL_CANON_V1',
+    },
+    {
+      id: 'run-stale-old-pass',
+      project_id: pid,
+      case_id: 'c-stale-unrun',
+      status: 'passed',
+      reason: 'ok',
+      kind: 'ui',
+      recording_id: 'rec-stale-old-v1',
+      completed_steps: 1,
+      report_exported: false,
+      case_version: canonCaseVer(byCase.get('c-stale-unrun')),
+      recording_version: canonRecVer(byRec.get('rec-stale-old-v1')),
+      api_version: '',
+      config_version: cfgVer,
+      version_scheme: 'AUTOSKILL_CANON_V1',
+    },
+    {
+      id: 'run-blocked-1',
+      project_id: pid,
+      case_id: 'c-blocked',
+      status: 'blocked',
+      reason: 'env_login_required',
+      kind: 'ui',
+      recording_id: '',
+      completed_steps: 0,
+      report_exported: false,
+      case_version: canonCaseVer(byCase.get('c-blocked')),
+      recording_version: '',
+      api_version: '',
+      config_version: cfgVer,
+      version_scheme: 'AUTOSKILL_CANON_V1',
+    },
+    {
+      id: 'run-empty-rec-1',
+      project_id: pid,
+      case_id: 'c-empty-rec',
+      status: 'passed',
+      reason: 'ok',
+      kind: 'ui',
+      recording_id: '',
+      completed_steps: 1,
+      report_exported: false,
+      case_version: canonCaseVer(byCase.get('c-empty-rec')),
+      recording_version: canonRecVer(byRec.get('rec-empty-v1')),
+      api_version: '',
+      config_version: cfgVer,
+      version_scheme: 'AUTOSKILL_CANON_V1',
+    },
+    // Legacy pre-T01 run without version metadata -> MUST stay unattributed (never fake passed).
+    {
+      id: 'run-legacy-no-ver',
+      project_id: pid,
+      case_id: 'c-legacy-unattr',
+      status: 'passed',
+      reason: 'ok',
+      kind: 'ui',
+      recording_id: 'rec-legacy-v1',
+      completed_steps: 1,
+      report_exported: false,
+    },
+  ];
 
   seedAutoskillDb(dataDir, snapshot);
 
@@ -245,13 +371,15 @@ test('4-way consistency: HTTP coverage/matrix, report/view, and export-report --
   // Verify coverage/matrix and report/view agree identically on all verdict counts.
   assert.equal(matrix.ok, true);
   assert.equal(view.ok, true);
-  assert.equal(matrix.total, 4);
-  assert.equal(view.total, 4);
+  assert.equal(matrix.version_mode, 'canonical');
+  assert.equal(view.version_mode, 'canonical');
+  assert.equal(matrix.total, 5);
+  assert.equal(view.total, 5);
   assert.equal(matrix.passed_count, 1);
   assert.equal(matrix.failed_count, 0);
   assert.equal(matrix.blocked_count, 1);
   assert.equal(matrix.unrun_count, 1);
-  assert.equal(matrix.unverified_count, 1);
+  assert.equal(matrix.unverified_count, 2);
 
   assert.equal(view.verdict.passed, matrix.passed_count);
   assert.equal(view.verdict.failed, matrix.failed_count);
@@ -263,19 +391,25 @@ test('4-way consistency: HTTP coverage/matrix, report/view, and export-report --
 
   const matrixByCase = new Map(matrix.items.map((it) => [it.case_id, it]));
   const viewByCase = new Map(view.items.map((it) => [it.case_id, it]));
-  for (const cid of ['c-pass', 'c-stale-unrun', 'c-blocked', 'c-empty-rec']) {
+  for (const cid of ['c-pass', 'c-stale-unrun', 'c-blocked', 'c-empty-rec', 'c-legacy-unattr']) {
     assert.equal(matrixByCase.get(cid).verdict, viewByCase.get(cid).verdict, `verdict mismatch on ${cid}`);
     assert.equal(matrixByCase.get(cid).evidence_status, viewByCase.get(cid).evidence_status, `evidence_status mismatch on ${cid}`);
     assert.equal(matrixByCase.get(cid).matched_run_id, viewByCase.get(cid).matched_run_id, `matched_run_id mismatch on ${cid}`);
     assert.equal(matrixByCase.get(cid).matched_recording_id, viewByCase.get(cid).matched_recording_id, `matched_recording_id mismatch on ${cid}`);
+    assert.equal(matrixByCase.get(cid).case_version, viewByCase.get(cid).case_version, `case_version mismatch on ${cid}`);
   }
   assert.equal(matrixByCase.get('c-pass').verdict, 'passed');
   assert.equal(matrixByCase.get('c-pass').evidence_status, 'verified');
   assert.equal(matrixByCase.get('c-stale-unrun').verdict, 'unrun');
+  assert.equal(matrixByCase.get('c-stale-unrun').evidence_status, 'stale_evidence');
+  assert.equal(matrixByCase.get('c-stale-unrun').historical_passed_count, 1);
   assert.equal(matrixByCase.get('c-blocked').verdict, 'blocked');
   assert.equal(matrixByCase.get('c-empty-rec').verdict, 'unverified');
   assert.equal(matrixByCase.get('c-empty-rec').evidence_status, 'missing_recording');
   assert.equal(matrixByCase.get('c-empty-rec').matched_run_id, '');
+  assert.equal(matrixByCase.get('c-legacy-unattr').verdict, 'unverified');
+  assert.equal(matrixByCase.get('c-legacy-unattr').evidence_status, 'unattributed');
+  assert.equal(matrixByCase.get('c-legacy-unattr').historical_passed_count, 1);
 
   // 3) Export report using live report/view JSON via --view-json
   const viewPath = join(dataDir, 'report-view.json');
@@ -300,7 +434,7 @@ test('4-way consistency: HTTP coverage/matrix, report/view, and export-report --
   const summaryMd = await readFile(join(outFromView, '测试简报.md'), 'utf8');
   assert.match(summaryMd, /通过 \*\*1\*\*/);
   assert.match(summaryMd, /阻塞 \*\*1\*\*/);
-  assert.match(summaryMd, /待核实 \*\*1\*\*/);
+  assert.match(summaryMd, /待核实 \*\*2\*\*/);
   assert.match(summaryMd, /未执行 \*\*1\*\*/);
 
   // 4) Precomputed stale_evidence export check: old passed recording after re-finalization must not count as passed

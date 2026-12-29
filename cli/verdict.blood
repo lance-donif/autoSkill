@@ -15,6 +15,7 @@ priv struct VerdictCaseSnapshot {
     case_version: str = ""
     recording_version: str = ""
     api_version: str = ""
+    config_version: str = ""
 }
 
 @derive(std.Json)
@@ -29,6 +30,7 @@ priv struct VerdictRunEvidence {
     case_version: str = ""
     recording_version: str = ""
     api_version: str = ""
+    config_version: str = ""
 }
 
 @derive(std.Json)
@@ -48,6 +50,7 @@ priv struct VerdictResult {
     case_version: str = ""
     recording_version: str = ""
     api_version: str = ""
+    config_version: str = ""
     // "passed" | "failed" | "blocked" | "unrun" | "unverified"
     current_version_verdict: str = "unrun"
     // "verified" | "stale_evidence" | "missing_recording" | "unattributed"
@@ -119,9 +122,11 @@ priv fn verdict_classify_run(
     let case_ver = c.case_version.trim()
     let rec_ver = c.recording_version.trim()
     let api_ver = c.api_version.trim()
+    let cfg_ver = c.config_version.trim()
     let run_case_ver = r.case_version.trim()
     let run_rec_ver = r.recording_version.trim()
     let run_api_ver = r.api_version.trim()
+    let run_cfg_ver = r.config_version.trim()
     let run_rec_id = r.recording_id.trim()
     let is_api = c.kind == "api"
 
@@ -140,7 +145,19 @@ priv fn verdict_classify_run(
         if run_api_ver != api_ver { return "stale" }
     }
 
-    // Passed / failed runs MUST carry a non-empty recording_id.
+    // Execution configuration version check when baseline carries config_version.
+    if cfg_ver != "" {
+        if run_cfg_ver == "" { return "unattributed" }
+        if run_cfg_ver != cfg_ver { return "stale" }
+    }
+
+    // API runs are judged by case_version, api_version, and config_version;
+    // do not require a UI recording_id or match against UI recordings.
+    if is_api {
+        return "matched"
+    }
+
+    // UI passed / failed runs MUST carry a non-empty recording_id.
     // Blocked runs are allowed to match the current version without a recording.
     if norm_status != "blocked" {
         if run_rec_id == "" { return "missing_recording" }
@@ -259,6 +276,7 @@ priv fn verdict_evaluate_case(
         case_version: c.case_version.trim().clone(),
         recording_version: c.recording_version.trim().clone(),
         api_version: c.api_version.trim().clone(),
+        config_version: c.config_version.trim().clone(),
         current_version_verdict: final_verdict,
         evidence_status: final_evidence,
         matched_run_id: final_run_id,
@@ -338,4 +356,256 @@ priv fn verdict_run_from_store(
         recording_version: recording_version.clone(),
         api_version: api_version.clone()
     }
+}
+
+priv fn verdict_case_from_store_cfg(
+    c: CaseItem,
+    case_version: str,
+    recording_version: str,
+    api_version: str,
+    config_version: str
+) -> VerdictCaseSnapshot {
+    VerdictCaseSnapshot {
+        case_id: c.id.clone(),
+        project_id: c.project_id.clone(),
+        kind: c.kind.clone(),
+        case_version: case_version.clone(),
+        recording_version: recording_version.clone(),
+        api_version: api_version.clone(),
+        config_version: config_version.clone()
+    }
+}
+
+priv fn verdict_run_from_store_cfg(
+    r: RunItem,
+    case_version: str,
+    recording_version: str,
+    api_version: str,
+    config_version: str
+) -> VerdictRunEvidence {
+    VerdictRunEvidence {
+        run_id: r.id.clone(),
+        project_id: r.project_id.clone(),
+        case_id: r.case_id.clone(),
+        status: r.status.clone(),
+        reason: r.reason.clone(),
+        kind: r.kind.clone(),
+        recording_id: r.recording_id.clone(),
+        case_version: case_version.clone(),
+        recording_version: recording_version.clone(),
+        api_version: api_version.clone(),
+        config_version: config_version.clone()
+    }
+}
+
+// ============================================================================
+// T01 canonical version digests — bijective netstring framing + SHA-256
+//
+// Never applies scrub_text; pure deterministic functions over UTF-8 bytes.
+// Frame format:
+//   AUTOSKILL_CANON_V1\n<domain>\n<n_fields>\n<byte_len_0>:<field_0>,...
+// ============================================================================
+
+priv fn canon_utf8_cmp(a: str, b: str) -> i64 {
+    let ab = std.bytes.of_str(a).view_of()
+    let bb = std.bytes.of_str(b).view_of()
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i: u64 = 0
+    while i < n {
+        let av = ab[i]
+        let bv = bb[i]
+        if av < bv { return -1 }
+        if av > bv { return 1 }
+        i += 1
+    }
+    if ab.len() < bb.len() { return -1 }
+    if ab.len() > bb.len() { return 1 }
+    0
+}
+
+priv fn canon_sort_strs_dedup(items: Vec<str>) -> Vec<str> {
+    let sorted: Vec<str> = []
+    for raw in items {
+        sorted.push(raw.clone())
+    }
+    let i: u64 = 1
+    while i < sorted.len() {
+        let key = sorted[i].clone()
+        let j = i
+        while j > 0 && canon_utf8_cmp(sorted[j - 1], key) > 0 {
+            sorted[j] = sorted[j - 1].clone()
+            j -= 1
+        }
+        sorted[j] = key
+        i += 1
+    }
+    let out: Vec<str> = []
+    for s in sorted {
+        if out.len() == 0 || out[out.len() - 1] != s {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+priv fn canon_sort_headers(headers: Vec<ApiHeader>) -> Vec<ApiHeader> {
+    let out: Vec<ApiHeader> = []
+    for h in headers {
+        out.push(ApiHeader {
+            name: std.text.ascii_lower_str(h.name.trim()),
+            value: h.value.trim().clone()
+        })
+    }
+    let i: u64 = 1
+    while i < out.len() {
+        let key = out[i].clone()
+        let j = i
+        while j > 0 {
+            let nc = canon_utf8_cmp(out[j - 1].name, key.name)
+            let swap = nc > 0 || (nc == 0 && canon_utf8_cmp(out[j - 1].value, key.value) > 0)
+            if !swap { break }
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = key
+        i += 1
+    }
+    out
+}
+
+priv fn canon_push_netstring(mut out: str, field: str) {
+    let blen = std.bytes.of_str(field).len()
+    out.push("$blen:$field,")
+}
+
+priv fn canon_frame(domain: str, fields: Vec<str>) -> str {
+    let out = "AUTOSKILL_CANON_V1\n$domain\n${fields.len()}\n"
+    for f in fields {
+        canon_push_netstring(mut out, f)
+    }
+    out
+}
+
+priv fn canon_digest(prefix: str, domain: str, fields: Vec<str>) -> str {
+    "$prefix:${sha256_hex_str(canon_frame(domain, fields))}"
+}
+
+priv fn canon_encode_headers(headers: Vec<ApiHeader>) -> str {
+    let sorted = canon_sort_headers(headers)
+    let out = "${sorted.len()}\n"
+    for h in sorted {
+        canon_push_netstring(mut out, h.name)
+        canon_push_netstring(mut out, h.value)
+    }
+    out
+}
+
+priv fn canon_encode_strs(items: Vec<str>) -> str {
+    let sorted = canon_sort_strs_dedup(items)
+    let out = "${sorted.len()}\n"
+    for s in sorted {
+        canon_push_netstring(mut out, s)
+    }
+    out
+}
+
+priv fn canon_api_version(spec: Option<ApiSpec>) -> str {
+    let .Some(s) = spec else { return "" }
+    let fields: Vec<str> = [
+        std.text.ascii_upper_str(s.method.trim()),
+        s.url.trim().clone(),
+        s.path.trim().clone(),
+        canon_encode_headers(s.headers),
+        s.body.trim().clone(),
+        "${s.expect_status}",
+        canon_encode_strs(s.expect_contains),
+        s.expect_json_key.trim().clone(),
+        s.expect_json_value.clone()
+    ]
+    canon_digest("api1", "api:v1", fields)
+}
+
+priv fn canon_case_version(c: CaseItem) -> str {
+    let fields: Vec<str> = [
+        c.project_id.clone(),
+        c.id.clone(),
+        std.text.ascii_lower_str(c.kind.trim()),
+        "${c.oracle_status}",
+        "${c.json_checks}",
+        "${c.side_effects}",
+        canon_api_version(c.api)
+    ]
+    canon_digest("cs1", "case:v1", fields)
+}
+
+priv fn canon_case_edit_revision(c: CaseItem) -> str {
+    let fields: Vec<str> = [
+        c.project_id.clone(),
+        c.id.clone(),
+        std.text.ascii_lower_str(c.kind.trim()),
+        c.title.clone(),
+        "${c.oracle_status}",
+        "${c.json_checks}",
+        "${c.side_effects}",
+        c.folder_id.clone(),
+        canon_api_version(c.api)
+    ]
+    canon_digest("cr1", "case_rev:v1", fields)
+}
+
+priv fn canon_recording_version(rec: RecordingSession) -> str {
+    let fields: Vec<str> = [
+        rec.project_id.clone(),
+        rec.case_id.clone(),
+        "${rec.steps.len()}"
+    ]
+    for st in rec.steps {
+        fields.push(std.text.ascii_lower_str(st.action.trim()))
+        fields.push(std.text.ascii_lower_str(st.by.trim()))
+        fields.push(st.target.trim().clone())
+        fields.push(st.value.clone())
+    }
+    canon_digest("rc1", "recording:v1", fields)
+}
+
+priv fn canon_effective_base_url(proj: ProjectItem) -> str {
+    if proj.active_environment_id != "" {
+        for env in proj.environments {
+            if env.id == proj.active_environment_id {
+                if env.base_url.trim() != "" { return env.base_url.clone() }
+                break
+            }
+        }
+    }
+    proj.base_url.clone()
+}
+
+priv fn canon_config_version(settings: SettingsItem, proj: ProjectItem) -> str {
+    let fields: Vec<str> = [
+        if settings.loopback_only { "true" } else { "false" },
+        "${settings.default_timeout_ms}",
+        std.text.ascii_lower_str(settings.runner.trim()),
+        if settings.headed { "true" } else { "false" },
+        settings.browser.trim().clone(),
+        proj.active_environment_id.clone(),
+        canon_effective_base_url(proj),
+        proj.active_account_id.clone()
+    ]
+    canon_digest("cfg1", "config:v1", fields)
+}
+
+priv fn canon_latest_finalized_recording(
+    recordings: Vec<RecordingSession>,
+    project_id: str,
+    case_id: str
+) -> Option<u64> {
+    let i = recordings.len()
+    while i > 0 {
+        i -= 1
+        let rec = recordings[i]
+        if rec.project_id == project_id && rec.case_id == case_id && rec.status == "finalized" {
+            return .Some(i)
+        }
+    }
+    .None
 }

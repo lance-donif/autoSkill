@@ -346,3 +346,291 @@ test "verdict: summarize_cases counts blocked independently and never folds into
     assert s.historical_blocked_runs == 1
     assert s.results.len() == 6
 }
+
+// ============================================================================
+// T01 canonical version digests, API exemption, config axis, and PBT suite
+// ============================================================================
+
+test "verdict: canonical digests separate domains, resist delimiter collisions, and ignore cosmetic fields" {
+    let f_a: Vec<str> = ["ab", "c"]
+    let f_b: Vec<str> = ["a", "bc"]
+    assert canon_frame("case:v1", f_a) != canon_frame("case:v1", f_b)
+    assert canon_digest("cs1", "case:v1", f_a) != canon_digest("cr1", "case_rev:v1", f_a)
+    let f_colon1: Vec<str> = ["a:b,1", "c"]
+    let f_colon2: Vec<str> = ["a", "b,1:c"]
+    assert canon_frame("api:v1", f_colon1) != canon_frame("api:v1", f_colon2)
+
+    let spec1 = ApiSpec {
+        method: "get",
+        url: "http://127.0.0.1:8080/items",
+        path: "/items",
+        headers: [
+            ApiHeader { name: "X-B", value: "2" },
+            ApiHeader { name: "x-a", value: "1" },
+            ApiHeader { name: "X-A", value: "3" }
+        ],
+        body: "{}",
+        expect_status: 200,
+        expect_contains: ["beta", "alpha", "beta"],
+        expect_json_key: "ok",
+        expect_json_value: "true"
+    }
+    let spec2 = ApiSpec {
+        method: "GET",
+        url: "http://127.0.0.1:8080/items",
+        path: "/items",
+        headers: [
+            ApiHeader { name: "X-A", value: "3" },
+            ApiHeader { name: "x-b", value: "2" },
+            ApiHeader { name: "X-A", value: "1" }
+        ],
+        body: "{}",
+        expect_status: 200,
+        expect_contains: ["alpha", "beta"],
+        expect_json_key: "ok",
+        expect_json_value: "true"
+    }
+    let a1 = canon_api_version(.Some(spec1.clone()))
+    let a2 = canon_api_version(.Some(spec2.clone()))
+    assert a1.starts_with("api1:")
+    assert a1 == a2
+    assert canon_api_version(.None) == ""
+
+    // Distinct duplicate header values must remain distinct from deduplicated headers.
+    let spec_dropped_dup = ApiSpec {
+        method: "GET",
+        url: "http://127.0.0.1:8080/items",
+        path: "/items",
+        headers: [
+            ApiHeader { name: "x-a", value: "1" },
+            ApiHeader { name: "x-b", value: "2" }
+        ],
+        body: "{}",
+        expect_status: 200,
+        expect_contains: ["alpha", "beta"],
+        expect_json_key: "ok",
+        expect_json_value: "true"
+    }
+    assert canon_api_version(.Some(spec_dropped_dup)) != a1
+
+    // Title & folder_id change case edit revision, NOT semantic case_version.
+    let c1 = CaseItem { id: "c1", project_id: "p1", title: "Old Title", kind: "api", oracle_status: 200, json_checks: 1, side_effects: 0, folder_id: "f1", api: .Some(spec1.clone()) }
+    let c2 = CaseItem { id: "c1", project_id: "p1", title: "New Title", kind: "api", oracle_status: 200, json_checks: 1, side_effects: 0, folder_id: "f2", api: .Some(spec2) }
+    assert canon_case_version(c1) == canon_case_version(c2)
+    assert canon_case_version(c1).starts_with("cs1:")
+    assert canon_case_edit_revision(c1) != canon_case_edit_revision(c2)
+    assert canon_case_edit_revision(c1).starts_with("cr1:")
+
+    // Semantic change mutates both case_version and edit revision.
+    let c3 = CaseItem { id: "c1", project_id: "p1", title: "Old Title", kind: "api", oracle_status: 201, json_checks: 1, side_effects: 0, folder_id: "f1", api: .Some(spec1) }
+    assert canon_case_version(c1) != canon_case_version(c3)
+
+    // Recording version is step-order sensitive and ignores volatile metadata.
+    let r1 = RecordingSession {
+        id: "rec_1", project_id: "p1", case_id: "c_ui", title: "T1", status: "finalized",
+        steps: [
+            RecordedStep { label: "L1", action: "goto", by: "url", target: "", value: "http://127.0.0.1/" },
+            RecordedStep { label: "L2", action: "assert_text", by: "text", target: "body", value: "ok" }
+        ],
+        generated_script: "s1", browser_session: "b1", activity_revision: 1
+    }
+    let r2 = RecordingSession {
+        id: "rec_999", project_id: "p1", case_id: "c_ui", title: "T2", status: "finalized",
+        steps: [
+            RecordedStep { label: "Different Label", action: "GOTO", by: "URL", target: "", value: "http://127.0.0.1/" },
+            RecordedStep { label: "Another Label", action: "ASSERT_TEXT", by: "TEXT", target: " body ", value: "ok" }
+        ],
+        generated_script: "different_script", browser_session: "b2", activity_revision: 99
+    }
+    let r_reordered = RecordingSession {
+        id: "rec_1", project_id: "p1", case_id: "c_ui", title: "T1", status: "finalized",
+        steps: [
+            RecordedStep { label: "L2", action: "assert_text", by: "text", target: "body", value: "ok" },
+            RecordedStep { label: "L1", action: "goto", by: "url", target: "", value: "http://127.0.0.1/" }
+        ],
+        generated_script: "s1", browser_session: "b1", activity_revision: 1
+    }
+    assert canon_recording_version(r1) == canon_recording_version(r2)
+    assert canon_recording_version(r1).starts_with("rc1:")
+    assert canon_recording_version(r1) != canon_recording_version(r_reordered)
+
+    // Config version ignores theme/sync_dir/error_dir/dsh_compaction/jev, tracks runtime config + active env URL.
+    let proj = ProjectItem {
+        id: "p1", name: "P", base_url: "http://127.0.0.1:1000",
+        environments: [EnvItem { id: "env_stg", name: "Stg", base_url: "http://127.0.0.1:2000" }],
+        active_environment_id: "env_stg", active_account_id: "acc1"
+    }
+    let s_light = SettingsItem { theme: "light", sync_dir: "/a", error_dir: "/e1", default_timeout_ms: 5000, headed: false, runner: "agent-browser", browser: "chrome", loopback_only: true }
+    let s_dark = SettingsItem { theme: "dark", sync_dir: "/b", error_dir: "/e2", default_timeout_ms: 5000, headed: false, runner: "AGENT-BROWSER", browser: "chrome", loopback_only: true, dsh_compaction: DshCompactionSetting { enabled: true, tier: "256k" }, jev: JevSetting { enabled: true, url: "http://local", model: "m", auto: false, configured: true } }
+    let s_timeout = SettingsItem { theme: "light", default_timeout_ms: 9000, headed: false, runner: "agent-browser", browser: "chrome", loopback_only: true }
+    assert canon_config_version(s_light, proj) == canon_config_version(s_dark, proj)
+    assert canon_config_version(s_light, proj).starts_with("cfg1:")
+    assert canon_config_version(s_light, proj) != canon_config_version(s_timeout, proj)
+    let proj_no_env = ProjectItem { id: "p1", name: "P", base_url: "http://127.0.0.1:1000", active_environment_id: "", active_account_id: "acc1" }
+    assert canon_config_version(s_light, proj) != canon_config_version(s_light, proj_no_env)
+}
+
+test "verdict: API runs ignore UI recordings and empty recording_id, while enforcing api_version and config_version" {
+    let api_case = VerdictCaseSnapshot {
+        case_id: "c_api",
+        project_id: "p_mix",
+        kind: "api",
+        case_version: "cs1:aaa",
+        recording_version: "",
+        api_version: "api1:bbb",
+        config_version: "cfg1:ccc"
+    }
+    // Coexisting UI recording in the same project must NOT break API matching.
+    let recs: Vec<VerdictRecordingMeta> = [
+        VerdictRecordingMeta { recording_id: "rec_ui_other", project_id: "p_mix", case_id: "c_ui", recording_version: "rc1:u1", status: "finalized" }
+    ]
+    let matched_runs: Vec<VerdictRunEvidence> = [
+        VerdictRunEvidence {
+            run_id: "run_api_ok", project_id: "p_mix", case_id: "c_api", status: "passed",
+            kind: "api", recording_id: "", case_version: "cs1:aaa", api_version: "api1:bbb", config_version: "cfg1:ccc"
+        }
+    ]
+    let res_ok = verdict_evaluate_case(api_case, matched_runs, recs)
+    assert res_ok.current_version_verdict == "passed"
+    assert res_ok.evidence_status == "verified"
+    assert res_ok.matched_run_id == "run_api_ok"
+    assert res_ok.matched_recording_id == ""
+
+    // Config drift invalidates prior API passed run.
+    let cfg_changed_runs: Vec<VerdictRunEvidence> = [
+        VerdictRunEvidence {
+            run_id: "run_api_old_cfg", project_id: "p_mix", case_id: "c_api", status: "passed",
+            kind: "api", recording_id: "", case_version: "cs1:aaa", api_version: "api1:bbb", config_version: "cfg1:old"
+        }
+    ]
+    let res_stale = verdict_evaluate_case(api_case, cfg_changed_runs, recs)
+    assert res_stale.current_version_verdict == "unrun"
+    assert res_stale.evidence_status == "stale_evidence"
+    assert res_stale.stale_run_count == 1
+    assert res_stale.historical_passed_count == 1
+
+    // Missing config_version on legacy run -> unattributed.
+    let missing_cfg_runs: Vec<VerdictRunEvidence> = [
+        VerdictRunEvidence {
+            run_id: "run_api_no_cfg", project_id: "p_mix", case_id: "c_api", status: "passed",
+            kind: "api", recording_id: "", case_version: "cs1:aaa", api_version: "api1:bbb", config_version: ""
+        }
+    ]
+    let res_unattr = verdict_evaluate_case(api_case, missing_cfg_runs, recs)
+    assert res_unattr.current_version_verdict == "unverified"
+    assert res_unattr.evidence_status == "unattributed"
+}
+
+test "verdict: rec_finish preserves existing CaseItem fields and PUT case handles int/str optimistic lock" {
+    let st = empty_state()
+    st.projects.push(ProjectItem { id: "p1", name: "P1", base_url: "http://127.0.0.1:9000" })
+    let api_spec = ApiSpec { method: "GET", url: "http://127.0.0.1:9000/ok", expect_status: 200, expect_contains: ["ok"] }
+    st.cases.push(CaseItem {
+        id: "c1", project_id: "p1", title: "Orig", kind: "ui",
+        oracle_status: 201, json_checks: 2, side_effects: 1, folder_id: "fld_keep", api: .Some(api_spec)
+    })
+    let (s_code, _, _) = rec_start(mut st, StartRecBody { id: "rec_keep", project_id: "p1", case_id: "c1", title: "Renamed" })
+    assert s_code == 200
+    let (f_code, _, f_dirty) = rec_finish(mut st, "rec_keep")
+    assert f_code == 200 && f_dirty
+    assert st.cases[0].oracle_status == 201
+    assert st.cases[0].json_checks == 2
+    assert st.cases[0].side_effects == 1
+    assert st.cases[0].folder_id == "fld_keep"
+    assert st.cases[0].api is .Some(_)
+
+    provide { std.sys.Host } {
+        // GET case-definitions returns string cr1: content_revision and cs1: case_version.
+        let r_def = route_request(parse_http_request("GET /api/case-definitions/p1/c1 HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), st, "", "/tmp/as-t01")
+        assert r_def.response.starts_with("HTTP/1.1 200")
+        assert r_def.response.contains("\"content_revision\":\"cr1:")
+        assert r_def.response.contains("\"case_version\":\"cs1:")
+        assert r_def.response.contains("\"store_revision\":")
+
+        // PUT with stale integer expected_content_revision -> 409 (NOT 400).
+        let r_int_409 = route_request(parse_http_request("PUT /api/projects/p1/cases/c1 HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"expected_content_revision\":999999,\"case\":{\"id\":\"c1\",\"project_id\":\"p1\",\"title\":\"Bad\",\"kind\":\"ui\"}}"), st, "", "/tmp/as-t01")
+        assert r_int_409.response.starts_with("HTTP/1.1 409") && !r_int_409.dirty
+        assert r_int_409.response.contains("\"error_code\":\"revision_conflict\"")
+
+        // PUT with stale string expected_content_revision -> 409.
+        let r_str_409 = route_request(parse_http_request("PUT /api/projects/p1/cases/c1 HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"expected_content_revision\":\"cr1:0000\",\"case\":{\"id\":\"c1\",\"project_id\":\"p1\",\"title\":\"Bad\",\"kind\":\"ui\"}}"), st, "", "/tmp/as-t01")
+        assert r_str_409.response.starts_with("HTTP/1.1 409") && !r_str_409.dirty
+
+        // PUT with identical content and matching string rev -> 200 changed:false, dirty:false.
+        let cur_rev = canon_case_edit_revision(st.cases[0])
+        let same_body = "{\"expected_content_revision\":${std.json.encode(cur_rev)},\"case\":${std.json.encode(st.cases[0])}}"
+        let r_same = route_request(parse_http_request("PUT /api/projects/p1/cases/c1 HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n$same_body"), st, "", "/tmp/as-t01")
+        assert r_same.response.starts_with("HTTP/1.1 200") && !r_same.dirty
+        assert r_same.response.contains("\"changed\":false")
+    }
+}
+
+test "pbt: canonical digests are deterministic, order-invariant for headers/contains, and sensitive to 4 axes" (seed: u64, mut t: std.Tape) {
+    let h1 = ApiHeader { name: ["X-Alpha", "x-alpha", "Accept"][t.pick(3)].clone(), value: ["v1", "v2", "a:b,c"][t.pick(3)].clone() }
+    let h2 = ApiHeader { name: ["X-Beta", "Content-Type", "X-Z"][t.pick(3)].clone(), value: ["w1", "application/json", "x\ny"][t.pick(3)].clone() }
+    let m1 = ["ok", "err", "id:1,2"][t.pick(3)].clone()
+    let m2 = ["done", "ok", "status"][t.pick(3)].clone()
+    let method = ["get", "GET", "post"][t.pick(3)].clone()
+    let status_code = [200u64, 201u64, 404u64][t.pick(3)]
+    let s1 = ApiSpec { method: method.clone(), url: "http://127.0.0.1/api", path: "/api", headers: [h1.clone(), h2.clone()], body: "", expect_status: status_code, expect_contains: [m1.clone(), m2.clone()], expect_json_key: "k", expect_json_value: "v" }
+    let s2 = ApiSpec { method: std.text.ascii_upper_str(method), url: "http://127.0.0.1/api", path: "/api", headers: [h2, h1], body: "", expect_status: status_code, expect_contains: [m2, m1], expect_json_key: "k", expect_json_value: "v" }
+    let d1 = canon_api_version(.Some(s1.clone()))
+    let d2 = canon_api_version(.Some(s2.clone()))
+    assert d1 == d2
+    assert d1.starts_with("api1:")
+
+    let c_title_a = ["T1", "标题A", "a:b"][t.pick(3)].clone()
+    let c_title_b = ["T2", "标题B", "c,d"][t.pick(3)].clone()
+    let c1 = CaseItem { id: "c", project_id: "p", title: c_title_a, kind: "api", oracle_status: status_code, json_checks: 1, folder_id: "f1", api: .Some(s1) }
+    let c2 = CaseItem { id: "c", project_id: "p", title: c_title_b, kind: "api", oracle_status: status_code, json_checks: 1, folder_id: "f2", api: .Some(s2) }
+    assert canon_case_version(c1) == canon_case_version(c2)
+
+    let theme_a = ["light", "dark", "system"][t.pick(3)].clone()
+    let theme_b = ["dark", "system", "light"][t.pick(3)].clone()
+    let timeout = [1000u64, 5000u64, 30000u64][t.pick(3)]
+    let proj = ProjectItem { id: "p", name: "P", base_url: "http://127.0.0.1:8000" }
+    let cfg_a = canon_config_version(SettingsItem { theme: theme_a.clone(), default_timeout_ms: timeout }, proj)
+    let cfg_b = canon_config_version(SettingsItem { theme: theme_b, default_timeout_ms: timeout }, proj)
+    let cfg_c = canon_config_version(SettingsItem { theme: theme_a, default_timeout_ms: timeout + 1 }, proj)
+    assert cfg_a == cfg_b
+    assert cfg_a != cfg_c
+}
+
+test "pbt: verdict_summarize_cases conserves counts across mixed UI/API/legacy runs" (seed: u64, mut t: std.Tape) {
+    let n_cases = t.pick(5) + 1
+    let cases: Vec<VerdictCaseSnapshot> = []
+    let runs: Vec<VerdictRunEvidence> = []
+    let recs: Vec<VerdictRecordingMeta> = []
+    let i: u64 = 0
+    while i < n_cases {
+        let is_api = t.pick(2) == 1
+        let cid = "c_$i"
+        let kind = if is_api { "api" } else { "ui" }
+        let rec_ver = if is_api { "" } else { "rc1:cur_$i" }
+        let api_ver = if is_api { "api1:cur_$i" } else { "" }
+        cases.push(VerdictCaseSnapshot {
+            case_id: cid.clone(), project_id: "p_pbt", kind: kind.clone(),
+            case_version: "cs1:cur_$i", recording_version: rec_ver.clone(),
+            api_version: api_ver.clone(), config_version: "cfg1:cur"
+        })
+        if !is_api {
+            recs.push(VerdictRecordingMeta { recording_id: "rec_$i", project_id: "p_pbt", case_id: cid.clone(), recording_version: rec_ver.clone(), status: "finalized" })
+        }
+        let scenario = t.pick(5)
+        if scenario == 0 {
+            runs.push(VerdictRunEvidence { run_id: "r_$i", project_id: "p_pbt", case_id: cid, status: "passed", kind: kind, recording_id: if is_api { "" } else { "rec_$i" }, case_version: "cs1:cur_$i", recording_version: rec_ver, api_version: api_ver, config_version: "cfg1:cur" })
+        } else if scenario == 1 {
+            runs.push(VerdictRunEvidence { run_id: "r_$i", project_id: "p_pbt", case_id: cid, status: "passed", kind: kind, recording_id: if is_api { "" } else { "rec_$i" }, case_version: "cs1:old_$i", recording_version: rec_ver, api_version: api_ver, config_version: "cfg1:cur" })
+        } else if scenario == 2 {
+            runs.push(VerdictRunEvidence { run_id: "r_$i", project_id: "p_pbt", case_id: cid, status: "blocked", kind: kind, recording_id: "", case_version: "cs1:cur_$i", config_version: "cfg1:cur" })
+        } else if scenario == 3 {
+            runs.push(VerdictRunEvidence { run_id: "r_$i", project_id: "p_pbt", case_id: cid, status: "passed", kind: kind, recording_id: "", case_version: "", config_version: "" })
+        }
+        i += 1
+    }
+    let s = verdict_summarize_cases("p_pbt", cases, runs, recs)
+    assert s.total_cases == n_cases
+    assert s.passed + s.failed + s.blocked + s.unrun + s.unverified == s.total_cases
+    assert s.verified_evidence + s.stale_evidence + s.missing_recording + s.unattributed == s.total_cases
+}
+

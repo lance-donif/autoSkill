@@ -404,19 +404,24 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
         if r.id == run_id { return (2, "{\"error\":\"duplicate_run_id\"}") }
     }
     let project_base = ""
+    let selected_proj = ProjectItem { id: project_id.clone(), name: "", base_url: "" }
     for p in state.projects {
         if p.id != project_id { continue }
+        selected_proj = p.clone()
         project_base = p.base_url.clone()
         if target.account_id != "" { return (2, "{\"error\":\"account_injection_unsupported\"}") }
         if target.environment_id != "" {
             let .Some(ei) = p.environments.find_index({ e => e.id == target.environment_id }) else { return (2, "{\"error\":\"unknown_environment\"}") }
             project_base = p.environments[ei].base_url.clone()
+            selected_proj.active_environment_id = target.environment_id.clone()
         }
         break
     }
     let api_spec: Option<ApiSpec> = .None
+    let snap_case_ver = ""
     if find_case_index(state.cases, project_id, case_id) is .Some(cidx) {
         let c = state.cases[cidx]
+        snap_case_ver = canon_case_version(c)
         if c.kind == "api" {
             if !validate_api_case_oracle(c) {
                 return (2, "{\"error\":\"api_oracle_status_only\"}")
@@ -427,9 +432,12 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
     }
     let ui_steps: Vec<RecordedStep> = []
     let recording_id = ""
+    let snap_rec_ver = ""
+    let snap_api_ver = ""
     let kind = "ui"
     if api_spec is .Some(_) {
         kind = "api"
+        snap_api_ver = canon_api_version(api_spec)
     } else {
         if target.environment_id != "" { return (2, "{\"error\":\"recorded_url_environment_override_unsupported\"}") }
         let found = false
@@ -443,6 +451,7 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
                 }
                 ui_steps = rec.steps.clone()
                 recording_id = rec.id.clone()
+                snap_rec_ver = canon_recording_version(rec)
                 state.recordings[i].activity_revision = state.revision
                 found = true
                 break
@@ -450,12 +459,18 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
         }
         if !found { return (2, "{\"error\":\"no_finalized_recording\"}") }
     }
+    let snap_cfg_ver = canon_config_version(state.settings, selected_proj)
     let (ok_start, start_err) = start_run_record(mut state, RunItem {
         id: run_id.clone(), project_id: project_id.clone(), case_id: case_id.clone(),
-        status: "running", reason: "", kind: kind.clone()
+        status: "running", reason: "", kind: kind.clone(),
+        recording_id: recording_id.clone(),
+        case_version: snap_case_ver,
+        recording_version: snap_rec_ver,
+        api_version: snap_api_ver,
+        config_version: snap_cfg_ver,
+        version_scheme: "AUTOSKILL_CANON_V1"
     })
     if !ok_start { return (2, "{\"error\":${std.json.encode(start_err)}}") }
-    state.runs[state.runs.len() - 1].recording_id = recording_id
     if !save_state(data_dir, mut state) { return (3, "{\"error\":\"db_write_failed\"}") }
     let reason = if api_spec is .Some(spec) {
         run_api_replay(project_base, spec)

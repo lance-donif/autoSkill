@@ -205,6 +205,36 @@ priv struct CasePutBody {
     case: Option<CaseItem> = .None
 }
 
+priv enum ExpectedCaseRev {
+    Omitted
+    StrVal(str)
+    IntVal(i64)
+    Invalid
+}
+
+priv fn parse_expected_case_rev(raw: str) -> ExpectedCaseRev {
+    let parsed = try {
+        let doc = std.json.Cursor.new(raw)
+        let opt = doc.opt_field("expected_content_revision")?
+        match opt {
+            .None => .Omitted
+            .Some(fc) => match fc.kind()? {
+                .Null => .Omitted
+                .Str => .StrVal(fc.as_str()?)
+                .Number => .IntVal(fc.as_i64()?)
+                _ => .Invalid
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => .Invalid
+    }
+    parsed
+}
+
+priv fn normalize_version_mode(raw: str) -> str {
+    if raw.trim() == "legacy_v1" { "legacy_v1" } else { "canonical" }
+}
+
 @derive(std.Json)
 priv struct FolderCreateBody {
     id: str = ""
@@ -474,35 +504,78 @@ priv fn read_http_request_strict(client: std.os.Fd) -> ReadOutcome needs { std.s
     }
 }
 
-priv fn compute_project_verdict_summary(state: PersistedState, pid: str) -> CoverageVerdictSummary {
+priv fn compute_project_verdict_summary_mode(state: PersistedState, pid: str, version_mode: str) -> CoverageVerdictSummary {
     let vcases: Vec<VerdictCaseSnapshot> = []
     let vruns: Vec<VerdictRunEvidence> = []
     let vrecs: Vec<VerdictRecordingMeta> = []
+    if version_mode == "legacy_v1" {
+        for rec in state.recordings {
+            if rec.project_id != pid { continue }
+            vrecs.push(VerdictRecordingMeta {
+                recording_id: rec.id.clone(),
+                project_id: rec.project_id.clone(),
+                case_id: rec.case_id.clone(),
+                recording_version: "v1",
+                status: rec.status.clone()
+            })
+        }
+        for c in state.cases {
+            if c.project_id != pid { continue }
+            let api_ver = if c.kind == "api" { "v1" } else { "" }
+            vcases.push(verdict_case_from_store(c, "v1", "", api_ver))
+        }
+        for r in state.runs {
+            if r.project_id != pid { continue }
+            let api_ver = if r.kind == "api" { "v1" } else { "" }
+            vruns.push(verdict_run_from_store(r, "v1", "", api_ver))
+        }
+        return verdict_summarize_cases(pid, vcases, vruns, vrecs)
+    }
+    let proj = ProjectItem { id: pid.clone(), name: "", base_url: "" }
+    if find_project_index(state.projects, pid) is .Some(pidx) {
+        proj = state.projects[pidx].clone()
+    }
+    let cfg_ver = canon_config_version(state.settings, proj)
     for rec in state.recordings {
         if rec.project_id != pid { continue }
         vrecs.push(VerdictRecordingMeta {
             recording_id: rec.id.clone(),
             project_id: rec.project_id.clone(),
             case_id: rec.case_id.clone(),
-            recording_version: "v1",
+            recording_version: canon_recording_version(rec),
             status: rec.status.clone()
         })
     }
     for c in state.cases {
         if c.project_id != pid { continue }
-        let api_ver = if c.kind == "api" { "v1" } else { "" }
-        vcases.push(verdict_case_from_store(c, "v1", "", api_ver))
+        let case_ver = canon_case_version(c)
+        let rec_ver = if canon_latest_finalized_recording(state.recordings, pid, c.id) is .Some(ri) {
+            canon_recording_version(state.recordings[ri])
+        } else {
+            ""
+        }
+        let api_ver = if c.kind == "api" { canon_api_version(c.api) } else { "" }
+        vcases.push(verdict_case_from_store_cfg(c, case_ver, rec_ver, api_ver, cfg_ver))
     }
     for r in state.runs {
         if r.project_id != pid { continue }
-        let api_ver = if r.kind == "api" { "v1" } else { "" }
-        vruns.push(verdict_run_from_store(r, "v1", "", api_ver))
+        vruns.push(verdict_run_from_store_cfg(
+            r,
+            r.case_version.clone(),
+            r.recording_version.clone(),
+            r.api_version.clone(),
+            r.config_version.clone()
+        ))
     }
     verdict_summarize_cases(pid, vcases, vruns, vrecs)
 }
 
-priv fn build_coverage_matrix_json(state: PersistedState, pid: str) -> str {
-    let summary = compute_project_verdict_summary(state, pid)
+priv fn compute_project_verdict_summary(state: PersistedState, pid: str) -> CoverageVerdictSummary {
+    compute_project_verdict_summary_mode(state, pid, "canonical")
+}
+
+priv fn build_coverage_matrix_json_mode(state: PersistedState, pid: str, version_mode: str) -> str {
+    let summary = compute_project_verdict_summary_mode(state, pid, version_mode)
     let rows = ""
     let count: u64 = 0
     for c in state.cases {
@@ -521,6 +594,10 @@ priv fn build_coverage_matrix_json(state: PersistedState, pid: str) -> str {
         let v_run_id = ""
         let v_rec_id = ""
         let v_reason = ""
+        let v_case_ver = ""
+        let v_rec_ver = ""
+        let v_api_ver = ""
+        let v_cfg_ver = ""
         let v_hp: u64 = 0
         let v_hf: u64 = 0
         let v_hb: u64 = 0
@@ -531,6 +608,10 @@ priv fn build_coverage_matrix_json(state: PersistedState, pid: str) -> str {
                 v_run_id = vr.matched_run_id.clone()
                 v_rec_id = vr.matched_recording_id.clone()
                 v_reason = vr.reason.clone()
+                v_case_ver = vr.case_version.clone()
+                v_rec_ver = vr.recording_version.clone()
+                v_api_ver = vr.api_version.clone()
+                v_cfg_ver = vr.config_version.clone()
                 v_hp = vr.historical_passed_count
                 v_hf = vr.historical_failed_count
                 v_hb = vr.historical_blocked_count
@@ -538,15 +619,19 @@ priv fn build_coverage_matrix_json(state: PersistedState, pid: str) -> str {
             }
         }
         if count > 0 { rows.push(",") }
-        rows.push("{\"case_id\":${std.json.encode(c.id)},\"title\":${std.json.encode(c.title)},\"kind\":${std.json.encode(c.kind)},\"status\":\"$st\",\"verdict\":${std.json.encode(v_verdict)},\"evidence_status\":${std.json.encode(v_evidence)},\"matched_run_id\":${std.json.encode(v_run_id)},\"matched_recording_id\":${std.json.encode(v_rec_id)},\"reason\":${std.json.encode(v_reason)},\"historical_passed_count\":$v_hp,\"historical_failed_count\":$v_hf,\"historical_blocked_count\":$v_hb}")
+        rows.push("{\"case_id\":${std.json.encode(c.id)},\"title\":${std.json.encode(c.title)},\"kind\":${std.json.encode(c.kind)},\"status\":\"$st\",\"verdict\":${std.json.encode(v_verdict)},\"evidence_status\":${std.json.encode(v_evidence)},\"case_version\":${std.json.encode(v_case_ver)},\"recording_version\":${std.json.encode(v_rec_ver)},\"api_version\":${std.json.encode(v_api_ver)},\"config_version\":${std.json.encode(v_cfg_ver)},\"matched_run_id\":${std.json.encode(v_run_id)},\"matched_recording_id\":${std.json.encode(v_rec_id)},\"reason\":${std.json.encode(v_reason)},\"historical_passed_count\":$v_hp,\"historical_failed_count\":$v_hf,\"historical_blocked_count\":$v_hb}")
         count += 1
     }
     let summary_obj = "{\"cases_total\":$count,\"passed_count\":${summary.passed},\"failed_count\":${summary.failed},\"blocked_count\":${summary.blocked},\"unrun_count\":${summary.unrun},\"unverified_count\":${summary.unverified},\"evidence_complete_count\":${summary.verified_evidence},\"stale_evidence_count\":${summary.stale_evidence},\"missing_recording_count\":${summary.missing_recording},\"unattributed_count\":${summary.unattributed}}"
-    "{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"verdict\":${std.json.encode(if summary.failed > 0 { "failed" } else if summary.blocked > 0 { "blocked" } else if summary.unverified > 0 { "unverified" } else if summary.passed > 0 && summary.unrun == 0 { "passed" } else { "unrun" })},\"evidence_status\":${std.json.encode(if summary.stale_evidence > 0 { "stale_evidence" } else if summary.unattributed > 0 { "unattributed" } else if summary.missing_recording > 0 { "missing_recording" } else { "verified" })},\"blocked_count\":${summary.blocked},\"unverified_count\":${summary.unverified},\"passed_count\":${summary.passed},\"failed_count\":${summary.failed},\"unrun_count\":${summary.unrun},\"summary\":$summary_obj,\"blocked\":{\"count\":${summary.blocked}},\"unverified\":{\"count\":${summary.unverified}},\"items\":[$rows],\"total\":$count}"
+    "{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"version_mode\":${std.json.encode(version_mode)},\"verdict\":${std.json.encode(if summary.failed > 0 { "failed" } else if summary.blocked > 0 { "blocked" } else if summary.unverified > 0 { "unverified" } else if summary.passed > 0 && summary.unrun == 0 { "passed" } else { "unrun" })},\"evidence_status\":${std.json.encode(if summary.stale_evidence > 0 { "stale_evidence" } else if summary.unattributed > 0 { "unattributed" } else if summary.missing_recording > 0 { "missing_recording" } else { "verified" })},\"blocked_count\":${summary.blocked},\"unverified_count\":${summary.unverified},\"passed_count\":${summary.passed},\"failed_count\":${summary.failed},\"unrun_count\":${summary.unrun},\"summary\":$summary_obj,\"blocked\":{\"count\":${summary.blocked}},\"unverified\":{\"count\":${summary.unverified}},\"items\":[$rows],\"total\":$count}"
 }
 
-priv fn build_report_view_json(state: PersistedState, pid: str, proj: ProjectItem) -> str {
-    let summary = compute_project_verdict_summary(state, pid)
+priv fn build_coverage_matrix_json(state: PersistedState, pid: str) -> str {
+    build_coverage_matrix_json_mode(state, pid, "canonical")
+}
+
+priv fn build_report_view_json_mode(state: PersistedState, pid: str, proj: ProjectItem, version_mode: str) -> str {
+    let summary = compute_project_verdict_summary_mode(state, pid, version_mode)
     let p_cases: Vec<CaseItem> = []
     let p_recs: Vec<RecordingSession> = []
     let p_runs: Vec<RunItem> = []
@@ -564,6 +649,10 @@ priv fn build_report_view_json(state: PersistedState, pid: str, proj: ProjectIte
         let v_run_id = ""
         let v_rec_id = ""
         let v_reason = ""
+        let v_case_ver = ""
+        let v_rec_ver = ""
+        let v_api_ver = ""
+        let v_cfg_ver = ""
         for vr in summary.results {
             if vr.case_id == c.id {
                 v_verdict = vr.current_version_verdict.clone()
@@ -571,16 +660,24 @@ priv fn build_report_view_json(state: PersistedState, pid: str, proj: ProjectIte
                 v_run_id = vr.matched_run_id.clone()
                 v_rec_id = vr.matched_recording_id.clone()
                 v_reason = vr.reason.clone()
+                v_case_ver = vr.case_version.clone()
+                v_rec_ver = vr.recording_version.clone()
+                v_api_ver = vr.api_version.clone()
+                v_cfg_ver = vr.config_version.clone()
                 break
             }
         }
         if icnt > 0 { items_json.push(",") }
-        items_json.push("{\"case_id\":${std.json.encode(c.id)},\"title\":${std.json.encode(c.title)},\"kind\":${std.json.encode(c.kind)},\"verdict\":${std.json.encode(v_verdict)},\"evidence_status\":${std.json.encode(v_evidence)},\"matched_run_id\":${std.json.encode(v_run_id)},\"matched_recording_id\":${std.json.encode(v_rec_id)},\"reason\":${std.json.encode(v_reason)}}")
+        items_json.push("{\"case_id\":${std.json.encode(c.id)},\"title\":${std.json.encode(c.title)},\"kind\":${std.json.encode(c.kind)},\"verdict\":${std.json.encode(v_verdict)},\"evidence_status\":${std.json.encode(v_evidence)},\"case_version\":${std.json.encode(v_case_ver)},\"recording_version\":${std.json.encode(v_rec_ver)},\"api_version\":${std.json.encode(v_api_ver)},\"config_version\":${std.json.encode(v_cfg_ver)},\"matched_run_id\":${std.json.encode(v_run_id)},\"matched_recording_id\":${std.json.encode(v_rec_id)},\"reason\":${std.json.encode(v_reason)}}")
         icnt += 1
     }
     let verdict_obj = "{\"passed\":${summary.passed},\"failed\":${summary.failed},\"blocked\":${summary.blocked},\"unrun\":${summary.unrun},\"unverified\":${summary.unverified},\"total_cases\":${summary.total_cases}}"
     let evidence_obj = "{\"verified\":${summary.verified_evidence},\"stale_evidence\":${summary.stale_evidence},\"missing_recording\":${summary.missing_recording},\"unattributed\":${summary.unattributed}}"
-    "{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"project\":${std.json.encode(proj)},\"cases\":${std.json.encode(p_cases)},\"recordings\":${std.json.encode(p_recs)},\"runs\":${std.json.encode(p_runs)},\"inventory\":${std.json.encode(p_inv)},\"knowledge\":${std.json.encode(p_kb)},\"verdict\":$verdict_obj,\"evidence_status\":$evidence_obj,\"blocked\":{\"count\":${summary.blocked}},\"blocked_count\":${summary.blocked},\"unverified_count\":${summary.unverified},\"summary\":${std.json.encode(summary)},\"items\":[$items_json],\"total\":$icnt}"
+    "{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"version_mode\":${std.json.encode(version_mode)},\"project\":${std.json.encode(proj)},\"cases\":${std.json.encode(p_cases)},\"recordings\":${std.json.encode(p_recs)},\"runs\":${std.json.encode(p_runs)},\"inventory\":${std.json.encode(p_inv)},\"knowledge\":${std.json.encode(p_kb)},\"verdict\":$verdict_obj,\"evidence_status\":$evidence_obj,\"blocked\":{\"count\":${summary.blocked}},\"blocked_count\":${summary.blocked},\"unverified_count\":${summary.unverified},\"summary\":${std.json.encode(summary)},\"items\":[$items_json],\"total\":$icnt}"
+}
+
+priv fn build_report_view_json(state: PersistedState, pid: str, proj: ProjectItem) -> str {
+    build_report_view_json_mode(state, pid, proj, "canonical")
 }
 
 priv fn build_execution_tree_json(state: PersistedState, pid: str) -> str {
@@ -756,7 +853,7 @@ priv fn scope_projects(state: PersistedState, ids: str) -> PersistedState {
     out
 }
 
-priv fn route_request(req: HttpRequest, stored: PersistedState, required_token: str, data_dir: str) -> RouteResult needs { std.sys.Clock } {
+priv fn route_request_with_mode(req: HttpRequest, stored: PersistedState, required_token: str, data_dir: str, version_mode: str) -> RouteResult needs { std.sys.Clock } {
     if !validate_request_boundary(req.host, req.origin) {
         return rr_err(403, "Forbidden", "untrusted_host_or_origin", stored)
     }
@@ -768,12 +865,20 @@ priv fn route_request(req: HttpRequest, stored: PersistedState, required_token: 
     let p = req.path
     let ids = query_param(req.query, "projects")
     if m == "GET" && ids != "" && (p == "/api/dashboard" || p == "/api/cases" || p == "/api/runs" || p == "/api/tasks" || p == "/api/load-tests") {
-        return route_data(req, scope_projects(stored, ids), data_dir)
+        return route_data_with_mode(req, scope_projects(stored, ids), data_dir, version_mode)
     }
-    route_data(req, stored, data_dir)
+    route_data_with_mode(req, stored, data_dir, version_mode)
+}
+
+priv fn route_request(req: HttpRequest, stored: PersistedState, required_token: str, data_dir: str) -> RouteResult needs { std.sys.Clock } {
+    route_request_with_mode(req, stored, required_token, data_dir, "canonical")
 }
 
 priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> RouteResult needs { std.sys.Clock } {
+    route_data_with_mode(req, state, data_dir, "canonical")
+}
+
+priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: str, version_mode: str) -> RouteResult needs { std.sys.Clock } {
     let m = req.method
     let p = req.path
     let data_id = std.path.normalize(data_dir)
@@ -1345,7 +1450,7 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
         return rr(200, "OK", std.json.encode(next.projects[idx]), next, true)
     }
     let cov_pid = extract_project_subpath(p, "/coverage/matrix")
-    if m == "GET" && cov_pid != "" { return rr(200, "OK", build_coverage_matrix_json(state, cov_pid), state, false) }
+    if m == "GET" && cov_pid != "" { return rr(200, "OK", build_coverage_matrix_json_mode(state, cov_pid, version_mode), state, false) }
     let gap_pid = extract_project_subpath(p, "/coverage/gaps")
     if m == "GET" && gap_pid != "" {
         let gitems = ""
@@ -1389,7 +1494,7 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
     let rpt_view_pid = extract_project_subpath(p, "/report/view")
     if m == "GET" && rpt_view_pid != "" {
         let .Some(pidx) = find_project_index(state.projects, rpt_view_pid) else { return rr_err(404, "Not Found", "project_not_found", state) }
-        return rr(200, "OK", build_report_view_json(state, rpt_view_pid, state.projects[pidx]), state, false)
+        return rr(200, "OK", build_report_view_json_mode(state, rpt_view_pid, state.projects[pidx], version_mode), state, false)
     }
     let rpt_pid = extract_project_subpath(p, "/report")
     if m == "GET" && rpt_pid != "" {
@@ -1464,7 +1569,9 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
         if parts.len() == 2 {
             for c in state.cases {
                 if c.project_id == parts[0] && c.id == parts[1] {
-                    return rr(200, "OK", "{\"case\":${std.json.encode(c)},\"content_revision\":${state.revision},\"editing\":{}}", state, false)
+                    let content_rev = canon_case_edit_revision(c)
+                    let case_ver = canon_case_version(c)
+                    return rr(200, "OK", "{\"case\":${std.json.encode(c)},\"content_revision\":${std.json.encode(content_rev)},\"case_version\":${std.json.encode(case_ver)},\"store_revision\":${state.revision},\"editing\":{}}", state, false)
                 }
             }
             return rr_err(404, "Not Found", "case_not_found", state)
@@ -1489,7 +1596,9 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
                             }
                             .None => "{\"status\":${c.oracle_status}}"
                         }
-                        let body = "{\"id\":${std.json.encode(c.id)},\"case_id\":${std.json.encode(c.id)},\"project_id\":${std.json.encode(c.project_id)},\"title\":${std.json.encode(c.title)},\"kind\":${std.json.encode(c.kind)},\"module\":\"默认模块\",\"revision\":${state.revision},\"replayable\":$replayable,\"folder_id\":${std.json.encode(c.folder_id)},\"request\":$req_json,\"assertions\":$assert_json}"
+                        let content_rev = canon_case_edit_revision(c)
+                        let case_ver = canon_case_version(c)
+                        let body = "{\"id\":${std.json.encode(c.id)},\"case_id\":${std.json.encode(c.id)},\"project_id\":${std.json.encode(c.project_id)},\"title\":${std.json.encode(c.title)},\"kind\":${std.json.encode(c.kind)},\"module\":\"默认模块\",\"revision\":${state.revision},\"content_revision\":${std.json.encode(content_rev)},\"case_version\":${std.json.encode(case_ver)},\"store_revision\":${state.revision},\"replayable\":$replayable,\"folder_id\":${std.json.encode(c.folder_id)},\"request\":$req_json,\"assertions\":$assert_json}"
                         return rr(200, "OK", body, state, false)
                     }
                 }
@@ -1501,15 +1610,40 @@ priv fn route_data(req: HttpRequest, state: PersistedState, data_dir: str) -> Ro
                     .Some(c) => c
                     .None => std.json.decode<CaseItem>(req.body) ?? return rr_err(400, "Bad Request", "invalid_case_payload", state)
                 }
+                let exp_rev = parse_expected_case_rev(req.body)
+                let existing_idx = find_case_index(state.cases, parts[0], parts[1])
+                let actual_rev = if existing_idx is .Some(eidx) { canon_case_edit_revision(state.cases[eidx]) } else { "" }
+                match exp_rev {
+                    .Omitted => {}
+                    .Invalid => { return rr_err(400, "Bad Request", "invalid_expected_content_revision", state) }
+                    .StrVal(ev) => {
+                        if ev != "" {
+                            if existing_idx is .None || ev != actual_rev {
+                                return rr(409, "Conflict", "{\"error\":\"revision_conflict\",\"error_code\":\"revision_conflict\",\"actual_revision\":${std.json.encode(actual_rev)}}", state, false)
+                            }
+                        }
+                    }
+                    .IntVal(ei) => {
+                        if existing_idx is .None || ei < 0 || ei.to_u64() != state.revision {
+                            return rr(409, "Conflict", "{\"error\":\"revision_conflict\",\"error_code\":\"revision_conflict\",\"actual_revision\":${std.json.encode(actual_rev)}}", state, false)
+                        }
+                    }
+                }
                 let fixed = CaseItem {
                     id: parts[1].clone(), project_id: parts[0].clone(), title: incoming.title,
                     kind: incoming.kind, oracle_status: incoming.oracle_status, json_checks: incoming.json_checks,
                     side_effects: incoming.side_effects, folder_id: incoming.folder_id, api: incoming.api
                 }
+                let next_rev = canon_case_edit_revision(fixed)
+                let next_ver = canon_case_version(fixed)
+                let changed = if existing_idx is .Some(_) { actual_rev != next_rev } else { true }
+                if !changed {
+                    return rr(200, "OK", "{\"ok\":true,\"changed\":false,\"id\":${std.json.encode(parts[1])},\"content_revision\":${std.json.encode(next_rev)},\"case_version\":${std.json.encode(next_ver)}}", state, false)
+                }
                 let next = state.clone()
                 let (ok, err) = upsert_case(mut next, fixed)
                 if !ok { return rr_err(if err == "api_oracle_status_only" { 422 } else { 400 }, "Unprocessable Entity", err, state) }
-                return rr(200, "OK", "{\"ok\":true,\"changed\":true,\"id\":${std.json.encode(parts[1])}}", next, true)
+                return rr(200, "OK", "{\"ok\":true,\"changed\":true,\"id\":${std.json.encode(parts[1])},\"content_revision\":${std.json.encode(next_rev)},\"case_version\":${std.json.encode(next_ver)}}", next, true)
             }
             if m == "DELETE" {
                 let next = state.clone()
@@ -1649,8 +1783,9 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
     defer std.sys.Net.close_quiet(move listener)
     let token = std.sys.Env.var("AUTOSKILL_HOST_TOKEN") ?? ""
     let ui_dir = std.sys.Env.var("AUTOSKILL_UI_DIR") ?? "frontend"
+    let version_mode = normalize_version_mode(std.sys.Env.var("AUTOSKILL_VERSION_READ_MODE") ?? "")
     let bound_port = std.sys.Net.local_port(listener) ?? port
-    let _ = write_json_line("{\"event\":\"listening\",\"port\":$bound_port,\"store\":\"bsqlite\",\"ui_dir\":${std.json.encode(ui_dir)}}")
+    let _ = write_json_line("{\"event\":\"listening\",\"port\":$bound_port,\"store\":\"bsqlite\",\"ui_dir\":${std.json.encode(ui_dir)},\"version_mode\":${std.json.encode(version_mode)}}")
     let served: u64 = 0
     let tick: u64 = 0
     let pending = false
@@ -1839,7 +1974,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                         }
                     } else {
                         if load_state(data_dir) is .Some(fresh) {
-                            let res = route_request(req, fresh, token, data_dir)
+                            let res = route_request_with_mode(req, fresh, token, data_dir, version_mode)
                             if res.dirty {
                                 let next_st = res.state.clone()
                                 if !save_state(data_dir, mut next_st) {

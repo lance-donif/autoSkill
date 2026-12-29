@@ -72,6 +72,11 @@ priv struct RunItem {
     recording_id: str = ""
     completed_steps: u64 = 0
     report_exported: bool = false
+    case_version: str = ""
+    recording_version: str = ""
+    api_version: str = ""
+    config_version: str = ""
+    version_scheme: str = ""
 }
 
 @derive(std.Json)
@@ -258,6 +263,50 @@ priv fn store_init_normalized(mut db: bsqlite.Database) -> bool needs { std.sys.
     true
 }
 
+priv struct StoreRunCols {
+    id: str
+    case_version: str
+    recording_id: str
+    created_at: str
+}
+
+priv struct StoreTaskCols {
+    id: str
+    revision: i64
+    claim_token: str
+    lease_until: str
+}
+
+priv fn store_table_has_column(mut db: bsqlite.Database, table: str, col: str) -> bool needs { std.sys.Fs } {
+    let rs = db.query("PRAGMA table_info($table)") ?? return false
+    let i: u64 = 0
+    while i < rs.len() {
+        if rs.cell(i, 1) is .Some(c) {
+            if (c.as_str() ?? "") == col { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn store_find_run_cols(rows: Vec<StoreRunCols>, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn store_find_task_cols(rows: Vec<StoreTaskCols>, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
 priv fn store_read_rev_tx(mut db: bsqlite.Database) -> Option<u64> needs { std.sys.Fs } {
     let tbl = db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='autoskill_revisions' LIMIT 1") ?? return .None
     if tbl.len() == 0 { return .Some(0) }
@@ -317,12 +366,36 @@ priv fn load_state(data_dir: str) -> Option<PersistedState> needs { std.sys.Fs }
         ci += 1
     }
 
-    let rs_run = db.query("SELECT payload_json FROM autoskill_runs ORDER BY rowid ASC") ?? return .None
+    let run_has_cv = store_table_has_column(mut db, "autoskill_runs", "case_version")
+    let run_has_rid = store_table_has_column(mut db, "autoskill_runs", "recording_id")
+    let run_sql = "SELECT payload_json"
+    if run_has_cv { run_sql.push(", case_version") }
+    if run_has_rid { run_sql.push(", recording_id") }
+    run_sql.push(" FROM autoskill_runs ORDER BY rowid ASC")
+    let rs_run = db.query(run_sql) ?? return .None
     let ri: u64 = 0
     while ri < rs_run.len() {
         let .Some(c) = rs_run.cell(ri, 0) else { return .None }
         let raw = c.as_str() ?? return .None
         let item = std.json.decode<RunItem>(raw) ?? return .None
+        let next_col: u64 = 1
+        if run_has_cv {
+            if item.case_version == "" {
+                if rs_run.cell(ri, next_col) is .Some(cv_cell) {
+                    let col_cv = cv_cell.as_str() ?? ""
+                    if col_cv != "" { item.case_version = col_cv }
+                }
+            }
+            next_col += 1
+        }
+        if run_has_rid {
+            if item.recording_id == "" {
+                if rs_run.cell(ri, next_col) is .Some(rid_cell) {
+                    let col_rid = rid_cell.as_str() ?? ""
+                    if col_rid != "" { item.recording_id = col_rid }
+                }
+            }
+        }
         st.runs.push(item)
         ri += 1
     }
@@ -432,9 +505,9 @@ priv fn save_state(data_dir: str, mut state: PersistedState) -> bool needs { std
     let next_rev = state.revision + 1
 
     let tables: Vec<str> = [
-        "autoskill_projects", "autoskill_cases", "autoskill_runs",
+        "autoskill_projects", "autoskill_cases",
         "autoskill_knowledge", "autoskill_recordings", "autoskill_inventory",
-        "autoskill_folders", "autoskill_tasks", "autoskill_secrets", "autoskill_loads"
+        "autoskill_folders", "autoskill_secrets", "autoskill_loads"
     ]
     for tbl in tables {
         let _ = db.exec("DELETE FROM $tbl") ?? return false
@@ -451,17 +524,90 @@ priv fn save_state(data_dir: str, mut state: PersistedState) -> bool needs { std
         let params = [bsqlite.OwnedVal.text(c.id), bsqlite.OwnedVal.text(c.project_id), bsqlite.OwnedVal.text(std.json.encode(c))]
         let _ = db.exec_params("INSERT OR REPLACE INTO autoskill_cases (id, project_id, payload_json) VALUES (?, ?, ?)", params) ?? return false
     }
+
+    // Preserve extra v2 columns on autoskill_runs and diff-delete only removed IDs.
+    let run_has_cv = store_table_has_column(mut db, "autoskill_runs", "case_version")
+    let run_has_rid = store_table_has_column(mut db, "autoskill_runs", "recording_id")
+    let run_has_ca = store_table_has_column(mut db, "autoskill_runs", "created_at")
+    let existing_runs: Vec<StoreRunCols> = []
+    let ex_run_sql = "SELECT id"
+    if run_has_cv { ex_run_sql.push(", case_version") }
+    if run_has_rid { ex_run_sql.push(", recording_id") }
+    if run_has_ca { ex_run_sql.push(", created_at") }
+    ex_run_sql.push(" FROM autoskill_runs")
+    let rs_ex_runs = db.query(ex_run_sql) ?? return false
+    let eri: u64 = 0
+    while eri < rs_ex_runs.len() {
+        let ex_id = (rs_ex_runs.cell(eri, 0) ?? { return false }).as_str() ?? return false
+        let ex_cv = ""
+        let ex_rid = ""
+        let ex_ca = ""
+        let ci_col: u64 = 1
+        if run_has_cv {
+            if rs_ex_runs.cell(eri, ci_col) is .Some(cc) { ex_cv = cc.as_str() ?? "" }
+            ci_col += 1
+        }
+        if run_has_rid {
+            if rs_ex_runs.cell(eri, ci_col) is .Some(cc) { ex_rid = cc.as_str() ?? "" }
+            ci_col += 1
+        }
+        if run_has_ca {
+            if rs_ex_runs.cell(eri, ci_col) is .Some(cc) { ex_ca = cc.as_str() ?? "" }
+        }
+        existing_runs.push(StoreRunCols { id: ex_id, case_version: ex_cv, recording_id: ex_rid, created_at: ex_ca })
+        eri += 1
+    }
+    let kept_run_ids: Vec<str> = []
     for r in state.runs {
-        let params = [
+        kept_run_ids.push(r.id.clone())
+        let prev_cv = ""
+        let prev_rid = ""
+        let prev_ca = ""
+        if store_find_run_cols(existing_runs, r.id) is .Some(eidx) {
+            prev_cv = existing_runs[eidx].case_version.clone()
+            prev_rid = existing_runs[eidx].recording_id.clone()
+            prev_ca = existing_runs[eidx].created_at.clone()
+        }
+        let eff_cv = if r.case_version != "" { r.case_version.clone() } else { prev_cv }
+        let eff_rid = if r.recording_id != "" { r.recording_id.clone() } else { prev_rid }
+        let cols_sql = "id, project_id, case_id"
+        let vals_sql = "?, ?, ?"
+        let params: Vec<bsqlite.OwnedVal> = [
             bsqlite.OwnedVal.text(r.id),
             bsqlite.OwnedVal.text(r.project_id),
-            bsqlite.OwnedVal.text(r.case_id),
-            bsqlite.OwnedVal.text(r.status),
-            bsqlite.OwnedVal.Int(r.completed_steps.to_i64()),
-            bsqlite.OwnedVal.text(std.json.encode(r))
+            bsqlite.OwnedVal.text(r.case_id)
         ]
-        let _ = db.exec_params("INSERT OR REPLACE INTO autoskill_runs (id, project_id, case_id, status, completed_steps, payload_json) VALUES (?, ?, ?, ?, ?, ?)", params) ?? return false
+        if run_has_cv {
+            cols_sql.push(", case_version")
+            vals_sql.push(", ?")
+            params.push(bsqlite.OwnedVal.text(eff_cv))
+        }
+        if run_has_rid {
+            cols_sql.push(", recording_id")
+            vals_sql.push(", ?")
+            params.push(bsqlite.OwnedVal.text(eff_rid))
+        }
+        cols_sql.push(", status, completed_steps")
+        vals_sql.push(", ?, ?")
+        params.push(bsqlite.OwnedVal.text(r.status))
+        params.push(bsqlite.OwnedVal.Int(r.completed_steps.to_i64()))
+        if run_has_ca {
+            cols_sql.push(", created_at")
+            vals_sql.push(", ?")
+            params.push(bsqlite.OwnedVal.text(prev_ca))
+        }
+        cols_sql.push(", payload_json")
+        vals_sql.push(", ?")
+        params.push(bsqlite.OwnedVal.text(std.json.encode(r)))
+        let _ = db.exec_params("INSERT OR REPLACE INTO autoskill_runs ($cols_sql) VALUES ($vals_sql)", params) ?? return false
     }
+    for ex in existing_runs {
+        if !kept_run_ids.contains(ex.id) {
+            let del_params = [bsqlite.OwnedVal.text(ex.id)]
+            let _ = db.exec_params("DELETE FROM autoskill_runs WHERE id = ?", del_params) ?? return false
+        }
+    }
+
     for k in state.knowledge {
         let params = [bsqlite.OwnedVal.text(k.id), bsqlite.OwnedVal.text(k.project_id), bsqlite.OwnedVal.text(std.json.encode(k))]
         let _ = db.exec_params("INSERT OR REPLACE INTO autoskill_knowledge (id, project_id, payload_json) VALUES (?, ?, ?)", params) ?? return false
@@ -478,10 +624,84 @@ priv fn save_state(data_dir: str, mut state: PersistedState) -> bool needs { std
         let params = [bsqlite.OwnedVal.text(fld.id), bsqlite.OwnedVal.text(fld.project_id), bsqlite.OwnedVal.text(std.json.encode(fld))]
         let _ = db.exec_params("INSERT OR REPLACE INTO autoskill_folders (id, project_id, payload_json) VALUES (?, ?, ?)", params) ?? return false
     }
-    for tsk in state.tasks {
-        let params = [bsqlite.OwnedVal.text(tsk.id), bsqlite.OwnedVal.text(tsk.project_id), bsqlite.OwnedVal.text(tsk.last_status), bsqlite.OwnedVal.text(std.json.encode(tsk))]
-        let _ = db.exec_params("INSERT OR REPLACE INTO autoskill_tasks (id, project_id, status, payload_json) VALUES (?, ?, ?, ?)", params) ?? return false
+
+    // Preserve lease and revision columns on autoskill_tasks and diff-delete only removed IDs.
+    let task_has_rev = store_table_has_column(mut db, "autoskill_tasks", "revision")
+    let task_has_ct = store_table_has_column(mut db, "autoskill_tasks", "claim_token")
+    let task_has_lu = store_table_has_column(mut db, "autoskill_tasks", "lease_until")
+    let existing_tasks: Vec<StoreTaskCols> = []
+    let ex_task_sql = "SELECT id"
+    if task_has_rev { ex_task_sql.push(", revision") }
+    if task_has_ct { ex_task_sql.push(", claim_token") }
+    if task_has_lu { ex_task_sql.push(", lease_until") }
+    ex_task_sql.push(" FROM autoskill_tasks")
+    let rs_ex_tasks = db.query(ex_task_sql) ?? return false
+    let eti: u64 = 0
+    while eti < rs_ex_tasks.len() {
+        let ex_id = (rs_ex_tasks.cell(eti, 0) ?? { return false }).as_str() ?? return false
+        let ex_rev: i64 = 1
+        let ex_ct = ""
+        let ex_lu = ""
+        let tc_col: u64 = 1
+        if task_has_rev {
+            if rs_ex_tasks.cell(eti, tc_col) is .Some(cc) { ex_rev = cc.as_i64() ?? 1 }
+            tc_col += 1
+        }
+        if task_has_ct {
+            if rs_ex_tasks.cell(eti, tc_col) is .Some(cc) { ex_ct = cc.as_str() ?? "" }
+            tc_col += 1
+        }
+        if task_has_lu {
+            if rs_ex_tasks.cell(eti, tc_col) is .Some(cc) { ex_lu = cc.as_str() ?? "" }
+        }
+        existing_tasks.push(StoreTaskCols { id: ex_id, revision: ex_rev, claim_token: ex_ct, lease_until: ex_lu })
+        eti += 1
     }
+    let kept_task_ids: Vec<str> = []
+    for tsk in state.tasks {
+        kept_task_ids.push(tsk.id.clone())
+        let eff_rev: i64 = tsk.revision.to_i64()
+        let eff_ct = ""
+        let eff_lu = ""
+        if store_find_task_cols(existing_tasks, tsk.id) is .Some(tidx) {
+            eff_rev = existing_tasks[tidx].revision
+            eff_ct = existing_tasks[tidx].claim_token.clone()
+            eff_lu = existing_tasks[tidx].lease_until.clone()
+        }
+        let tcols = "id, project_id, status"
+        let tvals = "?, ?, ?"
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(tsk.id),
+            bsqlite.OwnedVal.text(tsk.project_id),
+            bsqlite.OwnedVal.text(tsk.last_status)
+        ]
+        if task_has_rev {
+            tcols.push(", revision")
+            tvals.push(", ?")
+            params.push(bsqlite.OwnedVal.Int(eff_rev))
+        }
+        if task_has_ct {
+            tcols.push(", claim_token")
+            tvals.push(", ?")
+            params.push(bsqlite.OwnedVal.text(eff_ct))
+        }
+        if task_has_lu {
+            tcols.push(", lease_until")
+            tvals.push(", ?")
+            params.push(bsqlite.OwnedVal.text(eff_lu))
+        }
+        tcols.push(", payload_json")
+        tvals.push(", ?")
+        params.push(bsqlite.OwnedVal.text(std.json.encode(tsk)))
+        let _ = db.exec_params("INSERT OR REPLACE INTO autoskill_tasks ($tcols) VALUES ($tvals)", params) ?? return false
+    }
+    for ex in existing_tasks {
+        if !kept_task_ids.contains(ex.id) {
+            let del_params = [bsqlite.OwnedVal.text(ex.id)]
+            let _ = db.exec_params("DELETE FROM autoskill_tasks WHERE id = ?", del_params) ?? return false
+        }
+    }
+
     for sec in state.secrets {
         let params = [bsqlite.OwnedVal.text(sec.name), bsqlite.OwnedVal.text(sec.project_id), bsqlite.OwnedVal.text(std.json.encode(sec))]
         let _ = db.exec_params("INSERT OR REPLACE INTO autoskill_secrets (name, project_id, payload_json) VALUES (?, ?, ?)", params) ?? return false
@@ -594,7 +814,13 @@ priv fn start_run_record(mut state: PersistedState, run: RunItem) -> (bool, str)
     }
     state.runs.push(RunItem {
         id: run.id.clone(), project_id: run.project_id.clone(), case_id: run.case_id.clone(),
-        status: "running", reason: "", kind: run.kind.clone()
+        status: "running", reason: "", kind: run.kind.clone(),
+        recording_id: run.recording_id.clone(),
+        case_version: run.case_version.clone(),
+        recording_version: run.recording_version.clone(),
+        api_version: run.api_version.clone(),
+        config_version: run.config_version.clone(),
+        version_scheme: run.version_scheme.clone()
     })
     (true, "")
 }

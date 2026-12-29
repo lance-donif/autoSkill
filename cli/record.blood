@@ -223,7 +223,18 @@ priv fn rec_finish(mut state: PersistedState, recording_id: str) -> (u64, str, b
     state.recordings[idx].status = "finalized"
     state.recordings[idx].activity_revision = state.revision
     state.recordings[idx].generated_script = script
-    let _ = upsert_case(mut state, CaseItem { id: cid, project_id: pid, title: title, kind: "ui" })
+    let updated = if find_case_index(state.cases, pid, cid) is .Some(cidx) {
+        let ex = state.cases[cidx].clone()
+        CaseItem {
+            id: cid, project_id: pid, title: title, kind: ex.kind.clone(),
+            oracle_status: ex.oracle_status, json_checks: ex.json_checks,
+            side_effects: ex.side_effects, folder_id: ex.folder_id.clone(),
+            api: ex.api.clone()
+        }
+    } else {
+        CaseItem { id: cid, project_id: pid, title: title, kind: "ui" }
+    }
+    let _ = upsert_case(mut state, updated)
     (200, std.json.encode(state.recordings[idx]), true)
 }
 

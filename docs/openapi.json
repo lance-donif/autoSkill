@@ -347,6 +347,18 @@
           "historical_blocked_count": {
             "type": "integer",
             "minimum": 0
+          },
+          "case_version": {
+            "type": "string"
+          },
+          "recording_version": {
+            "type": "string"
+          },
+          "api_version": {
+            "type": "string"
+          },
+          "config_version": {
+            "type": "string"
           }
         }
       },
@@ -368,6 +380,13 @@
           },
           "project_id": {
             "type": "string"
+          },
+          "version_mode": {
+            "type": "string",
+            "enum": [
+              "canonical",
+              "legacy_v1"
+            ]
           },
           "verdict": {
             "type": "string",
@@ -460,6 +479,13 @@
           },
           "project_id": {
             "type": "string"
+          },
+          "version_mode": {
+            "type": "string",
+            "enum": [
+              "canonical",
+              "legacy_v1"
+            ]
           },
           "project": {
             "type": "object"
@@ -2037,13 +2063,31 @@
           "projects"
         ],
         "summary": "Update case definition",
+        "description": "Accepts wrapped { case, expected_content_revision } or bare CaseItem. String expected_content_revision compares against cr1: digest; integer compares against store revision.",
         "responses": {
           "200": {
             "description": "OK",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "changed": {
+                      "type": "boolean"
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "content_revision": {
+                      "type": "string"
+                    },
+                    "case_version": {
+                      "type": "string"
+                    }
+                  }
                 }
               }
             }
@@ -2054,6 +2098,27 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Revision conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "error_code": {
+                      "type": "string"
+                    },
+                    "actual_revision": {
+                      "type": "string"
+                    }
+                  }
                 }
               }
             }
