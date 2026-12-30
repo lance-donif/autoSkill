@@ -253,7 +253,7 @@ jobs:
             }
             foreach ($v in @('project', 'db', 'task')) {
               $helpOut = & "$extracted\skills\autoskill\autoskill.ps1" $v --help
-              if ($LASTEXITCODE -ne 0) { throw "$v --help failed with $LASTEXITCODE: $helpOut" }
+              if ($LASTEXITCODE -ne 0) { throw "$v --help failed with ${LASTEXITCODE}: $helpOut" }
             }
             $pwHelp = & "$extracted\skills\autoskill\autoskill.ps1" pw --help
             if ($LASTEXITCODE -ne 126) { throw "expected pw --help exit 126 (denied_playwright_command), got $LASTEXITCODE: $pwHelp" }
@@ -280,13 +280,13 @@ jobs:
             blood_arch: linux-x86_64
             node_arch: linux-x64
             rg_target: x86_64-unknown-linux-musl
-            ab_arch: linux-x64
+            ab_arch: linux-musl-x64
             runner: ubuntu-24.04
           - arch: arm64
             blood_arch: linux-arm64
             node_arch: linux-arm64
             rg_target: aarch64-unknown-linux-gnu
-            ab_arch: linux-arm64
+            ab_arch: linux-musl-arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -385,6 +385,7 @@ jobs:
               cd /src
               blood build autoskill_bin.main --release -o /src/autoskill-blood
               cd /marrow
+              cat /src/.github/scripts/marrow-truncdfhf2-shim.c >> tools/marrow_run/stream_shim.c
               BLOOD_HOME=\"\$MARROW_BLOOD_HOME\" PATH=\"\$MARROW_BLOOD_DIR:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\" \
                 blood build marrow_run.main --frozen --release -o /src/marrow_run
               chown ${host_uid}:${host_gid} /src/autoskill-blood /src/marrow_run
