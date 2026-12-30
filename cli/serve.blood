@@ -620,65 +620,12 @@ priv fn compute_project_verdict_summary(state: PersistedState, pid: str) -> Cove
     compute_project_verdict_summary_mode(state, pid, "canonical")
 }
 
-priv fn build_coverage_matrix_json_mode(state: PersistedState, pid: str, version_mode: str) -> str {
-    let snap = build_evidence_snapshot_from_rows(state, pid, version_mode, "legacy", [], [])
-    ev_coverage_matrix_json(snap)
-}
-
-priv fn build_coverage_matrix_json(state: PersistedState, pid: str) -> str {
-    build_coverage_matrix_json_mode(state, pid, "canonical")
-}
-
-priv fn build_report_view_json_mode(state: PersistedState, pid: str, proj: ProjectItem, version_mode: str) -> str {
-    let snap = build_evidence_snapshot_from_rows(state, pid, version_mode, "legacy", [], [])
-    ev_report_view_json(state, snap, proj)
-}
-
-priv fn build_report_view_json(state: PersistedState, pid: str, proj: ProjectItem) -> str {
-    build_report_view_json_mode(state, pid, proj, "canonical")
-}
-
-priv fn build_execution_tree_json(state: PersistedState, pid: str) -> str {
-    let snap = build_evidence_snapshot_from_rows(state, pid, "canonical", "canonical", [], [])
-    ev_execution_tree_json(snap)
-}
-
 priv fn is_locator_or_timing_reason(reason: str) -> bool {
     reason.starts_with("iframe_context_timeout")
         || reason.starts_with("locator_not_found")
         || reason.starts_with("replay_timeout")
         || reason.starts_with("playwright_cli_")
         || reason.starts_with("agent_browser_")
-}
-
-priv fn build_report(state: PersistedState, pid: str, part: str) -> (str, str) {
-    let p: u64 = 0
-    let f: u64 = 0
-    let loc_f: u64 = 0
-    let bugs = ""
-    let locator_issues = ""
-    for r in state.runs {
-        if r.project_id != pid { continue }
-        if r.status == "passed" { p += 1 }
-        else if r.status == "failed" {
-            f += 1
-            let clean_r = scrub_text(r.reason, 400)
-            if is_locator_or_timing_reason(clean_r) {
-                loc_f += 1
-                locator_issues.push("- `${r.case_id}` (${r.id}): $clean_r\n")
-            } else {
-                bugs.push("- `${r.case_id}` (${r.id}): $clean_r\n")
-            }
-        }
-    }
-    let bug_f = f - loc_f
-    if part == "markdown" {
-        return ("text/markdown; charset=utf-8", "# Test Report: $pid\n\n- Passed: $p\n- Product Bug Candidates: $bug_f\n- Script / Locator Issues (Non-Product): $loc_f\n\n## Product Bug Candidates\n$bugs\n## Script / Locator Issues (Non-Product)\n$locator_issues")
-    }
-    if part == "bugs" {
-        return ("text/markdown; charset=utf-8", "# Bugs: $pid\n\n## Product Bug Candidates ($bug_f)\n$bugs\n## Script / Locator Issues — Non-Product ($loc_f)\n$locator_issues")
-    }
-    ("application/json; charset=utf-8", "{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"passed\":$p,\"failed\":$f,\"product_bugs\":$bug_f,\"locator_issues\":$loc_f}")
 }
 
 priv fn settings_response_json(s: SettingsItem, data_id: str) -> str {
@@ -883,7 +830,6 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
         let body = "{\"ok\":true,\"projects\":${state.projects.len()},\"cases\":${state.cases.len()},\"runs\":${state.runs.len()},\"recordings\":${state.recordings.len()},\"flow\":${dashboard_flow(state)},\"passed\":$pass_n,\"failed\":$fail_n,\"other\":$other_n,\"pass_rate_bps\":$rate_json,\"summary\":{\"results\":{\"executions\":$exec_n,\"passed\":$pass_n,\"failed\":$fail_n,\"blocked\":0},\"cases\":{\"total\":${state.cases.len()},\"ui\":$ui_n,\"api\":$api_n,\"added\":0},\"runs\":{\"total\":${state.runs.len()},\"latest_batch\":{\"pass_rate\":$pr_dec,\"passed\":$pass_n,\"failed\":$fail_n,\"blocked\":0,\"total\":$exec_n}},\"trend\":{\"unit\":\"day\",\"points\":[]},\"tasks\":{\"total\":${state.tasks.len()},\"enabled\":$enabled,\"paused\":${state.tasks.len() - enabled},\"tasks\":${std.json.encode(state.tasks)}}},\"failures\":{\"items\":[$fail_items],\"total\":$fail_n},\"recent\":{\"items\":[$rec_items],\"total\":${state.runs.len()}}}"
         return rr(200, "OK", body, state, false)
     }
-    if m == "GET" && p == "/api/state-revision" { return rr(200, "OK", "{\"revision\":${state.revision}}", state, false) }
     if m == "GET" && p == "/api/events" { return RouteResult { response: http_sse_snapshot(state), state: state.clone(), dirty: false } }
     if m == "GET" && p == "/api/system/patch-status" { return rr(200, "OK", "{\"ok\":true,\"current_version\":\"0.3.0\",\"update_available\":false}", state, false) }
     if m == "GET" && p == "/api/projects" {
@@ -1029,33 +975,6 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
         let _ = next.runs.remove(idx) ?? return rr_err(500, "Internal Server Error", "delete_failed", state)
         let deleted: Vec<str> = [rid]
         return rr(200, "OK", "{\"ok\":true,\"deleted\":${std.json.encode(deleted)},\"pending\":[],\"errors\":[]}", next, true)
-    }
-    if m == "GET" && p.starts_with("/api/runs/") && p.len() > 10 && !p[10..p.len()].contains("/") {
-        let rid = p[10..p.len()]
-        for r in state.runs {
-            if r.id != rid { continue }
-            let base = run_list_item(r, state.projects)
-            let norm = normalize_run_status(r.status)
-            let rp: u64 = if norm == "passed" { 1 } else { 0 }
-            let rf: u64 = if norm == "failed" { 1 } else { 0 }
-            let rb: u64 = if norm == "blocked" { 1 } else { 0 }
-            let not_run: u64 = if rp + rf + rb > 0 { 0 } else { 1 }
-            let case_title = r.case_id.clone()
-            if find_case_index(state.cases, r.project_id, r.case_id) is .Some(ci) {
-                case_title = scrub_text(state.cases[ci].title, 200)
-            }
-            let rstatus = if rp == 1 { "Pass" } else if rf == 1 { "Fail" } else if rb == 1 { "Blocked" } else if norm == "running" { "Running" }
-                else if norm == "queued" { "Queued" } else { r.status.clone() }
-            let clean_reason = scrub_text(r.reason, 400)
-            let result_item = "{\"id\":${std.json.encode(r.id)},\"case_id\":${std.json.encode(r.case_id)},\"case_title\":${std.json.encode(case_title)},\"kind\":${std.json.encode(r.kind)},\"status\":${std.json.encode(rstatus)},\"reason\":${std.json.encode(clean_reason)},\"duration_ms\":0,\"state\":${run_state_json(r.status)},\"detail\":{\"steps\":[],\"assertions\":[]}}"
-            let body = "${base[0..base.len() - 1]},\"blocked\":$rb,\"unverified\":0,\"not_run\":$not_run,\"recording_id\":${std.json.encode(r.recording_id)},\"completed_steps\":${r.completed_steps},\"report_exported\":${r.report_exported},\"steps\":[],\"verdict\":${std.json.encode(norm)},\"evidence_status\":\"missing_evidence\",\"step_evidence_status\":\"missing_evidence\",\"results\":[$result_item]}"
-            if recording_for_run(state, r) is .Some(idx) {
-                let flow = ui_flow(state, state.recordings[idx], rid)
-                return rr(200, "OK", "${body[0..body.len() - 1]},\"flow\":${std.json.encode(flow)}}", state, false)
-            }
-            return rr(200, "OK", body, state, false)
-        }
-        return rr_err(404, "Not Found", "run_not_found", state)
     }
     if m == "DELETE" && p == "/api/runs" {
         let parsed = std.json.decode<IdReq>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
@@ -1479,12 +1398,6 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
         next.projects[idx].active_environment_id = parsed.active_environment_id
         return rr(200, "OK", std.json.encode(next.projects[idx]), next, true)
     }
-    let cov_pid = extract_project_subpath(p, "/coverage/matrix")
-    if m == "GET" && cov_pid != "" {
-        if !is_valid_id(cov_pid) { return rr_err(400, "Bad Request", "invalid_project_id", state) }
-        if find_project_index(state.projects, cov_pid) is .None { return rr_err(404, "Not Found", "project_not_found", state) }
-        return rr(200, "OK", build_coverage_matrix_json_mode(state, cov_pid, version_mode), state, false)
-    }
     let gap_pid = extract_project_subpath(p, "/coverage/gaps")
     if m == "GET" && gap_pid != "" {
         let gitems = ""
@@ -1510,12 +1423,6 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
         }
         return rr(200, "OK", "{\"ok\":true,\"project_id\":${std.json.encode(gap_pid)},\"gaps\":[$gitems],\"total\":$gcnt}", state, false)
     }
-    let et_pid = extract_project_subpath(p, "/execution-tree")
-    if m == "GET" && et_pid != "" {
-        if !is_valid_id(et_pid) { return rr_err(400, "Bad Request", "invalid_project_id", state) }
-        if find_project_index(state.projects, et_pid) is .None { return rr_err(404, "Not Found", "project_not_found", state) }
-        return rr(200, "OK", build_execution_tree_json(state, et_pid), state, false)
-    }
     let dg_pid = extract_project_subpath(p, "/design/generate")
     if m == "POST" && dg_pid != "" {
         if !is_valid_id(dg_pid) { return rr_err(400, "Bad Request", "invalid_project_id", state) }
@@ -1535,19 +1442,6 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
         }
         let dresp = design_generate_core(dreq, [], proj_kb, "rules_only", "", "")
         return rr(if dresp.ok { 200 } else { 400 }, if dresp.ok { "OK" } else { "Bad Request" }, std.json.encode(dresp), state, false)
-    }
-    let rpt_view_pid = extract_project_subpath(p, "/report/view")
-    if m == "GET" && rpt_view_pid != "" {
-        if !is_valid_id(rpt_view_pid) { return rr_err(400, "Bad Request", "invalid_project_id", state) }
-        let .Some(pidx) = find_project_index(state.projects, rpt_view_pid) else { return rr_err(404, "Not Found", "project_not_found", state) }
-        return rr(200, "OK", build_report_view_json_mode(state, rpt_view_pid, state.projects[pidx], version_mode), state, false)
-    }
-    let rpt_pid = extract_project_subpath(p, "/report")
-    if m == "GET" && rpt_pid != "" {
-        if !is_valid_id(rpt_pid) { return rr_err(400, "Bad Request", "invalid_project_id", state) }
-        if find_project_index(state.projects, rpt_pid) is .None { return rr_err(404, "Not Found", "project_not_found", state) }
-        let (ct, body) = build_report(state, rpt_pid, query_param(req.query, "part"))
-        return RouteResult { response: http_typed_response(200, "OK", ct, body), state: state.clone(), dirty: false }
     }
     let sess_pid = extract_project_subpath(p, "/session")
     if m == "DELETE" && sess_pid != "" {

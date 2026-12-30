@@ -84,11 +84,23 @@ test "recording state machine is idempotent, emits agent-browser script, and gua
     let auto_js = pw_locator_js("placeholder", "请输入品牌名称")
     assert auto_js.contains("findIn") && auto_js.contains("iframe,frame")
     let rep_st = empty_state()
-    rep_st.runs.push(RunItem { id: "r_loc", project_id: "p1", case_id: "c_tab", status: "failed", reason: "iframe_context_timeout: step 2", kind: "ui" })
-    rep_st.runs.push(RunItem { id: "r_bug", project_id: "p1", case_id: "c_biz", status: "failed", reason: "assert_text_failed: expected text not found", kind: "ui" })
-    let (_, rep_json) = build_report(rep_st, "p1", "json")
+    let rep_proj = ProjectItem { id: "p1", name: "P1", base_url: "http://127.0.0.1" }
+    rep_st.projects.push(rep_proj.clone())
+    let rep_cfg_ver = canon_config_version(rep_st.settings, rep_proj)
+    let c_tab = CaseItem { id: "c_tab", project_id: "p1", title: "Tab", kind: "ui" }
+    let c_biz = CaseItem { id: "c_biz", project_id: "p1", title: "Biz", kind: "ui" }
+    let rec_tab = RecordingSession { id: "rec_tab", project_id: "p1", case_id: "c_tab", title: "Tab", status: "finalized", steps: [], generated_script: "" }
+    let rec_biz = RecordingSession { id: "rec_biz", project_id: "p1", case_id: "c_biz", title: "Biz", status: "finalized", steps: [], generated_script: "" }
+    rep_st.cases.push(c_tab.clone())
+    rep_st.cases.push(c_biz.clone())
+    rep_st.recordings.push(rec_tab.clone())
+    rep_st.recordings.push(rec_biz.clone())
+    rep_st.runs.push(RunItem { id: "r_loc", project_id: "p1", case_id: "c_tab", status: "failed", reason: "iframe_context_timeout: step 2", kind: "ui", recording_id: "rec_tab", case_version: canon_case_version(c_tab), recording_version: canon_recording_version(rec_tab), config_version: rep_cfg_ver.clone() })
+    rep_st.runs.push(RunItem { id: "r_bug", project_id: "p1", case_id: "c_biz", status: "failed", reason: "assert_text_failed: expected text not found", kind: "ui", recording_id: "rec_biz", case_version: canon_case_version(c_biz), recording_version: canon_recording_version(rec_biz), config_version: rep_cfg_ver })
+    let rep_snap = build_evidence_snapshot_from_rows(rep_st, "p1", "canonical", "legacy", [], [])
+    let (_, rep_json) = ev_build_report_response(rep_snap, "json")
     assert rep_json.contains("\"product_bugs\":1") && rep_json.contains("\"locator_issues\":1")
-    let (_, rep_bugs) = build_report(rep_st, "p1", "bugs")
+    let (_, rep_bugs) = ev_build_report_response(rep_snap, "bugs")
     assert rep_bugs.contains("Product Bug Candidates (1)") && rep_bugs.contains("Non-Product (1)")
     assert validate_recorded_step(RecordedStep { action: "dialog", by: "", target: "", value: "dismiss" })
     assert validate_recorded_step(RecordedStep { action: "dialog", by: "", target: "ok", value: "accept" })

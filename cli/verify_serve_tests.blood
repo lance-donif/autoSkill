@@ -151,28 +151,48 @@ test "mod_serve: build_report counts satisfy passed plus failed and bug plus loc
         let loc_n = t.pick(5)
         let other_n = t.pick(3)
         let st = empty_state()
+        let p_tgt = ProjectItem { id: "p_target", name: "Target", base_url: "http://127.0.0.1" }
+        st.projects.push(p_tgt.clone())
+        let cfg_ver = canon_config_version(st.settings, p_tgt)
         for i in 0..pass_n {
-            st.runs.push(RunItem { id: "rp_$i", project_id: "p_target", case_id: "cp_$i", status: "passed", reason: "ok", kind: "ui" })
+            let c = CaseItem { id: "cp_$i", project_id: "p_target", title: "Pass $i", kind: "ui" }
+            let rec = RecordingSession { id: "rcp_$i", project_id: "p_target", case_id: "cp_$i", title: "Pass $i", status: "finalized", steps: [], generated_script: "" }
+            st.cases.push(c.clone())
+            st.recordings.push(rec.clone())
+            st.runs.push(RunItem { id: "rp_$i", project_id: "p_target", case_id: "cp_$i", status: "passed", reason: "ok", kind: "ui", recording_id: "rcp_$i", case_version: canon_case_version(c), recording_version: canon_recording_version(rec), config_version: cfg_ver.clone() })
         }
         for i in 0..bug_n {
-            st.runs.push(RunItem { id: "rb_$i", project_id: "p_target", case_id: "cb_$i", status: "failed", reason: "assertion_failed", kind: "api" })
+            let c = CaseItem { id: "cb_$i", project_id: "p_target", title: "Bug $i", kind: "api" }
+            st.cases.push(c.clone())
+            st.runs.push(RunItem { id: "rb_$i", project_id: "p_target", case_id: "cb_$i", status: "failed", reason: "assertion_failed", kind: "api", case_version: canon_case_version(c), api_version: canon_api_version(c.api), config_version: cfg_ver.clone() })
         }
         for i in 0..loc_n {
             let reason = ["iframe_context_timeout", "locator_not_found", "replay_timeout", "playwright_cli_err"][i % 4]
-            st.runs.push(RunItem { id: "rl_$i", project_id: "p_target", case_id: "cl_$i", status: "failed", reason: reason.clone(), kind: "ui" })
+            let c = CaseItem { id: "cl_$i", project_id: "p_target", title: "Loc $i", kind: "ui" }
+            let rec = RecordingSession { id: "rcl_$i", project_id: "p_target", case_id: "cl_$i", title: "Loc $i", status: "finalized", steps: [], generated_script: "" }
+            st.cases.push(c.clone())
+            st.recordings.push(rec.clone())
+            st.runs.push(RunItem { id: "rl_$i", project_id: "p_target", case_id: "cl_$i", status: "failed", reason: reason.clone(), kind: "ui", recording_id: "rcl_$i", case_version: canon_case_version(c), recording_version: canon_recording_version(rec), config_version: cfg_ver.clone() })
         }
         for i in 0..other_n {
             let status = if i % 2 == 0 { "running" } else { "cancelled" }
-            st.runs.push(RunItem { id: "ro_$i", project_id: "p_target", case_id: "co_$i", status: status, reason: "", kind: "ui" })
+            let c = CaseItem { id: "co_$i", project_id: "p_target", title: "Other $i", kind: "ui" }
+            let rec = RecordingSession { id: "rco_$i", project_id: "p_target", case_id: "co_$i", title: "Other $i", status: "finalized", steps: [], generated_script: "" }
+            st.cases.push(c.clone())
+            st.recordings.push(rec.clone())
+            st.runs.push(RunItem { id: "ro_$i", project_id: "p_target", case_id: "co_$i", status: status, reason: "", kind: "ui", recording_id: "rco_$i", case_version: canon_case_version(c), recording_version: canon_recording_version(rec), config_version: cfg_ver.clone() })
         }
         // Noise from another project must never leak into p_target report counts
+        st.cases.push(CaseItem { id: "cx_1", project_id: "p_other", title: "OtherP 1", kind: "api" })
+        st.cases.push(CaseItem { id: "cx_2", project_id: "p_other", title: "OtherP 2", kind: "api" })
         st.runs.push(RunItem { id: "rx_1", project_id: "p_other", case_id: "cx_1", status: "passed", reason: "ok", kind: "api" })
         st.runs.push(RunItem { id: "rx_2", project_id: "p_other", case_id: "cx_2", status: "failed", reason: "assertion_failed", kind: "api" })
 
         let fail_n = bug_n + loc_n
-        let (ct_json, body_json) = build_report(st, "p_target", "")
-        let (ct_md, body_md) = build_report(st, "p_target", "markdown")
-        let (ct_bugs, body_bugs) = build_report(st, "p_target", "bugs")
+        let snap = build_evidence_snapshot_from_rows(st, "p_target", "canonical", "legacy", [], [])
+        let (ct_json, body_json) = ev_build_report_response(snap, "")
+        let (ct_md, body_md) = ev_build_report_response(snap, "markdown")
+        let (ct_bugs, body_bugs) = ev_build_report_response(snap, "bugs")
 
         ct_json == "application/json; charset=utf-8"
             && body_json.contains("\"passed\":$pass_n")
