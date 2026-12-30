@@ -118,6 +118,16 @@ jobs:
             console.log('DSH_CONTRACT_OK');
           "
 
+      - name: Install agent-browser 0.26.0 (musl) for CLI doctor check
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ab-bin"
+          curl -fsSL "https://github.com/vercel-labs/agent-browser/releases/download/v0.26.0/agent-browser-linux-musl-x64" \
+            -o "$RUNNER_TEMP/ab-bin/agent-browser"
+          chmod +x "$RUNNER_TEMP/ab-bin/agent-browser"
+          echo "AUTOSKILL_BROWSER_CLI_BIN=$RUNNER_TEMP/ab-bin/agent-browser" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/ab-bin" >> "$GITHUB_PATH"
+
       - name: Build dev binary and run non-browser Node regressions
         run: |
           set -euo pipefail
