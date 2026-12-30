@@ -120,6 +120,26 @@ priv fn validate_request_boundary_ex(host: str, origin: str, sec_fetch_site: str
     is_allowed_sec_fetch_site(sec_fetch_site)
 }
 
+priv fn is_loopback_host_port(host: str, bound_port: u16) -> bool {
+    let h = std.text.ascii_lower_str(host.trim())
+    if h == "127.0.0.1" || h == "localhost" || h == "[::1]" { return true }
+    let port_s = if h.starts_with("127.0.0.1:") { h[10..h.len()] }
+        else if h.starts_with("localhost:") { h[10..h.len()] }
+        else if h.starts_with("[::1]:") { h[6..h.len()] }
+        else { return false }
+    if !is_valid_loopback_port(port_s) || port_s.byte(0) == 48u8 { return false }
+    if bound_port == 0u16 { return true }
+    let p = std.num.parse_u64(port_s) ?? 0
+    p == bound_port.to_u64()
+}
+
+priv fn validate_request_boundary_port(host: str, origin: str, sec_fetch_site: str, bound_port: u16) -> bool {
+    if !is_loopback_host_port(host, bound_port) { return false }
+    let h = host.trim()
+    if origin != "" && origin != "http://$h" { return false }
+    is_allowed_sec_fetch_site(sec_fetch_site)
+}
+
 priv fn default_csp_header() -> str {
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
 }

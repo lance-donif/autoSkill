@@ -307,7 +307,7 @@ priv struct ReportReceipt {
 }
 
 // Only tag runs actually included in a successful three-file CLI export.
-priv fn mark_reported_runs(data_dir: str, pid: str, receipt: str) -> Vec<str> needs { std.sys.Fs } {
+priv fn mark_reported_runs(data_dir: str, pid: str, receipt: str) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } {
     let report = std.json.decode<ReportReceipt>(receipt) ?? return []
     if report.reported_runs.len() == 0 { return [] }
     let .Some(state) = load_state(data_dir) else { return [] }

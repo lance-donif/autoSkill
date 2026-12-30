@@ -117,6 +117,47 @@ priv fn tw_self_exe() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     .None
 }
 
+priv fn tw_parse_proc_stat_pid(stat_text: str) -> u64 {
+    let t = stat_text.trim()
+    let sp = t.find(" ") ?? return 0
+    if sp == 0 { return 0 }
+    std.num.parse_u64(t[0..sp]) ?? 0
+}
+
+priv fn tw_parse_proc_stat_ppid(stat_text: str) -> u64 {
+    let last_rp: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < stat_text.len() {
+        if stat_text.byte(i) == 41u8 {
+            last_rp = i
+            found = true
+        }
+        i += 1
+    }
+    if !found || last_rp + 2 >= stat_text.len() { return 0 }
+    let rest = stat_text[last_rp + 2..stat_text.len()]
+    let sp1 = rest.find(" ") ?? return 0
+    if sp1 + 1 >= rest.len() { return 0 }
+    let after_state = rest[sp1 + 1..rest.len()]
+    let sp2 = after_state.find(" ") ?? after_state.len()
+    if sp2 == 0 { return 0 }
+    std.num.parse_u64(after_state[0..sp2]) ?? 0
+}
+
+priv fn tw_self_pid() -> u64 needs { std.sys.Fs } {
+    let raw: str = try { std.sys.Fs.read_text("/proc/self/stat")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return 0 }
+    tw_parse_proc_stat_pid(raw)
+}
+
+priv fn tw_parent_alive(expected_ppid: u64) -> bool needs { std.sys.Fs } {
+    if expected_ppid == 0 { return true }
+    let raw: str = try { std.sys.Fs.read_text("/proc/self/stat")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return true }
+    let cur_ppid = tw_parse_proc_stat_ppid(raw)
+    if cur_ppid == 0 { return true }
+    cur_ppid == expected_ppid
+}
+
 priv fn tw_spawn_embedded_worker(data_dir: str, lease_ms: i64) -> Option<std.sys.IoChild> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let exe = tw_self_exe() ?? return .None
     let cmd = std.sys.command(exe)
@@ -129,6 +170,11 @@ priv fn tw_spawn_embedded_worker(data_dir: str, lease_ms: i64) -> Option<std.sys
     cmd.args.push("--poll-ms")
     cmd.args.push("25")
     cmd.args.push("--quiet")
+    let self_pid = tw_self_pid()
+    if self_pid > 0 {
+        cmd.args.push("--parent-pid")
+        cmd.args.push("$self_pid")
+    }
     let opts = std.sys.SpawnOptions {
         stdin: .Null,
         stdout: .Null,
@@ -1568,6 +1614,7 @@ priv fn worker_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Clock
     let project_id = ""
     let observed_applied = false
     let has_obs = false
+    let parent_pid: u64 = 0
     let i: u64 = 2
     while i < args.len() {
         let a = args[i]
@@ -1576,6 +1623,7 @@ priv fn worker_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Clock
         else if a == "--lease-ms" && i + 1 < args.len() { lease_ms = (std.num.parse_u64(args[i + 1]) ?? 10000).to_i64(); i += 2 }
         else if a == "--poll-ms" && i + 1 < args.len() { poll_ms = std.num.parse_u64(args[i + 1]) ?? 50; i += 2 }
         else if a == "--timeout-ms" && i + 1 < args.len() { timeout_ms = (std.num.parse_u64(args[i + 1]) ?? 5000).to_i64(); i += 2 }
+        else if a == "--parent-pid" && i + 1 < args.len() { parent_pid = std.num.parse_u64(args[i + 1]) ?? 0; i += 2 }
         else if a == "--reason" && i + 1 < args.len() { reason = args[i + 1].clone(); i += 2 }
         else if a == "--job" && i + 1 < args.len() { job_id = args[i + 1].clone(); i += 2 }
         else if a == "--project" && i + 1 < args.len() { project_id = args[i + 1].clone(); i += 2 }
@@ -1619,6 +1667,7 @@ priv fn worker_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Clock
         return if code == 200 { 0 } else { 3 }
     }
     if sub == "run" {
+        if parent_pid > 0 && !tw_parent_alive(parent_pid) { return 0 }
         let _ = tw_recover_expired_leases(dir)
         if !quiet {
             let _ = write_json_line("{\"event\":\"worker_started\",\"worker_id\":${std.json.encode(worker_id)},\"data_dir\":${std.json.encode(dir)}}")
@@ -1627,6 +1676,7 @@ priv fn worker_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Clock
         let a_path = tw_active_marker(dir)
         let last_rec_ms = tw_now_ms()
         while true {
+            if parent_pid > 0 && !tw_parent_alive(parent_pid) { return 0 }
             let has_q = tw_has_marker(q_path)
             let has_a = tw_has_marker(a_path)
             if has_a && tw_now_ms() - last_rec_ms >= 500 {

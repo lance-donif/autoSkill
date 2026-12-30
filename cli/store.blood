@@ -787,6 +787,44 @@ priv fn store_open_writer(db_path: str) -> bsqlite.Database needs { std.sys.Fs }
     store_open_writer_ex(db_path, true)?
 }
 
+priv fn store_open_reader_retry(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let attempts: u64 = 0
+    while true {
+        let open_res: Result<bsqlite.Database, StoreError> = try { .Ok(store_open_reader(db_path)?) } catch { e => .Err(e) }
+        match open_res {
+            .Ok(db) => return db
+            .Err(e) => {
+                if e is .Busy && attempts + 1 < 20 {
+                    std.sys.Clock.sleep(std.time.millis(15))
+                    attempts += 1
+                    continue
+                }
+                fail e
+            }
+        }
+    }
+    fail StoreError.Busy
+}
+
+priv fn store_open_writer_retry_ex(db_path: str, enable_wal: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let attempts: u64 = 0
+    while true {
+        let open_res: Result<bsqlite.Database, StoreError> = try { .Ok(store_open_writer_ex(db_path, enable_wal)?) } catch { e => .Err(e) }
+        match open_res {
+            .Ok(db) => return db
+            .Err(e) => {
+                if e is .Busy && attempts + 1 < 20 {
+                    std.sys.Clock.sleep(std.time.millis(15))
+                    attempts += 1
+                    continue
+                }
+                fail e
+            }
+        }
+    }
+    fail StoreError.Busy
+}
+
 priv fn store_rollback_and_close(move db: bsqlite.Database) needs { std.sys.Fs } {
     if db.is_in_transaction() && !db.is_poisoned() {
         let _rb_err = store_exec_err(mut db, "ROLLBACK")
@@ -1148,12 +1186,12 @@ priv fn store_load_state_from_normalized(mut db: bsqlite.Database) -> Option<Per
     .Some(st)
 }
 
-priv fn store_load_state_revision_ex(data_dir: str, store_mode: str) -> (bool, u64, StoreError, str) needs { std.sys.Fs } {
+priv fn store_load_state_revision_ex(data_dir: str, store_mode: str) -> (bool, u64, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
     let mode = normalize_store_mode(store_mode)
     let db_path = std.path.join(data_dir, "autoskill.db")
     let exists = std.sys.Fs.exists(db_path) ?? return (false, 0, .Io, "db_stat_failed")
     if !exists { return (true, 0, .None, "") }
-    let db = try { store_open_reader(db_path)? } catch { open_err => return (false, 0, open_err, store_err_code(open_err)) }
+    let db = try { store_open_reader_retry(db_path)? } catch { open_err => return (false, 0, open_err, store_err_code(open_err)) }
     defer db.close()
     let (fmt, _, _, _) = store_detect_format_db(mut db)
     match fmt {
@@ -1179,22 +1217,23 @@ priv fn store_load_state_revision_ex(data_dir: str, store_mode: str) -> (bool, u
     }
 }
 
-priv fn load_state_revision(data_dir: str) -> Option<u64> needs { std.sys.Fs } {
+priv fn load_state_revision(data_dir: str) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } {
     let (ok, rev, _, _) = store_load_state_revision_ex(data_dir, "auto")
     if ok { .Some(rev) } else { .None }
 }
 
-priv fn store_load_state_ex(data_dir: str, store_mode: str) -> (bool, PersistedState, StoreError, str) needs { std.sys.Fs } {
+priv fn store_load_state_ex(data_dir: str, store_mode: str) -> (bool, PersistedState, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
     let mode = normalize_store_mode(store_mode)
     let db_path = std.path.join(data_dir, "autoskill.db")
     let exists = std.sys.Fs.exists(db_path) ?? return (false, empty_state(), .Io, "db_stat_failed")
     if !exists { return (true, empty_state(), .None, "") }
     let attempts: u64 = 0
-    while attempts < 15 {
+    while attempts < 20 {
         let open_res: Result<bsqlite.Database, StoreError> = try { .Ok(store_open_reader(db_path)?) } catch { open_err => .Err(open_err) }
         match open_res {
             .Err(open_err) => {
-                if open_err is .Busy && attempts + 1 < 15 {
+                if open_err is .Busy && attempts + 1 < 20 {
+                    std.sys.Clock.sleep(std.time.millis(15))
                     attempts += 1
                     continue
                 }
@@ -1204,7 +1243,8 @@ priv fn store_load_state_ex(data_dir: str, store_mode: str) -> (bool, PersistedS
                 let beg_err = store_exec_err(mut db, "BEGIN")
                 if !(beg_err is .None) {
                     db.close()
-                    if beg_err is .Busy && attempts + 1 < 15 {
+                    if beg_err is .Busy && attempts + 1 < 20 {
+                        std.sys.Clock.sleep(std.time.millis(15))
                         attempts += 1
                         continue
                     }
@@ -1252,7 +1292,7 @@ priv fn store_load_state_ex(data_dir: str, store_mode: str) -> (bool, PersistedS
     (false, empty_state(), .Busy, "db_busy")
 }
 
-priv fn load_state(data_dir: str) -> Option<PersistedState> needs { std.sys.Fs } {
+priv fn load_state(data_dir: str) -> Option<PersistedState> needs { std.sys.Fs, std.sys.Clock } {
     let (ok, st, _, _) = store_load_state_ex(data_dir, "auto")
     if ok { .Some(st) } else { .None }
 }
@@ -2602,40 +2642,84 @@ priv fn store_upsert_run_step_tx(mut db: bsqlite.Database, row: StoreRunStepRow)
     } catch { e => store_map_bsqlite_err(e) }
 }
 
-priv fn store_upsert_run_steps_batch(data_dir: str, rows: Vec<StoreRunStepRow>, store_mode: str) -> (bool, StoreError, str) needs { std.sys.Fs } {
+priv fn store_upsert_run_steps_batch(data_dir: str, rows: Vec<StoreRunStepRow>, store_mode: str) -> (bool, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
     if rows.len() == 0 { return (true, .None, "") }
     let mode = normalize_store_mode(store_mode)
     if mode == "readonly_legacy" { return (false, .MigrationRequired, "readonly_legacy") }
     let db_path = std.path.join(data_dir, "autoskill.db")
     if !(std.sys.Fs.exists(db_path) ?? false) { return (false, .Io, "db_not_found") }
-    let db = try { store_open_writer(db_path)? } catch { open_err => return (false, open_err, store_err_code(open_err)) }
-    let (fmt, _, _, _) = store_detect_format_db(mut db)
-    if fmt is .FutureUnsupported { db.close(); return (false, .FutureVersion, "future_schema_version") }
-    if fmt is .LegacyKv { db.close(); return (false, .MigrationRequired, "migration_required") }
-    if fmt is .CorruptOrUnknown || fmt is .EmptyNew { db.close(); return (false, .Corrupt, "db_corrupt_or_unknown") }
-    if !store_table_exists(mut db, "autoskill_run_steps") {
-        db.close()
-        return (false, .MigrationRequired, "run_steps_table_missing")
-    }
-    let beg_err = store_exec_err(mut db, "BEGIN IMMEDIATE")
-    if !(beg_err is .None) { db.close(); return (false, beg_err, store_err_code(beg_err)) }
-    for row in rows {
-        let err = store_upsert_run_step_tx(mut db, row)
-        if !(err is .None) {
-            store_rollback_and_close(move db)
-            return (false, err, store_err_code(err))
+    let attempts: u64 = 0
+    while attempts < 20 {
+        let open_res: Result<bsqlite.Database, StoreError> = try { .Ok(store_open_writer_retry_ex(db_path, false)?) } catch { open_err => .Err(open_err) }
+        match open_res {
+            .Err(open_err) => {
+                return (false, open_err, store_err_code(open_err))
+            }
+            .Ok(db) => {
+                let (fmt, _, _, _) = store_detect_format_db(mut db)
+                if fmt is .FutureUnsupported { db.close(); return (false, .FutureVersion, "future_schema_version") }
+                if fmt is .LegacyKv { db.close(); return (false, .MigrationRequired, "migration_required") }
+                if fmt is .CorruptOrUnknown || fmt is .EmptyNew { db.close(); return (false, .Corrupt, "db_corrupt_or_unknown") }
+                if !store_table_exists(mut db, "autoskill_run_steps") {
+                    db.close()
+                    return (false, .MigrationRequired, "run_steps_table_missing")
+                }
+                if mode != "legacy_v1" {
+                    let cur_jm = std.text.ascii_lower_str(store_query_str(mut db, "PRAGMA journal_mode"))
+                    if cur_jm != "wal" {
+                        let jm_err = store_exec_err(mut db, "PRAGMA journal_mode = WAL")
+                        if !(jm_err is .None) {
+                            db.close()
+                            if jm_err is .Busy && attempts + 1 < 20 {
+                                std.sys.Clock.sleep(std.time.millis(15))
+                                attempts += 1
+                                continue
+                            }
+                            return (false, jm_err, store_err_code(jm_err))
+                        }
+                        let sy_err = store_exec_err(mut db, "PRAGMA synchronous = FULL")
+                        if !(sy_err is .None) {
+                            db.close()
+                            if sy_err is .Busy && attempts + 1 < 20 {
+                                std.sys.Clock.sleep(std.time.millis(15))
+                                attempts += 1
+                                continue
+                            }
+                            return (false, sy_err, store_err_code(sy_err))
+                        }
+                    }
+                }
+                let beg_err = store_exec_err(mut db, "BEGIN IMMEDIATE")
+                if !(beg_err is .None) {
+                    db.close()
+                    if beg_err is .Busy && attempts + 1 < 20 {
+                        std.sys.Clock.sleep(std.time.millis(15))
+                        attempts += 1
+                        continue
+                    }
+                    return (false, beg_err, store_err_code(beg_err))
+                }
+                for row in rows {
+                    let err = store_upsert_run_step_tx(mut db, row)
+                    if !(err is .None) {
+                        store_rollback_and_close(move db)
+                        return (false, err, store_err_code(err))
+                    }
+                }
+                let com_err = store_exec_err(mut db, "COMMIT")
+                if !(com_err is .None) {
+                    store_rollback_and_close(move db)
+                    return (false, com_err, store_err_code(com_err))
+                }
+                db.close()
+                return (true, .None, "")
+            }
         }
     }
-    let com_err = store_exec_err(mut db, "COMMIT")
-    if !(com_err is .None) {
-        store_rollback_and_close(move db)
-        return (false, com_err, store_err_code(com_err))
-    }
-    db.close()
-    (true, .None, "")
+    (false, .Busy, "db_busy")
 }
 
-priv fn store_upsert_run_step(data_dir: str, row: StoreRunStepRow, store_mode: str) -> (bool, StoreError, str) needs { std.sys.Fs } {
+priv fn store_upsert_run_step(data_dir: str, row: StoreRunStepRow, store_mode: str) -> (bool, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
     store_upsert_run_steps_batch(data_dir, [row.clone()], store_mode)
 }
 
@@ -3715,7 +3799,7 @@ priv fn write_json_line(s: str) -> u8 needs { std.sys.Stdio } {
     0
 }
 
-priv fn project_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn project_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if args.len() < 2 || args[1] == "help" || args[1] == "--help" {
         let _ = write_json_line("usage: autoskill-blood project list | add <id> <name> <base_url> | delete <id>")
         return if args.len() < 2 { 2 } else { 0 }
@@ -3742,7 +3826,7 @@ priv fn project_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Fs, std
     2
 }
 
-priv fn case_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn case_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if args.len() < 2 || args[1] == "help" || args[1] == "--help" {
         let _ = write_json_line("usage: autoskill-blood case list [project] | show <project> <case_id> | add-api <project> <case_id> <title> <method> <url> <expect_status> <expect_contains> [body_json] | delete <project> <case_id>")
         return if args.len() < 2 { 2 } else { 0 }

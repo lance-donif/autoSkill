@@ -256,7 +256,7 @@ priv fn read_screenshot(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
 }
 
 // Never hold a database transaction while the browser is working.
-priv fn save_ui_progress(data_dir: str, run_id: str, completed: u64) -> bool needs { std.sys.Fs } {
+priv fn save_ui_progress(data_dir: str, run_id: str, completed: u64) -> bool needs { std.sys.Clock, std.sys.Fs } {
     let .Some(state) = load_state(data_dir) else { return false }
     let .Some(idx) = state.runs.find_index({ r => r.id == run_id }) else { return false }
     if state.runs[idx].status != "running" { return false }
@@ -1284,7 +1284,7 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
     (if status == "passed" { 0 } else { 1 }, body)
 }
 
-priv fn best_effort_write_failure_kb(data_dir: str, project_id: str, case_id: str, run_id: str, reason: str) -> str needs { std.sys.Fs } {
+priv fn best_effort_write_failure_kb(data_dir: str, project_id: str, case_id: str, run_id: str, reason: str) -> str needs { std.sys.Clock, std.sys.Fs } {
     if !kb_safe_path(data_dir, ".kb.lock", false) { return "invalid_lock_path" }
     let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Fs.open(std.path.join(data_dir, ".kb.lock"), .Append)?) } catch { std.sys.IoError { .. } => .None }
     let .Some(fd) = fd_opt else { return "kb_lock_failed" }

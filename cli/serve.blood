@@ -686,7 +686,7 @@ priv fn recording_for_run(state: PersistedState, run: RunItem) -> Option<u64> {
     state.recordings.find_index { r => r.id == run.recording_id && r.project_id == run.project_id && r.case_id == run.case_id }
 }
 
-priv fn run_screenshot(data_dir: str, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+priv fn run_screenshot(data_dir: str, path: str) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Fs } {
     let parts = path.split("/")
     if parts.len() != 6 || parts[3] == "" || !is_valid_id(parts[3]) || parts[4] != "screenshots" { return .None }
     let number = std.num.parse_u64(parts[5]) ?? return .None
@@ -1975,6 +1975,9 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                 .BadRequest => { resp_out = http_json_response(400, "Bad Request", "{\"error\":\"malformed_http_request\"}"); should_close = true }
                 .Ok(raw) => {
                     let req = parse_http_request(raw)
+                    if !validate_request_boundary_port(req.host, req.origin, req.sec_fetch_site, bound_port) {
+                        resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                    } else {
                     if req.path.starts_with("/api/tasks") && req.method != "GET" { tick = 0 }
                     if req.method == "GET" && is_static_ui_path(req.path) {
                         if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
@@ -2635,6 +2638,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                 }
                             }
                         } else { resp_out = store_err_http_response(l_err, l_msg) }
+                    }
                     }
                     // Single-threaded loopback server: always close after one request so concurrent browser sockets never deadlock.
                     keep_alive = false
