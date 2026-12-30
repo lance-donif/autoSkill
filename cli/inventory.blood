@@ -60,7 +60,7 @@ priv fn put_inventory_snapshot(mut state: PersistedState, pid: str, data: Invent
 
 priv fn inventory_eval_js(page_id: str) -> str {
     let pid = std.json.encode(page_id)
-    "() => { const page_id = $pid; const clean = t => String(t||'').trim().replace(/\\s+/g,' ').slice(0,256); function sel(el) { const p = []; for (let n = el; n; n = n.parentElement) { if (n.id && n.getRootNode().querySelectorAll('#'+CSS.escape(n.id)).length === 1) { p.unshift('#'+CSS.escape(n.id)); break; } let k = 1; for (let s = n.previousElementSibling; s; s = s.previousElementSibling) if (s.localName === n.localName) k++; p.unshift(CSS.escape(n.localName)+':nth-of-type('+k+')'); } return p.join(' > '); } const controls = []; function collect(root, sp) { for (const el of root.querySelectorAll('*')) { if (el.shadowRoot) collect(el.shadowRoot, [...sp, sel(el)]); if (!el.matches('a[href],button,input,select,textarea,summary,[contenteditable=true],[role=button],[role=link],[role=textbox],[role=combobox],[role=checkbox],[role=radio],[role=slider],[role=tab],[role=switch]')) continue; const tag = el.localName; if (tag === 'input' && el.type === 'hidden') continue; const input_type = tag === 'input' ? el.type : ''; const role = el.getAttribute('role') || ''; const label = clean(el.getAttribute('aria-label') || el.labels?.[0]?.innerText || el.getAttribute('placeholder') || (el.matches('button,a,summary') && el.innerText) || el.name || el.id); controls.push({tag, role, input_type, control_kind: role || input_type || tag, label, field: el.name || '', selector: sel(el), frame_path: [], shadow_path: sp, source: 'browser', constraints_json: ''}); } } collect(document, []); const dest = new URL(location.href); return {page: {page_id, url: dest.origin + dest.pathname, title: document.title}, controls}; }"
+    "(() => { const page_id = $pid; const clean = t => String(t||'').trim().replace(/\\s+/g,' ').slice(0,256); function sel(el) { const p = []; for (let n = el; n; n = n.parentElement) { if (n.id && n.getRootNode().querySelectorAll('#'+CSS.escape(n.id)).length === 1) { p.unshift('#'+CSS.escape(n.id)); break; } let k = 1; for (let s = n.previousElementSibling; s; s = s.previousElementSibling) if (s.localName === n.localName) k++; p.unshift(CSS.escape(n.localName)+':nth-of-type('+k+')'); } return p.join(' > '); } const controls = []; function collect(root, sp) { for (const el of root.querySelectorAll('*')) { if (el.shadowRoot) collect(el.shadowRoot, [...sp, sel(el)]); if (!el.matches('a[href],button,input,select,textarea,summary,[contenteditable=true],[role=button],[role=link],[role=textbox],[role=combobox],[role=checkbox],[role=radio],[role=slider],[role=tab],[role=switch]')) continue; const tag = el.localName; if (tag === 'input' && el.type === 'hidden') continue; const input_type = tag === 'input' ? el.type : ''; const role = el.getAttribute('role') || ''; const label = clean(el.getAttribute('aria-label') || el.labels?.[0]?.innerText || el.getAttribute('placeholder') || (el.matches('button,a,summary') && el.innerText) || el.name || el.id); controls.push({tag, role, input_type, control_kind: role || input_type || tag, label, field: el.name || '', selector: sel(el), frame_path: [], shadow_path: sp, source: 'browser', constraints_json: ''}); } } collect(document, []); const dest = new URL(location.href); return {page: {page_id, url: dest.origin + dest.pathname, title: document.title}, controls}; })()"
 }
 
 priv fn inventory_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -83,18 +83,15 @@ priv fn inventory_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Env, 
         return 1
     }
     let session = "inv-${args[2]}-${args[3]}"
-    let cfg = pw_write_config(session)
-    let open_args: Vec<str> = ["open"]
-    if cfg is .Some(p) { open_args.push("--config=$p") }
-    open_args.push(args[4].clone())
-    let (opened, _, open_err) = pw_exec(session, open_args, true, 30_000_000_000)
+    let open_args: Vec<str> = ["open", args[4].clone()]
+    let (opened, _, open_err) = pw_exec(session, open_args, false, 30_000_000_000)
     if !opened {
-        pw_close(session, cfg)
+        pw_close(session, .None)
         let _ = write_json_line("{\"error\":${std.json.encode(if open_err != "" { "inventory_open_failed" } else { "inventory_navigation_failed" })}}")
         return 1
     }
-    let (ok, output, eval_err) = pw_exec(session, ["eval", "--format=json", inventory_eval_js(args[3])], true, 15_000_000_000)
-    pw_close(session, cfg)
+    let (ok, output, eval_err) = pw_exec(session, ["eval", inventory_eval_js(args[3])], false, 15_000_000_000)
+    pw_close(session, .None)
     if !ok {
         let _ = write_json_line("{\"error\":${std.json.encode(if eval_err != "" { "inventory_eval_failed" } else { "inventory_failed" })}}")
         return 1

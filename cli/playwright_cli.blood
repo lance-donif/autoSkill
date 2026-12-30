@@ -87,12 +87,36 @@ priv fn run_detached_capture(cmd: std.sys.Command, timeout_ns: u64) -> (bool, bo
     (code == 0, false, out.stdout, out.stderr)
 }
 
-priv fn pw_exec(session: str, args: Vec<str>, raw: bool, timeout_ns: u64) -> (bool, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn pw_env_for_session(session: str) -> Vec<str> needs { std.sys.Env } {
+    let raw = pw_env()
+    let env: Vec<str> = []
+    let has_exe = false
+    for item in raw {
+        if item.starts_with("AGENT_BROWSER_SESSION=") { continue }
+        if item.starts_with("AGENT_BROWSER_EXECUTABLE_PATH=") { has_exe = true }
+        env.push(item.clone())
+    }
+    let s = session.trim()
+    if s != "" && is_valid_id(s) {
+        env.push("AGENT_BROWSER_SESSION=$s")
+    }
+    if !has_exe {
+        if std.sys.Env.var_non_empty("AGENT_BROWSER_EXECUTABLE_PATH") is .Some(exe) {
+            env.push("AGENT_BROWSER_EXECUTABLE_PATH=$exe")
+        } else if std.sys.Env.var_non_empty("AUTOSKILL_BROWSER_PATH") is .Some(exe) {
+            env.push("AGENT_BROWSER_EXECUTABLE_PATH=$exe")
+        }
+    }
+    env.push("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1")
+    env.push("AGENT_BROWSER_SKIP_DOWNLOAD=1")
+    env.push("PUPPETEER_SKIP_DOWNLOAD=1")
+    env
+}
+
+priv fn pw_exec(session: str, args: Vec<str>, _raw: bool, timeout_ns: u64) -> (bool, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let cmd = pw_command()
-    if session != "" { cmd.args.push("-s=$session") }
-    if raw { cmd.args.push("--raw") }
     for a in args { cmd.args.push(a.clone()) }
-    cmd.env = .Some(pw_env())
+    cmd.env = .Some(pw_env_for_session(session))
     let (ok, timed_out, out_s, err_s) = run_detached_capture(cmd, timeout_ns)
     if timed_out { return (false, out_s, "playwright_cli_timeout") }
     if err_s == "playwright_cli_spawn_failed" { return (false, "", err_s) }
@@ -103,7 +127,7 @@ priv fn pw_exec(session: str, args: Vec<str>, raw: bool, timeout_ns: u64) -> (bo
 }
 
 priv fn pw_close(session: str, cfg_path: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let _ = pw_exec(session, ["close"], true, 15_000_000_000)
+    let _ = pw_exec(session, ["close"], false, 15_000_000_000)
     if cfg_path is .Some(p) {
         if std.sys.Fs.exists(p) ?? false {
             let _removed = try { std.sys.Fs.remove(p)?; true } catch { std.sys.IoError { .. } => false }
@@ -117,25 +141,11 @@ priv fn run_pw_checked(session: str, pw_cmd: str, args: Vec<str>) -> (u8, bool, 
     for a in args {
         if !validate_pw_command(pw_cmd, a) { return (126, false, "", "denied_playwright_flag") }
     }
-    let norm_cmd = std.text.ascii_lower_str(pw_cmd.trim())
-    let has_cfg = false
-    let cfg_path: Option<str> = if norm_cmd == "open" { pw_browser_config(if session != "" { session } else { "default" }, args.contains("--headed")) } else { .None }
-    let argv: Vec<str> = [pw_cmd.clone()]
-    if cfg_path is .Some(p) {
-        argv.push("--config=$p")
-        has_cfg = true
-    }
-    for a in args { argv.push(a.clone()) }
     let cmd = pw_command()
-    if session != "" { cmd.args.push("-s=$session") }
-    for a in argv { cmd.args.push(a.clone()) }
-    cmd.env = .Some(pw_env())
+    cmd.args.push(pw_cmd.clone())
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.env = .Some(pw_env_for_session(session))
     let (ok, timed_out, out_raw, err_raw) = run_detached_capture(cmd, 30_000_000_000)
-    if has_cfg {
-        if cfg_path is .Some(p) {
-            let _removed = try { std.sys.Fs.remove(p)?; true } catch { std.sys.IoError { .. } => false }
-        }
-    }
     let code: u8 = if ok { 0 } else if timed_out { 124 } else { 1 }
     let clean_out = scrub_multiline(out_raw, 16384)
     let clean_err = if timed_out { "playwright_cli_timeout" } else { scrub_text(err_raw, 2048) }

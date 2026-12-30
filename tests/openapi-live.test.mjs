@@ -79,20 +79,17 @@ test('docs/openapi.json is valid OpenAPI 3.1.0 and covers core endpoints', () =>
   const requiredPaths = [
     '/api/project-materials/{pid}/knowledge',
     '/api/project-materials/{pid}/knowledge/{kid}',
-    '/api/project-materials/{pid}/knowledge/raw',
     '/api/projects/{pid}/knowledge-search',
     '/api/tasks',
     '/api/tasks/{tid}',
     '/api/runs',
     '/api/runs/{id}',
-    '/api/runs/{id}/error-pack',
     '/api/projects/{pid}/coverage/matrix',
     '/api/projects/{pid}/coverage/gaps',
     '/api/projects/{pid}/execution-tree',
     '/api/projects/{pid}/report',
     '/api/projects/{pid}/report/view',
     '/api/projects/{pid}/report/xlsx',
-    '/api/projects/{pid}/postman',
   ];
   for (const p of requiredPaths) {
     assert.ok(spec.paths[p], `Missing required OpenAPI path: ${p}`);
@@ -244,19 +241,32 @@ test('live server enforces knowledge CRUD, 409 revision conflicts, Chinese searc
     assert.equal(rptView.json.total, 1);
     assert.ok(rptView.json.verdict && rptView.json.evidence_status && rptView.json.blocked);
 
-    // 3) Unimplemented legacy endpoints must return explicit 501 with error_code: "not_implemented"
-    const endpoints501 = [
+    // 3) All 9 retired legacy 501 endpoints must now return explicit 404
+    const retired404 = [
       ['GET', '/api/projects/proj_a/postman'],
       ['GET', '/api/runs/run_missing/error-pack'],
       ['POST', '/api/project-materials/proj_a/knowledge/raw'],
+      ['PUT', '/api/platform-accounts/acc_1'],
       ['POST', '/api/data/export'],
       ['POST', '/api/sync/export'],
+      ['POST', '/api/sync/import'],
+      ['POST', '/api/sync/scan'],
+      ['POST', '/api/system/apply-patch'],
     ];
-    for (const [method, path] of endpoints501) {
-      const r = await reqJson(baseUrl, path, { method, body: method === 'POST' ? {} : undefined });
-      assert.equal(r.status, 501, `${method} ${path} expected 501, got ${r.status} (${r.text})`);
-      assert.equal(r.json?.error_code, 'not_implemented', `${method} ${path} missing error_code=not_implemented`);
+    for (const [method, path] of retired404) {
+      const r = await reqJson(baseUrl, path, { method, body: method === 'POST' || method === 'PUT' ? {} : undefined });
+      assert.equal(r.status, 404, `${method} ${path} expected 404, got ${r.status} (${r.text})`);
     }
+    const statusInfo = await reqJson(baseUrl, '/api/status');
+    assert.equal(statusInfo.status, 200);
+    assert.equal(statusInfo.json?.runner, 'agent-browser');
+    const diagMiss = await reqJson(baseUrl, '/api/diagnostics/nonexistent-id');
+    assert.equal(diagMiss.status, 404);
+    const legImp = await reqJson(baseUrl, '/api/data/import', { method: 'POST', body: { source: '/old', target: '/new' } });
+    assert.equal(legImp.status, 400);
+    assert.equal(legImp.json?.error_code, 'legacy_dir_import_unsupported');
+    const candMiss = await reqJson(baseUrl, '/api/candidates/cand_1/cases/c1');
+    assert.equal(candMiss.status, 404);
 
     // 4) Task lifecycle optimistic lock (TaskLifecycle.lean alignment)
     const statusRes = await reqJson(baseUrl, '/api/data/status');

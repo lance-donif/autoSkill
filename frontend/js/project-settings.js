@@ -286,12 +286,8 @@ function accountPayload(acc) {
   };
 }
 
-async function persistAccount(acc) {
-  try {
-    await api('/platform-accounts/' + encodeURIComponent(acc.id), { method: 'PUT', body: accountPayload(acc) });
-  } catch (error) {
-    if (error.status !== 404 && error.status !== 405) throw error;
-  }
+async function persistAccount(_acc) {
+  // PUT /api/platform-accounts/:id is retired in Blood CLI single-backend mode.
 }
 
 function buildNextEnvironment(environments, project, source = null) {

@@ -215,7 +215,7 @@ priv fn router_contracts() needs { std.sys.Clock } {
     let r_imp_empty = route_request(parse_http_request("POST /api/data/import HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{}"), r_case.state, "", "/tmp/as-test")
     assert !r_imp_empty.dirty && r_imp_empty.response.starts_with("HTTP/1.1 400") && r_imp_empty.state.projects.len() == 1
     let r_imp_dir = route_request(parse_http_request("POST /api/data/import HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"source\":\"/old\",\"target\":\"/new\"}"), r_case.state, "", "/tmp/as-test")
-    assert !r_imp_dir.dirty && r_imp_dir.response.starts_with("HTTP/1.1 501") && r_imp_dir.state.projects.len() == 1
+    assert !r_imp_dir.dirty && r_imp_dir.response.starts_with("HTTP/1.1 400") && r_imp_dir.response.contains("legacy_dir_import_unsupported") && r_imp_dir.state.projects.len() == 1
     let r_imp_noconf = route_request(parse_http_request("POST /api/data/import HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"projects\":[]}"), r_case.state, "", "/tmp/as-test")
     assert !r_imp_noconf.dirty && r_imp_noconf.response.starts_with("HTTP/1.1 409") && r_imp_noconf.state.projects.len() == 1
     let mismatch = route_request(parse_http_request("POST /api/data/clear HTTP/1.1\r\nHost: localhost\r\n\r\n{\"expected_data_id\":\"other\"}"), r_case.state, "", "demo")
@@ -272,7 +272,7 @@ priv fn router_contracts() needs { std.sys.Clock } {
     let r_sdel = route_request(parse_http_request("DELETE /api/projects/p1/session HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), with_rec, "", "/tmp/as-test")
     assert r_sdel.dirty && r_sdel.response.contains("\"cleared\":1") && r_sdel.state.recordings.len() == 0
     let r_dget = route_request(parse_http_request("GET /api/diagnostics/diag-1 HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r_sdel.state, "", "/tmp/as-test")
-    assert r_dget.response.starts_with("HTTP/1.1 200") && r_dget.response.contains("\"status\":\"Completed\"")
+    assert r_dget.response.starts_with("HTTP/1.1 404") && r_dget.response.contains("diagnostic_not_found")
     let r_logs = route_request(parse_http_request("GET /api/diagnostics/logs/download HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r_sdel.state, "", "/tmp/as-test")
     assert r_logs.response.starts_with("HTTP/1.1 200") && r_logs.response.contains("autoskill-runtime-logs.jsonl")
     let r_fadd = route_request(parse_http_request("POST /api/projects/p1/folders HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"name\":\"Smoke\",\"parent_id\":null}"), r_sdel.state, "", "/tmp/as-test")

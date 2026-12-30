@@ -86,11 +86,26 @@ priv struct RunCreateBody {
     id: str = ""
     project_id: str = ""
     case_id: str = ""
+    environment_id: str = ""
+    account_id: str = ""
     status: str = "running"
     reason: str = ""
     kind: str = "ui"
     execute: bool = false
     items: Vec<RunLaunchEntry> = []
+}
+
+@derive(std.Json)
+priv struct DeleteRunsBody {
+    run_ids: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct RerunBody {
+    headed: bool = false
+    case_id: str = ""
+    environment_id: str = ""
+    account_id: str = ""
 }
 
 @derive(std.Json)
@@ -386,10 +401,6 @@ priv fn rr_err(code: u64, reason: str, err: str, state: PersistedState) -> Route
 
 priv fn rr_err_code(code: u64, reason: str, error_code: str, err: str, state: PersistedState) -> RouteResult {
     rr(code, reason, "{\"error\":${std.json.encode(err)},\"error_code\":${std.json.encode(error_code)}}", state, false)
-}
-
-priv fn rr_not_implemented(err: str, state: PersistedState) -> RouteResult {
-    rr_err_code(501, "Not Implemented", "not_implemented", err, state)
 }
 
 priv fn hex_val(b: u8) -> Option<u8> {
@@ -824,7 +835,7 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
     let p = req.path
     let data_id = std.path.normalize(data_dir)
     if m == "GET" && (p == "/api/status" || p == "/api/diagnostics") {
-        return rr(200, "OK", "{\"ok\":true,\"version\":\"0.3.0\",\"store\":\"bsqlite\",\"runner\":\"playwright-cli\",\"api_replay\":true,\"revision\":${state.revision},\"projects\":${state.projects.len()},\"cases\":${state.cases.len()},\"runs\":${state.runs.len()},\"knowledge\":${state.knowledge.len()}}", state, false)
+        return rr(200, "OK", "{\"ok\":true,\"version\":\"0.3.0\",\"store\":\"bsqlite\",\"runner\":\"agent-browser\",\"api_replay\":true,\"revision\":${state.revision},\"projects\":${state.projects.len()},\"cases\":${state.cases.len()},\"runs\":${state.runs.len()},\"knowledge\":${state.knowledge.len()}}", state, false)
     }
     if m == "GET" && p == "/api/dashboard" {
         let (pass_n, fail_n, other_n) = run_counts(state)
@@ -944,10 +955,11 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
         for r in state.runs {
             if pid != "" && r.project_id != pid { continue }
             if rcnt > 0 { ritems.push(",") }
-            ritems.push(run_list_item(r, state.projects))
+            let base_item = run_list_item(r, state.projects)
+            ritems.push("${base_item[0..base_item.len() - 1]},\"workspace_identity\":${std.json.encode(data_id)}}")
             rcnt += 1
         }
-        return rr(200, "OK", "{\"items\":[$ritems],\"total\":$rcnt}", state, false)
+        return rr(200, "OK", "{\"items\":[$ritems],\"total\":$rcnt,\"workspace_identity\":${std.json.encode(data_id)}}", state, false)
     }
     if m == "GET" && p == "/api/results" {
         let items: Vec<RunItem> = []
@@ -975,10 +987,50 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
         if !ok { return rr_err(409, "Conflict", out, state) }
         return rr(200, "OK", "{\"ok\":true,\"status\":\"$out\"}", next, true)
     }
-    if m == "GET" && p.starts_with("/api/runs/") && p.ends_with("/error-pack") {
-        return rr_not_implemented("error_pack_not_implemented", state)
+    if m == "POST" && p == "/api/runs/delete" {
+        let exp_ws = url_decode(query_param(req.query, "expected_workspace"))
+        if exp_ws != "" && exp_ws != data_id {
+            return rr_err_code(409, "Conflict", "workspace_changed", "expected_workspace_mismatch", state)
+        }
+        let parsed = std.json.decode<DeleteRunsBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
+        if parsed.run_ids.len() == 0 {
+            return rr_err(400, "Bad Request", "empty_run_ids", state)
+        }
+        let next = state.clone()
+        let deleted: Vec<str> = []
+        let errors: Vec<str> = []
+        for target_id in parsed.run_ids {
+            let rid = target_id.trim()
+            if !is_valid_id(rid) {
+                errors.push(rid.clone())
+                continue
+            }
+            if next.runs.find_index({ r => r.id == rid }) is .Some(idx) {
+                let _ = next.runs.remove(idx) ?? return rr_err(500, "Internal Server Error", "delete_failed", state)
+                deleted.push(rid.clone())
+            } else {
+                errors.push(rid.clone())
+            }
+        }
+        return rr(200, "OK", "{\"ok\":true,\"deleted\":${std.json.encode(deleted)},\"pending\":[],\"errors\":${std.json.encode(errors)}}", next, deleted.len() > 0)
     }
-    if m == "GET" && p.starts_with("/api/runs/") && p.len() > 10 {
+    if m == "GET" && p.starts_with("/api/candidates/") && p.contains("/cases/") {
+        return rr_err(404, "Not Found", "candidate_not_found", state)
+    }
+    if m == "DELETE" && p.starts_with("/api/runs/") && p.len() > 10 && !p[10..p.len()].contains("/") {
+        let exp_ws = url_decode(query_param(req.query, "expected_workspace"))
+        if exp_ws != "" && exp_ws != data_id {
+            return rr_err_code(409, "Conflict", "workspace_changed", "expected_workspace_mismatch", state)
+        }
+        let rid = p[10..p.len()].clone()
+        if !is_valid_id(rid) { return rr_err(400, "Bad Request", "invalid_run_id", state) }
+        let next = state.clone()
+        let .Some(idx) = next.runs.find_index({ r => r.id == rid }) else { return rr_err(404, "Not Found", "run_not_found", state) }
+        let _ = next.runs.remove(idx) ?? return rr_err(500, "Internal Server Error", "delete_failed", state)
+        let deleted: Vec<str> = [rid]
+        return rr(200, "OK", "{\"ok\":true,\"deleted\":${std.json.encode(deleted)},\"pending\":[],\"errors\":[]}", next, true)
+    }
+    if m == "GET" && p.starts_with("/api/runs/") && p.len() > 10 && !p[10..p.len()].contains("/") {
         let rid = p[10..p.len()]
         for r in state.runs {
             if r.id != rid { continue }
@@ -1208,13 +1260,10 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
     if m == "GET" && p == "/api/data/export" {
         return rr(200, "OK", std.json.encode(state), state, false)
     }
-    if m == "POST" && p == "/api/data/export" {
-        return rr_not_implemented("zip_export_unsupported_use_get_api_data_export", state)
-    }
     if m == "POST" && p == "/api/data/import" {
         let probe = std.json.decode<ImportMetaProbe>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
         if probe.source != "" || probe.target != "" {
-            return rr_not_implemented("legacy_dir_import_unsupported", state)
+            return rr_err_code(400, "Bad Request", "legacy_dir_import_unsupported", "legacy_dir_import_unsupported", state)
         }
         let doc = std.json.Cursor.new(req.body)
         let _ = doc.field("projects") ?? return rr_err(400, "Bad Request", "invalid_import_payload", state)
@@ -1266,9 +1315,6 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
     if m == "GET" && (p == "/api/platform-accounts" || p == "/api/sync/conflicts") {
         return rr(200, "OK", "{\"items\":[],\"total\":0}", state, false)
     }
-    if m == "PUT" && p.starts_with("/api/platform-accounts/") && p.len() > 23 {
-        return rr_not_implemented("platform_account_update_not_implemented", state)
-    }
     if m == "GET" && p == "/api/load-tests" {
         return rr(200, "OK", "{\"items\":${std.json.encode(state.loads)},\"total\":${state.loads.len()}}", state, false)
     }
@@ -1314,8 +1360,6 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
                     })
                     return rr(200, "OK", knowledge_item_json(saved), next, true)
                 }
-            } else if tail == "/raw" && m == "POST" {
-                return rr_not_implemented("raw_material_upload_not_implemented", state)
             } else if tail.starts_with("/") && tail.len() > 1 {
                 let raw_kid = url_decode(tail[1..tail.len()].clone())
                 let kid = if raw_kid.ends_with(".md") && raw_kid.len() > 3 {
@@ -1387,13 +1431,6 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
     }
     if m == "GET" && p == "/api/sync" {
         return rr(200, "OK", "{\"ok\":true,\"sync_dir\":${std.json.encode(state.settings.sync_dir)},\"error_dir\":${std.json.encode(state.settings.error_dir)},\"conflicts\":[],\"files\":[],\"exports\":[],\"last_scan\":null}", state, false)
-    }
-    if m == "POST" && (p == "/api/sync/export" || p == "/api/sync/import" || p == "/api/sync/scan" || p == "/api/system/apply-patch") {
-        return rr_not_implemented("endpoint_unsupported_in_blood_cli", state)
-    }
-    let pm_export_pid = extract_project_subpath(p, "/postman")
-    if m == "GET" && pm_export_pid != "" {
-        return rr_not_implemented("postman_export_not_implemented", state)
     }
     let inv_pid = extract_project_subpath(p, "/inventory")
     if inv_pid != "" {
@@ -1742,7 +1779,7 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
         }
     }
     if m == "GET" && p.starts_with("/api/diagnostics/") && p.len() > 17 {
-        return rr(200, "OK", "{\"id\":${std.json.encode(p[17..p.len()])},\"status\":\"Completed\",\"result\":{\"ok\":true,\"workspace\":${std.json.encode(data_dir)}}}", state, false)
+        return rr_err(404, "Not Found", "diagnostic_not_found", state)
     }
     if m == "GET" && p.starts_with("/api/projects/") && p.ends_with("/script") {
         let inner = p[14..p.len() - 7].clone()
@@ -2005,9 +2042,14 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             } else if b.execute && b.project_id != "" && b.case_id != "" {
                                 let rid = if b.id != "" { b.id.clone() } else { "run_${std.sys.Clock.wall().ns}" }
                                 let (rc, rb) = execute_case_replay(data_dir, ReplayTarget {
-                                    project_id: b.project_id.clone(), case_id: b.case_id.clone(), run_id: rid
+                                    environment_id: b.environment_id.clone(),
+                                    account_id: b.account_id.clone(),
+                                    headed: b.headed,
+                                    project_id: b.project_id.clone(),
+                                    case_id: b.case_id.clone(),
+                                    run_id: rid
                                 })
-                                resp_out = http_json_response(if rc == 0 || rc == 1 { 200 } else { 400 }, "OK", rb)
+                                resp_out = http_json_response(if rc == 0 || rc == 1 { 200 } else { 400 }, if rc == 0 || rc == 1 { "OK" } else { "Bad Request" }, rb)
                             } else if b.id != "" {
                                 let (l_ok, fresh, l_err, l_msg) = store_load_state_ex(data_dir, store_mode)
                                 if l_ok {
@@ -2022,6 +2064,46 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                 } else { resp_out = store_err_http_response(l_err, l_msg) }
                             } else {
                                 resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_run_payload\"}")
+                            }
+                        }
+                    } else if req.method == "POST" && req.path.starts_with("/api/runs/") && req.path.ends_with("/rerun") && req.path.len() > 16 {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else if token != "" && !verify_host_bearer(token, req.auth) {
+                            resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
+                        } else {
+                            let src_rid = req.path[10..req.path.len() - 6].clone()
+                            if !is_valid_id(src_rid) {
+                                resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_run_id\"}")
+                            } else {
+                                let rb_opt: Option<RerunBody> = if req.body.trim() == "" {
+                                    .Some(RerunBody {})
+                                } else {
+                                    try { .Some(std.json.decode<RerunBody>(req.body)?) } catch { std.json.Bad { .. } => .None }
+                                }
+                                if rb_opt is .Some(rb) {
+                                    let (l_ok, fresh, l_err, l_msg) = store_load_state_ex(data_dir, store_mode)
+                                    if !l_ok {
+                                        resp_out = store_err_http_response(l_err, l_msg)
+                                    } else if fresh.runs.find_index({ r => r.id == src_rid }) is .Some(ridx) {
+                                        let orig = fresh.runs[ridx].clone()
+                                        let tgt_case = if rb.case_id.trim() != "" { rb.case_id.trim().clone() } else { orig.case_id.clone() }
+                                        let new_rid = "run_${std.sys.Clock.wall().ns}"
+                                        let (rc, rbody) = execute_case_replay(data_dir, ReplayTarget {
+                                            environment_id: rb.environment_id.clone(),
+                                            account_id: rb.account_id.clone(),
+                                            headed: rb.headed,
+                                            project_id: orig.project_id.clone(),
+                                            case_id: tgt_case,
+                                            run_id: new_rid.clone()
+                                        })
+                                        resp_out = http_json_response(if rc == 0 || rc == 1 { 200 } else { 400 }, if rc == 0 || rc == 1 { "OK" } else { "Bad Request" }, rbody)
+                                    } else {
+                                        resp_out = http_json_response(404, "Not Found", "{\"error\":\"run_not_found\"}")
+                                    }
+                                } else {
+                                    resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
+                                }
                             }
                         }
                     } else if req.method == "POST" && extract_project_subpath(req.path, "/report/xlsx") != "" {
@@ -2384,7 +2466,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                 resp_out = store_err_http_response(r_err, r_msg)
                             }
                         }
-                    } else if req.method == "GET" && (extract_project_subpath(req.path, "/coverage/matrix") != "" || extract_project_subpath(req.path, "/execution-tree") != "" || extract_project_subpath(req.path, "/report/view") != "" || extract_project_subpath(req.path, "/report") != "" || (req.path.starts_with("/api/runs/") && req.path.len() > 10 && !req.path.ends_with("/error-pack"))) {
+                    } else if req.method == "GET" && (extract_project_subpath(req.path, "/coverage/matrix") != "" || extract_project_subpath(req.path, "/execution-tree") != "" || extract_project_subpath(req.path, "/report/view") != "" || extract_project_subpath(req.path, "/report") != "" || (req.path.starts_with("/api/runs/") && req.path.len() > 10 && !req.path[10..req.path.len()].contains("/"))) {
                         if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else {
