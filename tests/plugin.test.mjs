@@ -25,6 +25,13 @@ test('host values support DSH refs, reject invalid ports and non-loopback endpoi
 });
 
 test('connection route, Skill, occupied port and lifecycle', async t => {
+  const prevToken = process.env.AUTOSKILL_HOST_TOKEN;
+  const tok = 'test-plugin-host-token-0123456789';
+  process.env.AUTOSKILL_HOST_TOKEN = tok;
+  t.after(() => {
+    if (prevToken === undefined) delete process.env.AUTOSKILL_HOST_TOKEN;
+    else process.env.AUTOSKILL_HOST_TOKEN = prevToken;
+  });
   const server=createServer((req,res)=>{res.writeHead(404);res.end()});
   server.listen(0,'127.0.0.1');
   await once(server,'listening');
@@ -46,7 +53,12 @@ test('connection route, Skill, occupied port and lifecycle', async t => {
   assert.equal(skill.name,'autoskill');
   assert.match(skill.content,/AUTOSKILL_DATA_DIR/);
   await request;
-  const status=async()=> (await (await route.fetch()).json()).status;
+  const makeReq = (headers = {}) => new Request('http://127.0.0.1/api/autoskill.host', { headers });
+  assert.equal((await route.fetch()).status, 401);
+  assert.equal((await route.fetch(makeReq())).status, 401);
+  assert.equal((await route.fetch(makeReq({ Authorization: 'Bearer wrong-token-value' }))).status, 401);
+  assert.equal((await route.fetch(makeReq({ Authorization: `Bearer ${tok}`, 'Sec-Fetch-Site': 'cross-site' }))).status, 403);
+  const status=async()=> (await (await route.fetch(makeReq({ Authorization: `Bearer ${tok}` }))).json()).status;
   for(let i=0;i<30 && await status()==='starting';i++) await delay(10);
   assert.equal(await status(),'occupied');
   for(const dispose of cleanup.reverse()) dispose();
@@ -136,6 +148,15 @@ test('buildRuntimeEnv enforces allowlist and sets AUTOSKILL_HOST_TOKEN', t => {
     AUTOSKILL_AI_MODEL: 'local-m',
     AUTOSKILL_AI_TIMEOUT_MS: '5000',
     AUTOSKILL_AI_ALLOWED_HOSTS: 'llm.internal',
+    AUTOSKILL_BROWSER_CLI_BIN: '/opt/agent-browser',
+    AUTOSKILL_PW_SESSION: 'sess-1',
+    HTTP_PROXY: 'http://proxy.internal:8080',
+    HTTPS_PROXY: 'http://proxy.internal:8443',
+    ALL_PROXY: 'socks5://proxy.internal:1080',
+    http_proxy: 'http://proxy.internal:8080',
+    https_proxy: 'http://proxy.internal:8443',
+    all_proxy: 'socks5://proxy.internal:1080',
+    NO_PROXY: 'corp.internal',
     AUTOSKILL_AI_API_KEY: 'sk-env-only-never-forwarded',
     OPENAI_API_KEY: 'sk-should-not-leak',
     AWS_SECRET_ACCESS_KEY: 'aws-secret',
@@ -152,11 +173,30 @@ test('buildRuntimeEnv enforces allowlist and sets AUTOSKILL_HOST_TOKEN', t => {
   assert.equal(generated.AUTOSKILL_AI_MODEL, 'local-m');
   assert.equal(generated.AUTOSKILL_AI_TIMEOUT_MS, '5000');
   assert.equal(generated.AUTOSKILL_AI_ALLOWED_HOSTS, 'llm.internal');
+  assert.equal(generated.AUTOSKILL_BROWSER_CLI_BIN, '/opt/agent-browser');
+  assert.equal(generated.AUTOSKILL_PW_SESSION, 'sess-1');
+  for (const pk of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
+    assert.equal(pk in generated, false);
+  }
+  for (const lb of ['corp.internal', '127.0.0.1', 'localhost', '::1']) {
+    assert.ok(generated.NO_PROXY.split(',').includes(lb));
+    assert.ok(generated.no_proxy.split(',').includes(lb));
+  }
   assert.equal('AUTOSKILL_AI_API_KEY' in generated, false);
   assert.equal('OPENAI_API_KEY' in generated, false);
   assert.equal('AWS_SECRET_ACCESS_KEY' in generated, false);
   assert.equal('UNRELATED_TOKEN' in generated, false);
   assert.match(generated.AUTOSKILL_HOST_TOKEN, /^[0-9a-f]{64}$/);
+
+  process.env.AUTOSKILL_ALLOW_PROXY = '1';
+  const withProxy = buildRuntimeEnv('/tmp/ws-proxy');
+  assert.equal(withProxy.HTTP_PROXY, 'http://proxy.internal:8080');
+  assert.equal(withProxy.HTTPS_PROXY, 'http://proxy.internal:8443');
+  assert.equal(withProxy.ALL_PROXY, 'socks5://proxy.internal:1080');
+  assert.equal(withProxy.http_proxy, 'http://proxy.internal:8080');
+  assert.equal(withProxy.https_proxy, 'http://proxy.internal:8443');
+  assert.equal(withProxy.all_proxy, 'socks5://proxy.internal:1080');
+  delete process.env.AUTOSKILL_ALLOW_PROXY;
 
   const explicit = buildRuntimeEnv('/tmp/ws-b', 'session-token-123');
   assert.equal(explicit.AUTOSKILL_HOST_TOKEN, 'session-token-123');
@@ -208,7 +248,8 @@ test('startup probe loop enforces hard timeout and stops stalled child', async t
     t.mock.restoreAll();
     syncBuiltinESMExports();
   });
-  process.env = { ...prevEnv, AUTOSKILL_BLOOD_BIN: fakeBin };
+  const tok = 'test-startup-probe-token-0123456789';
+  process.env = { ...prevEnv, AUTOSKILL_BLOOD_BIN: fakeBin, AUTOSKILL_HOST_TOKEN: tok };
 
   const child = new EventEmitter();
   child.exitCode = null;
@@ -246,10 +287,12 @@ test('startup probe loop enforces hard timeout and stops stalled child', async t
   await delay(120);
 
   assert.equal(spawnOptions.detached, process.platform !== 'win32');
-  assert.match(spawnOptions.env.AUTOSKILL_HOST_TOKEN, /^[0-9a-f]{64}$/);
+  assert.equal(spawnOptions.env.AUTOSKILL_HOST_TOKEN, tok);
   assert.equal(killCount, 1);
   assert.ok(warnings.some((m) => /timed out/i.test(m)));
-  const res = await route.fetch();
+  const res = await route.fetch(new Request('http://127.0.0.1/api/autoskill.host', {
+    headers: { Authorization: `Bearer ${tok}` },
+  }));
   assert.equal((await res.json()).status, 'offline');
   for (const dispose of cleanups.reverse()) dispose?.();
 });

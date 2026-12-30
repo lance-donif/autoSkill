@@ -108,6 +108,30 @@ function adaptBloodCasesToRows(bloodResp, spec) {
   });
 }
 
+const DELEGATE_ENV_ALLOWLIST = [
+  'PATH', 'Path', 'PATHEXT',
+  'HOME', 'USER', 'USERPROFILE', 'HOMEPATH', 'HOMEDRIVE',
+  'APPDATA', 'LOCALAPPDATA',
+  'TEMP', 'TMP', 'TMPDIR',
+  'SystemRoot', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'ComSpec',
+  'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ',
+  'AUTOSKILL_DATA_DIR', 'AUTOSKILL_ROOT', 'AUTOSKILL_BLOOD_BIN',
+  'AUTOSKILL_STORE_MODE', 'AUTOSKILL_VERSION_READ_MODE', 'AUTOSKILL_EVIDENCE_VIEW_MODE',
+  'AUTOSKILL_AI_MODE', 'AUTOSKILL_AI_BASE_URL', 'AUTOSKILL_AI_MODEL',
+  'AUTOSKILL_AI_TIMEOUT_MS', 'AUTOSKILL_AI_ALLOWED_HOSTS',
+  'AUTOSKILL_RG_BIN',
+  'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS',
+  'NO_PROXY', 'no_proxy',
+];
+
+function buildDelegateEnv() {
+  const env = {};
+  for (const key of DELEGATE_ENV_ALLOWLIST) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  return env;
+}
+
 function delegateToBlood(specPath, spec, context) {
   const bin = process.env.AUTOSKILL_BLOOD_BIN;
   if (!bin || !existsSync(bin)) return null;
@@ -119,7 +143,7 @@ function delegateToBlood(specPath, spec, context) {
     if (context && spec.project_id) {
       args.push('--project', spec.project_id);
     }
-    const out = execFileSync(bin, args, { encoding: 'utf8', env: process.env });
+    const out = execFileSync(bin, args, { encoding: 'utf8', env: buildDelegateEnv() });
     const parsed = JSON.parse(out);
     if (!parsed || parsed.ok !== true) return null;
     const rows = adaptBloodCasesToRows(parsed, spec);

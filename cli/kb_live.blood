@@ -275,7 +275,7 @@ priv fn kb_live_route(req: HttpRequest, stored: PersistedState, token: str, dir:
     if !(p.starts_with("/api/knowledge") || p.starts_with("/api/project-materials/") || p.starts_with("/api/projects/") && p.contains("/knowledge")) {
         return route_request_with_mode(req, stored, token, dir, mode)
     }
-    if !validate_request_boundary(req.host, req.origin) { return rr_err(403, "Forbidden", "untrusted_host_or_origin", stored) }
+    if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) { return rr_err(403, "Forbidden", "untrusted_host_or_origin", stored) }
     if store_mode == "readonly_legacy" || store_inspect_status(dir).format == "legacy_kv" {
         if req.method == "GET" { return route_request_with_mode(req, stored, token, dir, mode) }
         return rr_err(503, "Unavailable", "readonly_store", stored)

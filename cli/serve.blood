@@ -8,6 +8,7 @@ priv struct HttpRequest {
     origin: str
     auth: str
     idempotency_key: str = ""
+    sec_fetch_site: str = ""
     body: str
 }
 
@@ -293,6 +294,33 @@ priv fn query_param(query: str, key: str) -> str {
     ""
 }
 
+priv fn parse_diagnostics_verify(raw: str) -> (bool, bool) {
+    if raw.trim() == "" { return (true, false) }
+    try {
+        let doc = std.json.Cursor.new(raw)
+        if doc.kind()? != .Object { return (false, false) }
+        let mode_s = match doc.opt_field("mode")? {
+            .Some(f) => if f.kind()? == .Str { f.as_str()? } else { "" }
+            .None => ""
+        }
+        let action_s = match doc.opt_field("action")? {
+            .Some(f) => if f.kind()? == .Str { f.as_str()? } else { "" }
+            .None => ""
+        }
+        let kind_s = match doc.opt_field("kind")? {
+            .Some(f) => if f.kind()? == .Str { f.as_str()? } else { "" }
+            .None => ""
+        }
+        let verify_b = match doc.opt_field("verify")? {
+            .Some(f) => if f.kind()? == .Bool { f.as_bool()? } else { false }
+            .None => false
+        }
+        (true, verify_b || mode_s == "verify" || action_s == "verify" || kind_s == "verify" || raw.contains("\"verify\""))
+    } catch {
+        std.json.Bad { .. } => (false, false)
+    }
+}
+
 priv fn parse_http_request(raw: str) -> HttpRequest {
     let sep = raw.find("\r\n\r\n") ?? raw.len()
     let head = raw[0..sep].clone()
@@ -305,6 +333,7 @@ priv fn parse_http_request(raw: str) -> HttpRequest {
     let origin = ""
     let auth = ""
     let idem_key = ""
+    let sec_fetch_site = ""
     if lines.len() > 0 {
         let parts = trim_cr(lines[0]).split(" ")
         if parts.len() >= 1 { method = parts[0].trim().clone() }
@@ -326,10 +355,11 @@ priv fn parse_http_request(raw: str) -> HttpRequest {
             else if k == "origin" { origin = v }
             else if k == "authorization" { auth = v }
             else if k == "idempotency-key" { idem_key = v }
+            else if k == "sec-fetch-site" { sec_fetch_site = v }
         }
         i += 1
     }
-    HttpRequest { method: method, path: path, query: query, host: host, origin: origin, auth: auth, idempotency_key: idem_key, body: body }
+    HttpRequest { method: method, path: path, query: query, host: host, origin: origin, auth: auth, idempotency_key: idem_key, sec_fetch_site: sec_fetch_site, body: body }
 }
 
 priv fn http_typed_response(status_code: u64, reason: str, content_type: str, body: str) -> str {
@@ -760,11 +790,16 @@ priv fn scope_projects(state: PersistedState, ids: str) -> PersistedState {
 }
 
 priv fn route_request_with_mode(req: HttpRequest, stored: PersistedState, required_token: str, data_dir: str, version_mode: str) -> RouteResult needs { std.sys.Clock } {
-    if !validate_request_boundary(req.host, req.origin) {
+    if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
         return rr_err(403, "Forbidden", "untrusted_host_or_origin", stored)
     }
     let is_write = req.method == "POST" || req.method == "PUT" || req.method == "PATCH" || req.method == "DELETE"
-    if is_write && required_token != "" && !verify_host_bearer(required_token, req.auth) {
+    let is_sensitive_read = req.method == "GET" && (
+        req.path == "/api/data/export"
+        || req.path == "/api/secrets"
+        || (req.path.starts_with("/api/secrets/") && req.path.len() > 13)
+    )
+    if (is_write || is_sensitive_read) && required_token != "" && !verify_host_bearer(required_token, req.auth) {
         return rr_err(401, "Unauthorized", "invalid_or_missing_bearer_token", stored)
     }
     let m = req.method
@@ -1408,7 +1443,11 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
         return rr(200, "OK", std.json.encode(next.projects[idx]), next, true)
     }
     let cov_pid = extract_project_subpath(p, "/coverage/matrix")
-    if m == "GET" && cov_pid != "" { return rr(200, "OK", build_coverage_matrix_json_mode(state, cov_pid, version_mode), state, false) }
+    if m == "GET" && cov_pid != "" {
+        if !is_valid_id(cov_pid) { return rr_err(400, "Bad Request", "invalid_project_id", state) }
+        if find_project_index(state.projects, cov_pid) is .None { return rr_err(404, "Not Found", "project_not_found", state) }
+        return rr(200, "OK", build_coverage_matrix_json_mode(state, cov_pid, version_mode), state, false)
+    }
     let gap_pid = extract_project_subpath(p, "/coverage/gaps")
     if m == "GET" && gap_pid != "" {
         let gitems = ""
@@ -1435,7 +1474,11 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
         return rr(200, "OK", "{\"ok\":true,\"project_id\":${std.json.encode(gap_pid)},\"gaps\":[$gitems],\"total\":$gcnt}", state, false)
     }
     let et_pid = extract_project_subpath(p, "/execution-tree")
-    if m == "GET" && et_pid != "" { return rr(200, "OK", build_execution_tree_json(state, et_pid), state, false) }
+    if m == "GET" && et_pid != "" {
+        if !is_valid_id(et_pid) { return rr_err(400, "Bad Request", "invalid_project_id", state) }
+        if find_project_index(state.projects, et_pid) is .None { return rr_err(404, "Not Found", "project_not_found", state) }
+        return rr(200, "OK", build_execution_tree_json(state, et_pid), state, false)
+    }
     let dg_pid = extract_project_subpath(p, "/design/generate")
     if m == "POST" && dg_pid != "" {
         if !is_valid_id(dg_pid) { return rr_err(400, "Bad Request", "invalid_project_id", state) }
@@ -1458,11 +1501,14 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
     }
     let rpt_view_pid = extract_project_subpath(p, "/report/view")
     if m == "GET" && rpt_view_pid != "" {
+        if !is_valid_id(rpt_view_pid) { return rr_err(400, "Bad Request", "invalid_project_id", state) }
         let .Some(pidx) = find_project_index(state.projects, rpt_view_pid) else { return rr_err(404, "Not Found", "project_not_found", state) }
         return rr(200, "OK", build_report_view_json_mode(state, rpt_view_pid, state.projects[pidx], version_mode), state, false)
     }
     let rpt_pid = extract_project_subpath(p, "/report")
     if m == "GET" && rpt_pid != "" {
+        if !is_valid_id(rpt_pid) { return rr_err(400, "Bad Request", "invalid_project_id", state) }
+        if find_project_index(state.projects, rpt_pid) is .None { return rr_err(404, "Not Found", "project_not_found", state) }
         let (ct, body) = build_report(state, rpt_pid, query_param(req.query, "part"))
         return RouteResult { response: http_typed_response(200, "OK", ct, body), state: state.clone(), dirty: false }
     }
@@ -1842,12 +1888,16 @@ priv fn store_err_http_response(err: StoreError, msg: str) -> str {
 }
 
 priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client } {
+    let token = std.sys.Env.var("AUTOSKILL_HOST_TOKEN") ?? ""
+    if token != "" && token.len() < 16 {
+        let _ = write_json_line("{\"error\":\"invalid_host_token\",\"reason\":\"AUTOSKILL_HOST_TOKEN must be at least 16 characters\"}")
+        return 2
+    }
     let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port: port }
     let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 }) catch {
         std.sys.IoError { .. } => { let _ = write_json_line("{\"error\":\"bind_failed\",\"port\":$port}"); return 3 }
     }
     defer std.sys.Net.close_quiet(move listener)
-    let token = std.sys.Env.var("AUTOSKILL_HOST_TOKEN") ?? ""
     let ui_dir = std.sys.Env.var("AUTOSKILL_UI_DIR") ?? "frontend"
     let version_mode = normalize_version_mode(std.sys.Env.var("AUTOSKILL_VERSION_READ_MODE") ?? "")
     let evidence_view_mode = normalize_evidence_view_mode(std.sys.Env.var("AUTOSKILL_EVIDENCE_VIEW_MODE") ?? "")
@@ -1911,7 +1961,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                     let req = parse_http_request(raw)
                     if req.path.starts_with("/api/tasks") && req.method != "GET" { tick = 0 }
                     if req.method == "GET" && is_static_ui_path(req.path) {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else {
                             let asset = resolve_ui_asset_path(ui_dir, req.path)
@@ -1920,7 +1970,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             else { resp_out = http_typed_response(200, "OK", static_content_type(asset), std.sys.Fs.read_text(asset) ?? "") }
                         }
                     } else if req.method == "GET" && req.path.starts_with("/api/runs/") && req.path.contains("/screenshots/") {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else if run_screenshot(data_dir, req.path) is .Some(png) {
                             image = png
@@ -1929,7 +1979,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             resp_out = http_json_response(404, "Not Found", "{\"error\":\"screenshot_not_found\"}")
                         }
                     } else if req.method == "POST" && req.path == "/api/browser/run-pw" {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
@@ -1943,7 +1993,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             }
                         }
                     } else if req.method == "POST" && req.path == "/api/runs" {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
@@ -1975,7 +2025,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             }
                         }
                     } else if req.method == "POST" && extract_project_subpath(req.path, "/report/xlsx") != "" {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
@@ -1984,7 +2034,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             resp_out = workbook_response_mode(data_dir, pid, version_mode, evidence_view_mode)
                         }
                     } else if req.method == "POST" && req.path == "/api/load-tests" {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
@@ -1993,43 +2043,48 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             resp_out = http_json_response(code, if code == 200 { "OK" } else { "Error" }, body)
                         } else { resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_load_plan\"}") }
                     } else if req.method == "POST" && req.path == "/api/diagnostics" {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
-                        } else if req.body.contains("\"verify\"") {
-                            let req_files = ["package.json", "cordis.patch.yml", "plugin/index.js", "plugin/client.js", "frontend/index.html", "skills/autoskill/SKILL.md"]
-                            let miss = ""
-                            let mcnt: u64 = 0
-                            for rf in req_files {
-                                if !(std.sys.Fs.exists(bundle_path(rf)) ?? false) {
-                                    if mcnt > 0 { miss.push(",") }
-                                    miss.push(std.json.encode(rf))
-                                    mcnt += 1
-                                }
-                            }
-                            let ok_v = mcnt == 0
-                            let body = "{\"id\":\"diag-$served\",\"status\":\"Completed\",\"result\":{\"ok\":$ok_v,\"files\":${req_files.len()},\"missing\":[$miss],\"changed\":[]}}"
-                            resp_out = http_json_response(200, "OK", body)
                         } else {
-                            let has_browser = browser_installed()
-                            let db_ok = writable_directory(data_dir)
-                            let ab_res = ab_resolve_bin()
-                            let has_ab = (ab_res.source == "env" && (std.sys.Fs.exists(ab_res.bin) ?? false))
-                                || ab_res.source == "bundle"
-                                || ab_res.source == "path"
-                            let has_pw = has_ab
-                            let has_marrow = (match std.sys.Env.var_non_empty("AUTOSKILL_MARROW_BIN") { .Some(mp) => std.sys.Fs.exists(mp) ?? false, .None => false })
-                                || (std.sys.Fs.exists(bundle_path("marrow_run")) ?? false)
-                                || (std.sys.Fs.exists(bundle_path("marrow_run.exe")) ?? false)
-                                || (std.sys.Fs.exists("/tmp/autoskill-marrow-run") ?? false)
-                                || (std.sys.which("marrow_run", .BinaryOnly) is .Some(_))
-                            let ok_all = has_browser && db_ok && has_pw
-                            let body = "{\"id\":\"diag-$served\",\"status\":\"Completed\",\"result\":{\"ok\":$ok_all,\"bundled_runtime\":true,\"workspace\":${std.json.encode(data_dir)},\"modules\":{\"browser\":$has_browser,\"db_writable\":$db_ok,\"agent_browser\":$has_ab,\"marrow_captcha\":$has_marrow}}}"
-                            resp_out = http_json_response(200, "OK", body)
+                            let (diag_ok, diag_verify) = parse_diagnostics_verify(req.body)
+                            if !diag_ok {
+                                resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
+                            } else if diag_verify {
+                                let req_files = ["package.json", "cordis.patch.yml", "plugin/index.js", "plugin/client.js", "frontend/index.html", "skills/autoskill/SKILL.md"]
+                                let miss = ""
+                                let mcnt: u64 = 0
+                                for rf in req_files {
+                                    if !(std.sys.Fs.exists(bundle_path(rf)) ?? false) {
+                                        if mcnt > 0 { miss.push(",") }
+                                        miss.push(std.json.encode(rf))
+                                        mcnt += 1
+                                    }
+                                }
+                                let ok_v = mcnt == 0
+                                let body = "{\"id\":\"diag-$served\",\"status\":\"Completed\",\"result\":{\"ok\":$ok_v,\"files\":${req_files.len()},\"missing\":[$miss],\"changed\":[]}}"
+                                resp_out = http_json_response(200, "OK", body)
+                            } else {
+                                let has_browser = browser_installed()
+                                let db_ok = writable_directory(data_dir)
+                                let ab_res = ab_resolve_bin()
+                                let has_ab = (ab_res.source == "env" && (std.sys.Fs.exists(ab_res.bin) ?? false))
+                                    || ab_res.source == "bundle"
+                                    || ab_res.source == "path"
+                                let has_pw = has_ab
+                                let has_marrow = (match std.sys.Env.var_non_empty("AUTOSKILL_MARROW_BIN") { .Some(mp) => std.sys.Fs.exists(mp) ?? false, .None => false })
+                                    || (std.sys.Fs.exists(bundle_path("marrow_run")) ?? false)
+                                    || (std.sys.Fs.exists(bundle_path("marrow_run.exe")) ?? false)
+                                    || (std.sys.Fs.exists("/tmp/autoskill-marrow-run") ?? false)
+                                    || (std.sys.which("marrow_run", .BinaryOnly) is .Some(_))
+                                let ok_all = has_browser && db_ok && has_pw
+                                let body = "{\"id\":\"diag-$served\",\"status\":\"Completed\",\"result\":{\"ok\":$ok_all,\"bundled_runtime\":true,\"workspace\":${std.json.encode(data_dir)},\"modules\":{\"browser\":$has_browser,\"db_writable\":$db_ok,\"agent_browser\":$has_ab,\"marrow_captcha\":$has_marrow}}}"
+                                resp_out = http_json_response(200, "OK", body)
+                            }
                         }
                     } else if req.method == "GET" && req.path == "/api/tasks/queue" {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else {
                             let q_pid = query_param(req.query, "project_id")
@@ -2039,7 +2094,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             resp_out = http_json_response(qc, if qc == 200 { "OK" } else { "Error" }, qbody)
                         }
                     } else if req.method == "GET" && req.path.starts_with("/api/tasks/jobs/") && !req.path[16..req.path.len()].contains("/") {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else {
                             let jid = req.path[16..req.path.len()].clone()
@@ -2047,41 +2102,65 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             resp_out = http_json_response(jc, if jc == 200 { "OK" } else if jc == 404 { "Not Found" } else { "Error" }, jbody)
                         }
                     } else if req.method == "POST" && req.path.starts_with("/api/tasks/jobs/") && req.path.ends_with("/cancel") {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
                         } else {
                             let jid = req.path[16..req.path.len() - 7].clone()
-                            let cb = std.json.decode<TwCancelBody>(if req.body.trim() != "" { req.body } else { "{}" }) ?? TwCancelBody {}
-                            let has_rev = (cb.expected_revision is .Some(_)) || (cb.revision is .Some(_))
-                            let exp_rev = match cb.expected_revision { .Some(v) => v, .None => match cb.revision { .Some(v2) => v2, .None => 0 } }
-                            let (cc, cbody) = tw_cancel_job(data_dir, jid, cb.project_id, has_rev, exp_rev)
-                            resp_out = http_json_response(cc, if cc == 200 { "OK" } else if cc == 409 { "Conflict" } else if cc == 404 { "Not Found" } else { "Error" }, cbody)
+                            let cb_opt: Option<TwCancelBody> = if req.body.trim() == "" {
+                                .Some(TwCancelBody {})
+                            } else {
+                                try { .Some(std.json.decode<TwCancelBody>(req.body)?) } catch { std.json.Bad { .. } => .None }
+                            }
+                            if cb_opt is .Some(cb) {
+                                let has_rev = (cb.expected_revision is .Some(_)) || (cb.revision is .Some(_))
+                                let exp_rev = match cb.expected_revision { .Some(v) => v, .None => match cb.revision { .Some(v2) => v2, .None => 0 } }
+                                let (cc, cbody) = tw_cancel_job(data_dir, jid, cb.project_id, has_rev, exp_rev)
+                                resp_out = http_json_response(cc, if cc == 200 { "OK" } else if cc == 409 { "Conflict" } else if cc == 404 { "Not Found" } else { "Error" }, cbody)
+                            } else {
+                                resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
+                            }
                         }
                     } else if req.method == "POST" && req.path.starts_with("/api/tasks/jobs/") && req.path.ends_with("/reconcile") {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
                         } else {
                             let jid = req.path[16..req.path.len() - 10].clone()
-                            let rb = std.json.decode<TwReconcileBody>(if req.body.trim() != "" { req.body } else { "{}" }) ?? TwReconcileBody {}
-                            let (rc, rbody) = tw_reconcile_job(data_dir, jid, rb.project_id, rb.observed_applied, rb.is_final_step)
-                            resp_out = http_json_response(rc, if rc == 200 { "OK" } else if rc == 409 { "Conflict" } else if rc == 404 { "Not Found" } else { "Error" }, rbody)
+                            let rb_opt: Option<TwReconcileBody> = if req.body.trim() == "" {
+                                .Some(TwReconcileBody {})
+                            } else {
+                                try { .Some(std.json.decode<TwReconcileBody>(req.body)?) } catch { std.json.Bad { .. } => .None }
+                            }
+                            if rb_opt is .Some(rb) {
+                                let (rc, rbody) = tw_reconcile_job(data_dir, jid, rb.project_id, rb.observed_applied, rb.is_final_step)
+                                resp_out = http_json_response(rc, if rc == 200 { "OK" } else if rc == 409 { "Conflict" } else if rc == 404 { "Not Found" } else { "Error" }, rbody)
+                            } else {
+                                resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
+                            }
                         }
                     } else if req.method == "POST" && req.path == "/api/tasks/worker/pause" {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
                         } else {
-                            let pb = std.json.decode<TwPauseBody>(if req.body.trim() != "" { req.body } else { "{}" }) ?? TwPauseBody {}
-                            let (pok, pbody) = tw_set_paused_ex(data_dir, true, pb.reason, "http")
-                            resp_out = http_json_response(if pok { 200 } else { 500 }, if pok { "OK" } else { "Error" }, pbody)
+                            let pb_opt: Option<TwPauseBody> = if req.body.trim() == "" {
+                                .Some(TwPauseBody {})
+                            } else {
+                                try { .Some(std.json.decode<TwPauseBody>(req.body)?) } catch { std.json.Bad { .. } => .None }
+                            }
+                            if pb_opt is .Some(pb) {
+                                let (pok, pbody) = tw_set_paused_ex(data_dir, true, pb.reason, "http")
+                                resp_out = http_json_response(if pok { 200 } else { 500 }, if pok { "OK" } else { "Error" }, pbody)
+                            } else {
+                                resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
+                            }
                         }
                     } else if req.method == "POST" && req.path == "/api/tasks/worker/resume" {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
@@ -2090,7 +2169,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             resp_out = http_json_response(if rok { 200 } else { 500 }, if rok { "OK" } else { "Error" }, rbody)
                         }
                     } else if req.method == "GET" && req.path.starts_with("/api/tasks/") && req.path.ends_with("/status") {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else {
                             let tid = req.path[11..req.path.len() - 7].clone()
@@ -2098,43 +2177,67 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             resp_out = http_json_response(sc, if sc == 200 { "OK" } else if sc == 404 { "Not Found" } else { "Error" }, sbody)
                         }
                     } else if req.method == "POST" && req.path.starts_with("/api/tasks/") && req.path.ends_with("/cancel") {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
                         } else {
                             let tid = req.path[11..req.path.len() - 7].clone()
-                            let cb = std.json.decode<TwCancelBody>(if req.body.trim() != "" { req.body } else { "{}" }) ?? TwCancelBody {}
-                            let target = if cb.job_id.trim() != "" { cb.job_id.clone() } else { tid }
-                            let has_rev = (cb.expected_revision is .Some(_)) || (cb.revision is .Some(_))
-                            let exp_rev = match cb.expected_revision { .Some(v) => v, .None => match cb.revision { .Some(v2) => v2, .None => 0 } }
-                            let (cc, cbody) = tw_cancel_job(data_dir, target, cb.project_id, has_rev, exp_rev)
-                            resp_out = http_json_response(cc, if cc == 200 { "OK" } else if cc == 409 { "Conflict" } else if cc == 404 { "Not Found" } else { "Error" }, cbody)
+                            let cb_opt: Option<TwCancelBody> = if req.body.trim() == "" {
+                                .Some(TwCancelBody {})
+                            } else {
+                                try { .Some(std.json.decode<TwCancelBody>(req.body)?) } catch { std.json.Bad { .. } => .None }
+                            }
+                            if cb_opt is .Some(cb) {
+                                let target = if cb.job_id.trim() != "" { cb.job_id.clone() } else { tid }
+                                let has_rev = (cb.expected_revision is .Some(_)) || (cb.revision is .Some(_))
+                                let exp_rev = match cb.expected_revision { .Some(v) => v, .None => match cb.revision { .Some(v2) => v2, .None => 0 } }
+                                let (cc, cbody) = tw_cancel_job(data_dir, target, cb.project_id, has_rev, exp_rev)
+                                resp_out = http_json_response(cc, if cc == 200 { "OK" } else if cc == 409 { "Conflict" } else if cc == 404 { "Not Found" } else { "Error" }, cbody)
+                            } else {
+                                resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
+                            }
                         }
                     } else if req.method == "POST" && req.path.starts_with("/api/tasks/") && req.path.ends_with("/reconcile") {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
                         } else {
                             let tid = req.path[11..req.path.len() - 10].clone()
-                            let rb = std.json.decode<TwReconcileBody>(if req.body.trim() != "" { req.body } else { "{}" }) ?? TwReconcileBody {}
-                            let target = if rb.job_id.trim() != "" { rb.job_id.clone() } else { tid }
-                            let (rc, rbody) = tw_reconcile_job(data_dir, target, rb.project_id, rb.observed_applied, rb.is_final_step)
-                            resp_out = http_json_response(rc, if rc == 200 { "OK" } else if rc == 409 { "Conflict" } else if rc == 404 { "Not Found" } else { "Error" }, rbody)
+                            let rb_opt: Option<TwReconcileBody> = if req.body.trim() == "" {
+                                .Some(TwReconcileBody {})
+                            } else {
+                                try { .Some(std.json.decode<TwReconcileBody>(req.body)?) } catch { std.json.Bad { .. } => .None }
+                            }
+                            if rb_opt is .Some(rb) {
+                                let target = if rb.job_id.trim() != "" { rb.job_id.clone() } else { tid }
+                                let (rc, rbody) = tw_reconcile_job(data_dir, target, rb.project_id, rb.observed_applied, rb.is_final_step)
+                                resp_out = http_json_response(rc, if rc == 200 { "OK" } else if rc == 409 { "Conflict" } else if rc == 404 { "Not Found" } else { "Error" }, rbody)
+                            } else {
+                                resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
+                            }
                         }
                     } else if req.method == "POST" && req.path.starts_with("/api/tasks/") && req.path.ends_with("/pause") {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
                         } else {
-                            let pb = std.json.decode<TwPauseBody>(if req.body.trim() != "" { req.body } else { "{}" }) ?? TwPauseBody {}
-                            let (pok, pbody) = tw_set_paused_ex(data_dir, true, pb.reason, "http")
-                            resp_out = http_json_response(if pok { 200 } else { 500 }, if pok { "OK" } else { "Error" }, pbody)
+                            let pb_opt: Option<TwPauseBody> = if req.body.trim() == "" {
+                                .Some(TwPauseBody {})
+                            } else {
+                                try { .Some(std.json.decode<TwPauseBody>(req.body)?) } catch { std.json.Bad { .. } => .None }
+                            }
+                            if pb_opt is .Some(pb) {
+                                let (pok, pbody) = tw_set_paused_ex(data_dir, true, pb.reason, "http")
+                                resp_out = http_json_response(if pok { 200 } else { 500 }, if pok { "OK" } else { "Error" }, pbody)
+                            } else {
+                                resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
+                            }
                         }
                     } else if req.method == "POST" && req.path.starts_with("/api/tasks/") && req.path.ends_with("/resume") {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
@@ -2143,7 +2246,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             resp_out = http_json_response(if rok { 200 } else { 500 }, if rok { "OK" } else { "Error" }, rbody)
                         }
                     } else if req.method == "POST" && req.path.starts_with("/api/tasks/") && req.path.ends_with("/recover") {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
@@ -2152,7 +2255,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             resp_out = http_json_response(200, "OK", "{\"ok\":true,\"interrupted\":$intr_n,\"retries_spawned\":$ret_n}")
                         }
                     } else if req.method == "DELETE" && req.path.starts_with("/api/tasks/") && req.path.len() > 11 && !req.path[11..req.path.len()].contains("/") {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
@@ -2193,7 +2296,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             }
                         }
                     } else if req.method == "POST" && req.path.starts_with("/api/tasks/") && req.path.ends_with("/run") {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
@@ -2234,7 +2337,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             }
                         }
                     } else if req.method == "POST" && req.path == "/api/projects" {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
@@ -2253,7 +2356,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             }
                         }
                     } else if req.method == "GET" && req.path == "/api/data/status" {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
@@ -2269,7 +2372,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             }
                         }
                     } else if req.method == "GET" && req.path == "/api/state-revision" {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
@@ -2282,7 +2385,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             }
                         }
                     } else if req.method == "GET" && (extract_project_subpath(req.path, "/coverage/matrix") != "" || extract_project_subpath(req.path, "/execution-tree") != "" || extract_project_subpath(req.path, "/report/view") != "" || extract_project_subpath(req.path, "/report") != "" || (req.path.starts_with("/api/runs/") && req.path.len() > 10 && !req.path.ends_with("/error-pack"))) {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else {
                             let (l_ok, fresh, l_err, l_msg) = store_load_state_ex(data_dir, store_mode)
@@ -2290,15 +2393,29 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                 resp_out = store_err_http_response(l_err, l_msg)
                             } else if extract_project_subpath(req.path, "/coverage/matrix") != "" {
                                 let pid = extract_project_subpath(req.path, "/coverage/matrix")
-                                let snap = build_evidence_snapshot(data_dir, fresh, pid, version_mode, evidence_view_mode)
-                                resp_out = http_json_response(200, "OK", ev_coverage_matrix_json(snap))
+                                if !is_valid_id(pid) {
+                                    resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}")
+                                } else if find_project_index(fresh.projects, pid) is .Some(_) {
+                                    let snap = build_evidence_snapshot(data_dir, fresh, pid, version_mode, evidence_view_mode)
+                                    resp_out = http_json_response(200, "OK", ev_coverage_matrix_json(snap))
+                                } else {
+                                    resp_out = http_json_response(404, "Not Found", "{\"error\":\"project_not_found\"}")
+                                }
                             } else if extract_project_subpath(req.path, "/execution-tree") != "" {
                                 let pid = extract_project_subpath(req.path, "/execution-tree")
-                                let snap = build_evidence_snapshot(data_dir, fresh, pid, version_mode, evidence_view_mode)
-                                resp_out = http_json_response(200, "OK", ev_execution_tree_json(snap))
+                                if !is_valid_id(pid) {
+                                    resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}")
+                                } else if find_project_index(fresh.projects, pid) is .Some(_) {
+                                    let snap = build_evidence_snapshot(data_dir, fresh, pid, version_mode, evidence_view_mode)
+                                    resp_out = http_json_response(200, "OK", ev_execution_tree_json(snap))
+                                } else {
+                                    resp_out = http_json_response(404, "Not Found", "{\"error\":\"project_not_found\"}")
+                                }
                             } else if extract_project_subpath(req.path, "/report/view") != "" {
                                 let pid = extract_project_subpath(req.path, "/report/view")
-                                if find_project_index(fresh.projects, pid) is .Some(pidx) {
+                                if !is_valid_id(pid) {
+                                    resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}")
+                                } else if find_project_index(fresh.projects, pid) is .Some(pidx) {
                                     let snap = build_evidence_snapshot(data_dir, fresh, pid, version_mode, evidence_view_mode)
                                     resp_out = http_json_response(200, "OK", ev_report_view_json(fresh, snap, fresh.projects[pidx]))
                                 } else {
@@ -2306,9 +2423,15 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                 }
                             } else if extract_project_subpath(req.path, "/report") != "" {
                                 let pid = extract_project_subpath(req.path, "/report")
-                                let snap = build_evidence_snapshot(data_dir, fresh, pid, version_mode, evidence_view_mode)
-                                let (ct, body) = ev_build_report_response(snap, query_param(req.query, "part"))
-                                resp_out = http_typed_response(200, "OK", ct, body)
+                                if !is_valid_id(pid) {
+                                    resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}")
+                                } else if find_project_index(fresh.projects, pid) is .Some(_) {
+                                    let snap = build_evidence_snapshot(data_dir, fresh, pid, version_mode, evidence_view_mode)
+                                    let (ct, body) = ev_build_report_response(snap, query_param(req.query, "part"))
+                                    resp_out = http_typed_response(200, "OK", ct, body)
+                                } else {
+                                    resp_out = http_json_response(404, "Not Found", "{\"error\":\"project_not_found\"}")
+                                }
                             } else {
                                 let rid = req.path[10..req.path.len()].clone()
                                 let (code, status_txt, rbody) = build_run_detail_with_evidence(data_dir, fresh, rid, version_mode, evidence_view_mode)
@@ -2316,7 +2439,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             }
                         }
                     } else if req.method == "GET" && extract_project_subpath(req.path, "/knowledge/metrics") != "" {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else {
                             let km_pid = url_decode(extract_project_subpath(req.path, "/knowledge/metrics"))
@@ -2328,7 +2451,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             resp_out = http_json_response(kc.to_u64(), ks, kbody)
                         }
                     } else if req.method == "POST" && extract_project_subpath(req.path, "/design/generate") != "" {
-                        if !validate_request_boundary(req.host, req.origin) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")

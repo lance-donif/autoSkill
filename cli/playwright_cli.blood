@@ -6,11 +6,11 @@ priv fn pw_env() -> Vec<str> needs { std.sys.Env } {
                 "ProgramFiles", "ProgramFiles(x86)", "CommonProgramFiles", "NODE_PATH",
                 "LOCALAPPDATA", "APPDATA", "TMP", "TEMP", "TMPDIR", "LANG", "LC_ALL",
                 "DISPLAY", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "DBUS_SESSION_BUS_ADDRESS",
-                "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
                 "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
                 "PLAYWRIGHT_BROWSERS_PATH", "AUTOSKILL_BROWSER_PATH"] {
         if std.sys.Env.var_non_empty(key) is .Some(v) { env.push("$key=$v") }
     }
+    append_safe_proxy_env(mut env)
     env
 }
 

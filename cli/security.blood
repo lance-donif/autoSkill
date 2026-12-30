@@ -81,11 +81,30 @@ priv fn url_origin_path(u: str) -> str {
     s[0..end].clone()
 }
 
+priv fn is_valid_loopback_port(port_s: str) -> bool {
+    if port_s == "" || port_s.len() > 5 { return false }
+    let i: u64 = 0
+    while i < port_s.len() {
+        let b = port_s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+        i += 1
+    }
+    let p = std.num.parse_u64(port_s) ?? 0
+    p >= 1 && p <= 65535
+}
+
 priv fn is_loopback_host(host: str) -> bool {
     let h = host.trim()
-    h == "127.0.0.1" || h.starts_with("127.0.0.1:")
-        || h == "localhost" || h.starts_with("localhost:")
-        || h == "[::1]" || h.starts_with("[::1]:")
+    if h == "127.0.0.1" || h == "localhost" || h == "[::1]" { return true }
+    if h.starts_with("127.0.0.1:") { return is_valid_loopback_port(h[10..h.len()]) }
+    if h.starts_with("localhost:") { return is_valid_loopback_port(h[10..h.len()]) }
+    if h.starts_with("[::1]:") { return is_valid_loopback_port(h[6..h.len()]) }
+    false
+}
+
+priv fn is_allowed_sec_fetch_site(sec_fetch_site: str) -> bool {
+    let s = std.text.ascii_lower_str(sec_fetch_site.trim())
+    s == "" || s == "same-origin" || s == "none"
 }
 
 priv fn validate_request_boundary(host: str, origin: str) -> bool {
@@ -94,6 +113,11 @@ priv fn validate_request_boundary(host: str, origin: str) -> bool {
         return origin == "http://$host"
     }
     true
+}
+
+priv fn validate_request_boundary_ex(host: str, origin: str, sec_fetch_site: str) -> bool {
+    if !validate_request_boundary(host, origin) { return false }
+    is_allowed_sec_fetch_site(sec_fetch_site)
 }
 
 priv fn default_csp_header() -> str {
@@ -468,15 +492,17 @@ priv fn has_shell_metachar(s: str) -> bool {
 }
 
 priv fn validate_pw_command(cmd: str, flag_arg: str) -> bool {
-    if cmd.trim() == "" || has_shell_metachar(cmd) { return false }
-    let norm = std.text.ascii_lower_str(cmd.trim().replace("\\", "/"))
+    let trimmed_cmd = cmd.trim()
+    if trimmed_cmd == "" || trimmed_cmd.starts_with("-") || has_shell_metachar(cmd) { return false }
+    let norm = std.text.ascii_lower_str(trimmed_cmd.replace("\\", "/"))
     let parts = norm.split("/")
     let base = if parts.len() == 0 { "" } else { parts[parts.len() - 1] }
     if base == "install" || base == "uninstall" || base == "upgrade" || base == "update" || base == "doctor"
         || base == "skills" || base == "connect" || base == "dashboard" || base == "auth"
         || base == "state" || base == "cookies" || base == "storage" || base == "network"
         || base == "record" || base == "flow" || base == "mcp" || base == "chat"
-        || base == "batch" || base == "pdf" || base == "har" || base == "download" {
+        || base == "batch" || base == "pdf" || base == "har" || base == "download"
+        || base == "profiles" {
         return false
     }
     if flag_arg != "" {
@@ -498,7 +524,8 @@ priv fn validate_pw_command(cmd: str, flag_arg: str) -> bool {
             if key == "--provider" || key == "-p" || key == "--proxy" || key == "--cdp"
                 || key == "--auto-connect" || key == "--config" || key == "--executable-path"
                 || key == "--args" || key == "--allowed-domains" || key == "--state"
-                || key == "--profile" || key == "--session" || key == "--headers"
+                || key == "--profile" || key == "--session" || key == "--session-name"
+                || key == "--action-policy" || key == "--download-path" || key == "--headers"
                 || key == "--extension" || key == "--init-script" || key == "--restore"
                 || key == "--capture" || key == "--namespace" || key == "--engine"
                 || key == "--ignore-https-errors" || key == "--insecure" || key == "-k"
@@ -508,6 +535,48 @@ priv fn validate_pw_command(cmd: str, flag_arg: str) -> bool {
         }
     }
     true
+}
+
+priv fn merge_no_proxy_loopback(raw: str) -> str {
+    let out: Vec<str> = []
+    if raw.trim() != "" {
+        for part in raw.split(",") {
+            let p = part.trim()
+            if p != "" { out.push(p.clone()) }
+        }
+    }
+    for lb in ["127.0.0.1", "localhost", "::1"] {
+        let has = false
+        for item in out {
+            if std.text.ascii_lower_str(item) == lb { has = true; break }
+        }
+        if !has { out.push(lb.clone()) }
+    }
+    let joined = ""
+    let i: u64 = 0
+    while i < out.len() {
+        if i > 0 { joined.push(",") }
+        joined.push(out[i])
+        i += 1
+    }
+    joined
+}
+
+priv fn append_safe_proxy_env(mut env: Vec<str>) needs { std.sys.Env } {
+    let allow = (std.sys.Env.var_non_empty("AUTOSKILL_ALLOW_PROXY") ?? "") == "1"
+    if allow {
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+            if std.sys.Env.var_non_empty(key) is .Some(v) {
+                env.push("$key=$v")
+            }
+        }
+    }
+    let np_upper = std.sys.Env.var_non_empty("NO_PROXY") ?? ""
+    let np_lower = std.sys.Env.var_non_empty("no_proxy") ?? ""
+    let merged_upper = merge_no_proxy_loopback(if np_upper != "" { np_upper } else { np_lower })
+    let merged_lower = merge_no_proxy_loopback(if np_lower != "" { np_lower } else { np_upper })
+    env.push("NO_PROXY=$merged_upper")
+    env.push("no_proxy=$merged_lower")
 }
 
 priv fn normalize_run_status(s: str) -> str {

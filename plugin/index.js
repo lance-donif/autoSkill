@@ -23,11 +23,12 @@ const ENV_ALLOWLIST = [
   'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_RUNTIME_DIR',
   'DISPLAY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS',
   'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS',
-  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy',
+  'NO_PROXY', 'no_proxy',
   'BLOOD_HOME',
   'AUTOSKILL_ROOT', 'AUTOSKILL_UI_DIR', 'AUTOSKILL_DATA_DIR',
   'AUTOSKILL_NODE_BIN', 'AUTOSKILL_BROWSER_PATH', 'AUTOSKILL_MARROW_BIN',
   'AUTOSKILL_BLOOD_BIN', 'AUTOSKILL_HOST_TOKEN',
+  'AUTOSKILL_BROWSER_CLI_BIN', 'AUTOSKILL_PW_SESSION', 'AUTOSKILL_ALLOW_PROXY',
   'AUTOSKILL_BROWSER_HEADLESS', 'AUTOSKILL_LOG_LEVEL',
   'AUTOSKILL_RG_BIN',
   'AUTOSKILL_AI_MODE', 'AUTOSKILL_AI_BASE_URL', 'AUTOSKILL_AI_MODEL',
@@ -112,6 +113,21 @@ export function buildRuntimeEnv(workspace, hostToken) {
   for (const key of ENV_ALLOWLIST) {
     if (process.env[key] !== undefined) env[key] = process.env[key];
   }
+  const allowProxy = process.env.AUTOSKILL_ALLOW_PROXY === '1';
+  if (allowProxy) {
+    for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
+      if (process.env[key] !== undefined) env[key] = process.env[key];
+    }
+  }
+  const mergeNoProxy = (raw) => {
+    const parts = String(raw || '').split(',').map(s => s.trim()).filter(Boolean);
+    for (const lb of ['127.0.0.1', 'localhost', '::1']) {
+      if (!parts.some(p => p.toLowerCase() === lb)) parts.push(lb);
+    }
+    return parts.join(',');
+  };
+  env.NO_PROXY = mergeNoProxy(process.env.NO_PROXY ?? process.env.no_proxy);
+  env.no_proxy = mergeNoProxy(process.env.no_proxy ?? process.env.NO_PROXY);
   const configuredToken =
     typeof hostToken === 'string' && hostToken.trim()
       ? hostToken.trim()
@@ -292,22 +308,25 @@ export function apply(ctx, rawConfig) {
     return { dashboard_origin: dashboardOrigin, status: serverState };
   };
   const checkHostBoundary = (req) => {
-    if (!req) return { ok: true };
+    if (!req) return { ok: false, status: 401, reason: 'invalid_host_token' };
     const headers = req.headers;
     const readHeader = (k) => (typeof headers?.get === 'function' ? headers.get(k) : headers?.[k] ?? headers?.[k.toLowerCase()]);
     const hostHdr = readHeader('host');
     const originHdr = readHeader('origin');
+    const secFetchSite = readHeader('sec-fetch-site');
     const remote = req.socket?.remoteAddress || req.ip;
     const hostName = typeof hostHdr === 'string' ? hostHdr.replace(/:\d+$/, '') : undefined;
-    if (hostName && !isLoopbackAddress(hostName)) return { ok: false, reason: 'non_loopback_host' };
-    if (originHdr && !isLoopbackAddress(originHdr)) return { ok: false, reason: 'non_loopback_origin' };
-    if (remote && !isLoopbackAddress(remote)) return { ok: false, reason: 'non_loopback_remote' };
-    const expectedToken = cfg.hostToken;
-    if (expectedToken && headers) {
+    if (hostName && !isLoopbackAddress(hostName)) return { ok: false, status: 403, reason: 'non_loopback_host' };
+    if (originHdr && !isLoopbackAddress(originHdr)) return { ok: false, status: 403, reason: 'non_loopback_origin' };
+    if (typeof secFetchSite === 'string' && secFetchSite.trim() && !['same-origin', 'none'].includes(secFetchSite.trim().toLowerCase())) {
+      return { ok: false, status: 403, reason: 'cross_site_request' };
+    }
+    if (remote && !isLoopbackAddress(remote)) return { ok: false, status: 403, reason: 'non_loopback_remote' };
+    if (hostToken) {
       const auth = readHeader('authorization');
       const tokenHdr = readHeader('x-autoskill-token') || (typeof auth === 'string' && auth.startsWith('Bearer ') ? auth.slice(7) : undefined);
-      if (tokenHdr !== undefined && !verifyHostToken(tokenHdr, expectedToken)) {
-        return { ok: false, reason: 'invalid_host_token' };
+      if (!verifyHostToken(tokenHdr, hostToken)) {
+        return { ok: false, status: 401, reason: 'invalid_host_token' };
       }
     }
     return { ok: true };
@@ -329,13 +348,13 @@ export function apply(ctx, rawConfig) {
           path: '/api/autoskill.host', methods: ['GET'], requestBody: 'buffered',
           fetch: async (req) => {
             const check = checkHostBoundary(req);
-            if (!check.ok) return Response.json({ error: check.reason }, { status: 403, headers: NO_STORE_HEADERS });
+            if (!check.ok) return Response.json({ error: check.reason }, { status: check.status ?? 403, headers: NO_STORE_HEADERS });
             return Response.json(await safeStatus(), { headers: NO_STORE_HEADERS });
           },
         })
       : registrar.get('/api/autoskill.host', async (req, res) => {
           const check = checkHostBoundary(req);
-          if (!check.ok) return sendJson(res, 403, { error: check.reason });
+          if (!check.ok) return sendJson(res, check.status ?? 403, { error: check.reason });
           return sendJson(res, 200, await safeStatus());
         });
     routeRegistered = true;
