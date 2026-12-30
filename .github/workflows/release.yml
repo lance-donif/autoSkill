@@ -24,7 +24,7 @@ concurrency:
 env:
   npm_config_offline: 'false'
   pnpm_config_offline: 'false'
-  BLOOD_VERSION: '0.0.26'
+  BLOOD_VERSION: '0.0.27'
   MARROW_VERSION: 'v0.3.5'
   MARROW_COMMIT: 'd770f11dab568f34f565bc678aa8c14d1330b1c6'
   MARROW_BLOOD_VERSION: '0.0.25'

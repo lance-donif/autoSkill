@@ -7,7 +7,7 @@
 ### 1.1 运行时包（`runtime`）
 供目标机日常离线运行，仅包含以下组件：
 
-- `autoskill-blood` / `autoskill-blood.exe`：单一 Blood 主程序（锁定 Blood `0.0.26` 与 `package.lock` 中 7 个官方依赖包）。
+- `autoskill-blood` / `autoskill-blood.exe`：单一 Blood 主程序（锁定 Blood `0.0.27` 与 `package.lock` 中 7 个官方依赖包）。
 - `vendor/<platform>/bin/agent-browser(.exe)`：原生浏览器控制 CLI（Apache-2.0），经 CDP 连接目标机浏览器。
 - `vendor/<platform>/bin/rg(.exe)`：ripgrep（MIT OR Unlicense），供 UTF-8 Markdown 知识库直接检索。
 - `vendor/<platform>/node/`：Node.js 运行时（MIT，`engines.node >= 24.15.0`），供报告导出等轻量脚本使用。

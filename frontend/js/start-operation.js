@@ -1,4 +1,20 @@
 // Coalesce only matching in-flight requests in this loaded page, never later attempts.
+const APP_BASE = (() => {
+  try {
+    const url = new URL('../', import.meta.url);
+    if (url.protocol === 'file:' || url.protocol === 'data:' || url.protocol === 'blob:') return '';
+    return url.pathname.replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+})();
+
+const apiUrl = (path) => {
+  const raw = String(path ?? '');
+  const full = raw === '/api' || raw.startsWith('/api/') || raw.startsWith('/api?') ? raw : '/api' + raw;
+  return APP_BASE + full;
+};
+
 const pending = new Map();
 
 export function startOperation(key, fn) {
@@ -16,7 +32,7 @@ export async function operationRequest(path, body, validate = (value) => value &
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 20000);
   try {
-    const response = await fetch('/api' + path, {
+    const response = await fetch(apiUrl(path), {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: controller.signal,
     });
     let data;

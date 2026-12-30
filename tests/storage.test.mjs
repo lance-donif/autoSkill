@@ -32,25 +32,27 @@ test('invalid stored state cannot be overwritten by settings', async t=>{
   const db=new DatabaseSync(join(dir,'autoskill.db'));
   try {
     db.exec('PRAGMA busy_timeout = 5000');
-    const hasV2=()=>{
+    const hasMetaTable=()=>{
       const row=db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='autoskill_schema_meta'").get();
       return Boolean(row);
     };
-    const readMeta=()=>hasV2()
+    const readMeta=()=>hasMetaTable()
       ? db.prepare('SELECT schema_version, checkpoint_id FROM autoskill_schema_meta LIMIT 1').get()
       : null;
-    const read=()=>{
-      const row=db.prepare("SELECT value FROM autoskill_meta WHERE key='settings' LIMIT 1").get();
-      return row ? String(row.value) : '';
-    };
-    const bad=JSON.stringify({browser:{mode:'unexpected'}});
-    db.prepare("INSERT OR REPLACE INTO autoskill_meta (key, value) VALUES ('settings', ?)").run(bad);
-    await api('settings',{theme:'dark'},500,'PUT');
-    assert.equal(read(),bad);
-    assert.equal(hasV2(), true, 'new store must initialize unified schema v3');
-    assert.equal(readMeta()?.schema_version, 3);
-    const uv = db.prepare('PRAGMA user_version').get();
-    assert.equal(Number(uv?.user_version), 3);
+    assert.equal(hasMetaTable(), true, 'new store must initialize unified schema v4');
+    assert.equal(readMeta()?.schema_version, 4);
+    assert.equal(Number(db.prepare('PRAGMA user_version').get()?.user_version), 4);
+    for (const tbl of ['autoskill_projects', 'autoskill_cases', 'autoskill_runs', 'autoskill_tasks']) {
+      const cols = db.prepare(`PRAGMA table_info(${tbl})`).all().map((c) => String(c.name));
+      assert.equal(cols.includes('payload_json'), false, `${tbl} must not have payload_json in v4`);
+    }
+    const beforeTheme = String(db.prepare('SELECT theme FROM autoskill_settings WHERE id = 1').get()?.theme ?? '');
+    // Tamper user_version to a future schema version and verify PUT /api/settings fails closed without mutating settings.
+    db.exec('PRAGMA user_version = 5');
+    await api('settings',{theme:'dark'},503,'PUT');
+    const afterTheme = String(db.prepare('SELECT theme FROM autoskill_settings WHERE id = 1').get()?.theme ?? '');
+    assert.equal(afterTheme, beforeTheme);
+    assert.equal(Number(db.prepare('PRAGMA user_version').get()?.user_version), 5);
   } finally {db.close()}
 });
 

@@ -524,53 +524,340 @@ if (args.viewJsonPath) {
     const hasTable = (name) => Boolean(
       db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=? LIMIT 1").get(name)
     );
-    if (!hasTable('autoskill_projects') && hasTable('autoskill_kv')) {
-      const kvRow = db.prepare("SELECT value FROM autoskill_kv WHERE key='state' LIMIT 1").get();
-      if (!kvRow) {
-        console.log(JSON.stringify({ ok: false, error: 'legacy_kv_empty' }));
-        process.exit(3);
+    const safeJsonParse = (raw, fallback) => {
+      try {
+        return raw ? JSON.parse(String(raw)) : fallback;
+      } catch {
+        return fallback;
       }
-      const parsed = JSON.parse(String(kvRow.value));
-      state = { ...parsed, _source_format: 'legacy_kv' };
-    } else {
-      const readRows = (tbl, order = 'rowid ASC') =>
-        hasTable(tbl)
-          ? db.prepare(`SELECT payload_json FROM ${tbl} ORDER BY ${order}`).all().map((r) => JSON.parse(String(r.payload_json)))
-          : [];
-      const revRow = hasTable('autoskill_revisions')
-        ? db.prepare('SELECT revision FROM autoskill_revisions ORDER BY revision DESC LIMIT 1').get()
-        : null;
-      const setRow = hasTable('autoskill_meta')
-        ? db.prepare("SELECT value FROM autoskill_meta WHERE key='settings' LIMIT 1").get()
-        : null;
-      const readRunSteps = () => {
-        if (!hasTable('autoskill_run_steps')) return [];
-        try {
-          return db.prepare(
-            'SELECT run_id, step_index, parent_step_index, role, action, status, evidence_path, error_code, recorded_at FROM autoskill_run_steps ORDER BY run_id ASC, step_index ASC'
-          ).all();
-        } catch {
-          return [];
-        }
-      };
-      const sourceFormat = hasTable('autoskill_schema_meta') ? 'v2' : 'v1_normalized';
-      state = {
-        revision: revRow ? Number(revRow.revision) : 0,
-        settings: setRow ? JSON.parse(String(setRow.value)) : {},
-        projects: readRows('autoskill_projects'),
-        cases: readRows('autoskill_cases'),
-        runs: readRows('autoskill_runs'),
-        run_steps: readRunSteps(),
-        knowledge: readRows('autoskill_knowledge'),
-        recordings: readRows('autoskill_recordings'),
-        inventory: readRows('autoskill_inventory'),
-        folders: readRows('autoskill_folders'),
-        tasks: readRows('autoskill_tasks'),
-        secrets: readRows('autoskill_secrets'),
-        loads: readRows('autoskill_loads', 'seq ASC'),
-        _source_format: sourceFormat,
-      };
+    };
+    const uvRow = db.prepare('PRAGMA user_version').get();
+    const uv = Number(uvRow?.user_version || 0);
+    if ((!hasTable('autoskill_projects') && hasTable('autoskill_kv')) || (uv !== 0 && uv !== 4)) {
+      console.log(JSON.stringify({ ok: false, error: uv > 4 ? 'future_schema_version' : 'schema_v4_required', user_version: uv }));
+      process.exit(3);
     }
+    const revRow = hasTable('autoskill_revisions')
+      ? db.prepare('SELECT revision FROM autoskill_revisions WHERE id = 1').get()
+      : null;
+    const setRow = hasTable('autoskill_settings')
+      ? db.prepare('SELECT * FROM autoskill_settings WHERE id = 1').get()
+      : null;
+    const settings = setRow ? {
+      theme: String(setRow.theme || 'system'),
+      browser: String(setRow.browser || 'system'),
+      loopback_only: Boolean(setRow.loopback_only),
+      default_timeout_ms: Number(setRow.default_timeout_ms || 30000),
+      runner: String(setRow.runner || 'agent-browser'),
+      headed: Boolean(setRow.headed),
+      sync_dir: String(setRow.sync_dir || ''),
+      error_dir: String(setRow.error_dir || ''),
+      dsh_compaction: {
+        enabled: Boolean(setRow.dsh_compaction_enabled),
+        tier: String(setRow.dsh_compaction_tier || '128k'),
+      },
+      jev: {
+        enabled: Boolean(setRow.jev_enabled),
+        url: String(setRow.jev_url || ''),
+        model: String(setRow.jev_model || ''),
+        auto: Boolean(setRow.jev_auto),
+        configured: Boolean(setRow.jev_configured),
+      },
+    } : {};
+
+    const envsByProj = new Map();
+    if (hasTable('autoskill_project_envs')) {
+      for (const r of db.prepare('SELECT * FROM autoskill_project_envs ORDER BY project_id ASC, ord ASC').all()) {
+        const pid = String(r.project_id);
+        if (!envsByProj.has(pid)) envsByProj.set(pid, []);
+        envsByProj.get(pid).push({
+          id: String(r.id),
+          name: String(r.name),
+          base_url: String(r.base_url || ''),
+          is_default: Boolean(r.is_default),
+          login_required: Boolean(r.login_required),
+          account_ids: r.account_ids_csv ? String(r.account_ids_csv).split(',').filter(Boolean) : [],
+          default_account_id: String(r.default_account_id || ''),
+        });
+      }
+    }
+    const acctsByProj = new Map();
+    if (hasTable('autoskill_project_accounts')) {
+      for (const r of db.prepare('SELECT * FROM autoskill_project_accounts ORDER BY project_id ASC, ord ASC').all()) {
+        const pid = String(r.project_id);
+        if (!acctsByProj.has(pid)) acctsByProj.set(pid, []);
+        acctsByProj.get(pid).push({
+          id: String(r.id),
+          label: String(r.label || ''),
+          username: String(r.username || ''),
+        });
+      }
+    }
+    const projects = hasTable('autoskill_projects')
+      ? db.prepare('SELECT id, name, base_url, active_environment_id, active_account_id, created_at_ms FROM autoskill_projects ORDER BY id ASC').all().map((r) => ({
+          id: String(r.id),
+          name: String(r.name),
+          base_url: String(r.base_url || ''),
+          active_environment_id: String(r.active_environment_id || ''),
+          active_account_id: String(r.active_account_id || ''),
+          environments: envsByProj.get(String(r.id)) || [],
+          accounts: acctsByProj.get(String(r.id)) || [],
+        }))
+      : [];
+
+    const apiSpecMap = new Map();
+    if (hasTable('autoskill_case_api_specs')) {
+      for (const r of db.prepare('SELECT * FROM autoskill_case_api_specs WHERE project_id = ?').all(projectId)) {
+        apiSpecMap.set(`${r.project_id}\0${r.case_id}`, {
+          method: String(r.method || 'GET'),
+          url: String(r.url || ''),
+          path: String(r.path || ''),
+          headers: safeJsonParse(r.headers_json, []),
+          body: String(r.body || ''),
+          expect_status: Number(r.expect_status ?? 200),
+          expect_contains: safeJsonParse(r.expect_contains_json, []),
+          expect_json_key: String(r.expect_json_key || ''),
+          expect_json_value: String(r.expect_json_value || ''),
+        });
+      }
+    }
+    const cases = hasTable('autoskill_cases')
+      ? db.prepare('SELECT * FROM autoskill_cases WHERE project_id = ? ORDER BY rowid ASC').all(projectId).map((r) => {
+          const item = {
+            id: String(r.id),
+            project_id: String(r.project_id),
+            title: String(r.title || ''),
+            kind: String(r.kind || 'ui'),
+            oracle_status: Number(r.oracle_status ?? 200),
+            json_checks: Number(r.json_checks ?? 0),
+            side_effects: Number(r.side_effects ?? 0),
+            folder_id: String(r.folder_id || ''),
+            case_version: String(r.case_version || ''),
+          };
+          const spec = apiSpecMap.get(`${r.project_id}\0${r.id}`);
+          if (spec) item.api = spec;
+          else if (r.has_api) {
+            item.api = {
+              method: String(r.api_method || 'GET'),
+              url: String(r.api_url || ''),
+              path: String(r.api_path || ''),
+              expect_status: Number(r.oracle_status ?? 200),
+              expect_contains: [],
+            };
+          }
+          return item;
+        })
+      : [];
+
+    const runs = hasTable('autoskill_runs')
+      ? db.prepare('SELECT * FROM autoskill_runs WHERE project_id = ? ORDER BY rowid ASC').all(projectId).map((r) => {
+          const recId = String(r.recording_id || '');
+          const recVer = String(r.recording_version || '');
+          const scheme = String(r.version_scheme || '');
+          const obj = {
+            id: String(r.id),
+            project_id: String(r.project_id),
+            case_id: String(r.case_id),
+            case_version: String(r.case_version || ''),
+            recording_version: recVer,
+            api_version: String(r.api_version || ''),
+            config_version: String(r.config_version || ''),
+            version_scheme: scheme,
+            status: String(r.status || ''),
+            reason: String(r.reason || ''),
+            kind: String(r.kind || 'ui'),
+            completed_steps: Number(r.completed_steps || 0),
+            report_exported: Boolean(r.report_exported),
+            created_at: String(r.created_at || ''),
+            created_at_ms: Number(r.created_at_ms || 0),
+          };
+          // Preserve unlinked semantics for non-canonical DB rows that have no recording_id.
+          if (recId || scheme || recVer) obj.recording_id = recId;
+          return obj;
+        })
+      : [];
+
+    const recStepsMap = new Map();
+    if (hasTable('autoskill_recording_steps')) {
+      for (const s of db.prepare('SELECT recording_id, step_index, label, action, by_kind, target, value FROM autoskill_recording_steps ORDER BY recording_id ASC, step_index ASC').all()) {
+        const rid = String(s.recording_id);
+        if (!recStepsMap.has(rid)) recStepsMap.set(rid, []);
+        recStepsMap.get(rid).push({
+          label: String(s.label || ''),
+          action: String(s.action || ''),
+          by: String(s.by_kind || ''),
+          target: String(s.target || ''),
+          value: String(s.value || ''),
+        });
+      }
+    }
+    const recScriptsMap = new Map();
+    if (hasTable('autoskill_recording_scripts')) {
+      for (const s of db.prepare('SELECT recording_id, generated_script FROM autoskill_recording_scripts').all()) {
+        recScriptsMap.set(String(s.recording_id), String(s.generated_script || ''));
+      }
+    }
+    const recordings = hasTable('autoskill_recordings')
+      ? db.prepare('SELECT * FROM autoskill_recordings WHERE project_id = ? ORDER BY rowid ASC').all(projectId).map((r) => ({
+          id: String(r.id),
+          project_id: String(r.project_id),
+          case_id: String(r.case_id || ''),
+          title: String(r.title || ''),
+          status: String(r.status || ''),
+          browser_session: String(r.browser_session || ''),
+          activity_revision: Number(r.activity_revision || 0),
+          steps: recStepsMap.get(String(r.id)) || [],
+          generated_script: recScriptsMap.get(String(r.id)) || '',
+        }))
+      : [];
+
+    const kbBodyMap = new Map();
+    if (hasTable('autoskill_knowledge_bodies')) {
+      for (const b of db.prepare('SELECT id, content FROM autoskill_knowledge_bodies').all()) {
+        kbBodyMap.set(String(b.id), String(b.content || ''));
+      }
+    }
+    const knowledge = hasTable('autoskill_knowledge')
+      ? db.prepare('SELECT * FROM autoskill_knowledge WHERE project_id = ? ORDER BY rowid ASC').all(projectId).map((r) => ({
+          id: String(r.id),
+          project_id: String(r.project_id || ''),
+          category: String(r.category || 'general'),
+          title: String(r.title || ''),
+          content: kbBodyMap.get(String(r.id)) || '',
+        }))
+      : [];
+
+    const invCtrlMap = new Map();
+    if (hasTable('autoskill_inventory_controls')) {
+      for (const c of db.prepare('SELECT * FROM autoskill_inventory_controls WHERE project_id = ? ORDER BY page_id ASC, control_index ASC').all(projectId)) {
+        const key = `${c.project_id}\0${c.page_id}`;
+        if (!invCtrlMap.has(key)) invCtrlMap.set(key, []);
+        invCtrlMap.get(key).push({
+          id: String(c.control_id || ''),
+          tag: String(c.tag || ''),
+          role: String(c.role || ''),
+          type: String(c.input_type || ''),
+          kind: String(c.control_kind || ''),
+          label: String(c.label || ''),
+          field: String(c.field || ''),
+          selector: String(c.selector || ''),
+          frame_path: safeJsonParse(c.frame_path_json, []),
+          shadow_path: safeJsonParse(c.shadow_path_json, []),
+          source: String(c.source || ''),
+          constraints: String(c.constraints_json || ''),
+        });
+      }
+    }
+    const inventory = hasTable('autoskill_inventory')
+      ? db.prepare('SELECT * FROM autoskill_inventory WHERE project_id = ? ORDER BY page_id ASC').all(projectId).map((r) => ({
+          project_id: String(r.project_id),
+          snapshot: {
+            page_id: String(r.page_id || ''),
+            url: String(r.url || ''),
+            title: String(r.title || ''),
+            controls: invCtrlMap.get(`${r.project_id}\0${r.page_id}`) || [],
+          },
+        }))
+      : [];
+
+    const folders = hasTable('autoskill_folders')
+      ? db.prepare('SELECT id, project_id, name, parent_id FROM autoskill_folders WHERE project_id = ? ORDER BY rowid ASC').all(projectId).map((r) => ({
+          id: String(r.id),
+          project_id: String(r.project_id),
+          name: String(r.name || ''),
+          parent_id: String(r.parent_id || ''),
+        }))
+      : [];
+
+    const taskCaseMap = new Map();
+    if (hasTable('autoskill_task_cases')) {
+      for (const tc of db.prepare('SELECT task_id, case_id FROM autoskill_task_cases ORDER BY task_id ASC, ord ASC').all()) {
+        const tid = String(tc.task_id);
+        if (!taskCaseMap.has(tid)) taskCaseMap.set(tid, []);
+        taskCaseMap.get(tid).push(String(tc.case_id));
+      }
+    }
+    const tasks = hasTable('autoskill_tasks')
+      ? db.prepare('SELECT * FROM autoskill_tasks WHERE project_id = ? ORDER BY rowid ASC').all(projectId).map((r) => ({
+          id: String(r.id),
+          project_id: String(r.project_id),
+          title: String(r.title || ''),
+          environment_id: String(r.environment_id || ''),
+          account_id: String(r.account_id || ''),
+          headed: Boolean(r.headed),
+          enabled: Boolean(r.enabled),
+          case_ids: taskCaseMap.get(String(r.id)) || [],
+          rule: {
+            kind: String(r.rule_kind || 'manual'),
+            minutes: Number(r.rule_minutes || 0),
+            time: String(r.rule_time || ''),
+            days: r.rule_days_csv ? String(r.rule_days_csv).split(',').filter(Boolean).map(Number) : [],
+            timezone: String(r.rule_timezone || 'Asia/Shanghai'),
+            at: String(r.rule_at || ''),
+          },
+          rule_text: String(r.rule_text || ''),
+          next_due: String(r.next_due || ''),
+          last_status: String(r.last_status || ''),
+          last_run_id: String(r.last_run_id || ''),
+          last_finished: String(r.last_finished || ''),
+          revision: Number(r.revision || 1),
+        }))
+      : [];
+
+    const secrets = hasTable('autoskill_secrets')
+      ? db.prepare('SELECT project_id, name, kind, description, updated_at, has_value FROM autoskill_secrets WHERE project_id = ? ORDER BY name ASC').all(projectId).map((r) => ({
+          project_id: String(r.project_id || ''),
+          name: String(r.name),
+          kind: String(r.kind || 'env'),
+          description: String(r.description || ''),
+          updated_at: String(r.updated_at || ''),
+          has_value: Boolean(r.has_value),
+        }))
+      : [];
+
+    const loads = hasTable('autoskill_loads')
+      ? db.prepare('SELECT * FROM autoskill_loads WHERE project_id = ? ORDER BY seq ASC').all(projectId).map((r) => ({
+          id: String(r.id),
+          project_id: String(r.project_id),
+          case_id: String(r.case_id),
+          requests: Number(r.requests || 0),
+          concurrency: Number(r.concurrency || 0),
+          passed: Number(r.passed || 0),
+          failed: Number(r.failed || 0),
+          elapsed_ms: Number(r.elapsed_ms || 0),
+          mean_us: Number(r.mean_us || 0),
+          p95_us: Number(r.p95_us || 0),
+          max_us: Number(r.max_us || 0),
+          first_error: String(r.first_error || ''),
+        }))
+      : [];
+
+    const readRunSteps = () => {
+      if (!hasTable('autoskill_run_steps')) return [];
+      try {
+        return db.prepare(
+          'SELECT run_id, step_index, parent_step_index, role, action, status, evidence_path, error_code, recorded_at FROM autoskill_run_steps ORDER BY run_id ASC, step_index ASC'
+        ).all();
+      } catch {
+        return [];
+      }
+    };
+    state = {
+      revision: revRow ? Number(revRow.revision) : 0,
+      settings,
+      projects,
+      cases,
+      runs,
+      run_steps: readRunSteps(),
+      knowledge,
+      recordings,
+      inventory,
+      folders,
+      tasks,
+      secrets,
+      loads,
+      _source_format: 'v4',
+    };
   } finally {
     db.close();
   }

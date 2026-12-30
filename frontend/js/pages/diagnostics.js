@@ -1,5 +1,5 @@
 // Run actual local diagnostics and show unavailable dependencies without treating them as successful tests.
-import { h, icon, replace, api, fmtTime } from '../core.js';
+import { apiUrl, h, icon, replace, api, fmtTime } from '../core.js';
 
 let generation = 0;
 const show = (value) => value == null || value === '' ? '—' : typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value);
@@ -69,7 +69,7 @@ function checkCard({ title, busy, actions, renderResult, mine }) {
 export function render(view) {
   const mine = ++generation;
   replace(view, h('div', { class: 'page-head' }, h('div', { class: 'grow' }, h('h1', {}, '运行诊断')),
-    h('a', { class: 'btn', href: '/api/diagnostics/logs/download', download: 'autoskill-runtime-logs.jsonl' }, '导出运行日志')),
+    h('a', { class: 'btn', href: apiUrl('/diagnostics/logs/download'), download: 'autoskill-runtime-logs.jsonl' }, '导出运行日志')),
   checkCard({ title: '运行环境', busy: '正在检查运行环境…', mine,
     actions: [{ label: '检查运行环境', specification: () => ({ kind: 'doctor' }) },
       { label: '检查并启动浏览器', specification: () => ({ kind: 'doctor', launch: true }) }], renderResult: doctorResult }),

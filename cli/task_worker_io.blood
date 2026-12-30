@@ -178,7 +178,7 @@ priv fn tw_spawn_embedded_worker(data_dir: str, lease_ms: i64) -> Option<std.sys
     let opts = std.sys.SpawnOptions {
         stdin: .Null,
         stdout: .Null,
-        stderr: .Null,
+        stderr: .Inherit,
         own_group: false,
         reset_sigpipe: false
     }
@@ -532,7 +532,7 @@ priv fn tw_has_blocking_job_for_task(data_dir: str, task_id: str) -> bool needs 
     !ok || blocking
 }
 
-// Project latest job state onto autoskill_tasks columns & payload_json (without
+// Project latest job state onto typed autoskill_tasks columns (without
 // incrementing autoskill_revisions, and without erasing active lease cols).
 priv fn tw_project_job_to_task_tx(mut db: bsqlite.Database, row: TwJobRow, last_run_id: str, finished_iso: str) -> bool needs { std.sys.Fs } {
     if !store_table_exists(mut db, "autoskill_tasks") || !store_table_has_column(mut db, "autoskill_tasks", "worker_status") {
@@ -546,7 +546,7 @@ priv fn tw_project_job_to_task_tx(mut db: bsqlite.Database, row: TwJobRow, last_
         "running"
     }
     let _ = db.exec_params(
-        "UPDATE autoskill_tasks SET worker_status = ?, status = ?, last_status = ?, claim_token = ?, worker_id = ?, lease_until_ms = ?, last_heartbeat_ms = ?, completed_steps = ?, write_in_flight = ?, cleanup_pending = ?, priority = ?, issued_actions = ? WHERE id = ?",
+        "UPDATE autoskill_tasks SET worker_status = ?, status = ?, last_status = ?, claim_token = ?, worker_id = ?, lease_until_ms = ?, last_heartbeat_ms = ?, completed_steps = ?, write_in_flight = ?, cleanup_pending = ?, priority = ?, issued_actions = ?, last_run_id = COALESCE(NULLIF(?, ''), last_run_id), last_finished = COALESCE(NULLIF(?, ''), last_finished) WHERE id = ?",
         [
             bsqlite.OwnedVal.text(row.status),
             bsqlite.OwnedVal.text(eff_last),
@@ -560,66 +560,56 @@ priv fn tw_project_job_to_task_tx(mut db: bsqlite.Database, row: TwJobRow, last_
             bsqlite.OwnedVal.Int(cp_i64),
             bsqlite.OwnedVal.Int(row.priority.to_i64()),
             bsqlite.OwnedVal.Int(row.issued_actions.to_i64()),
+            bsqlite.OwnedVal.text(last_run_id),
+            bsqlite.OwnedVal.text(finished_iso),
             bsqlite.OwnedVal.text(row.task_id)
         ]
     ) ?? return false
-
-    // Mirror last_status / last_run_id / last_finished inside payload_json so GET /api/tasks sees it immediately.
-    let rs = db.query_params("SELECT payload_json FROM autoskill_tasks WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.text(row.task_id)]) ?? return true
-    if rs.len() == 0 { return true }
-    let raw = (rs.cell(0, 0) ?? return true).as_str() ?? return true
-    let t_opt: Option<TaskItem> = try { .Some(std.json.decode<TaskItem>(raw)?) } catch { std.json.Bad { .. } => .None }
-    if t_opt is .Some(t) {
-        t.last_status = eff_last
-        if last_run_id != "" { t.last_run_id = last_run_id.clone() }
-        if finished_iso != "" { t.last_finished = finished_iso.clone() }
-        let _ = db.exec_params(
-            "UPDATE autoskill_tasks SET payload_json = ? WHERE id = ?",
-            [bsqlite.OwnedVal.text(std.json.encode(t)), bsqlite.OwnedVal.text(row.task_id)]
-        ) ?? return false
-    }
     true
 }
 
 priv fn tw_update_run_status_tx(mut db: bsqlite.Database, run_id: str, new_status: str, reason: str, completed_steps: u64, now_iso: str) -> bool needs { std.sys.Fs } {
     if run_id == "" || !store_table_exists(mut db, "autoskill_runs") { return true }
-    let rs = db.query_params("SELECT status, payload_json FROM autoskill_runs WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.text(run_id)]) ?? return true
+    let rs = db.query_params(
+        "SELECT status, project_id, case_id, case_version, completed_steps FROM autoskill_runs WHERE id = ? LIMIT 1",
+        [bsqlite.OwnedVal.text(run_id)]
+    ) ?? return true
     if rs.len() == 0 { return true }
     let cur_st = (rs.cell(0, 0) ?? return true).as_str() ?? ""
     if is_terminal_status(normalize_run_status(cur_st)) { return true }
-    let raw = (rs.cell(0, 1) ?? return true).as_str() ?? ""
+    let proj_id = (rs.cell(0, 1) ?? return true).as_str() ?? ""
+    let case_id = (rs.cell(0, 2) ?? return true).as_str() ?? ""
+    let case_ver = (rs.cell(0, 3) ?? return true).as_str() ?? ""
+    let cur_steps_i64 = (rs.cell(0, 4) ?? return true).as_i64() ?? 0
+    let cur_steps: u64 = if cur_steps_i64 > 0 { cur_steps_i64.to_u64() } else { 0 }
+    let eff_steps = if completed_steps > cur_steps { completed_steps } else { cur_steps }
     let clean_reason = scrub_text(reason, 400)
-    let r_opt: Option<RunItem> = try { .Some(std.json.decode<RunItem>(raw)?) } catch { std.json.Bad { .. } => .None }
-    if r_opt is .Some(r) {
-        r.status = new_status.clone()
-        if clean_reason != "" { r.reason = clean_reason.clone() }
-        if completed_steps > r.completed_steps { r.completed_steps = completed_steps }
-        let _ = db.exec_params(
-            "UPDATE autoskill_runs SET status = ?, completed_steps = ?, payload_json = ? WHERE id = ?",
-            [bsqlite.OwnedVal.text(new_status), bsqlite.OwnedVal.Int(r.completed_steps.to_i64()), bsqlite.OwnedVal.text(std.json.encode(r)), bsqlite.OwnedVal.text(run_id)]
-        ) ?? return false
-        let norm_ns = km_normalize_run_status(new_status)
-        if norm_ns == "passed" || norm_ns == "failed" || norm_ns == "blocked" || norm_ns == "cancelled" || norm_ns == "interrupted" {
-            let (ins_ok, _, ins_err) = store_insert_executed_for_run_tx(mut db, r.project_id, r.case_id, r.case_version, run_id, norm_ns, now_iso)
-            if !ins_ok {
-                let err_code = if ins_err != "" { ins_err } else { "ku_executed_insert_failed" }
-                let _ = tw_append_event_tx(mut db, r.project_id, WorkerEvent {
-                    task_id: run_id.clone(),
-                    kind: "ku_executed_warn",
-                    worker_id: "store",
-                    revision: 0,
-                    status: norm_ns.clone(),
-                    reason: scrub_text(err_code, 200),
-                    mutated: false,
-                    at_ms: 0
-                })
-            }
+    let _ = db.exec_params(
+        "UPDATE autoskill_runs SET status = ?, reason = COALESCE(NULLIF(?, ''), reason), completed_steps = ? WHERE id = ?",
+        [
+            bsqlite.OwnedVal.text(new_status),
+            bsqlite.OwnedVal.text(clean_reason),
+            bsqlite.OwnedVal.Int(eff_steps.to_i64()),
+            bsqlite.OwnedVal.text(run_id)
+        ]
+    ) ?? return false
+    if !store_stats_delta_run_tx(mut db, proj_id, cur_st, new_status) { return false }
+    let norm_ns = km_normalize_run_status(new_status)
+    if norm_ns == "passed" || norm_ns == "failed" || norm_ns == "blocked" || norm_ns == "cancelled" || norm_ns == "interrupted" {
+        let (ins_ok, _, ins_err) = store_insert_executed_for_run_tx(mut db, proj_id, case_id, case_ver, run_id, norm_ns, now_iso)
+        if !ins_ok {
+            let err_code = if ins_err != "" { ins_err } else { "ku_executed_insert_failed" }
+            let _ = tw_append_event_tx(mut db, proj_id, WorkerEvent {
+                task_id: run_id.clone(),
+                kind: "ku_executed_warn",
+                worker_id: "store",
+                revision: 0,
+                status: norm_ns.clone(),
+                reason: scrub_text(err_code, 200),
+                mutated: false,
+                at_ms: 0
+            })
         }
-    } else {
-        let _ = db.exec_params(
-            "UPDATE autoskill_runs SET status = ?, completed_steps = ? WHERE id = ?",
-            [bsqlite.OwnedVal.text(new_status), bsqlite.OwnedVal.Int(completed_steps.to_i64()), bsqlite.OwnedVal.text(run_id)]
-        ) ?? return false
     }
     true
 }
@@ -787,26 +777,22 @@ priv fn tw_enqueue_task_job(
 
     // Pre-allocate a queued placeholder run row so frontend go('runs/' + run.id) resolves immediately.
     if store_table_exists(mut db, "autoskill_runs") {
-        let placeholder = RunItem {
-            id: run_id.clone(),
-            project_id: task.project_id.clone(),
-            case_id: first_entry.case_id.clone(),
-            status: "queued",
-            reason: "",
-            kind: first_kind,
-            completed_steps: 0
-        }
         let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
         let _ = db.exec_params(
-            "INSERT INTO autoskill_runs (id, project_id, case_id, status, completed_steps, created_at, payload_json) VALUES (?, ?, ?, 'queued', 0, ?, ?)",
+            "INSERT INTO autoskill_runs (id, project_id, case_id, status, reason, kind, completed_steps, report_exported, created_at, created_at_ms) VALUES (?, ?, ?, 'queued', '', ?, 0, 0, ?, ?)",
             [
                 bsqlite.OwnedVal.text(run_id),
                 bsqlite.OwnedVal.text(task.project_id),
                 bsqlite.OwnedVal.text(first_entry.case_id),
+                bsqlite.OwnedVal.text(first_kind),
                 bsqlite.OwnedVal.text(now_iso),
-                bsqlite.OwnedVal.text(std.json.encode(placeholder))
+                bsqlite.OwnedVal.Int(now_ms)
             ]
         ) ?? { store_rollback_and_close(move db); return (500, "{\"ok\":false,\"error\":\"run_placeholder_insert_failed\"}") }
+        if !store_stats_delta_run_tx(mut db, task.project_id, "", "queued") {
+            store_rollback_and_close(move db)
+            return (500, "{\"ok\":false,\"error\":\"run_stats_update_failed\"}")
+        }
     }
 
     let _ = tw_append_event_tx(mut db, task.project_id, WorkerEvent {
@@ -1320,17 +1306,28 @@ priv fn tw_recover_expired_leases(data_dir: str) -> (u64, u64) needs { std.sys.C
                     ]
                 ) ?? continue
                 if store_table_exists(mut db, "autoskill_runs") {
-                    let orig_rs = db.query_params("SELECT case_id, payload_json FROM autoskill_runs WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.text(row.run_id)]) ?? continue
+                    let orig_rs = db.query_params("SELECT case_id, kind, case_version FROM autoskill_runs WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.text(row.run_id)]) ?? continue
                     if orig_rs.len() > 0 {
                         let cid = (orig_rs.cell(0, 0) ?? { continue }).as_str() ?? ""
-                        let raw_p = (orig_rs.cell(0, 1) ?? { continue }).as_str() ?? ""
-                        let orun_opt: Option<RunItem> = try { .Some(std.json.decode<RunItem>(raw_p)?) } catch { std.json.Bad { .. } => .None }
-                        let kind = if orun_opt is .Some(orun) { orun.kind.clone() } else { "api" }
-                        let ph = RunItem { id: new_rid.clone(), project_id: row.project_id.clone(), case_id: cid.clone(), status: "queued", reason: "", kind: kind, completed_steps: 0 }
-                        let _ = db.exec_params(
-                            "INSERT OR IGNORE INTO autoskill_runs (id, project_id, case_id, status, completed_steps, created_at, payload_json) VALUES (?, ?, ?, 'queued', 0, ?, ?)",
-                            [bsqlite.OwnedVal.text(new_rid), bsqlite.OwnedVal.text(row.project_id), bsqlite.OwnedVal.text(cid), bsqlite.OwnedVal.text(fin_iso), bsqlite.OwnedVal.text(std.json.encode(ph))]
-                        ) ?? continue
+                        let orig_kind = (orig_rs.cell(0, 1) ?? { continue }).as_str() ?? ""
+                        let kind = if orig_kind != "" { orig_kind } else { "api" }
+                        let orig_cver = (orig_rs.cell(0, 2) ?? { continue }).as_str() ?? ""
+                        let exists_rs = db.query_params("SELECT 1 FROM autoskill_runs WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.text(new_rid)]) ?? continue
+                        if exists_rs.len() == 0 {
+                            let _ = db.exec_params(
+                                "INSERT INTO autoskill_runs (id, project_id, case_id, case_version, status, reason, kind, completed_steps, report_exported, created_at, created_at_ms) VALUES (?, ?, ?, ?, 'queued', '', ?, 0, 0, ?, ?)",
+                                [
+                                    bsqlite.OwnedVal.text(new_rid),
+                                    bsqlite.OwnedVal.text(row.project_id),
+                                    bsqlite.OwnedVal.text(cid),
+                                    bsqlite.OwnedVal.text(orig_cver),
+                                    bsqlite.OwnedVal.text(kind),
+                                    bsqlite.OwnedVal.text(fin_iso),
+                                    bsqlite.OwnedVal.Int(now_ms)
+                                ]
+                            ) ?? continue
+                            if !store_stats_delta_run_tx(mut db, row.project_id, "", "queued") { continue }
+                        }
                     }
                 }
                 if row.idempotency_key != "" {

@@ -25,6 +25,9 @@ if exist "%VENDOR_DIR%" (
     set "AUTOSKILL_MARROW_BIN=%BUNDLE_ROOT%\marrow_run.exe"
   )
 )
+if not defined AUTOSKILL_BROWSER_CLI_BIN if defined APPDATA if exist "%APPDATA%\npm\node_modules\agent-browser\bin\agent-browser-win32-x64.exe" (
+  set "AUTOSKILL_BROWSER_CLI_BIN=%APPDATA%\npm\node_modules\agent-browser\bin\agent-browser-win32-x64.exe"
+)
 
 if defined AUTOSKILL_BLOOD_BIN if exist "%AUTOSKILL_BLOOD_BIN%" goto run
 if exist "%BUNDLE_ROOT%\autoskill-blood.exe" (

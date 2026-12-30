@@ -51,7 +51,7 @@ function canonCfgVer(settings, proj) {
   return canonNetstringDigest('cfg1', 'config:v1', [
     settings.loopback_only ? 'true' : 'false',
     String(settings.default_timeout_ms ?? 30000),
-    (settings.runner || 'playwright-cli').trim().toLowerCase(),
+    (settings.runner || 'agent-browser').trim().toLowerCase(),
     settings.headed ? 'true' : 'false',
     (settings.browser || 'system').trim(),
     proj.active_environment_id || '',
@@ -65,37 +65,105 @@ function seedAutoskillDb(dataDir, state) {
   const db = new DatabaseSync(dbPath);
   try {
     const ddls = [
-      'CREATE TABLE IF NOT EXISTS autoskill_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
-      'CREATE TABLE IF NOT EXISTS autoskill_revisions (revision INTEGER PRIMARY KEY, updated_at TEXT NOT NULL)',
-      'CREATE TABLE IF NOT EXISTS autoskill_projects (id TEXT PRIMARY KEY, payload_json TEXT NOT NULL)',
-      'CREATE TABLE IF NOT EXISTS autoskill_cases (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, payload_json TEXT NOT NULL)',
-      'CREATE TABLE IF NOT EXISTS autoskill_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, case_id TEXT NOT NULL, case_version TEXT NOT NULL DEFAULT \'\', recording_id TEXT NOT NULL DEFAULT \'\', status TEXT NOT NULL, completed_steps INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT \'\', payload_json TEXT NOT NULL)',
-      'CREATE TABLE IF NOT EXISTS autoskill_knowledge (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, payload_json TEXT NOT NULL)',
-      'CREATE TABLE IF NOT EXISTS autoskill_recordings (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, payload_json TEXT NOT NULL)',
-      'CREATE TABLE IF NOT EXISTS autoskill_inventory (project_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL)',
-      'CREATE TABLE IF NOT EXISTS autoskill_folders (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, payload_json TEXT NOT NULL)',
-      'CREATE TABLE IF NOT EXISTS autoskill_tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, claim_token TEXT NOT NULL DEFAULT \'\', lease_until TEXT NOT NULL DEFAULT \'\', payload_json TEXT NOT NULL)',
-      'CREATE TABLE IF NOT EXISTS autoskill_secrets (name TEXT PRIMARY KEY, project_id TEXT NOT NULL, payload_json TEXT NOT NULL)',
-      'CREATE TABLE IF NOT EXISTS autoskill_loads (seq INTEGER PRIMARY KEY, project_id TEXT NOT NULL, payload_json TEXT NOT NULL)',
+      "CREATE TABLE IF NOT EXISTS autoskill_schema_meta (schema_version INTEGER PRIMARY KEY CHECK(schema_version = 4), checkpoint_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'ready', updated_at TEXT NOT NULL DEFAULT '')",
+      "CREATE TABLE IF NOT EXISTS autoskill_revisions (id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT '')",
+      'CREATE TABLE IF NOT EXISTS autoskill_global_stats (id INTEGER PRIMARY KEY CHECK(id = 1), projects_n INTEGER NOT NULL DEFAULT 0, cases_n INTEGER NOT NULL DEFAULT 0, cases_ui_n INTEGER NOT NULL DEFAULT 0, cases_api_n INTEGER NOT NULL DEFAULT 0, runs_n INTEGER NOT NULL DEFAULT 0, runs_passed_n INTEGER NOT NULL DEFAULT 0, runs_failed_n INTEGER NOT NULL DEFAULT 0, runs_other_n INTEGER NOT NULL DEFAULT 0, knowledge_n INTEGER NOT NULL DEFAULT 0, recordings_n INTEGER NOT NULL DEFAULT 0, tasks_n INTEGER NOT NULL DEFAULT 0, tasks_enabled_n INTEGER NOT NULL DEFAULT 0)',
+      'CREATE TABLE IF NOT EXISTS autoskill_project_stats (project_id TEXT PRIMARY KEY, cases_n INTEGER NOT NULL DEFAULT 0, cases_ui_n INTEGER NOT NULL DEFAULT 0, cases_api_n INTEGER NOT NULL DEFAULT 0, runs_n INTEGER NOT NULL DEFAULT 0, runs_passed_n INTEGER NOT NULL DEFAULT 0, runs_failed_n INTEGER NOT NULL DEFAULT 0, runs_other_n INTEGER NOT NULL DEFAULT 0, knowledge_n INTEGER NOT NULL DEFAULT 0, recordings_n INTEGER NOT NULL DEFAULT 0, tasks_n INTEGER NOT NULL DEFAULT 0, tasks_enabled_n INTEGER NOT NULL DEFAULT 0)',
+      "CREATE TABLE IF NOT EXISTS autoskill_settings (id INTEGER PRIMARY KEY CHECK(id = 1), theme TEXT NOT NULL DEFAULT 'system', browser TEXT NOT NULL DEFAULT 'system', loopback_only INTEGER NOT NULL DEFAULT 1, default_timeout_ms INTEGER NOT NULL DEFAULT 30000, runner TEXT NOT NULL DEFAULT 'agent-browser', headed INTEGER NOT NULL DEFAULT 1, sync_dir TEXT NOT NULL DEFAULT '', error_dir TEXT NOT NULL DEFAULT '', dsh_compaction_enabled INTEGER NOT NULL DEFAULT 0, dsh_compaction_tier TEXT NOT NULL DEFAULT '128k', jev_enabled INTEGER NOT NULL DEFAULT 0, jev_url TEXT NOT NULL DEFAULT '', jev_model TEXT NOT NULL DEFAULT '', jev_auto INTEGER NOT NULL DEFAULT 1, jev_configured INTEGER NOT NULL DEFAULT 0)",
+      "CREATE TABLE IF NOT EXISTS autoskill_projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, base_url TEXT NOT NULL DEFAULT '', active_environment_id TEXT NOT NULL DEFAULT '', active_account_id TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL DEFAULT 0)",
+      "CREATE TABLE IF NOT EXISTS autoskill_cases (project_id TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'ui', oracle_status INTEGER NOT NULL DEFAULT 200, json_checks INTEGER NOT NULL DEFAULT 0, side_effects INTEGER NOT NULL DEFAULT 0, folder_id TEXT NOT NULL DEFAULT '', has_api INTEGER NOT NULL DEFAULT 0, api_method TEXT NOT NULL DEFAULT '', api_url TEXT NOT NULL DEFAULT '', api_path TEXT NOT NULL DEFAULT '', case_version TEXT NOT NULL DEFAULT '', updated_at_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (project_id, id))",
+      "CREATE TABLE IF NOT EXISTS autoskill_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, case_id TEXT NOT NULL, case_version TEXT NOT NULL DEFAULT '', recording_id TEXT NOT NULL DEFAULT '', recording_version TEXT NOT NULL DEFAULT '', api_version TEXT NOT NULL DEFAULT '', config_version TEXT NOT NULL DEFAULT '', version_scheme TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'ui', completed_steps INTEGER NOT NULL DEFAULT 0, report_exported INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL DEFAULT 0)",
+      "CREATE TABLE IF NOT EXISTS autoskill_knowledge (id TEXT PRIMARY KEY, project_id TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT 'general', title TEXT NOT NULL DEFAULT '', content_len INTEGER NOT NULL DEFAULT 0, content_hash TEXT NOT NULL DEFAULT '', updated_at_ms INTEGER NOT NULL DEFAULT 0)",
+      "CREATE TABLE IF NOT EXISTS autoskill_knowledge_bodies (id TEXT PRIMARY KEY, content TEXT NOT NULL DEFAULT '')",
+      "CREATE TABLE IF NOT EXISTS autoskill_recordings (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, case_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '', browser_session TEXT NOT NULL DEFAULT '', activity_revision INTEGER NOT NULL DEFAULT 0, step_count INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL DEFAULT 0)",
+      "CREATE TABLE IF NOT EXISTS autoskill_recording_steps (recording_id TEXT NOT NULL, step_index INTEGER NOT NULL, label TEXT NOT NULL DEFAULT '', action TEXT NOT NULL, by_kind TEXT NOT NULL, target TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (recording_id, step_index))",
+      "CREATE TABLE IF NOT EXISTS autoskill_recording_scripts (recording_id TEXT PRIMARY KEY, generated_script TEXT NOT NULL DEFAULT '')",
+      "CREATE TABLE IF NOT EXISTS autoskill_tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, environment_id TEXT NOT NULL DEFAULT '', account_id TEXT NOT NULL DEFAULT '', headed INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1, rule_kind TEXT NOT NULL DEFAULT 'manual', rule_minutes INTEGER NOT NULL DEFAULT 0, rule_time TEXT NOT NULL DEFAULT '', rule_days_csv TEXT NOT NULL DEFAULT '', rule_timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai', rule_at TEXT NOT NULL DEFAULT '', rule_text TEXT NOT NULL DEFAULT '', next_due TEXT NOT NULL DEFAULT '', next_due_ms INTEGER NOT NULL DEFAULT 0, last_status TEXT NOT NULL DEFAULT '', last_run_id TEXT NOT NULL DEFAULT '', last_finished TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '', worker_status TEXT NOT NULL DEFAULT 'queued' CHECK(worker_status IN ('queued','claimed','running','passed','failed','blocked','cancelled','interrupted')), revision INTEGER NOT NULL DEFAULT 1, claim_token TEXT NOT NULL DEFAULT '', worker_id TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '', lease_until_ms INTEGER NOT NULL DEFAULT 0, last_heartbeat_ms INTEGER NOT NULL DEFAULT 0, completed_steps INTEGER NOT NULL DEFAULT 0, write_in_flight INTEGER NOT NULL DEFAULT 0, cleanup_pending INTEGER NOT NULL DEFAULT 0, priority INTEGER NOT NULL DEFAULT 0, issued_actions INTEGER NOT NULL DEFAULT 0)",
       'CREATE TABLE IF NOT EXISTS autoskill_run_steps (run_id TEXT NOT NULL, step_index INTEGER NOT NULL, parent_step_index INTEGER NOT NULL DEFAULT -1, role TEXT NOT NULL DEFAULT \'\', action TEXT NOT NULL, status TEXT NOT NULL, evidence_path TEXT NOT NULL DEFAULT \'\', error_code TEXT NOT NULL DEFAULT \'\', recorded_at TEXT NOT NULL DEFAULT \'\', PRIMARY KEY (run_id, step_index))',
     ];
     for (const ddl of ddls) db.exec(ddl);
-    db.prepare("INSERT OR REPLACE INTO autoskill_meta (key, value) VALUES ('settings', ?)").run(JSON.stringify(state.settings || {}));
-    db.prepare("INSERT OR REPLACE INTO autoskill_revisions (revision, updated_at) VALUES (?, '')").run(Number(state.revision || 0));
-    const insProj = db.prepare('INSERT OR REPLACE INTO autoskill_projects (id, payload_json) VALUES (?, ?)');
-    for (const p of state.projects || []) insProj.run(p.id, JSON.stringify(p));
-    const insCase = db.prepare('INSERT OR REPLACE INTO autoskill_cases (id, project_id, payload_json) VALUES (?, ?, ?)');
-    for (const c of state.cases || []) insCase.run(c.id, c.project_id || '', JSON.stringify(c));
-    const insRun = db.prepare('INSERT OR REPLACE INTO autoskill_runs (id, project_id, case_id, status, completed_steps, payload_json) VALUES (?, ?, ?, ?, ?, ?)');
-    for (const r of state.runs || []) insRun.run(r.id, r.project_id || '', r.case_id || '', r.status || '', Number(r.completed_steps || 0), JSON.stringify(r));
+    db.exec('PRAGMA user_version = 4');
+    db.prepare("INSERT OR REPLACE INTO autoskill_schema_meta (schema_version, checkpoint_id, state, updated_at) VALUES (4, 'init', 'ready', '')").run();
+    const s = state.settings || {};
+    db.prepare(
+      'INSERT OR REPLACE INTO autoskill_settings (id, theme, browser, loopback_only, default_timeout_ms, runner, headed, sync_dir, error_dir, dsh_compaction_enabled, dsh_compaction_tier, jev_enabled, jev_url, jev_model, jev_auto, jev_configured) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run(
+      s.theme || 'system',
+      s.browser || 'system',
+      s.loopback_only === false ? 0 : 1,
+      Number(s.default_timeout_ms ?? 30000),
+      s.runner || 'agent-browser',
+      s.headed === false ? 0 : 1,
+      s.sync_dir || '',
+      s.error_dir || '',
+      s.dsh_compaction?.enabled ? 1 : 0,
+      s.dsh_compaction?.tier || '128k',
+      s.jev?.enabled ? 1 : 0,
+      s.jev?.url || '',
+      s.jev?.model || '',
+      s.jev?.auto === false ? 0 : 1,
+      s.jev?.configured ? 1 : 0,
+    );
+    db.prepare("INSERT OR REPLACE INTO autoskill_revisions (id, revision, updated_at) VALUES (1, ?, '')").run(Number(state.revision || 0));
+    const insProj = db.prepare('INSERT OR REPLACE INTO autoskill_projects (id, name, base_url, active_environment_id, active_account_id) VALUES (?, ?, ?, ?, ?)');
+    for (const p of state.projects || []) insProj.run(p.id, p.name || '', p.base_url || '', p.active_environment_id || '', p.active_account_id || '');
+    const insCase = db.prepare('INSERT OR REPLACE INTO autoskill_cases (project_id, id, title, kind, oracle_status, json_checks, side_effects, folder_id, case_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+    for (const c of state.cases || []) insCase.run(c.project_id || '', c.id, c.title || '', c.kind || 'ui', Number(c.oracle_status ?? 200), Number(c.json_checks ?? 0), Number(c.side_effects ?? 0), c.folder_id || '', canonCaseVer(c));
+    const insRun = db.prepare('INSERT OR REPLACE INTO autoskill_runs (id, project_id, case_id, case_version, recording_id, recording_version, api_version, config_version, version_scheme, status, reason, kind, completed_steps, report_exported, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+    for (const r of state.runs || []) insRun.run(r.id, r.project_id || '', r.case_id || '', r.case_version || '', r.recording_id || '', r.recording_version || '', r.api_version || '', r.config_version || '', r.version_scheme || '', r.status || '', r.reason || '', r.kind || 'ui', Number(r.completed_steps || 0), r.report_exported ? 1 : 0, r.created_at || '');
     const insStep = db.prepare('INSERT OR REPLACE INTO autoskill_run_steps (run_id, step_index, parent_step_index, role, action, status, evidence_path, error_code, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
     for (const st of state.run_steps || []) insStep.run(st.run_id, Number(st.step_index), Number(st.parent_step_index ?? -1), st.role || '', st.action || '', st.status || '', st.evidence_path || '', st.error_code || '', st.recorded_at || '');
-    const insKb = db.prepare('INSERT OR REPLACE INTO autoskill_knowledge (id, project_id, payload_json) VALUES (?, ?, ?)');
-    for (const k of state.knowledge || []) insKb.run(k.id, k.project_id || '', JSON.stringify(k));
-    const insRec = db.prepare('INSERT OR REPLACE INTO autoskill_recordings (id, project_id, payload_json) VALUES (?, ?, ?)');
-    for (const rc of state.recordings || []) insRec.run(rc.id, rc.project_id || '', JSON.stringify(rc));
-    const insTask = db.prepare('INSERT OR REPLACE INTO autoskill_tasks (id, project_id, status, payload_json) VALUES (?, ?, ?, ?)');
-    for (const t of state.tasks || []) insTask.run(t.id, t.project_id || '', t.last_status || '', JSON.stringify(t));
+    const insKb = db.prepare('INSERT OR REPLACE INTO autoskill_knowledge (id, project_id, category, title, content_len) VALUES (?, ?, ?, ?, ?)');
+    const insKbBody = db.prepare('INSERT OR REPLACE INTO autoskill_knowledge_bodies (id, content) VALUES (?, ?)');
+    for (const k of state.knowledge || []) {
+      const content = k.content || '';
+      insKb.run(k.id, k.project_id || '', k.category || 'general', k.title || '', content.length);
+      insKbBody.run(k.id, content);
+    }
+    const insRec = db.prepare('INSERT OR REPLACE INTO autoskill_recordings (id, project_id, case_id, title, status, browser_session, activity_revision, step_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+    const insRecStep = db.prepare('INSERT OR REPLACE INTO autoskill_recording_steps (recording_id, step_index, label, action, by_kind, target, value) VALUES (?, ?, ?, ?, ?, ?, ?)');
+    const insRecScript = db.prepare('INSERT OR REPLACE INTO autoskill_recording_scripts (recording_id, generated_script) VALUES (?, ?)');
+    for (const rc of state.recordings || []) {
+      const steps = rc.steps || [];
+      insRec.run(rc.id, rc.project_id || '', rc.case_id || '', rc.title || '', rc.status || '', rc.browser_session || '', Number(rc.activity_revision || 0), steps.length);
+      steps.forEach((st, idx) => insRecStep.run(rc.id, idx, st.label || '', st.action || '', st.by || '', st.target || '', st.value || ''));
+      if (rc.generated_script) insRecScript.run(rc.id, rc.generated_script);
+    }
+    const insTask = db.prepare('INSERT OR REPLACE INTO autoskill_tasks (id, project_id, title, status, last_status) VALUES (?, ?, ?, ?, ?)');
+    for (const t of state.tasks || []) insTask.run(t.id, t.project_id || '', t.title || '', t.last_status || '', t.last_status || '');
+
+    // Populate global and per-project stats counters.
+    const cases = state.cases || [];
+    const runs = state.runs || [];
+    const recs = state.recordings || [];
+    const kbs = state.knowledge || [];
+    const tasks = state.tasks || [];
+    const cntCases = (arr) => [arr.length, arr.filter((c) => (c.kind || 'ui') !== 'api').length, arr.filter((c) => c.kind === 'api').length];
+    const cntRuns = (arr) => {
+      let passed = 0, failed = 0, other = 0;
+      for (const r of arr) {
+        if (r.status === 'passed') passed++;
+        else if (r.status === 'failed') failed++;
+        else other++;
+      }
+      return [arr.length, passed, failed, other];
+    };
+    const [gc, gcu, gca] = cntCases(cases);
+    const [gr, grp, grf, gro] = cntRuns(runs);
+    db.prepare('INSERT OR REPLACE INTO autoskill_global_stats (id, projects_n, cases_n, cases_ui_n, cases_api_n, runs_n, runs_passed_n, runs_failed_n, runs_other_n, knowledge_n, recordings_n, tasks_n, tasks_enabled_n) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+      (state.projects || []).length, gc, gcu, gca, gr, grp, grf, gro, kbs.length, recs.length, tasks.length, tasks.filter((t) => t.enabled).length,
+    );
+    for (const p of state.projects || []) {
+      const [pc, pcu, pca] = cntCases(cases.filter((c) => c.project_id === p.id));
+      const [pr, prp, prf, pro] = cntRuns(runs.filter((r) => r.project_id === p.id));
+      db.prepare('INSERT OR REPLACE INTO autoskill_project_stats (project_id, cases_n, cases_ui_n, cases_api_n, runs_n, runs_passed_n, runs_failed_n, runs_other_n, knowledge_n, recordings_n, tasks_n, tasks_enabled_n) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        p.id, pc, pcu, pca, pr, prp, prf, pro,
+        kbs.filter((k) => k.project_id === p.id).length,
+        recs.filter((rc) => rc.project_id === p.id).length,
+        tasks.filter((t) => t.project_id === p.id).length,
+        tasks.filter((t) => t.project_id === p.id && t.enabled).length,
+      );
+    }
   } finally {
     db.close();
   }
@@ -262,7 +330,7 @@ test('4-way consistency: HTTP coverage/matrix, report/view, and export-report --
       browser: 'system',
       loopback_only: true,
       default_timeout_ms: 30000,
-      runner: 'playwright-cli',
+      runner: 'agent-browser',
       headed: true,
       sync_dir: '',
       error_dir: '',
@@ -507,7 +575,7 @@ test('T03 evidence parity: missing_evidence downgrades passed, corrupted_evidenc
   const pid = 'p-t03-ev';
   const settings = {
     theme: 'system', browser: 'system', loopback_only: true, default_timeout_ms: 30000,
-    runner: 'playwright-cli', headed: true, sync_dir: '', error_dir: '',
+    runner: 'agent-browser', headed: true, sync_dir: '', error_dir: '',
     dsh_compaction: { enabled: false, tier: '128k' },
     jev: { enabled: false, url: '', model: '', auto: true, configured: false },
   };

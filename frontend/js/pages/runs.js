@@ -3,6 +3,7 @@ import { Component, h as v } from '../../vendor/preact-10.29.1.js';
 import { splitBar } from '../charts.js';
 import {
   api,
+  apiUrl,
   attempt,
   CATEGORY,
   deleteSelection,
@@ -460,7 +461,7 @@ function scheduleDeletionCheck() {
 
 async function deletionState(id) {
   try {
-    const response = await fetch(`/api/runs/${encodeURIComponent(id)}`, { cache: 'no-store' });
+    const response = await fetch(apiUrl(`/runs/${encodeURIComponent(id)}`), { cache: 'no-store' });
     if (response.status === 404) return { id, deleted: true };
     if (response.ok) return { id, run: await response.json() };
   } catch { /* Keep the request pending until the service answers. */ }

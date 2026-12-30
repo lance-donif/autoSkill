@@ -536,18 +536,17 @@ priv fn km_query_active_cases(mut db: bsqlite.Database, project_id: str) -> Vec<
     let out: Vec<str> = []
     if !store_table_exists(mut db, "autoskill_cases") { return out }
     let rows = db.query_params(
-        "SELECT id, payload_json FROM autoskill_cases WHERE project_id = ?",
+        "SELECT id, case_version FROM autoskill_cases WHERE project_id = ?",
         [bsqlite.OwnedVal.text(project_id)]
     ) ?? return out
     let ci: u64 = 0
     while ci < rows.len() {
         let cid = (rows.cell(ci, 0) ?? { ci += 1; continue }).as_str() ?? ""
-        let raw = (rows.cell(ci, 1) ?? { ci += 1; continue }).as_str() ?? ""
+        let cver = (rows.cell(ci, 1) ?? { ci += 1; continue }).as_str() ?? ""
         if cid != "" {
             let _ = km_push_unique(mut out, cid)
-            let citem_opt: Option<CaseItem> = try { .Some(std.json.decode<CaseItem>(raw)?) } catch { std.json.Bad { .. } => .None }
-            if citem_opt is .Some(citem) {
-                let _ = km_push_unique(mut out, km_case_key(cid, canon_case_version(citem)))
+            if cver != "" {
+                let _ = km_push_unique(mut out, km_case_key(cid, cver))
             }
         }
         ci += 1

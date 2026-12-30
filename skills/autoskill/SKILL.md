@@ -43,8 +43,9 @@ ID 规则：1 到 64 位英文字母、数字、点、下划线或连字符，�
 2. 定位优先级：`testid` > 唯一 `css` > `label` / `placeholder` / `text` / `role` / `xpath`。
 3. 快照引用只用于当前页面的 `pw` 探索，页面变化后重新执行 `autoskill pw snapshot`；固化录制禁止写入快照引用。快照可能简写链接，用 `autoskill pw eval` 核实真实属性，不要从显示文本猜测选择器。
 4. 断言须能区分业务成败（避免只验容器存在）；首步必须为完整 HTTP/HTTPS 的 `goto`，末步必须为 `assert_text` 或 `assert_visible`。
-5. 原生弹窗：`pw dialog-accept` / `pw dialog-dismiss` 均可用；录制中 `dialog accept [prompt]` / `dialog dismiss` 按步骤顺序执行（非预注册），置于触发弹窗后。遮罩层用 `dismiss_modal`。同源 `iframe` / 开放 `shadowRoot` 支持 `>>` 链（无 `>>` 时自动递归 5 层），**不支持跨域 `iframe`**（会报 `iframe_context_timeout`）。可选证据截图限单一可见元素，不传文件名或框架链。
+5. 原生弹窗：`pw dialog-accept` / `pw dialog-dismiss` 均可用；录制中 `dialog accept [prompt]` / `dialog dismiss` 按步骤顺序执行（非预注册），置于触发弹窗后。遮罩层用 `dismiss_modal`。若点击或填表被遮罩/弹窗阻挡，先清理遮罩再重新执行 `pw snapshot` 继续，不凭过期引用盲点。同源 `iframe` / 开放 `shadowRoot` 支持 `>>` 链（无 `>>` 时自动递归 5 层），**不支持跨域 `iframe`**（会报 `iframe_context_timeout`）。可选证据截图限单一可见元素，不传文件名或框架链。
 6. 原生 HTML5 校验气泡（`:invalid` / `validationMessage`）不在 DOM 中，排查用 `autoskill pw eval`；固化仅支持 DOM 断言，无 DOM 错误元素时改为验证真实业务状态或注明未验证边界。
+7. 探索效率与防死循环：优先通过 `pw snapshot` 与聚焦的 `pw eval` 提取目标属性，不整页导出原始 HTML 浪费上下文；同一探索步骤连续失败 2 次立即停止盲试，转入第 6 节快照、`readyState` 与知识库排障并如实归因。
 
 ### 录制步骤语法
 

@@ -276,13 +276,24 @@ priv fn kb_live_route(req: HttpRequest, stored: PersistedState, token: str, dir:
         return route_request_with_mode(req, stored, token, dir, mode)
     }
     if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) { return rr_err(403, "Forbidden", "untrusted_host_or_origin", stored) }
+    if req.method == "GET" {
+        if store_mode == "readonly_legacy" {
+            return route_request_with_mode(req, stored, token, dir, mode)
+        }
+        let state = stored.clone()
+        if !kb_refresh(dir, mut state) { return rr_err(400, "Bad Request", "invalid_knowledge_root", stored) }
+        let pid = url_decode(extract_project_subpath(p, "/knowledge-search"))
+        if pid != "" {
+            if !is_valid_id(pid) || !kb_safe_path(dir, "projects/$pid/knowledge", true) { return rr_err(400, "Bad Request", "invalid_project_id", stored) }
+            let body = kb_live_search(dir, state.knowledge, pid, url_decode(query_param(req.query, "q")), query_param(req.query, "route"), true)
+            return rr(200, "OK", body, stored, false)
+        }
+        return route_request_with_mode(req, state, token, dir, mode)
+    }
     if store_mode == "readonly_legacy" || store_inspect_status(dir).format == "legacy_kv" {
-        if req.method == "GET" { return route_request_with_mode(req, stored, token, dir, mode) }
         return rr_err(503, "Unavailable", "readonly_store", stored)
     }
-    if req.method != "GET" {
-        if token != "" && !verify_host_bearer(token, req.auth) { return rr_err(401, "Unauthorized", "invalid_or_missing_bearer_token", stored) }
-    }
+    if token != "" && !verify_host_bearer(token, req.auth) { return rr_err(401, "Unauthorized", "invalid_or_missing_bearer_token", stored) }
     if !kb_safe_path(dir, ".kb.lock", false) { return rr_err(400, "Bad Request", "invalid_lock_path", stored) }
     let fd = std.sys.Fs.open(std.path.join(dir, ".kb.lock"), .Append) ?? return rr_err(500, "Error", "lock_failed", stored)
     defer kb_unlock(move fd)
@@ -290,12 +301,6 @@ priv fn kb_live_route(req: HttpRequest, stored: PersistedState, token: str, dir:
     let (ok, state, _, _) = store_load_state_ex(dir, store_mode)
     if !ok { return rr_err(503, "Unavailable", "kb_reload_failed", stored) }
     if !kb_refresh(dir, mut state) { return rr_err(400, "Bad Request", "invalid_knowledge_root", stored) }
-    let pid = url_decode(extract_project_subpath(p, "/knowledge-search"))
-    if req.method == "GET" && pid != "" {
-        if !is_valid_id(pid) || !kb_safe_path(dir, "projects/$pid/knowledge", true) { return rr_err(400, "Bad Request", "invalid_project_id", stored) }
-        let body = kb_live_search(dir, state.knowledge, pid, url_decode(query_param(req.query, "q")), query_param(req.query, "route"), true)
-        return rr(200, "OK", body, stored, false)
-    }
     let res = route_request_with_mode(req, state, token, dir, mode)
     if !res.dirty { return res }
     let r = kb_apply_one(dir, state.knowledge, res.state.knowledge)

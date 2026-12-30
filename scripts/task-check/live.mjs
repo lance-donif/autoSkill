@@ -61,16 +61,75 @@ export async function session(run) {
     db = new DatabaseSync(join(dir, 'autoskill.db'), { readOnly: true });
     db.exec('PRAGMA busy_timeout = 5000');
     function assertDbMatchesSnapshot(snapshot) {
-      const revRow = db.prepare('SELECT revision FROM autoskill_revisions ORDER BY revision DESC LIMIT 1').get();
+      const revRow = db.prepare('SELECT revision FROM autoskill_revisions WHERE id = 1').get();
       assert.equal(revRow ? Number(revRow.revision) : 0, snapshot.revision);
-      const taskRows = db.prepare('SELECT payload_json FROM autoskill_tasks ORDER BY id ASC').all();
-      const dbTasks = taskRows.map(r => JSON.parse(String(r.payload_json)));
+      const taskRows = db.prepare('SELECT * FROM autoskill_tasks ORDER BY id ASC').all();
+      const hasTaskCases = Boolean(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='autoskill_task_cases'").get());
+      const taskCaseStmt = hasTaskCases
+        ? db.prepare('SELECT case_id FROM autoskill_task_cases WHERE task_id = ? ORDER BY ord ASC')
+        : null;
+      const dbTasks = taskRows.map(r => ({
+        id: String(r.id),
+        project_id: String(r.project_id),
+        title: String(r.title),
+        environment_id: String(r.environment_id || ''),
+        account_id: String(r.account_id || ''),
+        headed: Boolean(r.headed),
+        enabled: Boolean(r.enabled),
+        case_ids: taskCaseStmt ? taskCaseStmt.all(r.id).map(cr => String(cr.case_id)) : [],
+        rule: {
+          kind: String(r.rule_kind || 'manual'),
+          minutes: Number(r.rule_minutes || 0),
+          time: String(r.rule_time || ''),
+          days: r.rule_days_csv ? String(r.rule_days_csv).split(',').filter(Boolean).map(Number) : [],
+          timezone: String(r.rule_timezone || 'Asia/Shanghai'),
+          at: String(r.rule_at || ''),
+        },
+        rule_text: String(r.rule_text || ''),
+        next_due: String(r.next_due || ''),
+        last_status: String(r.last_status || ''),
+        last_run_id: String(r.last_run_id || ''),
+        last_finished: String(r.last_finished || ''),
+        revision: Number(r.revision || 1),
+      }));
       const sortedSnap = [...snapshot.tasks].sort((a, b) => a.id.localeCompare(b.id));
-      assert.deepEqual(dbTasks, sortedSnap);
-      const projRows = db.prepare('SELECT payload_json FROM autoskill_projects ORDER BY id ASC').all();
-      const dbProjs = projRows.map(r => JSON.parse(String(r.payload_json)));
+      assert.equal(dbTasks.length, sortedSnap.length);
+      for (let i = 0; i < sortedSnap.length; i++) {
+        const dt = dbTasks[i];
+        const st = sortedSnap[i];
+        assert.equal(dt.id, st.id);
+        assert.equal(dt.project_id, st.project_id);
+        assert.equal(dt.title, st.title);
+        assert.equal(dt.environment_id, st.environment_id ?? '');
+        assert.equal(dt.account_id, st.account_id ?? '');
+        assert.equal(dt.headed, Boolean(st.headed));
+        assert.equal(dt.enabled, Boolean(st.enabled));
+        assert.deepEqual(dt.case_ids, st.case_ids ?? []);
+        assert.equal(dt.rule.kind, st.rule?.kind ?? 'manual');
+        assert.equal(dt.rule.minutes, st.rule?.minutes ?? 0);
+        assert.equal(dt.rule.time, st.rule?.time ?? '');
+        assert.deepEqual(dt.rule.days, st.rule?.days ?? []);
+        assert.equal(dt.rule.timezone, st.rule?.timezone ?? 'Asia/Shanghai');
+        assert.equal(dt.rule.at, st.rule?.at ?? '');
+        assert.equal(dt.rule_text, st.rule_text ?? '');
+        assert.equal(dt.next_due, st.next_due ?? '');
+        assert.equal(dt.last_status, st.last_status ?? '');
+        assert.equal(dt.last_run_id, st.last_run_id ?? '');
+        assert.equal(dt.last_finished, st.last_finished ?? '');
+        assert.equal(dt.revision, st.revision ?? 1);
+      }
+      const projRows = db.prepare('SELECT id, name, base_url, active_environment_id, active_account_id FROM autoskill_projects ORDER BY id ASC').all();
       const sortedProjs = [...snapshot.projects].sort((a, b) => a.id.localeCompare(b.id));
-      assert.deepEqual(dbProjs, sortedProjs);
+      assert.equal(projRows.length, sortedProjs.length);
+      for (let i = 0; i < sortedProjs.length; i++) {
+        const dp = projRows[i];
+        const sp = sortedProjs[i];
+        assert.equal(String(dp.id), sp.id);
+        assert.equal(String(dp.name), sp.name);
+        assert.equal(String(dp.base_url || ''), sp.base_url ?? '');
+        assert.equal(String(dp.active_environment_id || ''), sp.active_environment_id ?? '');
+        assert.equal(String(dp.active_account_id || ''), sp.active_account_id ?? '');
+      }
     }
     let observedStatus;
     globalThis.fetch = async (url, options) => {

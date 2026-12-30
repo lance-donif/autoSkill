@@ -377,9 +377,160 @@ priv fn parse_http_request(raw: str) -> HttpRequest {
     HttpRequest { method: method, path: path, query: query, host: host, origin: origin, auth: auth, idempotency_key: idem_key, sec_fetch_site: sec_fetch_site, body: body }
 }
 
+priv struct ServeStateCache {
+    valid: bool = false
+    fp: str = ""
+    loaded_ns: u64 = 0
+    state: PersistedState = PersistedState {}
+    status: StoreStatus = StoreStatus {}
+    has_enabled_tasks: bool = false
+}
+
+priv struct ServeCountsCache {
+    valid: bool = false
+    fp: str = ""
+    loaded_ns: u64 = 0
+    counts: StoreCounts = StoreCounts {}
+    status: StoreStatus = StoreStatus {}
+}
+
+priv struct ServeRevCache {
+    valid: bool = false
+    fp: str = ""
+    loaded_ns: u64 = 0
+    rev: u64 = 0
+}
+
+priv fn serve_load_cached_counts(
+    mut counts_cache: ServeCountsCache,
+    state_cache: ServeStateCache,
+    data_dir: str,
+    store_mode: str,
+    ttl_ns: u64
+) -> (bool, StoreCounts, StoreStatus, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+    let cur_fp = db_file_fingerprint(data_dir)
+    let now_ns = std.sys.Clock.now()
+    if state_cache.valid && now_ns >= state_cache.loaded_ns && (now_ns - state_cache.loaded_ns) < ttl_ns && cur_fp == state_cache.fp {
+        let c = StoreCounts {
+            revision: state_cache.state.revision,
+            projects: state_cache.state.projects.len(),
+            cases: state_cache.state.cases.len(),
+            runs: state_cache.state.runs.len(),
+            knowledge: state_cache.state.knowledge.len()
+        }
+        return (true, c, state_cache.status.clone(), .None, "")
+    }
+    if counts_cache.valid && now_ns >= counts_cache.loaded_ns && (now_ns - counts_cache.loaded_ns) < ttl_ns && cur_fp == counts_cache.fp {
+        return (true, counts_cache.counts.clone(), counts_cache.status.clone(), .None, "")
+    }
+    let (ok, cnts, st_info, err, msg) = store_load_state_counts_and_status(data_dir, store_mode)
+    if ok {
+        counts_cache.valid = true
+        counts_cache.fp = cur_fp
+        counts_cache.loaded_ns = std.sys.Clock.now()
+        counts_cache.counts = cnts.clone()
+        counts_cache.status = st_info.clone()
+    } else {
+        counts_cache.valid = false
+    }
+    (ok, cnts, st_info, err, msg)
+}
+
+priv fn serve_load_cached_rev(
+    mut rev_cache: ServeRevCache,
+    counts_cache: ServeCountsCache,
+    state_cache: ServeStateCache,
+    data_dir: str,
+    store_mode: str,
+    ttl_ns: u64
+) -> (bool, u64, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+    let cur_fp = db_file_fingerprint(data_dir)
+    let now_ns = std.sys.Clock.now()
+    if state_cache.valid && now_ns >= state_cache.loaded_ns && (now_ns - state_cache.loaded_ns) < ttl_ns && cur_fp == state_cache.fp {
+        return (true, state_cache.state.revision, .None, "")
+    }
+    if counts_cache.valid && now_ns >= counts_cache.loaded_ns && (now_ns - counts_cache.loaded_ns) < ttl_ns && cur_fp == counts_cache.fp {
+        return (true, counts_cache.counts.revision, .None, "")
+    }
+    if rev_cache.valid && now_ns >= rev_cache.loaded_ns && (now_ns - rev_cache.loaded_ns) < ttl_ns && cur_fp == rev_cache.fp {
+        return (true, rev_cache.rev, .None, "")
+    }
+    let (ok, rev, err, msg) = store_load_state_revision_ex(data_dir, store_mode)
+    if ok {
+        rev_cache.valid = true
+        rev_cache.fp = cur_fp
+        rev_cache.loaded_ns = std.sys.Clock.now()
+        rev_cache.rev = rev
+    } else {
+        rev_cache.valid = false
+    }
+    (ok, rev, err, msg)
+}
+
+priv struct StaticCacheEntry {
+    path: str = ""
+    fp: str = ""
+    content_type: str = ""
+    body: str = ""
+}
+
+priv fn state_has_enabled_tasks(state: PersistedState) -> bool {
+    for t in state.tasks {
+        if t.enabled && t.rule.kind != "manual" && t.next_due != "" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn serve_load_cached_state(
+    mut cache: ServeStateCache,
+    data_dir: str,
+    store_mode: str,
+    ttl_ns: u64,
+    allow_cache: bool,
+    retry_busy: bool
+) -> (bool, PersistedState, StoreStatus, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+    let cur_fp = db_file_fingerprint(data_dir)
+    let now_ns = std.sys.Clock.now()
+    if allow_cache && cache.valid && now_ns >= cache.loaded_ns && (now_ns - cache.loaded_ns) < ttl_ns && cur_fp == cache.fp {
+        return (true, cache.state.clone(), cache.status.clone(), .None, "")
+    }
+    let (l_ok, fresh, st_info, l_err, l_msg) = store_load_state_and_status_ex(data_dir, store_mode)
+    if retry_busy {
+        let r_tries: u64 = 0
+        while !l_ok && (l_err is .Busy) && r_tries < 10 {
+            std.sys.Clock.sleep(std.time.millis(20))
+            let (lo, fr, si, le, lm) = store_load_state_and_status_ex(data_dir, store_mode)
+            l_ok = lo
+            fresh = fr
+            st_info = si
+            l_err = le
+            l_msg = lm
+            r_tries += 1
+        }
+    }
+    if l_ok && allow_cache {
+        cache.valid = true
+        cache.fp = cur_fp
+        cache.loaded_ns = std.sys.Clock.now()
+        cache.state = fresh.clone()
+        cache.status = st_info.clone()
+        cache.has_enabled_tasks = state_has_enabled_tasks(fresh)
+    } else {
+        cache.valid = false
+    }
+    (l_ok, fresh, st_info, l_err, l_msg)
+}
+
 priv fn http_typed_response(status_code: u64, reason: str, content_type: str, body: str) -> str {
     let csp = default_csp_header()
     "HTTP/1.1 $status_code $reason\r\nContent-Type: $content_type\r\nContent-Length: ${body.len()}\r\nContent-Security-Policy: $csp\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn http_static_response(status_code: u64, reason: str, content_type: str, body: str) -> str {
+    let csp = default_csp_header()
+    "HTTP/1.1 $status_code $reason\r\nContent-Type: $content_type\r\nContent-Length: ${body.len()}\r\nCache-Control: no-cache\r\nContent-Security-Policy: $csp\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n$body"
 }
 
 priv fn http_json_response(status_code: u64, reason: str, json_body: str) -> str {
@@ -1818,7 +1969,164 @@ priv fn store_err_http_response(err: StoreError, msg: str) -> str {
     http_json_response(status, reason, "{\"error\":${std.json.encode(code)}}")
 }
 
+priv fn serve_log_level(raw: str) -> u8 {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s == "off" || s == "none" || s == "0" { return 0u8 }
+    if s == "error" { return 1u8 }
+    if s == "info" { return 3u8 }
+    if s == "debug" || s == "trace" { return 4u8 }
+    2u8
+}
+
+priv fn serve_http_status_code(resp: str) -> u64 {
+    if resp.len() < 12 || !resp.starts_with("HTTP/1.1 ") { return 0 }
+    std.num.parse_u64(resp[9..12].clone()) ?? 0
+}
+
+priv fn serve_log_http(log_level: u8, method: str, path: str, status: u64, elapsed_ms: u64) needs { std.sys.Stdio } {
+    if log_level == 0u8 { return }
+    let should_log = if log_level >= 3u8 {
+        path.starts_with("/api/") || status >= 400 || log_level >= 4u8
+    } else if log_level == 2u8 {
+        status >= 400 || elapsed_ms >= 2000
+    } else {
+        status >= 500
+    }
+    if !should_log { return }
+    let lvl = if status >= 500 { "error" } else if status >= 400 || elapsed_ms >= 2000 { "warn" } else { "info" }
+    std.sys.Stdio.eprintln("{\"event\":\"http\",\"level\":${std.json.encode(lvl)},\"method\":${std.json.encode(method)},\"path\":${std.json.encode(path)},\"status\":$status,\"ms\":$elapsed_ms}")
+}
+
+priv fn parse_page_limit(raw: str, default_lim: u64, max_lim: u64) -> u64 {
+    let s = raw.trim()
+    if s == "" { return default_lim }
+    let v = std.num.parse_u64(s) ?? return default_lim
+    if v == 0 { return default_lim }
+    if v > max_lim { return max_lim }
+    v
+}
+
+priv fn is_single_project_filter(query: str) -> bool {
+    let pid = url_decode(query_param(query, "project_id")).trim()
+    if pid != "" { return true }
+    let projects = url_decode(query_param(query, "projects")).trim()
+    !projects.contains(",")
+}
+
+priv fn single_project_filter_id(query: str) -> str {
+    let pid = url_decode(query_param(query, "project_id")).trim().clone()
+    if pid != "" { return pid }
+    url_decode(query_param(query, "projects")).trim().clone()
+}
+
+priv fn dashboard_flow_from_v4(dash: StoreDashboardData) -> str {
+    let .Some(rec) = dash.flow_rec else { return "null" }
+    let pname = if dash.flow_project_name != "" { scrub_text(dash.flow_project_name, 120) } else { rec.project_id.clone() }
+    let flow = UiFlow {
+        project_id: rec.project_id.clone(),
+        project_name: pname,
+        title: scrub_text(rec.title, 200),
+        status: rec.status.clone()
+    }
+    for step in rec.steps {
+        flow.steps.push(FlowStep { action: step.action.clone(), label: scrub_text(step.label, 160) })
+    }
+    if dash.flow_run is .Some(run) {
+        flow.status = run.status.clone()
+        flow.run_id = run.id.clone()
+        flow.completed_steps = run.completed_steps
+        flow.report_exported = run.report_exported
+    }
+    std.json.encode(flow)
+}
+
+priv fn run_summary_list_item(r: StoreRunSummary, data_id: str) -> str {
+    let pname = if r.project_name != "" { r.project_name.clone() } else { r.project_id.clone() }
+    let rp: u64 = if r.status == "passed" { 1 } else { 0 }
+    let rf: u64 = if r.status == "failed" { 1 } else { 0 }
+    let done = rp + rf
+    let engine = if r.kind == "api" { "http" } else { "playwright" }
+    let status = if rp == 1 { "Pass" } else if rf == 1 { "Fail" } else if r.status == "running" { "Running" }
+        else if r.status == "queued" { "Queued" } else { r.status.clone() }
+    "{\"id\":${std.json.encode(r.id)},\"project_id\":${std.json.encode(r.project_id)},\"project_name\":${std.json.encode(pname)},\"case_id\":${std.json.encode(r.case_id)},\"status\":${std.json.encode(status)},\"raw_status\":${std.json.encode(r.status)},\"reason\":${std.json.encode(r.reason)},\"kind\":${std.json.encode(r.kind)},\"trigger\":\"manual\",\"engine\":\"$engine\",\"total\":1,\"done\":$done,\"executed\":$done,\"passed\":$rp,\"failed\":$rf,\"created_at_ms\":${r.created_at_ms},\"state\":${run_state_json(r.status)},\"workspace_identity\":${std.json.encode(data_id)}}"
+}
+
+priv fn dashboard_response_from_v4(dash: StoreDashboardData, data_id: str, flow_json: str) -> str {
+    let pass_n = dash.stats.runs_passed_n
+    let fail_n = dash.stats.runs_failed_n
+    let other_n = dash.stats.runs_other_n
+    let exec_n = pass_n + fail_n + other_n
+    let rate_json = match pass_rate_bps(pass_n, fail_n) { .Some(v) => "$v", .None => "null" }
+    let pr_dec = match pass_rate_bps(pass_n, fail_n) {
+        .Some(bps) => {
+            let whole = bps / 10000
+            let frac = bps % 10000
+            let fpad = if frac < 10 { "000$frac" } else if frac < 100 { "00$frac" } else if frac < 1000 { "0$frac" } else { "$frac" }
+            "$whole.$fpad"
+        }
+        .None => "null"
+    }
+    let fail_items = ""
+    let fail_cnt: u64 = 0
+    for r in dash.failures {
+        let pname = if r.project_name != "" { r.project_name.clone() } else { r.project_id.clone() }
+        let ctitle = if r.case_title != "" { r.case_title.clone() } else { r.case_id.clone() }
+        if fail_cnt > 0 { fail_items.push(",") }
+        fail_items.push("{\"run_id\":${std.json.encode(r.id)},\"case_id\":${std.json.encode(r.case_id)},\"case_title\":${std.json.encode(ctitle)},\"project_id\":${std.json.encode(r.project_id)},\"project_name\":${std.json.encode(pname)},\"category\":\"functional\",\"reason\":${std.json.encode(r.reason)},\"actual\":${std.json.encode(r.reason)},\"status\":\"Fail\",\"state\":${run_state_json(r.status)}}")
+        fail_cnt += 1
+    }
+    let rec_items = ""
+    let rec_cnt: u64 = 0
+    for r in dash.recent {
+        if rec_cnt > 0 { rec_items.push(",") }
+        rec_items.push(run_summary_list_item(r, data_id))
+        rec_cnt += 1
+    }
+    let paused_n: u64 = if dash.stats.tasks_n >= dash.stats.tasks_enabled_n { dash.stats.tasks_n - dash.stats.tasks_enabled_n } else { 0 }
+    "{\"ok\":true,\"projects\":${dash.stats.projects_n},\"cases\":${dash.stats.cases_n},\"runs\":${dash.stats.runs_n},\"recordings\":${dash.stats.recordings_n},\"flow\":$flow_json,\"passed\":$pass_n,\"failed\":$fail_n,\"other\":$other_n,\"pass_rate_bps\":$rate_json,\"summary\":{\"results\":{\"executions\":$exec_n,\"passed\":$pass_n,\"failed\":$fail_n,\"blocked\":0},\"cases\":{\"total\":${dash.stats.cases_n},\"ui\":${dash.stats.cases_ui_n},\"api\":${dash.stats.cases_api_n},\"added\":0},\"runs\":{\"total\":${dash.stats.runs_n},\"latest_batch\":{\"pass_rate\":$pr_dec,\"passed\":$pass_n,\"failed\":$fail_n,\"blocked\":0,\"total\":$exec_n}},\"trend\":{\"unit\":\"day\",\"points\":[]},\"tasks\":{\"total\":${dash.stats.tasks_n},\"enabled\":${dash.stats.tasks_enabled_n},\"paused\":$paused_n,\"tasks\":${std.json.encode(dash.tasks)}}},\"failures\":{\"items\":[$fail_items],\"total\":$fail_n},\"recent\":{\"items\":[$rec_items],\"total\":${dash.stats.runs_n}}}"
+}
+
+priv fn projects_response_from_v4(items: Vec<StoreProjectWithStats>) -> str {
+    let pitems = ""
+    let pi: u64 = 0
+    for row in items {
+        let pr = row.project
+        if pi > 0 { pitems.push(",") }
+        pitems.push("{\"id\":${std.json.encode(pr.id)},\"name\":${std.json.encode(pr.name)},\"base_url\":${std.json.encode(pr.base_url)},\"environments\":${std.json.encode(pr.environments)},\"active_environment_id\":${std.json.encode(pr.active_environment_id)},\"active_account_id\":${std.json.encode(pr.active_account_id)},\"accounts\":${std.json.encode(pr.accounts)},\"cases\":{\"total\":${row.cases_n},\"ui\":${row.cases_ui_n},\"api\":${row.cases_api_n}}}")
+        pi += 1
+    }
+    "{\"items\":[$pitems],\"total\":${items.len()}}"
+}
+
+priv fn cases_response_from_v4(page: StoreCasesPage, data_id: str) -> str {
+    let citems = ""
+    let ccnt: u64 = 0
+    for c in page.items {
+        if ccnt > 0 { citems.push(",") }
+        let api_json = std.json.encode(c.api)
+        citems.push("{\"id\":${std.json.encode(c.id)},\"case_id\":${std.json.encode(c.id)},\"project_id\":${std.json.encode(c.project_id)},\"title\":${std.json.encode(c.title)},\"kind\":${std.json.encode(c.kind)},\"oracle_status\":${c.oracle_status},\"json_checks\":${c.json_checks},\"side_effects\":${c.side_effects},\"folder_id\":${std.json.encode(c.folder_id)},\"replayable\":true,\"api\":$api_json}")
+        ccnt += 1
+    }
+    let nc_json = if page.next_cursor == "" { "null" } else { std.json.encode(page.next_cursor) }
+    "{\"items\":[$citems],\"total\":${page.total},\"next_cursor\":$nc_json,\"candidates\":[],\"workspace_identity\":${std.json.encode(data_id)}}"
+}
+
+priv fn runs_response_from_v4(page: StoreRunsPage, data_id: str) -> str {
+    let ritems = ""
+    let rcnt: u64 = 0
+    for r in page.items {
+        if rcnt > 0 { ritems.push(",") }
+        ritems.push(run_summary_list_item(r, data_id))
+        rcnt += 1
+    }
+    let nc_json = if page.next_cursor_id == "" { "null" } else { "{\"cursor_ms\":${page.next_cursor_ms},\"cursor_id\":${std.json.encode(page.next_cursor_id)}}" }
+    let nc_ms_json = if page.next_cursor_id == "" { "null" } else { "${page.next_cursor_ms}" }
+    let nc_id_json = if page.next_cursor_id == "" { "null" } else { std.json.encode(page.next_cursor_id) }
+    "{\"items\":[$ritems],\"total\":${page.total},\"next_cursor\":$nc_json,\"next_cursor_ms\":$nc_ms_json,\"next_cursor_id\":$nc_id_json,\"workspace_identity\":${std.json.encode(data_id)}}"
+}
+
 priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client } {
+    let log_level = serve_log_level(std.sys.Env.var("AUTOSKILL_LOG_LEVEL") ?? "")
     let token = std.sys.Env.var("AUTOSKILL_HOST_TOKEN") ?? ""
     if token != "" && token.len() < 16 {
         let _ = write_json_line("{\"error\":\"invalid_host_token\",\"reason\":\"AUTOSKILL_HOST_TOKEN must be at least 16 characters\"}")
@@ -1863,10 +2171,19 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
     let pending = false
     let listener_nb = false
     let serve_rc: u8 = 0
+    let state_cache = ServeStateCache {}
+    let counts_cache = ServeCountsCache {}
+    let rev_cache = ServeRevCache {}
+    let static_cache: Vec<StaticCacheEntry> = []
     while max_requests == 0 || served < max_requests {
         if tick == 0 || std.sys.Clock.now() >= tick {
             let now_ns = std.sys.Clock.now()
-            pending = dispatch_due(data_dir)
+            let cur_fp = db_file_fingerprint(data_dir)
+            if state_cache.valid && !state_cache.has_enabled_tasks && cur_fp == state_cache.fp {
+                pending = false
+            } else {
+                pending = dispatch_due(data_dir)
+            }
             if task_worker_mode == "async" && tw_has_marker(tw_active_marker(data_dir)) {
                 let _ = tw_recover_expired_leases(data_dir)
             }
@@ -1969,24 +2286,52 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
             let should_close = false
             let resp_out = ""
             let image: Vec<u8> = []
+            let req_method = ""
+            let req_path = ""
+            let req_start_ns = std.sys.Clock.now()
             match read_http_request_strict(client) {
                 .Closed => { break }
                 .TooLarge => { resp_out = http_json_response(413, "Payload Too Large", "{\"error\":\"payload_too_large\"}"); should_close = true }
                 .BadRequest => { resp_out = http_json_response(400, "Bad Request", "{\"error\":\"malformed_http_request\"}"); should_close = true }
                 .Ok(raw) => {
                     let req = parse_http_request(raw)
+                    req_method = req.method.clone()
+                    req_path = req.path.clone()
                     if !validate_request_boundary_port(req.host, req.origin, req.sec_fetch_site, bound_port) {
                         resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                     } else {
+                    if req.method != "GET" {
+                        state_cache.valid = false
+                        counts_cache.valid = false
+                        rev_cache.valid = false
+                    }
                     if req.path.starts_with("/api/tasks") && req.method != "GET" { tick = 0 }
                     if req.method == "GET" && is_static_ui_path(req.path) {
                         if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else {
                             let asset = resolve_ui_asset_path(ui_dir, req.path)
-                            if asset == "" { resp_out = http_json_response(403, "Forbidden", "{\"error\":\"invalid_static_path\"}") }
-                            else if !(std.sys.Fs.exists(asset) ?? false) { resp_out = http_json_response(404, "Not Found", "{\"error\":\"ui_asset_not_found\"}") }
-                            else { resp_out = http_typed_response(200, "OK", static_content_type(asset), std.sys.Fs.read_text(asset) ?? "") }
+                            if asset == "" {
+                                resp_out = http_json_response(403, "Forbidden", "{\"error\":\"invalid_static_path\"}")
+                            } else {
+                                let asset_fp = file_stat_fingerprint(asset)
+                                if asset_fp == "0" {
+                                    resp_out = http_json_response(404, "Not Found", "{\"error\":\"ui_asset_not_found\"}")
+                                } else if static_cache.find_index({ e => e.path == asset }) is .Some(sidx) && static_cache[sidx].fp == asset_fp {
+                                    let ent = static_cache[sidx]
+                                    resp_out = http_static_response(200, "OK", ent.content_type, ent.body)
+                                } else {
+                                    let body = std.sys.Fs.read_text(asset) ?? ""
+                                    let ct = static_content_type(asset)
+                                    let next_ent = StaticCacheEntry { path: asset.clone(), fp: asset_fp, content_type: ct.clone(), body: body.clone() }
+                                    if static_cache.find_index({ e => e.path == asset }) is .Some(sidx) {
+                                        static_cache[sidx] = next_ent
+                                    } else {
+                                        static_cache.push(next_ent)
+                                    }
+                                    resp_out = http_static_response(200, "OK", ct, body)
+                                }
+                            }
                         }
                     } else if req.method == "GET" && req.path.starts_with("/api/runs/") && req.path.contains("/screenshots/") {
                         if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
@@ -2419,20 +2764,30 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                 resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
                             }
                         }
+                    } else if req.method == "GET" && req.path == "/api/status" {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else {
+                            let (c_ok, cnts, _, c_err, c_msg) = serve_load_cached_counts(mut counts_cache, state_cache, data_dir, store_mode, 2_000_000_000)
+                            if c_ok {
+                                resp_out = http_json_response(200, "OK", "{\"ok\":true,\"version\":\"0.3.0\",\"store\":\"bsqlite\",\"runner\":\"agent-browser\",\"api_replay\":true,\"revision\":${cnts.revision},\"projects\":${cnts.projects},\"cases\":${cnts.cases},\"runs\":${cnts.runs},\"knowledge\":${cnts.knowledge}}")
+                            } else {
+                                resp_out = store_err_http_response(c_err, c_msg)
+                            }
+                        }
                     } else if req.method == "GET" && req.path == "/api/data/status" {
                         if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
                         } else {
-                            let (l_ok, fresh, l_err, l_msg) = store_load_state_ex(data_dir, store_mode)
-                            if l_ok {
-                                let st_info = store_inspect_status(data_dir)
+                            let (c_ok, cnts, st_info, c_err, c_msg) = serve_load_cached_counts(mut counts_cache, state_cache, data_dir, store_mode, 2_000_000_000)
+                            if c_ok {
                                 let data_id = std.path.normalize(data_dir)
                                 let suggested = "$data_dir-imported"
-                                resp_out = http_json_response(200, "OK", "{\"ok\":true,\"root\":${std.json.encode(data_dir)},\"suggested_import_target\":${std.json.encode(suggested)},\"data_id\":${std.json.encode(data_id)},\"store\":\"bsqlite\",\"schema_version\":${st_info.schema_version},\"schema_format\":${std.json.encode(st_info.format)},\"checkpoint_id\":${std.json.encode(st_info.checkpoint_id)},\"journal_mode\":${std.json.encode(st_info.journal_mode)},\"user_version\":${st_info.user_version},\"revision\":${fresh.revision},\"projects\":${fresh.projects.len()},\"cases\":${fresh.cases.len()},\"runs\":${fresh.runs.len()}}")
+                                resp_out = http_json_response(200, "OK", "{\"ok\":true,\"root\":${std.json.encode(data_dir)},\"suggested_import_target\":${std.json.encode(suggested)},\"data_id\":${std.json.encode(data_id)},\"store\":\"bsqlite\",\"schema_version\":${st_info.schema_version},\"schema_format\":${std.json.encode(st_info.format)},\"checkpoint_id\":${std.json.encode(st_info.checkpoint_id)},\"journal_mode\":${std.json.encode(st_info.journal_mode)},\"user_version\":${st_info.user_version},\"revision\":${cnts.revision},\"projects\":${cnts.projects},\"cases\":${cnts.cases},\"runs\":${cnts.runs}}")
                             } else {
-                                resp_out = store_err_http_response(l_err, l_msg)
+                                resp_out = store_err_http_response(c_err, c_msg)
                             }
                         }
                     } else if req.method == "GET" && req.path == "/api/state-revision" {
@@ -2441,18 +2796,121 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
                         } else {
-                            let (r_ok, rev, r_err, r_msg) = store_load_state_revision_ex(data_dir, store_mode)
+                            let (r_ok, rev, r_err, r_msg) = serve_load_cached_rev(mut rev_cache, counts_cache, state_cache, data_dir, store_mode, 1_000_000_000)
                             if r_ok {
                                 resp_out = http_json_response(200, "OK", "{\"revision\":$rev}")
                             } else {
                                 resp_out = store_err_http_response(r_err, r_msg)
                             }
                         }
+                    } else if req.method == "GET" && req.path == "/api/dashboard" && query_param(req.query, "projects").trim() == "" {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else {
+                            let d_lim = parse_page_limit(query_param(req.query, "limit"), 6, 50)
+                            let (d_ok, dash, d_err, d_msg) = store_query_dashboard(data_dir, store_mode, d_lim)
+                            if d_ok {
+                                let data_id = std.path.normalize(data_dir)
+                                let flow_json = dashboard_flow_from_v4(dash)
+                                resp_out = http_json_response(200, "OK", dashboard_response_from_v4(dash, data_id, flow_json))
+                            } else {
+                                resp_out = store_err_http_response(d_err, d_msg)
+                            }
+                        }
+                    } else if req.method == "GET" && req.path == "/api/projects" {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else {
+                            let (p_ok, p_items, p_err, p_msg) = store_query_projects_with_stats(data_dir, store_mode)
+                            if p_ok {
+                                resp_out = http_json_response(200, "OK", projects_response_from_v4(p_items))
+                            } else {
+                                resp_out = store_err_http_response(p_err, p_msg)
+                            }
+                        }
+                    } else if req.method == "GET" && req.path == "/api/cases" && is_single_project_filter(req.query) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else {
+                            let c_pid = single_project_filter_id(req.query)
+                            let c_fid = url_decode(query_param(req.query, "folder_id"))
+                            let c_kind = url_decode(query_param(req.query, "kind"))
+                            let c_after = url_decode(query_param(req.query, "after_id"))
+                            let c_lim = parse_page_limit(query_param(req.query, "limit"), 50, 200)
+                            let (c_ok, c_page, c_err, c_msg) = store_query_cases_page(data_dir, store_mode, c_pid, c_fid, c_kind, c_after, c_lim)
+                            if c_ok {
+                                let data_id = std.path.normalize(data_dir)
+                                resp_out = http_json_response(200, "OK", cases_response_from_v4(c_page, data_id))
+                            } else {
+                                resp_out = store_err_http_response(c_err, c_msg)
+                            }
+                        }
+                    } else if req.method == "GET" && req.path == "/api/runs" && is_single_project_filter(req.query) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else {
+                            let r_pid = single_project_filter_id(req.query)
+                            let r_status = url_decode(query_param(req.query, "status")).trim().clone()
+                            let r_cms_s = url_decode(query_param(req.query, "cursor_ms")).trim().clone()
+                            let r_cid = url_decode(query_param(req.query, "cursor_id")).trim().clone()
+                            let r_lim = parse_page_limit(query_param(req.query, "limit"), 50, 200)
+                            let bad_cursor = false
+                            let has_cursor = false
+                            let cursor_ms: i64 = 0
+                            if r_cms_s != "" {
+                                let cms_opt: Option<i64> = try { .Some(std.num.parse_i64(r_cms_s)?) } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
+                                if cms_opt is .Some(v) {
+                                    cursor_ms = v
+                                    has_cursor = true
+                                } else {
+                                    bad_cursor = true
+                                }
+                            } else if r_cid != "" {
+                                bad_cursor = true
+                            }
+                            if bad_cursor {
+                                resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_cursor\"}")
+                            } else {
+                                let (r_ok, r_page, r_err, r_msg) = store_query_runs_page(data_dir, store_mode, r_pid, r_status, cursor_ms, r_cid, has_cursor, r_lim)
+                                if r_ok {
+                                    let data_id = std.path.normalize(data_dir)
+                                    resp_out = http_json_response(200, "OK", runs_response_from_v4(r_page, data_id))
+                                } else {
+                                    resp_out = store_err_http_response(r_err, r_msg)
+                                }
+                            }
+                        }
+                    } else if req.method == "GET" && req.path == "/api/tasks" && is_single_project_filter(req.query) {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else {
+                            let t_pid = single_project_filter_id(req.query)
+                            let t_lim = parse_page_limit(query_param(req.query, "limit"), 50, 200)
+                            let (t_ok, t_page, t_err, t_msg) = store_query_tasks_page(data_dir, store_mode, t_pid, t_lim)
+                            if t_ok {
+                                let data_id = std.path.normalize(data_dir)
+                                resp_out = http_json_response(200, "OK", "{\"data_id\":${std.json.encode(data_id)},\"items\":${std.json.encode(t_page.items)},\"total\":${t_page.total}}")
+                            } else {
+                                resp_out = store_err_http_response(t_err, t_msg)
+                            }
+                        }
+                    } else if req.method == "GET" && req.path == "/api/settings" {
+                        if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
+                            resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
+                        } else {
+                            let (s_ok, settings, s_err, s_msg) = store_load_settings_fast(data_dir, store_mode)
+                            if s_ok {
+                                let data_id = std.path.normalize(data_dir)
+                                resp_out = http_json_response(200, "OK", settings_response_json(settings, data_id))
+                            } else {
+                                resp_out = store_err_http_response(s_err, s_msg)
+                            }
+                        }
                     } else if req.method == "GET" && (extract_project_subpath(req.path, "/coverage/matrix") != "" || extract_project_subpath(req.path, "/execution-tree") != "" || extract_project_subpath(req.path, "/report/view") != "" || extract_project_subpath(req.path, "/report") != "" || (req.path.starts_with("/api/runs/") && req.path.len() > 10 && !req.path[10..req.path.len()].contains("/"))) {
                         if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
                             resp_out = http_json_response(403, "Forbidden", "{\"error\":\"untrusted_host_or_origin\"}")
                         } else {
-                            let (l_ok, fresh, l_err, l_msg) = store_load_state_ex(data_dir, store_mode)
+                            let (l_ok, fresh, _, l_err, l_msg) = serve_load_cached_state(mut state_cache, data_dir, store_mode, 2_000_000_000, true, false)
                             if !l_ok {
                                 resp_out = store_err_http_response(l_err, l_msg)
                             } else if extract_project_subpath(req.path, "/coverage/matrix") != "" {
@@ -2525,20 +2983,13 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             resp_out = http_json_response(dc, ds, dbody)
                         }
                     } else {
-                        let (l_ok, fresh, l_err, l_msg) = store_load_state_ex(data_dir, store_mode)
-                        let r_tries: u64 = 0
-                        while !l_ok && (l_err is .Busy) && r_tries < 10 {
-                            std.sys.Clock.sleep(std.time.millis(20))
-                            let (lo, fr, le, lm) = store_load_state_ex(data_dir, store_mode)
-                            l_ok = lo
-                            fresh = fr
-                            l_err = le
-                            l_msg = lm
-                            r_tries += 1
-                        }
+                        let is_get = req.method == "GET"
+                        let (l_ok, fresh, st_info, l_err, l_msg) = serve_load_cached_state(mut state_cache, data_dir, store_mode, 2_000_000_000, is_get, true)
                         if l_ok {
-                            let res = kb_live_route(req, fresh, token, data_dir, version_mode, store_mode)
+                            let kb_store_mode = if is_get && st_info.format == "legacy_kv" { "readonly_legacy" } else { store_mode }
+                            let res = kb_live_route(req, fresh, token, data_dir, version_mode, kb_store_mode)
                             if res.dirty {
+                                state_cache.valid = false
                                 let next_st = res.state.clone()
                                 let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
                                 let adopt_opt: Option<(str, CaseItem)> = if req.method == "POST" && req.path == "/api/cases" {
@@ -2648,6 +3099,11 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
             let _ = std.sys.Net.send(client, std.bytes.of_str(resp_out).view_of()) catch { std.sys.IoError { .. } => { should_close = true } }
             if image.len() > 0 {
                 let _ = std.sys.Net.send(client, image.view_of()) catch { std.sys.IoError { .. } => { should_close = true } }
+            }
+            if log_level > 0u8 {
+                let st_code = serve_http_status_code(resp_out)
+                let req_ms = (std.sys.Clock.now() - req_start_ns) / 1_000_000
+                serve_log_http(log_level, req_method, req_path, st_code, req_ms)
             }
             served += 1
             conn_reqs += 1

@@ -1,6 +1,6 @@
 // Projects and cases: see what exists, run one case or a batch, open a case to read its steps, and view 8-dimension coverage & evidence.
 import { Component, h as v } from '../../vendor/preact-10.29.1.js';
-import { api, attempt, deleteSelection, fmtNumber, fmtPercent, fmtTime, h, href, icon, onChange, refresh, route, scope, scopeQuery, toast } from '../core.js';
+import { api, apiUrl, attempt, deleteSelection, fmtNumber, fmtPercent, fmtTime, h, href, icon, onChange, refresh, route, scope, scopeQuery, toast } from '../core.js';
 import { ALL_FOLDERS, FolderTree, folderEditor, folderPath, folderSelection, moveCases } from '../folders.js';
 import { caseProjects, refreshShell, state } from '../shell.js';
 import { statePill, stateResults } from '../status-view.js';
@@ -458,9 +458,9 @@ function ProjectHeader({ project, candidateCount = 0 }) {
       onClick: () => projectSettings(project.id) }, v(Glyph, { name: 'edit' })),
     v(MoreMenu, { label: '项目更多操作', build: (menu, close) => {
       menu.append(h('a', { class: 'menu-item', role: 'menuitem', download: '', onClick: close,
-        href: `/api/projects/${encodeURIComponent(project.id)}/report?part=markdown` }, icon('list'), '下载测试报告 (.md)'));
+        href: apiUrl(`/projects/${encodeURIComponent(project.id)}/report?part=markdown`) }, icon('list'), '下载测试报告 (.md)'));
       menu.append(h('a', { class: 'menu-item', role: 'menuitem', download: '', onClick: close,
-        href: `/api/projects/${encodeURIComponent(project.id)}/report?part=bugs` }, icon('warn'), '下载 Bug 清单 (.md)'));
+        href: apiUrl(`/projects/${encodeURIComponent(project.id)}/report?part=bugs`) }, icon('warn'), '下载 Bug 清单 (.md)'));
     } }));
 }
 
@@ -995,7 +995,7 @@ function uiDrawerSections(projectId, item, caseUrl, isCandidate) {
   if (!item.replayable) sections.push(h('div', { class: 'banner' }, icon('warn'), '这条用例没有可回放的步骤。'));
   else if (!isCandidate) {
     sections.push(h('div', { class: 'row wrap' }, h('span', { class: 'sub' }, '独立脚本（不依赖 autoSkill）：'),
-      ['playwright', 'selenium'].map((engine) => h('a', { class: 'btn sm', download: '', href: `/api${caseUrl}/script?engine=${engine}` },
+      ['playwright', 'selenium'].map((engine) => h('a', { class: 'btn sm', download: '', href: apiUrl(`${caseUrl}/script?engine=${engine}`) },
         engine === 'playwright' ? 'Playwright .mjs' : 'Selenium .mjs'))));
   }
   return sections;

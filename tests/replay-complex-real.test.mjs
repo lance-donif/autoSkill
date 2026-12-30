@@ -434,31 +434,24 @@ test('T08 API fail-closed, .kb.lock busy decoupling, DB report export zero canar
 
   // Seed API case with ${ENV:} in path/expect_json_value and check strict JSON + empty expect_contains
   assert.equal((await runCli(['case', 'add-api', 'p2', 'c-api-ok', 'API OK', 'GET', `${srv.baseUrl}/api/info`, '200', 'ok2'], env)).code, 0);
-  execDb(dir, `UPDATE autoskill_cases SET payload_json = ? WHERE id = ?`, [
-    JSON.stringify({
-      id: 'c-api-ok', project_id: 'p2', title: 'API OK', kind: 'api', oracle_status: 200, json_checks: 1, side_effects: 0,
-      api: {
-        method: 'GET',
-        url: `${srv.baseUrl}/api/info?q=\${ENV:API_Q_VAL}`,
-        expect_status: 200,
-        expect_contains: ['ok2'],
-        expect_json_key: 'q',
-        expect_json_value: '${ENV:API_Q_VAL}',
-      },
-    }),
+  execDb(dir, `UPDATE autoskill_cases SET json_checks = 1, has_api = 1, api_method = 'GET', api_url = ?, api_path = '' WHERE project_id = 'p2' AND id = ?`, [
+    `${srv.baseUrl}/api/info?q=\${ENV:API_Q_VAL}`,
     'c-api-ok',
+  ]);
+  execDb(dir, `INSERT OR REPLACE INTO autoskill_case_api_specs (project_id, case_id, method, url, path, headers_json, body, expect_status, expect_contains_json, expect_json_key, expect_json_value) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+    'p2', 'c-api-ok', 'GET', `${srv.baseUrl}/api/info?q=\${ENV:API_Q_VAL}`, '', '[]', '', 200, JSON.stringify(['ok2']), 'q', '${ENV:API_Q_VAL}',
   ]);
   const apiOkRes = await runCli(['replay', 'p2', 'c-api-ok', 'run-api-ok'], env);
   assert.equal(apiOkRes.code, 0, apiOkRes.stdout + apiOkRes.stderr);
 
   // API fail-closed on empty expect_contains [""]
   assert.equal((await runCli(['case', 'add-api', 'p2', 'c-api-empty', 'API Empty', 'GET', `${srv.baseUrl}/api/info`, '200', 'ok2'], env)).code, 0);
-  execDb(dir, `UPDATE autoskill_cases SET payload_json = ? WHERE id = ?`, [
-    JSON.stringify({
-      id: 'c-api-empty', project_id: 'p2', title: 'API Empty', kind: 'api', oracle_status: 200, json_checks: 0, side_effects: 0,
-      api: { method: 'GET', url: `${srv.baseUrl}/api/info`, expect_status: 200, expect_contains: [''] },
-    }),
+  execDb(dir, `UPDATE autoskill_cases SET json_checks = 0, has_api = 1, api_method = 'GET', api_url = ?, api_path = '' WHERE project_id = 'p2' AND id = ?`, [
+    `${srv.baseUrl}/api/info`,
     'c-api-empty',
+  ]);
+  execDb(dir, `INSERT OR REPLACE INTO autoskill_case_api_specs (project_id, case_id, method, url, path, headers_json, body, expect_status, expect_contains_json, expect_json_key, expect_json_value) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+    'p2', 'c-api-empty', 'GET', `${srv.baseUrl}/api/info`, '', '[]', '', 200, JSON.stringify(['']), '', '',
   ]);
   const apiEmptyRes = await runCli(['replay', 'p2', 'c-api-empty', 'run-api-empty'], env);
   assert.equal(apiEmptyRes.code, 1);
@@ -466,18 +459,18 @@ test('T08 API fail-closed, .kb.lock busy decoupling, DB report export zero canar
 
   // .kb.lock busy decoupling: hold exclusive flock via python3 while failing API replay runs
   assert.equal((await runCli(['case', 'add-api', 'p2', 'c-kb-busy', 'KB Busy', 'GET', `${srv.baseUrl}/api/info`, '200', 'ok2'], env)).code, 0);
-  execDb(dir, `UPDATE autoskill_cases SET payload_json = ? WHERE id = ?`, [
-    JSON.stringify({
-      id: 'c-kb-busy', project_id: 'p2', title: 'KB Busy', kind: 'api', oracle_status: 200, json_checks: 1, side_effects: 0,
-      api: { method: 'GET', url: `${srv.baseUrl}/api/info`, expect_status: 200, expect_json_key: 'code', expect_json_value: '1' },
-    }),
+  execDb(dir, `UPDATE autoskill_cases SET json_checks = 1, has_api = 1, api_method = 'GET', api_url = ?, api_path = '' WHERE project_id = 'p2' AND id = ?`, [
+    `${srv.baseUrl}/api/info`,
     'c-kb-busy',
+  ]);
+  execDb(dir, `INSERT OR REPLACE INTO autoskill_case_api_specs (project_id, case_id, method, url, path, headers_json, body, expect_status, expect_contains_json, expect_json_key, expect_json_value) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+    'p2', 'c-kb-busy', 'GET', `${srv.baseUrl}/api/info`, '', '[]', '', 200, '[]', 'code', '1',
   ]);
   // Run a priming replay to obtain exact canonical case_version, then seed an adopted row with that version
   const primeBusy = await runCli(['replay', 'p2', 'c-kb-busy', 'run-kb-prime'], env);
   assert.equal(primeBusy.code, 1);
-  const primeRunRows = queryDb(dir, "SELECT payload_json FROM autoskill_runs WHERE id = 'run-kb-prime'");
-  const primeCaseVer = JSON.parse(primeRunRows[0].payload_json).case_version || '';
+  const primeRunRows = queryDb(dir, "SELECT case_version FROM autoskill_runs WHERE id = 'run-kb-prime'");
+  const primeCaseVer = String(primeRunRows[0].case_version || '');
   assert.ok(primeCaseVer.length > 0, 'expected non-empty canonical case_version on run');
   // Seed an adopted row so executed linkage MUST fire even when .kb.lock is busy
   execDb(dir, `INSERT INTO autoskill_knowledge_usage (event_id, task_id, period, project_id, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id, action_kind, run_status, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
@@ -510,9 +503,8 @@ time.sleep(10)
   }
 
   // Insert an agent_browser_timeout run & cleanup_failed step + secret canaries, then test DB export-report.mjs
-  execDb(dir, `INSERT INTO autoskill_runs (id, project_id, case_id, status, completed_steps, payload_json) VALUES (?, ?, ?, ?, ?, ?)`, [
-    'run-ab-to', 'p2', 'c-api-ok', 'failed', 1,
-    JSON.stringify({ id: 'run-ab-to', project_id: 'p2', case_id: 'c-api-ok', status: 'failed', reason: 'agent_browser_timeout: Cookie: a=CANARY_CK_A; b=CANARY_CK_B', kind: 'api', completed_steps: 1 }),
+  execDb(dir, `INSERT INTO autoskill_runs (id, project_id, case_id, status, reason, kind, completed_steps) VALUES (?, ?, ?, ?, ?, ?, ?)`, [
+    'run-ab-to', 'p2', 'c-api-ok', 'failed', 'agent_browser_timeout: Cookie: a=CANARY_CK_A; b=CANARY_CK_B', 'api', 1,
   ]);
   execDb(dir, `INSERT INTO autoskill_run_steps (run_id, step_index, parent_step_index, role, action, status, evidence_path, error_code, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
     'run-ab-to', 0, -1, 'maker', 'cleanup_exec', 'failed', '', 'cleanup_failed', '2026-12-29T00:00:00Z',
@@ -554,9 +546,8 @@ time.sleep(10)
   const insStep = new DatabaseSync(join(dir, 'autoskill.db'));
   try {
     insStep.exec('BEGIN');
-    insStep.prepare('INSERT INTO autoskill_runs (id, project_id, case_id, status, completed_steps, payload_json) VALUES (?, ?, ?, ?, ?, ?)').run(
-      'run-tree-big', 'p2', 'c-api-ok', 'passed', 1005,
-      JSON.stringify({ id: 'run-tree-big', project_id: 'p2', case_id: 'c-api-ok', status: 'passed', reason: '', kind: 'ui', completed_steps: 1005 }),
+    insStep.prepare('INSERT INTO autoskill_runs (id, project_id, case_id, status, reason, kind, completed_steps) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+      'run-tree-big', 'p2', 'c-api-ok', 'passed', '', 'ui', 1005,
     );
     const st = insStep.prepare('INSERT INTO autoskill_run_steps (run_id, step_index, parent_step_index, role, action, status, evidence_path, error_code, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
     for (let i = 0; i < 1005; i++) {

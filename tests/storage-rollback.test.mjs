@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -85,234 +85,160 @@ function seedLegacyKvDb(dbPath) {
   return initialState;
 }
 
-test('storage rollback: legacy autoskill_kv is read-only compatible, rejects writes 503, migrates atomically, idempotently reruns 3x, and rolls back cleanly', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'autoskill-t02-rb-'));
+test('storage rollback: greenfield schema v4 rejects legacy autoskill_kv fail-closed and preserves bytes', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'autoskill-v4-rb-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const dbPath = join(dir, 'autoskill.db');
-  const initial = seedLegacyKvDb(dbPath);
+  seedLegacyKvDb(dbPath);
+  const sha = (p) => createHash('sha256').update(readFileSync(p)).digest('hex');
+  const origSourceSha = sha(dbPath);
 
-  // 1. Live server reads legacy_kv (real revision=7, never 0) and refuses ALL writes with 503 migration_required.
+  // 1. Live server rejects legacy_kv writes fail-closed with 503.
   {
     const srv = await startServer(dir);
     try {
-      const revRes = await req(srv.base, 'state-revision');
-      assert.equal(revRes.status, 200);
-      assert.equal(revRes.json.revision, initial.revision);
-
-      const stRes = await req(srv.base, 'data/status');
-      assert.equal(stRes.status, 200);
-      assert.equal(stRes.json.schema_format, 'legacy_kv');
-      assert.equal(stRes.json.revision, initial.revision);
-
       const wProj = await req(srv.base, 'projects', 'POST', { id: 'p_bad', name: 'Bad', base_url: 'http://127.0.0.1:9000' });
       assert.equal(wProj.status, 503);
-      assert.equal(wProj.json.error, 'migration_required');
 
       const wSet = await req(srv.base, 'settings', 'PUT', { theme: 'light' });
       assert.equal(wSet.status, 503);
-      assert.equal(wSet.json.error, 'migration_required');
     } finally {
       await srv.close();
     }
   }
 
-  // 2. Atomic shadow-DB migration via real CLI `db migrate` produces verified backup + manifest preserving untouched source bytes.
-  const origSourceSha = createHash('sha256').update(readFileSync(dbPath)).digest('hex');
-  const mig1 = runCli(['db', 'migrate', '--data-dir', dir, '--checkpoint', 'cp_t02_001']);
-  assert.equal(mig1.code, 0, mig1.stdout);
-  const mig1Json = JSON.parse(mig1.stdout);
-  assert.equal(mig1Json.ok, true);
-  assert.equal(mig1Json.schema_version, 3);
-  assert.equal(mig1Json.source_format, 'legacy_kv');
-  assert.ok(existsSync(mig1Json.backup_path));
-  assert.ok(existsSync(mig1Json.manifest_path));
-  const manifest = JSON.parse(readFileSync(mig1Json.manifest_path, 'utf8'));
-  assert.equal(manifest.source_sha256, origSourceSha, 'backup manifest must record untouched pre-migration source SHA-256');
-  assert.equal(manifest.backup_sha256, origSourceSha, 'rollback-journal backup must be byte-identical to pre-migration source');
-  assert.equal(manifest.backup_sha256, mig1Json.backup_sha256);
-  assert.equal(manifest.source_revision, initial.revision);
+  // 2. db verify and db migrate fail closed (exit 3) on legacy_kv without mutating source bytes.
+  const ver = runCli(['db', 'verify', '--data-dir', dir]);
+  assert.equal(ver.code, 3, ver.stdout);
+  assert.equal(JSON.parse(ver.stdout).error, 'unsupported_source_format');
+  assert.equal(sha(dbPath), origSourceSha, 'db verify refusal must not mutate legacy_kv db');
 
-  // Verify live migrated DB has user_version=3, schema_version=3, integrity_check=ok, and 18+ tables.
-  {
-    const db = new DatabaseSync(dbPath, { readOnly: true });
-    try {
-      assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 3);
-      assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
-      const meta = db.prepare('SELECT schema_version, checkpoint_id, state FROM autoskill_schema_meta WHERE schema_version=3').get();
-      assert.equal(meta.schema_version, 3);
-      assert.equal(meta.checkpoint_id, 'cp_t02_001');
-      assert.equal(meta.state, 'ready');
-    } finally {
-      db.close();
-    }
-  }
-
-  // 3. Insert non-'indexed' historical knowledge usage event, then run 3x idempotent re-migrations.
-  {
-    const db = new DatabaseSync(dbPath);
-    try {
-      db.prepare(
-        'INSERT INTO autoskill_knowledge_usage (event_id, task_id, period, project_id, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id, action_kind, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-      ).run('evt_adopt_keep', 'task_9', '2026-12', 'p_rb', 'kb_base', 'kb1:abc', 's1', 'c_1', 'cs1:xyz', 'r_base', 'adopted', '2026-12-29T00:00:00Z');
-    } finally {
-      db.close();
-    }
-  }
-  const kuBefore = (() => {
-    const db = new DatabaseSync(dbPath, { readOnly: true });
-    try { return db.prepare('SELECT COUNT(*) AS n FROM autoskill_knowledge_usage').get().n; } finally { db.close(); }
-  })();
-  for (let i = 1; i <= 3; i++) {
-    const r = runCli(['db', 'migrate', '--data-dir', dir, '--checkpoint', `cp_rerun_${i}`]);
-    assert.equal(r.code, 0, r.stdout);
-  }
-  const kuAfter = (() => {
-    const db = new DatabaseSync(dbPath, { readOnly: true });
-    try {
-      return {
-        total: db.prepare('SELECT COUNT(*) AS n FROM autoskill_knowledge_usage').get().n,
-        adopted: db.prepare("SELECT COUNT(*) AS n FROM autoskill_knowledge_usage WHERE event_id='evt_adopt_keep'").get().n,
-      };
-    } finally { db.close(); }
-  })();
-  assert.equal(kuAfter.total, kuBefore);
-  assert.equal(kuAfter.adopted, 1);
-
-  // 4. Write stale -wal/-shm sidecars alongside live DB, then rollback from verified backup and confirm cleanup + legacy_kv restored.
-  writeFileSync(`${dbPath}-wal`, Buffer.alloc(64, 0xaa));
-  writeFileSync(`${dbPath}-shm`, Buffer.alloc(64, 0xbb));
-  const rb = runCli(['db', 'rollback', '--backup', mig1Json.backup_path, '--data-dir', dir]);
-  assert.equal(rb.code, 0, rb.stdout);
-  const rbJson = JSON.parse(rb.stdout);
-  assert.equal(rbJson.ok, true);
-  assert.equal(rbJson.format, 'legacy_kv');
-  assert.equal(existsSync(`${dbPath}-wal`), false, 'rollback must move stale -wal aside');
-  assert.equal(existsSync(`${dbPath}-shm`), false, 'rollback must move stale -shm aside');
-
-  const verAfterRb = runCli(['db', 'verify', '--data-dir', dir]);
-  assert.equal(verAfterRb.code, 0, verAfterRb.stdout);
-  assert.equal(JSON.parse(verAfterRb.stdout).format, 'legacy_kv');
+  const mig = runCli(['db', 'migrate', '--data-dir', dir, '--checkpoint', 'cp_v4_refuse']);
+  assert.equal(mig.code, 3, mig.stdout);
+  assert.equal(JSON.parse(mig.stdout).error, 'unsupported_source_format');
+  assert.equal(sha(dbPath), origSourceSha, 'db migrate refusal must not mutate legacy_kv db');
 });
 
-test('storage rollback: bsqlite-native SIGKILL mid-write recovery and AUTOSKILL_STORE_MODE=legacy_v1 anti-ping-pong', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'autoskill-t02-sigkill-'));
+test('storage rollback: bsqlite-native schema v4 SIGKILL mid-write recovery and zero payload_json columns', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'autoskill-v4-sigkill-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-  // 1. AUTOSKILL_STORE_MODE=legacy_v1 creates v1_normalized without v2 autoskill_schema_meta (anti-ping-pong).
-  const dirLeg = join(dir, 'legacy-mode');
+  const dirCrash = join(dir, 'crash-dir');
+  const srv = await startServer(dirCrash);
+  const seedOk = await req(srv.base, 'projects', 'POST', { id: 'p_0', name: 'Seed', base_url: 'http://127.0.0.1:9000' });
+  assert.equal(seedOk.status, 200);
+  // Fire sequential writes and SIGKILL the live bsqlite writer process mid-burst.
+  let committed = 1;
+  for (let i = 1; i <= 25; i++) {
+    const p = req(srv.base, 'projects', 'POST', { id: `p_${i}`, name: `P${i}`, base_url: 'http://127.0.0.1:9000' })
+      .then((res) => (res.status === 200 ? 1 : 0))
+      .catch(() => 0);
+    if (i === 12) srv.child.kill('SIGKILL');
+    committed += await p;
+    if (i >= 12) break;
+  }
+  if (srv.child.exitCode === null && srv.child.signalCode === null) {
+    await once(srv.child, 'close').catch(() => {});
+  }
+  const ver = runCli(['db', 'verify', '--data-dir', dirCrash]);
+  assert.equal(ver.code, 0, ver.stdout);
+  const verJson = JSON.parse(ver.stdout);
+  assert.equal(verJson.ok, true);
+  assert.equal(verJson.format, 'v4');
+
+  // Follow-up write after SIGKILL recovery must succeed cleanly (run before node:sqlite,
+  // whose readOnly close leaves a 0-byte -shm sidecar that bsqlite v0.0.27 rejects on Windows).
+  const postAdd = runCli(['project', 'add', 'p_after', 'After', 'http://127.0.0.1:9009'], { AUTOSKILL_DATA_DIR: dirCrash });
+  assert.equal(postAdd.code, 0, postAdd.stdout);
+  const listRes = JSON.parse(runCli(['project', 'list'], { AUTOSKILL_DATA_DIR: dirCrash }).stdout);
+  assert.ok(listRes.total >= 2);
+  assert.ok(listRes.items.some((x) => x.id === 'p_0'));
+  assert.ok(listRes.items.some((x) => x.id === 'p_after'));
+  assert.ok(committed >= 1);
+
+  // Verify user_version=4, schema_version=4, integrity_check=ok, and zero payload_json columns.
   {
-    const srv = await startServer(dirLeg, { AUTOSKILL_STORE_MODE: 'legacy_v1' });
+    const db = new DatabaseSync(join(dirCrash, 'autoskill.db'), { readOnly: true });
     try {
-      const r = await req(srv.base, 'projects', 'POST', { id: 'p_leg', name: 'Legacy', base_url: 'http://127.0.0.1:9001' });
-      assert.equal(r.status, 200);
-      const st = await req(srv.base, 'data/status');
-      assert.equal(st.status, 200);
-      assert.equal(st.json.schema_format, 'v1_normalized');
-    } finally {
-      await srv.close();
-    }
-    const db = new DatabaseSync(join(dirLeg, 'autoskill.db'), { readOnly: true });
-    try {
-      const hasMeta = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='autoskill_schema_meta'").get();
-      assert.equal(Boolean(hasMeta), false);
+      assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 4);
+      assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+      const meta = db.prepare('SELECT schema_version, state FROM autoskill_schema_meta WHERE schema_version=4').get();
+      assert.equal(meta.schema_version, 4);
+      assert.equal(meta.state, 'ready');
+      for (const tbl of ['autoskill_projects', 'autoskill_cases', 'autoskill_runs', 'autoskill_tasks']) {
+        const cols = db.prepare(`PRAGMA table_info(${tbl})`).all().map((c) => String(c.name));
+        assert.equal(cols.includes('payload_json'), false, `${tbl} must not have payload_json in v4`);
+      }
     } finally {
       db.close();
     }
-  }
-
-  // 2. bsqlite-native server writes -> rapid SIGKILL mid-loop -> verify integrity and zero data loss.
-  const dirCrash = join(dir, 'crash-dir');
-  {
-    const srv = await startServer(dirCrash);
-    const seedOk = await req(srv.base, 'projects', 'POST', { id: 'p_0', name: 'Seed', base_url: 'http://127.0.0.1:9000' });
-    assert.equal(seedOk.status, 200);
-    // Fire sequential writes and SIGKILL the live bsqlite writer process mid-burst.
-    let committed = 1;
-    for (let i = 1; i <= 25; i++) {
-      const p = req(srv.base, 'projects', 'POST', { id: `p_${i}`, name: `P${i}`, base_url: 'http://127.0.0.1:9000' })
-        .then((res) => (res.status === 200 ? 1 : 0))
-        .catch(() => 0);
-      if (i === 12) srv.child.kill('SIGKILL');
-      committed += await p;
-      if (i >= 12) break;
-    }
-    if (srv.child.exitCode === null && srv.child.signalCode === null) {
-      await once(srv.child, 'close').catch(() => {});
-    }
-    const ver = runCli(['db', 'verify', '--data-dir', dirCrash]);
-    assert.equal(ver.code, 0, ver.stdout);
-    const verJson = JSON.parse(ver.stdout);
-    assert.equal(verJson.ok, true);
-    assert.equal(verJson.format, 'v2');
-
-    // Follow-up write after SIGKILL recovery must succeed cleanly.
-    const postAdd = runCli(['project', 'add', 'p_after', 'After', 'http://127.0.0.1:9009'], { AUTOSKILL_DATA_DIR: dirCrash });
-    assert.equal(postAdd.code, 0, postAdd.stdout);
-    const listRes = JSON.parse(runCli(['project', 'list'], { AUTOSKILL_DATA_DIR: dirCrash }).stdout);
-    assert.ok(listRes.total >= 2);
-    assert.ok(listRes.items.some((x) => x.id === 'p_0'));
-    assert.ok(listRes.items.some((x) => x.id === 'p_after'));
-    assert.ok(committed >= 1);
   }
 });
 
 test('storage rollback: db migrate refusal, db verify, and db rollback backup are strictly non-mutating (SHA-256 unchanged)', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'autoskill-t02-nomut-'));
+  const dir = mkdtempSync(join(tmpdir(), 'autoskill-v4-nomut-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const sha = (p) => createHash('sha256').update(readFileSync(p)).digest('hex');
 
-  // 1. Rollback-journal legacy_kv: db verify must not mutate bytes or flip journal_mode to WAL.
-  const dKv = join(dir, 'kv');
-  execFileSync('mkdir', ['-p', dKv]);
-  const kvDb = join(dKv, 'autoskill.db');
-  seedLegacyKvDb(kvDb);
-  const kvShaBefore = sha(kvDb);
-  const kvVer = runCli(['db', 'verify', '--data-dir', dKv]);
-  assert.equal(kvVer.code, 0, kvVer.stdout);
-  assert.equal(sha(kvDb), kvShaBefore, 'db verify must not mutate rollback-journal legacy_kv db');
+  // 1. Real Schema v4 backup: db verify and db rollback leave backup byte-identical.
+  const dSrc = join(dir, 'v4src');
+  mkdirSync(dSrc, { recursive: true });
+  const addRes = runCli(['project', 'add', 'p_bak', 'Backup Demo', 'http://127.0.0.1:9000'], { AUTOSKILL_DATA_DIR: dSrc });
+  assert.equal(addRes.code, 0, addRes.stdout);
+  const srcDb = join(dSrc, 'autoskill.db');
+  const v4Ver = runCli(['db', 'verify', '--data-dir', dSrc]);
+  assert.equal(v4Ver.code, 0, v4Ver.stdout);
+  assert.equal(JSON.parse(v4Ver.stdout).format, 'v4');
 
-  // 2. External rollback-journal backup: db rollback succeeds exit 0 and leaves backup byte-identical.
-  const extBak = join(dir, 'external-rollback-backup.db');
-  copyFileSync(kvDb, extBak);
+  const extBak = join(dir, 'external-v4-backup.db');
+  copyFileSync(srcDb, extBak);
   const extBakShaBefore = sha(extBak);
   const dTarget = join(dir, 'target');
-  execFileSync('mkdir', ['-p', dTarget]);
+  mkdirSync(dTarget, { recursive: true });
+  writeFileSync(join(dTarget, 'autoskill.db-wal'), Buffer.alloc(64, 0xaa));
+  writeFileSync(join(dTarget, 'autoskill.db-shm'), Buffer.alloc(64, 0xbb));
   const rb = runCli(['db', 'rollback', '--backup', extBak, '--data-dir', dTarget]);
   assert.equal(rb.code, 0, rb.stdout);
   assert.equal(JSON.parse(rb.stdout).ok, true);
-  assert.equal(sha(extBak), extBakShaBefore, 'db rollback must never mutate external rollback-journal backup');
+  assert.equal(JSON.parse(rb.stdout).format, 'v4');
+  assert.equal(existsSync(join(dTarget, 'autoskill.db-wal')), false, 'rollback must move stale -wal aside');
+  assert.equal(existsSync(join(dTarget, 'autoskill.db-shm')), false, 'rollback must move stale -shm aside');
+  assert.equal(sha(extBak), extBakShaBefore, 'db rollback must never mutate external backup');
   assert.equal(sha(join(dTarget, 'autoskill.db')), extBakShaBefore);
 
-  // 3. user_version=4 future DB: both db verify and db migrate fail closed without mutating bytes.
-  const dUv = join(dir, 'uv4');
-  execFileSync('mkdir', ['-p', dUv]);
+  // 2. user_version=5 future DB: both db verify and db migrate fail closed without mutating bytes.
+  const dUv = join(dir, 'uv5');
+  mkdirSync(dUv, { recursive: true });
   const uvDb = join(dUv, 'autoskill.db');
   {
     const db = new DatabaseSync(uvDb);
-    db.exec('CREATE TABLE autoskill_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
-    db.exec('PRAGMA user_version = 4');
+    db.exec('CREATE TABLE autoskill_settings (id INTEGER PRIMARY KEY)');
+    db.exec('PRAGMA user_version = 5');
     db.close();
   }
   const uvShaBefore = sha(uvDb);
   const uvVer = runCli(['db', 'verify', '--data-dir', dUv]);
   assert.equal(uvVer.code, 3);
-  assert.equal(sha(uvDb), uvShaBefore, 'db verify must not mutate user_version=4 db');
+  assert.equal(JSON.parse(uvVer.stdout).error, 'future_schema_version');
+  assert.equal(sha(uvDb), uvShaBefore, 'db verify must not mutate user_version=5 db');
   const uvMig = runCli(['db', 'migrate', '--data-dir', dUv, '--checkpoint', 'cp_refuse_uv']);
   assert.equal(uvMig.code, 3);
-  assert.equal(sha(uvDb), uvShaBefore, 'db migrate refusal must not mutate user_version=4 db');
+  assert.equal(JSON.parse(uvMig.stdout).error, 'future_schema_version');
+  assert.equal(sha(uvDb), uvShaBefore, 'db migrate refusal must not mutate user_version=5 db');
 
-  // 4. schema_version=4 future DB: db migrate refusal leaves bytes untouched.
-  const dSv = join(dir, 'sv4');
-  execFileSync('mkdir', ['-p', dSv]);
+  // 3. schema_version=5 future DB: db migrate refusal leaves bytes untouched.
+  const dSv = join(dir, 'sv5');
+  mkdirSync(dSv, { recursive: true });
   const svDb = join(dSv, 'autoskill.db');
   {
     const db = new DatabaseSync(svDb);
     db.exec('CREATE TABLE autoskill_schema_meta (schema_version INTEGER PRIMARY KEY, checkpoint_id TEXT NOT NULL, state TEXT NOT NULL)');
-    db.exec("INSERT INTO autoskill_schema_meta VALUES (4, 'fut', 'ready')");
+    db.exec("INSERT INTO autoskill_schema_meta VALUES (5, 'fut', 'ready')");
     db.close();
   }
   const svShaBefore = sha(svDb);
   const svMig = runCli(['db', 'migrate', '--data-dir', dSv, '--checkpoint', 'cp_refuse_sv']);
   assert.equal(svMig.code, 3);
-  assert.equal(sha(svDb), svShaBefore, 'db migrate refusal must not mutate schema_version=4 db');
+  assert.equal(JSON.parse(svMig.stdout).error, 'future_schema_version');
+  assert.equal(sha(svDb), svShaBefore, 'db migrate refusal must not mutate schema_version=5 db');
 });

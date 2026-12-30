@@ -1,6 +1,6 @@
 // The same recording can be replayed more than once. Progress belongs to the run.
 import { h } from '../vendor/preact-10.29.1.js';
-import { attempt, href } from './core.js';
+import { apiUrl, attempt, href } from './core.js';
 import { Glyph } from './ui-components.js';
 import { downloadCases } from './pages/report-controls.js';
 
@@ -28,7 +28,7 @@ function Step({ step, index, flow }) {
 }
 
 function Evidence({ step, number, runId }) {
-  const src = '/api/runs/' + encodeURIComponent(runId) + '/screenshots/' + number;
+  const src = apiUrl('/runs/' + encodeURIComponent(runId) + '/screenshots/' + number);
   const title = step.label || '第 ' + number + ' 步截图';
   return h('figure', { class: 'flow-evidence' },
     h('a', { href: src, target: '_blank', rel: 'noopener noreferrer', title: '查看原图' },

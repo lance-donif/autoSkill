@@ -39,6 +39,12 @@ if (Test-Path -PathType Container -LiteralPath $vendorDir) {
     $env:AUTOSKILL_MARROW_BIN = $marrowExe
   }
 }
+if (-not $env:AUTOSKILL_BROWSER_CLI_BIN -and $env:APPDATA) {
+  $npmAbExe = Join-Path $env:APPDATA 'npm\node_modules\agent-browser\bin\agent-browser-win32-x64.exe'
+  if (Test-Path -PathType Leaf -LiteralPath $npmAbExe) {
+    $env:AUTOSKILL_BROWSER_CLI_BIN = $npmAbExe
+  }
+}
 
 $candidates = @()
 if ($env:AUTOSKILL_BLOOD_BIN) { $candidates += $env:AUTOSKILL_BLOOD_BIN }

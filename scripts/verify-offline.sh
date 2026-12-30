@@ -787,7 +787,7 @@ export REQ_ISOLATION="${AUTOSKILL_REQ_ISOLATION:-auto}"
   const outDir = process.argv[1];
   const sha256File = (p) => crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
 
-  // Parse package.lock (7 official Blood packages locked to v0.0.26)
+  // Parse package.lock (7 official Blood packages locked to v0.0.27)
   const lockPath = path.join(repoRoot, "package.lock");
   const lockRaw = fs.readFileSync(lockPath, "utf8");
   const lockDeps = [];

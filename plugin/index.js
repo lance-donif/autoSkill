@@ -2,8 +2,9 @@
 // Blood (autoskill-blood) remains the single business backend; zero TypeScript is required.
 import { spawn } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -12,6 +13,20 @@ const PACKAGE_ROOT = resolve(PLUGIN_DIR, '..');
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 8787;
 const DEFAULT_STARTUP_TIMEOUT_MS = 60_000;
+const UI_PROXY_PREFIX = '/autoskill-ui';
+const UI_EMBED_PATH = `${UI_PROXY_PREFIX}/?embed=1#/dashboard`;
+const UI_PROXY_METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'];
+const MAX_PROXY_BODY_BYTES = 16 * 1024 * 1024;
+const HOP_BY_HOP_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailers',
+  'transfer-encoding',
+  'upgrade',
+]);
 const NO_STORE_HEADERS = { 'Cache-Control': 'no-store' };
 const ENV_ALLOWLIST = [
   'PATH', 'Path', 'PATHEXT',
@@ -130,13 +145,17 @@ export function buildRuntimeEnv(workspace, hostToken) {
   };
   env.NO_PROXY = mergeNoProxy(process.env.NO_PROXY ?? process.env.no_proxy);
   env.no_proxy = mergeNoProxy(process.env.no_proxy ?? process.env.NO_PROXY);
-  const configuredToken =
-    typeof hostToken === 'string' && hostToken.trim()
-      ? hostToken.trim()
-      : typeof env.AUTOSKILL_HOST_TOKEN === 'string' && env.AUTOSKILL_HOST_TOKEN.trim()
-        ? env.AUTOSKILL_HOST_TOKEN.trim()
-        : '';
-  env.AUTOSKILL_HOST_TOKEN = configuredToken || randomBytes(32).toString('hex');
+  if (hostToken === '') {
+    delete env.AUTOSKILL_HOST_TOKEN;
+  } else {
+    const configuredToken =
+      typeof hostToken === 'string' && hostToken.trim()
+        ? hostToken.trim()
+        : typeof env.AUTOSKILL_HOST_TOKEN === 'string' && env.AUTOSKILL_HOST_TOKEN.trim()
+          ? env.AUTOSKILL_HOST_TOKEN.trim()
+          : '';
+    env.AUTOSKILL_HOST_TOKEN = configuredToken || randomBytes(32).toString('hex');
+  }
   env.AUTOSKILL_ROOT = env.AUTOSKILL_ROOT || PACKAGE_ROOT;
   const uiDir = join(PACKAGE_ROOT, 'frontend');
   if (!env.AUTOSKILL_UI_DIR && existsSync(uiDir)) env.AUTOSKILL_UI_DIR = uiDir;
@@ -172,15 +191,21 @@ export function buildRuntimeEnv(workspace, hostToken) {
   const marrowExe = process.platform === 'win32' ? 'marrow_run.exe' : 'marrow_run';
   const marrowPath = join(PACKAGE_ROOT, marrowExe);
   if (!env.AUTOSKILL_MARROW_BIN && existsSync(marrowPath)) env.AUTOSKILL_MARROW_BIN = marrowPath;
+  if (process.platform === 'win32' && !env.AUTOSKILL_BROWSER_CLI_BIN && process.env.APPDATA) {
+    const npmAb = join(process.env.APPDATA, 'npm', 'node_modules', 'agent-browser', 'bin', 'agent-browser-win32-x64.exe');
+    if (existsSync(npmAb)) env.AUTOSKILL_BROWSER_CLI_BIN = npmAb;
+  }
   return env;
 }
 
-export function probeServer(cfg, timeoutMs = 5000) {
+export function probeServer(cfg, timeoutMs = 5000, hostToken = '') {
   const hasWorkspace = typeof cfg.workspace === 'string' && cfg.workspace.trim().length > 0;
   const expectedRoot = hasWorkspace ? resolve(cfg.workspace) : null;
+  const reqOptions = { host: cfg.host, port: cfg.port, path: '/api/data/status', method: 'GET', agent: false };
+  if (hostToken) reqOptions.headers = { Authorization: `Bearer ${hostToken}` };
   return new Promise((done) => {
     const req = httpRequest(
-      { host: cfg.host, port: cfg.port, path: '/api/data/status', method: 'GET', agent: false },
+      reqOptions,
       (res) => {
         let body = '';
         res.setEncoding('utf8');
@@ -285,19 +310,316 @@ export function stopChild(child, timeoutMs = 2000) {
   timer.unref?.();
 }
 
+const MAX_LOG_BYTES = 5 * 1024 * 1024;
+const MAX_RECENT_LOGS = 40;
+
+function createServerLogSink(workspace, logger, onListening) {
+  const logsDir = join(workspace, 'logs');
+  const logPath = join(logsDir, 'autoskill-server.jsonl');
+  const recent = [];
+  let dirReady = false;
+  let listeningFired = false;
+
+  const maybeNotifyListening = (line) => {
+    if (listeningFired || typeof onListening !== 'function') return;
+    let matched = /"event"\s*:\s*"listening"/.test(line);
+    if (!matched && line.trimStart().startsWith('{')) {
+      try {
+        matched = JSON.parse(line)?.event === 'listening';
+      } catch {
+        // ignore non-JSON stdout line
+      }
+    }
+    if (matched) {
+      listeningFired = true;
+      try { onListening(); } catch { /* ignore listener error */ }
+    }
+  };
+
+  const ensureDir = () => {
+    if (dirReady) return true;
+    try {
+      mkdirSync(logsDir, { recursive: true });
+      dirReady = true;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const rotateIfNeeded = () => {
+    try {
+      if (existsSync(logPath) && statSync(logPath).size >= MAX_LOG_BYTES) {
+        renameSync(logPath, `${logPath}.1`);
+      }
+    } catch {
+      // best-effort log rotation
+    }
+  };
+
+  const record = (stream, level, rawText) => {
+    const clean = redactSensitiveText(String(rawText ?? '')).trim();
+    if (!clean) return;
+    const entry = { ts: new Date().toISOString(), stream, level, msg: clean };
+    const line = `[${entry.ts.slice(11, 19)}] [${level.toUpperCase()}] [${stream}] ${clean}`;
+    recent.push(line);
+    if (recent.length > MAX_RECENT_LOGS) recent.shift();
+    if (ensureDir()) {
+      try {
+        rotateIfNeeded();
+        appendFileSync(logPath, `${JSON.stringify(entry)}\n`, 'utf8');
+      } catch {
+        // never crash host plugin on log write error
+      }
+    }
+    if (level === 'error' || level === 'warn') {
+      logger?.warn?.(`dsh-plugin-autoskill: ${clean}`);
+    } else if (stream === 'plugin') {
+      logger?.info?.(`dsh-plugin-autoskill: ${clean}`);
+    }
+  };
+
+  const attachStream = (readable, streamName, defaultLevel) => {
+    if (!readable || typeof readable.on !== 'function') return;
+    let buf = '';
+    readable.setEncoding?.('utf8');
+    readable.on('data', (chunk) => {
+      buf += String(chunk);
+      let nl = buf.indexOf('\n');
+      while (nl >= 0) {
+        const line = buf.slice(0, nl).replace(/\r$/, '');
+        buf = buf.slice(nl + 1);
+        if (line.trim()) {
+          const lvl = streamName === 'stderr' || /"error"\s*:|error|panic|failed/i.test(line) ? 'warn' : defaultLevel;
+          record(streamName, lvl, line);
+          if (streamName === 'stdout') maybeNotifyListening(line);
+        }
+        nl = buf.indexOf('\n');
+      }
+      if (buf.length > 16384) {
+        record(streamName, defaultLevel, buf);
+        buf = '';
+      }
+    });
+    readable.on('end', () => {
+      if (buf.trim()) {
+        record(streamName, defaultLevel, buf);
+        if (streamName === 'stdout') maybeNotifyListening(buf);
+        buf = '';
+      }
+    });
+  };
+
+  return {
+    logPath,
+    record,
+    getRecent: (limit = 20) => recent.slice(-limit),
+    attachChild: (child) => {
+      attachStream(child?.stdout, 'stdout', 'info');
+      attachStream(child?.stderr, 'stderr', 'warn');
+    },
+  };
+}
+
+function extractRawTarget(rawUrl) {
+  const str = String(rawUrl || '');
+  return str.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]*/, '');
+}
+
+function hasUnsafeProxyPath(pathPart) {
+  if (!pathPart || pathPart.includes('\0') || pathPart.includes('\\') || pathPart.includes('..') || pathPart.includes('//')) {
+    return true;
+  }
+  if (/%2e|%2f|%5c|%00/i.test(pathPart)) return true;
+  try {
+    const decoded = decodeURIComponent(pathPart);
+    if (decoded.includes('\0') || decoded.includes('\\') || decoded.includes('..') || decoded.includes('//')) {
+      return true;
+    }
+    if (/%2e|%2f|%5c|%00/i.test(decoded)) return true;
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+function isAllowedUiProxyPath(upstreamPath) {
+  return (
+    upstreamPath === '/' ||
+    upstreamPath === '/index.html' ||
+    upstreamPath.startsWith('/css/') ||
+    upstreamPath.startsWith('/js/') ||
+    upstreamPath.startsWith('/vendor/') ||
+    upstreamPath.startsWith('/api/')
+  );
+}
+
+function resolveUiProxyTarget(rawUrl) {
+  const rawTarget = extractRawTarget(rawUrl);
+  const hashIdx = rawTarget.indexOf('#');
+  const noHash = hashIdx >= 0 ? rawTarget.slice(0, hashIdx) : rawTarget;
+  const qIdx = noHash.indexOf('?');
+  const rawPath = qIdx >= 0 ? noHash.slice(0, qIdx) : noHash;
+  const rawQuery = qIdx >= 0 ? noHash.slice(qIdx) : '';
+  if (rawQuery.includes('\0') || /[\r\n]/.test(rawQuery)) {
+    return { ok: false, status: 403, reason: 'invalid_ui_proxy_query' };
+  }
+  if (hasUnsafeProxyPath(rawPath)) {
+    return { ok: false, status: 403, reason: 'invalid_ui_proxy_path' };
+  }
+  let upstreamPath;
+  if (rawPath === UI_PROXY_PREFIX) {
+    return { ok: true, redirect: `${UI_PROXY_PREFIX}/${rawQuery}` };
+  }
+  if (rawPath === `${UI_PROXY_PREFIX}/`) {
+    upstreamPath = '/';
+  } else if (rawPath.startsWith(`${UI_PROXY_PREFIX}/`)) {
+    upstreamPath = rawPath.slice(UI_PROXY_PREFIX.length);
+  } else {
+    return { ok: false, status: 403, reason: 'ui_proxy_path_forbidden' };
+  }
+  if (hasUnsafeProxyPath(upstreamPath) || !isAllowedUiProxyPath(upstreamPath)) {
+    return { ok: false, status: 403, reason: 'ui_proxy_path_forbidden' };
+  }
+  return { ok: true, upstreamPath: upstreamPath + rawQuery };
+}
+
+function rewriteProxiedCsp(value) {
+  if (typeof value !== 'string' || !value) return value;
+  return value.replace(/frame-ancestors\s+'none'/gi, "frame-ancestors 'self'");
+}
+
+function collectHopByHopNames(headersObj) {
+  const blocked = new Set(HOP_BY_HOP_HEADERS);
+  const connVal = typeof headersObj?.get === 'function'
+    ? headersObj.get('connection')
+    : headersObj?.connection;
+  if (typeof connVal === 'string') {
+    for (const part of connVal.split(',')) {
+      const name = part.trim().toLowerCase();
+      if (name) blocked.add(name);
+    }
+  }
+  return blocked;
+}
+
+function forwardUiProxyRequest({ cfg, method, upstreamPath, reqHeaders, reqBody, hostToken }) {
+  const blockedReq = collectHopByHopNames(reqHeaders);
+  const readHeader = (k) => (typeof reqHeaders?.get === 'function'
+    ? reqHeaders.get(k)
+    : reqHeaders?.[k] ?? reqHeaders?.[k.toLowerCase()]);
+  const outHeaders = { host: `${cfg.host}:${cfg.port}` };
+  for (const key of ['accept', 'accept-language', 'content-type', 'cache-control', 'if-none-match', 'if-modified-since', 'idempotency-key', 'x-autoskill-token', 'authorization']) {
+    if (blockedReq.has(key)) continue;
+    const val = readHeader(key);
+    if (val !== undefined && val !== null && val !== '') outHeaders[key] = String(val);
+  }
+  if (hostToken && !outHeaders.authorization) {
+    outHeaders.authorization = `Bearer ${hostToken}`;
+  }
+  const hasBody = reqBody && reqBody.length > 0 && method !== 'GET' && method !== 'HEAD';
+  if (hasBody) outHeaders['content-length'] = String(reqBody.length);
+
+  return new Promise((done, reject) => {
+    const req = httpRequest(
+      { host: cfg.host, port: cfg.port, path: upstreamPath, method, headers: outHeaders, agent: false },
+      (upstreamRes) => {
+        const chunks = [];
+        let total = 0;
+        upstreamRes.on('data', (chunk) => {
+          total += chunk.length;
+          if (total > MAX_PROXY_BODY_BYTES) {
+            req.destroy(new Error('upstream response too large'));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        upstreamRes.on('error', reject);
+        upstreamRes.on('end', () => {
+          const blockedRes = collectHopByHopNames(upstreamRes.headers);
+          const headers = {};
+          for (const [k, v] of Object.entries(upstreamRes.headers || {})) {
+            const lower = k.toLowerCase();
+            if (blockedRes.has(lower) || lower === 'content-length' || v === undefined) continue;
+            if (lower === 'content-security-policy') {
+              headers['Content-Security-Policy'] = Array.isArray(v)
+                ? v.map(rewriteProxiedCsp).join(', ')
+                : rewriteProxiedCsp(String(v));
+            } else {
+              headers[k] = Array.isArray(v) ? v.join(', ') : String(v);
+            }
+          }
+          done({
+            status: upstreamRes.statusCode || 502,
+            statusText: upstreamRes.statusMessage || '',
+            headers,
+            body: Buffer.concat(chunks),
+          });
+        });
+      },
+    );
+    req.setTimeout(15_000, () => req.destroy(new Error('upstream timeout')));
+    req.on('error', reject);
+    if (hasBody) req.write(reqBody);
+    req.end();
+  });
+}
+
+function readNodeRequestBody(req, method) {
+  if (method === 'GET' || method === 'HEAD' || !req) return Promise.resolve(null);
+  if (typeof req.on !== 'function' || req.readableEnded) {
+    if (req.body === undefined || req.body === null) return Promise.resolve(null);
+    if (Buffer.isBuffer(req.body)) return Promise.resolve(req.body);
+    if (typeof req.body === 'string') return Promise.resolve(Buffer.from(req.body, 'utf8'));
+    return Promise.resolve(Buffer.from(JSON.stringify(req.body), 'utf8'));
+  }
+  return new Promise((done, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > MAX_PROXY_BODY_BYTES) {
+        reject(new Error('request_body_too_large'));
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('error', reject);
+    req.on('end', () => done(total > 0 ? Buffer.concat(chunks) : null));
+  });
+}
+
 export function apply(ctx, rawConfig) {
   const cfg = validateConfig(rawConfig);
   const dashboardOrigin = `http://${cfg.host}:${cfg.port}`;
   const hostToken =
     typeof process.env.AUTOSKILL_HOST_TOKEN === 'string' && process.env.AUTOSKILL_HOST_TOKEN.trim()
       ? process.env.AUTOSKILL_HOST_TOKEN.trim()
-      : randomBytes(32).toString('hex');
-  const childProbeCfg = cfg.workspace
-    ? cfg
-    : { ...cfg, workspace: process.env.AUTOSKILL_DATA_DIR ? resolve(process.env.AUTOSKILL_DATA_DIR) : PACKAGE_ROOT };
+      : '';
+  const effectiveWorkspace = cfg.workspace
+    ? cfg.workspace
+    : process.env.AUTOSKILL_DATA_DIR
+      ? resolve(process.env.AUTOSKILL_DATA_DIR)
+      : join(tmpdir(), 'autoskill-blood-data');
+  const childProbeCfg = { ...cfg, workspace: effectiveWorkspace };
+  let listeningWoken = false;
+  let wakeWaiter = null;
+  const notifyWake = () => {
+    if (wakeWaiter) {
+      const fn = wakeWaiter;
+      wakeWaiter = null;
+      fn();
+    }
+  };
+  const logSink = createServerLogSink(effectiveWorkspace, ctx?.logger, () => {
+    listeningWoken = true;
+    notifyWake();
+  });
   const startupTimeoutMs = cfg.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
   let disposed = false;
   let routeRegistered = false;
+  let webServerRouteRegistered = false;
   let managedChild = null;
   let serverState = 'starting';
 
@@ -305,11 +627,11 @@ export function apply(ctx, rawConfig) {
   const status = async () => {
     // A manually started service or a slow first compilation can become ready later.
     if (!disposed && serverState !== 'starting') {
-      serverState = await probeServer(managedChild ? childProbeCfg : cfg, 1000);
+      serverState = await probeServer(managedChild ? childProbeCfg : cfg, 1000, hostToken);
     }
     return { dashboard_origin: dashboardOrigin, status: serverState };
   };
-  const checkHostBoundary = (req) => {
+  const checkHostBoundary = (req, { skipBearer = false } = {}) => {
     if (!req) return { ok: false, status: 401, reason: 'invalid_host_token' };
     const headers = req.headers;
     const readHeader = (k) => (typeof headers?.get === 'function' ? headers.get(k) : headers?.[k] ?? headers?.[k.toLowerCase()]);
@@ -324,7 +646,7 @@ export function apply(ctx, rawConfig) {
       return { ok: false, status: 403, reason: 'cross_site_request' };
     }
     if (remote && !isLoopbackAddress(remote)) return { ok: false, status: 403, reason: 'non_loopback_remote' };
-    if (hostToken) {
+    if (hostToken && !skipBearer) {
       const auth = readHeader('authorization');
       const tokenHdr = readHeader('x-autoskill-token') || (typeof auth === 'string' && auth.startsWith('Bearer ') ? auth.slice(7) : undefined);
       if (!verifyHostToken(tokenHdr, hostToken)) {
@@ -337,7 +659,77 @@ export function apply(ctx, rawConfig) {
     const payload = await status();
     return {
       dashboard_origin: redactSensitiveText(payload.dashboard_origin),
+      embed_path: UI_EMBED_PATH,
       status: redactSensitiveText(payload.status),
+      log_path: redactSensitiveText(logSink.logPath),
+      recent_logs: logSink.getRecent(20),
+    };
+  };
+  const uiProxyNodeHandler = async (req, res, boundaryOpts) => {
+    const check = checkHostBoundary(req, boundaryOpts);
+    if (!check.ok) return sendJson(res, check.status ?? 403, { error: check.reason });
+    const method = String(req.method || 'GET').toUpperCase();
+    if (!UI_PROXY_METHODS.includes(method)) {
+      return sendJson(res, 405, { error: 'method_not_allowed' });
+    }
+    const rawUrl = req.originalUrl || (typeof req.url === 'string' ? req.url : '');
+    const resolved = resolveUiProxyTarget(rawUrl);
+    if (!resolved.ok) return sendJson(res, resolved.status, { error: resolved.reason });
+    if (resolved.redirect) {
+      if (res) res.statusCode = 302;
+      res?.setHeader?.('Cache-Control', 'no-store');
+      res?.setHeader?.('Location', resolved.redirect);
+      res?.end?.();
+      return;
+    }
+    let reqBody;
+    try {
+      reqBody = await readNodeRequestBody(req, method);
+    } catch {
+      return sendJson(res, 413, { error: 'request_body_too_large' });
+    }
+    try {
+      const upstream = await forwardUiProxyRequest({
+        cfg,
+        method,
+        upstreamPath: resolved.upstreamPath,
+        reqHeaders: req.headers,
+        reqBody,
+        hostToken,
+      });
+      const isNullBody = method === 'HEAD' || [101, 204, 205, 304].includes(upstream.status);
+      if (res) res.statusCode = upstream.status;
+      for (const [k, v] of Object.entries(upstream.headers)) {
+        res?.setHeader?.(k, v);
+      }
+      if (!isNullBody) res?.setHeader?.('Content-Length', String(upstream.body.length));
+      res?.end?.(isNullBody ? undefined : upstream.body);
+    } catch {
+      sendJson(res, 502, { error: 'ui_upstream_unavailable' });
+    }
+  };
+  const registerWebServerProxy = (host) => {
+    if (disposed || webServerRouteRegistered) return;
+    const webServer = host?.webServer;
+    if (typeof webServer?.register !== 'function') return;
+    const cleanup = webServer.register({
+      kind: 'prefix',
+      path: UI_PROXY_PREFIX,
+      auth: 'required',
+      handler: (req, res, peer) => {
+        if (peer?.principal?.kind !== 'owner') {
+          res?.writeHead?.(403, { 'Cache-Control': 'no-store' });
+          res?.end?.('forbidden');
+          return;
+        }
+        return uiProxyNodeHandler(req, res, { skipBearer: true });
+      },
+    });
+    webServerRouteRegistered = true;
+    logSink.record('plugin', 'info', `webServer prefix ${UI_PROXY_PREFIX} registered`);
+    return () => {
+      webServerRouteRegistered = false;
+      if (typeof cleanup === 'function') cleanup();
     };
   };
   const registerHostRoute = (host) => {
@@ -345,24 +737,52 @@ export function apply(ctx, rawConfig) {
     const connection = host.connection?.fetch;
     const registrar = connection ? null : (host.server?.get ? host.server : host.web);
     if (!connection?.register && !registrar?.get) return;
-    const cleanup = connection?.register
-      ? connection.register({
-          path: '/api/autoskill.host', methods: ['GET'], requestBody: 'buffered',
-          fetch: async (req) => {
-            const check = checkHostBoundary(req);
-            if (!check.ok) return Response.json({ error: check.reason }, { status: check.status ?? 403, headers: NO_STORE_HEADERS });
-            return Response.json(await safeStatus(), { headers: NO_STORE_HEADERS });
-          },
-        })
-      : registrar.get('/api/autoskill.host', async (req, res) => {
+    const cleanups = [];
+    if (connection?.register) {
+      cleanups.push(connection.register({
+        path: '/api/autoskill.host', methods: ['GET'], requestBody: 'buffered',
+        fetch: async (req) => {
           const check = checkHostBoundary(req);
-          if (!check.ok) return sendJson(res, check.status ?? 403, { error: check.reason });
-          return sendJson(res, 200, await safeStatus());
-        });
+          if (!check.ok) return Response.json({ error: check.reason }, { status: check.status ?? 403, headers: NO_STORE_HEADERS });
+          return Response.json(await safeStatus(), { headers: NO_STORE_HEADERS });
+        },
+      }));
+    } else {
+      cleanups.push(registrar.get('/api/autoskill.host', async (req, res) => {
+        const check = checkHostBoundary(req);
+        if (!check.ok) return sendJson(res, check.status ?? 403, { error: check.reason });
+        return sendJson(res, 200, await safeStatus());
+      }));
+      if (typeof registrar.use === 'function') {
+        try {
+          cleanups.push(registrar.use(UI_PROXY_PREFIX, (req, res) => {
+            if (!req.originalUrl && typeof req.url === 'string' && !req.url.startsWith(UI_PROXY_PREFIX)) {
+              req.originalUrl = `${UI_PROXY_PREFIX}${req.url.startsWith('/') ? '' : '/'}${req.url}`;
+            }
+            return uiProxyNodeHandler(req, res);
+          }));
+        } catch {
+          // fall through if mount syntax unsupported
+        }
+      } else {
+        for (const proxyPath of [UI_PROXY_PREFIX, `${UI_PROXY_PREFIX}/*`]) {
+          for (const methodName of ['get', 'head', 'post', 'put', 'patch', 'delete']) {
+            if (typeof registrar[methodName] !== 'function') continue;
+            try {
+              cleanups.push(registrar[methodName](proxyPath, uiProxyNodeHandler));
+            } catch {
+              // wildcard syntax unsupported on this DSH version
+            }
+          }
+        }
+      }
+    }
     routeRegistered = true;
     return () => {
       routeRegistered = false;
-      if (typeof cleanup === 'function') cleanup();
+      for (const cleanup of cleanups.reverse()) {
+        if (typeof cleanup === 'function') cleanup();
+      }
     };
   };
   if (typeof ctx.inject === 'function') {
@@ -377,85 +797,126 @@ export function apply(ctx, rawConfig) {
       }
     }
     try {
+      ctx.inject(['webServer'], (scope) => {
+        const cleanup = registerWebServerProxy(scope);
+        if (cleanup) scope.effect(() => cleanup, 'autoskill: webServer UI proxy');
+      });
+    } catch {
+      // optional webServer service absent on older DSH versions
+    }
+    try {
       ctx.inject(['skills'], (scope) => scope.effect(() => registerSkill(scope, cfg), 'autoskill: CLI skill'));
     } catch {
       // optional skills service absent on older DSH versions
     }
   } else {
     trackEffect(() => registerHostRoute(ctx), 'autoskill: host route');
+    if (ctx.webServer) trackEffect(() => registerWebServerProxy(ctx), 'autoskill: webServer UI proxy');
     if (ctx.skills) trackEffect(() => registerSkill(ctx, cfg), 'autoskill: CLI skill');
   }
 
   trackEffect(() => {
     let active = true;
+    const sleepInterruptible = (ms, child) => {
+      if (ms <= 0 || !active || disposed || managedChild !== child) return Promise.resolve();
+      if (listeningWoken) {
+        listeningWoken = false;
+        return Promise.resolve();
+      }
+      return new Promise((r) => {
+        const done = () => {
+          clearTimeout(timer);
+          listeningWoken = false;
+          r();
+        };
+        const timer = setTimeout(() => {
+          if (wakeWaiter === done) wakeWaiter = null;
+          r();
+        }, ms);
+        wakeWaiter = done;
+      });
+    };
     (async () => {
-      const existing = await probeServer(cfg);
+      const existing = await probeServer(childProbeCfg, 1500, hostToken);
       if (!active || disposed) return;
       if (existing !== 'offline' || cfg.autoStart === false) {
         serverState = existing;
-        if (existing === 'occupied') ctx.logger?.warn?.('autoSkill 端口已被其他服务或数据目录占用');
+        if (existing === 'occupied') {
+          logSink.record('plugin', 'warn', `端口 ${cfg.port} 已被其他服务或不同数据目录占用`);
+        } else if (existing === 'ready') {
+          logSink.record('plugin', 'info', `复用已运行服务 ${dashboardOrigin}`);
+        }
         return;
       }
       const launcher = resolveBloodBinary();
       if (!launcher) {
         if (active && !disposed) serverState = 'stopped';
-        ctx?.logger?.warn?.(`dsh-plugin-autoskill: autoskill-blood binary not found; expecting external service at ${dashboardOrigin}`);
+        logSink.record('plugin', 'warn', `autoskill-blood binary not found; expecting external service at ${dashboardOrigin}`);
         return;
       }
       if (!active || disposed) return;
-      const args = [...launcher.prefix, 'ui', String(cfg.port)];
-      if (cfg.workspace) {
-        args.push('0', cfg.workspace);
+      const args = [...launcher.prefix, 'ui', String(cfg.port), '0', effectiveWorkspace];
+      const spawnEnv = buildRuntimeEnv(effectiveWorkspace, hostToken);
+      if (launcher.prefix.length === 0) {
+        spawnEnv.AUTOSKILL_BLOOD_BIN = launcher.command;
       }
+      listeningWoken = false;
+      logSink.record('plugin', 'info', `spawning ${launcher.command} ${args.join(' ')}`);
       const child = spawn(launcher.command, args, {
         cwd: PACKAGE_ROOT,
-        env: buildRuntimeEnv(cfg.workspace, hostToken),
-        stdio: 'ignore',
+        env: spawnEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
         detached: process.platform !== 'win32',
         windowsHide: true,
       });
       managedChild = child;
-      child.on('exit', () => {
+      logSink.attachChild(child);
+      child.on('exit', (code, signal) => {
+        logSink.record('plugin', code === 0 ? 'info' : 'warn', `autoskill-blood exited (code=${String(code)}, signal=${String(signal)})`);
         if (managedChild === child) {
           managedChild = null;
           if (!disposed) serverState = 'stopped';
+          notifyWake();
         }
       });
       child.on('error', (err) => {
         if (managedChild === child) {
           managedChild = null;
           serverState = 'failed';
+          notifyWake();
         }
-        ctx?.logger?.warn?.(`dsh-plugin-autoskill: failed to start autoskill-blood: ${err.message}`);
+        logSink.record('plugin', 'error', `failed to start autoskill-blood: ${err.message}`);
       });
       const deadline = Date.now() + startupTimeoutMs;
       for (let i = 0; active && !disposed && managedChild === child; i += 1) {
-        const result = await probeServer(childProbeCfg, 300);
+        const probeTimeoutMs = Math.max(1, Math.min(2000, deadline - Date.now()));
+        const result = await probeServer(childProbeCfg, probeTimeoutMs, hostToken);
         if (!active || disposed || managedChild !== child) return;
         if (result === 'ready') {
           serverState = 'ready';
-          ctx?.logger?.info?.(`dsh-plugin-autoskill: Blood dashboard ready at ${dashboardOrigin}`);
+          logSink.record('plugin', 'info', `Blood dashboard ready at ${dashboardOrigin}`);
           return;
         }
         const remainingMs = deadline - Date.now();
         if (remainingMs <= 0) {
           serverState = 'failed';
-          ctx?.logger?.warn?.(`dsh-plugin-autoskill: startup probe timed out after ${startupTimeoutMs}ms at ${dashboardOrigin}`);
+          logSink.record('plugin', 'warn', `startup probe timed out after ${startupTimeoutMs}ms at ${dashboardOrigin}`);
           const staleChild = managedChild;
           managedChild = null;
           stopChild(staleChild);
           return;
         }
-        await new Promise((r) => setTimeout(r, Math.min(i < 40 ? 250 : 1000, remainingMs)));
+        await sleepInterruptible(Math.min(i < 20 ? 100 : 500, remainingMs), child);
       }
     })().catch(err => {
       if (!disposed) serverState = 'failed';
-      ctx.logger?.warn?.(err.message);
+      logSink.record('plugin', 'error', err.message);
     });
 
     return () => {
       active = false;
       disposed = true;
+      notifyWake();
       const child = managedChild;
       managedChild = null;
       stopChild(child);

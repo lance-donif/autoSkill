@@ -9,11 +9,11 @@ namespace autoskill_bin
 // zero DELETE FROM autoskill_knowledge_usage, zero hardcoded "v1" literals).
 // ============================================================================
 
-priv const STORE_V2_SCHEMA_VERSION: u64 = 3
+priv const STORE_V2_SCHEMA_VERSION: u64 = 4
 
 @derive(std.Json)
 priv struct StoreV2Checkpoint {
-    schema_version: u64 = 3
+    schema_version: u64 = 4
     checkpoint_id: str = ""
     revision: u64 = 0
     runs_count: u64 = 0
@@ -199,7 +199,7 @@ priv fn store_v2_verify_roundtrip(db_path: str, state: PersistedState) -> bool n
     let uv = store_read_user_version(mut db) ?? return false
     if uv != STORE_V2_SCHEMA_VERSION { return false }
 
-    let meta_rs = db.query("SELECT schema_version, state FROM autoskill_schema_meta WHERE schema_version = 3 LIMIT 1") ?? return false
+    let meta_rs = db.query("SELECT schema_version, state FROM autoskill_schema_meta WHERE schema_version = 4 LIMIT 1") ?? return false
     if meta_rs.len() != 1 { return false }
     let meta_state = (meta_rs.cell(0, 1) ?? { return false }).as_str() ?? ""
     if meta_state != "ready" { return false }
@@ -257,11 +257,24 @@ priv fn store_v2_verify_roundtrip(db_path: str, state: PersistedState) -> bool n
         }
     }
 
-    // Verify every run's key fields, T01 version cols, and payload_json round-trip.
+    // Verify zero payload_json columns exist anywhere in Schema v4.
+    let bad_pj = store_v2_query_count(mut db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND sql LIKE '%payload_json%'") ?? return false
+    if bad_pj != 0 { return false }
+
+    // Verify O(1) global stats table matches counts.
+    if store_read_global_stats_tx(mut db) is .Some(gs) {
+        if gs.projects_n != state.projects.len() || gs.cases_n != state.cases.len() || gs.runs_n != state.runs.len() || gs.tasks_n != state.tasks.len() || gs.knowledge_n != state.knowledge.len() {
+            return false
+        }
+    } else {
+        return false
+    }
+
+    // Verify every run's typed key fields & T01 version cols (zero payload_json).
     for r in state.runs {
         let params = [bsqlite.OwnedVal.text(r.id)]
         let rs = db.query_params(
-            "SELECT project_id, case_id, recording_id, status, completed_steps, case_version, recording_version, api_version, config_version, version_scheme, payload_json FROM autoskill_runs WHERE id = ? LIMIT 1",
+            "SELECT project_id, case_id, recording_id, status, completed_steps, case_version, recording_version, api_version, config_version, version_scheme, reason, kind FROM autoskill_runs WHERE id = ? LIMIT 1",
             params
         ) ?? return false
         if rs.len() != 1 { return false }
@@ -275,26 +288,22 @@ priv fn store_v2_verify_roundtrip(db_path: str, state: PersistedState) -> bool n
         if ((rs.cell(0, 7) ?? { return false }).as_str() ?? "") != r.api_version { return false }
         if ((rs.cell(0, 8) ?? { return false }).as_str() ?? "") != r.config_version { return false }
         if ((rs.cell(0, 9) ?? { return false }).as_str() ?? "") != r.version_scheme { return false }
-        let raw_payload = (rs.cell(0, 10) ?? { return false }).as_str() ?? ""
-        let decoded = std.json.decode<RunItem>(raw_payload) ?? return false
-        if decoded.id != r.id || decoded.status != r.status || decoded.project_id != r.project_id || decoded.case_id != r.case_id || decoded.case_version != r.case_version {
-            return false
-        }
+        if ((rs.cell(0, 10) ?? { return false }).as_str() ?? "") != r.reason { return false }
+        if ((rs.cell(0, 11) ?? { return false }).as_str() ?? "") != r.kind { return false }
     }
 
-    // Verify every task's key fields & payload_json round-trip.
+    // Verify every task's typed key fields (zero payload_json).
     for t in state.tasks {
         let params = [bsqlite.OwnedVal.text(t.id)]
         let rs = db.query_params(
-            "SELECT project_id, revision, payload_json FROM autoskill_tasks WHERE id = ? LIMIT 1",
+            "SELECT project_id, revision, title, enabled FROM autoskill_tasks WHERE id = ? LIMIT 1",
             params
         ) ?? return false
         if rs.len() != 1 { return false }
         if ((rs.cell(0, 0) ?? { return false }).as_str() ?? "") != t.project_id { return false }
         if ((rs.cell(0, 1) ?? { return false }).as_i64() ?? -1) < t.revision.to_i64() { return false }
-        let raw_payload = (rs.cell(0, 2) ?? { return false }).as_str() ?? ""
-        let decoded = std.json.decode<TaskItem>(raw_payload) ?? return false
-        if decoded.id != t.id || decoded.project_id != t.project_id { return false }
+        if ((rs.cell(0, 2) ?? { return false }).as_str() ?? "") != t.title { return false }
+        if ((rs.cell(0, 3) ?? { return false }).as_i64() ?? -1) != (if t.enabled { 1 } else { 0 }) { return false }
     }
 
     // Verify T07 worker tables and job state invariants when present.
@@ -323,8 +332,8 @@ priv fn store_v2_rollback_check(db_path: str) -> bool needs { std.sys.Fs } {
     if fmt is .LegacyKv {
         return store_read_legacy_kv_state(mut db) is .Some(_)
     }
-    let rs = db.query("SELECT revision FROM autoskill_revisions ORDER BY revision DESC LIMIT 1") ?? return false
+    let rs = db.query("SELECT revision FROM autoskill_revisions WHERE id = 1 LIMIT 1") ?? return false
     if rs.len() != 1 { return false }
-    let ms = db.query("SELECT value FROM autoskill_meta WHERE key = 'settings' LIMIT 1") ?? return false
+    let ms = db.query("SELECT id FROM autoskill_settings WHERE id = 1 LIMIT 1") ?? return false
     ms.len() == 1
 }

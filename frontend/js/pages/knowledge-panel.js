@@ -1,6 +1,6 @@
 import { Component, h } from '../../vendor/preact-10.29.1.js';
 import markdownIt from '../../vendor/markdown-it-15.0.3.mjs';
-import { api, beforeRouteChange, deleteSelection, go, href, refresh, toast } from '../core.js';
+import { api, apiUrl, beforeRouteChange, deleteSelection, go, href, refresh, toast } from '../core.js';
 import { confirm } from '../ui.js';
 import { Glyph } from '../ui-components.js';
 
@@ -510,7 +510,7 @@ export class KnowledgePanel extends Component {
     return [
       h('div', { class: 'row wrap knowledge-heading' }, h('h2', { class: 'grow' }, title),
         editable && h('button', { class: 'btn', disabled: busy || !document, onClick: () => this.setState({ editing: 'edit' }) }, '编辑'),
-        h('a', { class: 'btn', href: item.download_url, download: '' }, '下载'),
+        h('a', { class: 'btn', href: typeof item.download_url === 'string' && item.download_url.startsWith('/api/') ? apiUrl(item.download_url) : item.download_url, download: '' }, '下载'),
         !raw(item) && h('button', { class: 'btn danger', disabled: busy, onClick: () => this.remove(item) }, '删除')),
       error && h('p', { class: 'error', role: 'alert' }, error),
       (!item.text || document) ? h(FilePreview, {

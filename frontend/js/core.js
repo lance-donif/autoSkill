@@ -78,10 +78,26 @@ export function icon(name, cls) {
   return svg;
 }
 
+export const APP_BASE = (() => {
+  try {
+    const url = new URL('../', import.meta.url);
+    if (url.protocol === 'file:' || url.protocol === 'data:' || url.protocol === 'blob:') return '';
+    return url.pathname.replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+})();
+
+export function apiUrl(path) {
+  const raw = String(path ?? '');
+  const full = raw === '/api' || raw.startsWith('/api/') || raw.startsWith('/api?') ? raw : '/api' + raw;
+  return APP_BASE + full;
+}
+
 let runScreenshotResolver = (run, _row, name) => {
   const stepMatch = String(name ?? '').match(/^step-(\d+)\.png$/i);
   const seg = stepMatch ? stepMatch[1] : String(name ?? '');
-  return `/api/runs/${encodeURIComponent(run.id)}/screenshots/${encodeURIComponent(seg)}`;
+  return apiUrl(`/runs/${encodeURIComponent(run.id)}/screenshots/${encodeURIComponent(seg)}`);
 };
 export function setRunScreenshotResolver(resolve) { runScreenshotResolver = resolve; }
 export function resolveRunScreenshot(run, row, name) { return runScreenshotResolver(run, row, name); }
@@ -119,7 +135,7 @@ export async function api(path, options = {}) {
   const headers = form || options.body === undefined ? {} : { 'Content-Type': 'application/json' };
   if (options.knownRevision) headers['If-None-Match'] = '"' + options.knownRevision + '"';
   try {
-    response = await fetch('/api' + path, {
+    response = await fetch(apiUrl(path), {
       method: options.method || 'GET',
       headers, signal: options.signal,
       body: form ? options.body : JSON.stringify(options.body),

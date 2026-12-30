@@ -135,7 +135,37 @@ priv fn run_task(data_dir: str, state: PersistedState, task: TaskItem) -> (u64, 
     (code, json)
 }
 
-// Advance the persisted due time before replay/enqueue. Only one server can commit the same revision.
+priv fn run_task_direct(data_dir: str, task: TaskItem) -> (u64, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, http.Client } {
+    let entries: Vec<RunLaunchEntry> = []
+    if task.case_ids.len() == 0 {
+        let after_id = ""
+        let page_guard: u64 = 0
+        while page_guard < 10000 {
+            let (c_ok, page, _, _) = store_query_cases_page(data_dir, "auto", task.project_id, "", "", after_id, 200)
+            if !c_ok { return (500, "{\"error\":\"db_read_failed\"}") }
+            for item in page.items {
+                entries.push(RunLaunchEntry { environment_id: task.environment_id.clone(), account_id: task.account_id.clone(), project_id: item.project_id.clone(), case_id: item.id.clone() })
+            }
+            if page.next_cursor == "" || page.next_cursor == after_id { break }
+            after_id = page.next_cursor.clone()
+            page_guard += 1
+        }
+    } else {
+        for id in task.case_ids { entries.push(RunLaunchEntry { environment_id: task.environment_id.clone(), account_id: task.account_id.clone(), project_id: task.project_id.clone(), case_id: id.clone() }) }
+    }
+    let (code, json, status, first) = run_batch(data_dir, entries, task.headed, "task")
+    let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+    let updated = task.clone()
+    updated.last_status = status
+    updated.last_run_id = first
+    updated.last_finished = now_iso.clone()
+    let (u_ok, _, _) = store_update_task_due_cas(data_dir, updated.revision, updated, now_iso)
+    if !u_ok { return (500, "{\"error\":\"task_result_write_failed\"}") }
+    (code, json)
+}
+
+// Advance the persisted due time before replay/enqueue using targeted O(log N) indexed query + CAS.
+// Zero full-state load_state() calls!
 // In async mode (default), enqueues into autoskill_task_jobs with deterministic idempotency_key
 // "sched:<task_id>:rev:<revision>" and keeps scanning remaining due tasks without blocking HTTP.
 // In paused mode, skips advancing due times so schedules remain pending until resume/rollback.
@@ -145,21 +175,26 @@ priv fn dispatch_due(data_dir: str) -> bool needs { std.sys.Clock, std.sys.Env, 
     if mode == "paused" || (mode == "async" && tw_is_paused_effective(data_dir)) {
         return false
     }
-    let .Some(state) = load_state(data_dir) else { return false }
-    let now = std.sys.Clock.wall().ns
+    let now_wall = std.sys.Clock.wall()
+    let now = now_wall.ns
+    let now_ms = now / 1_000_000
+    let now_iso = std.time.format_rfc3339(now_wall)
+    let (q_ok, due_tasks, _, _) = store_query_due_tasks(data_dir, now_ms, 32)
+    if !q_ok { return false }
+    if due_tasks.len() == 0 {
+        if mode == "async" && tw_env_embed_enabled() { return false }
+        let (d_ok, dash, _, _) = store_query_dashboard(data_dir, "auto", 1)
+        return d_ok && dash.stats.tasks_enabled_n > 0
+    }
     let pending = false
-    let i: u64 = 0
-    while i < state.tasks.len() {
-        let task = state.tasks[i].clone()
-        let idx = i
-        i += 1
-        if !task.enabled || task.rule.kind == "manual" || task.next_due == "" { continue }
-        let due = std.time.parse_rfc3339(task.next_due) ?? continue
+    for orig in due_tasks {
+        if !orig.enabled || orig.rule.kind == "manual" || orig.next_due == "" { continue }
         pending = true
-        if due.ns > now { continue }
+        let expected_rev = orig.revision
+        let task = orig.clone()
         if mode == "sync_legacy" {
             if tw_has_blocking_job_for_task(data_dir, task.id) { continue }
-            task.revision += 1
+            task.revision = expected_rev + 1
             task.last_status = "running"
             task.last_run_id = ""
             task.last_finished = ""
@@ -167,11 +202,11 @@ priv fn dispatch_due(data_dir: str) -> bool needs { std.sys.Clock, std.sys.Env, 
                 task.enabled = false
                 task.next_due = ""
             }
-            state.tasks[idx] = task.clone()
-            if save_state(data_dir, mut state) { let _ = run_task(data_dir, state, task) }
+            let (u_ok, _, _) = store_update_task_due_cas(data_dir, expected_rev, task.clone(), now_iso)
+            if u_ok { let _ = run_task_direct(data_dir, task) }
             return true
         }
-        task.revision += 1
+        task.revision = expected_rev + 1
         task.last_status = "queued"
         task.last_run_id = ""
         task.last_finished = ""
@@ -179,8 +214,8 @@ priv fn dispatch_due(data_dir: str) -> bool needs { std.sys.Clock, std.sys.Env, 
             task.enabled = false
             task.next_due = ""
         }
-        state.tasks[idx] = task.clone()
-        if save_state(data_dir, mut state) {
+        let (u_ok, _, _) = store_update_task_due_cas(data_dir, expected_rev, task.clone(), now_iso)
+        if u_ok {
             let ik = "sched:${task.id}:rev:${task.revision}"
             let _ = tw_enqueue_task_job(data_dir, task.id, task.project_id, ik, "schedule", 0, 0, 1)
         }

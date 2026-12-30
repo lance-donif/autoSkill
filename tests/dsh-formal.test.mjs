@@ -2,11 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { setTimeout as delay } from 'node:timers/promises';
 import { apply, Config, name } from '../plugin/index.js';
 
-const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname);
+const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const INDEX_SRC = readFileSync(resolve(REPO_ROOT, 'plugin/index.js'), 'utf8');
 const CLIENT_SRC = readFileSync(resolve(REPO_ROOT, 'plugin/client.js'), 'utf8');
 const SKILL_MD = readFileSync(resolve(REPO_ROOT, 'skills/autoskill/SKILL.md'), 'utf8');

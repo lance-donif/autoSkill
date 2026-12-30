@@ -16,6 +16,64 @@ priv fn ab_is_js_entry(path: str) -> bool {
     low.ends_with(".js") || low.ends_with(".mjs") || low.ends_with(".cjs")
 }
 
+priv fn ab_parent_dir(path: str) -> str {
+    std.path.parent(path) ?? ""
+}
+
+priv fn ab_has_windows_exec_ext(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    low.ends_with(".exe") || low.ends_with(".cmd") || low.ends_with(".bat")
+}
+
+priv fn ab_win_resolve_candidate(raw: str, source: str, hint: str) -> Option<ab_BinResolution> needs { std.sys.Fs } {
+    let p = raw.trim()
+    if p == "" { return .None }
+    if ab_is_js_entry(p) {
+        if std.sys.Fs.exists(p) ?? false {
+            return .Some(ab_BinResolution { bin: p.clone(), source: source.clone(), is_js: true, hint: hint.clone() })
+        }
+        return .None
+    }
+    let low = std.text.ascii_lower_str(p)
+    let dir = ab_parent_dir(p)
+    // Prefer the native Windows PE binary shipped inside npm's agent-browser package
+    // over .cmd or extensionless POSIX #!/bin/sh shims (CreateProcess rejects #!/bin/sh).
+    if dir != "" && (low.ends_with("/agent-browser") || low.ends_with("\\agent-browser")
+        || low.ends_with("/agent-browser.cmd") || low.ends_with("\\agent-browser.cmd")
+        || low.ends_with("/agent-browser.bat") || low.ends_with("\\agent-browser.bat")
+        || low == "agent-browser" || low == "agent-browser.cmd" || low == "agent-browser.bat") {
+        let sib_win_exe = std.path.join(dir, "node_modules/agent-browser/bin/agent-browser-win32-x64.exe")
+        if std.sys.Fs.exists(sib_win_exe) ?? false {
+            return .Some(ab_BinResolution { bin: sib_win_exe, source: source.clone(), is_js: false, hint: hint.clone() })
+        }
+        let sib_exe = std.path.join(dir, "node_modules/agent-browser/bin/agent-browser.exe")
+        if std.sys.Fs.exists(sib_exe) ?? false {
+            return .Some(ab_BinResolution { bin: sib_exe, source: source.clone(), is_js: false, hint: hint.clone() })
+        }
+    }
+    if ab_has_windows_exec_ext(p) {
+        if std.sys.Fs.exists(p) ?? false {
+            return .Some(ab_BinResolution { bin: p.clone(), source: source.clone(), is_js: false, hint: hint.clone() })
+        }
+        return .None
+    }
+    // Extensionless path on Windows (e.g. %APPDATA%\npm\agent-browser POSIX shim):
+    // resolve sibling .exe / .cmd / .bat / agent-browser.js instead of spawning #!/bin/sh.
+    for ext in [".exe", ".cmd", ".bat"] {
+        let alt = "$p$ext"
+        if std.sys.Fs.exists(alt) ?? false {
+            return .Some(ab_BinResolution { bin: alt, source: source.clone(), is_js: false, hint: hint.clone() })
+        }
+    }
+    if dir != "" {
+        let sib_js = std.path.join(dir, "node_modules/agent-browser/bin/agent-browser.js")
+        if std.sys.Fs.exists(sib_js) ?? false {
+            return .Some(ab_BinResolution { bin: sib_js, source: source.clone(), is_js: true, hint: hint.clone() })
+        }
+    }
+    .None
+}
+
 priv fn ab_resolve_bin() -> ab_BinResolution needs { std.sys.Env, std.sys.Fs } {
     let hint = if std.sys.Env.var_non_empty("AUTOSKILL_PW_BIN") is .Some(_) {
         "AUTOSKILL_PW_BIN detected; agent-browser is the default adapter (set AUTOSKILL_BROWSER_CLI_BIN to override)"
@@ -23,6 +81,25 @@ priv fn ab_resolve_bin() -> ab_BinResolution needs { std.sys.Env, std.sys.Fs } {
         ""
     }
     if std.sys.Env.var_non_empty("AUTOSKILL_BROWSER_CLI_BIN") is .Some(v) {
+        if std.os.target() is .Windows {
+            if ab_win_resolve_candidate(v, "env", hint) is .Some(resolved) {
+                return resolved
+            }
+            if !(std.sys.Fs.exists(v) ?? false) {
+                return ab_BinResolution {
+                    bin: v.clone(),
+                    source: "env",
+                    is_js: ab_is_js_entry(v),
+                    hint: hint,
+                }
+            }
+            return ab_BinResolution {
+                bin: "agent-browser",
+                source: "missing",
+                is_js: false,
+                hint: "AUTOSKILL_BROWSER_CLI_BIN points to a non-executable Windows shim; use agent-browser-win32-x64.exe or agent-browser.cmd",
+            }
+        }
         return ab_BinResolution {
             bin: v.clone(),
             source: "env",
@@ -57,6 +134,49 @@ priv fn ab_resolve_bin() -> ab_BinResolution needs { std.sys.Env, std.sys.Fs } {
                 is_js: false,
                 hint: hint,
             }
+        }
+        if std.sys.Env.var_non_empty("APPDATA") is .Some(appdata) {
+            let npm_dir = std.path.join(appdata, "npm")
+            let npm_exe = std.path.join(npm_dir, "node_modules/agent-browser/bin/agent-browser-win32-x64.exe")
+            if std.sys.Fs.exists(npm_exe) ?? false {
+                return ab_BinResolution {
+                    bin: npm_exe,
+                    source: "path",
+                    is_js: false,
+                    hint: hint,
+                }
+            }
+            let npm_cmd = std.path.join(npm_dir, "agent-browser.cmd")
+            if std.sys.Fs.exists(npm_cmd) ?? false {
+                return ab_BinResolution {
+                    bin: npm_cmd,
+                    source: "path",
+                    is_js: false,
+                    hint: hint,
+                }
+            }
+            let npm_js = std.path.join(npm_dir, "node_modules/agent-browser/bin/agent-browser.js")
+            if std.sys.Fs.exists(npm_js) ?? false {
+                return ab_BinResolution {
+                    bin: npm_js,
+                    source: "path",
+                    is_js: true,
+                    hint: hint,
+                }
+            }
+        }
+        for candidate in ["agent-browser.exe", "agent-browser.cmd", "agent-browser"] {
+            if std.sys.which(candidate, .BinaryOnly) is .Some(found) {
+                if ab_win_resolve_candidate(found, "path", hint) is .Some(resolved) {
+                    return resolved
+                }
+            }
+        }
+        return ab_BinResolution {
+            bin: "agent-browser",
+            source: "missing",
+            is_js: false,
+            hint: hint,
         }
     } else {
         for rel in ["vendor/linux-x64/bin/agent-browser", "vendor/linux-arm64/bin/agent-browser"] {
@@ -517,6 +637,7 @@ priv fn ab_build_batch_json(steps: Vec<RecordedStep>) -> str {
 
 priv fn ab_force_close(session: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let res = ab_resolve_bin()
+    if res.source == "missing" { return }
     let cmd = ab_command_for_resolution(res)
     let sargs = ab_session_args(session)
     for a in sargs { cmd.args.push(a.clone()) }
@@ -530,9 +651,30 @@ priv fn ab_force_close(session: str) needs { std.sys.Env, std.sys.Fs, std.sys.Pr
         reset_sigpipe: true,
         detached: true,
     }
-    let child = std.sys.spawn_io(cmd, options) catch {
-        std.sys.IoError { .. } => return
+    let child_opt: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, options)?) } catch {
+        std.sys.IoError { .. } => {
+            if std.os.target() is .Windows {
+                let cmd2 = ab_command_for_resolution(res)
+                for a in sargs { cmd2.args.push(a.clone()) }
+                cmd2.args.push("close")
+                cmd2.env = .Some(ab_env_for_session(session))
+                let fallback_opts = std.sys.SpawnOptions {
+                    stdin: std.sys.StdinMode.Null,
+                    stdout: std.sys.Stream.Capture,
+                    stderr: std.sys.Stream.Capture,
+                    own_group: false,
+                    reset_sigpipe: true,
+                    detached: false,
+                }
+                try { .Some(std.sys.spawn_io(cmd2, fallback_opts)?) } catch {
+                    std.sys.IoError { .. } => .None
+                }
+            } else {
+                .None
+            }
+        }
     }
+    let .Some(child) = child_opt else { return }
     let waited = child.wait_within(5_000_000_000) catch {
         std.sys.IoError { .. } => {
             child.abort()
@@ -560,11 +702,14 @@ priv fn ab_exec_with_stdin(session: str, args: Vec<str>, stdin_text: str, timeou
         ab_env_for_session("")
     }
     let res = ab_resolve_bin()
+    if res.source == "missing" {
+        return (false, false, "", "agent_browser_not_found")
+    }
     let cmd = ab_command_for_resolution(res)
     let sargs = ab_session_args(s_trim)
     for a in sargs { cmd.args.push(a.clone()) }
     for a in args { cmd.args.push(a.clone()) }
-    cmd.env = .Some(env_list)
+    cmd.env = .Some(env_list.clone())
     let use_pipe = stdin_text != ""
     let options = std.sys.SpawnOptions {
         stdin: if use_pipe { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null },
@@ -574,9 +719,32 @@ priv fn ab_exec_with_stdin(session: str, args: Vec<str>, stdin_text: str, timeou
         reset_sigpipe: true,
         detached: true,
     }
-    let child = std.sys.spawn_io(cmd, options) catch {
-        std.sys.IoError { .. } => return (false, false, "", "agent_browser_spawn_failed")
+    let child_opt: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, options)?) } catch {
+        std.sys.IoError { .. } => {
+            // Restricted Windows sandboxes (e.g. DSH) may reject DETACHED_PROCESS /
+            // CREATE_NEW_PROCESS_GROUP; retry attached once before reporting spawn failure.
+            if std.os.target() is .Windows {
+                let cmd2 = ab_command_for_resolution(res)
+                for a in sargs { cmd2.args.push(a.clone()) }
+                for a in args { cmd2.args.push(a.clone()) }
+                cmd2.env = .Some(env_list)
+                let fallback_opts = std.sys.SpawnOptions {
+                    stdin: if use_pipe { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null },
+                    stdout: std.sys.Stream.Capture,
+                    stderr: std.sys.Stream.Capture,
+                    own_group: false,
+                    reset_sigpipe: true,
+                    detached: false,
+                }
+                try { .Some(std.sys.spawn_io(cmd2, fallback_opts)?) } catch {
+                    std.sys.IoError { .. } => .None
+                }
+            } else {
+                .None
+            }
+        }
     }
+    let .Some(child) = child_opt else { return (false, false, "", "agent_browser_spawn_failed") }
     if use_pipe {
         let wrote: bool = try {
             child.write_all(std.bytes.of_str(stdin_text).view_of())?

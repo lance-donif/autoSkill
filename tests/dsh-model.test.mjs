@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { setImmediate as flush } from 'node:timers/promises';
@@ -67,28 +68,32 @@ test('DSH launch_iff and child ownership across initial probe and disposal', asy
     child.kill = signal => { signals.push(signal); child.exitCode = 0; };
     let dispose;
     apply({ effect(fn) { dispose = fn(); } }, { autoStart, workspace, port: 9124 });
-    // Cancel before the continuation of the first probe can acquire a child.
-    if (!active) dispose();
-    await flush();
+    try {
+      // Cancel before the continuation of the first probe can acquire a child.
+      if (!active) dispose();
+      await flush();
 
-    const launch = active && autoStart && probe === 'offline' && bin !== 'missing';
-    assert.equal(calls.length, Number(launch), label);
-    assert.equal(probes.length, launch ? 2 : 1, label);
-    for (const options of probes) {
-      assert.deepEqual(options, { host: '127.0.0.1', port: 9124, path: '/api/data/status', method: 'GET', agent: false }, label);
+      const effectiveWorkspace = workspace ?? (env.AUTOSKILL_DATA_DIR ? resolve(env.AUTOSKILL_DATA_DIR) : join(tmpdir(), 'autoskill-blood-data'));
+      const launch = active && autoStart && probe === 'offline' && bin !== 'missing';
+      assert.equal(calls.length, Number(launch), label);
+      assert.equal(probes.length, launch ? 2 : 1, label);
+      for (const options of probes) {
+        assert.deepEqual(options, { host: '127.0.0.1', port: 9124, path: '/api/data/status', method: 'GET', agent: false }, label);
+      }
+      if (launch) {
+        const [[command, args, options]] = calls;
+        const prefix = bin === 'compiler' ? ['run', 'autoskill_bin.main', '--'] : [];
+        assert.equal(command, bin === 'compiler' ? compiler : native, label);
+        assert.deepEqual(args, [...prefix, 'ui', '9124', '0', effectiveWorkspace], label);
+        assert.equal(options.cwd, packageRoot, label);
+        assert.ok(!options.shell, label);
+        assert.equal(options.env.AUTOSKILL_DATA_DIR, effectiveWorkspace, label);
+        if (event !== 'live') child.emit(event, new Error('simulated'));
+      }
+    } finally {
+      dispose?.();
+      dispose?.();
     }
-    if (launch) {
-      const [[command, args, options]] = calls;
-      const prefix = bin === 'compiler' ? ['run', 'autoskill_bin.main', '--'] : [];
-      assert.equal(command, bin === 'compiler' ? compiler : native, label);
-      assert.deepEqual(args, [...prefix, 'ui', '9124', ...(workspace ? ['0', workspace] : [])], label);
-      assert.equal(options.cwd, packageRoot, label);
-      assert.ok(!options.shell, label);
-      assert.equal(options.env.AUTOSKILL_DATA_DIR, workspace ?? env.AUTOSKILL_DATA_DIR, label);
-      if (event !== 'live') child.emit(event, new Error('simulated'));
-    }
-    dispose();
-    dispose();
-    assert.deepEqual(signals, launch && event === 'live' ? ['SIGTERM'] : [], label);
+    assert.deepEqual(signals, active && autoStart && probe === 'offline' && bin !== 'missing' && event === 'live' ? ['SIGTERM'] : [], label);
   }
 });

@@ -18,7 +18,7 @@
 
 ## 环境要求与安装
 
-- **Blood** `0.0.26`（+ `clang` + `lld`）
+- **Blood** `0.0.27`（+ `clang` + `lld`）
 - **Node.js** `>=24` 与原生 **`agent-browser`**（离线脚本与浏览器自动化子进程）
 - 本地 Chromium / Chrome（可通过 `AUTOSKILL_BROWSER_PATH` 指定可执行文件路径）
 
@@ -106,7 +106,7 @@ blood test --engine vm --seeds 0:50 -k "pbt:"
 
 ### 形式化验证
 
-在 PATH 中准备 Lean 4.19.0（只用核心库）、Blood 0.0.26、clang、lld 和 Node.js 24，执行 `blood pkg fetch` 后运行 `bash scripts/check-formal.sh`。脚本在临时目录编译证明与 CLI，使用独立的临时 SQLite 数据库。
+在 PATH 中准备 Lean 4.19.0（只用核心库）、Blood 0.0.27、clang、lld 和 Node.js 24，执行 `blood pkg fetch` 后运行 `bash scripts/check-formal.sh`。脚本在临时目录编译证明与 CLI，使用独立的临时 SQLite 数据库。
 
 | 模型（位于 `formal/`） | 证明范围 | 实现检查 |
 | --- | --- | --- |
@@ -127,7 +127,7 @@ Lean 证明针对各文件中定义的模型及前提。实现检查在有限输
 
 ### 按测试任务验证
 
-`bash scripts/check-tasks.sh tools` 查询 npm 最新版本并在项目之外安装实测版本。完整任务使用 Blood 0.0.26、Node 24、Lean 4（TaskLifecycle 已在 4.19.0 和 4.37.1 检查）、Graphviz、Chromium 和项目指定的 `agent-browser`（通过 `AUTOSKILL_BROWSER_CLI_BIN` 指定）。使用独立的输出目录，脚本会写入开发版二进制、用例草稿和图。
+`bash scripts/check-tasks.sh tools` 查询 npm 最新版本并在项目之外安装实测版本。完整任务使用 Blood 0.0.27、Node 24、Lean 4（TaskLifecycle 已在 4.19.0 和 4.37.1 检查）、Graphviz、Chromium 和项目指定的 `agent-browser`（通过 `AUTOSKILL_BROWSER_CLI_BIN` 指定）。使用独立的输出目录，脚本会写入开发版二进制、用例草稿和图。
 
 ```sh
 export AUTOSKILL_BROWSER_PATH="$(command -v chromium)"

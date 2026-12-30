@@ -16,7 +16,7 @@ concurrency:
 env:
   npm_config_offline: 'false'
   pnpm_config_offline: 'false'
-  BLOOD_VERSION: '0.0.26'
+  BLOOD_VERSION: '0.0.27'
 
 jobs:
   blood-gate:

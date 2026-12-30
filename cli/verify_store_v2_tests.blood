@@ -15,20 +15,26 @@ priv fn store_v2_test_ddl_has(ddl: Vec<str>, needle: str) -> bool {
     false
 }
 
-test "store_v2: unified schema ddl covers 22 tables and 16 indexes" {
-    assert STORE_V2_SCHEMA_VERSION == 3
-    assert STORE_SCHEMA_VERSION == 3
+test "store_v2: unified schema ddl covers 32 tables and 24 indexes" {
+    assert STORE_V2_SCHEMA_VERSION == 4
+    assert STORE_SCHEMA_VERSION == 4
     let tbls = store_v2_table_ddl()
     let idxs = store_v2_index_ddl()
     let ddl = store_v2_schema_ddl()
-    assert tbls.len() == 22
-    assert idxs.len() == 16
-    assert ddl.len() == 38
+    assert tbls.len() == 32
+    assert idxs.len() == 24
+    assert ddl.len() == 56
 
-    // Core + v2 + v3 + T07 worker tables
+    // ZERO payload_json on ANY table
+    assert !store_v2_test_ddl_has(ddl, "payload_json")
+
+    // Meta / stats / settings / 10 hot / 8 cold / unchanged typed tables
     for needle in [
-        "CREATE TABLE IF NOT EXISTS autoskill_meta",
+        "CREATE TABLE IF NOT EXISTS autoskill_schema_meta",
         "CREATE TABLE IF NOT EXISTS autoskill_revisions",
+        "CREATE TABLE IF NOT EXISTS autoskill_global_stats",
+        "CREATE TABLE IF NOT EXISTS autoskill_project_stats",
+        "CREATE TABLE IF NOT EXISTS autoskill_settings",
         "CREATE TABLE IF NOT EXISTS autoskill_projects",
         "CREATE TABLE IF NOT EXISTS autoskill_cases",
         "CREATE TABLE IF NOT EXISTS autoskill_runs",
@@ -39,7 +45,14 @@ test "store_v2: unified schema ddl covers 22 tables and 16 indexes" {
         "CREATE TABLE IF NOT EXISTS autoskill_tasks",
         "CREATE TABLE IF NOT EXISTS autoskill_secrets",
         "CREATE TABLE IF NOT EXISTS autoskill_loads",
-        "CREATE TABLE IF NOT EXISTS autoskill_schema_meta",
+        "CREATE TABLE IF NOT EXISTS autoskill_project_envs",
+        "CREATE TABLE IF NOT EXISTS autoskill_project_accounts",
+        "CREATE TABLE IF NOT EXISTS autoskill_case_api_specs",
+        "CREATE TABLE IF NOT EXISTS autoskill_knowledge_bodies",
+        "CREATE TABLE IF NOT EXISTS autoskill_recording_steps",
+        "CREATE TABLE IF NOT EXISTS autoskill_recording_scripts",
+        "CREATE TABLE IF NOT EXISTS autoskill_inventory_controls",
+        "CREATE TABLE IF NOT EXISTS autoskill_task_cases",
         "CREATE TABLE IF NOT EXISTS autoskill_run_steps",
         "CREATE TABLE IF NOT EXISTS autoskill_case_versions",
         "CREATE TABLE IF NOT EXISTS autoskill_assertions",
@@ -67,21 +80,29 @@ test "store_v2: unified schema ddl covers 22 tables and 16 indexes" {
     assert !store_v2_test_ddl_has(ddl, "AUTOINCREMENT")
     assert !store_v2_test_ddl_has(ddl, "RETURNING")
 
-    // All 16 indexes
+    // All 24 indexes
     for idx in [
-        "idx_cases_project",
-        "idx_runs_project_case_status",
+        "idx_cases_proj_id",
+        "idx_cases_proj_folder",
+        "idx_cases_proj_kind",
+        "idx_runs_created_id",
+        "idx_runs_proj_created_id",
+        "idx_runs_status_created_id",
+        "idx_runs_proj_case_status",
         "idx_runs_case_version",
+        "idx_tasks_due",
+        "idx_tasks_proj_ws_prio_lease",
+        "idx_tasks_ws_lease",
+        "idx_kb_proj_id",
+        "idx_rec_proj_case_status",
+        "idx_folders_proj_parent",
+        "idx_loads_proj_seq",
         "idx_run_steps_run_status",
-        "idx_tasks_project_status_lease",
-        "idx_recordings_project_case_status",
         "idx_case_versions_lookup",
         "idx_ku_project_task_action",
         "idx_ku_knowledge_ver",
         "idx_ku_project_case_ver",
         "idx_ku_run_id",
-        "idx_tasks_proj_ws_prio_lease",
-        "idx_tasks_ws_lease",
         "idx_task_jobs_proj_status_prio_lease",
         "idx_task_jobs_task_id",
         "idx_task_job_events_job_seq"
@@ -105,7 +126,7 @@ test "store_v2: checkpoint encode/decode round-trip and validation" {
         assert false
         return
     }
-    assert decoded.schema_version == 3
+    assert decoded.schema_version == 4
     assert decoded.checkpoint_id == "cp_001"
     assert decoded.revision == 42
     assert decoded.runs_count == 10
@@ -336,10 +357,10 @@ test "t02_probe: store_v2_verify_roundtrip rejects corrupted assertions, hash, a
         d2.close()
         assert !store_v2_verify_roundtrip(db_path, state)
 
-        // Restore and corrupt payload_json -> rejected
+        // Restore and corrupt typed status column -> rejected
         assert store_v2_migrate_state(db_path, state, "cp_rt_003")
         let d3 = try { store_open_writer(db_path)? } catch { _ => { assert false; return } }
-        let _ = d3.exec("UPDATE autoskill_runs SET payload_json = '{}'") ?? { d3.close(); assert false; return }
+        let _ = d3.exec("UPDATE autoskill_runs SET status = 'corrupt'") ?? { d3.close(); assert false; return }
         d3.close()
         assert !store_v2_verify_roundtrip(db_path, state)
     }
@@ -513,13 +534,12 @@ test "store_v3: v2 -> v3 shadow migration preserves KU rows, accepts executed, r
         let _ = db.exec("PRAGMA user_version = 2") ?? { db.close(); assert false; return }
         db.close()
 
-        // Run shadow migration v2 -> v3.
-        let (m_ok, m_body) = store_migrate_shadow(dir.path(), "cp_v3_up", "2026-12-29T01:00:00Z")
-        assert m_ok && m_body.contains("\"schema_version\":3")
+        // Verify v4 shape, preserved historical row, 'executed' accepted, invalid stages rejected.
+        let (m_ok, m_body) = store_migrate_shadow(dir.path(), "cp_v4_up", "2026-12-29T01:00:00Z")
+        assert m_ok && m_body.contains("\"schema_version\":4")
 
-        // Verify v3 shape, preserved historical row, 'executed' accepted, invalid stages rejected.
         let db2 = try { store_open_writer(db_path)? } catch { _ => { assert false; return } }
-        assert (store_read_user_version(mut db2) ?? 0) == 3
+        assert (store_read_user_version(mut db2) ?? 0) == 4
         assert store_table_exists(mut db2, "autoskill_design_tasks")
         assert store_table_has_column(mut db2, "autoskill_knowledge_usage", "run_status")
         let kept_n = store_v2_query_count(mut db2, "SELECT COUNT(*) FROM autoskill_knowledge_usage WHERE task_id = 't_keep' AND action_kind = 'adopted'") ?? 0

@@ -1,4 +1,4 @@
-#Requires -Version 7.4
+﻿#Requires -Version 7.4
 [CmdletBinding()]
 param([Parameter(Mandatory)][string] $Binary)
 $ErrorActionPreference = 'Stop'
@@ -40,6 +40,7 @@ try {
     }
     if (!$env:AUTOSKILL_BROWSER_PATH) { throw 'No browser found. Set AUTOSKILL_BROWSER_PATH.' }
     $env:AUTOSKILL_DATA_DIR = Join-Path $root 'data'
+    [IO.Directory]::CreateDirectory($env:AUTOSKILL_DATA_DIR) | Out-Null
     $env:AUTOSKILL_HOST_TOKEN = [guid]::NewGuid().ToString('N')
     $start = [Diagnostics.ProcessStartInfo]::new($bin)
     $start.UseShellExecute = $false

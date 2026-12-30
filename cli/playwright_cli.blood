@@ -14,15 +14,35 @@ priv fn pw_env() -> Vec<str> needs { std.sys.Env } {
     env
 }
 
-priv fn pw_command() -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
-    ab_command_for_resolution(ab_resolve_bin())
+priv fn pw_io_kind_label(kind: std.sys.IoKind) -> str {
+    match kind {
+        .TimedOut => "timed_out",
+        .WouldBlock => "would_block",
+        .BrokenPipe => "broken_pipe",
+        .Invalid => "invalid",
+        .IsDir => "is_dir",
+        .Other { code } => "other_$code",
+        _ => "io_error",
+    }
 }
 
-// `playwright-cli` keeps a background browser daemon between commands. A normal
+priv fn pw_build_cmd(res: ab_BinResolution, extra_args: Vec<str>, env_list: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = ab_command_for_resolution(res)
+    for a in extra_args { cmd.args.push(a.clone()) }
+    cmd.env = .Some(env_list.clone())
+    cmd
+}
+
+// `agent-browser` keeps a background browser daemon between commands. A normal
 // `Process.run_status` ties the CLI child (and its daemon) to a kill-on-close Job Object on
 // Windows, so the daemon dies as soon as `open` returns. `spawn_io(detached: true)` skips the
-// per-handle Job Object so the browser session survives across replay steps.
-priv fn run_detached_capture(cmd: std.sys.Command, timeout_ns: u64) -> (bool, bool, str, str) needs { std.sys.Process } {
+// per-handle Job Object so the browser session survives across replay steps. Restricted Windows
+// sandboxes (e.g. DSH) may reject `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`, so retry once
+// attached (`detached: false, own_group: false`) before failing with `IoKind` detail.
+priv fn run_detached_capture(res: ab_BinResolution, extra_args: Vec<str>, env_list: Vec<str>, timeout_ns: u64) -> (bool, bool, str, str) needs { std.sys.Env, std.sys.Process } {
+    if res.source == "missing" {
+        return (false, false, "", "agent_browser_not_found")
+    }
     let options = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null,
         stdout: std.sys.Stream.Capture,
@@ -31,9 +51,34 @@ priv fn run_detached_capture(cmd: std.sys.Command, timeout_ns: u64) -> (bool, bo
         reset_sigpipe: true,
         detached: true,
     }
-    let child = std.sys.spawn_io(cmd, options) catch {
-        std.sys.IoError { .. } => return (false, false, "", "playwright_cli_spawn_failed")
+    let cmd = pw_build_cmd(res, extra_args.clone(), env_list.clone())
+    let spawn_err = ""
+    let child_opt: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, options)?) } catch {
+        std.sys.IoError { kind, .. } => {
+            let k1 = pw_io_kind_label(kind)
+            if std.os.target() is .Windows {
+                let cmd2 = pw_build_cmd(res, extra_args, env_list)
+                let fallback_opts = std.sys.SpawnOptions {
+                    stdin: std.sys.StdinMode.Null,
+                    stdout: std.sys.Stream.Capture,
+                    stderr: std.sys.Stream.Capture,
+                    own_group: false,
+                    reset_sigpipe: true,
+                    detached: false,
+                }
+                try { .Some(std.sys.spawn_io(cmd2, fallback_opts)?) } catch {
+                    std.sys.IoError { kind: k2_raw, .. } => {
+                        spawn_err = "agent_browser_spawn_failed:detached_${k1},attached_${pw_io_kind_label(k2_raw)}"
+                        .None
+                    }
+                }
+            } else {
+                spawn_err = "agent_browser_spawn_failed:$k1"
+                .None
+            }
+        }
     }
+    let .Some(child) = child_opt else { return (false, false, "", spawn_err) }
     let waited = child.wait_within(timeout_ns) catch {
         std.sys.IoError { .. } => {
             child.abort()
@@ -45,7 +90,7 @@ priv fn run_detached_capture(cmd: std.sys.Command, timeout_ns: u64) -> (bool, bo
         return (false, true, "", "playwright_cli_timeout")
     }
     let out = child.close() catch {
-        std.sys.IoError { .. } => return (false, false, "", "playwright_cli_spawn_failed")
+        std.sys.IoError { kind, .. } => return (false, false, "", "agent_browser_spawn_failed:close_${pw_io_kind_label(kind)}")
     }
     let code: u8 = match out.status {
         .Code { code } => code
@@ -82,12 +127,15 @@ priv fn pw_env_for_session(session: str) -> Vec<str> needs { std.sys.Env } {
 }
 
 priv fn pw_exec(session: str, args: Vec<str>, _raw: bool, timeout_ns: u64) -> (bool, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let cmd = pw_command()
-    for a in args { cmd.args.push(a.clone()) }
-    cmd.env = .Some(pw_env_for_session(session))
-    let (ok, timed_out, out_s, err_s) = run_detached_capture(cmd, timeout_ns)
+    let res = ab_resolve_bin()
+    if res.source == "missing" {
+        return (false, "", "agent_browser_not_found")
+    }
+    let (ok, timed_out, out_s, err_s) = run_detached_capture(res, args, pw_env_for_session(session), timeout_ns)
     if timed_out { return (false, out_s, "playwright_cli_timeout") }
-    if err_s == "playwright_cli_spawn_failed" { return (false, "", err_s) }
+    if err_s == "agent_browser_not_found" || err_s.starts_with("agent_browser_spawn_failed") {
+        return (false, "", err_s)
+    }
     if ok {
         return (true, out_s.trim(), err_s)
     }
@@ -109,14 +157,23 @@ priv fn run_pw_checked(session: str, pw_cmd: str, args: Vec<str>) -> (u8, bool, 
     for a in args {
         if !validate_pw_command(pw_cmd, a) { return (126, false, "", "denied_playwright_flag") }
     }
-    let cmd = pw_command()
-    cmd.args.push(pw_cmd.clone())
-    for a in args { cmd.args.push(a.clone()) }
-    cmd.env = .Some(pw_env_for_session(session))
-    let (ok, timed_out, out_raw, err_raw) = run_detached_capture(cmd, 30_000_000_000)
+    let res = ab_resolve_bin()
+    if res.source == "missing" {
+        let msg = if res.hint != "" { "agent_browser_not_found (${res.hint})" } else { "agent_browser_not_found" }
+        return (127, false, "", msg)
+    }
+    let full_args: Vec<str> = [pw_cmd.clone()]
+    for a in args { full_args.push(a.clone()) }
+    let (ok, timed_out, out_raw, err_raw) = run_detached_capture(res, full_args, pw_env_for_session(session), 30_000_000_000)
     let code: u8 = if ok { 0 } else if timed_out { 124 } else { 1 }
     let clean_out = scrub_multiline(out_raw, 16384)
-    let clean_err = if timed_out { "playwright_cli_timeout" } else { scrub_text(err_raw, 2048) }
+    let clean_err = if timed_out {
+        "playwright_cli_timeout"
+    } else if err_raw == "agent_browser_not_found" || err_raw.starts_with("agent_browser_spawn_failed") {
+        err_raw
+    } else {
+        scrub_text(err_raw, 2048)
+    }
     (code, timed_out, clean_out, clean_err)
 }
 

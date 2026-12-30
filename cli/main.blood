@@ -1,7 +1,7 @@
 namespace autoskill_bin
 
 priv fn banner() -> str {
-    "autoSkill-blood 0.3.0 (single-cli, bsqlite, agent-browser, api-replay, blood 0.0.26)\n"
+    "autoSkill-blood 0.3.0 (single-cli, bsqlite, agent-browser, api-replay, blood 0.0.27)\n"
 }
 
 priv fn help_text() -> str {
@@ -88,7 +88,7 @@ priv fn node_bin() -> str needs { std.sys.Env } {
 
 pub fn main() -> u8 {
     let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.ClientFetch(fetch_cfg) } {
         let args = std.os.args()
         if args.len() == 0 {
             std.sys.Stdio.write_out(banner()) catch { std.sys.IoError { .. } => return 1 }
