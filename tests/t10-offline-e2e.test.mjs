@@ -12,7 +12,6 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 const BIN = process.env.AUTOSKILL_BLOOD_BIN ? resolve(process.env.AUTOSKILL_BLOOD_BIN) : '';
-const EXPORT_SCRIPT = resolve(process.cwd(), 'skills/autoskill/scripts/export-report.mjs');
 const TERMINAL_STATES = new Set(['passed', 'failed', 'blocked', 'cancelled', 'interrupted']);
 
 async function startFixtureServer() {
@@ -327,8 +326,8 @@ test('T10 offline E2E #2: 7-stage offline workflow (KB import -> search -> rule 
   assert.equal(reportView.json?.summary?.passed, 1, reportView.text);
   assert.equal(reportView.json?.summary?.total_cases, 1, reportView.text);
 
-  // Stage 7: Export .xlsx & .md via export-report.mjs and check consistency + zero canary leak
-  const { stdout: exportOut } = await execFileAsync(process.execPath, [EXPORT_SCRIPT, dir, 'p_flow', exportDir], {
+  // Stage 7: Export .xlsx & .md via Blood CLI `report` (export-report.mjs --view-json) and check consistency + zero canary leak
+  const { stdout: exportOut } = await execFileAsync(BIN, ['report', 'p_flow', exportDir], {
     env: { ...process.env, AUTOSKILL_BLOOD_BIN: BIN, AUTOSKILL_DATA_DIR: dir },
     timeout: 20000,
   });

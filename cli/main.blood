@@ -237,7 +237,10 @@ pub fn main() -> u8 {
                 cmd.args.push("--out-dir")
                 cmd.args.push(std.path.join(std.path.join(default_dir, "reports"), pid))
             }
-            if args.len() == 4 { cmd.args.push(args[3].clone()) }
+            if args.len() == 4 {
+                cmd.args.push("--meta")
+                cmd.args.push(args[3].clone())
+            }
             let out = std.sys.Process.run_status(cmd) catch {
                 std.sys.IoError { .. } => {
                     let _ = write_json_line("{\"ok\":false,\"error\":\"report_spawn_failed\"}")

@@ -1,3 +1,4 @@
+// 角色说明：独立差分基准 + 离线规则回退（严禁改为纯薄委托）。
 // Draft test data for an integer field and independent categorical factors.
 // The caller supplies the business oracles. This script never marks a case passed.
 // Exports `design()` and `withKnowledge()` for JS callers; CLI delegates to

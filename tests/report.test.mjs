@@ -184,4 +184,27 @@ test('export-report --view-json passes through precomputed verdict, evidence_sta
   assert.match(sheet, /证据状态：stale_evidence/);
 });
 
-
+test('CLI report applies meta.json when both out_dir and meta.json are supplied', async (t) => {
+  if (!(await hasBloodBin())) {
+    t.skip('autoskill-blood binary not available in PATH');
+    return;
+  }
+  const { api, dir } = await start(t);
+  await api('projects', { id: 'p-meta', name: 'Meta测试', base_url: 'http://localhost' });
+  await api('cases', { project_id: 'p-meta', id: 'c-meta', title: '元数据用例', kind: 'api', api: { path: '/hello', expect_contains: ['hello'] } });
+  const outDir = join(dir, 'meta-out');
+  const metaPath = join(dir, 'meta.json');
+  await writeFile(metaPath, JSON.stringify({
+    cases: [{ id: 'c-meta', display_id: 'TC-META-99', module: 'MetaModule', feature: 'MetaFeature' }],
+  }), 'utf8');
+  await execFileAsync(resolve(process.env.AUTOSKILL_BLOOD_BIN || 'autoskill-blood'),
+    ['report', 'p-meta', outDir, metaPath], { env: { ...process.env, AUTOSKILL_DATA_DIR: dir } });
+  const summaryMd = await readFile(join(outDir, '测试简报.md'), 'utf8');
+  assert.match(summaryMd, /TC-META-99/);
+  assert.match(summaryMd, /MetaModule/);
+  const files = unzipEntries(await readFile(join(outDir, '测试用例.xlsx')));
+  const sheet = files.get('xl/worksheets/sheet1.xml');
+  assert.match(sheet, /TC-META-99/);
+  assert.match(sheet, /MetaModule/);
+  assert.match(sheet, /MetaFeature/);
+});
