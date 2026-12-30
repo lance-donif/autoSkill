@@ -24,9 +24,24 @@ test('whole-repo real-entrypoint BFS reaches CLI, HTTP UI/ESM, OpenAPI, plugin, 
   assert.equal(existsSync(jsonPath), true);
 
   const report = JSON.parse(readFileSync(jsonPath, 'utf8'));
+  const bucketKeys = ['passed_2xx', 'expected_reject', 'unexpected_error', 'broken', 'blocked', 'skipped', 'unexplored'];
+  for (const k of bucketKeys) {
+    assert.equal(typeof report.buckets?.[k], 'number', `missing bucket ${k}`);
+  }
+  const bucketSum = bucketKeys.reduce((acc, k) => acc + report.buckets[k], 0);
+  assert.equal(bucketSum, report.total_nodes, `bucket sum ${bucketSum} !== total_nodes ${report.total_nodes}`);
+  assert.equal(report.buckets.broken, 0, JSON.stringify(report.broken));
+  assert.equal(report.buckets.unexpected_error, 0, JSON.stringify(report.unexpected_error));
+  assert.equal(report.buckets.blocked, 0, `expected 0 blocked nodes, got ${report.buckets.blocked}`);
+  assert.equal(report.buckets.skipped, 0, `expected 0 skipped nodes, got ${report.buckets.skipped}`);
+  assert.equal(report.buckets.unexplored, 0, `expected 0 unexplored nodes, got ${report.buckets.unexplored}`);
   assert.equal(report.counts.broken, 0, JSON.stringify(report.broken));
-  assert.ok(report.counts.explored >= 75, `expected >= 75 explored nodes, got ${report.counts.explored}`);
-  assert.ok(report.total_edges >= 150, `expected >= 150 edges, got ${report.total_edges}`);
+  assert.ok(report.buckets.passed_2xx >= 100, `expected >= 100 passed_2xx nodes, got ${report.buckets.passed_2xx}`);
+  assert.ok(report.buckets.expected_reject >= 10, `expected >= 10 expected_reject nodes, got ${report.buckets.expected_reject}`);
+  assert.ok(Array.isArray(report.edges) && report.edges.length === report.total_edges && report.total_edges >= 150);
+  assert.ok(Array.isArray(report.roles) && ['owner_loopback', 'bearer_admin', 'unauth_client', 'cross_site'].every((r) => report.roles.includes(r)));
+  assert.ok(report.status_codes && typeof report.status_codes === 'object');
+  assert.ok(report.nodes.every((n) => typeof n.key === 'string' && Array.isArray(n.shortest_path) && bucketKeys.includes(n.bucket)));
 
   const dot = readFileSync(dotPath, 'utf8');
   assert.match(dot, /^digraph RepoBFS \{/);

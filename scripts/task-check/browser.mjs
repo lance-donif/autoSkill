@@ -187,28 +187,39 @@ test('scheduled UI case stops at a failed preview, then completes twice with fre
     broken = status === 'failed';
     const response = await fetch(base + '/api/tasks/t/run', { method: 'POST', body: '{}',
       headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(75000) });
-    const result = await response.json();
-    assert.equal(response.status, 200, JSON.stringify(result));
-    assert.equal(result.status, status, JSON.stringify(result));
-    const [run] = result.items;
-    assert.equal(run.status, status, run.reason);
-    assert.equal(ids.has(run.id), false);
-    ids.add(run.id);
+    const enqueue = await response.json();
+    assert.equal(response.status, 202, JSON.stringify(enqueue));
+    assert.ok(enqueue.status_url, JSON.stringify(enqueue));
+    const deadline = Date.now() + 90000;
+    let job = null;
+    while (Date.now() < deadline) {
+      const poll = await fetch(base + enqueue.status_url, { signal: AbortSignal.timeout(10000) });
+      job = await poll.json();
+      assert.equal(poll.status, 200, JSON.stringify(job));
+      if (['passed', 'failed', 'blocked', 'cancelled', 'interrupted'].includes(job.status)) break;
+      await new Promise(r => setTimeout(r, 150));
+    }
+    assert.equal(job?.status, status, JSON.stringify(job));
+    assert.equal(ids.has(job.run_id), false);
+    ids.add(job.run_id);
     const state = await api('data/export');
-    const row = state.runs.find(r => r.id === run.id);
+    const row = state.runs.find(r => r.id === job.run_id);
+    assert.ok(row, `run ${job.run_id} missing from data/export`);
     assert.equal(row.status, status);
     assert.equal(row.recording_id, 'r');
-    assert.equal(row.completed_steps, broken ? 5 : steps.length, run.reason);
-    assert.equal(state.tasks[0].last_run_id, run.id);
+    assert.equal(row.completed_steps, broken ? 5 : steps.length, row.reason);
+    assert.equal(state.tasks[0].last_run_id, row.id);
     assert.equal(state.tasks[0].last_status, status);
+    const replayItem = job.result?.items?.[0];
+    assert.ok(replayItem, `missing job.result.items[0] in ${JSON.stringify(job)}`);
     if (broken) {
       const failures = await api('projects/p/knowledge-search?q=failure');
-      assert.equal(failures.items.some(k => k.category === 'failure' && k.content.includes('step 6')), true);
-      assert.match(run.reason, /assert_text_failed: step 6/);
-      assert.deepEqual(run.screenshots, []);
+      assert.equal(failures.items.some(k => k.kb_category === 'failure' && k.content.includes('step 6')), true, JSON.stringify(failures));
+      assert.match(row.reason, /assert_text_failed: step 6/);
+      assert.deepEqual(replayItem.screenshots, []);
     } else {
-      assert.deepEqual(run.screenshots, ['screenshots/' + run.id + '/step-9.png']);
-      const image = await fetch(base + '/api/runs/' + run.id + '/screenshots/9');
+      assert.deepEqual(replayItem.screenshots, ['screenshots/' + row.id + '/step-9.png']);
+      const image = await fetch(base + '/api/runs/' + row.id + '/screenshots/9');
       assert.equal(Buffer.from(await image.arrayBuffer()).toString('hex', 0, 8), '89504e470d0a1a0a');
     }
     const orders = listOrders(db).map(o => o.item);

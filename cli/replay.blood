@@ -816,7 +816,7 @@ priv fn run_ui_replay(data_dir: str, project_id: str, run_id: str, steps: Vec<Re
             main_err = "cleanup_failed"
         }
     }
-    (ab_redact_runtime_secrets(ctx, main_err), emitted_steps)
+    (ab_redact_runtime_secrets(ctx, main_err), i)
 }
 
 priv fn resolve_api_url(project_base: str, spec: ApiSpec) -> str {

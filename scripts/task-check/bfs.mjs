@@ -2,13 +2,37 @@
 // C4 bounded state-graph BFS explorer.
 // Nodes are keyed by (role, page, business_state, context).
 // Enforces --max-depth, --max-nodes, --max-ms, and --max-side-effects budgets,
-// separates explored / blocked / unexplored sets, and writes tasks.dot + tasks.json.
-import { mkdirSync, writeFileSync } from 'node:fs';
+// emits unified 7-bucket metrics summing to total_nodes alongside legacy
+// explored / blocked / unexplored / paths fields, adds live bearer 401/403 probes,
+// and writes tasks.dot + tasks.json.
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
 import { actions, trace } from './live.mjs';
 
 const SIDE_EFFECT_ACTIONS = new Set(['manual', 'create', 'edit', 'enable', 'pause', 'drop', 'restore']);
+const BUCKET_NAMES = [
+  'passed_2xx',
+  'expected_reject',
+  'unexpected_error',
+  'broken',
+  'blocked',
+  'skipped',
+  'unexplored',
+];
+const BUCKET_RANK = {
+  passed_2xx: 0,
+  expected_reject: 1,
+  skipped: 2,
+  unexplored: 2,
+  blocked: 3,
+  unexpected_error: 4,
+  broken: 5,
+};
 
 function parseArgs(argv) {
   const opts = {
@@ -79,28 +103,109 @@ function predictAction(businessState, action) {
   return { status: 200, next: businessState, page: '/tasks/t', context: 'clean', method: 'PATCH', path: '/tasks/t' };
 }
 
+function classifyTransition(expectedStatus, observedStatus) {
+  if (observedStatus >= 500) return 'broken';
+  if (observedStatus !== expectedStatus) return 'unexpected_error';
+  if (observedStatus >= 400) return 'expected_reject';
+  if (observedStatus >= 200 && observedStatus < 300) return 'passed_2xx';
+  return 'unexpected_error';
+}
+
 function escapeDot(s) {
   return String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+async function runAuthProbes() {
+  const bin = process.env.AUTOSKILL_BLOOD_BIN;
+  const dir = mkdtempSync(join(tmpdir(), 'autoskill-task-bfs-auth-'));
+  const token = 'task-bfs-tok-0123456789abcdef';
+  const child = spawn(bin, ['serve', '0', '0', dir], {
+    env: { ...process.env, AUTOSKILL_DATA_DIR: dir, AUTOSKILL_HOST_TOKEN: token, AUTOSKILL_TASK_WORKER_EMBED: '0' },
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  try {
+    const rl = createInterface({ input: child.stdout });
+    const [line] = await once(rl, 'line', { signal: AbortSignal.timeout(8000) });
+    rl.close();
+    const base = `http://127.0.0.1:${JSON.parse(line).port}`;
+    const probes = [
+      {
+        action: 'unauth_post_task',
+        role: 'unauth_client',
+        page: '/tasks',
+        context: 'unauth-401',
+        method: 'POST',
+        path: '/api/tasks',
+        headers: { 'Content-Type': 'application/json' },
+        body: { id: 't_unauth', project_id: 'p', title: 'x' },
+        expectedStatus: 401,
+      },
+      {
+        action: 'cross_site_post_task',
+        role: 'cross_site',
+        page: '/tasks',
+        context: 'cross-site-403',
+        method: 'POST',
+        path: '/api/tasks',
+        headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site' },
+        body: { id: 't_evil', project_id: 'p', title: 'x' },
+        expectedStatus: 403,
+      },
+    ];
+    const results = [];
+    for (const p of probes) {
+      const r = await fetch(base + p.path, {
+        method: p.method,
+        headers: p.headers,
+        body: JSON.stringify(p.body),
+        signal: AbortSignal.timeout(5000),
+      });
+      await r.text();
+      results.push({ ...p, status: r.status });
+    }
+    return results;
+  } finally {
+    if (child.exitCode === null && child.pid) {
+      child.kill('SIGTERM');
+      await once(child, 'close').catch(() => {});
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 async function run() {
   const opts = parseArgs(process.argv.slice(2));
   mkdirSync(opts.out, { recursive: true });
 
-  const resolvedMode = opts.mode === 'auto'
-    ? (process.env.AUTOSKILL_BLOOD_BIN ? 'live' : 'dry-run')
-    : opts.mode;
+  const hasBin = Boolean(process.env.AUTOSKILL_BLOOD_BIN && existsSync(process.env.AUTOSKILL_BLOOD_BIN));
+  if ((opts.mode === 'auto' || opts.mode === 'live') && !hasBin) {
+    console.error(
+      `ERROR: AUTOSKILL_BLOOD_BIN is required for --mode=${opts.mode} (got ${process.env.AUTOSKILL_BLOOD_BIN || 'unset'}). Pass --dry-run explicitly to simulate.`,
+    );
+    process.exit(1);
+  }
+  const resolvedMode = opts.mode === 'dry-run' ? 'dry-run' : 'live';
 
   const startMs = performance.now();
   const root = makeNode('operator', '/tasks', 'empty', 'clean');
   const rootKey = nodeKey(root);
 
-  const discovered = new Map([[rootKey, { node: root, depth: 0, prefix: [] }]]);
+  const discovered = new Map([[rootKey, { node: root, depth: 0, prefix: [], status_code: 200, bucket: 'passed_2xx' }]]);
   const explored = new Map();
   const blocked = [];
+  const skipped = new Map();
   const unexplored = new Map();
   const edges = [];
   const grouped = new Map();
+  const statusCodes = {};
+  const rolesSet = new Set(['operator']);
+
+  function bumpStatus(code) {
+    if (code === null || code === undefined) return;
+    const k = String(code);
+    statusCodes[k] = (statusCodes[k] || 0) + 1;
+  }
+  bumpStatus(200);
 
   let sideEffectsUsed = 0;
   const queue = [rootKey];
@@ -112,7 +217,7 @@ async function run() {
       budgetStopReason = `max-ms (${opts.maxMs}ms)`;
       for (const remaining of queue) {
         const item = discovered.get(remaining);
-        unexplored.set(remaining, { ...item.node, depth: item.depth, prefix: item.prefix, reason: budgetStopReason });
+        skipped.set(remaining, { ...item.node, depth: item.depth, prefix: item.prefix, reason: budgetStopReason });
       }
       break;
     }
@@ -126,12 +231,19 @@ async function run() {
         ...current.node,
         depth: current.depth,
         prefix: current.prefix,
+        status_code: current.status_code ?? null,
         reason: `max-depth (${opts.maxDepth})`,
       });
       continue;
     }
 
-    explored.set(fromKey, { ...current.node, depth: current.depth, prefix: current.prefix });
+    explored.set(fromKey, {
+      ...current.node,
+      depth: current.depth,
+      prefix: current.prefix,
+      status_code: current.status_code ?? 200,
+      bucket: current.bucket ?? 'passed_2xx',
+    });
 
     for (const action of actions) {
       if (performance.now() - startMs >= opts.maxMs) {
@@ -141,7 +253,7 @@ async function run() {
       const hasSideEffect = SIDE_EFFECT_ACTIONS.has(action);
       if (hasSideEffect && sideEffectsUsed >= opts.maxSideEffects) {
         budgetStopReason = `max-side-effects (${opts.maxSideEffects})`;
-        unexplored.set(`${fromKey}#${action}`, {
+        skipped.set(`${fromKey}#${action}`, {
           ...current.node,
           pending_action: action,
           depth: current.depth + 1,
@@ -172,8 +284,11 @@ async function run() {
         };
       }
       const durationMs = Number((performance.now() - t0).toFixed(3));
-      if (hasSideEffect) sideEffectsUsed++;
+      const realWrite = hasSideEffect && observed.status >= 200 && observed.status < 300;
+      if (realWrite) sideEffectsUsed++;
 
+      bumpStatus(observed.status);
+      const edgeBucket = classifyTransition(expected.status, observed.status);
       const toNode = makeNode(current.node.role, expected.page, observed.state, expected.context);
       const toKey = nodeKey(toNode);
       const isBlocked = observed.status >= 400;
@@ -182,21 +297,40 @@ async function run() {
         from: fromKey,
         to: toKey,
         action,
+        label: `${action} ${observed.status}`,
+        role: current.node.role,
+        status_code: observed.status,
+        bucket: edgeBucket,
         replay,
         expected: { status: expected.status, business_state: expected.next },
         observed: { status: observed.status, business_state: observed.state, method: observed.method, path: observed.path },
         evidence: {
           mode: resolvedMode,
           blocked: isBlocked,
-          side_effect: hasSideEffect,
+          side_effect: realWrite,
           duration_ms: durationMs,
         },
       };
       edges.push(edge);
 
       const gKey = `${fromKey}\u0000${toKey}`;
-      if (!grouped.has(gKey)) grouped.set(gKey, { from: fromKey, to: toKey, labels: [], blocked: isBlocked });
-      grouped.get(gKey).labels.push(`${action} ${observed.status}`);
+      if (!grouped.has(gKey)) {
+        grouped.set(gKey, {
+          from: fromKey,
+          to: toKey,
+          labels: [],
+          worstBucket: edgeBucket,
+          worstStatus: observed.status,
+          blocked: isBlocked,
+        });
+      }
+      const g = grouped.get(gKey);
+      g.labels.push(`${action} ${observed.status}`);
+      if (BUCKET_RANK[edgeBucket] >= BUCKET_RANK[g.worstBucket]) {
+        g.worstBucket = edgeBucket;
+      }
+      if (observed.status > g.worstStatus) g.worstStatus = observed.status;
+      if (isBlocked) g.blocked = true;
 
       if (isBlocked) {
         blocked.push({
@@ -212,14 +346,21 @@ async function run() {
       if (!discovered.has(toKey)) {
         if (discovered.size >= opts.maxNodes) {
           budgetStopReason = `max-nodes (${opts.maxNodes})`;
-          unexplored.set(toKey, {
+          skipped.set(toKey, {
             ...toNode,
             depth: current.depth + 1,
             prefix: replay,
+            status_code: observed.status,
             reason: budgetStopReason,
           });
         } else {
-          discovered.set(toKey, { node: toNode, depth: current.depth + 1, prefix: replay });
+          discovered.set(toKey, {
+            node: toNode,
+            depth: current.depth + 1,
+            prefix: replay,
+            status_code: observed.status,
+            bucket: edgeBucket,
+          });
           queue.push(toKey);
         }
       }
@@ -227,40 +368,158 @@ async function run() {
   }
 
   for (const k of queue) {
-    if (!explored.has(k) && !unexplored.has(k)) {
+    if (!explored.has(k) && !unexplored.has(k) && !skipped.has(k)) {
       const item = discovered.get(k);
       unexplored.set(k, {
         ...item.node,
         depth: item.depth,
         prefix: item.prefix,
+        status_code: item.status_code ?? null,
         reason: budgetStopReason || 'queued-at-stop',
       });
     }
   }
 
+  // Bearer 401 & cross-site 403 auth probes in live mode
+  if (resolvedMode === 'live') {
+    const authResults = await runAuthProbes();
+    for (const ar of authResults) {
+      rolesSet.add(ar.role);
+      bumpStatus(ar.status);
+      const aNode = makeNode(ar.role, ar.page, 'empty', ar.context);
+      const aKey = nodeKey(aNode);
+      const aBucket = classifyTransition(ar.expectedStatus, ar.status);
+      explored.set(aKey, {
+        ...aNode,
+        depth: 1,
+        prefix: [ar.action],
+        status_code: ar.status,
+        bucket: aBucket,
+      });
+      const edge = {
+        from: rootKey,
+        to: aKey,
+        action: ar.action,
+        label: `${ar.action} ${ar.status}`,
+        role: ar.role,
+        status_code: ar.status,
+        bucket: aBucket,
+        replay: [ar.action],
+        expected: { status: ar.expectedStatus, business_state: 'empty' },
+        observed: { status: ar.status, business_state: 'empty', method: ar.method, path: ar.path },
+        evidence: { mode: resolvedMode, blocked: ar.status >= 400, side_effect: false, duration_ms: 0 },
+      };
+      edges.push(edge);
+      grouped.set(`${rootKey}\u0000${aKey}`, {
+        from: rootKey,
+        to: aKey,
+        labels: [`${ar.action} ${ar.status}`],
+        worstBucket: aBucket,
+        worstStatus: ar.status,
+        blocked: ar.status >= 400,
+      });
+      if (ar.status >= 400) {
+        blocked.push({
+          node: aNode,
+          key: aKey,
+          via: ar.action,
+          replay: [ar.action],
+          status: ar.status,
+          reason: `HTTP ${ar.status} auth guard`,
+        });
+      }
+    }
+  }
+
+  // Build unified mutually-exclusive nodes[] (sum(buckets) === total_nodes)
+  const unifiedNodes = new Map();
+  for (const [key, v] of explored.entries()) {
+    unifiedNodes.set(key, {
+      id: key,
+      key,
+      role: v.role,
+      page: v.page,
+      business_state: v.business_state,
+      context: v.context,
+      depth: v.depth,
+      bucket: v.bucket || 'passed_2xx',
+      status_code: v.status_code ?? null,
+      shortest_path: v.prefix || [],
+      prefix: v.prefix || [],
+    });
+  }
+  for (const [key, v] of skipped.entries()) {
+    if (unifiedNodes.has(key)) continue;
+    unifiedNodes.set(key, {
+      id: key,
+      key,
+      role: v.role,
+      page: v.page,
+      business_state: v.business_state,
+      context: v.context,
+      depth: v.depth,
+      bucket: 'skipped',
+      status_code: v.status_code ?? null,
+      shortest_path: v.prefix || [],
+      prefix: v.prefix || [],
+      reason: v.reason,
+    });
+  }
+  for (const [key, v] of unexplored.entries()) {
+    if (unifiedNodes.has(key)) continue;
+    unifiedNodes.set(key, {
+      id: key,
+      key,
+      role: v.role,
+      page: v.page,
+      business_state: v.business_state,
+      context: v.context,
+      depth: v.depth,
+      bucket: 'unexplored',
+      status_code: v.status_code ?? null,
+      shortest_path: v.prefix || [],
+      prefix: v.prefix || [],
+      reason: v.reason,
+    });
+  }
+
+  const buckets = Object.fromEntries(BUCKET_NAMES.map((b) => [b, 0]));
+  const brokenList = [];
+  const unexpectedList = [];
+  for (const n of unifiedNodes.values()) {
+    buckets[n.bucket] = (buckets[n.bucket] || 0) + 1;
+    if (n.bucket === 'broken') brokenList.push(n);
+    if (n.bucket === 'unexpected_error') unexpectedList.push(n);
+  }
+
   const totalMs = Number((performance.now() - startMs).toFixed(3));
-  const blockedKeys = new Set(blocked.map(b => b.key));
+  const nodeColorMap = {
+    passed_2xx: '#d9f2e6',
+    expected_reject: '#d1ecf1',
+    skipped: '#f4f4f5',
+    unexplored: '#e2e3e5',
+    blocked: '#fde2e1',
+    unexpected_error: '#f5c6cb',
+    broken: '#f8d7da',
+  };
+  const edgeColorMap = {
+    broken: ' color="#991b1b"',
+    unexpected_error: ' color="#b91c1c"',
+    blocked: ' color="#c0392b"',
+    expected_reject: ' color="#0c5460"',
+  };
 
   const dotLines = [
     'digraph AutoSkillBoundedBFS {',
     '  rankdir=LR;',
     '  node [shape=box, fontname="sans-serif"];',
   ];
-  for (const key of explored.keys()) {
-    dotLines.push(`  "${escapeDot(key)}" [style="filled", fillcolor="#d9f2e6"];`);
+  for (const n of unifiedNodes.values()) {
+    const style = n.bucket === 'skipped' || n.bucket === 'unexplored' ? 'dashed,filled' : 'filled';
+    dotLines.push(`  "${escapeDot(n.key)}" [style="${style}", fillcolor="${nodeColorMap[n.bucket] || '#ffffff'}"];`);
   }
-  for (const key of blockedKeys) {
-    if (!explored.has(key)) {
-      dotLines.push(`  "${escapeDot(key)}" [style="filled", fillcolor="#fde2e1"];`);
-    }
-  }
-  for (const key of unexplored.keys()) {
-    if (!explored.has(key)) {
-      dotLines.push(`  "${escapeDot(key)}" [style="dashed,filled", fillcolor="#f4f4f5"];`);
-    }
-  }
-  for (const { from, to, labels, blocked: edgeBlocked } of grouped.values()) {
-    const color = edgeBlocked ? ' color="#c0392b"' : '';
+  for (const { from, to, labels, worstBucket } of grouped.values()) {
+    const color = edgeColorMap[worstBucket] || '';
     dotLines.push(`  "${escapeDot(from)}" -> "${escapeDot(to)}" [label="${escapeDot(labels.join('\\n'))}"${color}];`);
   }
   dotLines.push('}');
@@ -281,14 +540,24 @@ async function run() {
       discovered_nodes: discovered.size,
       explored_nodes: explored.size,
       blocked_transitions: blocked.length,
+      skipped_nodes: skipped.size,
       unexplored_nodes: unexplored.size,
       side_effects_used: sideEffectsUsed,
       edges: edges.length,
       stop_reason: budgetStopReason,
     },
+    buckets,
+    total_nodes: unifiedNodes.size,
+    total_edges: edges.length,
+    roles: [...rolesSet].sort(),
+    status_codes: statusCodes,
+    broken: brokenList,
+    unexpected_error: unexpectedList,
     paths,
+    nodes: [...unifiedNodes.values()],
     explored: Array.from(explored.entries()).map(([key, v]) => ({ key, ...v })),
     blocked,
+    skipped: Array.from(skipped.entries()).map(([key, v]) => ({ key, ...v })),
     unexplored: Array.from(unexplored.entries()).map(([key, v]) => ({ key, ...v })),
     edges,
   };
@@ -296,8 +565,11 @@ async function run() {
   writeFileSync(join(opts.out, 'tasks.dot'), `${dotLines.join('\n')}\n`);
   writeFileSync(join(opts.out, 'tasks.json'), JSON.stringify(report, null, 2));
   console.log(
-    `BFS(${resolvedMode}): explored=${explored.size}, blocked=${blocked.length}, unexplored=${unexplored.size}, edges=${edges.length}, side_effects=${sideEffectsUsed}, elapsed=${totalMs}ms`,
+    `BFS(${resolvedMode}): total=${unifiedNodes.size}, passed_2xx=${buckets.passed_2xx}, expected_reject=${buckets.expected_reject}, unexpected_error=${buckets.unexpected_error}, broken=${buckets.broken}, blocked=${buckets.blocked}, skipped=${buckets.skipped}, unexplored=${buckets.unexplored}, edges=${edges.length}, side_effects=${sideEffectsUsed}, elapsed=${totalMs}ms`,
   );
+  if (brokenList.length > 0 || unexpectedList.length > 0) {
+    process.exitCode = 1;
+  }
 }
 
 run().catch(error => {

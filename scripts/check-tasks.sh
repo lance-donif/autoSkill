@@ -75,7 +75,16 @@ case "${1:-all}" in
     exit ;;
   replay)
     detect_browser
-    run scripts/task-check/fuzz.mjs "${2:?choose lifecycle, edit, invalid or async}"
+    prop="${2:-}"
+    case "$prop" in
+      lifecycle|edit|invalid|frontend_coalesce|worker_interleave) ;;
+      *) echo "ERROR: invalid replay property '${prop}' (choose lifecycle, edit, invalid, frontend_coalesce, or worker_interleave)" >&2; exit 2 ;;
+    esac
+    if [ -z "${AUTOSKILL_BLOOD_BIN:-}" ] || [ ! -x "${AUTOSKILL_BLOOD_BIN}" ]; then
+      blood build autoskill_bin.main --dev -o "$out/autoskill-blood"
+      export AUTOSKILL_BLOOD_BIN="$out/autoskill-blood"
+    fi
+    run scripts/task-check/fuzz.mjs "$prop"
     exit ;;
   browser)
     detect_browser
@@ -88,49 +97,50 @@ esac
 detect_browser
 quint="$(resolve_bin quint "$TASK_TOOLS/node_modules/.bin/quint" "/tmp/tools/bin/quint" || true)"
 dot_bin="$(resolve_bin dot "/tmp/tools/bin/dot" || true)"
+lean_bin="$(resolve_bin lean "/tmp/tools/bin/lean" || true)"
 if [ -n "$quint" ]; then
   echo "Quint: $quint"
 else
-  echo "WARN: 'quint' not found in TASK_TOOLS ($TASK_TOOLS), /tmp/tools/bin, or PATH." >&2
+  echo "ERROR: 'quint' not found in TASK_TOOLS ($TASK_TOOLS), /tmp/tools/bin, or PATH." >&2
+  exit 1
 fi
 if [ -n "$dot_bin" ]; then
   echo "Graphviz dot: $dot_bin"
 else
-  echo "WARN: 'dot' not found in /tmp/tools/bin or PATH; SVG rendering will be skipped." >&2
+  echo "ERROR: 'dot' not found in /tmp/tools/bin or PATH." >&2
+  exit 1
+fi
+if [ -n "$lean_bin" ]; then
+  echo "Lean: $lean_bin"
+else
+  echo "ERROR: 'lean' not found in /tmp/tools/bin or PATH." >&2
+  exit 1
 fi
 if z3_bin="$(resolve_bin z3 "/tmp/tools/bin/z3")"; then
   echo "Z3: $z3_bin"
-elif [ ! -d "$TASK_TOOLS/node_modules/z3-solver" ]; then
-  echo "WARN: 'z3' binary and TASK_TOOLS/node_modules/z3-solver not found." >&2
+elif [ -d "$TASK_TOOLS/node_modules/z3-solver" ]; then
+  echo "Z3 (npm z3-solver): $TASK_TOOLS/node_modules/z3-solver"
+else
+  echo "ERROR: neither 'z3' binary nor TASK_TOOLS/node_modules/z3-solver found." >&2
+  exit 1
 fi
 
 blood check
 blood lint
 blood test
 blood test --engine vm --seeds 0:50 -k 'pbt:'
-blood build autoskill_bin.main --dev -o "$out/autoskill-blood"
-export AUTOSKILL_BLOOD_BIN="$out/autoskill-blood"
-if [ -n "$quint" ]; then
-  "$quint" typecheck formal/TaskLifecycle.qnt
-  "$quint" run formal/TaskLifecycle.qnt --backend=typescript --seed="$SEED" --max-samples=200 \
-    --max-steps=30 --invariant=consistent --verbosity=1
-else
-  echo "ERROR: 'quint' is required for TaskLifecycle.qnt checks." >&2
-  exit 1
+if [ -z "${AUTOSKILL_BLOOD_BIN:-}" ] || [ ! -x "${AUTOSKILL_BLOOD_BIN}" ]; then
+  blood build autoskill_bin.main --dev -o "$out/autoskill-blood"
+  export AUTOSKILL_BLOOD_BIN="$out/autoskill-blood"
 fi
+"$quint" typecheck formal/TaskLifecycle.qnt
+"$quint" run formal/TaskLifecycle.qnt --backend=typescript --seed="$SEED" --max-samples=200 \
+  --max-steps=30 --invariant=consistent --verbosity=1
 run scripts/task-check/contracts.mjs
-if command -v lean >/dev/null 2>&1; then
-  lean -DwarningAsError=true formal/TaskLifecycle.lean
-else
-  echo "WARN: 'lean' is not available on PATH (expected $(cat lean-toolchain 2>/dev/null || echo 'leanprover/lean4:v4.19.0')); skipping TaskLifecycle.lean check." >&2
-fi
+"$lean_bin" -DwarningAsError=true formal/TaskLifecycle.lean
 run skills/autoskill/scripts/design-cases.mjs scripts/task-check/interval.json > "$out/cases.json"
 run --test tests/task-design.test.mjs tests/schedules.test.mjs tests/skills-formal.test.mjs
 run scripts/task-check/fuzz.mjs
-run scripts/task-check/bfs.mjs "$out"
-if [ -n "$dot_bin" ]; then
-  "$dot_bin" -Tsvg "$out/tasks.dot" -o "$out/tasks.svg"
-else
-  echo "WARN: skipping SVG generation because 'dot' is unavailable." >&2
-fi
+run scripts/task-check/bfs.mjs "$out" --mode=live
+"$dot_bin" -Tsvg "$out/tasks.dot" -o "$out/tasks.svg"
 run --test scripts/task-check/browser.mjs
