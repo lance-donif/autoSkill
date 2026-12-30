@@ -830,6 +830,11 @@ export REQ_ISOLATION="${AUTOSKILL_REQ_ISOLATION:-auto}"
   const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
   const badPkgDeps = Object.keys({ ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) })
     .filter(k => /playwright|dify|qdrant|milvus|chromadb|weaviate|pinecone|sentence-transformers/i.test(k));
+  const pnpmLockPath = path.join(repoRoot, "pnpm-lock.yaml");
+  const pnpmLockText = fs.existsSync(pnpmLockPath) ? fs.readFileSync(pnpmLockPath, "utf8") : "";
+  const badPnpmLockHits = pnpmLockText
+    .split("\n")
+    .filter(line => /@playwright\/cli|\bplaywright-core\b|\bplaywright[@:]/i.test(line));
 
   const cdnHits = [];
   const scanCdn = (dir, relBase) => {
@@ -1014,6 +1019,7 @@ export REQ_ISOLATION="${AUTOSKILL_REQ_ISOLATION:-auto}"
     single_blood_package: members.length === 1 && members[0] === "cli" && !hasBackendDir,
     zero_ts_outside_frontend: tsFiles.length === 0,
     zero_bad_npm_deps: badPkgDeps.length === 0,
+    zero_playwright_in_pnpm_lock: badPnpmLockHits.length === 0,
     zero_dify_vector_deps: difyVectorHits.length === 0,
     zero_external_cdn_links: cdnHits.length === 0,
     runtime_bundle_excludes_forbidden: badInRuntime.length === 0,
