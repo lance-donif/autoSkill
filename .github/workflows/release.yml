@@ -25,7 +25,9 @@ env:
   npm_config_offline: 'false'
   pnpm_config_offline: 'false'
   BLOOD_VERSION: '0.0.26'
-  MARROW_COMMIT: 'c2a2aa50c06d362eb791c9b1b33fb9e4efcfec84'
+  MARROW_VERSION: 'v0.3.5'
+  MARROW_COMMIT: 'd770f11dab568f34f565bc678aa8c14d1330b1c6'
+  MARROW_BLOOD_VERSION: '0.0.25'
   NODE_VERSION: '24.24.0'
   RG_VERSION: '16.0.0'
   AGENT_BROWSER_VERSION: '0.26.0'
@@ -80,22 +82,35 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'blood build autoskill_bin failed' }
           Get-Item autoskill-blood.exe | Select-Object Name, Length
 
-      - name: Build marrow_run.exe (captcha OCR runtime)
+      - name: Build marrow_run.exe (captcha OCR runtime, Blood ${{ env.MARROW_BLOOD_VERSION }})
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $marrowBloodDir = Join-Path $env:RUNNER_TEMP 'blood-marrow'
+          $marrowBloodZip = Join-Path $env:RUNNER_TEMP 'blood-marrow.zip'
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$($env:MARROW_BLOOD_VERSION)/blood-$($env:MARROW_BLOOD_VERSION)-windows-x86_64.zip" -OutFile $marrowBloodZip
+          New-Item -ItemType Directory -Force -Path $marrowBloodDir | Out-Null
+          Expand-Archive -Path $marrowBloodZip -DestinationPath $marrowBloodDir -Force
+          $marrowBloodExe = Get-ChildItem -Path $marrowBloodDir -Recurse -Filter 'blood.exe' | Select-Object -First 1
+          if (-not $marrowBloodExe) { throw 'marrow blood.exe not found in archive' }
+          $marrowBloodRoot = (Get-Item $marrowBloodExe.Directory.FullName).Parent.FullName
+          & $marrowBloodExe.FullName --version
+
           $marrowDir = Join-Path $env:RUNNER_TEMP 'marrow-src'
           git clone --filter=blob:none --no-checkout https://github.com/codepawl/marrow.git $marrowDir
           git -C $marrowDir checkout $env:MARROW_COMMIT
+          $prevBloodHome = $env:BLOOD_HOME
+          $env:BLOOD_HOME = $marrowBloodRoot
           Push-Location $marrowDir
           try {
-            blood pkg fetch
+            & $marrowBloodExe.FullName pkg fetch
             if ($LASTEXITCODE -ne 0) { throw 'marrow blood pkg fetch failed' }
-            blood build marrow_run.main --release -o marrow_run.exe
+            & $marrowBloodExe.FullName build marrow_run.main --frozen --release -o marrow_run.exe
             if ($LASTEXITCODE -ne 0) { throw 'marrow_run build failed' }
             Copy-Item marrow_run.exe (Join-Path $env:GITHUB_WORKSPACE 'marrow_run.exe') -Force
           } finally {
             Pop-Location
+            $env:BLOOD_HOME = $prevBloodHome
           }
           Get-Item marrow_run.exe | Select-Object Name, Length
 
@@ -173,7 +188,7 @@ jobs:
           @(
             "autoSkill Third-Party Notices & Versions",
             "- autoskill-blood (Blood $($env:BLOOD_VERSION)): Apache-2.0 / MIT",
-            "- marrow_run (commit $($env:MARROW_COMMIT)): Apache-2.0 / MIT",
+            "- marrow_run $($env:MARROW_VERSION) (commit $($env:MARROW_COMMIT), Blood $($env:MARROW_BLOOD_VERSION)): Apache-2.0 / MIT",
             "- captcha-ctc.pt2 (~13 MB, PaddleOCR CTC): Apache-2.0 (see skills/autoskill/models/captcha/PaddleOCR-LICENSE), MIT (LICENSE), training data CC BY 4.0 / CC0 1.0 / Apache-2.0 (NOTICE.md)",
             "- Node.js v$($env:NODE_VERSION): MIT",
             "- agent-browser v$($env:AGENT_BROWSER_VERSION): Apache-2.0",
@@ -236,9 +251,13 @@ jobs:
               $capObj = $cap | ConvertFrom-Json
               if (-not $capObj.ok -or -not $capObj.text) { throw "captcha result invalid: $cap" }
             }
+            foreach ($v in @('project', 'db', 'task')) {
+              $helpOut = & "$extracted\skills\autoskill\autoskill.ps1" $v --help
+              if ($LASTEXITCODE -ne 0) { throw "$v --help failed with $LASTEXITCODE: $helpOut" }
+            }
             $pwHelp = & "$extracted\skills\autoskill\autoskill.ps1" pw --help
-            if ($LASTEXITCODE -ne 0) { throw "pw --help failed: $pwHelp" }
-            Write-Host "PW_HELP_OK"
+            if ($LASTEXITCODE -ne 126) { throw "expected pw --help exit 126 (denied_playwright_command), got $LASTEXITCODE: $pwHelp" }
+            Write-Host "CLI_HELP_AND_PW_GUARD_OK"
           } finally {
             Pop-Location
           }
@@ -311,17 +330,32 @@ jobs:
           echo "$blood_dir" >> "$GITHUB_PATH"
           BLOOD_HOME="$blood_root" "$blood_bin" --version
 
-      - name: Prefetch Blood deps and marrow source on host
+      - name: Prefetch Blood deps, marrow Blood ${{ env.MARROW_BLOOD_VERSION }}, and marrow source on host
         run: |
           set -euo pipefail
           blood pkg fetch
           blood check
+          mkdir -p "$RUNNER_TEMP/blood-marrow"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${MARROW_BLOOD_VERSION}/blood-${MARROW_BLOOD_VERSION}-${{ matrix.blood_arch }}.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP/blood-marrow"
+          marrow_blood_bin="$(find "$RUNNER_TEMP/blood-marrow" -maxdepth 3 -name blood -type f | head -n1)"
+          test -n "$marrow_blood_bin"
+          chmod +x "$marrow_blood_bin"
+          marrow_blood_dir="$(dirname "$marrow_blood_bin")"
+          if [ "$(basename "$marrow_blood_dir")" = "bin" ]; then
+            marrow_blood_root="$(dirname "$marrow_blood_dir")"
+          else
+            marrow_blood_root="$marrow_blood_dir"
+          fi
+          echo "MARROW_BLOOD_HOME=$marrow_blood_root" >> "$GITHUB_ENV"
+          echo "MARROW_BLOOD_DIR=$marrow_blood_dir" >> "$GITHUB_ENV"
+          BLOOD_HOME="$marrow_blood_root" "$marrow_blood_bin" --version
           marrow_dir="$RUNNER_TEMP/marrow-src"
           git clone --filter=blob:none --no-checkout https://github.com/codepawl/marrow.git "$marrow_dir"
           git -C "$marrow_dir" checkout "$MARROW_COMMIT"
           (
             cd "$marrow_dir"
-            blood pkg fetch
+            BLOOD_HOME="$marrow_blood_root" "$marrow_blood_bin" pkg fetch
           )
 
       - name: Build autoskill-blood and marrow_run inside AlmaLinux 8 (glibc 2.28)
@@ -334,8 +368,11 @@ jobs:
             -v "$GITHUB_WORKSPACE:/src" \
             -v "$marrow_dir:/marrow" \
             -v "$BLOOD_HOME:$BLOOD_HOME:ro" \
+            -v "$MARROW_BLOOD_HOME:$MARROW_BLOOD_HOME:ro" \
             -v "$HOME/.cache/blood:/opt/blood-cache:ro" \
             -e BLOOD_HOME="$BLOOD_HOME" \
+            -e MARROW_BLOOD_HOME="$MARROW_BLOOD_HOME" \
+            -e MARROW_BLOOD_DIR="$MARROW_BLOOD_DIR" \
             -e BLOOD_CC=clang \
             -e PATH="$BLOOD_DIR:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
             almalinux:8 bash -c "
@@ -348,7 +385,8 @@ jobs:
               cd /src
               blood build autoskill_bin.main --release -o /src/autoskill-blood
               cd /marrow
-              blood build marrow_run.main --release -o /src/marrow_run
+              BLOOD_HOME=\"\$MARROW_BLOOD_HOME\" PATH=\"\$MARROW_BLOOD_DIR:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\" \
+                blood build marrow_run.main --frozen --release -o /src/marrow_run
               chown ${host_uid}:${host_gid} /src/autoskill-blood /src/marrow_run
               ls -lh /src/autoskill-blood /src/marrow_run
             "
@@ -423,7 +461,7 @@ jobs:
           cat > "$bundle/THIRD_PARTY_NOTICES.txt" <<NOTICES
           autoSkill Third-Party Notices & Versions
           - autoskill-blood (Blood ${BLOOD_VERSION}): Apache-2.0 / MIT
-          - marrow_run (commit ${MARROW_COMMIT}): Apache-2.0 / MIT
+          - marrow_run ${MARROW_VERSION} (commit ${MARROW_COMMIT}, Blood ${MARROW_BLOOD_VERSION}): Apache-2.0 / MIT
           - captcha-ctc.pt2 (~13 MB, PaddleOCR CTC): Apache-2.0 (see skills/autoskill/models/captcha/PaddleOCR-LICENSE), MIT (LICENSE), training data CC BY 4.0 / CC0 1.0 / Apache-2.0 (NOTICE.md)
           - Node.js v${NODE_VERSION}: MIT
           - agent-browser v${AGENT_BROWSER_VERSION}: Apache-2.0
@@ -511,8 +549,18 @@ jobs:
                 if (!c.ok || !c.text) throw new Error('captcha invalid: ' + process.argv[1]);
               " "$cap"
             fi
-            "$ext/skills/autoskill/autoskill" pw --help >/dev/null
-            echo "HOST PW_HELP_OK"
+            for v in project db task; do
+              "$ext/skills/autoskill/autoskill" "$v" --help >/dev/null
+            done
+            set +e
+            "$ext/skills/autoskill/autoskill" pw --help >/dev/null 2>&1
+            pw_exit=$?
+            set -e
+            if [ "$pw_exit" -ne 126 ]; then
+              echo "ERROR: expected pw --help exit 126, got $pw_exit" >&2
+              exit 1
+            fi
+            echo "HOST CLI_HELP_AND_PW_GUARD_OK"
           )
 
           for img in debian:10 ubuntu:20.04; do
@@ -544,8 +592,15 @@ jobs:
                     if (!c.ok || !c.text) process.exit(1);
                   " "$cap"
                 fi
-                /bundle/skills/autoskill/autoskill pw --help >/dev/null
-                echo "PW_HELP_OK"
+                for v in project db task; do
+                  /bundle/skills/autoskill/autoskill "$v" --help >/dev/null
+                done
+                set +e
+                /bundle/skills/autoskill/autoskill pw --help >/dev/null 2>&1
+                pw_exit=$?
+                set -e
+                if [ "$pw_exit" -ne 126 ]; then exit 1; fi
+                echo "CLI_HELP_AND_PW_GUARD_OK"
               '
           done
 
@@ -584,9 +639,9 @@ jobs:
           cat > "$notes" <<EOF
           ## autoSkill Blood 测试离线包 (${RELEASE_TAG})
 
-          离线包已内置 Node / `agent-browser` / `rg` / OCR 运行时；**不内置 Chrome**，默认使用本机 Chrome（或通过 `AUTOSKILL_BROWSER_PATH` 指定）：
+          离线包已内置 Node / \`agent-browser\` / \`rg\` / OCR 运行时；**不内置 Chrome**，默认使用本机 Chrome（或通过 \`AUTOSKILL_BROWSER_PATH\` 指定）：
           - **\`autoskill-blood\`**（Blood \`${BLOOD_VERSION}\` 原生 \`--release\` 单二进制）
-          - **\`marrow_run\`**（\`codepawl/marrow\` 纯 Blood CPU 验证码推理引擎）+ \`captcha-ctc.pt2\` 模型（13 MB）
+          - **\`marrow_run\`**（\`codepawl/marrow ${MARROW_VERSION}\`，Blood \`${MARROW_BLOOD_VERSION}\` 构建的纯 Blood CPU 验证码推理引擎）+ \`captcha-ctc.pt2\` 模型（13 MB）
           - **\`agent-browser\`**（\`v${AGENT_BROWSER_VERSION}\` 原生二进制，Apache-2.0，经 CDP 直连本机 Chrome/Chromium）
           - **\`rg\`**（ripgrep \`${RG_VERSION}\`，Linux ABI \`glibc <= 2.28\` / x64 静态 musl）
           - **Node.js \`v${NODE_VERSION}\`**（\`engines.node >= 24.15.0\`，\`glibc >= 2.28\`）
@@ -605,10 +660,11 @@ jobs:
           | \`autoSkill-Linux-arm64-Offline.zip\` | Linux ARM64（银河麒麟 Kylin V10 / 统信 UOS V20 ARM64） | \`glibc >= 2.28\`（AlmaLinux 8 构建，已过 \`debian:10\` 与 \`ubuntu:20.04\` 容器实测） |
           | \`SHA256SUMS.txt\` | SHA-256 校验文件 | — |
 
-          ### 本版相比 \`v0.3.0-blood.2\` 的修复
-          1. **恢复 DSH 插件菜单与安全加固**：补回纯 JS 宿主入口 \`plugin/index.js\`（\`/api/autoskill.host\`、环境变量白名单、\`AUTOSKILL_HOST_TOKEN\`、进程组回收与脱敏保留策略）及 \`package.json\` 中的 \`dsh-plugin-autoskill\` 声明。
-          2. **修复 P0 数据丢失与 P1 接口契约**：加固 \`POST /api/data/import\`（禁止空包/旧目录请求覆盖）、修复 \`POST /api/data/clear\` 保留选项、兼容 \`/api/projects\` 列表解包、持久化 \`dsh_compaction\`/\`jev\`/\`sync_dir\` 设置。
-          3. **精简离线包**：切换至原生 \`agent-browser\`，移除 \`@playwright/cli\` npm 依赖并排除原始 \`captcha-ctc.onnx\`（保留 \`captcha-ctc.pt2\` 13 MB）。
+          ### 本版主要更新（T01–T12 独立复核通过）
+          1. **数据、证据与执行可信（T01–T03, T06）**：规范化 netstring 版本摘要、统一 Schema v3（含 \`db migrate|verify|rollback\` 与 \`autoskill_design_tasks\` 账本）、单一读模型 \`evidence_view.blood\` 与严格节点截断。
+          2. **知识库、主动设计与异步调度（T04–T05, T07）**：Markdown 真源 + FTS5/\`rg\` 三路检索、规则与内网 OpenAI 兼容回退设计、8 状态异步 worker（\`TaskWorker.qnt\` + \`bsqlite\` 退避重试 + \`--parent-pid\` 自退出）。
+          3. **复杂回放、安全边界与接口收敛（T08–T10）**：真实 \`agent-browser\` 多角色隔离/变量 fail-closed/有界分支、多 Cookie 与未闭合秘密脱敏、退役 9 条 \`501\`、敏感 GET Bearer 校验与 \`Host\` 端口绑定、统一 7 桶双 BFS 与 39 项 VM PBT。
+          4. **离线交付与精简（T11–T12）**：升级 \`marrow_run\` 至 \`${MARROW_VERSION}\`（Blood \`${MARROW_BLOOD_VERSION}\` 构建）、清理 \`pnpm-lock.yaml\`/\`pnpm-workspace.yaml\` 残留、\`unshare -rnm\` 真断网隔离验证及 \`--meta\` 修复。
 
           ### 快速验证
           - **Linux / 麒麟 / 统信**：解压后执行 \`sh setup-linux.sh\`（自动修复权限并运行 \`doctor\` 自检）。

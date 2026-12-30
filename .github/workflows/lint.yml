@@ -20,7 +20,7 @@ jobs:
   blood-gate:
     name: Blood check, lint, unit & VM PBT
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -34,10 +34,31 @@ jobs:
             exit 1
           fi
 
-      - name: Install clang and lld
+      - name: Install clang, lld, ripgrep, sqlite3, and strace
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends clang lld
+          sudo apt-get install -y --no-install-recommends clang lld ripgrep sqlite3 strace
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Verify locked pnpm dependencies (zero Playwright)
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --ignore-scripts --config.node-linker=hoisted
+          node --input-type=module -e "
+            import { readFileSync } from 'node:fs';
+            const lock = readFileSync('pnpm-lock.yaml', 'utf8');
+            if (lock.includes('@playwright/cli') || lock.includes('playwright-core')) {
+              throw new Error('pnpm-lock.yaml still references forbidden Playwright packages');
+            }
+            console.log('PNPM_LOCK_OK');
+          "
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: |
@@ -65,14 +86,21 @@ jobs:
           blood pkg fetch
           ./scripts/check.sh gate
 
-      - name: Syntax-check shell, plugin, and Node entry scripts
+      - name: Syntax-check shell, plugin, scripts, and API contracts
         run: |
           set -euo pipefail
+          bash -n scripts/check.sh scripts/check-formal.sh scripts/check-tasks.sh scripts/verify-offline.sh
           sh -n scripts/setup-linux.sh skills/autoskill/autoskill
           node --check plugin/index.js
           node --check plugin/client.js
           node --check skills/autoskill/scripts/captcha-marrow.mjs
           node --check skills/autoskill/scripts/export-report.mjs
+          node --check skills/autoskill/scripts/design-cases.mjs
+          node --check scripts/check-api-contracts.mjs
+          node --check scripts/eval-kb-metrics.mjs
+          node --check scripts/repo-bfs.mjs
+          node --check scripts/task-check/bfs.mjs
+          node --check scripts/task-check/browser.mjs
           node scripts/check-api-contracts.mjs
           node --input-type=module -e "
             import assert from 'node:assert/strict';
@@ -87,3 +115,39 @@ jobs:
             assert.throws(() => plugin.Config({ port: 1 }));
             console.log('DSH_CONTRACT_OK');
           "
+
+      - name: Build dev binary and run non-browser Node regressions
+        run: |
+          set -euo pipefail
+          export AUTOSKILL_BLOOD_BIN="$RUNNER_TEMP/autoskill-ci-dev"
+          export AUTOSKILL_DATA_DIR="$RUNNER_TEMP/autoskill-ci-data"
+          blood build autoskill_bin.main --dev -o "$AUTOSKILL_BLOOD_BIN"
+          node --test --test-concurrency=1 \
+            tests/plugin.test.mjs \
+            tests/frontend-e2e-contract.test.mjs \
+            tests/openapi-live.test.mjs \
+            tests/storage.test.mjs \
+            tests/storage-rollback.test.mjs \
+            tests/verdict-diff.test.mjs \
+            tests/kb-markdown.test.mjs \
+            tests/kb-isolation.test.mjs \
+            tests/knowledge-metrics.test.mjs \
+            tests/design-diff.test.mjs \
+            tests/task-design.test.mjs \
+            tests/task-worker-async.test.mjs \
+            tests/worker-stress.test.mjs \
+            tests/schedules.test.mjs \
+            tests/load.test.mjs \
+            tests/report.test.mjs \
+            tests/skills-formal.test.mjs \
+            tests/dsh-formal.test.mjs \
+            tests/repo-bfs.test.mjs \
+            tests/t10-offline-e2e.test.mjs \
+            tests/replay-agent-browser.test.mjs
+
+      - name: Verify real network-isolated offline checks
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1 || true
+          export AUTOSKILL_BLOOD_BIN="$RUNNER_TEMP/autoskill-ci-dev"
+          bash scripts/verify-offline.sh --out-dir "$RUNNER_TEMP/offline-ci"
