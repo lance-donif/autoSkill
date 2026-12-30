@@ -75,6 +75,7 @@
   "smoothing": "low",
   "supportsMath": false,
   "modelSha256": "b58376af1642a97b0df1be84642170c1f9a88203b86b062c3fe3d272e1759662",
+  "pt2Sha256": "afc92dfb2b1decdeaff6cfac8c055e6a758d8d537f84f84d5fff28b7acb6c305",
   "graphOptimization": {
     "name": "rbf-squared-distance-matmul",
     "sourceModelSha256": "be9dd198e7dff674254d96a9a0d6a21d0653bed3e4d8dc9afc3f325cbee3e3b4",

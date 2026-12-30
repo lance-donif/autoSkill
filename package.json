@@ -2,6 +2,7 @@
   "name": "dsh-plugin-autoskill",
   "version": "0.3.0",
   "private": true,
+  "license": "UNLICENSED",
   "type": "module",
   "description": "autoSkill: single Blood CLI (bsqlite + http + agent-browser) with pure HTML/CSS/JS frontend, AI skills, and DSH plugin shell.",
   "main": "./plugin/index.js",
