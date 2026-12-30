@@ -101,7 +101,7 @@ test('docs/openapi.json is valid OpenAPI 3.1.0 and covers core endpoints', () =>
   assert.ok(spec.components?.schemas?.ConflictResponse);
 });
 
-test('live server enforces knowledge CRUD, 409 revision conflicts, Chinese search, honest execution-tree, 501 endpoints, and task optimistic lock', async () => {
+test('live server enforces knowledge CRUD, 409 revision conflicts, Chinese search, honest execution-tree, retired 501 routes returning 404, and task optimistic lock', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'autoskill-openapi-live-'));
   const { child, baseUrl } = await startServer(dataDir);
   try {
