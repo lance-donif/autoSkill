@@ -257,6 +257,7 @@ jobs:
             }
             $pwHelp = & "$extracted\skills\autoskill\autoskill.ps1" pw --help
             if ($LASTEXITCODE -ne 126) { throw "expected pw --help exit 126 (denied_playwright_command), got ${LASTEXITCODE}: $pwHelp" }
+            $global:LASTEXITCODE = 0
             Write-Host "CLI_HELP_AND_PW_GUARD_OK"
           } finally {
             Pop-Location
@@ -583,7 +584,7 @@ jobs:
                 /bundle/vendor/linux-${{ matrix.arch }}/node/bin/node -e "
                   const d = JSON.parse(process.argv[1]);
                   if (!d.db_writable || !d.has_agent_browser) process.exit(1);
-                  if (!d.has_captcha_runtime) console.warn('WARNING: marrow_run missing in container');
+                  if (!d.has_captcha_runtime) console.warn(\"WARNING: marrow_run missing in container\");
                 " "$doc"
                 if /bundle/vendor/linux-${{ matrix.arch }}/node/bin/node -e "process.exit(JSON.parse(process.argv[1]).has_captcha_runtime ? 0 : 1)" "$doc"; then
                   cap=$(/bundle/skills/autoskill/autoskill captcha /tmp/smoke-cap.png)
