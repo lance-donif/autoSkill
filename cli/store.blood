@@ -1528,6 +1528,79 @@ priv fn store_insert_ku_tx(mut db: bsqlite.Database, r: StoreKuRow) -> (bool, bo
     (true, store_last_changes(mut db) > 0, "")
 }
 
+// Terminal run linkage inside caller's active transaction (NO DDL changes, INSERT OR IGNORE).
+priv fn store_insert_executed_for_run_tx(
+    mut db: bsqlite.Database,
+    pid: str,
+    cid: str,
+    cver: str,
+    rid: str,
+    norm_status: str,
+    now_iso: str,
+) -> (bool, u64, str) needs { std.sys.Fs } {
+    let p = pid.trim()
+    let c = cid.trim()
+    let cv = cver.trim()
+    let r = rid.trim()
+    let ns = std.text.ascii_lower_str(norm_status.trim())
+    if p == "" || c == "" || r == "" { return (true, 0, "") }
+    if ns == "" || ns == "running" || ns == "queued" || ns == "claimed" || ns == "pending" || ns == "other" {
+        return (true, 0, "")
+    }
+    if !store_table_exists(mut db, "autoskill_knowledge_usage") {
+        return (false, 0, "ku_table_missing")
+    }
+    let ddl_sql = store_query_str(mut db, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'autoskill_knowledge_usage' LIMIT 1")
+    if !ddl_sql.contains("'executed'") {
+        return (false, 0, "ku_schema_v3_required")
+    }
+    let rows = if cv != "" {
+        db.query_params(
+            "SELECT DISTINCT task_id, period, knowledge_id, knowledge_version, snippet_id, case_version FROM autoskill_knowledge_usage WHERE project_id = ? AND case_id = ? AND case_version = ? AND action_kind = 'adopted'",
+            [bsqlite.OwnedVal.text(p), bsqlite.OwnedVal.text(c), bsqlite.OwnedVal.text(cv)]
+        ) ?? return (false, 0, "ku_query_failed")
+    } else {
+        db.query_params(
+            "SELECT DISTINCT task_id, period, knowledge_id, knowledge_version, snippet_id, case_version FROM autoskill_knowledge_usage WHERE project_id = ? AND case_id = ? AND action_kind = 'adopted'",
+            [bsqlite.OwnedVal.text(p), bsqlite.OwnedVal.text(c)]
+        ) ?? return (false, 0, "ku_query_failed")
+    }
+    if rows.len() == 0 { return (true, 0, "") }
+    let inserted_n: u64 = 0
+    let i: u64 = 0
+    while i < rows.len() {
+        let tid = (rows.cell(i, 0) ?? { i += 1; continue }).as_str() ?? ""
+        let per = (rows.cell(i, 1) ?? { i += 1; continue }).as_str() ?? ""
+        let kid = (rows.cell(i, 2) ?? { i += 1; continue }).as_str() ?? ""
+        let kver = (rows.cell(i, 3) ?? { i += 1; continue }).as_str() ?? ""
+        let sid = (rows.cell(i, 4) ?? { i += 1; continue }).as_str() ?? ""
+        let row_cver = (rows.cell(i, 5) ?? { i += 1; continue }).as_str() ?? ""
+        let eff_cver = if row_cver != "" { row_cver } else { cv.clone() }
+        let ku = StoreKuRow {
+            event_id: store_compute_ku_event_id(p, per, tid, "executed", kid, kver, sid, c, eff_cver, r),
+            task_id: tid,
+            period: per,
+            project_id: p.clone(),
+            knowledge_id: kid,
+            knowledge_version: kver,
+            snippet_id: sid,
+            case_id: c.clone(),
+            case_version: eff_cver,
+            run_id: r.clone(),
+            action_kind: "executed",
+            run_status: ns.clone(),
+            recorded_at: now_iso.clone()
+        }
+        let (ok, ins, err_c) = store_insert_ku_tx(mut db, ku)
+        if !ok {
+            return (false, 0, err_c)
+        }
+        if ins { inserted_n += 1 }
+        i += 1
+    }
+    (true, inserted_n, "")
+}
+
 priv fn store_insert_design_task_tx(mut db: bsqlite.Database, row: StoreDesignTaskRow) -> (bool, bool, str) needs { std.sys.Fs } {
     if !store_table_exists(mut db, "autoskill_design_tasks") {
         return (false, false, "design_tasks_table_missing")

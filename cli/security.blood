@@ -181,7 +181,7 @@ priv fn redact_basic_auth(s: str) -> str {
     let rest = s.clone()
     while true {
         let lo = std.text.ascii_lower_str(rest)
-        let pos = lo.find("authorization: basic ") ?? { out.push(rest); return out }
+        let pos = lo.find("authorization: basic ") ?? { out.push(rest); break }
         out.push(rest[0..pos])
         out.push("Authorization: Basic [REDACTED]")
         let i = secret_token_end(rest, pos + 21)
@@ -190,7 +190,7 @@ priv fn redact_basic_auth(s: str) -> str {
     let out2 = ""
     let rest2 = out.clone()
     while true {
-        let pos = rest2.find("Basic ") ?? { out2.push(rest2); return out2 }
+        let pos = rest2.find("Basic ") ?? { out2.push(rest2); break }
         let at_word_start = if pos == 0 {
             true
         } else {
@@ -571,4 +571,39 @@ priv fn expand_env_placeholders(raw: str) -> str needs { std.sys.Env } {
     }
     out.push(rest)
     out
+}
+
+priv fn expand_env_placeholders_checked(raw: str) -> (bool, str, str) needs { std.sys.Env } {
+    let out = ""
+    let rest = raw.clone()
+    let open = r"${ENV:"
+    let guard: u64 = 0
+    while guard < 64 {
+        let start = rest.find(open) ?? {
+            out.push(rest)
+            if out.contains(r"${VAR:") || out.contains(r"${ENV:") {
+                return (false, "", "unresolved_placeholder")
+            }
+            return (true, out, "")
+        }
+        out.push(rest[0..start])
+        let after = rest[start + open.len()..rest.len()]
+        let end = after.find("}") ?? return (false, "", "unresolved_env_placeholder")
+        let name = after[0..end].trim()
+        if !is_valid_var_name(name) {
+            return (false, "", "invalid_env_var_name")
+        }
+        let val_opt = std.sys.Env.var(name)
+        let .Some(val) = val_opt else {
+            return (false, "", "missing_env_var:$name")
+        }
+        out.push(val)
+        rest = after[end + 1..after.len()].clone()
+        guard += 1
+    }
+    if rest.contains(r"${ENV:") || rest.contains(r"${VAR:") {
+        return (false, "", "unresolved_placeholder")
+    }
+    out.push(rest)
+    (true, out, "")
 }

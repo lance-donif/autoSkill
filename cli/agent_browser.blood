@@ -221,7 +221,7 @@ priv fn ab_css_selector_for_locator(by: str, target: str) -> Option<str> {
 
 priv fn ab_visible_bool_js(by: str, target: str) -> str {
     let loc = pw_locator_js(by, target)
-    "(() => { const res = $loc; if (!res || res.frame_missing > 0 || !res.el) return 'false'; const el = res.el; const r = el.getBoundingClientRect(); const cs = el.ownerDocument.defaultView.getComputedStyle(el); return (r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none' && !el.closest('[hidden],[inert],[aria-hidden=true]')) ? 'true' : 'false'; })()"
+    "(() => { const res = $loc; if (res && res.frame_missing > 0) return 'frame_not_ready:' + res.frame_missing; if (!res || !res.el) return 'false'; const el = res.el; const r = el.getBoundingClientRect(); const cs = el.ownerDocument.defaultView.getComputedStyle(el); return (r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none' && !el.closest('[hidden],[inert],[aria-hidden=true]')) ? 'true' : 'false'; })()"
 }
 
 priv fn ab_get_text_js(by: str, target: str) -> str {
@@ -884,6 +884,40 @@ priv fn ab_ctx_expand_vars(ctx: ab_FlowContext, raw: str) -> str {
     out
 }
 
+priv fn ab_ctx_expand_vars_checked(ctx: ab_FlowContext, raw: str) -> (bool, str, str) {
+    let out = ""
+    let rest = raw.clone()
+    let open = r"${VAR:"
+    let guard: u64 = 0
+    while guard < 64 {
+        let start = rest.find(open) ?? {
+            out.push(rest)
+            if out.contains(r"${VAR:") {
+                return (false, "", "unresolved_var")
+            }
+            return (true, out, "")
+        }
+        out.push(rest[0..start])
+        let after = rest[start + open.len()..rest.len()]
+        let end = after.find("}") ?? return (false, "", "unresolved_var")
+        let name = after[0..end].trim()
+        if !is_valid_var_name(name) {
+            return (false, "", "invalid_var_name")
+        }
+        let .Some(v) = ab_ctx_get_var(ctx, name) else {
+            return (false, "", "unresolved_var:$name")
+        }
+        out.push(v)
+        rest = after[end + 1..after.len()].clone()
+        guard += 1
+    }
+    if rest.contains(r"${VAR:") {
+        return (false, "", "unresolved_var")
+    }
+    out.push(rest)
+    (true, out, "")
+}
+
 priv fn ab_setup_var_from_step(mut ctx: ab_FlowContext, key: str, value: str) -> bool {
     ab_ctx_set_var(mut ctx, key, value)
 }
@@ -1166,24 +1200,31 @@ priv fn ab_run_cleanup_detailed(mut ctx: ab_FlowContext) -> (bool, Vec<ab_Cleanu
         let ent = ctx.cleanup_entries[i]
         let resolved_opt = ab_resolve_cleanup_step(ent.step)
         if resolved_opt is .Some(raw_inner) {
-            let expanded = RecordedStep {
-                label: raw_inner.label.clone(),
-                action: raw_inner.action.clone(),
-                by: raw_inner.by.clone(),
-                target: ab_ctx_expand_vars(ctx, raw_inner.target),
-                value: ab_ctx_expand_vars(ctx, raw_inner.value),
-            }
-            let cmds = ab_step_to_commands(expanded, ent.session, false, false)
-            if cmds.len() == 0 {
+            let (t_ok, exp_t, _t_err) = ab_ctx_expand_vars_checked(ctx, raw_inner.target)
+            let (v_ok, exp_v, _v_err) = ab_ctx_expand_vars_checked(ctx, raw_inner.value)
+            if !t_ok || !v_ok {
                 all_ok = false
                 results.push(ab_CleanupResult { role: ent.role.clone(), session: ent.session.clone(), ok: false, error_code: "cleanup_failed" })
             } else {
-                let (ok, _to, _out, _err) = ab_exec_commands(ent.session, cmds, 15_000_000_000)
-                if !ok {
+                let expanded = RecordedStep {
+                    label: raw_inner.label.clone(),
+                    action: raw_inner.action.clone(),
+                    by: raw_inner.by.clone(),
+                    target: exp_t,
+                    value: exp_v,
+                }
+                let cmds = ab_step_to_commands(expanded, ent.session, false, false)
+                if cmds.len() == 0 {
                     all_ok = false
                     results.push(ab_CleanupResult { role: ent.role.clone(), session: ent.session.clone(), ok: false, error_code: "cleanup_failed" })
                 } else {
-                    results.push(ab_CleanupResult { role: ent.role.clone(), session: ent.session.clone(), ok: true, error_code: "" })
+                    let (ok, _to, _out, _err) = ab_exec_commands(ent.session, cmds, 15_000_000_000)
+                    if !ok {
+                        all_ok = false
+                        results.push(ab_CleanupResult { role: ent.role.clone(), session: ent.session.clone(), ok: false, error_code: "cleanup_failed" })
+                    } else {
+                        results.push(ab_CleanupResult { role: ent.role.clone(), session: ent.session.clone(), ok: true, error_code: "" })
+                    }
                 }
             }
         } else {

@@ -124,7 +124,8 @@ priv fn classify_ui_error_code(act: str, timed_out: bool, r_out: str, r_err: str
     if r_err == "invalid_browser_session" { return "invalid_role_session" }
     let combined = std.text.ascii_lower_str("$r_err\n$r_out")
     if combined.contains("frame_not_ready") || combined.contains("iframe_context_timeout")
-        || combined.contains("frame not found") || combined.contains("no frame") {
+        || combined.contains("frame not found") || combined.contains("no frame")
+        || combined.contains("could not find frame") {
         return "iframe_context_timeout"
     }
     if combined.contains("element_not_found") || combined.contains("element not found")
@@ -188,6 +189,42 @@ priv fn expand_env_placeholders_tracking(raw: str, mut ctx: ab_FlowContext) -> s
     out
 }
 
+priv fn expand_env_placeholders_tracking_checked(raw: str, mut ctx: ab_FlowContext) -> (bool, str, str) needs { std.sys.Env } {
+    let out = ""
+    let rest = raw.clone()
+    let open = r"${ENV:"
+    let guard: u64 = 0
+    while guard < 64 {
+        let start = rest.find(open) ?? {
+            out.push(rest)
+            if out.contains(r"${ENV:") {
+                return (false, "", "unresolved_env_placeholder")
+            }
+            return (true, out, "")
+        }
+        out.push(rest[0..start])
+        let after = rest[start + open.len()..rest.len()]
+        let end = after.find("}") ?? return (false, "", "unresolved_env_placeholder")
+        let name = after[0..end].trim()
+        if !is_valid_var_name(name) {
+            return (false, "", "invalid_env_var_name")
+        }
+        let val_opt = std.sys.Env.var(name)
+        let .Some(val) = val_opt else {
+            return (false, "", "missing_env_var:$name")
+        }
+        ab_ctx_record_secret(mut ctx, val)
+        out.push(val)
+        rest = after[end + 1..after.len()].clone()
+        guard += 1
+    }
+    if rest.contains(r"${ENV:") {
+        return (false, "", "unresolved_env_placeholder")
+    }
+    out.push(rest)
+    (true, out, "")
+}
+
 priv fn replay_deadline_ms() -> u64 needs { std.sys.Env } {
     if std.sys.Env.var_non_empty("AUTOSKILL_REPLAY_DEADLINE_MS") is .Some(raw) {
         let parsed = std.num.parse_u64(raw.trim()) ?? 0
@@ -225,6 +262,26 @@ priv fn save_ui_progress(data_dir: str, run_id: str, completed: u64) -> bool nee
     if state.runs[idx].status != "running" { return false }
     state.runs[idx].completed_steps = completed
     save_state(data_dir, mut state)
+}
+
+priv fn try_frame_eval_fallback(
+    act: str,
+    expanded_step: RecordedStep,
+    session: str,
+    timeout_ns: u64,
+) -> Option<(bool, bool, str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !expanded_step.target.contains(">>") { return .None }
+    if !ab_is_stable_locator(expanded_step.by, expanded_step.target) { return .None }
+    let js = if act == "assert_visible" {
+        ab_visible_bool_js(expanded_step.by, expanded_step.target)
+    } else if act == "assert_text" {
+        ab_get_text_js(expanded_step.by, expanded_step.target)
+    } else if act == "click" || act == "fill" || act == "select" {
+        ab_interaction_iife(expanded_step, expanded_step.target, expanded_step.value)
+    } else {
+        return .None
+    }
+    .Some(ab_exec_with_cleanup(session, ["eval", js], timeout_ns))
 }
 
 priv fn run_ui_leaf_step(
@@ -319,10 +376,25 @@ priv fn run_ui_leaf_step(
         let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
         if !r_ok {
             let fc = classify_ui_error_code(act, r_to, r_out, r_err)
+            if fc == "locator_not_found" || fc == "iframe_context_timeout" {
+                if try_frame_eval_fallback(act, expanded_step, ctx.session, timeout_ns) is .Some((fb_ok, fb_to, fb_out, fb_err)) {
+                    r_ok = fb_ok
+                    r_to = fb_to
+                    r_out = fb_out
+                    r_err = fb_err
+                }
+            }
+        }
+        if !r_ok {
+            let fc = classify_ui_error_code(act, r_to, r_out, r_err)
             let detail = if r_err.trim() != "" { r_err } else { r_out }
             return (false, fc.clone(), format_ui_failure(step_num, st, fc, detail), "")
         }
         let vis_val = ui_unquote_eval_text(r_out).trim()
+        if vis_val.starts_with("frame_not_ready") {
+            let fc = classify_ui_error_code(act, false, vis_val, "")
+            return (false, fc.clone(), format_ui_failure(step_num, st, fc, vis_val), "")
+        }
         if vis_val == "true" {
             return (true, "", "", "")
         }
@@ -338,12 +410,29 @@ priv fn run_ui_leaf_step(
             return (false, "unstable_or_invalid_locator", format_ui_failure(step_num, st, "unstable_or_invalid_locator", step_target), "")
         }
         let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
+        let used_frame_fb = false
+        if !r_ok {
+            let fc = classify_ui_error_code(act, r_to, r_out, r_err)
+            if fc == "locator_not_found" || fc == "iframe_context_timeout" {
+                if try_frame_eval_fallback(act, expanded_step, ctx.session, timeout_ns) is .Some((fb_ok, fb_to, fb_out, fb_err)) {
+                    r_ok = fb_ok
+                    r_to = fb_to
+                    r_out = fb_out
+                    r_err = fb_err
+                    used_frame_fb = true
+                }
+            }
+        }
         if !r_ok {
             let fc = classify_ui_error_code(act, r_to, r_out, r_err)
             let detail = if r_err.trim() != "" { r_err } else { r_out }
             return (false, fc.clone(), format_ui_failure(step_num, st, fc, detail), "")
         }
         let actual_text = ui_unquote_eval_text(r_out)
+        if used_frame_fb && (actual_text == "element_not_found" || actual_text.starts_with("frame_not_ready")) {
+            let fc = classify_ui_error_code(act, false, actual_text, "")
+            return (false, fc.clone(), format_ui_failure(step_num, st, fc, actual_text), "")
+        }
         if actual_text.contains(step_val) {
             return (true, "", "", "")
         }
@@ -357,6 +446,17 @@ priv fn run_ui_leaf_step(
         return (false, "unstable_or_invalid_locator", format_ui_failure(step_num, st, "unstable_or_invalid_locator", step_target), "")
     }
     let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
+    if !r_ok {
+        let fc = classify_ui_error_code(act, r_to, r_out, r_err)
+        if fc == "locator_not_found" || fc == "iframe_context_timeout" {
+            if try_frame_eval_fallback(act, expanded_step, ctx.session, timeout_ns) is .Some((fb_ok, fb_to, fb_out, fb_err)) {
+                r_ok = fb_ok
+                r_to = fb_to
+                r_out = fb_out
+                r_err = fb_err
+            }
+        }
+    }
     if !r_ok {
         let fc = classify_ui_error_code(act, r_to, r_out, r_err)
         let detail = if r_err.trim() != "" && r_err != "step_${act}_failed" { r_err } else { r_out }
@@ -428,13 +528,25 @@ priv fn run_ui_replay(data_dir: str, project_id: str, run_id: str, steps: Vec<Re
         }
         let st = steps[i]
         let act = std.text.ascii_lower_str(st.action.trim())
-        let step_val_raw = if act == "fill" || act == "select" || act == "setup" || act == "assert_text" || act == "goto" {
-            expand_env_placeholders_tracking(st.value, mut ctx)
-        } else {
-            st.value.clone()
+        let step_val = st.value.clone()
+        let step_target = st.target.clone()
+        let expand_err = ""
+        if act != "cleanup" && act != "bounded_branch" {
+            let step_val_raw = if act == "fill" || act == "select" || act == "setup" || act == "assert_text" || act == "goto" {
+                let (e_ok, e_val, e_err) = expand_env_placeholders_tracking_checked(st.value, mut ctx)
+                if !e_ok { expand_err = e_err; "" } else { e_val }
+            } else {
+                st.value.clone()
+            }
+            if expand_err == "" {
+                let (v_ok, v_val, v_err) = ab_ctx_expand_vars_checked(ctx, step_val_raw)
+                if !v_ok { expand_err = v_err } else { step_val = v_val }
+            }
+            if expand_err == "" {
+                let (t_ok, t_val, t_err) = ab_ctx_expand_vars_checked(ctx, st.target)
+                if !t_ok { expand_err = t_err } else { step_target = t_val }
+            }
         }
-        let step_val = if act == "bounded_branch" { step_val_raw.clone() } else { ab_ctx_expand_vars(ctx, step_val_raw) }
-        let step_target = ab_ctx_expand_vars(ctx, st.target)
         let expanded_step = RecordedStep {
             label: st.label.clone(),
             action: st.action.clone(),
@@ -451,7 +563,10 @@ priv fn run_ui_replay(data_dir: str, project_id: str, run_id: str, steps: Vec<Re
         let fail_code = ""
         let fail_msg = ""
 
-        if act == "switch_role" {
+        if expand_err != "" {
+            fail_code = expand_err.clone()
+            fail_msg = format_ui_failure(i, st, expand_err, "placeholder resolution failed")
+        } else if act == "switch_role" {
             parent_for_step = -1
             let target_role = step_val.trim()
             let (sw_ok, next_session, _sw_cmds) = ab_build_switch_role_commands(ctx, target_role)
@@ -573,13 +688,25 @@ priv fn run_ui_replay(data_dir: str, project_id: str, run_id: str, steps: Vec<Re
                                 }
                                 let sub_st = picked[bi]
                                 let sub_act = std.text.ascii_lower_str(sub_st.action.trim())
-                                let sub_val_raw = if sub_act == "fill" || sub_act == "select" || sub_act == "setup" || sub_act == "assert_text" || sub_act == "goto" {
-                                    expand_env_placeholders_tracking(sub_st.value, mut ctx)
-                                } else {
-                                    sub_st.value.clone()
+                                let sub_val = sub_st.value.clone()
+                                let sub_target = sub_st.target.clone()
+                                let sub_exp_err = ""
+                                if sub_act != "cleanup" {
+                                    let sub_val_raw = if sub_act == "fill" || sub_act == "select" || sub_act == "setup" || sub_act == "assert_text" || sub_act == "goto" {
+                                        let (se_ok, se_val, se_err) = expand_env_placeholders_tracking_checked(sub_st.value, mut ctx)
+                                        if !se_ok { sub_exp_err = se_err; "" } else { se_val }
+                                    } else {
+                                        sub_st.value.clone()
+                                    }
+                                    if sub_exp_err == "" {
+                                        let (sv_ok, sv_val, sv_err) = ab_ctx_expand_vars_checked(ctx, sub_val_raw)
+                                        if !sv_ok { sub_exp_err = sv_err } else { sub_val = sv_val }
+                                    }
+                                    if sub_exp_err == "" {
+                                        let (st_ok, st_val, st_err) = ab_ctx_expand_vars_checked(ctx, sub_st.target)
+                                        if !st_ok { sub_exp_err = st_err } else { sub_target = st_val }
+                                    }
                                 }
-                                let sub_val = ab_ctx_expand_vars(ctx, sub_val_raw)
-                                let sub_target = ab_ctx_expand_vars(ctx, sub_st.target)
                                 let sub_exp = RecordedStep {
                                     label: sub_st.label.clone(),
                                     action: sub_st.action.clone(),
@@ -590,7 +717,11 @@ priv fn run_ui_replay(data_dir: str, project_id: str, run_id: str, steps: Vec<Re
                                 let sub_db_idx = next_db_idx
                                 next_db_idx += 1
                                 let sub_now = std.time.format_rfc3339(std.sys.Clock.wall())
-                                let (sok, sfc, sfm, sev) = run_ui_leaf_step(data_dir, run_id, sub_db_idx.to_u64(), sub_st, sub_exp, sub_act, mut ctx, mut saw_goto, headed)
+                                let (sok, sfc, sfm, sev) = if sub_exp_err != "" {
+                                    (false, sub_exp_err.clone(), format_ui_failure(sub_db_idx.to_u64(), sub_st, sub_exp_err, "placeholder resolution failed"), "")
+                                } else {
+                                    run_ui_leaf_step(data_dir, run_id, sub_db_idx.to_u64(), sub_st, sub_exp, sub_act, mut ctx, mut saw_goto, headed)
+                                }
                                 let sfc_clean = if sok { "" } else { scrub_text(ab_redact_runtime_secrets(ctx, sfc), 200) }
                                 let sfm_clean = if sok { "" } else { ab_redact_runtime_secrets(ctx, sfm) }
                                 let (sws_ok, _, _) = store_upsert_run_step(data_dir, StoreRunStepRow {
@@ -703,33 +834,113 @@ priv fn resolve_api_url(project_base: str, spec: ApiSpec) -> str {
 }
 
 priv fn check_api_json_assertion(body: str, key: str, expected_val: str) -> bool {
-    let pat = "\"${json_escape(key)}\""
-    let pos = body.find(pat) ?? return false
+    let k = key
+    if k == "" { return false }
+    let trimmed_body = body.trim()
+    if !trimmed_body.starts_with("{") { return false }
+    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed_body).view_of())
+    let root_kind_opt: Option<std.json.Kind> = try { .Some(cur.kind()?) } catch { std.json.Bad { .. } => .None }
+    let .Some(.Object) = root_kind_opt else { return false }
+    let found_opt: Option<std.json.Cursor> = .None
+    while true {
+        let f_opt: Option<std.json.Field> = try { cur.next_field()? } catch { std.json.Bad { .. } => return false }
+        let .Some(field) = f_opt else { break }
+        let fkey_opt: Option<str> = try { .Some(field.key_str()?) } catch { std.json.Bad { .. } => .None }
+        if fkey_opt is .Some(fkey) && fkey == k {
+            found_opt = .Some(field.value)
+            break
+        }
+    }
+    let .Some(fv) = found_opt else { return false }
     let v = expected_val.trim()
+    // Preserve contract: empty expect_json_value asserts key presence only.
     if v == "" { return true }
-    let after = body[pos + pat.len()..body.len()].trim()
-    if !after.starts_with(":") { return false }
-    let rhs = after[1..after.len()].trim()
-    let quoted = std.json.encode(v)
-    rhs.starts_with(quoted) || rhs.starts_with(v)
+    let fkind_opt: Option<std.json.Kind> = try { .Some(fv.kind()?) } catch { std.json.Bad { .. } => .None }
+    let .Some(fkind) = fkind_opt else { return false }
+    match fkind {
+        .Str => {
+            let s_opt: Option<str> = try { .Some(fv.as_str()?) } catch { std.json.Bad { .. } => .None }
+            match s_opt {
+                .Some(s) => s == v,
+                .None => false,
+            }
+        }
+        .Bool => {
+            let b_opt: Option<bool> = try { .Some(fv.as_bool()?) } catch { std.json.Bad { .. } => .None }
+            match b_opt {
+                .Some(true) => v == "true",
+                .Some(false) => v == "false",
+                .None => false,
+            }
+        }
+        .Null => v == "null",
+        .Number | .Array | .Object => {
+            let raw_opt: Option<str> = try { .Some(ab_bytes_to_str(fv.raw()?).trim().clone()) } catch { std.json.Bad { .. } => .None }
+            match raw_opt {
+                .Some(r) => r == v,
+                .None => false,
+            }
+        }
+    }
+}
+
+priv fn expanded_spec_checked(spec: ApiSpec) -> (bool, ApiSpec, str) needs { std.sys.Env } {
+    let result = spec.clone()
+    let (u_ok, u_val, u_err) = expand_env_placeholders_checked(spec.url)
+    if !u_ok { return (false, result, u_err) }
+    result.url = u_val
+    let (p_ok, p_val, p_err) = expand_env_placeholders_checked(spec.path)
+    if !p_ok { return (false, result, p_err) }
+    result.path = p_val
+    let (m_ok, m_val, m_err) = expand_env_placeholders_checked(spec.method)
+    if !m_ok { return (false, result, m_err) }
+    result.method = m_val
+    result.headers = []
+    for h in spec.headers {
+        let (hn_ok, hn_val, hn_err) = expand_env_placeholders_checked(h.name)
+        if !hn_ok { return (false, result, hn_err) }
+        let (hv_ok, hv_val, hv_err) = expand_env_placeholders_checked(h.value)
+        if !hv_ok { return (false, result, hv_err) }
+        result.headers.push(ApiHeader { name: hn_val, value: hv_val })
+    }
+    let (b_ok, b_val, b_err) = expand_env_placeholders_checked(spec.body)
+    if !b_ok { return (false, result, b_err) }
+    result.body = b_val
+    result.expect_contains = []
+    for needle in spec.expect_contains {
+        let (n_ok, n_val, n_err) = expand_env_placeholders_checked(needle)
+        if !n_ok { return (false, result, n_err) }
+        result.expect_contains.push(n_val)
+    }
+    let (jk_ok, jk_val, jk_err) = expand_env_placeholders_checked(spec.expect_json_key)
+    if !jk_ok { return (false, result, jk_err) }
+    result.expect_json_key = jk_val
+    let (jv_ok, jv_val, jv_err) = expand_env_placeholders_checked(spec.expect_json_value)
+    if !jv_ok { return (false, result, jv_err) }
+    result.expect_json_value = jv_val
+    (true, result, "")
 }
 
 priv fn run_api_replay(project_base: str, spec: ApiSpec) -> str needs { std.sys.Env, http.Client } {
-    request_checked(project_base, expanded_spec(spec), 15_000)
+    let (ok, exp, err) = expanded_spec_checked(spec)
+    if !ok { return err }
+    request_checked(project_base, exp, 15_000)
 }
 
 priv fn run_api_replay_with_steps(project_base: str, spec: ApiSpec, run_id: str, recorded_at: str) -> (str, Vec<StoreRunStepRow>) needs { std.sys.Env, http.Client } {
-    request_checked_with_steps(project_base, expanded_spec(spec), 15_000, run_id, recorded_at)
+    let (ok, exp, err) = expanded_spec_checked(spec)
+    if !ok {
+        let rows: Vec<StoreRunStepRow> = if run_id != "" {
+            [StoreRunStepRow { run_id: run_id.clone(), step_index: 0, parent_step_index: -1, role: "api", action: "expand_spec", status: "failed", evidence_path: "", error_code: scrub_text(err, 200), recorded_at: recorded_at.clone() }]
+        } else { [] }
+        return (err, rows)
+    }
+    request_checked_with_steps(project_base, exp, 15_000, run_id, recorded_at)
 }
 
 priv fn expanded_spec(spec: ApiSpec) -> ApiSpec needs { std.sys.Env } {
-    let result = spec.clone()
-    result.headers = []
-    for h in spec.headers {
-        result.headers.push(ApiHeader { name: h.name.clone(), value: expand_env_placeholders(h.value) })
-    }
-    result.body = expand_env_placeholders(spec.body)
-    result
+    let (_ok, exp, _err) = expanded_spec_checked(spec)
+    exp
 }
 
 priv fn request_checked(project_base: str, spec: ApiSpec, timeout: u64) -> str needs { http.Client } {
@@ -831,7 +1042,24 @@ priv fn request_checked_with_steps(project_base: str, spec: ApiSpec, timeout: u6
     }
     let ci: u64 = 0
     for needle in spec.expect_contains {
-        if needle == "" { continue }
+        if needle.trim() == "" {
+            if emit_steps {
+                step_rows.push(StoreRunStepRow {
+                    run_id: run_id.clone(),
+                    step_index: next_idx,
+                    parent_step_index: 0,
+                    role: "api",
+                    action: "body_contains:$ci",
+                    status: "failed",
+                    evidence_path: "",
+                    error_code: "api_expect_contains_empty",
+                    recorded_at: recorded_at.clone()
+                })
+                step_rows[0].status = "failed"
+                step_rows[0].error_code = "api_expect_contains_empty"
+            }
+            return ("api_expect_contains_empty", step_rows)
+        }
         let matched = text.contains(needle)
         if emit_steps {
             step_rows.push(StoreRunStepRow {
@@ -1033,33 +1261,47 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
             }
         }
     }
-    if status == "failed" {
-        if !kb_safe_path(data_dir, ".kb.lock", false) { return (3, "{\"error\":\"invalid_lock_path\"}") }
-        let fd = std.sys.Fs.open(std.path.join(data_dir, ".kb.lock"), .Append) ?? return (3, "{\"error\":\"kb_lock_failed\"}")
-        defer kb_unlock(move fd)
-        std.sys.Fs.lock(fd, .ExclusiveNonBlocking) ?? return (3, "{\"error\":\"kb_busy\"}")
-        if !kb_refresh(data_dir, mut latest) { return (3, "{\"error\":\"kb_refresh_failed\"}") }
-        let before = latest.knowledge.clone()
-        let _ = kb_upsert(mut latest, KnowledgeItem {
-            id: "kb_fail_${project_id}_${case_id}_$run_id", project_id: project_id.clone(), category: "failure",
-            title: "回放失败：$case_id", content: scrub_text(reason, 400)
-        })
-        if !kb_apply_one(data_dir, before, latest.knowledge).ok { return (3, "{\"error\":\"kb_write_failed\"}") }
-        kb_project_cache(mut latest)
-    }
+    // 1. Persist terminal run state FIRST (never let KB contention block terminalization).
     if !save_state(data_dir, mut latest) { return (3, "{\"error\":\"db_write_failed\"}") }
     let exec_cver = if latest.runs.find_index({ r => r.id == run_id }) is .Some(ridx) {
         latest.runs[ridx].case_version.clone()
     } else {
         ""
     }
+    // 2. Record T06 'executed' linkage BEFORE best-effort KB failure write.
     let (km_ok, _, km_err) = km_record_executed_for_run(data_dir, project_id, case_id, exec_cver, run_id, status, now_iso)
     if !km_ok {
         return (3, "{\"error\":\"ku_executed_write_failed\",\"detail\":${std.json.encode(km_err)}}")
     }
+    // 3. Best-effort failure knowledge capture (kb_busy / failure never overwrites terminal status or loses executed).
+    let kb_warning = ""
+    if status == "failed" {
+        kb_warning = best_effort_write_failure_kb(data_dir, project_id, case_id, run_id, reason)
+    }
     let clean_reason = scrub_text(reason, 400)
-    let body = "{\"id\":${std.json.encode(run_id)},\"project_id\":${std.json.encode(project_id)},\"case_id\":${std.json.encode(case_id)},\"kind\":\"$kind\",\"status\":\"$status\",\"completed_steps\":$actual_steps,\"reason\":${std.json.encode(clean_reason)},\"screenshots\":${std.json.encode(screenshots)}}"
+    let warn_field = if kb_warning != "" { ",\"kb_warning\":${std.json.encode(kb_warning)}" } else { "" }
+    let body = "{\"id\":${std.json.encode(run_id)},\"project_id\":${std.json.encode(project_id)},\"case_id\":${std.json.encode(case_id)},\"kind\":\"$kind\",\"status\":\"$status\",\"completed_steps\":$actual_steps,\"reason\":${std.json.encode(clean_reason)},\"screenshots\":${std.json.encode(screenshots)}$warn_field}"
     (if status == "passed" { 0 } else { 1 }, body)
+}
+
+priv fn best_effort_write_failure_kb(data_dir: str, project_id: str, case_id: str, run_id: str, reason: str) -> str needs { std.sys.Fs } {
+    if !kb_safe_path(data_dir, ".kb.lock", false) { return "invalid_lock_path" }
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Fs.open(std.path.join(data_dir, ".kb.lock"), .Append)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(fd) = fd_opt else { return "kb_lock_failed" }
+    defer kb_unlock(move fd)
+    let locked: bool = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+    if !locked { return "kb_busy" }
+    let .Some(kb_state) = load_state(data_dir) else { return "db_read_failed" }
+    if !kb_refresh(data_dir, mut kb_state) { return "kb_refresh_failed" }
+    let before = kb_state.knowledge.clone()
+    let _ = kb_upsert(mut kb_state, KnowledgeItem {
+        id: "kb_fail_${project_id}_${case_id}_$run_id", project_id: project_id.clone(), category: "failure",
+        title: "回放失败：$case_id", content: scrub_text(reason, 400)
+    })
+    if !kb_apply_one(data_dir, before, kb_state.knowledge).ok { return "kb_write_failed" }
+    kb_project_cache(mut kb_state)
+    if !save_state(data_dir, mut kb_state) { return "kb_cache_save_failed" }
+    ""
 }
 
 priv fn replay_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, http.Client, std.sys.Stdio } {

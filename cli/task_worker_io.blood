@@ -528,7 +528,7 @@ priv fn tw_project_job_to_task_tx(mut db: bsqlite.Database, row: TwJobRow, last_
     true
 }
 
-priv fn tw_update_run_status_tx(mut db: bsqlite.Database, run_id: str, new_status: str, reason: str, completed_steps: u64) -> bool needs { std.sys.Fs } {
+priv fn tw_update_run_status_tx(mut db: bsqlite.Database, run_id: str, new_status: str, reason: str, completed_steps: u64, now_iso: str) -> bool needs { std.sys.Fs } {
     if run_id == "" || !store_table_exists(mut db, "autoskill_runs") { return true }
     let rs = db.query_params("SELECT status, payload_json FROM autoskill_runs WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.text(run_id)]) ?? return true
     if rs.len() == 0 { return true }
@@ -545,6 +545,10 @@ priv fn tw_update_run_status_tx(mut db: bsqlite.Database, run_id: str, new_statu
             "UPDATE autoskill_runs SET status = ?, completed_steps = ?, payload_json = ? WHERE id = ?",
             [bsqlite.OwnedVal.text(new_status), bsqlite.OwnedVal.Int(r.completed_steps.to_i64()), bsqlite.OwnedVal.text(std.json.encode(r)), bsqlite.OwnedVal.text(run_id)]
         ) ?? return false
+        let norm_ns = km_normalize_run_status(new_status)
+        if norm_ns == "passed" || norm_ns == "failed" || norm_ns == "blocked" || norm_ns == "cancelled" || norm_ns == "interrupted" {
+            let _ = store_insert_executed_for_run_tx(mut db, r.project_id, r.case_id, r.case_version, run_id, norm_ns, now_iso)
+        }
     } else {
         let _ = db.exec_params(
             "UPDATE autoskill_runs SET status = ?, completed_steps = ? WHERE id = ?",
@@ -945,7 +949,7 @@ priv fn tw_transition_job_cas(
     }
     let _ = tw_project_job_to_task_tx(mut db, updated, updated.run_id.clone(), fin_iso)
     if worker_is_terminal_status(updated.status) {
-        let _ = tw_update_run_status_tx(mut db, updated.run_id, updated.status, error_code, updated.completed_steps)
+        let _ = tw_update_run_status_tx(mut db, updated.run_id, updated.status, error_code, updated.completed_steps, fin_iso)
     }
     if !(store_exec_err(mut db, "COMMIT") is .None) {
         store_rollback_and_close(move db)
@@ -1156,7 +1160,7 @@ priv fn tw_mark_job_interrupted(data_dir: str, job_id: str, error_code: str) -> 
     })
     let .Some(updated) = tw_read_job_tx(mut db, job_id) else { store_rollback_and_close(move db); return false }
     let _ = tw_project_job_to_task_tx(mut db, updated, updated.run_id.clone(), fin_iso)
-    let _ = tw_update_run_status_tx(mut db, updated.run_id, "interrupted", error_code, updated.completed_steps)
+    let _ = tw_update_run_status_tx(mut db, updated.run_id, "interrupted", error_code, updated.completed_steps, fin_iso)
     if !(store_exec_err(mut db, "COMMIT") is .None) { store_rollback_and_close(move db); return false }
     db.close()
     true
@@ -1220,7 +1224,7 @@ priv fn tw_recover_expired_leases(data_dir: str) -> (u64, u64) needs { std.sys.C
         })
         if tw_read_job_tx(mut db, row.job_id) is .Some(updated) {
             let _ = tw_project_job_to_task_tx(mut db, updated, updated.run_id.clone(), fin_iso)
-            let _ = tw_update_run_status_tx(mut db, updated.run_id, "interrupted", ec, updated.completed_steps)
+            let _ = tw_update_run_status_tx(mut db, updated.run_id, "interrupted", ec, updated.completed_steps, fin_iso)
         }
         interrupted += 1
 
@@ -1318,7 +1322,7 @@ priv fn tw_cancel_job(
         let _ = tw_append_event_tx(mut db, row.project_id, ca.event)
         if tw_read_job_tx(mut db, row.job_id) is .Some(updated) {
             let _ = tw_project_job_to_task_tx(mut db, updated, updated.run_id.clone(), fin_iso)
-            let _ = tw_update_run_status_tx(mut db, updated.run_id, "cancelled", "cancelled_by_user", updated.completed_steps)
+            let _ = tw_update_run_status_tx(mut db, updated.run_id, "cancelled", "cancelled_by_user", updated.completed_steps, fin_iso)
         }
     }
     if !(store_exec_err(mut db, "COMMIT") is .None) { store_rollback_and_close(move db); return (500, "{\"ok\":false,\"error\":\"commit_failed\"}") }

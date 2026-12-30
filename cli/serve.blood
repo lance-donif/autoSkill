@@ -2398,10 +2398,16 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                         resp_out = store_err_http_response(s_err, s_msg)
                                     }
                                 } else {
-                                    if req.method == "POST" && req.path == "/api/runs/finish" {
-                                        let fin_opt: Option<FinishRunBody> = try { .Some(std.json.decode<FinishRunBody>(req.body)?) } catch { std.json.Bad { .. } => .None }
-                                        if fin_opt is .Some(fin) {
-                                            if next_st.runs.find_index({ r => r.id == fin.id }) is .Some(ridx) {
+                                    if req.method == "POST" && (req.path == "/api/runs/finish" || req.path == "/api/runs/cancel") {
+                                        let target_rid_opt: Option<str> = if req.path == "/api/runs/finish" {
+                                            let fin_opt: Option<FinishRunBody> = try { .Some(std.json.decode<FinishRunBody>(req.body)?) } catch { std.json.Bad { .. } => .None }
+                                            match fin_opt { .Some(fin) => .Some(fin.id.clone()), .None => .None }
+                                        } else {
+                                            let can_opt: Option<IdReq> = try { .Some(std.json.decode<IdReq>(req.body)?) } catch { std.json.Bad { .. } => .None }
+                                            match can_opt { .Some(c) => .Some(c.id.clone()), .None => .None }
+                                        }
+                                        if target_rid_opt is .Some(target_rid) {
+                                            if next_st.runs.find_index({ r => r.id == target_rid }) is .Some(ridx) {
                                                 let r = next_st.runs[ridx]
                                                 let (km_ok, _, km_err) = km_record_executed_for_run(data_dir, r.project_id, r.case_id, r.case_version, r.id, r.status, now_iso)
                                                 if !km_ok {

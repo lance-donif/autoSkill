@@ -97,7 +97,7 @@ priv fn ev_find_sorted_step_pos(nodes: Vec<StoreRunStepRow>, target: i64) -> Opt
 // All inputs are scrubbed; parent/cycle anomalies are preserved and counted honestly.
 priv fn ev_build_step_graph(run_id: str, raw: Vec<StoreRunStepRow>, max_depth: u64, max_nodes: u64) -> EvStepGraph {
     let eff_max_depth = if max_depth == 0 { 1u64 } else { max_depth }
-    let eff_max_nodes = if max_nodes == 0 { 1u64 } else { max_nodes }
+    let eff_max_nodes = max_nodes
     let raw_len = raw.len()
     if raw_len == 0 {
         return EvStepGraph {
@@ -573,8 +573,12 @@ priv fn build_evidence_snapshot_from_rows(
         let partitioned = ev_partition_steps_by_run(raw_steps)
         let remaining_budget = EV_TREE_MAX_NODES
         for (rid, r_rows) in partitioned {
-            let cap = if remaining_budget > 0 { remaining_budget } else { 1u64 }
-            let g = ev_build_step_graph(rid, r_rows, EV_TREE_MAX_DEPTH, cap)
+            if remaining_budget == 0 {
+                total_omitted += r_rows.len()
+                any_truncated = true
+                continue
+            }
+            let g = ev_build_step_graph(rid, r_rows, EV_TREE_MAX_DEPTH, remaining_budget)
             if remaining_budget >= g.emitted_nodes {
                 remaining_budget -= g.emitted_nodes
             } else {
@@ -971,8 +975,9 @@ priv fn ev_execution_tree_json(snap: ProjectEvidenceSnapshot) -> str {
         }
     }
     tree_json.push("]")
+    let final_omitted = if snap.omitted_nodes > omitted_total { snap.omitted_nodes } else { omitted_total }
     let count = snap.rows.len()
-    "{\"ok\":true,\"project_id\":${std.json.encode(snap.project_id)},\"version_mode\":${std.json.encode(snap.version_mode)},\"evidence_view_mode\":${std.json.encode(snap.evidence_view_mode)},\"tree\":$tree_json,\"has_step_evidence\":${snap.has_step_evidence},\"reason\":${std.json.encode(snap.tree_reason)},\"summary\":{\"total_cases\":$count,\"tree_nodes\":$emitted_total,\"omitted_nodes\":$omitted_total,\"orphan_count\":${snap.orphan_count},\"cycle_break_count\":${snap.cycle_break_count},\"duplicate_rows_dropped\":${snap.duplicate_rows_dropped},\"invalid_status_count\":${snap.invalid_status_count},\"truncated\":$any_trunc},\"items\":[$rows_json],\"total\":$count}"
+    "{\"ok\":true,\"project_id\":${std.json.encode(snap.project_id)},\"version_mode\":${std.json.encode(snap.version_mode)},\"evidence_view_mode\":${std.json.encode(snap.evidence_view_mode)},\"tree\":$tree_json,\"has_step_evidence\":${snap.has_step_evidence},\"reason\":${std.json.encode(snap.tree_reason)},\"summary\":{\"total_cases\":$count,\"tree_nodes\":$emitted_total,\"omitted_nodes\":$final_omitted,\"orphan_count\":${snap.orphan_count},\"cycle_break_count\":${snap.cycle_break_count},\"duplicate_rows_dropped\":${snap.duplicate_rows_dropped},\"invalid_status_count\":${snap.invalid_status_count},\"truncated\":$any_trunc},\"items\":[$rows_json],\"total\":$count}"
 }
 
 priv fn ev_report_view_json(state: PersistedState, snap: ProjectEvidenceSnapshot, proj: ProjectItem) -> str {
@@ -984,6 +989,13 @@ priv fn ev_report_view_json(state: PersistedState, snap: ProjectEvidenceSnapshot
     for rec in state.recordings { if rec.project_id == pid { p_recs.push(rec.clone()) } }
     for r in state.runs { if r.project_id == pid { p_runs.push(r.clone()) } }
     for inv in state.inventory { if inv.project_id == pid { p_inv.push(inv.clone()) } }
+    let all_run_steps: Vec<StoreRunStepRow> = []
+    for g in snap.run_graphs {
+        for sr in g.nodes {
+            all_run_steps.push(sr.clone())
+        }
+    }
+    let run_steps_json = ev_run_steps_json(all_run_steps)
 
     let items_json = ""
     let cases_json = ""
@@ -1014,7 +1026,7 @@ priv fn ev_report_view_json(state: PersistedState, snap: ProjectEvidenceSnapshot
     let verdict_obj = "{\"passed\":${snap.passed_count},\"failed\":${snap.failed_count},\"blocked\":${snap.blocked_count},\"unrun\":${snap.unrun_count},\"unverified\":${snap.unverified_count},\"total_cases\":$count}"
     let evidence_obj = "{\"verified\":${snap.evidence_complete_count},\"stale_evidence\":${snap.stale_evidence_count},\"missing_recording\":${snap.missing_recording_count},\"missing_evidence\":${snap.missing_step_evidence_count},\"corrupted_evidence\":${snap.corrupted_evidence_count},\"unattributed\":${snap.unattributed_count}}"
     let summary_obj = "{\"project_id\":${std.json.encode(pid)},\"total_cases\":$count,\"cases\":$count,\"passed\":${snap.passed_count},\"failed\":${snap.failed_count},\"blocked\":${snap.blocked_count},\"unrun\":${snap.unrun_count},\"unverified\":${snap.unverified_count},\"verified_evidence\":${snap.evidence_complete_count},\"stale_evidence\":${snap.stale_evidence_count},\"missing_recording\":${snap.missing_recording_count},\"missing_step_evidence_count\":${snap.missing_step_evidence_count},\"corrupted_evidence_count\":${snap.corrupted_evidence_count},\"unattributed\":${snap.unattributed_count},\"bugs\":${snap.product_bugs},\"locator_issues\":${snap.locator_issues},\"total_ui_steps\":${snap.total_ui_steps},\"reported_runs\":[$reported_runs_json]}"
-    "{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"version_mode\":${std.json.encode(snap.version_mode)},\"evidence_view_mode\":${std.json.encode(snap.evidence_view_mode)},\"project\":${std.json.encode(proj)},\"cases\":[$cases_json],\"recordings\":${std.json.encode(p_recs)},\"runs\":${std.json.encode(p_runs)},\"inventory\":${std.json.encode(p_inv)},\"knowledge\":${std.json.encode(p_kb)},\"verdict\":$verdict_obj,\"evidence_status\":$evidence_obj,\"blocked\":{\"count\":${snap.blocked_count}},\"blocked_count\":${snap.blocked_count},\"unverified_count\":${snap.unverified_count},\"missing_step_evidence_count\":${snap.missing_step_evidence_count},\"corrupted_evidence_count\":${snap.corrupted_evidence_count},\"summary\":$summary_obj,\"coverage_chain\":${cov_chain_to_json(snap.cov_summary)},\"items\":[$items_json],\"total\":$count}"
+    "{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"version_mode\":${std.json.encode(snap.version_mode)},\"evidence_view_mode\":${std.json.encode(snap.evidence_view_mode)},\"project\":${std.json.encode(proj)},\"cases\":[$cases_json],\"recordings\":${std.json.encode(p_recs)},\"runs\":${std.json.encode(p_runs)},\"run_steps\":$run_steps_json,\"inventory\":${std.json.encode(p_inv)},\"knowledge\":${std.json.encode(p_kb)},\"verdict\":$verdict_obj,\"evidence_status\":$evidence_obj,\"blocked\":{\"count\":${snap.blocked_count}},\"blocked_count\":${snap.blocked_count},\"unverified_count\":${snap.unverified_count},\"missing_step_evidence_count\":${snap.missing_step_evidence_count},\"corrupted_evidence_count\":${snap.corrupted_evidence_count},\"summary\":$summary_obj,\"coverage_chain\":${cov_chain_to_json(snap.cov_summary)},\"items\":[$items_json],\"total\":$count}"
 }
 
 priv fn ev_build_report_response(snap: ProjectEvidenceSnapshot, part: str) -> (str, str) {

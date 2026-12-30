@@ -373,6 +373,12 @@ function humanizeStep(step, idx, controlMap) {
   if (act === 'select') return `${idx + 1}. 在${who}选择“${val}”`;
   if (act === 'assert_visible') return `${idx + 1}. 确认${who}正常显示`;
   if (act === 'assert_text') return `${idx + 1}. 校验${who}包含文字“${val}”`;
+  if (act === 'setup') return `${idx + 1}. 初始化变量「${scrubSecrets(step.target || '')}」`;
+  if (act === 'switch_role') return `${idx + 1}. 切换角色「${val || '默认角色'}」`;
+  if (act === 'extract_var') return `${idx + 1}. 从${who}提取变量「${val || '变量'}」`;
+  if (act === 'bounded_branch') return `${idx + 1}. 执行有界条件分支`;
+  if (act === 'cleanup') return `${idx + 1}. 注册清理步骤${who === '当前页面' ? '' : `（${who}）`}`;
+  if (act === 'cleanup_exec') return `${idx + 1}. 执行清理操作`;
   return `${idx + 1}. 执行操作 ${act}`;
 }
 
@@ -485,6 +491,7 @@ if (args.viewJsonPath) {
       cases: raw.cases || [],
       recordings: raw.recordings || [],
       runs: raw.runs || [],
+      run_steps: raw.run_steps || [],
       inventory: raw.inventory || [],
       knowledge: raw.knowledge || [],
     };
@@ -536,6 +543,16 @@ if (args.viewJsonPath) {
       const setRow = hasTable('autoskill_meta')
         ? db.prepare("SELECT value FROM autoskill_meta WHERE key='settings' LIMIT 1").get()
         : null;
+      const readRunSteps = () => {
+        if (!hasTable('autoskill_run_steps')) return [];
+        try {
+          return db.prepare(
+            'SELECT run_id, step_index, parent_step_index, role, action, status, evidence_path, error_code, recorded_at FROM autoskill_run_steps ORDER BY run_id ASC, step_index ASC'
+          ).all();
+        } catch {
+          return [];
+        }
+      };
       const sourceFormat = hasTable('autoskill_schema_meta') ? 'v2' : 'v1_normalized';
       state = {
         revision: revRow ? Number(revRow.revision) : 0,
@@ -543,6 +560,7 @@ if (args.viewJsonPath) {
         projects: readRows('autoskill_projects'),
         cases: readRows('autoskill_cases'),
         runs: readRows('autoskill_runs'),
+        run_steps: readRunSteps(),
         knowledge: readRows('autoskill_knowledge'),
         recordings: readRows('autoskill_recordings'),
         inventory: readRows('autoskill_inventory'),
@@ -756,6 +774,23 @@ const finalReportedRuns = Array.isArray(precomputedSummary?.reported_runs) ? pre
 const safeProjectName = scrubSecrets(project.name);
 const safeProjectBaseUrl = scrubSecrets(project.base_url);
 
+const runStepsAll = Array.isArray(state.run_steps) ? state.run_steps : [];
+const runIdsForProject = new Set(runs.map((r) => r.id));
+const projectRunSteps = runStepsAll.filter((s) => runIdsForProject.has(s.run_id));
+const cleanupFailCount = projectRunSteps.filter((s) => s.error_code === 'cleanup_failed').length;
+const stepTreeLines = projectRunSteps.slice(0, 200).map((s) => {
+  const indent = Number(s.parent_step_index) >= 0 ? '  ' : '';
+  const role = scrubSecrets(s.role || 'default');
+  const act = scrubSecrets(s.action || '');
+  const stTxt = scrubSecrets(s.status || '');
+  const errTxt = s.error_code ? ` · ${scrubSecrets(s.error_code)}` : '';
+  const evTxt = s.evidence_path ? ` · 证据:${scrubSecrets(s.evidence_path)}` : '';
+  return `- ${indent}[${scrubSecrets(s.run_id)}#${s.step_index}] (${role}) ${act} → ${stTxt}${errTxt}${evTxt}`;
+});
+const stepTreeSection = projectRunSteps.length > 0
+  ? `\n## 步骤执行树与角色轨迹（共 ${projectRunSteps.length} 条${cleanupFailCount > 0 ? `，cleanup_failed ${cleanupFailCount} 条` : ''}）\n\n${stepTreeLines.join('\n')}${projectRunSteps.length > 200 ? `\n- ...（其余 ${projectRunSteps.length - 200} 条已省略）` : ''}\n`
+  : '';
+
 const summaryMd = `# ${safeProjectName} 测试简报
 
 - **目标地址**：${safeProjectBaseUrl}
@@ -771,7 +806,7 @@ const summaryMd = `# ${safeProjectName} 测试简报
 | 编号 | 模块 | 测试类型 | 标题 | 状态 | 关联缺陷 |
 | --- | --- | --- | --- | --- | --- |
 ${xlsxRows.map((r) => `| ${r[0]} | ${r[1]} | ${r[3]} | ${r[4]} | ${r[11]} | ${r[13] || '-'} |`).join('\n')}
-`;
+${stepTreeSection}`;
 writeFileSync(summaryPath, summaryMd, 'utf8');
 
 const fmtEntry = (b) =>
