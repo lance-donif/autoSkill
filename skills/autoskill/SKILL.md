@@ -41,7 +41,7 @@ ID 规则：1 到 64 位英文字母、数字、点、下划线或连字符，�
 
 1. 不仅点击，**填表、选择下拉、按键、悬停**等交互同样须先用 `autoskill pw` 实操并核对退出码与业务状态变化，**确认成功后**才用 `autoskill record step` 固化为可回放步骤（`hover` 仅用于探索，固化录制须使用本节列出的受支持动作）。
 2. 定位优先级：`testid` > 唯一 `css` > `label` / `placeholder` / `text` / `role` / `xpath`。
-3. 快照引用只用于当前页面的 `pw` 探索，页面变化后重新执行 `autoskill pw snapshot --raw`；固化录制禁止写入快照引用。快照可能简写链接，用 `autoskill pw eval` 核实真实属性，不要从显示文本猜测选择器。
+3. 快照引用只用于当前页面的 `pw` 探索，页面变化后重新执行 `autoskill pw snapshot`；固化录制禁止写入快照引用。快照可能简写链接，用 `autoskill pw eval` 核实真实属性，不要从显示文本猜测选择器。
 4. 断言须能区分业务成败（避免只验容器存在）；首步必须为完整 HTTP/HTTPS 的 `goto`，末步必须为 `assert_text` 或 `assert_visible`。
 5. 原生弹窗：`pw dialog-accept` / `pw dialog-dismiss` 均可用；录制中 `dialog accept [prompt]` / `dialog dismiss` 按步骤顺序执行（非预注册），置于触发弹窗后。遮罩层用 `dismiss_modal`。同源 `iframe` / 开放 `shadowRoot` 支持 `>>` 链（无 `>>` 时自动递归 5 层），**不支持跨域 `iframe`**（会报 `iframe_context_timeout`）。可选证据截图限单一可见元素，不传文件名或框架链。
 6. 原生 HTML5 校验气泡（`:invalid` / `validationMessage`）不在 DOM 中，排查用 `autoskill pw eval`；固化仅支持 DOM 断言，无 DOM 错误元素时改为验证真实业务状态或注明未验证边界。
@@ -84,11 +84,11 @@ autoskill project add docs "知识库" https://docs.example.org
 autoskill record start rec1 docs diagram "核对在线检索流程"
 autoskill record step rec1 goto https://docs.example.org/
 autoskill pw open https://docs.example.org/
-autoskill pw snapshot --raw
+autoskill pw snapshot
 autoskill pw eval 'Array.from(document.links).filter(a => a.textContent.trim() === "知识检索").map(a => a.getAttribute("href"))'
 autoskill pw click 'a[href="/guide"]'
 autoskill record step rec1 click css 'a[href="/guide"]'
-autoskill pw snapshot --raw
+autoskill pw snapshot
 autoskill pw eval 'document.querySelectorAll("figure#online").length'
 autoskill record step rec1 assert_text css "figure#online figcaption" "在线检索流程"
 autoskill record step rec1 screenshot css "figure#online"
@@ -133,7 +133,7 @@ autoskill record status <项目ID>
 autoskill record help
 autoskill replay <项目ID> <用例ID> <新运行ID>
 autoskill pw open <完整网址>
-autoskill pw snapshot --raw
+autoskill pw snapshot
 autoskill pw click <当前引用或css选择器>
 autoskill pw fill <当前引用或css选择器> "<值>"
 autoskill pw type "<文本>"
@@ -168,12 +168,12 @@ autoskill project delete <项目ID>
 按返回的 `error` / `reason` 排查；只重试可安全重复的步骤，提交结果不明时先检查业务状态。
 
 - **入口不可用**：核对上方注入的本机 CLI 入口或本目录 `autoskill` / `autoskill.cmd` / `autoskill.ps1`。
-- **`doctor` 退出码**：`0` 全部就绪；`3` 未找到浏览器（检查 `AUTOSKILL_BROWSER_PATH`）；`4` 数据目录不可写（检查 `AUTOSKILL_DATA_DIR` 权限）；`5` 未找到 `agent-browser`（检查 `AUTOSKILL_BROWSER_CLI_BIN` / `AUTOSKILL_PW_BIN` 或离线依赖）。验证码运行时仅体现在 JSON 中，不影响退出码。
+- **`doctor` 退出码**：`0` 全部就绪；`3` 未找到浏览器（检查 `AUTOSKILL_BROWSER_PATH`）；`4` 数据目录不可写（检查 `AUTOSKILL_DATA_DIR` 权限）；`5` 未找到 `agent-browser`（检查 `AUTOSKILL_BROWSER_CLI_BIN` 或离线依赖）。验证码运行时仅体现在 JSON 中，不影响退出码。
 - **端口 / 仪表盘无进度**：`serve` 与 `ui` 等价；核对 `AUTOSKILL_DATA_DIR` 与项目筛选，端口冲突改用 `autoskill serve 0 0`（随机端口、不限请求数）并按返回地址访问。
 - **数据库异常（`db_read_failed` / `db_write_failed`）**：库文件不存在会初始化空库，**不会**报 `db_read_failed`；仅在文件不可读/锁定/损坏、存储状态缺失或快照 JSON 缺必备字段时触发（exit `3`）。请通过 CLI（`autoskill context` / `autoskill case list`）或 HTTP API（`/api/data/status`、`/api/data/export`）检查状态，不要直接以 SQL 查询底层内部表；检查权限与并发写入，严禁清库。
 - **录制错误**：`recording_id_exists` 同任务若仍为 `recording` 状态直接 `autoskill record step <旧ID>` 续录（已结束/取消则换新 ID）；`record stop` 与 `record finish` 等价；`invalid_step_in_batch` 为原子拒绝不部分写入，按从零开始的 `index` 修正 JSON 整批重交；单步录错用 `autoskill record undo <录制ID>`（网页状态不回退）；无法继续时 `autoskill record cancel <录制ID>` 并 `autoskill pw close`。
-- **`pw` 黑名单拦截（`denied_playwright_command` / `denied_playwright_flag`）**：`validate_pw_command` 为黑名单（禁用 `install`、`uninstall`、`upgrade`、`update`、`doctor`、`skills`、`connect`、`dashboard`、`auth`、`state`、`cookies`、`storage`、`network`、`record`、`flow`、`mcp`、`chat`、`batch`、`pdf`、`har`、`download` 及 `--proxy`/`--cdp`/`--state`/`--profile`/`--config` 等参数）。严禁绕过；无法覆盖时 `autoskill pw close`（未完成录制则 `record cancel`）并记录未验证范围。
-- **回放与定位 / 骨架屏超时**：`duplicate_run_id` 换新运行 ID；`no_finalized_recording` 补全首步 `goto` 与末步断言并结束录制；`screenshot` 匹配到多个元素被拒时，用 `autoskill pw eval 'document.querySelectorAll("<选择器>").length'` 收敛到 `1` 后再录制；遇骨架屏或超时依次执行 `autoskill pw snapshot --raw`、`autoskill pw eval 'document.readyState'` 与 `autoskill kb search <项目ID> failure`，核对弹窗、同源/跨域 `iframe` 与目标数量。
+- **`pw` 黑名单拦截（`denied_playwright_command` / `denied_playwright_flag`）**：`validate_pw_command` 为黑名单（禁用 `install`、`uninstall`、`upgrade`、`update`、`doctor`、`skills`、`connect`、`dashboard`、`auth`、`state`、`cookies`、`storage`、`network`、`record`、`flow`、`mcp`、`chat`、`batch`、`pdf`、`har`、`download`、`profiles` 及 `--proxy`/`--cdp`/`--state`/`--profile`/`--session-name`/`--action-policy`/`--download-path`/`--config` 等参数）。严禁绕过；无法覆盖时 `autoskill pw close`（未完成录制则 `record cancel`）并记录未验证范围。
+- **回放与定位 / 骨架屏超时**：`duplicate_run_id` 换新运行 ID；`no_finalized_recording` 补全首步 `goto` 与末步断言并结束录制；`screenshot` 匹配到多个元素被拒时，用 `autoskill pw eval 'document.querySelectorAll("<选择器>").length'` 收敛到 `1` 后再录制；遇骨架屏或超时依次执行 `autoskill pw snapshot`、`autoskill pw eval 'document.readyState'` 与 `autoskill kb search <项目ID> failure`，核对弹窗、同源/跨域 `iframe` 与目标数量。
 - **报告导出失败**：检查项目 ID、输出目录及写权限，只重试导出；不可据历史通过记录宣称本次失败用例已通过。
 
 ```sh
@@ -183,7 +183,7 @@ autoskill record status <项目ID>
 autoskill record undo <录制ID>
 autoskill record cancel <录制ID>
 autoskill pw close
-autoskill pw snapshot --raw
+autoskill pw snapshot
 autoskill kb search <项目ID> failure
 autoskill report <项目ID> [输出目录] [meta.json]
 ```

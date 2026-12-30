@@ -138,6 +138,10 @@ pub fn main() -> u8 {
                 return 2
             }
             let pid = if args.len() >= 2 { args[1].trim() } else { "" }
+            if pid != "" && !is_valid_id(pid) {
+                let _ = write_json_line("{\"ok\":false,\"error\":\"invalid_project_id\"}")
+                return 2
+            }
             let dir = if args.len() >= 3 { data_directory(args, 2) } else { default_dir }
             let .Some(state) = load_state(dir) else { let _ = write_json_line("{\"error\":\"db_read_failed\"}"); return 3 }
             if kb_safe_path(dir, "projects", true) {

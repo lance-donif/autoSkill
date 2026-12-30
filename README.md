@@ -67,7 +67,7 @@ autoskill replay shop-demo c_home run_ui_1
 autoskill report shop-demo ./reports
 ```
 
-回放结果的 `screenshots` 列出相对数据目录的 PNG 路径。可在总览和执行详情下载原图。报告包括 `测试用例.xlsx`、`测试简报.md` 和 `Bug清单.md`。批量录制的 `label` 用作步骤说明，详见[录制示例](skills/autoskill/references/flow.md)。
+回放结果的 `screenshots` 列出相对数据目录的 PNG 路径。可在总览和执行详情下载原图。报告包括 `测试用例.xlsx`、`测试简报.md` 和 `Bug清单.md`。批量录制的 `label` 用作步骤说明，详见[回放与资产说明](skills/autoskill/references/replay-and-assets.md)。
 
 ### 3. 接口用例和页面盘点
 
@@ -90,7 +90,7 @@ autoskill kb search shop-demo failure
 ## 文档导航
 
 - [skills/autoskill/SKILL.md](skills/autoskill/SKILL.md) — AI 技能主契约
-- [命令手册](skills/autoskill/references/commands.md) — 完整 CLI 命令与参数
+- [回放与资产说明](skills/autoskill/references/replay-and-assets.md) — 回放、报告与资产目录说明
 - [AGENTS.md](AGENTS.md) — 架构边界、Blood 语法铁律与协作规范
 
 ---
@@ -127,7 +127,7 @@ Lean 证明针对各文件中定义的模型及前提。实现检查在有限输
 
 ### 按测试任务验证
 
-`bash scripts/check-tasks.sh tools` 查询 npm 最新版本并在项目之外安装实测版本。完整任务使用 Blood 0.0.26、Node 24、Lean 4（TaskLifecycle 已在 4.19.0 和 4.37.1 检查）、Graphviz、Chromium 和项目指定的 Playwright CLI。使用独立的输出目录，脚本会写入开发版二进制、用例草稿和图。
+`bash scripts/check-tasks.sh tools` 查询 npm 最新版本并在项目之外安装实测版本。完整任务使用 Blood 0.0.26、Node 24、Lean 4（TaskLifecycle 已在 4.19.0 和 4.37.1 检查）、Graphviz、Chromium 和项目指定的 `agent-browser`（通过 `AUTOSKILL_BROWSER_CLI_BIN` 指定）。使用独立的输出目录，脚本会写入开发版二进制、用例草稿和图。
 
 ```sh
 export AUTOSKILL_BROWSER_PATH="$(command -v chromium)"

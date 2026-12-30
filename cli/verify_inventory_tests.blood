@@ -203,8 +203,8 @@ test "mod_inventory: inventory_eval_js structure and safe page_id encoding" {
         let page_id = ["home", "settings-2", "a\"b;alert(1)"][t.pick(3)]
         let js = inventory_eval_js(page_id)
         let encoded = std.json.encode(page_id)
-        js.starts_with("() => {")
-            && js.ends_with("}")
+        js.starts_with("(() => {")
+            && js.ends_with("})()")
             && js.contains("const page_id = $encoded;")
             && js.contains("querySelectorAll")
             && js.contains("shadowRoot")
