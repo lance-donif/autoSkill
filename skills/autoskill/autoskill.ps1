@@ -26,6 +26,14 @@ if (Test-Path -PathType Container -LiteralPath $vendorDir) {
   if (-not $env:AUTOSKILL_BROWSER_PATH -and (Test-Path -PathType Leaf -LiteralPath $chromeExe)) {
     $env:AUTOSKILL_BROWSER_PATH = $chromeExe
   }
+  $vendorBinDir = Join-Path $vendorDir 'bin'
+  if (Test-Path -PathType Container -LiteralPath $vendorBinDir) {
+    $env:PATH = "$vendorBinDir;$env:PATH"
+  }
+  $abExe = Join-Path $vendorBinDir 'agent-browser.exe'
+  if (-not $env:AUTOSKILL_BROWSER_CLI_BIN -and (Test-Path -PathType Leaf -LiteralPath $abExe)) {
+    $env:AUTOSKILL_BROWSER_CLI_BIN = $abExe
+  }
   $marrowExe = Join-Path $bundleRoot 'marrow_run.exe'
   if (-not $env:AUTOSKILL_MARROW_BIN -and (Test-Path -PathType Leaf -LiteralPath $marrowExe)) {
     $env:AUTOSKILL_MARROW_BIN = $marrowExe

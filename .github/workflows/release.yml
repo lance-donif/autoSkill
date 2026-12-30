@@ -256,7 +256,7 @@ jobs:
               if ($LASTEXITCODE -ne 0) { throw "$v --help failed with ${LASTEXITCODE}: $helpOut" }
             }
             $pwHelp = & "$extracted\skills\autoskill\autoskill.ps1" pw --help
-            if ($LASTEXITCODE -ne 126) { throw "expected pw --help exit 126 (denied_playwright_command), got $LASTEXITCODE: $pwHelp" }
+            if ($LASTEXITCODE -ne 126) { throw "expected pw --help exit 126 (denied_playwright_command), got ${LASTEXITCODE}: $pwHelp" }
             Write-Host "CLI_HELP_AND_PW_GUARD_OK"
           } finally {
             Pop-Location

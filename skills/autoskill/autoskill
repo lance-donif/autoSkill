@@ -30,6 +30,12 @@ if [ -n "${ARCH_TARGET}" ] && [ -d "${BUNDLE_ROOT}/vendor/${ARCH_TARGET}" ]; the
       fi
     done
   fi
+  if [ -d "${VENDOR_DIR}/bin" ]; then
+    export PATH="${VENDOR_DIR}/bin:${PATH}"
+  fi
+  if [ -z "${AUTOSKILL_BROWSER_CLI_BIN:-}" ] && [ -x "${VENDOR_DIR}/bin/agent-browser" ]; then
+    export AUTOSKILL_BROWSER_CLI_BIN="${VENDOR_DIR}/bin/agent-browser"
+  fi
   if [ -z "${AUTOSKILL_MARROW_BIN:-}" ] && [ -x "${BUNDLE_ROOT}/marrow_run" ]; then
     export AUTOSKILL_MARROW_BIN="${BUNDLE_ROOT}/marrow_run"
   fi

@@ -40,6 +40,15 @@ priv fn ab_resolve_bin() -> ab_BinResolution needs { std.sys.Env, std.sys.Fs } {
         }
     }
     if std.os.target() is .Windows {
+        let vendor_win = bundle_path("vendor/win-x64/bin/agent-browser.exe")
+        if std.sys.Fs.exists(vendor_win) ?? false {
+            return ab_BinResolution {
+                bin: vendor_win,
+                source: "bundle",
+                is_js: false,
+                hint: hint,
+            }
+        }
         let local_cmd = bundle_path("node_modules/.bin/agent-browser.cmd")
         if std.sys.Fs.exists(local_cmd) ?? false {
             return ab_BinResolution {
@@ -50,6 +59,17 @@ priv fn ab_resolve_bin() -> ab_BinResolution needs { std.sys.Env, std.sys.Fs } {
             }
         }
     } else {
+        for rel in ["vendor/linux-x64/bin/agent-browser", "vendor/linux-arm64/bin/agent-browser"] {
+            let vendor_ab = bundle_path(rel)
+            if std.sys.Fs.exists(vendor_ab) ?? false {
+                return ab_BinResolution {
+                    bin: vendor_ab,
+                    source: "bundle",
+                    is_js: false,
+                    hint: hint,
+                }
+            }
+        }
         let local = bundle_path("node_modules/.bin/agent-browser")
         if std.sys.Fs.exists(local) ?? false {
             return ab_BinResolution {

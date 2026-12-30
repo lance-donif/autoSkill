@@ -15,6 +15,12 @@ if exist "%VENDOR_DIR%" (
   if not defined AUTOSKILL_BROWSER_PATH if exist "%VENDOR_DIR%\chrome\chrome-win64\chrome.exe" (
     set "AUTOSKILL_BROWSER_PATH=%VENDOR_DIR%\chrome\chrome-win64\chrome.exe"
   )
+  if exist "%VENDOR_DIR%\bin" (
+    set "PATH=%VENDOR_DIR%\bin;%PATH%"
+  )
+  if not defined AUTOSKILL_BROWSER_CLI_BIN if exist "%VENDOR_DIR%\bin\agent-browser.exe" (
+    set "AUTOSKILL_BROWSER_CLI_BIN=%VENDOR_DIR%\bin\agent-browser.exe"
+  )
   if not defined AUTOSKILL_MARROW_BIN if exist "%BUNDLE_ROOT%\marrow_run.exe" (
     set "AUTOSKILL_MARROW_BIN=%BUNDLE_ROOT%\marrow_run.exe"
   )
