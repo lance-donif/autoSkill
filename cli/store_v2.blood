@@ -77,7 +77,7 @@ priv fn store_v2_upgrade_ku_table_if_draft(mut db: bsqlite.Database) -> bool nee
     if has_eid && has_per && has_snip && has_rec && has_rs && has_exec { return true }
     let preserved = store_read_all_ku_rows(mut db)
     let _ = db.exec("ALTER TABLE autoskill_knowledge_usage RENAME TO autoskill_knowledge_usage_draft_old") ?? return false
-    let create_ku = "CREATE TABLE IF NOT EXISTS autoskill_knowledge_usage (event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL DEFAULT '', period TEXT NOT NULL DEFAULT '', project_id TEXT NOT NULL DEFAULT '', knowledge_id TEXT NOT NULL DEFAULT '', knowledge_version TEXT NOT NULL DEFAULT '', snippet_id TEXT NOT NULL DEFAULT '', case_id TEXT NOT NULL DEFAULT '', case_version TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', action_kind TEXT NOT NULL DEFAULT 'indexed' CHECK(action_kind IN ('indexed','retrieved','hit','adopted','rejected','unreferenced','executed')), run_status TEXT NOT NULL DEFAULT '', recorded_at TEXT NOT NULL DEFAULT '', UNIQUE (project_id, period, task_id, action_kind, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id))"
+    let create_ku = store_ku_table_ddl()
     let _ = db.exec(create_ku) ?? return false
     for ku in preserved {
         let params = [

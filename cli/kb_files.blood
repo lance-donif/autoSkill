@@ -51,14 +51,6 @@ priv struct KbFileLegacyHint {
     hint: str = ""
 }
 
-priv fn kb_file_is_allowed_subdir(name: str) -> bool {
-    name == "rules" || name == "flows" || name == "examples" || name == "failures" || name == ".archive"
-}
-
-priv fn kb_file_is_root_doc(name: str) -> bool {
-    name == "index.md" || name == "glossary.md" || name == "routes.md" || name == "quirks.md"
-}
-
 priv fn kb_file_is_archive_path(rel_path: str) -> bool {
     rel_path == ".archive" || rel_path.starts_with(".archive/")
 }

@@ -135,8 +135,7 @@ priv fn kb_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Fs, std.sys.
             let route = if args.len() == 5 { args[4].clone() } else { "rg" }
             return write_json_line(kb_live_search(data_dir, state.knowledge, args[2], args[3], route, false))
         }
-        let pid = if args[2] == "*" { "" } else { args[2] }
-        let items = kb_search(state, pid, args[3])
+        let items = kb_search(state, "", args[3])
         return write_json_line("{\"items\":${std.json.encode(items)},\"total\":${items.len()}}")
     }
     if op == "delete" && args.len() == 3 {

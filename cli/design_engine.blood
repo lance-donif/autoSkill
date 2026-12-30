@@ -296,22 +296,6 @@ priv fn design_eng_case_is_secret_safe(c: design_eng_Case) -> bool {
     true
 }
 
-priv fn design_eng_sanitize_data(data: Vec<design_eng_Kv>) -> Vec<design_eng_Kv> {
-    let out: Vec<design_eng_Kv> = []
-    for kv in data {
-        if design_eng_kv_is_secret_safe(kv) {
-            out.push(kv.clone())
-        } else {
-            let env_key = std.text.ascii_upper_str(kv.key.trim())
-            out.push(design_eng_Kv {
-                key: kv.key.clone(),
-                value: "$${ENV:$env_key}"
-            })
-        }
-    }
-    out
-}
-
 priv fn design_eng_make_assertions(texts: Vec<str>, source: str) -> Vec<DesignAssertion> {
     let out: Vec<DesignAssertion> = []
     for t in texts {

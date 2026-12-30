@@ -14,40 +14,8 @@ priv fn pw_env() -> Vec<str> needs { std.sys.Env } {
     env
 }
 
-priv fn pw_command_for_path(path: str) -> std.sys.Command needs { std.sys.Env } {
-    if path.ends_with(".js") || path.ends_with(".JS") || path.ends_with(".mjs") || path.ends_with(".MJS") || path.ends_with(".cjs") || path.ends_with(".CJS") {
-        let cmd = std.sys.command(node_bin())
-        cmd.args.push(path.clone())
-        return cmd
-    }
-    if std.os.target() is .Windows {
-        if path.ends_with(".cmd") || path.ends_with(".CMD") || path.ends_with(".bat") || path.ends_with(".BAT") {
-            let shell = std.sys.Env.var_non_empty("COMSPEC") ?? "cmd.exe"
-            let cmd = std.sys.command(shell)
-            cmd.args.push("/d")
-            cmd.args.push("/c")
-            cmd.args.push(path.clone())
-            return cmd
-        }
-    }
-    std.sys.command(path)
-}
-
 priv fn pw_command() -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
     ab_command_for_resolution(ab_resolve_bin())
-}
-
-priv fn pw_write_config(session: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    pw_browser_config(session, false)
-}
-
-priv fn pw_browser_config(session: str, headed: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let exe = browser_executable() ?? return .None
-    let tmp = std.sys.temp_dir()
-    let cfg_path = std.path.join(tmp, "autoskill-pw-$session.json")
-    let json = "{\"browser\":{\"launchOptions\":{\"executablePath\":${std.json.encode(exe)},\"headless\":${!headed}}}}"
-    std.sys.Fs.write_atomic(cfg_path, json) ?? return .None
-    .Some(cfg_path)
 }
 
 // `playwright-cli` keeps a background browser daemon between commands. A normal
