@@ -1957,21 +1957,106 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
         },
         .None => (0u32, .None)
     }
+    let worker_restarts: u64 = 0
+    let worker_max_restarts: u64 = 5
+    let worker_circuit_open = false
+    let worker_next_restart_ns: u64 = 0
+    let worker_started_ns: u64 = if worker_pid > 0u32 { std.sys.Clock.now() } else { 0u64 }
     let bound_port = std.sys.Net.local_port(listener) ?? port
     let _ = write_json_line("{\"event\":\"listening\",\"port\":$bound_port,\"store\":\"bsqlite\",\"ui_dir\":${std.json.encode(ui_dir)},\"version_mode\":${std.json.encode(version_mode)},\"evidence_view_mode\":${std.json.encode(evidence_view_mode)},\"store_mode\":${std.json.encode(store_mode)},\"task_worker_mode\":${std.json.encode(task_worker_mode)},\"task_worker_embed\":$task_worker_embed,\"worker_pid\":$worker_pid}")
     let served: u64 = 0
     let tick: u64 = 0
     let pending = false
+    let listener_nb = false
     let serve_rc: u8 = 0
     while max_requests == 0 || served < max_requests {
         if tick == 0 || std.sys.Clock.now() >= tick {
+            let now_ns = std.sys.Clock.now()
             pending = dispatch_due(data_dir)
             if task_worker_mode == "async" && tw_has_marker(tw_active_marker(data_dir)) {
                 let _ = tw_recover_expired_leases(data_dir)
             }
-            let nb_ok = try { std.sys.Net.set_nonblocking(listener, pending)?; true } catch { std.sys.IoError { .. } => false }
+            if task_worker_embed && !worker_circuit_open {
+                let exited_reason = ""
+                let alive = false
+                let next_worker_slot: Option<std.sys.IoChild> = match move worker_child {
+                    .Some(ch) => {
+                        let wait_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                            .Ok(std.sys.IoChild.try_wait(mut ch)?)
+                        } catch {
+                            e => .Err(e)
+                        }
+                        match wait_res {
+                            .Ok(.None) => {
+                                alive = true
+                                .Some(move ch)
+                            }
+                            .Ok(.Some(ex)) => {
+                                exited_reason = "$ex"
+                                std.sys.IoChild.abort(move ch)
+                                worker_pid = 0u32
+                                .None
+                            }
+                            .Err(e) => {
+                                exited_reason = "try_wait_err:${e.kind.message()}"
+                                std.sys.IoChild.abort(move ch)
+                                worker_pid = 0u32
+                                .None
+                            }
+                        }
+                    }
+                    .None => .None
+                }
+                if alive {
+                    if worker_restarts > 0 && worker_started_ns > 0 && now_ns >= worker_started_ns + 30_000_000_000 {
+                        worker_restarts = 0
+                        worker_next_restart_ns = 0
+                    }
+                    worker_child = move next_worker_slot
+                } else {
+                    match move next_worker_slot {
+                        .Some(old_ch) => std.sys.IoChild.abort(move old_ch),
+                        .None => {}
+                    }
+                    if exited_reason != "" {
+                        let (rec_i, rec_r) = tw_recover_expired_leases(data_dir)
+                        let _ = write_json_line("{\"event\":\"worker_exited\",\"reason\":${std.json.encode(exited_reason)},\"restarts\":$worker_restarts,\"recovered_interrupted\":$rec_i,\"recovered_retries\":$rec_r}")
+                        let shift: u64 = if worker_restarts < 4 { worker_restarts } else { 4 }
+                        worker_next_restart_ns = now_ns + (250_000_000u64 << shift)
+                    }
+                    if worker_restarts >= worker_max_restarts {
+                        worker_circuit_open = true
+                        worker_child = .None
+                        let _ = write_json_line("{\"event\":\"worker_circuit_open\",\"restarts\":$worker_restarts,\"max_restarts\":$worker_max_restarts}")
+                    } else if now_ns >= worker_next_restart_ns {
+                        worker_restarts += 1
+                        let _ = tw_recover_expired_leases(data_dir)
+                        worker_child = match tw_spawn_embedded_worker(data_dir, task_lease_ms) {
+                            .Some(nch) => {
+                                let np = std.sys.IoChild.pid(nch)
+                                worker_pid = np
+                                worker_started_ns = now_ns
+                                let _ = write_json_line("{\"event\":\"worker_restarted\",\"worker_pid\":$worker_pid,\"attempt\":$worker_restarts}")
+                                .Some(move nch)
+                            }
+                            .None => {
+                                worker_pid = 0u32
+                                worker_started_ns = 0
+                                let shift: u64 = if worker_restarts < 4 { worker_restarts } else { 4 }
+                                worker_next_restart_ns = now_ns + (250_000_000u64 << shift)
+                                let _ = write_json_line("{\"event\":\"worker_restart_failed\",\"attempt\":$worker_restarts}")
+                                .None
+                            }
+                        }
+                    } else {
+                        worker_child = .None
+                    }
+                }
+            }
+            listener_nb = pending || (task_worker_embed && !worker_circuit_open)
+            let nb_ok = try { std.sys.Net.set_nonblocking(listener, listener_nb)?; true } catch { std.sys.IoError { .. } => false }
             if !nb_ok { serve_rc = 1; break }
-            tick = std.sys.Clock.now() + 1_000_000_000
+            tick = now_ns + 1_000_000_000
         }
             let client = std.sys.Net.accept(listener) catch {
                 std.sys.IoError { kind, .. } => {
@@ -1980,7 +2065,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                     continue
                 }
             }
-            if pending {
+            if listener_nb {
                 let cnb_ok = try { std.sys.Net.set_nonblocking(client, false)?; true } catch { std.sys.IoError { .. } => false }
                 if !cnb_ok { std.sys.Net.close_quiet(move client); serve_rc = 1; break }
             }
@@ -2538,7 +2623,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                         } else if token != "" && !verify_host_bearer(token, req.auth) {
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
                         } else {
-                            let dg_pid = extract_project_subpath(req.path, "/design/generate")
+                            let dg_pid = url_decode(extract_project_subpath(req.path, "/design/generate"))
                             let (dc, ds, dbody) = design_execute_io(data_dir, dg_pid, req.body, store_mode)
                             resp_out = http_json_response(dc, ds, dbody)
                         }

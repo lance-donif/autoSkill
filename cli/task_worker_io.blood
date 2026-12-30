@@ -129,7 +129,14 @@ priv fn tw_spawn_embedded_worker(data_dir: str, lease_ms: i64) -> Option<std.sys
     cmd.args.push("--poll-ms")
     cmd.args.push("25")
     cmd.args.push("--quiet")
-    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { std.sys.IoError { .. } => return .None }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => return .None }
     .Some(child)
 }
 
@@ -547,7 +554,20 @@ priv fn tw_update_run_status_tx(mut db: bsqlite.Database, run_id: str, new_statu
         ) ?? return false
         let norm_ns = km_normalize_run_status(new_status)
         if norm_ns == "passed" || norm_ns == "failed" || norm_ns == "blocked" || norm_ns == "cancelled" || norm_ns == "interrupted" {
-            let _ = store_insert_executed_for_run_tx(mut db, r.project_id, r.case_id, r.case_version, run_id, norm_ns, now_iso)
+            let (ins_ok, _, ins_err) = store_insert_executed_for_run_tx(mut db, r.project_id, r.case_id, r.case_version, run_id, norm_ns, now_iso)
+            if !ins_ok {
+                let err_code = if ins_err != "" { ins_err } else { "ku_executed_insert_failed" }
+                let _ = tw_append_event_tx(mut db, r.project_id, WorkerEvent {
+                    task_id: run_id.clone(),
+                    kind: "ku_executed_warn",
+                    worker_id: "store",
+                    revision: 0,
+                    status: norm_ns.clone(),
+                    reason: scrub_text(err_code, 200),
+                    mutated: false,
+                    at_ms: 0
+                })
+            }
         }
     } else {
         let _ = db.exec_params(

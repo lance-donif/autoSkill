@@ -316,121 +316,150 @@ test "mod_agent_browser: cleanup registration, strip_session_prefix and batch ar
     assert(bad_batch.len() == 0)
 }
 
-test "pbt: redact_all_secrets_no_canary_leak" {
-    verify.property(verify.TrialOptions { name: "pbt_t08_redact_canary", seed: 1801u64, trials: 120u64 }) { mut t =>
-        let canary = ["CANARY_TOK_9981", "CANARY_CK_7742", "CANARY_KEY_5510", "CANARY_ESC_3309"][t.pick(4)]
-        let samples = [
-            "unclosed {{SECRET:$canary",
-            "unclosed $${ENV:$canary\nnext_ok",
-            "Cookie: sid=$canary; extra=TAIL_$canary; theme=dark",
-            "Set-Cookie: sess=$canary; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly",
-            "X-API-Key: $canary",
-            "url=http://127.0.0.1/?x-api-key=$canary&ok=1",
-            "Basic $canary",
-            "{\"nested\":\"{\\\"password\\\":\\\"$canary\\\"}\"}",
-            "{\"x-api-key\":\"$canary\"}",
-        ]
-        let sample = samples[t.pick(9)]
-        let once = redact_all_secrets(sample)
-        let twice = redact_all_secrets(once)
-        !once.contains(canary)
-            && !twice.contains(canary)
-            && once == twice
+test "pbt: redact_all_secrets_no_canary_leak" (seed: u64, mut t: std.Tape) {
+    let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let clen = t.uint_span(8, 16)
+    let canary = "CNRY"
+    let ci: u64 = 0
+    while ci < clen {
+        let idx = t.pick(alphabet.len())
+        canary = "$canary${alphabet[idx..idx + 1]}"
+        ci += 1
     }
+    let samples = [
+        "unclosed {{SECRET:$canary",
+        "unclosed $${ENV:$canary\nnext_ok",
+        "Cookie: sid=$canary; extra=TAIL_$canary; theme=dark",
+        "Set-Cookie: sess=$canary; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly",
+        "X-API-Key: $canary",
+        "url=http://127.0.0.1/?x-api-key=$canary&ok=1",
+        "Basic $canary",
+        "{\"nested\":\"{\\\"password\\\":\\\"$canary\\\"}\"}",
+        "{\"x-api-key\":\"$canary\"}",
+    ]
+    let sample = samples[t.pick(9)]
+    let once = redact_all_secrets(sample)
+    let twice = redact_all_secrets(once)
+    assert(!once.contains(canary))
+    assert(!twice.contains(canary))
+    assert(once == twice)
 }
 
-test "pbt: branch_budget_monotonic_and_zero_rejects" {
-    verify.property(verify.TrialOptions { name: "pbt_t08_branch_budget", seed: 1802u64, trials: 120u64 }) { mut t =>
-        let cap = t.pick(8)
-        let req1 = t.pick(6)
-        let req2 = t.pick(6)
-        let ctx = ab_ctx_new("b-pbt", "", cap)
-        let (ok1, err1) = ab_check_branch_budget(mut ctx, req1)
-        let after1 = ctx.branch_steps_used
-        let ok1_valid = if req1 == 0 {
-            ok1 && after1 == 0
-        } else if cap == 0 {
-            !ok1 && err1 == "bounded_branch_limit_exceeded" && after1 == 0
-        } else if req1 <= cap {
-            ok1 && after1 == req1
-        } else {
-            !ok1 && after1 == 0
-        }
-        let (ok2, _) = ab_check_branch_budget(mut ctx, req2)
-        let after2 = ctx.branch_steps_used
-        let mono_ok = after2 >= after1 && after2 <= cap
-        let ok2_valid = if after1 + req2 <= cap { ok2 && after2 == after1 + req2 } else { !ok2 && after2 == after1 }
-        ok1_valid && mono_ok && ok2_valid
+test "pbt: branch_budget_monotonic_and_zero_rejects" (seed: u64, mut t: std.Tape) {
+    let cap = t.uint_span(0, 12)
+    let req1 = t.uint_span(0, 10)
+    let req2 = t.uint_span(0, 10)
+    let ctx = ab_ctx_new("b-pbt", "", cap)
+    let (ok1, err1) = ab_check_branch_budget(mut ctx, req1)
+    let after1 = ctx.branch_steps_used
+    let ok1_valid = if req1 == 0 {
+        ok1 && after1 == 0
+    } else if cap == 0 {
+        !ok1 && err1 == "bounded_branch_limit_exceeded" && after1 == 0
+    } else if req1 <= cap {
+        ok1 && after1 == req1
+    } else {
+        !ok1 && after1 == 0
     }
+    let (ok2, _) = ab_check_branch_budget(mut ctx, req2)
+    let after2 = ctx.branch_steps_used
+    let mono_ok = after2 >= after1 && after2 <= cap
+    let ok2_valid = if after1 + req2 <= cap { ok2 && after2 == after1 + req2 } else { !ok2 && after2 == after1 }
+    assert(ok1_valid && mono_ok && ok2_valid)
 }
 
-test "pbt: ev_tree_strict_budget_truncation" {
-    verify.property(verify.TrialOptions { name: "pbt_t08_tree_budget", seed: 1803u64, trials: 40u64 }) { mut t =>
-        let split = 995u64 + t.pick(8)
-        let total = 1005u64
-        let raw_steps: Vec<StoreRunStepRow> = []
-        let i: u64 = 0
-        while i < total {
-            let rid = if i < split { "r_a" } else { "r_b" }
-            let si = if i < split { i.to_i64() } else { (i - split).to_i64() }
-            raw_steps.push(StoreRunStepRow {
-                run_id: rid,
-                step_index: si,
-                parent_step_index: -1,
-                role: "default",
-                action: "click",
-                status: "passed",
-                evidence_path: "",
-                error_code: "",
-                recorded_at: "2026-01-01T00:00:00Z"
-            })
-            i += 1
-        }
-        let st = empty_state()
-        let snap = build_evidence_snapshot_from_rows(st, "p_tree", "canonical", "canonical", raw_steps, [])
-        let tree_json = ev_execution_tree_json(snap)
-        snap.tree_nodes == EV_TREE_MAX_NODES
-            && snap.omitted_nodes == (total - EV_TREE_MAX_NODES)
-            && snap.truncated
-            && tree_json.contains("\"tree_nodes\":1000")
-            && tree_json.contains("\"omitted_nodes\":5")
-            && tree_json.contains("\"truncated\":true")
+test "pbt: ev_tree_strict_budget_truncation" (seed: u64, mut t: std.Tape) {
+    let extra = t.uint_span(1, 15)
+    let total = EV_TREE_MAX_NODES + extra
+    let split = EV_TREE_MAX_NODES - t.uint_span(0, 10)
+    let raw_steps: Vec<StoreRunStepRow> = []
+    let i: u64 = 0
+    while i < total {
+        let rid = if i < split { "r_a" } else { "r_b" }
+        let si = if i < split { i.to_i64() } else { (i - split).to_i64() }
+        raw_steps.push(StoreRunStepRow {
+            run_id: rid,
+            step_index: si,
+            parent_step_index: -1,
+            role: "default",
+            action: "click",
+            status: "passed",
+            evidence_path: "",
+            error_code: "",
+            recorded_at: "2026-01-01T00:00:00Z"
+        })
+        i += 1
     }
+    let st = empty_state()
+    let snap = build_evidence_snapshot_from_rows(st, "p_tree", "canonical", "canonical", raw_steps, [])
+    let tree_json = ev_execution_tree_json(snap)
+    assert(snap.tree_nodes == EV_TREE_MAX_NODES)
+    assert(snap.omitted_nodes == extra)
+    assert(snap.truncated)
+    assert(tree_json.contains("\"tree_nodes\":1000"))
+    assert(tree_json.contains("\"omitted_nodes\":$extra"))
+    assert(tree_json.contains("\"truncated\":true"))
 }
 
-test "pbt: strict_json_assertion_boundaries" {
-    assert check_api_json_assertion("{\"code\":10,\"msg\":\"ok2\"}", "code", "10")
-    assert !check_api_json_assertion("{\"code\":10,\"msg\":\"ok2\"}", "code", "1")
-    assert check_api_json_assertion("{\"code\":10,\"msg\":\"ok2\"}", "msg", "ok2")
-    assert !check_api_json_assertion("{\"code\":10,\"msg\":\"ok2\"}", "msg", "ok")
-    assert !check_api_json_assertion("{\"note\":\"{\\\"target\\\":\\\"hit\\\"}\"}", "target", "hit")
-    assert check_api_json_assertion("{\"target\":\"x\"}", "target", "")
-    assert !check_api_json_assertion("{\"other\":\"x\"}", "target", "")
-    assert check_api_json_assertion("{\"v\":null}", "v", "null")
-    verify.property(verify.TrialOptions { name: "pbt_t08_json_assert", seed: 1804u64, trials: 80u64 }) { mut t =>
-        let pick_i = t.pick(4)
-        let exact_num = check_api_json_assertion("{\"code\":10,\"msg\":\"ok2\"}", "code", "10")
-        let prefix_num = !check_api_json_assertion("{\"code\":10,\"msg\":\"ok2\"}", "code", "1")
-        let exact_str = check_api_json_assertion("{\"code\":10,\"msg\":\"ok2\"}", "msg", "ok2")
-        let prefix_str = !check_api_json_assertion("{\"code\":10,\"msg\":\"ok2\"}", "msg", "ok")
-        let decoy_ok = !check_api_json_assertion("{\"note\":\"{\\\"target\\\":\\\"hit\\\"}\"}", "target", "hit")
-        let exist_ok = check_api_json_assertion("{\"target\":\"x\"}", "target", "")
-        let exist_miss = !check_api_json_assertion("{\"other\":\"x\"}", "target", "")
-        let null_ok = check_api_json_assertion("{\"v\":null}", "v", "null")
-        let _ = pick_i
-        exact_num && prefix_num && exact_str && prefix_str && decoy_ok && exist_ok && exist_miss && null_ok
-    }
+test "pbt: strict_json_assertion_boundaries" (seed: u64, mut t: std.Tape) {
+    let num = t.uint_span(10, 9999)
+    let prefix_num = num / 10
+    let tag = "ok$num"
+    let payload = "{\"code\":$num,\"msg\":\"$tag\",\"v\":null}"
+    assert(check_api_json_assertion(payload, "code", "$num"))
+    assert(!check_api_json_assertion(payload, "code", "$prefix_num"))
+    assert(check_api_json_assertion(payload, "msg", tag))
+    assert(!check_api_json_assertion(payload, "msg", "ok"))
+    assert(!check_api_json_assertion("{\"note\":\"{\\\"target\\\":\\\"hit_$num\\\"}\"}", "target", "hit_$num"))
+    assert(check_api_json_assertion(payload, "msg", ""))
+    assert(!check_api_json_assertion(payload, "missing_key", ""))
+    assert(check_api_json_assertion(payload, "v", "null"))
 }
 
-test "pbt: var_and_env_expansion_fail_closed" {
-    verify.property(verify.TrialOptions { name: "pbt_t08_var_fail_closed", seed: 1805u64, trials: 60u64 }) { mut t =>
-        let ctx = ab_ctx_new("var-pbt", "", 4)
-        let _ = ab_ctx_set_var(mut ctx, "KNOWN", "val_ok")
-        let vname = ["MISSING_A", "MISSING_B", "UNSET_ID"][t.pick(3)]
-        let (ok_hit, val_hit, _) = ab_ctx_expand_vars_checked(ctx, r"k=${VAR:KNOWN}")
-        let (ok_miss, _, err_miss) = ab_ctx_expand_vars_checked(ctx, "k=$${VAR:$vname}")
-        let (ok_open, _, _) = ab_ctx_expand_vars_checked(ctx, r"k=${VAR:KNOWN")
-        let (ok_env_miss, _, _) = provide { std.sys.Host } { expand_env_placeholders_checked(r"${ENV:AUTOSKILL_DEFINITELY_UNSET_T08_XYZ}") }
-        ok_hit && val_hit == "k=val_ok" && !ok_miss && err_miss.starts_with("unresolved_var:") && !ok_open && !ok_env_miss
+test "pbt: var_and_env_expansion_fail_closed" (seed: u64, mut t: std.Tape) {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let klen = t.uint_span(4, 10)
+    let vname = "V_"
+    let vi: u64 = 0
+    while vi < klen {
+        let idx = t.pick(alpha.len())
+        vname = "$vname${alpha[idx..idx + 1]}"
+        vi += 1
     }
+    let val_num = t.uint_span(1, 99999)
+    let known_val = "val_$val_num"
+    let miss_name = "MISS_$vname"
+    let ctx = ab_ctx_new("var-pbt", "", 4)
+    let _ = ab_ctx_set_var(mut ctx, vname, known_val)
+    let (ok_hit, val_hit, _) = ab_ctx_expand_vars_checked(ctx, "k=$${VAR:$vname}")
+    let (ok_miss, _, err_miss) = ab_ctx_expand_vars_checked(ctx, "k=$${VAR:$miss_name}")
+    let (ok_open, _, _) = ab_ctx_expand_vars_checked(ctx, "k=$${VAR:$vname")
+    assert(ok_hit && val_hit == "k=$known_val")
+    assert(!ok_miss && err_miss.starts_with("unresolved_var:"))
+    assert(!ok_open)
+
+    let (ok_empty_miss, _, _) = provide { std.sys.Env.Empty } {
+        expand_env_placeholders_checked("$${ENV:$vname}")
+    }
+    assert(!ok_empty_miss)
+
+    let env_map: std.sys.EnvMap = try {
+        std.sys.EnvMap.from([(vname.clone(), known_val.clone())])?
+    } catch {
+        std.Malformed { .. } => std.sys.EnvMap.empty()
+    }
+    let (ok_fixed_hit, fixed_val, _) = provide { std.sys.Env.Fixed(env_map) } {
+        expand_env_placeholders_checked("e=$${ENV:$vname}")
+    }
+    assert(ok_fixed_hit && fixed_val == "e=$known_val")
+
+    let env_map2: std.sys.EnvMap = try {
+        std.sys.EnvMap.from([(vname.clone(), known_val.clone())])?
+    } catch {
+        std.Malformed { .. } => std.sys.EnvMap.empty()
+    }
+    let (ok_fixed_miss, _, _) = provide { std.sys.Env.Fixed(env_map2) } {
+        expand_env_placeholders_checked("e=$${ENV:$miss_name}")
+    }
+    assert(!ok_fixed_miss)
 }
