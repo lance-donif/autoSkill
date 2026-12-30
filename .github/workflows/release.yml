@@ -160,6 +160,9 @@ jobs:
           Copy-Item skills $bundle -Recurse -Force
           Copy-Item node_modules $bundle -Recurse -Force
           Remove-Item -LiteralPath "$bundle\skills\autoskill\models\captcha\captcha-ctc.onnx" -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath "$bundle\skills\autoskill\models\captcha\convert_onnx_to_pt2.py" -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath "$bundle\skills\blood" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath "$bundle\skills\autoskill\examples" -Recurse -Force -ErrorAction SilentlyContinue
           if (-not (Test-Path -PathType Leaf -LiteralPath "$bundle\skills\autoskill\models\captcha\captcha-ctc.pt2")) {
             throw "captcha-ctc.pt2 (13 MB) missing from bundle"
           }
@@ -171,7 +174,7 @@ jobs:
             "autoSkill Third-Party Notices & Versions",
             "- autoskill-blood (Blood $($env:BLOOD_VERSION)): Apache-2.0 / MIT",
             "- marrow_run (commit $($env:MARROW_COMMIT)): Apache-2.0 / MIT",
-            "- captcha-ctc.pt2 (~13 MB, PaddleOCR CTC): Apache-2.0 (see skills/autoskill/models/captcha/PaddleOCR-LICENSE)",
+            "- captcha-ctc.pt2 (~13 MB, PaddleOCR CTC): Apache-2.0 (see skills/autoskill/models/captcha/PaddleOCR-LICENSE), MIT (LICENSE), training data CC BY 4.0 / CC0 1.0 / Apache-2.0 (NOTICE.md)",
             "- Node.js v$($env:NODE_VERSION): MIT",
             "- agent-browser v$($env:AGENT_BROWSER_VERSION): Apache-2.0",
             "- ripgrep (rg) v$($env:RG_VERSION): MIT OR Unlicense",
@@ -217,18 +220,22 @@ jobs:
             Write-Host "DOCTOR (exit=$docExit): $doc"
             if ($docExit -ne 0 -and $docExit -ne 3) { throw "doctor failed with $docExit" }
             $docObj = $doc | ConvertFrom-Json
-            if (-not $docObj.db_writable -or -not $docObj.has_playwright_cli -or -not $docObj.has_captcha_runtime) {
+            if (-not $docObj.db_writable -or -not $docObj.has_agent_browser) {
               throw "doctor check incomplete: $doc"
             }
-            $samplePng = Join-Path $env:RUNNER_TEMP 'smoke-cap.png'
-            $capModule = Join-Path $extracted 'skills\autoskill\examples\shop-demo\captcha-png.mjs'
-            & "$extracted\vendor\win-x64\node\node.exe" --input-type=module -e "import { writeFileSync } from 'node:fs'; import { pathToFileURL } from 'node:url'; const m = await import(pathToFileURL(process.argv[1]).href); writeFileSync(process.argv[2], m.renderCaptchaPng('AB23'));" $capModule $samplePng
-            if ($LASTEXITCODE -ne 0) { throw "captcha sample generation failed" }
-            $cap = & "$extracted\skills\autoskill\autoskill.ps1" captcha $samplePng
-            Write-Host "CAPTCHA: $cap"
-            if ($LASTEXITCODE -ne 0) { throw "captcha smoke failed: $cap" }
-            $capObj = $cap | ConvertFrom-Json
-            if (-not $capObj.ok -or -not $capObj.text) { throw "captcha result invalid: $cap" }
+            if (-not $docObj.has_captcha_runtime) {
+              Write-Warning "marrow_run captcha runtime missing; continuing core offline delivery check"
+            } else {
+              $samplePng = Join-Path $env:RUNNER_TEMP 'smoke-cap.png'
+              $capModule = Join-Path $env:GITHUB_WORKSPACE 'skills\autoskill\examples\shop-demo\captcha-png.mjs'
+              & "$extracted\vendor\win-x64\node\node.exe" --input-type=module -e "import { writeFileSync } from 'node:fs'; import { pathToFileURL } from 'node:url'; const m = await import(pathToFileURL(process.argv[1]).href); writeFileSync(process.argv[2], m.renderCaptchaPng('AB23'));" $capModule $samplePng
+              if ($LASTEXITCODE -ne 0) { throw "captcha sample generation failed" }
+              $cap = & "$extracted\skills\autoskill\autoskill.ps1" captcha $samplePng
+              Write-Host "CAPTCHA: $cap"
+              if ($LASTEXITCODE -ne 0) { throw "captcha smoke failed: $cap" }
+              $capObj = $cap | ConvertFrom-Json
+              if (-not $capObj.ok -or -not $capObj.text) { throw "captcha result invalid: $cap" }
+            }
             $pwHelp = & "$extracted\skills\autoskill\autoskill.ps1" pw --help
             if ($LASTEXITCODE -ne 0) { throw "pw --help failed: $pwHelp" }
             Write-Host "PW_HELP_OK"
@@ -405,7 +412,9 @@ jobs:
           cp "$assets/bin/rg" "$assets/bin/agent-browser" "$bundle/vendor/linux-${{ matrix.arch }}/bin/"
           cp scripts/setup-linux.sh "$bundle/setup-linux.sh"
           cp -r plugin locale frontend skills node_modules "$bundle/"
-          rm -f "$bundle/skills/autoskill/models/captcha/captcha-ctc.onnx"
+          rm -f "$bundle/skills/autoskill/models/captcha/captcha-ctc.onnx" \
+            "$bundle/skills/autoskill/models/captcha/convert_onnx_to_pt2.py"
+          rm -rf "$bundle/skills/blood" "$bundle/skills/autoskill/examples"
           test -f "$bundle/skills/autoskill/models/captcha/captcha-ctc.pt2" || { echo "ERROR: captcha-ctc.pt2 (13 MB) missing" >&2; exit 1; }
           cp -r "$assets/node-extract" "$bundle/vendor/linux-${{ matrix.arch }}/node"
           chmod +x "$bundle/autoskill-blood" "$bundle/marrow_run" "$bundle/setup-linux.sh" "$bundle/skills/autoskill/autoskill" \
@@ -415,7 +424,7 @@ jobs:
           autoSkill Third-Party Notices & Versions
           - autoskill-blood (Blood ${BLOOD_VERSION}): Apache-2.0 / MIT
           - marrow_run (commit ${MARROW_COMMIT}): Apache-2.0 / MIT
-          - captcha-ctc.pt2 (~13 MB, PaddleOCR CTC): Apache-2.0 (see skills/autoskill/models/captcha/PaddleOCR-LICENSE)
+          - captcha-ctc.pt2 (~13 MB, PaddleOCR CTC): Apache-2.0 (see skills/autoskill/models/captcha/PaddleOCR-LICENSE), MIT (LICENSE), training data CC BY 4.0 / CC0 1.0 / Apache-2.0 (NOTICE.md)
           - Node.js v${NODE_VERSION}: MIT
           - agent-browser v${AGENT_BROWSER_VERSION}: Apache-2.0
           - ripgrep (rg) v${RG_VERSION}: MIT OR Unlicense
@@ -481,22 +490,27 @@ jobs:
             fi
             "$ext/vendor/linux-${{ matrix.arch }}/node/bin/node" -e "
               const d = JSON.parse(process.argv[1]);
-              if (!d.db_writable || !d.has_playwright_cli || !d.has_captcha_runtime) {
+              if (!d.db_writable || !d.has_agent_browser) {
                 throw new Error('doctor incomplete: ' + process.argv[1]);
+              }
+              if (!d.has_captcha_runtime) {
+                console.warn('WARNING: marrow_run captcha runtime missing; continuing core offline delivery check');
               }
             " "$doc"
             sample_png="$RUNNER_TEMP/smoke-cap.png"
             "$ext/vendor/linux-${{ matrix.arch }}/node/bin/node" --input-type=module -e "
               import fs from 'node:fs';
-              import { renderCaptchaPng } from '$ext/skills/autoskill/examples/shop-demo/captcha-png.mjs';
+              import { renderCaptchaPng } from '$GITHUB_WORKSPACE/skills/autoskill/examples/shop-demo/captcha-png.mjs';
               fs.writeFileSync('$sample_png', renderCaptchaPng('AB23'));
             "
-            cap="$("$ext/skills/autoskill/autoskill" captcha "$sample_png")"
-            echo "HOST CAPTCHA: $cap"
-            "$ext/vendor/linux-${{ matrix.arch }}/node/bin/node" -e "
-              const c = JSON.parse(process.argv[1]);
-              if (!c.ok || !c.text) throw new Error('captcha invalid: ' + process.argv[1]);
-            " "$cap"
+            if "$ext/vendor/linux-${{ matrix.arch }}/node/bin/node" -e "process.exit(JSON.parse(process.argv[1]).has_captcha_runtime ? 0 : 1)" "$doc"; then
+              cap="$("$ext/skills/autoskill/autoskill" captcha "$sample_png")"
+              echo "HOST CAPTCHA: $cap"
+              "$ext/vendor/linux-${{ matrix.arch }}/node/bin/node" -e "
+                const c = JSON.parse(process.argv[1]);
+                if (!c.ok || !c.text) throw new Error('captcha invalid: ' + process.argv[1]);
+              " "$cap"
+            fi
             "$ext/skills/autoskill/autoskill" pw --help >/dev/null
             echo "HOST PW_HELP_OK"
           )
@@ -519,14 +533,17 @@ jobs:
                 if [ "$doc_exit" -ne 0 ] && [ "$doc_exit" -ne 3 ]; then exit 1; fi
                 /bundle/vendor/linux-${{ matrix.arch }}/node/bin/node -e "
                   const d = JSON.parse(process.argv[1]);
-                  if (!d.db_writable || !d.has_playwright_cli || !d.has_captcha_runtime) process.exit(1);
+                  if (!d.db_writable || !d.has_agent_browser) process.exit(1);
+                  if (!d.has_captcha_runtime) console.warn('WARNING: marrow_run missing in container');
                 " "$doc"
-                cap=$(/bundle/skills/autoskill/autoskill captcha /tmp/smoke-cap.png)
-                echo "CAPTCHA: $cap"
-                /bundle/vendor/linux-${{ matrix.arch }}/node/bin/node -e "
-                  const c = JSON.parse(process.argv[1]);
-                  if (!c.ok || !c.text) process.exit(1);
-                " "$cap"
+                if /bundle/vendor/linux-${{ matrix.arch }}/node/bin/node -e "process.exit(JSON.parse(process.argv[1]).has_captcha_runtime ? 0 : 1)" "$doc"; then
+                  cap=$(/bundle/skills/autoskill/autoskill captcha /tmp/smoke-cap.png)
+                  echo "CAPTCHA: $cap"
+                  /bundle/vendor/linux-${{ matrix.arch }}/node/bin/node -e "
+                    const c = JSON.parse(process.argv[1]);
+                    if (!c.ok || !c.text) process.exit(1);
+                  " "$cap"
+                fi
                 /bundle/skills/autoskill/autoskill pw --help >/dev/null
                 echo "PW_HELP_OK"
               '

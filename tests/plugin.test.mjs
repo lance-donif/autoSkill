@@ -148,6 +148,10 @@ test('buildRuntimeEnv enforces allowlist and sets AUTOSKILL_HOST_TOKEN', t => {
     AUTOSKILL_AI_MODEL: 'local-m',
     AUTOSKILL_AI_TIMEOUT_MS: '5000',
     AUTOSKILL_AI_ALLOWED_HOSTS: 'llm.internal',
+    AUTOSKILL_STORE_MODE: 'legacy_v1',
+    AUTOSKILL_VERSION_READ_MODE: 'legacy_v1',
+    AUTOSKILL_EVIDENCE_VIEW_MODE: 'legacy',
+    AUTOSKILL_TASK_WORKER_MODE: 'sync_legacy',
     AUTOSKILL_BROWSER_CLI_BIN: '/opt/agent-browser',
     AUTOSKILL_PW_SESSION: 'sess-1',
     HTTP_PROXY: 'http://proxy.internal:8080',
@@ -173,6 +177,10 @@ test('buildRuntimeEnv enforces allowlist and sets AUTOSKILL_HOST_TOKEN', t => {
   assert.equal(generated.AUTOSKILL_AI_MODEL, 'local-m');
   assert.equal(generated.AUTOSKILL_AI_TIMEOUT_MS, '5000');
   assert.equal(generated.AUTOSKILL_AI_ALLOWED_HOSTS, 'llm.internal');
+  assert.equal(generated.AUTOSKILL_STORE_MODE, 'legacy_v1');
+  assert.equal(generated.AUTOSKILL_VERSION_READ_MODE, 'legacy_v1');
+  assert.equal(generated.AUTOSKILL_EVIDENCE_VIEW_MODE, 'legacy');
+  assert.equal(generated.AUTOSKILL_TASK_WORKER_MODE, 'sync_legacy');
   assert.equal(generated.AUTOSKILL_BROWSER_CLI_BIN, '/opt/agent-browser');
   assert.equal(generated.AUTOSKILL_PW_SESSION, 'sess-1');
   for (const pk of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {

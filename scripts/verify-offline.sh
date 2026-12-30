@@ -618,6 +618,7 @@ AI_VERIFY_JSON="$(AUTOSKILL_ACTIVE_ISO="$ACTIVE_ISOLATION" STRACE_BIN="$STRACE_B
     const child = spawn(cmd, args, {
       env: { ...process.env, AUTOSKILL_DATA_DIR: aiDataDir, AUTOSKILL_HOST_TOKEN: token, ...envExtra },
       stdio: ["ignore", "pipe", "pipe"],
+      detached: true,
     });
     let workerPid = null;
     try {
@@ -653,8 +654,18 @@ AI_VERIFY_JSON="$(AUTOSKILL_ACTIVE_ISO="$ACTIVE_ISOLATION" STRACE_BIN="$STRACE_B
       });
     } finally {
       if (workerPid) { try { process.kill(workerPid, "SIGTERM"); } catch {} }
-      child.kill("SIGTERM");
-      await new Promise((r) => { const t = setTimeout(r, 1500); child.on("exit", () => { clearTimeout(t); r(); }); });
+      try { process.kill(-child.pid, "SIGTERM"); } catch { try { child.kill("SIGTERM"); } catch {} }
+      await new Promise((r) => {
+        const t = setTimeout(() => {
+          try { process.kill(-child.pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch {} }
+          if (workerPid) { try { process.kill(workerPid, "SIGKILL"); } catch {} }
+          r();
+        }, 800);
+        child.once("exit", () => { clearTimeout(t); r(); });
+      });
+      try { process.kill(-child.pid, "SIGKILL"); } catch {}
+      child.stdout?.destroy();
+      child.stderr?.destroy();
     }
   }
 

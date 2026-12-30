@@ -6,7 +6,7 @@ $PSNativeCommandUseErrorActionPreference = $false
 $bin = (Resolve-Path -LiteralPath $Binary).Path
 $root = Join-Path ([IO.Path]::GetTempPath()) ("autoSkill replay 录制 " + [guid]::NewGuid())
 $old = @{}
-foreach ($key in 'AUTOSKILL_BROWSER_PATH','AUTOSKILL_DATA_DIR','AUTOSKILL_HOST_TOKEN','AUTOSKILL_PORT','AUTOSKILL_PW_BIN') {
+foreach ($key in 'AUTOSKILL_BROWSER_CLI_BIN','AUTOSKILL_BROWSER_PATH','AUTOSKILL_DATA_DIR','AUTOSKILL_HOST_TOKEN','AUTOSKILL_PORT','AUTOSKILL_PW_BIN') {
     $old[$key] = [Environment]::GetEnvironmentVariable($key)
 }
 function Invoke-VerifiedCli([int]$ExpectedCode, [string[]]$Argv) {
@@ -17,7 +17,7 @@ function Invoke-VerifiedCli([int]$ExpectedCode, [string[]]$Argv) {
 try {
     $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
     if (!$env:AUTOSKILL_BROWSER_CLI_BIN -and !$env:AUTOSKILL_PW_BIN) {
-        $localAb = if ($IsWindows) { Join-Path $repo 'vendor/win32-x64/agent-browser.exe' } else { Join-Path $repo 'vendor/linux-x64/bin/agent-browser' }
+        $localAb = if ($IsWindows) { Join-Path $repo 'vendor/win-x64/bin/agent-browser.exe' } else { Join-Path $repo 'vendor/linux-x64/bin/agent-browser' }
         if (Test-Path -LiteralPath $localAb) {
             $env:AUTOSKILL_BROWSER_CLI_BIN = $localAb
         } else {
