@@ -55,11 +55,13 @@ test('DSH launch_iff and child ownership across initial probe and disposal', asy
   });
   syncBuiltinESMExports();
 
+  const specialWs = join(tmpdir(), 'autoskill-dsh-model-ws', '数据 dir;$(demo)');
+  t.after(() => fs.rmSync(join(tmpdir(), 'autoskill-dsh-model-ws'), { recursive: true, force: true }));
   for (probe of ['ready', 'occupied', 'offline'])
   for (bin of ['missing', 'native', 'compiler'])
   for (const autoStart of [true, false])
   for (const active of [true, false])
-  for (workspace of [undefined, resolve('数据 dir;$(demo)')])
+  for (workspace of [undefined, specialWs])
   for (const event of ['live', 'exit', 'error']) {
     const label = JSON.stringify({ probe, bin, autoStart, active, workspace, event });
     calls.length = signals.length = probes.length = 0;

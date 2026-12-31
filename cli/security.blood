@@ -440,41 +440,127 @@ priv fn neutralize_script_tag(s: str) -> str {
 }
 
 priv fn redact_all_secrets(raw: str) -> str {
-    let s = redact_span(raw, "{{SECRET:", "}}")
-    s = redact_span(s, r"${ENV:", "}")
-    s = redact_span(s, r"${TOTP:", "}")
-    s = redact_bearer(s)
-    s = redact_basic_auth(s)
-    s = redact_cookie_header(s, "set-cookie:", "Set-Cookie: ")
-    s = redact_cookie_header(s, "cookie:", "Cookie: ")
-    s = redact_header_secret(s, "x-api-key:", "X-API-Key: ")
-    s = redact_kv_secret(s, "x-api-key=")
-    s = redact_kv_secret(s, "x_api_key=")
-    s = redact_kv_secret(s, "token=")
-    s = redact_kv_secret(s, "api_key=")
-    s = redact_kv_secret(s, "apikey=")
-    s = redact_kv_secret(s, "password=")
-    s = redact_kv_secret(s, "passwd=")
-    s = redact_kv_secret(s, "pwd=")
-    s = redact_kv_secret(s, "client_secret=")
-    s = redact_kv_secret(s, "secret=")
-    for raw_k in [
-        "password", "passwd", "pwd",
-        "token", "access_token", "refresh_token",
-        "api_key", "apikey", "x-api-key", "x_api_key",
-        "secret", "client_secret",
-        "authorization", "cookie", "set-cookie"
-    ] {
-        s = redact_json_kv_secret(s, "\"$raw_k\"")
-        s = redact_escaped_json_kv_secret(s, raw_k)
+    let n = raw.len()
+    if n == 0 { return "" }
+    let has_span = false
+    let has_space = false
+    let has_colon = false
+    let has_eq = false
+    let has_quote = false
+    let has_gt = false
+    let has_lt = false
+    let bi: u64 = 0
+    while bi < n {
+        let b = raw.byte(bi)
+        if b == 123u8 || b == 36u8 { has_span = true }
+        else if b == 32u8 { has_space = true }
+        else if b == 58u8 { has_colon = true }
+        else if b == 61u8 { has_eq = true }
+        else if b == 34u8 { has_quote = true }
+        else if b == 62u8 { has_gt = true }
+        else if b == 60u8 { has_lt = true }
+        bi += 1
     }
-    s = s.replace("-->", "-- >")
-    neutralize_script_tag(s)
+    if !has_span && !has_space && !has_colon && !has_eq && !has_gt && !has_lt {
+        return raw.clone()
+    }
+    let s = raw.clone()
+    if has_span {
+        if s.contains("{{SECRET:") { s = redact_span(s, "{{SECRET:", "}}") }
+        if s.contains(r"${ENV:") { s = redact_span(s, r"${ENV:", "}") }
+        if s.contains(r"${TOTP:") { s = redact_span(s, r"${TOTP:", "}") }
+    }
+    let lo = std.text.ascii_lower_str(s)
+    if has_space {
+        if lo.contains("bearer ") {
+            s = redact_bearer(s)
+            lo = std.text.ascii_lower_str(s)
+        }
+        if lo.contains("authorization: basic ") || s.contains("Basic ") {
+            s = redact_basic_auth(s)
+            lo = std.text.ascii_lower_str(s)
+        }
+    }
+    if has_colon {
+        if lo.contains("set-cookie:") {
+            s = redact_cookie_header(s, "set-cookie:", "Set-Cookie: ")
+            lo = std.text.ascii_lower_str(s)
+        }
+        if lo.contains("cookie:") {
+            s = redact_cookie_header(s, "cookie:", "Cookie: ")
+            lo = std.text.ascii_lower_str(s)
+        }
+        if lo.contains("x-api-key:") {
+            s = redact_header_secret(s, "x-api-key:", "X-API-Key: ")
+            lo = std.text.ascii_lower_str(s)
+        }
+    }
+    if has_eq {
+        for kv_k in [
+            "x-api-key=", "x_api_key=", "token=", "api_key=", "apikey=",
+            "password=", "passwd=", "pwd=", "client_secret=", "secret="
+        ] {
+            if lo.contains(kv_k) {
+                s = redact_kv_secret(s, kv_k)
+                lo = std.text.ascii_lower_str(s)
+            }
+        }
+    }
+    if has_colon && has_quote {
+        for raw_k in [
+            "password", "passwd", "pwd",
+            "token", "access_token", "refresh_token",
+            "api_key", "apikey", "x-api-key", "x_api_key",
+            "secret", "client_secret",
+            "authorization", "cookie", "set-cookie"
+        ] {
+            if lo.contains(raw_k) {
+                let qk = "\"$raw_k\""
+                if lo.contains(qk) {
+                    s = redact_json_kv_secret(s, qk)
+                    lo = std.text.ascii_lower_str(s)
+                }
+                let eqk = "\\\"$raw_k\\\""
+                if lo.contains(eqk) {
+                    s = redact_escaped_json_kv_secret(s, raw_k)
+                    lo = std.text.ascii_lower_str(s)
+                }
+            }
+        }
+    }
+    if has_gt && s.contains("-->") {
+        s = s.replace("-->", "-- >")
+    }
+    if has_lt && lo.contains("<script") {
+        s = neutralize_script_tag(s)
+    }
+    s
 }
 
 priv fn scrub_text(raw: str, max_len: u64) -> str {
-    let s = raw.replace("\0", "").replace("\r", " ").replace("\n", " ").replace("\t", " ").trim()
-    while s.contains("  ") { s = s.replace("  ", " ") }
+    let n = raw.len()
+    if n == 0 { return "" }
+    let needs_ws_norm = raw.byte(0) <= 32u8 || raw.byte(n - 1) <= 32u8
+    if !needs_ws_norm {
+        let prev_sp = false
+        let wi: u64 = 0
+        while wi < n {
+            let b = raw.byte(wi)
+            if b == 0u8 || b == 9u8 || b == 10u8 || b == 13u8 || (b == 32u8 && prev_sp) {
+                needs_ws_norm = true
+                break
+            }
+            prev_sp = b == 32u8
+            wi += 1
+        }
+    }
+    let s = if needs_ws_norm {
+        let norm = raw.replace("\0", "").replace("\r", " ").replace("\n", " ").replace("\t", " ").trim()
+        while norm.contains("  ") { norm = norm.replace("  ", " ") }
+        norm
+    } else {
+        raw.clone()
+    }
     s = redact_all_secrets(s)
     if s.len() > max_len {
         if max_len <= 3 {

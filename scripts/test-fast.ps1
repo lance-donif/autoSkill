@@ -1,11 +1,11 @@
-﻿#Requires -Version 7.4
+#Requires -Version 7.4
 <#
 .SYNOPSIS
   Tiered fast test runner for autoSkill (Blood + Node + optional real browser replay).
 .DESCRIPTION
   -Tier L0 : Inner-loop (1-4s) — only runs Blood local tests / JS tests matching git-changed files.
   -Tier L1 : Smoke & integration (10-25s) — blood check + native 3-seed PBT + parallel pure JS tests + plugin/replay smoke.
-  -Tier L2 : Full milestone gate — blood check + lint + full blood test + 50-seed VM PBT + all Node tests.
+  -Tier L2 : Full milestone gate — blood check + lint + full blood test + 50-seed native PBT + all Node tests.
 .EXAMPLE
   .\scripts\test-fast.ps1 -Tier L0
   .\scripts\test-fast.ps1 -Tier L1 -WithBrowser
@@ -49,6 +49,9 @@ function Invoke-Timed([string]$Label, [scriptblock]$Action) {
 
 $totalSw = [Diagnostics.Stopwatch]::StartNew()
 try {
+    if (-not $env:BLOOD_TEST_TIMEOUT_MS) {
+        $env:BLOOD_TEST_TIMEOUT_MS = '30000'
+    }
     $exePath = Join-Path $repoRoot 'autoskill-blood.exe'
     if ((Test-Path -LiteralPath $exePath) -and -not $env:AUTOSKILL_BLOOD_BIN) {
         $env:AUTOSKILL_BLOOD_BIN = $exePath
@@ -61,14 +64,14 @@ try {
 
         $changedBlood = @($changed | Where-Object { $_ -like 'cli/*.blood' -and (Test-Path -LiteralPath $_) })
         $changedPlugin = @($changed | Where-Object { $_ -like 'plugin/*' -or $_ -eq 'tests/plugin.test.mjs' -or $_ -eq 'tests/dsh-formal.test.mjs' })
-        $changedSkills = @($changed | Where-Object { $_ -like 'skills/*' -or $_ -like 'tests/skill*.test.mjs' })
+        $changedSkills = @($changed | Where-Object { $_ -like 'autoSkill/*' -or $_ -like 'skills/*' -or $_ -like 'tests/skill*.test.mjs' })
         $changedFrontend = @($changed | Where-Object { $_ -like 'frontend/*' })
 
         if ($changedBlood.Count -gt 0) {
-            Invoke-Timed "Blood 静态检查 + 局部 VM 单测 ($($changedBlood.Count) 文件)" {
+            Invoke-Timed "Blood 静态检查 + 局部单测 ($($changedBlood.Count) 文件)" {
                 blood check
                 if ($LASTEXITCODE -ne 0) { return }
-                blood test --engine vm @changedBlood
+                blood test --timeout 30 @changedBlood
             }
         }
         $jsTargets = @()
@@ -92,8 +95,8 @@ try {
     }
     elseif ($Tier -eq 'L1') {
         Invoke-Timed "Blood 静态检查 (blood check)" { blood check }
-        Invoke-Timed "Blood VM 属性冒烟 (vm, seeds 0:$PbtSeeds)" {
-            blood test --engine vm --seeds "0:$PbtSeeds" -k 'pbt:'
+        Invoke-Timed "Blood 原生属性冒烟 (native, seeds 0:$PbtSeeds)" {
+            blood test --engine native --seeds "0:$PbtSeeds" -k 'pbt:'
         }
         Invoke-Timed "Node 纯 JS 契约与插件全量并行 ($($pureJsTests.Count + 1) 文件)" {
             node --test --test-concurrency=4 @pureJsTests tests/plugin.test.mjs
@@ -114,8 +117,8 @@ try {
     else {
         Invoke-Timed "Blood 静态检查 (blood check)" { blood check }
         Invoke-Timed "Blood 代码规范 (blood lint)" { blood lint }
-        Invoke-Timed "Blood 全量单元测试 (blood test)" { blood test }
-        Invoke-Timed "Blood 全量 50-seed VM PBT" { blood test --engine vm --seeds 0:50 -k 'pbt:' }
+        Invoke-Timed "Blood 全量单元测试 (blood test)" { blood test --timeout 30 }
+        Invoke-Timed "Blood 全量 50-seed 原生 PBT" { blood test --engine native --seeds 0:50 -k 'pbt:' }
         Invoke-Timed "Node 纯 JS 契约与插件并行" {
             node --test --test-concurrency=4 @pureJsTests tests/plugin.test.mjs
         }

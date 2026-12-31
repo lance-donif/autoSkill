@@ -384,6 +384,19 @@ priv fn tw_open_db(data_dir: str) -> Option<bsqlite.Database> needs { std.sys.Cl
     .None
 }
 
+priv fn tw_begin_immediate_tx(mut db: bsqlite.Database) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let tries: u64 = 0
+    while tries < 25 {
+        let err = store_exec_err(mut db, "BEGIN IMMEDIATE")
+        if err is .None { return true }
+        if !(err is .Busy) || tries + 1 >= 25 { return false }
+        let wait_ms: i64 = if tries < 5 { 5 } else if tries < 12 { 15 } else { 30 }
+        std.sys.Clock.sleep(std.time.millis(wait_ms))
+        tries += 1
+    }
+    false
+}
+
 priv fn tw_append_event_tx(mut db: bsqlite.Database, project_id: str, ev: WorkerEvent) -> bool needs { std.sys.Fs } {
     let mut_i64: i64 = if ev.mutated { 1 } else { 0 }
     let _ = db.exec_params(
@@ -498,7 +511,7 @@ priv fn tw_set_paused_ex(data_dir: str, paused: bool, reason: str, updated_by: s
         let _ = save_state(data_dir, mut init_st)
     }
     let db = tw_open_db(data_dir) ?? return (false, "{\"ok\":false,\"error\":\"db_open_failed\"}")
-    if !(store_exec_err(mut db, "BEGIN IMMEDIATE") is .None) { db.close(); return (false, "{\"ok\":false,\"error\":\"db_busy\"}") }
+    if !tw_begin_immediate_tx(mut db) { db.close(); return (false, "{\"ok\":false,\"error\":\"db_busy\"}") }
     let now_ms = tw_now_ms()
     let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
     let p_i64: i64 = if paused { 1 } else { 0 }
@@ -717,7 +730,7 @@ priv fn tw_enqueue_task_job(
     }
 
     let db = tw_open_db(data_dir) ?? return (500, "{\"ok\":false,\"error\":\"db_open_failed\"}")
-    if !(store_exec_err(mut db, "BEGIN IMMEDIATE") is .None) {
+    if !tw_begin_immediate_tx(mut db) {
         db.close()
         return (503, "{\"ok\":false,\"error\":\"db_busy\"}")
     }
@@ -854,7 +867,7 @@ priv fn tw_enqueue_task_job(
     (202, "${base_json[0..base_json.len() - 1]},\"ok\":true,\"mode\":\"async\",\"idempotent\":false,\"status_url\":\"/api/tasks/jobs/$job_id\",\"cancel_url\":\"/api/tasks/jobs/$job_id/cancel\"}")
 }
 
-priv fn tw_claim_next_job(data_dir: str, worker_id: str, lease_ms: i64) -> Option<TwJobRow> needs { std.sys.Clock, std.sys.Fs } {
+priv fn tw_claim_next_job(data_dir: str, worker_id: str, lease_ms: i64) -> Option<TwJobRow> needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let eff_lease = if lease_ms > 0 { lease_ms } else { TW_DEFAULT_LEASE_MS }
     // Fast read-only pre-check: ZERO write locks while queue is empty or only holding active leases.
     let pre = tw_open_reader(data_dir) ?? return .None
@@ -870,15 +883,23 @@ priv fn tw_claim_next_job(data_dir: str, worker_id: str, lease_ms: i64) -> Optio
     let claimable_n = if pre_rs.len() > 0 { (pre_rs.cell(0, 0) ?? { pre.close(); return .None }).as_i64() ?? 0 } else { 0 }
     let act_rs = pre.query("SELECT COUNT(*) FROM autoskill_task_jobs WHERE status IN ('claimed','running')") ?? { pre.close(); return .None }
     let active_n = if act_rs.len() > 0 { (act_rs.cell(0, 0) ?? { pre.close(); return .None }).as_i64() ?? 0 } else { 0 }
+    let exp_q_rs = pre.query_params(
+        "SELECT COUNT(*) FROM autoskill_task_jobs WHERE status = 'queued' AND deadline_ms > 0 AND deadline_ms <= ?",
+        [bsqlite.OwnedVal.Int(pre_now_ms)]
+    ) ?? { pre.close(); return .None }
+    let exp_q_n = if exp_q_rs.len() > 0 { (exp_q_rs.cell(0, 0) ?? { pre.close(); return .None }).as_i64() ?? 0 } else { 0 }
     pre.close()
     if claimable_n <= 0 {
+        if exp_q_n > 0 {
+            let _ = tw_recover_expired_leases(data_dir)
+        }
         tw_remove_marker(tw_queue_marker(data_dir))
         if active_n <= 0 { tw_remove_marker(tw_active_marker(data_dir)) }
         return .None
     }
 
     let db = tw_open_db(data_dir) ?? return .None
-    if !(store_exec_err(mut db, "BEGIN IMMEDIATE") is .None) { db.close(); return .None }
+    if !tw_begin_immediate_tx(mut db) { db.close(); return .None }
     let now_ns = std.sys.Clock.wall().ns
     let now_ms = now_ns / 1_000_000
     let sql = "SELECT ${tw_select_job_cols()} FROM autoskill_task_jobs WHERE status IN ('queued','claimed','running') ORDER BY priority DESC, created_at_ms ASC, rowid ASC"
@@ -951,7 +972,7 @@ priv fn tw_transition_job_cas(
     lease_ms: i64
 ) -> Option<TwJobRow> needs { std.sys.Clock, std.sys.Fs } {
     let db = tw_open_db(data_dir) ?? return .None
-    if !(store_exec_err(mut db, "BEGIN IMMEDIATE") is .None) { db.close(); return .None }
+    if !tw_begin_immediate_tx(mut db) { db.close(); return .None }
     let .Some(row) = tw_read_job_tx(mut db, job_id) else {
         store_rollback_and_close(move db)
         return .None
@@ -1050,7 +1071,7 @@ priv fn tw_set_write_in_flight_cas(
 ) -> (bool, bool) needs { std.sys.Clock, std.sys.Fs } {
     // Returns (ok_to_proceed, cancel_or_expired).
     let db = tw_open_db(data_dir) ?? return (false, true)
-    if !(store_exec_err(mut db, "BEGIN IMMEDIATE") is .None) { db.close(); return (false, true) }
+    if !tw_begin_immediate_tx(mut db) { db.close(); return (false, true) }
     let .Some(row) = tw_read_job_tx(mut db, job_id) else {
         store_rollback_and_close(move db)
         return (false, true)
@@ -1204,7 +1225,7 @@ priv fn tw_execute_claimed_job(data_dir: str, claimed: TwJobRow, lease_ms: i64) 
 
 priv fn tw_mark_job_interrupted(data_dir: str, job_id: str, error_code: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
     let db = tw_open_db(data_dir) ?? return false
-    if !(store_exec_err(mut db, "BEGIN IMMEDIATE") is .None) { db.close(); return false }
+    if !tw_begin_immediate_tx(mut db) { db.close(); return false }
     let .Some(row) = tw_read_job_tx(mut db, job_id) else {
         store_rollback_and_close(move db)
         return false
@@ -1255,8 +1276,8 @@ priv fn tw_recover_expired_leases(data_dir: str) -> (u64, u64) needs { std.sys.C
     }
     let pre_now = tw_now_ms()
     let pre_rs = pre.query_params(
-        "SELECT COUNT(*) FROM autoskill_task_jobs WHERE status IN ('claimed','running') AND (lease_until_ms <= ? OR (deadline_ms > 0 AND deadline_ms <= ?))",
-        [bsqlite.OwnedVal.Int(pre_now), bsqlite.OwnedVal.Int(pre_now)]
+        "SELECT COUNT(*) FROM autoskill_task_jobs WHERE (status IN ('claimed','running') AND (lease_until_ms <= ? OR (deadline_ms > 0 AND deadline_ms <= ?))) OR (status = 'queued' AND deadline_ms > 0 AND deadline_ms <= ?)",
+        [bsqlite.OwnedVal.Int(pre_now), bsqlite.OwnedVal.Int(pre_now), bsqlite.OwnedVal.Int(pre_now)]
     ) ?? { pre.close(); return (0, 0) }
     let exp_n = if pre_rs.len() > 0 { (pre_rs.cell(0, 0) ?? { pre.close(); return (0, 0) }).as_i64() ?? 0 } else { 0 }
     pre.close()
@@ -1265,18 +1286,46 @@ priv fn tw_recover_expired_leases(data_dir: str) -> (u64, u64) needs { std.sys.C
     let interrupted: u64 = 0
     let retries: u64 = 0
     let db = tw_open_db(data_dir) ?? return (0, 0)
-    if !(store_exec_err(mut db, "BEGIN IMMEDIATE") is .None) { db.close(); return (0, 0) }
+    if !tw_begin_immediate_tx(mut db) { db.close(); return (0, 0) }
     let now_ns = std.sys.Clock.wall().ns
     let now_ms = now_ns / 1_000_000
     let fin_iso = std.time.format_rfc3339(std.sys.Clock.wall())
     let paused = tw_env_mode() == "paused" || tw_is_paused_tx(mut db)
-    let sql = "SELECT ${tw_select_job_cols()} FROM autoskill_task_jobs WHERE status IN ('claimed','running')"
+    let sql = "SELECT ${tw_select_job_cols()} FROM autoskill_task_jobs WHERE status IN ('queued','claimed','running')"
     let rs = db.query(sql) ?? { store_rollback_and_close(move db); return (0, 0) }
     let i: u64 = 0
     while i < rs.len() {
         let row = tw_decode_job_row(rs, i) ?? { i += 1; continue }
         i += 1
         let rec = tw_row_to_record(row)
+        if row.status == "queued" {
+            if !worker_is_deadline_expired(rec, now_ms) { continue }
+            let next_rev = row.revision + 1
+            let _ = db.exec_params(
+                "UPDATE autoskill_task_jobs SET status = 'blocked', revision = ?, claim_token = '', worker_id = '', lease_until_ms = 0, error_code = 'task_timeout', finished_at_ms = ? WHERE job_id = ? AND revision = ?",
+                [
+                    bsqlite.OwnedVal.Int(next_rev.to_i64()),
+                    bsqlite.OwnedVal.Int(now_ms),
+                    bsqlite.OwnedVal.text(row.job_id),
+                    bsqlite.OwnedVal.Int(row.revision.to_i64())
+                ]
+            ) ?? continue
+            let _ = tw_append_event_tx(mut db, row.project_id, WorkerEvent {
+                task_id: row.job_id.clone(),
+                kind: "deadline_reclaim",
+                revision: next_rev,
+                status: "blocked",
+                reason: "queued_deadline_expired",
+                mutated: true,
+                at_ms: now_ms
+            })
+            if tw_read_job_tx(mut db, row.job_id) is .Some(updated) {
+                let _ = tw_project_job_to_task_tx(mut db, updated, updated.run_id, fin_iso)
+                let _ = tw_update_run_status_tx(mut db, updated.run_id, "blocked", "task_timeout", updated.completed_steps, fin_iso)
+            }
+            interrupted += 1
+            continue
+        }
         if !worker_is_lease_expired(rec, now_ms) && !worker_is_deadline_expired(rec, now_ms) { continue }
         let mr = worker_mark_interrupted(rec, now_ms)
         if !mr.ok || mr.idempotent { continue }
@@ -1381,7 +1430,7 @@ priv fn tw_cancel_job(
     expected_rev: u64
 ) -> (u64, str) needs { std.sys.Clock, std.sys.Fs } {
     let db = tw_open_db(data_dir) ?? return (500, "{\"ok\":false,\"error\":\"db_open_failed\"}")
-    if !(store_exec_err(mut db, "BEGIN IMMEDIATE") is .None) { db.close(); return (503, "{\"ok\":false,\"error\":\"db_busy\"}") }
+    if !tw_begin_immediate_tx(mut db) { db.close(); return (503, "{\"ok\":false,\"error\":\"db_busy\"}") }
     let .Some(row) = tw_resolve_job_tx(mut db, job_or_task_id, req_project_id) else {
         store_rollback_and_close(move db)
         return (404, "{\"ok\":false,\"error\":\"job_not_found\"}")
@@ -1428,7 +1477,7 @@ priv fn tw_reconcile_job(
     is_final_step: bool
 ) -> (u64, str) needs { std.sys.Clock, std.sys.Fs } {
     let db = tw_open_db(data_dir) ?? return (500, "{\"ok\":false,\"error\":\"db_open_failed\"}")
-    if !(store_exec_err(mut db, "BEGIN IMMEDIATE") is .None) { db.close(); return (503, "{\"ok\":false,\"error\":\"db_busy\"}") }
+    if !tw_begin_immediate_tx(mut db) { db.close(); return (503, "{\"ok\":false,\"error\":\"db_busy\"}") }
     let .Some(row) = tw_resolve_job_tx(mut db, job_or_task_id, req_project_id) else {
         store_rollback_and_close(move db)
         return (404, "{\"ok\":false,\"error\":\"job_not_found\"}")
@@ -1707,7 +1756,7 @@ priv fn worker_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Clock
             if parent_heartbeat != "" && !tw_parent_heartbeat_fresh(parent_heartbeat, TW_PARENT_HEARTBEAT_STALE_MS) { return 0 }
             let has_q = tw_has_marker(q_path)
             let has_a = tw_has_marker(a_path)
-            if has_a && tw_now_ms() - last_rec_ms >= 500 {
+            if (has_a || has_q) && tw_now_ms() - last_rec_ms >= 500 {
                 let _ = tw_recover_expired_leases(dir)
                 last_rec_ms = tw_now_ms()
             }

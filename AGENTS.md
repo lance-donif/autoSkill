@@ -20,21 +20,25 @@
 
 - **核心技术栈**：Blood `0.0.28` + `clang` + `lld` + Node.js `>=24.15.0` + `agent-browser`（浏览器子进程，通过 `AUTOSKILL_BROWSER_CLI_BIN` 指定）
 - **环境变量**：若 `blood` 不在 `PATH`，使用 `BLOOD_HOME=/tmp/blood-home`、`BLOOD_CC=clang` 与 `/tmp/blood-home/bin/blood`；数据库目录通过 `AUTOSKILL_DATA_DIR` 指定（默认 `<tmp>/autoskill-blood-data`）
-- **拉取依赖**：`blood pkg fetch`
+- **拉取依赖**：`blood pkg fetch`（升级用 `blood pkg update` + `blood rewrite --to <ver>`）
 - **静态检查与门禁**：`blood check` / `blood lint`（或 `./scripts/check.sh gate`）
-- **单元测试**：`blood test`（或 `./scripts/check.sh test`）
-- **VM 属性测试（PBT）**：`blood test --engine vm --seeds 0:50 -k "pbt:"`
+- **单元测试**：`blood test --timeout 30`（默认自动命中 verdict 缓存；排查慢用例用 `--slowest 15` 与 `BLOOD_TEST_PROFILE=1`）
+- **50-seed 属性测试（PBT，质量不变且提速百倍）**：**默认用原生编译引擎** `BLOOD_TEST_TIMEOUT_MS=30000 blood test --engine native --seeds 0:50 -k "pbt:"`（`./scripts/check.sh pbt`，与 VM 相同的 39 项 × 50 seeds = 1,950 组用例，避免在字节码解释器里硬跑大循环；注意 `--seeds` 模式用环境变量 `BLOOD_TEST_TIMEOUT_MS` 设全局超时，不支持裸 `--timeout 30`；仅在需要 `--trace` 单步回放定位反例时改用 `--engine vm`）
 - **非 release 运行**：`blood run autoskill_bin.main -- <subcommand> ...`（**除非用户明确要求，不要自动跑 `blood build --release`**）
-- **Blood 语法铁律**：详见 `skills/blood/SKILL.md`（仅 `//`/`///` 注释、无 `let mut`、无尾分号、显式 `pub`/`priv`、显式 capability `needs { ... } fails { ... }`）
+- **Blood `0.0.28` 语法与特性铁律**：详见 `skills/blood/SKILL.md` 与 `skills/blood/references/packages.md`（仅 `//`/`///` 注释、无 `let mut`、无尾分号、显式 `pub`/`priv`、显式 `needs { ... } fails { ... }`；大字符串拼接优先用 `std.bytes.Bytes.with_capacity`，热路径高频扫描先做 O(N) 字节预门控再走复杂匹配，所有 `BEGIN IMMEDIATE` 写事务必须走带退避重试的 `tw_begin_immediate_tx` / `store_open_tx_retry` 防止高并发 `db_busy` 超时，单测按需用 `std.sys.MemFs`/`std.sys.Clock.Test`）
 
-## 本地调试、日志与提速规范
+## 本地调试、日志与极速防死锁规范
 
-- **不动内核不重编**：改 `frontend/`、`plugin/`、`skills/` 均无需重编 `autoskill-blood.exe`（0 秒编译，重启/刷新即可生效）；改 `cli/*.blood` 先跑局部校验，确认通过后再编 exe。
-- **带进度条增量编译**：本地编 exe 统一用 `.\scripts\build-exe.ps1`（默认 `--dev --opt 0 --lto off --self-profile` + 按空闲内存自动限流 `BLOOD_JOBS` 防分页抖动 + 每 2 秒打印阶段与内存；切勿在低空闲内存时拉满 16 核或同时并发跑多个 `blood` 进程导致缓存锁竞争）。
-- **三层极速测试（替代日常硬跑 10 分钟全量 gate）**：
-  - **L0 内环（秒级）**：`.\scripts\test-fast.ps1 -Tier L0`（按改动文件跑 `blood check` + `--engine vm` 局部单测或并行纯 JS 契约单测）。
-  - **L1 冒烟（数十秒）**：`.\scripts\test-fast.ps1 -Tier L1`（`blood test --engine vm --seeds 0:1 -k "pbt:"` 替代 `--engine native` 避免冷编测试程序，配合并行 JS 单测与回放契约）。
-  - **L2 门禁（交付前跑一次）**：`.\scripts\test-fast.ps1 -Tier L2`（完整 `check`/`lint`/`test` + 50-seed VM PBT）。
+- **不动内核不重编**：改 `frontend/`、`plugin/`、`autoSkill/`、`skills/` 均无需重编 `autoskill-blood(.exe)`（0 秒编译，重启/刷新即可生效）；改 `cli/*.blood` 先跑局部 `blood check` + `blood test <file>`，确认通过后再编二进制。
+- **单进程防锁与超时兜底**：切勿同时并发运行多个 `blood` 进程（避免 compiler store 缓存锁竞争）；常规 `blood test` 带 `--timeout 30`，带 `--seeds` 的 PBT 统一通过 `BLOOD_TEST_TIMEOUT_MS=30000` 兜底，防止异常用例无限挂起。
+- **Node 回归并行与防竞态铁律**：
+  - 25 套 Node 回归均使用 `mkdtempSync` 独立数据目录 + `port: 0` 随机端口，统一用 **`node --test --test-concurrency=4`** 并行跑（比串行快 3～5 倍）；
+  - 严禁在测试里用 `workspace: 'demo'` 等相对路径污染仓库根目录，严禁用盲目 `setTimeout(120)` 赌异步 worker 时序（必须用事件 Promise 门闩对齐状态），批量建库必须包在单次 `BEGIN ... COMMIT` 事务内。
+- **三层极速测试（替代旧版 8 分钟 VM 硬跑）**：
+  - **L0 内环（1～3 秒）**：`blood check` + `blood test --timeout 30 <改动文件>` 或 `node --test --test-concurrency=4 <相关测试>`（Windows 可用 `.\scripts\test-fast.ps1 -Tier L0`）。
+  - **L1 冒烟（3～8 秒）**：`blood check` + `BLOOD_TEST_TIMEOUT_MS=30000 blood test --engine native --seeds 0:50 -k "pbt:"` + 并行纯 JS 契约单测（Windows 可用 `.\scripts\test-fast.ps1 -Tier L1`）。
+  - **L2 全量门禁（交付前跑一次，约 20～30 秒）**：`./scripts/check.sh gate`（`check` + `lint` + 全量单测 267 项 + 50-seed 原生 PBT 1,950 组）+ `node --test --test-concurrency=4` 全量回归（Windows 可用 `.\scripts\test-fast.ps1 -Tier L2`）。
+- **带进度条增量编译（Windows）**：本地编 exe 统一用 `.\scripts\build-exe.ps1`（默认 `--dev --opt 0 --lto off --self-profile` + 按空闲内存自动限流 `BLOOD_JOBS` 防分页抖动）。
 - **统一脱敏日志定位**：插件以管道采集后端 `stdout`/`stderr` 与内嵌 worker `stderr`，脱敏写入 `<AUTOSKILL_DATA_DIR>/logs/autoskill-server.jsonl`（5MB 自动轮转）并在 DSH 仪表盘卡片直显；本地排障用 `.\scripts\dev-logs.ps1 -Follow`（或设 `AUTOSKILL_LOG_LEVEL=info|debug` 查看全部 API 请求耗时）。
 - **Windows 本地必查两项**：1）全局 npm 安装的 `agent-browser` 需指向原生 `agent-browser-win32-x64.exe`（入口脚本与插件已自动探测，`autoskill doctor` 返回 exit `0`）；2）旧版 `legacy_kv`（`user_version=0`）库需先执行 `db migrate` 升级为 v2 WAL 格式，避免写操作报 `migration_required`。
 - **提示词资产**：Blood / E2E / DSH 调试与智能体水平验收提示词统一维护在 `docs/prompts/local-debug-prompts.md`。

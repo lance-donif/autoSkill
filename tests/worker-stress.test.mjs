@@ -212,6 +212,9 @@ test('active slow worker load: /api/state-revision & /api/tasks stay <100ms p95,
   let slowHits = 0;
   let slowRelease;
   const slowStarted = new Promise((res) => { slowRelease = res; });
+  let batchStartedResolve;
+  const batchStarted = new Promise((res) => { batchStartedResolve = res; });
+  let batchEndResponse = null;
   const sockets = [];
   const target = createServer((q, r) => {
     slowHits++;
@@ -220,7 +223,12 @@ test('active slow worker load: /api/state-revision & /api/tasks stay <100ms p95,
       slowRelease();
       setTimeout(() => { if (!r.destroyed) r.end('ok'); }, 900);
     } else if (q.url === '/batch-slow') {
-      setTimeout(() => { if (!r.destroyed) r.end('ok'); }, 450);
+      batchStartedResolve();
+      const timer = setTimeout(() => { if (!r.destroyed) r.end('ok'); }, 2000);
+      batchEndResponse = () => {
+        clearTimeout(timer);
+        if (!r.destroyed) r.end('ok');
+      };
     } else {
       r.end('ok');
     }
@@ -309,15 +317,16 @@ test('active slow worker load: /api/state-revision & /api/tasks stay <100ms p95,
   assert.equal(job.json?.status, 'passed');
   assert.equal(slowHits, 1);
 
-  // Mid-batch cancel: enqueue 2-case batch, cancel during case 1 -> case 2 never executes.
+  // Mid-batch cancel: enqueue 2-case batch, wait until case 1 is actually in flight, cancel -> case 2 never executes.
   const hitsBefore = slowHits;
   const bEnq = await req('/api/tasks/t_batch/run', { method: 'POST', body: {} });
   assert.equal(bEnq.status, 202, bEnq.text);
-  await new Promise((r) => setTimeout(r, 120));
+  await Promise.race([batchStarted, new Promise((_, rej) => setTimeout(() => rej(new Error('batch-slow not hit')), 5000))]);
   const cRes = await req(`/api/tasks/jobs/${bEnq.json.job_id}/cancel`, { method: 'POST', body: {} });
   assert.equal(cRes.status, 200, cRes.text);
   assert.equal(cRes.json?.status, 'cancelled');
-  await new Promise((r) => setTimeout(r, 650));
+  batchEndResponse?.();
+  await new Promise((r) => setTimeout(r, 150));
   const afterCancel = await req(`/api/tasks/jobs/${bEnq.json.job_id}`);
   assert.equal(afterCancel.json?.status, 'cancelled');
   assert.equal(slowHits, hitsBefore + 1, 'second case in batch must NOT execute after cancel');

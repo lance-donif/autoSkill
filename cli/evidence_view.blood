@@ -347,7 +347,9 @@ priv fn ev_serialize_graph_nodes_json(g: EvStepGraph, case_id: str) -> (str, u64
         return ("[]", 0, 0, false)
     }
     let safe_cid = scrub_text(case_id, 128)
-    let out = "["
+    let est_nodes = if g.nodes.len() < g.max_nodes { g.nodes.len() } else { g.max_nodes }
+    let out = std.bytes.Bytes.with_capacity(est_nodes * 256u64 + 64u64)
+    out.push_str("[")
     // frame: (kind: 0=open, 1=close, pos, depth, is_first_sibling)
     let frames: Vec<(u8, u64, u64, bool)> = []
     let rj = g.roots.len()
@@ -361,20 +363,20 @@ priv fn ev_serialize_graph_nodes_json(g: EvStepGraph, case_id: str) -> (str, u64
     while frames.len() > 0 {
         let (kind, pos, depth, is_first) = frames.pop() ?? break
         if kind == 1u8 {
-            out.push("]}")
+            out.push_str("]}")
             continue
         }
         if depth > g.max_depth || emitted >= g.max_nodes {
             truncated = true
             continue
         }
-        if !is_first { out.push(",") }
+        if !is_first { out.push_str(",") }
         let st = g.nodes[pos]
         let an = g.anomaly[pos]
         let node_id = "${st.run_id}:${st.step_index}"
         let node_kind = if st.role != "" { st.role.clone() } else { st.action.clone() }
         let lbl = if st.role != "" { "${st.role}:${st.action}" } else { st.action.clone() }
-        out.push("{\"node_id\":${std.json.encode(node_id)},\"node_kind\":${std.json.encode(node_kind)},\"label\":${std.json.encode(lbl)},\"route_pattern\":\"\",\"reused_by_count\":0,\"cases\":[${std.json.encode(safe_cid)}],\"run_id\":${std.json.encode(st.run_id)},\"step_index\":${st.step_index},\"parent_step_index\":${st.parent_step_index},\"role\":${std.json.encode(st.role)},\"action\":${std.json.encode(st.action)},\"status\":${std.json.encode(st.status)},\"error_code\":${std.json.encode(st.error_code)},\"evidence_path\":${std.json.encode(st.evidence_path)},\"recorded_at\":${std.json.encode(st.recorded_at)},\"anomaly\":${std.json.encode(an)},\"children\":[")
+        out.push_str("{\"node_id\":${std.json.encode(node_id)},\"node_kind\":${std.json.encode(node_kind)},\"label\":${std.json.encode(lbl)},\"route_pattern\":\"\",\"reused_by_count\":0,\"cases\":[${std.json.encode(safe_cid)}],\"run_id\":${std.json.encode(st.run_id)},\"step_index\":${st.step_index},\"parent_step_index\":${st.parent_step_index},\"role\":${std.json.encode(st.role)},\"action\":${std.json.encode(st.action)},\"status\":${std.json.encode(st.status)},\"error_code\":${std.json.encode(st.error_code)},\"evidence_path\":${std.json.encode(st.evidence_path)},\"recorded_at\":${std.json.encode(st.recorded_at)},\"anomaly\":${std.json.encode(an)},\"children\":[")
         emitted += 1
         frames.push((1u8, pos, depth, is_first))
         if depth == u64.MAX {
@@ -402,10 +404,10 @@ priv fn ev_serialize_graph_nodes_json(g: EvStepGraph, case_id: str) -> (str, u64
             }
         }
     }
-    out.push("]")
+    out.push_str("]")
     let omitted = if n >= emitted { n - emitted } else { 0 }
     if omitted > 0 { truncated = true }
-    (out, emitted, omitted, truncated)
+    (out.to_str() ?? "[]", emitted, omitted, truncated)
 }
 
 // ============================================================================

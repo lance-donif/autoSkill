@@ -26,16 +26,23 @@ shift || true
 
 cd "$WS_DIR"
 export BLOOD_HOME="${BLOOD_HOME:-/tmp/blood-home}"
+export BLOOD_TEST_TIMEOUT_MS="${BLOOD_TEST_TIMEOUT_MS:-30000}"
 
 case "$MODE" in
   version)
     "$BLOOD_BIN" --version
     ;;
   test)
-    "$BLOOD_BIN" test "$@"
+    "$BLOOD_BIN" test --timeout 30 "$@"
     ;;
   native)
-    "$BLOOD_BIN" test --engine native "$@"
+    "$BLOOD_BIN" test --engine native --timeout 30 "$@"
+    ;;
+  pbt)
+    "$BLOOD_BIN" test --engine native --seeds 0:50 -k "pbt:" "$@"
+    ;;
+  pbt-vm)
+    BLOOD_TEST_TIMEOUT_MS="${BLOOD_TEST_TIMEOUT_MS_VM:-120000}" "$BLOOD_BIN" test --engine vm --seeds 0:50 -k "pbt:" "$@"
     ;;
   check)
     "$BLOOD_BIN" check "$@"
@@ -46,11 +53,11 @@ case "$MODE" in
   gate)
     "$BLOOD_BIN" check "$@"
     "$BLOOD_BIN" lint "$@"
-    "$BLOOD_BIN" test "$@"
-    "$BLOOD_BIN" test --engine vm --seeds 0:50 -k "pbt:"
+    "$BLOOD_BIN" test --timeout 30 "$@"
+    "$BLOOD_BIN" test --engine native --seeds 0:50 -k "pbt:"
     ;;
   *)
-    echo "usage: $0 {version|test|native|check|lint|gate} [args...]" >&2
+    echo "usage: $0 {version|test|native|pbt|pbt-vm|check|lint|gate} [args...]" >&2
     exit 2
     ;;
 esac

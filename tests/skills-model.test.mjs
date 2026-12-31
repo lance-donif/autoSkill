@@ -66,6 +66,7 @@ test('skill report counts only current evidence and partitions failures', t => {
       "CREATE TABLE IF NOT EXISTS autoskill_recordings (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, case_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '', browser_session TEXT NOT NULL DEFAULT '', activity_revision INTEGER NOT NULL DEFAULT 0, step_count INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL DEFAULT 0)",
     ]) db.exec(ddl);
     db.exec('PRAGMA user_version = 4');
+    db.exec('BEGIN');
     db.prepare("INSERT OR REPLACE INTO autoskill_schema_meta (schema_version, checkpoint_id, state, updated_at) VALUES (4, 'init', 'ready', '')").run();
     db.prepare("INSERT OR REPLACE INTO autoskill_revisions (id, revision, updated_at) VALUES (1, 1, '')").run();
     db.prepare("INSERT OR REPLACE INTO autoskill_settings (id) VALUES (1)").run();
@@ -73,6 +74,7 @@ test('skill report counts only current evidence and partitions failures', t => {
     for (const c of state.cases || []) db.prepare('INSERT OR REPLACE INTO autoskill_cases (project_id, id, title, kind) VALUES (?, ?, ?, ?)').run(c.project_id || '', c.id, c.title || '', c.kind || 'ui');
     for (const r of state.runs || []) db.prepare('INSERT OR REPLACE INTO autoskill_runs (id, project_id, case_id, recording_id, status, reason, kind, completed_steps) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(r.id, r.project_id || '', r.case_id || '', r.recording_id || '', r.status || '', r.reason || '', r.kind || 'ui', Number(r.completed_steps || 0));
     for (const rc of state.recordings || []) db.prepare('INSERT OR REPLACE INTO autoskill_recordings (id, project_id, case_id, title, status, step_count) VALUES (?, ?, ?, ?, ?, ?)').run(rc.id, rc.project_id || '', rc.case_id || '', rc.title || '', rc.status || '', (rc.steps || []).length);
+    db.exec('COMMIT');
   } finally {
     db.close();
   }

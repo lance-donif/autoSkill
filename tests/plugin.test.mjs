@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
@@ -48,8 +51,10 @@ test('connection route, Skill, occupied port and lifecycle', async t => {
       fn({effect:ctx.effect,[dep]:dep==='skills'?{register}:{fetch:{register}}});
     },
   };
+  const demoWs = mkdtempSync(join(tmpdir(), 'autoskill-plugin-demo-'));
+  t.after(() => rmSync(demoWs, { recursive: true, force: true }));
   const request=once(server,'request');
-  apply(ctx,{port:server.address().port,workspace:'demo'});
+  apply(ctx,{port:server.address().port,workspace:demoWs});
   assert.equal(route.path,'/api/autoskill.host');
   assert.equal(routes.size, 1);
   assert.equal(skill.name,'autoskill');
@@ -478,18 +483,20 @@ test('unset AUTOSKILL_HOST_TOKEN disables bearer gate while keeping loopback and
   const envNoToken = buildRuntimeEnv('/tmp/ws-no-token', '');
   assert.equal('AUTOSKILL_HOST_TOKEN' in envNoToken, false);
 
+  const ws = mkdtempSync(join(tmpdir(), 'autoskill-plugin-notok-'));
+  t.after(() => rmSync(ws, { recursive: true, force: true }));
   let receivedAuth = null;
   const server = createServer((req, res) => {
     receivedAuth = req.headers.authorization || '';
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, store: 'bsqlite', root: process.cwd(), data_id: 'd1' }));
+    res.end(JSON.stringify({ ok: true, store: 'bsqlite', root: ws, data_id: 'd1' }));
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => server.close());
   const port = server.address().port;
 
-  assert.equal(await probeServer({ host: '127.0.0.1', port, workspace: process.cwd() }, 2000, 'tok-abc'), 'ready');
+  assert.equal(await probeServer({ host: '127.0.0.1', port, workspace: ws }, 2000, 'tok-abc'), 'ready');
   assert.equal(receivedAuth, 'Bearer tok-abc');
 
   let route = null;
@@ -502,7 +509,7 @@ test('unset AUTOSKILL_HOST_TOKEN disables bearer gate while keeping loopback and
       }
     },
   };
-  apply(ctx, { autoStart: false, port, workspace: process.cwd() });
+  apply(ctx, { autoStart: false, port, workspace: ws });
   const okRes = await route.fetch(new Request('http://127.0.0.1/api/autoskill.host'));
   assert.equal(okRes.status, 200);
   const okBody = await okRes.json();
@@ -781,7 +788,9 @@ test('webServer prefix /autoskill-ui enforces owner auth, host boundary, travers
       }
     },
   };
-  apply(ctx, { autoStart: false, port, workspace: process.cwd() });
+  const proxyWs = mkdtempSync(join(tmpdir(), 'autoskill-plugin-proxy-'));
+  t.after(() => rmSync(proxyWs, { recursive: true, force: true }));
+  apply(ctx, { autoStart: false, port, workspace: proxyWs });
   assert.equal(hostRoute.path, '/api/autoskill.host');
   assert.equal(webEntry.kind, 'prefix');
   assert.equal(webEntry.path, '/autoskill-ui');

@@ -20,7 +20,7 @@ env:
 
 jobs:
   blood-gate:
-    name: Blood check, lint, unit & VM PBT
+    name: Blood check, lint, unit & native PBT
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -140,7 +140,7 @@ jobs:
           export AUTOSKILL_BLOOD_BIN="$RUNNER_TEMP/autoskill-ci-dev"
           export AUTOSKILL_DATA_DIR="$RUNNER_TEMP/autoskill-ci-data"
           blood build autoskill_bin.main --dev -o "$AUTOSKILL_BLOOD_BIN"
-          node --test --test-concurrency=1 \
+          node --test --test-concurrency=4 \
             tests/plugin.test.mjs \
             tests/frontend-e2e-contract.test.mjs \
             tests/navigation-model.test.mjs \
