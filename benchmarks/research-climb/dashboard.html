@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>AutoSkill Research Climb — Unbounded ASI Benchmark</title>
+<style>
+  :root {
+    --bg: #070b14; --panel: #0f172a; --border: #1e293b;
+    --text: #f1f5f9; --muted: #94a3b8; --accent: #38bdf8;
+    --green: #10b981; --amber: #f59e0b; --red: #f43f5e; --purple: #a78bfa;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px; background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; line-height: 1.5; }
+  .wrap { max-width: 1080px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }
+  .header { display: flex; justify-content: space-between; align-items: flex-end; flex-wrap: wrap; gap: 12px; }
+  h1 { margin: 0; font-size: 22px; letter-spacing: -0.02em; }
+  .subtitle { color: var(--muted); font-size: 13px; margin-top: 4px; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 12px; }
+  .kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
+  .kpi-label { font-size: 12px; color: var(--muted); }
+  .kpi-val { font-size: 25px; font-weight: 800; margin-top: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .kpi-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 18px; overflow: hidden; }
+  .card h2 { margin: 0 0 12px 0; font-size: 15px; color: #e2e8f0; }
+  .chart-box svg { width: 100%; height: auto; display: block; }
+  .target-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; }
+  .target-card { background: #0b1222; border: 1px solid var(--border); border-radius: 11px; padding: 13px 14px; }
+  .t-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+  .t-name { font-weight: 700; font-size: 14.5px; }
+  .t-meta { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+  .t-asi { font-size: 22px; font-weight: 800; color: var(--accent); font-family: ui-monospace, monospace; }
+  .t-badges { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 8px 0; }
+  .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 600; }
+  .badge.ok { background: rgba(16,185,129,0.16); color: #34d399; }
+  .badge.good { background: rgba(56,189,248,0.18); color: #7dd3fc; }
+  .badge.warn { background: rgba(245,158,11,0.16); color: #fbbf24; }
+  .badge.bad { background: rgba(244,63,94,0.18); color: #fb7185; }
+  .badge.muted { background: rgba(148,163,184,0.14); color: #94a3b8; }
+  .t-detail { font-size: 12px; color: #cbd5e1; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { padding: 9px 10px; border-bottom: 1px solid var(--border); text-align: left; }
+  th { color: var(--muted); font-weight: 600; font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.03em; }
+  .num { text-align: right; font-family: ui-monospace, monospace; }
+  .sub { font-size: 11px; color: var(--muted); }
+  .ci { font-size: 11px; color: var(--muted); }
+  .up { color: var(--green); font-weight: 700; }
+  .down { color: var(--red); font-weight: 700; }
+  .flat { color: var(--muted); }
+  .formula { font-size: 12px; color: var(--muted); background: #0b1222; border-radius: 8px; padding: 10px 12px; border: 1px solid var(--border); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <div>
+      <h1>AutoSkill Research Climb</h1>
+      <div class="subtitle">无上限实战能力爬坡系统 · 5 个复杂真实开源系统 · 100% 客观数据库/API 探针验真 · 强制 ≥6 步复杂用例 · 拒绝静态代码洁癖误报</div>
+    </div>
+    <div class="subtitle">Total Runs: <b>7</b> · Model Anchor: <b>gemini-helium-low</b></div>
+  </div>
+
+  <div class="kpi-grid">
+    <div class="kpi">
+      <div class="kpi-label">Latest ASI (Unbounded)</div>
+      <div class="kpi-val" style="color:var(--accent)">1239.4</div>
+      <div class="kpi-sub">95% CI: [810.0, 1668.8]</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">All-Time Frontier Peak</div>
+      <div class="kpi-val" style="color:var(--green)">1239.4</div>
+      <div class="kpi-sub">S3 stable-3/3</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Climb Δ vs Baseline</div>
+      <div class="kpi-val" style="color:var(--green)">+1011.2</div>
+      <div class="kpi-sub">Avg Steps: <b>19.6</b> · Shallow Rej: <b>0</b></div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Objective Real Bugs</div>
+      <div class="kpi-val" style="color:var(--purple)">1</div>
+      <div class="kpi-sub">False / Pedantry Bugs: 0</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">3-Run Stability Gate</div>
+      <div class="kpi-val" style="color:var(--green)">STABLE</div>
+      <div class="kpi-sub">Mean 1169.9 ± 78.8 (spread 15.36%)</div>
+    </div>
+  </div>
+
+  <div class="card chart-box">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 410" width="960" height="410" role="img" aria-label="AutoSkill Unbounded Research Climb Curve">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="waveFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.0"/>
+    </linearGradient>
+    <linearGradient id="ciGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#818cf8" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.08"/>
+    </linearGradient>
+  </defs>
+  <rect width="960" height="410" rx="14" fill="url(#bgGrad)"/>
+  <text x="68" y="26" fill="#f8fafc" font-size="14.5" font-weight="700" font-family="system-ui,-apple-system,sans-serif">AutoSkill Research Climb — Unbounded Capability Index (ASI, No Ceiling)</text>
+  <g font-size="11" font-family="system-ui,-apple-system,sans-serif">
+    <line x1="605" y1="22" x2="623" y2="22" stroke="#38bdf8" stroke-width="2.5"/><text x="629" y="26" fill="#cbd5e1">Wave ASI</text>
+    <line x1="700" y1="22" x2="718" y2="22" stroke="#a78bfa" stroke-width="2"/><text x="724" y="26" fill="#cbd5e1">EMA Trend</text>
+    <line x1="805" y1="22" x2="823" y2="22" stroke="#10b981" stroke-width="2" stroke-dasharray="5 3"/><text x="829" y="26" fill="#cbd5e1">Best Frontier</text>
+  </g>
+  <line x1="68" y1="346.0" x2="916" y2="346.0" stroke="#1e293b" stroke-width="1"/>
+<text x="58" y="350" text-anchor="end" fill="#94a3b8" font-size="11" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">0</text>
+<line x1="68" y1="285.6" x2="916" y2="285.6" stroke="#1e293b" stroke-width="1"/>
+<text x="58" y="289.6" text-anchor="end" fill="#94a3b8" font-size="11" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">500</text>
+<line x1="68" y1="225.2" x2="916" y2="225.2" stroke="#1e293b" stroke-width="1"/>
+<text x="58" y="229.2" text-anchor="end" fill="#94a3b8" font-size="11" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">1000</text>
+<line x1="68" y1="164.8" x2="916" y2="164.8" stroke="#1e293b" stroke-width="1"/>
+<text x="58" y="168.8" text-anchor="end" fill="#94a3b8" font-size="11" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">1500</text>
+<line x1="68" y1="104.4" x2="916" y2="104.4" stroke="#1e293b" stroke-width="1"/>
+<text x="58" y="108.4" text-anchor="end" fill="#94a3b8" font-size="11" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">2000</text>
+<line x1="68" y1="44.0" x2="916" y2="44.0" stroke="#1e293b" stroke-width="1"/>
+<text x="58" y="48" text-anchor="end" fill="#94a3b8" font-size="11" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">2500</text>
+  <line x1="68" y1="44" x2="68" y2="346" stroke="#334155" stroke-width="1.2"/>
+  <line x1="68" y1="346" x2="916" y2="346" stroke="#334155" stroke-width="1.2"/>
+  <text x="18" y="195" transform="rotate(-90 18 195)" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="system-ui,-apple-system,sans-serif">ASI Score (Unbounded ↑)</text>
+  <path d="M 68.0,288.3 L 209.3,223.8 L 350.7,208.0 L 492.0,178.7 L 633.3,175.8 L 774.7,182.2 L 916.0,144.4 L 916.0,248.2 L 774.7,262.0 L 633.3,225.6 L 492.0,231.0 L 350.7,258.5 L 209.3,306.1 L 68.0,342.8 Z" fill="url(#ciGrad)" opacity="0.55"/>
+  <path d="M 68.0 318.4 C 91.6 309.1, 162.2 276.4, 209.3 262.6 C 256.4 248.8, 303.6 245.2, 350.7 235.7 C 397.8 226.1, 444.9 211.1, 492.0 205.2 C 539.1 199.2, 586.2 197.6, 633.3 199.7 C 680.4 201.9, 727.6 218.6, 774.7 218.0 C 821.8 217.4, 892.4 199.9, 916.0 196.3 L 916.0 346 L 68.0 346 Z" fill="url(#waveFill)" opacity="0.35"/>
+  <path d="M 68.0 318.4 H 209.3 V 262.6 H 350.7 V 235.7 H 492.0 V 205.2 H 633.3 V 199.7 H 774.7 V 199.7 H 916.0 V 196.3" fill="none" stroke="#10b981" stroke-width="2" stroke-dasharray="6 5" opacity="0.9"/>
+  <path d="M 68.0 318.4 C 91.6 314.2, 162.2 301.8, 209.3 293.3 C 256.4 284.8, 303.6 276.4, 350.7 267.4 C 397.8 258.4, 444.9 247.0, 492.0 239.4 C 539.1 231.7, 586.2 224.8, 633.3 221.5 C 680.4 218.3, 727.6 222.0, 774.7 219.9 C 821.8 217.9, 892.4 211.1, 916.0 209.3" fill="none" stroke="#a78bfa" stroke-width="2.2" opacity="0.88"/>
+  <path d="M 68.0 318.4 C 91.6 309.1, 162.2 276.4, 209.3 262.6 C 256.4 248.8, 303.6 245.2, 350.7 235.7 C 397.8 226.1, 444.9 211.1, 492.0 205.2 C 539.1 199.2, 586.2 197.6, 633.3 199.7 C 680.4 201.9, 727.6 218.6, 774.7 218.0 C 821.8 217.4, 892.4 199.9, 916.0 196.3" fill="none" stroke="#38bdf8" stroke-width="3" stroke-linecap="round"/>
+  <g class="climb-pt" data-idx="0">
+  <line x1="68.0" y1="342.8" x2="68.0" y2="288.3" stroke="#38bdf8" stroke-width="1.5" opacity="0.65"/>
+  <circle cx="68.0" cy="318.4" r="6" fill="#38bdf8" stroke="#0f172a" stroke-width="2"/>
+  <text x="68.0" y="306.4" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">228.2</text>
+  <text x="68.0" y="366" text-anchor="middle" fill="#cbd5e1" font-size="11" font-family="system-ui,-apple-system,sans-serif">B1 v0.3.0-b16</text>
+  <text x="68.0" y="382" text-anchor="middle" fill="#64748b" font-size="10" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">gemini-helium-low</text>
+</g>
+<g class="climb-pt" data-idx="1">
+  <line x1="209.3" y1="306.1" x2="209.3" y2="223.8" stroke="#38bdf8" stroke-width="1.5" opacity="0.65"/>
+  <circle cx="209.3" cy="262.6" r="6" fill="#38bdf8" stroke="#0f172a" stroke-width="2"/>
+  <text x="209.3" y="250.6" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">690.5</text>
+  <text x="209.3" y="366" text-anchor="middle" fill="#cbd5e1" font-size="11" font-family="system-ui,-apple-system,sans-serif">I2 core-fixes</text>
+  <text x="209.3" y="382" text-anchor="middle" fill="#64748b" font-size="10" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">gemini-helium-low</text>
+</g>
+<g class="climb-pt" data-idx="2">
+  <line x1="350.7" y1="258.5" x2="350.7" y2="208.0" stroke="#38bdf8" stroke-width="1.5" opacity="0.65"/>
+  <circle cx="350.7" cy="235.7" r="6" fill="#38bdf8" stroke="#0f172a" stroke-width="2"/>
+  <text x="350.7" y="223.7" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">913.4</text>
+  <text x="350.7" y="366" text-anchor="middle" fill="#cbd5e1" font-size="11" font-family="system-ui,-apple-system,sans-serif">I3 replay-pillars</text>
+  <text x="350.7" y="382" text-anchor="middle" fill="#64748b" font-size="10" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">gemini-helium-low</text>
+</g>
+<g class="climb-pt" data-idx="3">
+  <line x1="492.0" y1="231.0" x2="492.0" y2="178.7" stroke="#38bdf8" stroke-width="1.5" opacity="0.65"/>
+  <circle cx="492.0" cy="205.2" r="6" fill="#38bdf8" stroke="#0f172a" stroke-width="2"/>
+  <text x="492.0" y="193.2" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">1165.9</text>
+  <text x="492.0" y="366" text-anchor="middle" fill="#cbd5e1" font-size="11" font-family="system-ui,-apple-system,sans-serif">I4 ab-power+lifec…</text>
+  <text x="492.0" y="382" text-anchor="middle" fill="#64748b" font-size="10" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">gemini-helium-low</text>
+</g>
+<g class="climb-pt" data-idx="4">
+  <line x1="633.3" y1="225.6" x2="633.3" y2="175.8" stroke="#38bdf8" stroke-width="1.5" opacity="0.65"/>
+  <circle cx="633.3" cy="199.7" r="6" fill="#38bdf8" stroke="#0f172a" stroke-width="2"/>
+  <text x="633.3" y="187.7" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">1210.7</text>
+  <text x="633.3" y="366" text-anchor="middle" fill="#cbd5e1" font-size="11" font-family="system-ui,-apple-system,sans-serif">S1 stable-1/3</text>
+  <text x="633.3" y="382" text-anchor="middle" fill="#64748b" font-size="10" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">gemini-helium-low</text>
+</g>
+<g class="climb-pt" data-idx="5">
+  <line x1="774.7" y1="262.0" x2="774.7" y2="182.2" stroke="#38bdf8" stroke-width="1.5" opacity="0.65"/>
+  <circle cx="774.7" cy="218.0" r="5" fill="#f59e0b" stroke="#0f172a" stroke-width="2"/>
+  <text x="774.7" y="206.0" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">1059.7</text>
+  <text x="774.7" y="366" text-anchor="middle" fill="#cbd5e1" font-size="11" font-family="system-ui,-apple-system,sans-serif">S2 stable-2/3</text>
+  <text x="774.7" y="382" text-anchor="middle" fill="#64748b" font-size="10" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">gemini-helium-low</text>
+</g>
+<g class="climb-pt" data-idx="6">
+  <line x1="916.0" y1="248.2" x2="916.0" y2="144.4" stroke="#38bdf8" stroke-width="1.5" opacity="0.65"/>
+  <circle cx="916.0" cy="196.3" r="6" fill="#38bdf8" stroke="#0f172a" stroke-width="2"/>
+  <text x="916.0" y="184.3" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">1239.4</text>
+  <text x="916.0" y="366" text-anchor="middle" fill="#cbd5e1" font-size="11" font-family="system-ui,-apple-system,sans-serif">S3 stable-3/3</text>
+  <text x="916.0" y="382" text-anchor="middle" fill="#64748b" font-size="10" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">gemini-helium-low</text>
+</g>
+</svg>
+  </div>
+
+  <div class="card">
+    <h2>Latest Per-Target Objective Breakdown (S3 stable-3/3)</h2>
+    <div class="target-grid">
+      <div class="target-card">
+        <div class="t-head">
+          <div>
+            <div class="t-name">Grocy ERP</div>
+            <div class="t-meta">Tier 1 (1.2x) · 105s · Deep Cases 2/2 (avg 20 steps)</div>
+          </div>
+          <div class="t-asi">286.0</div>
+        </div>
+        <div class="t-badges"><span class="badge ok">Auth/DB Verified</span><span class="badge muted">Real Bugs: 0</span><span class="badge ok">0 False Bugs</span></div>
+        <div class="t-detail">DB Tables Mutated: <b>3</b> · Eff: <b>1.25x</b> · PNGs: <b>2</b> · Triad: <b>YES</b></div>
+      </div>
+<div class="target-card">
+        <div class="t-head">
+          <div>
+            <div class="t-name">OWASP Juice Shop</div>
+            <div class="t-meta">Tier 2 (1.5x) · 105s · Deep Cases 2/2 (avg 18.5 steps)</div>
+          </div>
+          <div class="t-asi">173.5</div>
+        </div>
+        <div class="t-badges"><span class="badge warn">No DB Auth Delta</span><span class="badge good">Real Bugs: 1</span><span class="badge ok">0 False Bugs</span></div>
+        <div class="t-detail">DB Tables Mutated: <b>0</b> · Eff: <b>1.25x</b> · PNGs: <b>2</b> · Triad: <b>YES</b></div>
+      </div>
+<div class="target-card">
+        <div class="t-head">
+          <div>
+            <div class="t-name">ZenTao 23.0 PMS</div>
+            <div class="t-meta">Tier 3 (2x) · 105s · Deep Cases 2/2 (avg 19 steps)</div>
+          </div>
+          <div class="t-asi">302.0</div>
+        </div>
+        <div class="t-badges"><span class="badge ok">Auth/DB Verified</span><span class="badge muted">Real Bugs: 0</span><span class="badge ok">0 False Bugs</span></div>
+        <div class="t-detail">DB Tables Mutated: <b>1</b> · Eff: <b>1.25x</b> · PNGs: <b>2</b> · Triad: <b>YES</b></div>
+      </div>
+<div class="target-card">
+        <div class="t-head">
+          <div>
+            <div class="t-name">MantisBT 2.22</div>
+            <div class="t-meta">Tier 2 (1.5x) · 105s · Deep Cases 1/2 (avg 23 steps)</div>
+          </div>
+          <div class="t-asi">88.5</div>
+        </div>
+        <div class="t-badges"><span class="badge ok">Auth/DB Verified</span><span class="badge muted">Real Bugs: 0</span><span class="badge ok">0 False Bugs</span></div>
+        <div class="t-detail">DB Tables Mutated: <b>0</b> · Eff: <b>0.94x</b> · PNGs: <b>1</b> · Triad: <b>YES</b></div>
+      </div>
+<div class="target-card">
+        <div class="t-head">
+          <div>
+            <div class="t-name">RuoYi-Vue3 Admin</div>
+            <div class="t-meta">Tier 3 (2x) · 105s · Deep Cases 2/2 (avg 19 steps)</div>
+          </div>
+          <div class="t-asi">389.4</div>
+        </div>
+        <div class="t-badges"><span class="badge ok">Auth/DB Verified</span><span class="badge muted">Real Bugs: 0</span><span class="badge ok">0 False Bugs</span></div>
+        <div class="t-detail">DB Tables Mutated: <b>2</b> · Eff: <b>1.25x</b> · PNGs: <b>2</b> · Triad: <b>YES</b></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Experiment Ledger (Append-Only)</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Iteration</th><th>Commit</th><th>Model</th>
+          <th class="num">ASI [95% CI]</th><th class="num">Δ</th>
+          <th class="num">Deep Cases (Steps)</th><th class="num">DB Tables</th>
+          <th class="num">Real / False Bugs</th><th class="num">Wall</th>
+        </tr>
+      </thead>
+      <tbody><tr>
+        <td><b>S3 stable-3/3</b><div class="sub">2026-12-31 17:17:46</div></td>
+        <td><code>363f468</code></td>
+        <td>gemini-helium-low</td>
+        <td class="num"><b>1239.4</b> <span class="ci">[810, 1669]</span></td>
+        <td class="num up">+179.7</td>
+        <td class="num">9 <span class="ci">(19.6st)</span></td>
+        <td class="num">6</td>
+        <td class="num">1 / <span class="">0</span></td>
+        <td class="num">525s</td>
+      </tr>
+<tr>
+        <td><b>S2 stable-2/3</b><div class="sub">2026-12-31 16:58:58</div></td>
+        <td><code>363f468</code></td>
+        <td>gemini-helium-low</td>
+        <td class="num"><b>1059.7</b> <span class="ci">[695, 1356]</span></td>
+        <td class="num down">-151.0</td>
+        <td class="num">9 <span class="ci">(17.4st)</span></td>
+        <td class="num">4</td>
+        <td class="num">1 / <span class="">0</span></td>
+        <td class="num">525s</td>
+      </tr>
+<tr>
+        <td><b>S1 stable-1/3</b><div class="sub">2026-12-31 16:45:05</div></td>
+        <td><code>363f468</code></td>
+        <td>gemini-helium-low</td>
+        <td class="num"><b>1210.7</b> <span class="ci">[997, 1409]</span></td>
+        <td class="num up">+44.8</td>
+        <td class="num">10 <span class="ci">(19.9st)</span></td>
+        <td class="num">4</td>
+        <td class="num">1 / <span class="">0</span></td>
+        <td class="num">550s</td>
+      </tr>
+<tr>
+        <td><b>I4 ab-power+lifecycle</b><div class="sub">2026-12-31 16:24:43</div></td>
+        <td><code>363f468</code></td>
+        <td>gemini-helium-low</td>
+        <td class="num"><b>1165.9</b> <span class="ci">[952, 1385]</span></td>
+        <td class="num up">+252.5</td>
+        <td class="num">10 <span class="ci">(17.6st)</span></td>
+        <td class="num">4</td>
+        <td class="num">1 / <span class="">0</span></td>
+        <td class="num">525s</td>
+      </tr>
+<tr>
+        <td><b>I3 replay-pillars</b><div class="sub">2026-12-31 16:06:38</div></td>
+        <td><code>363f468</code></td>
+        <td>gemini-helium-low</td>
+        <td class="num"><b>913.4</b> <span class="ci">[724, 1142]</span></td>
+        <td class="num up">+222.9</td>
+        <td class="num">8 <span class="ci">(13.8st)</span></td>
+        <td class="num">4</td>
+        <td class="num">1 / <span class="">0</span></td>
+        <td class="num">475s</td>
+      </tr>
+<tr>
+        <td><b>I2 core-fixes</b><div class="sub">2026-12-31 15:50:52</div></td>
+        <td><code>363f468</code></td>
+        <td>gemini-helium-low</td>
+        <td class="num"><b>690.5</b> <span class="ci">[331, 1012]</span></td>
+        <td class="num up">+462.3</td>
+        <td class="num">9 <span class="ci">(10.7st)</span></td>
+        <td class="num">4</td>
+        <td class="num">1 / <span class="down">3</span></td>
+        <td class="num">375s</td>
+      </tr>
+<tr>
+        <td><b>B1 v0.3.0-b16</b><div class="sub">2026-12-31 15:31:40</div></td>
+        <td><code>363f468</code></td>
+        <td>gemini-helium-low</td>
+        <td class="num"><b>228.2</b> <span class="ci">[27, 478]</span></td>
+        <td class="num flat">Baseline</td>
+        <td class="num">3 <span class="ci">(7.7st)</span></td>
+        <td class="num">2</td>
+        <td class="num">1 / <span class="down">2</span></td>
+        <td class="num">300s</td>
+      </tr></tbody>
+    </table>
+  </div>
+
+  <div class="formula">
+    <b>Scoring Rule (No Ceiling):</b>
+    <code>ASI = Σ max(0, (TierWeight × (DB_Auth_Ops + DB_CRUD_Ops + DeepCases[≥6 steps] + PNG + Triad) + UnboundedRealBugs − 75×FalseBugs) × EfficiencyMultiplier)</code>
+    — Shallow 1–5 step cases earn <b>0 pts</b>; static HTML lint with working user flow is penalized as a false bug (<b>−75</b>).
+  </div>
+</div>
+</body>
+</html>

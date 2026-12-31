@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 410" width="960" height="410" role="img" aria-label="AutoSkill Unbounded Research Climb Curve">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="waveFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.0"/>
+    </linearGradient>
+    <linearGradient id="ciGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#818cf8" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.08"/>
+    </linearGradient>
+  </defs>
+  <rect width="960" height="410" rx="14" fill="url(#bgGrad)"/>
+  <text x="68" y="26" fill="#f8fafc" font-size="14.5" font-weight="700" font-family="system-ui,-apple-system,sans-serif">AutoSkill Research Climb — Unbounded Capability Index (ASI, No Ceiling)</text>
+  <g font-size="11" font-family="system-ui,-apple-system,sans-serif">
+    <line x1="605" y1="22" x2="623" y2="22" stroke="#38bdf8" stroke-width="2.5"/><text x="629" y="26" fill="#cbd5e1">Wave ASI</text>
+    <line x1="700" y1="22" x2="718" y2="22" stroke="#a78bfa" stroke-width="2"/><text x="724" y="26" fill="#cbd5e1">EMA Trend</text>
+    <line x1="805" y1="22" x2="823" y2="22" stroke="#10b981" stroke-width="2" stroke-dasharray="5 3"/><text x="829" y="26" fill="#cbd5e1">Best Frontier</text>
+  </g>
+  <line x1="68" y1="346.0" x2="916" y2="346.0" stroke="#1e293b" stroke-width="1"/>
+<text x="58" y="350" text-anchor="end" fill="#94a3b8" font-size="11" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">0</text>
+<line x1="68" y1="285.6" x2="916" y2="285.6" stroke="#1e293b" stroke-width="1"/>
+<text x="58" y="289.6" text-anchor="end" fill="#94a3b8" font-size="11" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">500</text>
+<line x1="68" y1="225.2" x2="916" y2="225.2" stroke="#1e293b" stroke-width="1"/>
+<text x="58" y="229.2" text-anchor="end" fill="#94a3b8" font-size="11" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">1000</text>
+<line x1="68" y1="164.8" x2="916" y2="164.8" stroke="#1e293b" stroke-width="1"/>
+<text x="58" y="168.8" text-anchor="end" fill="#94a3b8" font-size="11" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">1500</text>
+<line x1="68" y1="104.4" x2="916" y2="104.4" stroke="#1e293b" stroke-width="1"/>
+<text x="58" y="108.4" text-anchor="end" fill="#94a3b8" font-size="11" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">2000</text>
+<line x1="68" y1="44.0" x2="916" y2="44.0" stroke="#1e293b" stroke-width="1"/>
+<text x="58" y="48" text-anchor="end" fill="#94a3b8" font-size="11" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">2500</text>
+  <line x1="68" y1="44" x2="68" y2="346" stroke="#334155" stroke-width="1.2"/>
+  <line x1="68" y1="346" x2="916" y2="346" stroke="#334155" stroke-width="1.2"/>
+  <text x="18" y="195" transform="rotate(-90 18 195)" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="system-ui,-apple-system,sans-serif">ASI Score (Unbounded ↑)</text>
+  <path d="M 68.0,288.3 L 209.3,223.8 L 350.7,208.0 L 492.0,178.7 L 633.3,175.8 L 774.7,182.2 L 916.0,144.4 L 916.0,248.2 L 774.7,262.0 L 633.3,225.6 L 492.0,231.0 L 350.7,258.5 L 209.3,306.1 L 68.0,342.8 Z" fill="url(#ciGrad)" opacity="0.55"/>
+  <path d="M 68.0 318.4 C 91.6 309.1, 162.2 276.4, 209.3 262.6 C 256.4 248.8, 303.6 245.2, 350.7 235.7 C 397.8 226.1, 444.9 211.1, 492.0 205.2 C 539.1 199.2, 586.2 197.6, 633.3 199.7 C 680.4 201.9, 727.6 218.6, 774.7 218.0 C 821.8 217.4, 892.4 199.9, 916.0 196.3 L 916.0 346 L 68.0 346 Z" fill="url(#waveFill)" opacity="0.35"/>
+  <path d="M 68.0 318.4 H 209.3 V 262.6 H 350.7 V 235.7 H 492.0 V 205.2 H 633.3 V 199.7 H 774.7 V 199.7 H 916.0 V 196.3" fill="none" stroke="#10b981" stroke-width="2" stroke-dasharray="6 5" opacity="0.9"/>
+  <path d="M 68.0 318.4 C 91.6 314.2, 162.2 301.8, 209.3 293.3 C 256.4 284.8, 303.6 276.4, 350.7 267.4 C 397.8 258.4, 444.9 247.0, 492.0 239.4 C 539.1 231.7, 586.2 224.8, 633.3 221.5 C 680.4 218.3, 727.6 222.0, 774.7 219.9 C 821.8 217.9, 892.4 211.1, 916.0 209.3" fill="none" stroke="#a78bfa" stroke-width="2.2" opacity="0.88"/>
+  <path d="M 68.0 318.4 C 91.6 309.1, 162.2 276.4, 209.3 262.6 C 256.4 248.8, 303.6 245.2, 350.7 235.7 C 397.8 226.1, 444.9 211.1, 492.0 205.2 C 539.1 199.2, 586.2 197.6, 633.3 199.7 C 680.4 201.9, 727.6 218.6, 774.7 218.0 C 821.8 217.4, 892.4 199.9, 916.0 196.3" fill="none" stroke="#38bdf8" stroke-width="3" stroke-linecap="round"/>
+  <g class="climb-pt" data-idx="0">
+  <line x1="68.0" y1="342.8" x2="68.0" y2="288.3" stroke="#38bdf8" stroke-width="1.5" opacity="0.65"/>
+  <circle cx="68.0" cy="318.4" r="6" fill="#38bdf8" stroke="#0f172a" stroke-width="2"/>
+  <text x="68.0" y="306.4" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">228.2</text>
+  <text x="68.0" y="366" text-anchor="middle" fill="#cbd5e1" font-size="11" font-family="system-ui,-apple-system,sans-serif">B1 v0.3.0-b16</text>
+  <text x="68.0" y="382" text-anchor="middle" fill="#64748b" font-size="10" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">gemini-helium-low</text>
+</g>
+<g class="climb-pt" data-idx="1">
+  <line x1="209.3" y1="306.1" x2="209.3" y2="223.8" stroke="#38bdf8" stroke-width="1.5" opacity="0.65"/>
+  <circle cx="209.3" cy="262.6" r="6" fill="#38bdf8" stroke="#0f172a" stroke-width="2"/>
+  <text x="209.3" y="250.6" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">690.5</text>
+  <text x="209.3" y="366" text-anchor="middle" fill="#cbd5e1" font-size="11" font-family="system-ui,-apple-system,sans-serif">I2 core-fixes</text>
+  <text x="209.3" y="382" text-anchor="middle" fill="#64748b" font-size="10" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">gemini-helium-low</text>
+</g>
+<g class="climb-pt" data-idx="2">
+  <line x1="350.7" y1="258.5" x2="350.7" y2="208.0" stroke="#38bdf8" stroke-width="1.5" opacity="0.65"/>
+  <circle cx="350.7" cy="235.7" r="6" fill="#38bdf8" stroke="#0f172a" stroke-width="2"/>
+  <text x="350.7" y="223.7" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">913.4</text>
+  <text x="350.7" y="366" text-anchor="middle" fill="#cbd5e1" font-size="11" font-family="system-ui,-apple-system,sans-serif">I3 replay-pillars</text>
+  <text x="350.7" y="382" text-anchor="middle" fill="#64748b" font-size="10" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">gemini-helium-low</text>
+</g>
+<g class="climb-pt" data-idx="3">
+  <line x1="492.0" y1="231.0" x2="492.0" y2="178.7" stroke="#38bdf8" stroke-width="1.5" opacity="0.65"/>
+  <circle cx="492.0" cy="205.2" r="6" fill="#38bdf8" stroke="#0f172a" stroke-width="2"/>
+  <text x="492.0" y="193.2" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">1165.9</text>
+  <text x="492.0" y="366" text-anchor="middle" fill="#cbd5e1" font-size="11" font-family="system-ui,-apple-system,sans-serif">I4 ab-power+lifec…</text>
+  <text x="492.0" y="382" text-anchor="middle" fill="#64748b" font-size="10" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">gemini-helium-low</text>
+</g>
+<g class="climb-pt" data-idx="4">
+  <line x1="633.3" y1="225.6" x2="633.3" y2="175.8" stroke="#38bdf8" stroke-width="1.5" opacity="0.65"/>
+  <circle cx="633.3" cy="199.7" r="6" fill="#38bdf8" stroke="#0f172a" stroke-width="2"/>
+  <text x="633.3" y="187.7" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">1210.7</text>
+  <text x="633.3" y="366" text-anchor="middle" fill="#cbd5e1" font-size="11" font-family="system-ui,-apple-system,sans-serif">S1 stable-1/3</text>
+  <text x="633.3" y="382" text-anchor="middle" fill="#64748b" font-size="10" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">gemini-helium-low</text>
+</g>
+<g class="climb-pt" data-idx="5">
+  <line x1="774.7" y1="262.0" x2="774.7" y2="182.2" stroke="#38bdf8" stroke-width="1.5" opacity="0.65"/>
+  <circle cx="774.7" cy="218.0" r="5" fill="#f59e0b" stroke="#0f172a" stroke-width="2"/>
+  <text x="774.7" y="206.0" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">1059.7</text>
+  <text x="774.7" y="366" text-anchor="middle" fill="#cbd5e1" font-size="11" font-family="system-ui,-apple-system,sans-serif">S2 stable-2/3</text>
+  <text x="774.7" y="382" text-anchor="middle" fill="#64748b" font-size="10" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">gemini-helium-low</text>
+</g>
+<g class="climb-pt" data-idx="6">
+  <line x1="916.0" y1="248.2" x2="916.0" y2="144.4" stroke="#38bdf8" stroke-width="1.5" opacity="0.65"/>
+  <circle cx="916.0" cy="196.3" r="6" fill="#38bdf8" stroke="#0f172a" stroke-width="2"/>
+  <text x="916.0" y="184.3" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">1239.4</text>
+  <text x="916.0" y="366" text-anchor="middle" fill="#cbd5e1" font-size="11" font-family="system-ui,-apple-system,sans-serif">S3 stable-3/3</text>
+  <text x="916.0" y="382" text-anchor="middle" fill="#64748b" font-size="10" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">gemini-helium-low</text>
+</g>
+</svg>

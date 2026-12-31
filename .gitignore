@@ -35,3 +35,6 @@ skills/autoskill-cases/
 /autoskill-blood.exe
 /marrow_run
 /marrow_run.exe
+# research climb benchmark ephemeral runtime snapshots & per-run scratch
+benchmarks/research-climb/state/
+benchmarks/research-climb/runs/

@@ -433,6 +433,23 @@ priv fn ab_step_action_args(step: RecordedStep, leaf_target: str, is_first_goto:
     if act == "reload" {
         return ["reload"]
     }
+    if act == "wait_idle" {
+        return ["wait", "--load", "networkidle"]
+    }
+    if act == "wait_url" {
+        let pat = step.value.trim()
+        if pat == "" || pat.starts_with("-") { return [] }
+        return ["wait", "--url", pat.clone()]
+    }
+    if act == "assert_url" {
+        if step.value.trim() == "" { return [] }
+        return ["get", "url"]
+    }
+    if act == "wait_hidden" {
+        if !ab_is_stable_locator(step.by, leaf_target) { return [] }
+        let .Some(sel) = ab_css_selector_for_locator(step.by, leaf_target.trim()) else { return [] }
+        return ["wait", sel, "--state", "hidden"]
+    }
     if act == "press" {
         let k = step.value.trim()
         if k == "" || k.starts_with("-") { return [] }
@@ -537,7 +554,7 @@ priv fn ab_step_action_args(step: RecordedStep, leaf_target: str, is_first_goto:
 
 priv fn ab_step_to_args(step: RecordedStep, session: str, is_first_goto: bool, headed: bool) -> Vec<str> {
     let act = std.text.ascii_lower_str(step.action.trim())
-    let has_loc = act == "click" || act == "fill" || act == "select" || act == "assert_visible"
+    let has_loc = act == "click" || act == "fill" || act == "select" || act == "assert_visible" || act == "wait_hidden"
         || (act == "assert_text" && step.target.trim() != "")
         || (act == "screenshot" && step.target.trim() != "")
     if has_loc && !ab_is_stable_locator(step.by, step.target) {
@@ -553,7 +570,7 @@ priv fn ab_step_to_args(step: RecordedStep, session: str, is_first_goto: bool, h
 
 priv fn ab_step_to_commands(step: RecordedStep, session: str, is_first_goto: bool, headed: bool) -> Vec<Vec<str>> {
     let act = std.text.ascii_lower_str(step.action.trim())
-    let has_loc = act == "click" || act == "fill" || act == "select" || act == "assert_visible"
+    let has_loc = act == "click" || act == "fill" || act == "select" || act == "assert_visible" || act == "wait_hidden"
         || (act == "assert_text" && step.target.trim() != "")
         || (act == "screenshot" && step.target.trim() != "")
     if has_loc && !ab_is_stable_locator(step.by, step.target) {
@@ -566,7 +583,7 @@ priv fn ab_step_to_commands(step: RecordedStep, session: str, is_first_goto: boo
     let prefix = ab_session_args(session)
     let cmds: Vec<Vec<str>> = []
 
-    if frames.len() > 0 && act != "dismiss_modal" && act != "goto" && act != "reload" && act != "press" && act != "dialog" {
+    if frames.len() > 0 && act != "dismiss_modal" && act != "goto" && act != "reload" && act != "wait_idle" && act != "wait_url" && act != "assert_url" && act != "press" && act != "dialog" {
         for fr in frames {
             let fcmd = prefix.clone()
             fcmd.push("frame")

@@ -22,13 +22,14 @@ autoskill skills get core --full
 autoskill doctor
 autoskill context
 autoskill pw open "https://example.org/"
-autoskill pw snapshot
+autoskill pw snapshot -i -c -u
+autoskill pw diff snapshot
 autoskill replay <项目ID> <用例ID> <运行ID>
 autoskill report <项目ID>
 ```
 
-- 页面交互一律先用 `autoskill pw` 实操验证，再用 `autoskill record step` 固化稳定定位器（禁把 `@eN` 写入步骤）。
-- 仅退出码 `0` 且 `status=passed` 算通过；无论成败最后执行 `autoskill report <项目ID>` 导出三件套。
+- 探查优先 `pw snapshot -i -c -u`（或 `-s "<表单/弹窗>"`）、提交后用 `pw diff snapshot` 看变化、`pw get count "<css>"` 验唯一性，再用 `record step` 固化稳定定位器（禁把 `@eN` 写入步骤）；复杂用例须覆盖多步闭环（通常 `>= 6` 步：登录/关遮罩 → 填表提交 → `wait_url`/`wait_idle`/`reload` 持久化校验 → `screenshot` 置于末步断言前 → 末步断言）。
+- 仅退出码 `0` 且 `status=passed` 算通过；定位器写错修正重录时直接复用原 `<用例ID>`（只换 `<录制ID>`/`<运行ID>`）或 `case delete` 清理废弃草稿；只把真实影响用户操作/报错/数据异常/越权记入 `Bug清单.md`（用户操作正常时的静态 HTML 细节不算 Bug）；最后执行 `autoskill report <项目ID>` 导出三件套。
 
 ## Specialized skills
 

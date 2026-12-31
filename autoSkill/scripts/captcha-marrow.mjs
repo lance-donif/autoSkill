@@ -247,6 +247,30 @@ try {
       tensor[2 * plane + o] = resized[p] / 127.5 - 1.0;
     }
   }
+function trySolveMathCaptcha(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  const norm = s
+    .replace(/[＝=？?\s]+$/g, '')
+    .replace(/×/g, '*')
+    .replace(/÷/g, '/')
+    .replace(/([0-9])[xX]([0-9])/g, '$1*$2')
+    .replace(/[Oo]/g, '0')
+    .replace(/[Il|]/g, '1');
+  const m = norm.match(/^(\d{1,3})\s*([+\-*/])\s*(\d{1,3})$/);
+  if (!m) return null;
+  const a = Number(m[1]);
+  const op = m[2];
+  const b = Number(m[3]);
+  let ans = null;
+  if (op === '+') ans = a + b;
+  else if (op === '-') ans = a - b;
+  else if (op === '*') ans = a * b;
+  else if (op === '/' && b !== 0 && a % b === 0) ans = a / b;
+  if (ans === null || !Number.isFinite(ans)) return null;
+  return { math_expr: `${a}${op}${b}`, answer: String(ans) };
+}
+
   const inPath = join(tmp, 'in.npy');
   const outPath = join(tmp, 'out.npy');
   writeNpyF32(inPath, [1, 3, H, maxW], tensor);
@@ -263,7 +287,15 @@ try {
   }
   let bench = null;
   try { bench = JSON.parse(benchRaw); } catch {}
-  console.log(JSON.stringify({ ok: true, text, engine: 'marrow', load_ms: bench?.load_ms ?? null, infer_ms: bench?.median_ms ?? null }));
+  const math = trySolveMathCaptcha(text);
+  console.log(JSON.stringify({
+    ok: true,
+    text,
+    ...(math ? { answer: math.answer, math_expr: math.math_expr } : {}),
+    engine: 'marrow',
+    load_ms: bench?.load_ms ?? null,
+    infer_ms: bench?.median_ms ?? null,
+  }));
 } catch (err) {
   console.log(JSON.stringify({ ok: false, error: String(err?.message || err).slice(0, 240) }));
   process.exit(1);

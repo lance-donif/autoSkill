@@ -418,3 +418,51 @@ test "schedule: weekly Sunday and daily local dates advance strictly; invalid ru
         assert next_task_time(TaskRule { kind: "interval", minutes: 0 }, start.ns) is .None
     }
 }
+
+test "record wait step enforces 50..10000ms bounds and emits agent-browser wait" {
+    assert parse_bounded_wait_ms("50") == .Some(50)
+    assert parse_bounded_wait_ms("800") == .Some(800)
+    assert parse_bounded_wait_ms("10000") == .Some(10000)
+    assert parse_bounded_wait_ms("49") is .None
+    assert parse_bounded_wait_ms("10001") is .None
+    assert parse_bounded_wait_ms("abc") is .None
+    assert validate_recorded_step(RecordedStep { action: "wait", by: "", target: "", value: "800" })
+    assert !validate_recorded_step(RecordedStep { action: "wait", by: "", target: "", value: "10" })
+    let rec = RecordingSession {
+        id: "rec_w", project_id: "p1", case_id: "c1", title: "wait test", status: "finalized",
+        generated_script: "",
+        steps: [
+            RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1:8080/" },
+            RecordedStep { action: "wait", by: "", target: "", value: "600" },
+            RecordedStep { action: "assert_visible", by: "css", target: "#main", value: "" },
+        ]
+    }
+    assert replay_valid_steps(rec)
+    let script = compile_recording_script(rec.title, rec.steps)
+    assert script.contains("agent-browser wait 600\n")
+    assert validate_recorded_step(RecordedStep { action: "wait_idle", by: "", target: "", value: "" })
+    assert validate_recorded_step(RecordedStep { action: "wait_url", by: "", target: "", value: "**/dashboard*" })
+    assert validate_recorded_step(RecordedStep { action: "wait_hidden", by: "css", target: ".el-loading-mask", value: "" })
+    assert validate_recorded_step(RecordedStep { action: "assert_url", by: "", target: "", value: "/dashboard" })
+    let rec_url = RecordingSession {
+        id: "rec_u", project_id: "p1", case_id: "c2", title: "url assert", status: "finalized",
+        generated_script: "",
+        steps: [
+            RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1:8080/login" },
+            RecordedStep { action: "wait_url", by: "", target: "", value: "**/dashboard*" },
+            RecordedStep { action: "wait_idle", by: "", target: "", value: "" },
+            RecordedStep { action: "assert_url", by: "", target: "", value: "/dashboard" },
+        ]
+    }
+    assert replay_valid_steps(rec_url)
+    assert url_matches_pattern("http://127.0.0.1:19101/tasks", "**/tasks*")
+    assert url_matches_pattern("http://127.0.0.1:19102/#/score-board", "/#/score-board")
+    assert url_matches_pattern("http://127.0.0.1:19105/system/notice?page=1", "**/system/*notice*")
+    assert !url_matches_pattern("http://127.0.0.1:19101/login", "**/tasks*")
+    let core_doc = skills_doc_core(false)
+    assert core_doc.contains("record step <录制ID> wait 800")
+    assert core_doc.contains("snapshot -i -c -u")
+    assert core_doc.contains("diff snapshot")
+    assert core_doc.contains("case delete")
+}
+

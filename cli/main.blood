@@ -171,6 +171,39 @@ priv fn node_bin() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     "node"
 }
 
+priv fn run_node_cmd_with_fallback(cmd: std.sys.Command) -> (bool, bool, str, str, u8) needs { std.sys.Process } {
+    let first = try {
+        let out = std.sys.Process.run_status(cmd.clone())?
+        let code: u8 = match out.status {
+            .Code { code } => code
+            .Signal { number } => 128 + number
+            .Unknown => 1
+        }
+        return (true, out.timed_out, out.stdout, out.stderr, code)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut { return (false, true, "", "", 124) }
+            false
+        }
+    }
+    let _ = first
+    let fb = std.sys.command("node")
+    for a in cmd.args { fb.args.push(a.clone()) }
+    fb.timeout_ns = cmd.timeout_ns
+    let out2 = std.sys.Process.run_status(fb) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut { return (false, true, "", "", 124) }
+            return (false, false, "", "", 3)
+        }
+    }
+    let code2: u8 = match out2.status {
+        .Code { code } => code
+        .Signal { number } => 128 + number
+        .Unknown => 1
+    }
+    (true, out2.timed_out, out2.stdout, out2.stderr, code2)
+}
+
 priv fn rg_bin_from_self() -> str needs { std.sys.Fs, std.sys.Process } {
     let rels = vendor_rel_candidates("vendor/win-x64/bin/rg.exe", "vendor/linux-x64/bin/rg", "vendor/linux-arm64/bin/rg")
     if vendor_asset_from_self(rels) is .Some(p) { return p }
@@ -319,37 +352,67 @@ pub fn main() -> u8 {
             return if timed_out { 124 } else { code }
         }
         if verb == "captcha" {
-            if args.len() != 2 || args[1].trim_view() == "" {
-                let _ = write_json_line("{\"ok\":false,\"error\":\"usage: autoskill-blood captcha <image.png>\"}")
+            let is_sel = false
+            let raw_arg = ""
+            if args.len() == 3 && (args[1] == "--selector" || args[1] == "-s") && args[2].trim_view() != "" {
+                is_sel = true
+                raw_arg = args[2].trim()
+            } else if args.len() == 2 && args[1].trim_view() != "" {
+                raw_arg = args[1].trim()
+            } else {
+                let _ = write_json_line("{\"ok\":false,\"error\":\"usage: autoskill captcha <image.png | --selector <css>>\"}")
                 return 2
             }
-            let img_path = args[1].trim()
-            if img_path.contains("\u{0}") || img_path.starts_with("-") || !(std.sys.Fs.exists(img_path) ?? false) {
+            if raw_arg.contains("\u{0}") || (!is_sel && raw_arg.starts_with("-")) {
                 let _ = write_json_line("{\"ok\":false,\"error\":\"captcha_image_not_found\"}")
                 return 2
             }
+            let img_path = raw_arg.clone()
+            let cleanup_tmp = false
+            let looks_like_css = !is_sel && !(std.sys.Fs.exists(img_path) ?? false)
+                && (img_path.contains(".") || img_path.contains("#") || img_path.contains("[") || img_path.contains(">") || img_path.starts_with("img"))
+            if is_sel || looks_like_css {
+                if raw_arg.starts_with("-") || raw_arg.contains(">>") || is_sensitive_upload(raw_arg) {
+                    let _ = write_json_line("{\"ok\":false,\"error\":\"invalid_captcha_selector\"}")
+                    return 2
+                }
+                let _ = try { std.sys.Fs.make_dir_all(default_dir)?; true } catch { std.sys.IoError { .. } => false }
+                let tmp_png = std.path.join(default_dir, ".captcha-${std.sys.Clock.wall().ns}.png")
+                let pw_session = std.sys.Env.var_non_empty("AUTOSKILL_PW_SESSION") ?? ""
+                let (sc_code, sc_to, _, sc_err) = run_pw_checked(pw_session, "screenshot", [raw_arg.clone(), tmp_png.clone()])
+                if sc_to {
+                    let _ = store_remove_if_exists(tmp_png)
+                    let _ = write_json_line("{\"ok\":false,\"error\":\"captcha_screenshot_timeout\"}")
+                    return 124
+                }
+                if sc_code != 0 || !(std.sys.Fs.exists(tmp_png) ?? false) {
+                    let _ = store_remove_if_exists(tmp_png)
+                    let _ = write_json_line("{\"ok\":false,\"error\":\"captcha_selector_screenshot_failed\",\"detail\":${std.json.encode(scrub_text(sc_err, 200))}}")
+                    return 2
+                }
+                img_path = tmp_png
+                cleanup_tmp = true
+            } else if !(std.sys.Fs.exists(img_path) ?? false) {
+                let _ = write_json_line("{\"ok\":false,\"error\":\"captcha_image_not_found\"}")
+                return 2
+            }
+            defer { if cleanup_tmp { let _ = store_remove_if_exists(img_path) } }
             let cmd = std.sys.command(node_bin())
             cmd.args.push(skill_asset_path("scripts/captcha-marrow.mjs"))
             cmd.args.push(img_path.clone())
             cmd.timeout_ns = 35_000_000_000
-            let out = std.sys.Process.run_status(cmd) catch {
-                std.sys.IoError { kind, .. } => {
-                    if kind is .TimedOut {
-                        let _ = write_json_line("{\"ok\":false,\"error\":\"captcha_timeout\"}")
-                        return 124
-                    }
-                    let _ = write_json_line("{\"ok\":false,\"error\":\"captcha_spawn_failed\"}")
-                    return 3
+            let (ran_ok, ran_to, out_stdout, out_stderr, code) = run_node_cmd_with_fallback(cmd)
+            if !ran_ok {
+                if ran_to {
+                    let _ = write_json_line("{\"ok\":false,\"error\":\"captcha_timeout\"}")
+                    return 124
                 }
+                let _ = write_json_line("{\"ok\":false,\"error\":\"captcha_spawn_failed\"}")
+                return 3
             }
-            if out.stdout.trim() != "" { let _ = write_json_line(out.stdout.trim()) }
-            else if out.stderr.trim() != "" { let _ = write_json_line(scrub_text(out.stderr, 400)) }
-            let code: u8 = match out.status {
-                .Code { code } => code
-                .Signal { number } => 128 + number
-                .Unknown => 1
-            }
-            return if out.timed_out { 124 } else { code }
+            if out_stdout.trim() != "" { let _ = write_json_line(out_stdout.trim()) }
+            else if out_stderr.trim() != "" { let _ = write_json_line(scrub_text(out_stderr, 400)) }
+            return if ran_to { 124 } else { code }
         }
         if verb == "report" {
             let want_seal = false
@@ -408,28 +471,26 @@ pub fn main() -> u8 {
                 cmd.args.push("--meta")
                 cmd.args.push(rpos[2].clone())
             }
-            let out = std.sys.Process.run_status(cmd) catch {
-                std.sys.IoError { .. } => {
-                    let _ = write_json_line("{\"ok\":false,\"error\":\"report_spawn_failed\"}")
-                    return 3
+            let (ran_ok, ran_to, out_stdout, out_stderr, code) = run_node_cmd_with_fallback(cmd)
+            if !ran_ok {
+                if ran_to {
+                    let _ = write_json_line("{\"ok\":false,\"error\":\"report_timeout\"}")
+                    return 124
                 }
+                let _ = write_json_line("{\"ok\":false,\"error\":\"report_spawn_failed\"}")
+                return 3
             }
-            if out.stdout.trim() != "" {
-                let trimmed = out.stdout.trim()
+            if out_stdout.trim() != "" {
+                let trimmed = out_stdout.trim()
                 if want_seal && trimmed.len() > 1 && trimmed.ends_with("}") {
                     let _ = write_json_line("${trimmed[0..trimmed.len() - 1]},\"seal_ok\":true,\"completion_seal_hmac\":${std.json.encode(seal_hash)}}")
                 } else {
                     let _ = write_json_line(trimmed)
                 }
             }
-            else if out.stderr.trim() != "" { let _ = write_json_line(scrub_text(out.stderr, 400)) }
-            let code: u8 = match out.status {
-                .Code { code } => code
-                .Signal { number } => 128 + number
-                .Unknown => 1
-            }
-            if code == 0 && !out.timed_out { let _ = mark_reported_runs(default_dir, pid, out.stdout.trim()) }
-            return if out.timed_out { 124 } else { code }
+            else if out_stderr.trim() != "" { let _ = write_json_line(scrub_text(out_stderr, 400)) }
+            if code == 0 && !ran_to { let _ = mark_reported_runs(default_dir, pid, out_stdout.trim()) }
+            return if ran_to { 124 } else { code }
         }
         if verb == "doctor" {
             let has_browser = browser_installed()

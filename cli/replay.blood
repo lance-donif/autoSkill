@@ -18,7 +18,7 @@ priv fn replay_valid_steps(rec: RecordingSession) -> bool {
     }
     if last_idx == 0 { return false }
     let last = rec.steps[last_idx - 1].action
-    if last != "assert_visible" && last != "assert_text" { return false }
+    if last != "assert_visible" && last != "assert_text" && last != "assert_url" { return false }
     for step in rec.steps {
         if !validate_recorded_step(step) { return false }
         let a = std.text.ascii_lower_str(step.action.trim())
@@ -260,6 +260,20 @@ priv fn replay_api_step_row(
     }
 }
 
+priv fn url_matches_pattern(actual_url: str, pattern: str) -> bool {
+    let pat = pattern.trim()
+    if pat == "" { return false }
+    if !pat.contains("*") { return actual_url.contains(pat) }
+    let rest = actual_url.clone()
+    for seg in pat.split("*") {
+        if seg == "" { continue }
+        let idx = rest.find(seg) catch { std.NotFound { .. } => return false }
+        let next_pos = idx + seg.len()
+        rest = if next_pos <= rest.len() { rest[next_pos..rest.len()].clone() } else { "" }
+    }
+    true
+}
+
 priv fn replay_exec_with_frame_fallback(
     act: str,
     expanded_step: RecordedStep,
@@ -267,6 +281,13 @@ priv fn replay_exec_with_frame_fallback(
     cmds: Vec<Vec<str>>,
     timeout_ns: u64
 ) -> (bool, bool, str, str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    // For iframe >> reads/assertions, evaluate directly inside the target frame document so
+    // a trailing `frame main` reset command never overwrites stdout.
+    if (act == "assert_text" || act == "assert_visible") && expanded_step.target.contains(">>") {
+        if try_frame_eval_fallback(act, expanded_step, session, timeout_ns) is .Some((fb_ok, fb_to, fb_out, fb_err)) {
+            return (fb_ok, fb_to, fb_out, fb_err, true)
+        }
+    }
     let (r_ok, r_to, r_out, r_err) = ab_exec_commands(session, cmds, timeout_ns)
     if !r_ok {
         let fc = classify_ui_error_code(act, r_to, r_out, r_err)
@@ -307,6 +328,14 @@ priv fn try_frame_eval_fallback(
     .Some(ab_exec_with_cleanup(session, ["eval", js], timeout_ns))
 }
 
+priv fn replay_collect_page_errors(session: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (ok, to, out, _) = ab_exec_with_cleanup(session, ["errors"], 2_000_000_000)
+    if !ok || to { return "" }
+    let trimmed = out.trim()
+    if trimmed == "" || trimmed == "[]" || trimmed == "No errors" || trimmed == "No page errors" { return "" }
+    scrub_text(trimmed, 180)
+}
+
 priv fn run_ui_leaf_step(
     data_dir: str,
     run_id: str,
@@ -317,9 +346,16 @@ priv fn run_ui_leaf_step(
     mut ctx: ab_FlowContext,
     mut saw_goto: bool,
     headed: bool,
-) -> (bool, str, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> (bool, str, str, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let step_target = expanded_step.target.clone()
     let step_val = expanded_step.value.clone()
+    if act == "wait" {
+        let .Some(ms) = parse_bounded_wait_ms(step_val) else {
+            return (false, "invalid_wait_ms", format_ui_failure(step_num, st, "invalid_wait_ms", step_val), "")
+        }
+        std.sys.Clock.sleep(std.time.millis(ms))
+        return (true, "", "", "")
+    }
     if act == "setup" {
         if !ab_setup_var_from_step(mut ctx, st.target, step_val) {
             return (false, "setup_invalid_var", format_ui_failure(step_num, st, "setup_invalid_var", st.target), "")
@@ -374,6 +410,23 @@ priv fn run_ui_leaf_step(
         if ok {
             return (true, "", "", "screenshots/$run_id/step-${step_num + 1}.png")
         }
+        let err_low = std.text.ascii_lower_str("$r_err $r_out")
+        if !r_to && (err_low.contains("0 height") || err_low.contains("0 width") || err_low.contains("height is 0") || err_low.contains("width is 0")) {
+            let vp_step = RecordedStep {
+                label: st.label.clone(),
+                action: "screenshot",
+                by: "css",
+                target: "",
+                value: path.clone(),
+            }
+            let vp_cmds = ab_step_to_commands(vp_step, ctx.session, false, false)
+            if vp_cmds.len() > 0 {
+                let (vp_ok, _, _, _) = ab_exec_commands(ctx.session, vp_cmds, timeout_ns)
+                if vp_ok && (read_screenshot(path) is .Some(_)) {
+                    return (true, "", "", "screenshots/$run_id/step-${step_num + 1}.png")
+                }
+            }
+        }
         let fc = if r_to { "agent_browser_timeout" } else if r_err == "agent_browser_spawn_failed" { r_err.clone() } else { "step_screenshot_failed" }
         let detail = if r_err.trim() != "" { r_err } else { r_out }
         return (false, fc.clone(), format_ui_failure(step_num, st, fc, detail), "")
@@ -396,21 +449,34 @@ priv fn run_ui_leaf_step(
         if cmds.len() == 0 {
             return (false, "unstable_or_invalid_locator", format_ui_failure(step_num, st, "unstable_or_invalid_locator", step_target), "")
         }
-        let (r_ok, r_to, r_out, r_err, _) = replay_exec_with_frame_fallback(act, expanded_step, ctx.session, cmds, timeout_ns)
-        if !r_ok {
-            let fc = classify_ui_error_code(act, r_to, r_out, r_err)
-            let detail = if r_err.trim() != "" { r_err } else { r_out }
-            return (false, fc.clone(), format_ui_failure(step_num, st, fc, detail), "")
+        let attempt: u64 = 0
+        let last_fc = "assert_visible_failed"
+        let last_detail = "element not visible"
+        while attempt < 12 {
+            let (r_ok, r_to, r_out, r_err, _) = replay_exec_with_frame_fallback(act, expanded_step, ctx.session, cmds, timeout_ns)
+            if r_ok {
+                let vis_val = ui_unquote_eval_text(r_out).trim()
+                if vis_val == "true" {
+                    return (true, "", "", "")
+                }
+                if vis_val.starts_with("frame_not_ready") {
+                    last_fc = classify_ui_error_code(act, false, vis_val, "")
+                    last_detail = vis_val
+                } else {
+                    last_fc = "assert_visible_failed"
+                    last_detail = "element not visible: $vis_val"
+                }
+            } else {
+                last_fc = classify_ui_error_code(act, r_to, r_out, r_err)
+                last_detail = if r_err.trim() != "" { r_err } else { r_out }
+                if r_to || r_err == "agent_browser_spawn_failed" {
+                    return (false, last_fc.clone(), format_ui_failure(step_num, st, last_fc, last_detail), "")
+                }
+            }
+            attempt += 1
+            if attempt < 12 { std.sys.Clock.sleep(std.time.millis(250)) }
         }
-        let vis_val = ui_unquote_eval_text(r_out).trim()
-        if vis_val.starts_with("frame_not_ready") {
-            let fc = classify_ui_error_code(act, false, vis_val, "")
-            return (false, fc.clone(), format_ui_failure(step_num, st, fc, vis_val), "")
-        }
-        if vis_val == "true" {
-            return (true, "", "", "")
-        }
-        return (false, "assert_visible_failed", format_ui_failure(step_num, st, "assert_visible_failed", "element not visible: $vis_val"), "")
+        return (false, last_fc.clone(), format_ui_failure(step_num, st, last_fc, last_detail), "")
     }
     if act == "assert_text" {
         let timeout_ns: u64 = 15_000_000_000
@@ -421,21 +487,75 @@ priv fn run_ui_leaf_step(
         if cmds.len() == 0 {
             return (false, "unstable_or_invalid_locator", format_ui_failure(step_num, st, "unstable_or_invalid_locator", step_target), "")
         }
-        let (r_ok, r_to, r_out, r_err, used_frame_fb) = replay_exec_with_frame_fallback(act, expanded_step, ctx.session, cmds, timeout_ns)
-        if !r_ok {
-            let fc = classify_ui_error_code(act, r_to, r_out, r_err)
-            let detail = if r_err.trim() != "" { r_err } else { r_out }
-            return (false, fc.clone(), format_ui_failure(step_num, st, fc, detail), "")
+        let attempt: u64 = 0
+        let last_fc = "assert_text_failed"
+        let last_detail = "expected text not found"
+        while attempt < 12 {
+            let (r_ok, r_to, r_out, r_err, used_frame_fb) = replay_exec_with_frame_fallback(act, expanded_step, ctx.session, cmds, timeout_ns)
+            if r_ok {
+                let actual_text = ui_unquote_eval_text(r_out)
+                if used_frame_fb && (actual_text == "element_not_found" || actual_text.starts_with("frame_not_ready")) {
+                    last_fc = classify_ui_error_code(act, false, actual_text, "")
+                    last_detail = actual_text
+                } else if actual_text.contains(step_val) {
+                    return (true, "", "", "")
+                } else {
+                    last_fc = "assert_text_failed"
+                    let exp_snip = scrub_text(step_val, 80)
+                    let act_snip = scrub_text(actual_text.trim(), 140)
+                    last_detail = "expected text not found (expected: \"$exp_snip\", actual: \"$act_snip\")"
+                }
+            } else {
+                last_fc = classify_ui_error_code(act, r_to, r_out, r_err)
+                last_detail = if r_err.trim() != "" { r_err } else { r_out }
+                if r_to || r_err == "agent_browser_spawn_failed" {
+                    return (false, last_fc.clone(), format_ui_failure(step_num, st, last_fc, last_detail), "")
+                }
+            }
+            attempt += 1
+            if attempt < 12 { std.sys.Clock.sleep(std.time.millis(250)) }
         }
-        let actual_text = ui_unquote_eval_text(r_out)
-        if used_frame_fb && (actual_text == "element_not_found" || actual_text.starts_with("frame_not_ready")) {
-            let fc = classify_ui_error_code(act, false, actual_text, "")
-            return (false, fc.clone(), format_ui_failure(step_num, st, fc, actual_text), "")
+        let page_errs = replay_collect_page_errors(ctx.session)
+        let full_detail = if page_errs != "" { "$last_detail [page_errors: $page_errs]" } else { last_detail }
+        return (false, last_fc.clone(), format_ui_failure(step_num, st, last_fc, full_detail), "")
+    }
+    if act == "assert_url" || act == "wait_url" {
+        let timeout_ns: u64 = 15_000_000_000
+        let err_code = if act == "wait_url" { "wait_url_failed" } else { "assert_url_failed" }
+        if step_val.trim() == "" {
+            return (false, err_code.clone(), format_ui_failure(step_num, st, err_code, "expected url pattern is empty"), "")
         }
-        if actual_text.contains(step_val) {
-            return (true, "", "", "")
+        let url_cmd = ab_session_args(ctx.session)
+        url_cmd.push("get")
+        url_cmd.push("url")
+        let cmds: Vec<Vec<str>> = [url_cmd]
+        let max_polls: u64 = if act == "wait_url" { 32 } else { 12 }
+        let attempt: u64 = 0
+        let last_fc = err_code.clone()
+        let last_detail = "expected url not matched"
+        while attempt < max_polls {
+            let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
+            if r_ok {
+                let actual_url = ui_unquote_eval_text(r_out).trim()
+                if url_matches_pattern(actual_url, step_val) {
+                    return (true, "", "", "")
+                }
+                let exp_snip = scrub_text(step_val, 80)
+                let act_snip = scrub_text(actual_url, 140)
+                last_detail = "url mismatch (expected: \"$exp_snip\", actual: \"$act_snip\")"
+            } else {
+                last_fc = classify_ui_error_code(act, r_to, r_out, r_err)
+                last_detail = if r_err.trim() != "" { r_err } else { r_out }
+                if r_to || r_err == "agent_browser_spawn_failed" {
+                    return (false, last_fc.clone(), format_ui_failure(step_num, st, last_fc, last_detail), "")
+                }
+            }
+            attempt += 1
+            if attempt < max_polls { std.sys.Clock.sleep(std.time.millis(250)) }
         }
-        return (false, "assert_text_failed", format_ui_failure(step_num, st, "assert_text_failed", "expected text not found"), "")
+        let page_errs = replay_collect_page_errors(ctx.session)
+        let full_detail = if page_errs != "" { "$last_detail [page_errors: $page_errs]" } else { last_detail }
+        return (false, last_fc.clone(), format_ui_failure(step_num, st, last_fc, full_detail), "")
     }
     let timeout_ns: u64 = if act == "goto" || act == "reload" { 30_000_000_000 } else { 15_000_000_000 }
     let is_first_goto = act == "goto" && !saw_goto
@@ -444,16 +564,32 @@ priv fn run_ui_leaf_step(
     if cmds.len() == 0 {
         return (false, "unstable_or_invalid_locator", format_ui_failure(step_num, st, "unstable_or_invalid_locator", step_target), "")
     }
-    let (r_ok, r_to, r_out, r_err, _) = replay_exec_with_frame_fallback(act, expanded_step, ctx.session, cmds, timeout_ns)
-    if !r_ok {
+    let max_tries: u64 = if act == "click" || act == "fill" || act == "select" { 6 } else { 1 }
+    let try_i: u64 = 0
+    while try_i < max_tries {
+        let (r_ok, r_to, r_out, r_err, _) = replay_exec_with_frame_fallback(act, expanded_step, ctx.session, cmds, timeout_ns)
+        if r_ok {
+            let out_clean = ui_unquote_eval_text(r_out)
+            if out_clean != "element_not_found" && !out_clean.starts_with("frame_not_ready") {
+                return (true, "", "", "")
+            }
+            let fc = classify_ui_error_code(act, false, out_clean, "")
+            try_i += 1
+            if try_i >= max_tries {
+                return (false, fc.clone(), format_ui_failure(step_num, st, fc, out_clean), "")
+            }
+            std.sys.Clock.sleep(std.time.millis(250))
+            continue
+        }
         let fc = classify_ui_error_code(act, r_to, r_out, r_err)
         let detail = if r_err.trim() != "" && r_err != "step_${act}_failed" { r_err } else { r_out }
-        return (false, fc.clone(), format_ui_failure(step_num, st, fc, detail), "")
-    }
-    let out_clean = ui_unquote_eval_text(r_out)
-    if out_clean == "element_not_found" || out_clean.starts_with("frame_not_ready") {
-        let fc = classify_ui_error_code(act, false, out_clean, "")
-        return (false, fc.clone(), format_ui_failure(step_num, st, fc, out_clean), "")
+        let retryable = !r_to && r_err != "agent_browser_spawn_failed"
+            && (fc == "locator_not_found" || fc == "iframe_context_timeout")
+        try_i += 1
+        if !retryable || try_i >= max_tries {
+            return (false, fc.clone(), format_ui_failure(step_num, st, fc, detail), "")
+        }
+        std.sys.Clock.sleep(std.time.millis(250))
     }
     (true, "", "", "")
 }

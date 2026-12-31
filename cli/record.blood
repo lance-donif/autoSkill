@@ -3,8 +3,9 @@ namespace autoskill_bin
 priv fn record_usage() -> str {
     let s = "usage: autoskill-blood record start <id> <project> <case> <title> [browser_session]\n"
     s.push("  record status [project]\n")
-    s.push("  record step <id> goto <url> | reload\n")
-    s.push("  record step <id> click|assert_visible <by> <target>\n")
+    s.push("  record step <id> goto <url> | reload | wait <ms(50..10000)> | wait_idle\n")
+    s.push("  record step <id> wait_url <pattern> | assert_url <substring>\n")
+    s.push("  record step <id> click|assert_visible|wait_hidden <by> <target>\n")
     s.push("  record step <id> screenshot css <selector> (saved to screenshots/<run_id>/step-<number>.png)\n")
     s.push("  record step <id> fill|select|assert_text <by> <target> <value>\n")
     s.push("  record step <id> dialog accept|dismiss [prompt]\n")
@@ -22,12 +23,27 @@ priv fn is_sensitive_upload(path: str) -> bool {
         || low.contains("/etc/shadow") || low.contains(".env")
 }
 
+priv fn parse_bounded_wait_ms(raw: str) -> Option<i64> {
+    let t = raw.trim()
+    if t == "" || t.len() > 5 { return .None }
+    let v = std.num.parse_i64(t) ?? return .None
+    if v < 50 || v > 10000 { return .None }
+    .Some(v)
+}
+
 priv fn validate_recorded_step(step: RecordedStep) -> bool {
     let act = std.text.ascii_lower_str(step.action.trim())
     if act == "goto" {
         return is_http_url_or_var_template(step.value) && !is_sensitive_upload(step.value)
     }
-    if act == "reload" { return true }
+    if act == "reload" || act == "wait_idle" { return true }
+    if act == "wait" {
+        return parse_bounded_wait_ms(step.value) is .Some(_)
+    }
+    if act == "wait_url" || act == "assert_url" {
+        let v = step.value.trim()
+        return v != "" && !v.starts_with("-") && !v.contains("\u{0}") && !is_sensitive_upload(v)
+    }
     if act == "setup" {
         return is_valid_var_name(step.target.trim()) && !step.value.contains("\u{0}") && !is_sensitive_upload(step.target)
     }
@@ -69,7 +85,7 @@ priv fn validate_recorded_step(step: RecordedStep) -> bool {
             || by == "role" || by == "label" || by == "placeholder" || by == "text"
         return by_ok && !is_sensitive_upload(step.target)
     }
-    let is_loc = act == "click" || act == "assert_visible"
+    let is_loc = act == "click" || act == "assert_visible" || act == "wait_hidden"
     let is_val = act == "fill" || act == "select" || act == "assert_text"
     if !is_loc && !is_val { return false }
     let by = std.text.ascii_lower_str(step.by.trim())
@@ -148,6 +164,8 @@ priv fn compile_recording_script(title: str, steps: Vec<RecordedStep>) -> str {
             } else {
                 out.push("agent-browser screenshot ${command_arg(st.target)} \"step-${i + 1}.png\"\n")
             }
+        } else if act == "wait" {
+            out.push("agent-browser wait ${st.value.trim()}\n")
         } else if act == "goto" {
             let is_first = !saw_goto
             saw_goto = true
@@ -329,7 +347,7 @@ priv fn record_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, s
         })
     } else if op == "step" && args.len() >= 4 {
         let act = std.text.ascii_lower_str(args[3].trim())
-        let is_loc = act == "click" || act == "assert_visible" || act == "screenshot"
+        let is_loc = act == "click" || act == "assert_visible" || act == "screenshot" || act == "wait_hidden"
         let is_val = act == "fill" || act == "select" || act == "assert_text"
         if act == "dialog" && (args.len() == 5 || args.len() == 6) {
             rec_step(mut state, args[2], RecordedStep {
@@ -339,6 +357,8 @@ priv fn record_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, s
             })
         } else if act == "press" && args.len() == 5 {
             rec_step(mut state, args[2], RecordedStep { action: "press", by: "", target: "", value: args[4].clone() })
+        } else if (act == "wait" || act == "wait_url" || act == "assert_url") && args.len() == 5 {
+            rec_step(mut state, args[2], RecordedStep { action: act, by: "", target: "", value: args[4].clone() })
         } else if act == "dismiss_modal" && (args.len() == 4 || args.len() == 6) {
             rec_step(mut state, args[2], RecordedStep {
                 action: "dismiss_modal",
@@ -346,7 +366,7 @@ priv fn record_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, s
                 target: if args.len() == 6 { args[5].clone() } else { "" },
                 value: ""
             })
-        } else if !((act == "goto" && args.len() == 5) || (act == "reload" && args.len() == 4) ||
+        } else if !((act == "goto" && args.len() == 5) || ((act == "reload" || act == "wait_idle") && args.len() == 4) ||
              (is_loc && args.len() == 6) || (is_val && args.len() == 7)) {
             (400, "{\"error\":\"invalid_step_args\"}", false)
         } else {
