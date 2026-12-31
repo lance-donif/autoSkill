@@ -1,6 +1,6 @@
 ---
 name: blood
-description: "Write, test, lint, build, and troubleshoot Blood (`v0.0.27`) code and CLI workflows. Use when working on `.blood` files, `package.blood` or `workspace.blood`, a Blood store directory, `@derive`, Blood `std`/packages, or decoding Blood diagnostics. Do NOT use for modifying the Blood compiler itself (this repository does not contain the Blood compiler source) or for non-Blood languages."
+description: "Write, test, lint, build, and troubleshoot Blood (`v0.0.28`) code and CLI workflows. Use when working on `.blood` files, `package.blood` or `workspace.blood`, a Blood store directory, `@derive`, Blood `std`/packages, or decoding Blood diagnostics. Do NOT use for modifying the Blood compiler itself (this repository does not contain the Blood compiler source) or for non-Blood languages."
 ---
 
 # Blood
@@ -13,7 +13,7 @@ Store-backed `.blood` language (store in the user cache; `--db DIR` / `$BLOOD_DB
 
 > **Pre-alpha:** No back-compat before 1.0. Crypto (`std.crypto`, `std.hash` BLAKE3, `pkg/bls`, `pkg/jwt`, `pkg/kzg`, `pkg/merkle`, `pkg/secp256k1`) and TLS (`pkg/tls`, `pkg/tls/io`, `pkg/http/tls`) are unaudited — **not for production**.
 
-The `v0.0.27` snapshot matches the syntax below.
+The `v0.0.28` snapshot matches the syntax below.
 
 ## Write this
 
@@ -148,7 +148,7 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
 
 ## Install
 
-Supports **macOS 15+ arm64**, **Linux x86-64-v3** (glibc 2.27+), **Linux arm64** (glibc 2.27+), and experimental **Windows 10/11 x86-64-v3** (Intel macOS is cross-compile only). Read [references/install.md](references/install.md) only when installing or upgrading the Blood toolchain (official `install.sh` / `install.ps1` installers and the SHA-256 verified manual archive script for `v0.0.27`).
+Supports **macOS 15+ arm64**, **Linux x86-64-v3** (glibc 2.27+), **Linux arm64** (glibc 2.27+), and experimental **Windows 10/11 x86-64-v3** (Intel macOS is cross-compile only). Read [references/install.md](references/install.md) only when installing or upgrading the Blood toolchain (official `install.sh` / `install.ps1` installers and the SHA-256 verified manual archive script for `v0.0.28`).
 
 ## Where to read next
 

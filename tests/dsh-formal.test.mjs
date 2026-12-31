@@ -10,7 +10,7 @@ import { apply, Config, name } from '../plugin/index.js';
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const INDEX_SRC = readFileSync(resolve(REPO_ROOT, 'plugin/index.js'), 'utf8');
 const CLIENT_SRC = readFileSync(resolve(REPO_ROOT, 'plugin/client.js'), 'utf8');
-const SKILL_MD = readFileSync(resolve(REPO_ROOT, 'skills/autoskill/SKILL.md'), 'utf8');
+const SKILL_MD = readFileSync(resolve(REPO_ROOT, 'autoSkill/SKILL.md'), 'utf8');
 
 test('dsh-formal: Config exhaustive port x host x ref x workspace matrix', () => {
   assert.equal(name, 'dsh-plugin-autoskill');

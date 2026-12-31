@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
-import { design, withKnowledge } from '../skills/autoskill/scripts/design-cases.mjs';
+import { design, withKnowledge } from '../autoSkill/scripts/design-cases.mjs';
 import { start } from './support/server.mjs';
 
 const spec = JSON.parse(readFileSync(new URL('../scripts/task-check/interval.json', import.meta.url)));
@@ -72,7 +72,7 @@ test('project context adds distinct KB regression inputs, with auditable sources
   assert.deepEqual(await api('projects/p/design/generate', {}), baseline);
   const ctx = context();
   const result = JSON.parse(execFileSync(process.execPath,
-    ['skills/autoskill/scripts/design-cases.mjs', 'scripts/task-check/interval.json', '--context'],
+    ['autoSkill/scripts/design-cases.mjs', 'scripts/task-check/interval.json', '--context'],
     { input: JSON.stringify(ctx), encoding: 'utf8' }));
   assert.deepEqual(result.knowledge, { read: 4, eligible: 3, used: ['a','b'], adoption: 0.5 });
   const derived = result.rows.filter(r => r.knowledge_id);

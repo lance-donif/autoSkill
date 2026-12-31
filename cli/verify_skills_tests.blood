@@ -2,7 +2,7 @@ namespace autoskill_bin
 
 // ============================================================================
 // Skills Formal Verification (pkg/verify)
-// Covers skills/autoskill/ and skills/blood/ frontmatter, routing boundaries,
+// Covers autoSkill/ and skills/blood/ frontmatter, routing boundaries,
 // relative link reachability, CLI subcommand alignment, credential placeholder
 // templates, report 3-file deliverable naming, and pw blacklist alignment.
 // ============================================================================

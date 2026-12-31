@@ -13,7 +13,7 @@ One archive per host plus `SHA256SUMS.txt`; each archive holds `blood` and its p
 ```sh
 (
   set -eu
-  ver=0.0.27
+  ver=0.0.28
   platform=$(uname -sm) || exit 1
   case "$platform" in
     "Darwin arm64") host=macos-arm64 ;;

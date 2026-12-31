@@ -117,7 +117,7 @@ priv fn ab_resolve_bin() -> ab_BinResolution needs { std.sys.Env, std.sys.Fs } {
         }
     }
     if std.os.target() is .Windows {
-        let vendor_win = bundle_path("vendor/win-x64/bin/agent-browser.exe")
+        let vendor_win = skill_asset_path("vendor/win-x64/bin/agent-browser.exe")
         if std.sys.Fs.exists(vendor_win) ?? false {
             return ab_BinResolution {
                 bin: vendor_win,
@@ -180,7 +180,7 @@ priv fn ab_resolve_bin() -> ab_BinResolution needs { std.sys.Env, std.sys.Fs } {
         }
     } else {
         for rel in ["vendor/linux-x64/bin/agent-browser", "vendor/linux-arm64/bin/agent-browser"] {
-            let vendor_ab = bundle_path(rel)
+            let vendor_ab = skill_asset_path(rel)
             if std.sys.Fs.exists(vendor_ab) ?? false {
                 return ab_BinResolution {
                     bin: vendor_ab,

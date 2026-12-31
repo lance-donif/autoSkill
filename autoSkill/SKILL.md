@@ -5,7 +5,7 @@ description: "Use autoSkill CLI to execute high-quality web functional testing, 
 
 # autoSkill
 
-调用 `autoskill` CLI（Linux/macOS: `skills/autoskill/autoskill`，CMD: `autoskill.cmd`，PS: `autoskill.ps1`）执行网页功能测试。共用 `AUTOSKILL_DATA_DIR`（默认 `<tmp>/autoskill-blood-data`）；勿直调 `scripts/*.mjs`。ID 限 `[A-Za-z0-9._-]{1,64}`（禁 `.`/`..`）；网址及特殊参数须加引号。接口与压测见 [接口与压测](references/replay-and-assets.md)。
+调用 `autoskill` CLI（Linux/macOS: `autoSkill/autoskill`，CMD: `autoskill.cmd`，PS: `autoskill.ps1`）执行网页功能测试。共用 `AUTOSKILL_DATA_DIR`（默认 `<tmp>/autoskill-blood-data`）；勿直调 `scripts/*.mjs`。ID 限 `[A-Za-z0-9._-]{1,64}`（禁 `.`/`..`）；网址及特殊参数须加引号。接口与压测见 [接口与压测](references/replay-and-assets.md)。
 
 ## 1. 环境、设计与凭据
 

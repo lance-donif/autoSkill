@@ -3,7 +3,7 @@ namespace autoskill_bin
 // ============================================================================
 // DSH plugin host adapter <-> autoSkill Blood CLI — Formal Verification
 // Covers plugin/index.js, plugin/client.js, cli/security.blood, cli/serve.blood,
-// and skills/autoskill/SKILL.md invocation contracts.
+// and autoSkill/SKILL.md invocation contracts.
 // ============================================================================
 
 // ----------------------------------------------------------------------------

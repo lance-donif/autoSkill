@@ -9,7 +9,7 @@ import { inflateRawSync, crc32 } from 'node:zlib';
 import { start } from './support/server.mjs';
 
 const execFileAsync = promisify(execFile);
-const REPORT_SCRIPT = resolve('skills/autoskill/scripts/export-report.mjs');
+const REPORT_SCRIPT = resolve('autoSkill/scripts/export-report.mjs');
 
 function unzipEntries(bytes) {
   const files = new Map();

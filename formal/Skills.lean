@@ -1,4 +1,4 @@
-/- skills/autoskill/scripts/export-report.mjs, after selecting the latest run
+/- autoSkill/scripts/export-report.mjs, after selecting the latest run
    for the case and the latest finalized recording in the requested project.
    A missing run is represented by (unlinked, other, false). -/
 namespace AutoSkill.Skills

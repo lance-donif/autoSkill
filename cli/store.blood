@@ -439,6 +439,11 @@ priv fn store_map_bsqlite_err(e: bsqlite.Error) -> StoreError {
     }
 }
 
+priv fn store_query_opt(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -> Option<bsqlite.RowSet> needs { std.sys.Fs } {
+    let rs = db.query_params(sql, params) ?? return .None
+    .Some(rs)
+}
+
 priv fn empty_state() -> PersistedState {
     PersistedState {}
 }
@@ -2109,7 +2114,7 @@ priv fn store_read_recording_full_tx(mut db: bsqlite.Database, rid: str) -> Opti
         si += 1
     }
     let script = ""
-    let scrs_opt: Option<bsqlite.RowSet> = try { .Some(db.query_params("SELECT generated_script FROM autoskill_recording_scripts WHERE recording_id = ? LIMIT 1", [bsqlite.OwnedVal.text(rid)])?) } catch { _ => .None }
+    let scrs_opt: Option<bsqlite.RowSet> = store_query_opt(mut db, "SELECT generated_script FROM autoskill_recording_scripts WHERE recording_id = ? LIMIT 1", [bsqlite.OwnedVal.text(rid)])
     if scrs_opt is .Some(scrs) && scrs.len() > 0 {
         script = store_cell_str(scrs, 0, 0)
     }
@@ -2321,7 +2326,7 @@ priv fn store_load_state_from_normalized_with_schemas(mut db: bsqlite.Database, 
             let kid = store_cell_str(rs_kb, ki, 0)
             let content = ""
             if schemas.contains("autoskill_knowledge_bodies") {
-                let brs_opt: Option<bsqlite.RowSet> = try { .Some(db.query_params("SELECT content FROM autoskill_knowledge_bodies WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.text(kid)])?) } catch { _ => .None }
+                let brs_opt: Option<bsqlite.RowSet> = store_query_opt(mut db, "SELECT content FROM autoskill_knowledge_bodies WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.text(kid)])
                 if brs_opt is .Some(brs) && brs.len() > 0 {
                     content = store_cell_str(brs, 0, 0)
                 }
@@ -3204,7 +3209,7 @@ priv fn store_enrich_run_summaries_tx(mut db: bsqlite.Database, mut items: Vec<S
             .Some(v) => v
             .None => {
                 let loaded = pid.clone()
-                let prs_opt: Option<bsqlite.RowSet> = try { .Some(db.query_params("SELECT name FROM autoskill_projects WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.text(pid)])?) } catch { _ => .None }
+                let prs_opt: Option<bsqlite.RowSet> = store_query_opt(mut db, "SELECT name FROM autoskill_projects WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.text(pid)])
                 if prs_opt is .Some(prs) && prs.len() > 0 {
                     let s = store_cell_str(prs, 0, 0)
                     if s != "" { loaded = s }
@@ -3219,7 +3224,7 @@ priv fn store_enrich_run_summaries_tx(mut db: bsqlite.Database, mut items: Vec<S
             .Some(v) => v
             .None => {
                 let loaded = cid.clone()
-                let crs_opt: Option<bsqlite.RowSet> = try { .Some(db.query_params("SELECT title FROM autoskill_cases WHERE project_id = ? AND id = ? LIMIT 1", [bsqlite.OwnedVal.text(pid), bsqlite.OwnedVal.text(cid)])?) } catch { _ => .None }
+                let crs_opt: Option<bsqlite.RowSet> = store_query_opt(mut db, "SELECT title FROM autoskill_cases WHERE project_id = ? AND id = ? LIMIT 1", [bsqlite.OwnedVal.text(pid), bsqlite.OwnedVal.text(cid)])
                 if crs_opt is .Some(crs) && crs.len() > 0 {
                     let s = store_cell_str(crs, 0, 0)
                     if s != "" { loaded = s }
@@ -3306,7 +3311,7 @@ priv fn store_query_dashboard(data_dir: str, store_mode: str, limit: u64) -> (bo
     store_enrich_run_summaries_tx(mut db, mut recent)
     let tasks: Vec<TaskItem> = []
     if stats.tasks_n > 0 {
-        let trs_opt: Option<bsqlite.RowSet> = try { .Some(db.query_params("SELECT id, project_id, title, environment_id, account_id, headed, enabled, rule_kind, rule_minutes, rule_time, rule_days_csv, rule_timezone, rule_at, rule_text, next_due, last_status, last_run_id, last_finished, revision FROM autoskill_tasks ORDER BY id ASC LIMIT 50", [])?) } catch { _ => .None }
+        let trs_opt: Option<bsqlite.RowSet> = store_query_opt(mut db, "SELECT id, project_id, title, environment_id, account_id, headed, enabled, rule_kind, rule_minutes, rule_time, rule_days_csv, rule_timezone, rule_at, rule_text, next_due, last_status, last_run_id, last_finished, revision FROM autoskill_tasks ORDER BY id ASC LIMIT 50", [])
         if trs_opt is .Some(trs) {
             let ti: u64 = 0
             while ti < trs.len() {
@@ -3320,19 +3325,19 @@ priv fn store_query_dashboard(data_dir: str, store_mode: str, limit: u64) -> (bo
     let flow_case_title = ""
     let flow_run: Option<RunItem> = .None
     if stats.recordings_n > 0 {
-        let frs_opt: Option<bsqlite.RowSet> = try { .Some(db.query("SELECT id FROM autoskill_recordings ORDER BY activity_revision DESC, id DESC LIMIT 1")?) } catch { _ => .None }
+        let frs_opt: Option<bsqlite.RowSet> = store_query_opt(mut db, "SELECT id FROM autoskill_recordings ORDER BY activity_revision DESC, id DESC LIMIT 1", [])
         if frs_opt is .Some(frs) && frs.len() > 0 {
             let frid = store_cell_str(frs, 0, 0)
             if store_read_recording_full_tx(mut db, frid) is .Some(rec) {
-                let prs_opt: Option<bsqlite.RowSet> = try { .Some(db.query_params("SELECT name FROM autoskill_projects WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.text(rec.project_id)])?) } catch { _ => .None }
+                let prs_opt: Option<bsqlite.RowSet> = store_query_opt(mut db, "SELECT name FROM autoskill_projects WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.text(rec.project_id)])
                 if prs_opt is .Some(prs) && prs.len() > 0 {
                     flow_project_name = store_cell_str(prs, 0, 0)
                 }
-                let crs_opt: Option<bsqlite.RowSet> = try { .Some(db.query_params("SELECT title FROM autoskill_cases WHERE project_id = ? AND id = ? LIMIT 1", [bsqlite.OwnedVal.text(rec.project_id), bsqlite.OwnedVal.text(rec.case_id)])?) } catch { _ => .None }
+                let crs_opt: Option<bsqlite.RowSet> = store_query_opt(mut db, "SELECT title FROM autoskill_cases WHERE project_id = ? AND id = ? LIMIT 1", [bsqlite.OwnedVal.text(rec.project_id), bsqlite.OwnedVal.text(rec.case_id)])
                 if crs_opt is .Some(crs) && crs.len() > 0 {
                     flow_case_title = store_cell_str(crs, 0, 0)
                 }
-                let rrs_opt: Option<bsqlite.RowSet> = try { .Some(db.query_params("SELECT id, project_id, case_id, status, reason, kind, recording_id, completed_steps, report_exported, case_version, recording_version, api_version, config_version, version_scheme FROM autoskill_runs WHERE project_id = ? AND case_id = ? AND recording_id = ? ORDER BY created_at_ms DESC, id DESC LIMIT 1", [bsqlite.OwnedVal.text(rec.project_id), bsqlite.OwnedVal.text(rec.case_id), bsqlite.OwnedVal.text(rec.id)])?) } catch { _ => .None }
+                let rrs_opt: Option<bsqlite.RowSet> = store_query_opt(mut db, "SELECT id, project_id, case_id, status, reason, kind, recording_id, completed_steps, report_exported, case_version, recording_version, api_version, config_version, version_scheme FROM autoskill_runs WHERE project_id = ? AND case_id = ? AND recording_id = ? ORDER BY created_at_ms DESC, id DESC LIMIT 1", [bsqlite.OwnedVal.text(rec.project_id), bsqlite.OwnedVal.text(rec.case_id), bsqlite.OwnedVal.text(rec.id)])
                 if rrs_opt is .Some(rrs) && rrs.len() > 0 {
                     flow_run = .Some(RunItem {
                         id: store_cell_str(rrs, 0, 0),
@@ -3479,7 +3484,7 @@ priv fn store_query_cases_page(data_dir: str, store_mode: str, project_id: str, 
     let total: u64 = 0
     if folder_id == "" {
         if project_id != "" {
-            let srs_opt: Option<bsqlite.RowSet> = try { .Some(db.query_params("SELECT cases_n, cases_ui_n, cases_api_n FROM autoskill_project_stats WHERE project_id = ? LIMIT 1", [bsqlite.OwnedVal.text(project_id)])?) } catch { _ => .None }
+            let srs_opt: Option<bsqlite.RowSet> = store_query_opt(mut db, "SELECT cases_n, cases_ui_n, cases_api_n FROM autoskill_project_stats WHERE project_id = ? LIMIT 1", [bsqlite.OwnedVal.text(project_id)])
             if srs_opt is .Some(srs) && srs.len() > 0 {
                 total = if kind == "api" { store_cell_u64(srs, 0, 2) } else if kind == "ui" { store_cell_u64(srs, 0, 1) } else { store_cell_u64(srs, 0, 0) }
             }
@@ -3552,7 +3557,7 @@ priv fn store_query_runs_page(data_dir: str, store_mode: str, project_id: str, s
     }
     let total: u64 = 0
     if project_id != "" {
-        let srs_opt: Option<bsqlite.RowSet> = try { .Some(db.query_params("SELECT runs_n, runs_passed_n, runs_failed_n, runs_other_n FROM autoskill_project_stats WHERE project_id = ? LIMIT 1", [bsqlite.OwnedVal.text(project_id)])?) } catch { _ => .None }
+        let srs_opt: Option<bsqlite.RowSet> = store_query_opt(mut db, "SELECT runs_n, runs_passed_n, runs_failed_n, runs_other_n FROM autoskill_project_stats WHERE project_id = ? LIMIT 1", [bsqlite.OwnedVal.text(project_id)])
         if srs_opt is .Some(srs) && srs.len() > 0 {
             total = if status_filter == "passed" { store_cell_u64(srs, 0, 1) } else if status_filter == "failed" { store_cell_u64(srs, 0, 2) } else if status_filter != "" { store_cell_u64(srs, 0, 3) } else { store_cell_u64(srs, 0, 0) }
         }
@@ -3592,7 +3597,7 @@ priv fn store_query_tasks_page(data_dir: str, store_mode: str, project_id: str, 
     }
     let total: u64 = 0
     if project_id != "" {
-        let srs_opt: Option<bsqlite.RowSet> = try { .Some(db.query_params("SELECT tasks_n FROM autoskill_project_stats WHERE project_id = ? LIMIT 1", [bsqlite.OwnedVal.text(project_id)])?) } catch { _ => .None }
+        let srs_opt: Option<bsqlite.RowSet> = store_query_opt(mut db, "SELECT tasks_n FROM autoskill_project_stats WHERE project_id = ? LIMIT 1", [bsqlite.OwnedVal.text(project_id)])
         if srs_opt is .Some(srs) && srs.len() > 0 {
             total = store_cell_u64(srs, 0, 0)
         }
@@ -3666,7 +3671,7 @@ priv fn store_upsert_case_fast(data_dir: str, item: CaseItem, store_mode: str, n
         let _ = store_ensure_v2_meta_and_user_ver(mut db, "init", "empty_new", 0, "", "", "", now_iso)
     }
     let old_kind = ""
-    let crs_opt: Option<bsqlite.RowSet> = try { .Some(db.query_params("SELECT kind FROM autoskill_cases WHERE project_id = ? AND id = ? LIMIT 1", [bsqlite.OwnedVal.text(item.project_id), bsqlite.OwnedVal.text(item.id)])?) } catch { _ => .None }
+    let crs_opt: Option<bsqlite.RowSet> = store_query_opt(mut db, "SELECT kind FROM autoskill_cases WHERE project_id = ? AND id = ? LIMIT 1", [bsqlite.OwnedVal.text(item.project_id), bsqlite.OwnedVal.text(item.id)])
     if crs_opt is .Some(crs) && crs.len() > 0 {
         old_kind = store_cell_str(crs, 0, 0)
     }
@@ -3702,7 +3707,7 @@ priv fn store_insert_run_fast(data_dir: str, item: RunItem, store_mode: str, now
         let _ = store_ensure_v2_meta_and_user_ver(mut db, "init", "empty_new", 0, "", "", "", now_iso)
     }
     let old_status = ""
-    let rrs_opt: Option<bsqlite.RowSet> = try { .Some(db.query_params("SELECT status FROM autoskill_runs WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.text(item.id)])?) } catch { _ => .None }
+    let rrs_opt: Option<bsqlite.RowSet> = store_query_opt(mut db, "SELECT status FROM autoskill_runs WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.text(item.id)])
     if rrs_opt is .Some(rrs) && rrs.len() > 0 {
         old_status = store_cell_str(rrs, 0, 0)
     }
@@ -3921,7 +3926,7 @@ priv fn store_upsert_project_fast_ex(data_dir: str, item: ProjectItem, store_mod
         return (false, .Limit, "revision_overflow")
     }
     let existed = false
-    let prs_opt: Option<bsqlite.RowSet> = try { .Some(db.query_params("SELECT id FROM autoskill_projects WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.text(item.id)])?) } catch { _ => .None }
+    let prs_opt: Option<bsqlite.RowSet> = store_query_opt(mut db, "SELECT id FROM autoskill_projects WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.text(item.id)])
     if prs_opt is .Some(prs) && prs.len() > 0 {
         existed = true
     }
@@ -4065,7 +4070,7 @@ priv fn store_save_v2_contents(mut db: bsqlite.Database, state: PersistedState, 
     let kept_inv: Vec<(str, str)> = []
     for inv in state.inventory {
         let pg_id = inv.snapshot.page.page_id.clone()
-        kept_inv.push((inv.project_id.clone(), pg_id.clone()))
+        kept_inv.push((inv.project_id.clone(), pg_id))
         if !store_write_inventory_tx(mut db, inv) { return (false, .Io, "inventory_write_failed") }
     }
     for (epid, epg) in ex_inv {
@@ -5149,8 +5154,11 @@ priv fn store_verify_db_cli(data_dir: str) -> (bool, str) needs { std.sys.Fs } {
         db.close()
         return (true, "{\"ok\":true,\"format\":\"v4_hookless\",\"schema_version\":4,\"user_version\":4,\"journal_mode\":${std.json.encode(jm)},\"projects\":$p_n}")
     }
+    if fmt is .LegacyKv || fmt is .CorruptOrUnknown || fmt is .EmptyNew {
+        db.close()
+        return (false, "{\"ok\":false,\"error\":\"unsupported_source_format\",\"format\":${std.json.encode(store_format_name(fmt))}}")
+    }
     let st_opt: Option<PersistedState> = match fmt {
-        .LegacyKv => store_read_legacy_kv_state(mut db)
         .V1Normalized | .V2 => store_load_state_from_normalized(mut db)
         _ => .None
     }

@@ -7,25 +7,25 @@
 ### 1.1 运行时包（`runtime`）
 供目标机日常离线运行，仅包含以下组件：
 
-- `autoskill-blood` / `autoskill-blood.exe`：单一 Blood 主程序（锁定 Blood `0.0.27` 与 `package.lock` 中 7 个官方依赖包）。
+- `autoskill-blood` / `autoskill-blood.exe`：单一 Blood 主程序（锁定 Blood `0.0.28` 与 `package.lock` 中 7 个官方依赖包）。
 - `vendor/<platform>/bin/agent-browser(.exe)`：原生浏览器控制 CLI（Apache-2.0），经 CDP 连接目标机浏览器。
 - `vendor/<platform>/bin/rg(.exe)`：ripgrep（MIT OR Unlicense），供 UTF-8 Markdown 知识库直接检索。
 - `vendor/<platform>/node/`：Node.js 运行时（MIT，`engines.node >= 24.15.0`），供报告导出等轻量脚本使用。
-- `marrow_run(.exe)`（可选）与 `skills/autoskill/models/captcha/captcha-ctc.pt2`（SHA-256: `afc92dfb2b1decdeaff6cfac8c055e6a758d8d537f84f84d5fff28b7acb6c305`）。
-- `frontend/`、`plugin/`、`locale/`、`cordis.patch.yml`、`icon.svg`、`README.md`、`package.json`（含 `argparse@3.0.5`，PSF-2.0）、`skills/autoskill/`（排除 `.onnx`、`.py`、`examples/`）。
-- `THIRD_PARTY_NOTICES.txt` 与 `SHA256SUMS.txt` / `manifest.json`。
+- 根目录仅保留 DSH 插件必需文件与目录（`package.json`、`cordis.patch.yml`、`icon.svg`、`plugin/`、`locale/`）及唯一自包含目录 **`autoSkill/`**（整目录可单独拷走直接作为独立 Skill 使用）。
+- `autoSkill/` 内包含：`SKILL.md`、`autoskill`/`autoskill.cmd`/`autoskill.ps1`、`setup-linux.sh`（Linux）、`autoskill-blood(.exe)`、`vcruntime140.dll`（Windows）、`marrow_run(.exe)`、`vendor/<platform>/`（`node`、`agent-browser`、`rg`）、`frontend/`、`references/`、`scripts/`、`models/captcha/captcha-ctc.pt2`（SHA-256: `afc92dfb2b1decdeaff6cfac8c055e6a758d8d537f84f84d5fff28b7acb6c305`）。
+- 压缩包内不打包 `README.md`、`THIRD_PARTY_NOTICES.txt`、`SHA256SUMS.txt` 或 `node_modules/`；`SHA256SUMS.txt` 作为 GitHub Release 独立附件发布。
 
 **明确排除出运行时包**：
-- `skills/autoskill/models/captcha/captcha-ctc.onnx`（原始训练导出模型，运行时仅使用 `.pt2`）
-- `skills/autoskill/models/captcha/convert_onnx_to_pt2.py`（离线转换脚本）
+- `autoSkill/models/captcha/captcha-ctc.onnx`（原始训练导出模型，已移除）
+- `autoSkill/models/captcha/convert_onnx_to_pt2.py`（离线转换脚本，已移除）
 - `skills/blood/`（Blood 开发指南文档）
-- `skills/autoskill/examples/`（本地靶场与示例，仅用于验证/演示）
+- `autoSkill/examples/`（本地靶场与示例，仅用于验证/演示）
 - `formal/`、`tests/`、`scripts/`（验证与门禁脚本）
 
 ### 1.2 验证工具包（`verify`）
 仅供验收/CI 机器使用，与运行时包分离交付：
 - `TASK_TOOLS`：`@informalsystems/quint`、`fast-check`、`z3-solver`
-- 仓内 `formal/`、`tests/`、`scripts/`、`skills/blood/`、`skills/autoskill/examples/`
+- 仓内 `formal/`、`tests/`、`scripts/`、`skills/blood/`、`autoSkill/examples/`
 
 ### 1.3 外部专有依赖、许可与平台矩阵
 - **浏览器外置声明**：`google-chrome` / Chromium 为专有外置依赖，**不可随离线包再分发**。目标机需自行预装，并通过 `AUTOSKILL_BROWSER_PATH` 指定绝对路径；`agent-browser` 运行时必须设置 `AGENT_BROWSER_SKIP_DOWNLOAD=1`。

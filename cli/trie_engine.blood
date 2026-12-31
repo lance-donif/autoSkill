@@ -83,6 +83,10 @@ priv fn trie_case_lint_ast_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys
 }
 
 priv fn locator_lock_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if args.len() >= 2 && (args[1] == "--help" || args[1] == "help" || args[1] == "-h") {
+        let _ = write_json_line("usage: autoskill-blood locator-lock <project> <page_key> <locator_key> <selector> [strategy] [--data-dir <dir>]")
+        return 0
+    }
     if args.len() < 5 {
         let _ = write_json_line("{\"ok\":false,\"error\":\"usage: autoskill-blood locator-lock <project> <page_key> <locator_key> <selector> [strategy] [--data-dir <dir>]\"}")
         return 2
@@ -114,6 +118,10 @@ priv fn locator_lock_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys
 }
 
 priv fn trie_plan_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if args.len() >= 2 && (args[1] == "--help" || args[1] == "help" || args[1] == "-h") {
+        let _ = write_json_line("usage: autoskill-blood trie-plan <project> <cluster_id> <prefix_steps_csv> [--strategy <name>] [--data-dir <dir>]")
+        return 0
+    }
     if args.len() < 4 {
         let _ = write_json_line("{\"ok\":false,\"error\":\"usage: autoskill-blood trie-plan <project> <cluster_id> <prefix_steps_csv> [--strategy <name>] [--data-dir <dir>]\"}")
         return 2
@@ -164,6 +172,10 @@ priv fn trie_plan_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Cl
 }
 
 priv fn trie_autopilot_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if args.len() >= 2 && (args[1] == "--help" || args[1] == "help" || args[1] == "-h") {
+        let _ = write_json_line("usage: autoskill-blood trie-autopilot <project> <case_id> [--cluster <cid>] [--script-file <path>] [--priority <n>] [--data-dir <dir>]")
+        return 0
+    }
     if args.len() < 3 {
         let _ = write_json_line("{\"ok\":false,\"error\":\"usage: autoskill-blood trie-autopilot <project> <case_id> [--cluster <cid>] [--script-file <path>] [--priority <n>] [--data-dir <dir>]\"}")
         return 2

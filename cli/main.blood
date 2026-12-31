@@ -1,7 +1,7 @@
 namespace autoskill_bin
 
 priv fn banner() -> str {
-    "autoSkill-blood 0.3.0 (single-cli, bsqlite, agent-browser, api-replay, blood 0.0.27)\n"
+    "autoSkill-blood 0.3.0 (single-cli, bsqlite, agent-browser, api-replay, blood 0.0.28)\n"
 }
 
 priv fn help_text() -> str {
@@ -82,6 +82,14 @@ priv fn bundle_path(rel: str) -> str needs { std.sys.Env } {
         }
     }
     rel.clone()
+}
+
+priv fn skill_asset_path(rel: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let direct = bundle_path(rel)
+    if std.sys.Fs.exists(direct) ?? false { return direct }
+    let nested = bundle_path(std.path.join("autoSkill", rel))
+    if std.sys.Fs.exists(nested) ?? false { return nested }
+    nested
 }
 
 priv fn node_bin() -> str needs { std.sys.Env } {
@@ -188,7 +196,7 @@ pub fn main() -> u8 {
                 return 2
             }
             let cmd = std.sys.command(node_bin())
-            cmd.args.push(bundle_path("skills/autoskill/scripts/captcha-marrow.mjs"))
+            cmd.args.push(skill_asset_path("scripts/captcha-marrow.mjs"))
             cmd.args.push(img_path.clone())
             cmd.timeout_ns = 35_000_000_000
             let out = std.sys.Process.run_status(cmd) catch {
@@ -299,11 +307,11 @@ pub fn main() -> u8 {
                 || ab_res.source == "path"
             let has_pw = has_ab
             let has_marrow = (match std.sys.Env.var_non_empty("AUTOSKILL_MARROW_BIN") { .Some(p) => std.sys.Fs.exists(p) ?? false, .None => false })
-                || (std.sys.Fs.exists(bundle_path("marrow_run")) ?? false)
-                || (std.sys.Fs.exists(bundle_path("marrow_run.exe")) ?? false)
+                || (std.sys.Fs.exists(skill_asset_path("marrow_run")) ?? false)
+                || (std.sys.Fs.exists(skill_asset_path("marrow_run.exe")) ?? false)
                 || (std.sys.Fs.exists("/tmp/autoskill-marrow-run") ?? false)
                 || (std.sys.which("marrow_run", .BinaryOnly) is .Some(_))
-            let pt2_path = std.sys.Env.var_non_empty("AUTOSKILL_CAPTCHA_PT2") ?? bundle_path("skills/autoskill/models/captcha/captcha-ctc.pt2")
+            let pt2_path = std.sys.Env.var_non_empty("AUTOSKILL_CAPTCHA_PT2") ?? skill_asset_path("models/captcha/captcha-ctc.pt2")
             let has_pt2 = std.sys.Fs.exists(pt2_path) ?? false
             let has_captcha = has_marrow && has_pt2
             let code: u8 = if !has_browser { 3 } else if !db_ok { 4 } else if !has_pw { 5 } else { 0 }
@@ -315,18 +323,18 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn report_command(data_dir: str, pid: str) -> std.sys.Command needs { std.sys.Env } {
+priv fn report_command(data_dir: str, pid: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
     let cmd = std.sys.command(node_bin())
-    cmd.args.push(bundle_path("skills/autoskill/scripts/export-report.mjs"))
+    cmd.args.push(skill_asset_path("scripts/export-report.mjs"))
     cmd.args.push(data_dir.clone())
     cmd.args.push(pid.clone())
     cmd.timeout_ns = 30_000_000_000
     cmd
 }
 
-priv fn report_command_with_view(view_path: str, pid: str) -> std.sys.Command needs { std.sys.Env } {
+priv fn report_command_with_view(view_path: str, pid: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
     let cmd = std.sys.command(node_bin())
-    cmd.args.push(bundle_path("skills/autoskill/scripts/export-report.mjs"))
+    cmd.args.push(skill_asset_path("scripts/export-report.mjs"))
     cmd.args.push("--view-json")
     cmd.args.push(view_path.clone())
     cmd.args.push(pid.clone())

@@ -6,8 +6,11 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const SKILLS_DIR = join(ROOT, 'skills');
-const SKILL_NAMES = ['autoskill', 'blood'];
+const AUTOSKILL_DIR = join(ROOT, 'autoSkill');
+const SKILL_SPECS = [
+  { name: 'autoskill', dir: AUTOSKILL_DIR },
+  { name: 'blood', dir: join(ROOT, 'skills', 'blood') },
+];
 
 function parseFrontmatter(content) {
   const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/);
@@ -63,14 +66,14 @@ function walkFiles(dir) {
 }
 
 test('skills formal: frontmatter name, single-line JSON description, and negative boundary', () => {
-  for (const skill of SKILL_NAMES) {
-    const skillMd = join(SKILLS_DIR, skill, 'SKILL.md');
+  for (const { name: skill, dir } of SKILL_SPECS) {
+    const skillMd = join(dir, 'SKILL.md');
     assert.ok(existsSync(skillMd), `Missing ${skillMd}`);
     const content = readFileSync(skillMd, 'utf8');
     const fm = parseFrontmatter(content);
 
     const name = fm.get('name');
-    assert.equal(name, skill, `Frontmatter name must match directory name ${skill}`);
+    assert.equal(name, skill, `Frontmatter name must match skill id ${skill}`);
     assert.match(name, /^[a-z][a-z0-9-]*$/);
 
     const rawDesc = fm.get('description');
@@ -87,8 +90,7 @@ test('skills formal: frontmatter name, single-line JSON description, and negativ
 
 test('skills formal: all relative markdown links resolve on disk without out-of-bounds traversal', () => {
   let totalChecked = 0;
-  for (const skill of SKILL_NAMES) {
-    const skillRoot = join(SKILLS_DIR, skill);
+  for (const { name: skill, dir: skillRoot } of SKILL_SPECS) {
     const mdFiles = [join(skillRoot, 'SKILL.md')];
     const refsDir = join(skillRoot, 'references');
     if (existsSync(refsDir)) {
@@ -128,11 +130,11 @@ test('skills formal: all relative markdown links resolve on disk without out-of-
 });
 
 test('skills formal: every autoskill CLI subcommand in SKILL.md is dispatched in cli/main.blood', () => {
-  const skillMd = readFileSync(join(SKILLS_DIR, 'autoskill', 'SKILL.md'), 'utf8');
+  const skillMd = readFileSync(join(AUTOSKILL_DIR, 'SKILL.md'), 'utf8');
   const mainBlood = readFileSync(join(ROOT, 'cli', 'main.blood'), 'utf8');
 
   const section5 = skillMd.match(/## 5\. 命令速查([\s\S]*?)## 6\./);
-  assert.ok(section5, 'Expected section 5 in skills/autoskill/SKILL.md');
+  assert.ok(section5, 'Expected section 5 in autoSkill/SKILL.md');
 
   const verbs = new Set();
   for (const m of section5[1].matchAll(/^autoskill\s+([a-z][a-z0-9-]*)\b/gm)) {
@@ -148,7 +150,7 @@ test('skills formal: every autoskill CLI subcommand in SKILL.md is dispatched in
 
 test('skills formal: validate_pw_command blacklist matches SKILL.md documentation', () => {
   const secBlood = readFileSync(join(ROOT, 'cli', 'security.blood'), 'utf8');
-  const skillMd = readFileSync(join(SKILLS_DIR, 'autoskill', 'SKILL.md'), 'utf8');
+  const skillMd = readFileSync(join(AUTOSKILL_DIR, 'SKILL.md'), 'utf8');
 
   const fnMatch = secBlood.match(/if\s+base\s*==\s*"install"[\s\S]*?return false\s*\}/);
   assert.ok(fnMatch, 'Expected validate_pw_command blacklist block in cli/security.blood');
@@ -157,18 +159,18 @@ test('skills formal: validate_pw_command blacklist matches SKILL.md documentatio
   assert.ok(denied.length >= 20, `Expected >=20 blacklisted pw commands, got ${denied.length}`);
 
   const lineMatch = skillMd.match(/validate_pw_command`[^\n]+/);
-  assert.ok(lineMatch, 'Expected validate_pw_command description line in skills/autoskill/SKILL.md');
+  assert.ok(lineMatch, 'Expected validate_pw_command description line in autoSkill/SKILL.md');
 
   for (const cmd of denied) {
     assert.ok(
       lineMatch[0].includes(`\`${cmd}\``),
-      `Blacklisted pw command "${cmd}" in cli/security.blood is missing from skills/autoskill/SKILL.md`,
+      `Blacklisted pw command "${cmd}" in cli/security.blood is missing from autoSkill/SKILL.md`,
     );
   }
 });
 
 test('skills formal: cross-platform entrypoints and scripts exist and .mjs pass node --check', () => {
-  const autoskillRoot = join(SKILLS_DIR, 'autoskill');
+  const autoskillRoot = AUTOSKILL_DIR;
   const requiredFiles = [
     'autoskill',
     'autoskill.cmd',
@@ -207,8 +209,8 @@ test('skills formal: zero plaintext secrets or hardcoded personal home paths', (
   ];
 
   const files = [];
-  for (const skill of SKILL_NAMES) {
-    files.push(...walkFiles(join(SKILLS_DIR, skill)));
+  for (const { dir } of SKILL_SPECS) {
+    files.push(...walkFiles(dir));
   }
 
   let scanned = 0;

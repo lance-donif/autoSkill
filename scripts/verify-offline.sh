@@ -558,7 +558,7 @@ cat > "$VIEW_JSON" <<'EOF'
   }
 }
 EOF
-EXPORT_OUT="$(run_traced export_report "$NODE_BIN" "$REPO_ROOT/skills/autoskill/scripts/export-report.mjs" --view-json "$VIEW_JSON" off_proj "$REPORT_DIR")"
+EXPORT_OUT="$(run_traced export_report "$NODE_BIN" "$REPO_ROOT/autoSkill/scripts/export-report.mjs" --view-json "$VIEW_JSON" off_proj "$REPORT_DIR")"
 echo "export-report: $EXPORT_OUT"
 test "$(find "$REPORT_DIR" -type f | wc -l)" -ge 1
 
@@ -787,7 +787,7 @@ export REQ_ISOLATION="${AUTOSKILL_REQ_ISOLATION:-auto}"
   const outDir = process.argv[1];
   const sha256File = (p) => crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
 
-  // Parse package.lock (7 official Blood packages locked to v0.0.27)
+  // Parse package.lock (7 official Blood packages locked to v0.0.28)
   const lockPath = path.join(repoRoot, "package.lock");
   const lockRaw = fs.readFileSync(lockPath, "utf8");
   const lockDeps = [];
@@ -876,12 +876,12 @@ export REQ_ISOLATION="${AUTOSKILL_REQ_ISOLATION:-auto}"
   scanDify(path.join(repoRoot, "plugin"), "plugin");
   scanDify(path.join(repoRoot, "frontend"), "frontend");
 
-  // Enumerate runtime bundle files vs excluded files (no .onnx, no .py, no skills/blood/)
+  // Enumerate runtime bundle files vs excluded files (no .onnx, no .py except hookless runtime, no skills/blood/, no README.md)
   const runtimeExcludes = [
-    "skills/autoskill/models/captcha/captcha-ctc.onnx",
-    "skills/autoskill/models/captcha/convert_onnx_to_pt2.py",
+    "autoSkill/models/captcha/captcha-ctc.onnx",
+    "autoSkill/models/captcha/convert_onnx_to_pt2.py",
     "skills/blood/",
-    "skills/autoskill/examples/",
+    "autoSkill/examples/",
     "formal/",
     "tests/",
   ];
@@ -898,22 +898,22 @@ export REQ_ISOLATION="${AUTOSKILL_REQ_ISOLATION:-auto}"
       else runtimeStaticFiles.push(rel);
     }
   };
-  for (const top of ["package.json", "cordis.patch.yml", "icon.svg", "README.md", "plugin", "locale", "frontend", "skills"]) {
+  for (const top of ["package.json", "cordis.patch.yml", "icon.svg", "plugin", "locale", "frontend", "autoSkill"]) {
     collectRuntime(top);
   }
   const runtimePyAllowlist = new Set([
-    "skills/autoskill/scripts/autoskill-hookless-runtime.py",
+    "autoSkill/scripts/autoskill-hookless-runtime.py",
   ]);
   const badInRuntime = runtimeStaticFiles.filter(f =>
     f.endsWith(".onnx")
     || (f.endsWith(".py") && !runtimePyAllowlist.has(f))
     || f.startsWith("skills/blood/")
-    || f.startsWith("skills/autoskill/examples/")
+    || f.startsWith("autoSkill/examples/")
   );
 
   // Verify captcha-ctc.pt2 SHA-256 matches captcha-ctc.json pt2Sha256
-  const pt2Path = path.join(repoRoot, "skills/autoskill/models/captcha/captcha-ctc.pt2");
-  const pt2MetaPath = path.join(repoRoot, "skills/autoskill/models/captcha/captcha-ctc.json");
+  const pt2Path = path.join(repoRoot, "autoSkill/models/captcha/captcha-ctc.pt2");
+  const pt2MetaPath = path.join(repoRoot, "autoSkill/models/captcha/captcha-ctc.json");
   const pt2Meta = JSON.parse(fs.readFileSync(pt2MetaPath, "utf8"));
   const pt2Sha = fs.existsSync(pt2Path) ? sha256File(pt2Path) : null;
   const pt2ShaMatches = Boolean(pt2Meta.pt2Sha256 && pt2Sha === pt2Meta.pt2Sha256);
@@ -956,7 +956,7 @@ export REQ_ISOLATION="${AUTOSKILL_REQ_ISOLATION:-auto}"
     },
     packages: {
       runtime: {
-        description: "离线运行时包（不含测试/形式化验证工具、原始 .onnx、convert_onnx_to_pt2.py、skills/blood/、examples/ 与 Chrome）",
+        description: "离线运行时包（根目录仅 DSH 必需项 + 自包含 autoSkill/，不含测试/形式化验证工具、原始 .onnx、skills/blood/、examples/ 与 Chrome）",
         binaries: {
           autoskill_blood: { path: process.env.BLOOD_BIN, version: process.env.VER_OUT, sha256: bloodSha, license: "pending root LICENSE owner confirmation" },
           ripgrep: { path: process.env.RG_BIN, version: process.env.RG_VER, sha256: rgSha, license: "MIT OR Unlicense" },
@@ -965,7 +965,7 @@ export REQ_ISOLATION="${AUTOSKILL_REQ_ISOLATION:-auto}"
         },
         models: {
           captcha_ctc_pt2: {
-            rel_path: "skills/autoskill/models/captcha/captcha-ctc.pt2",
+            rel_path: "autoSkill/models/captcha/captcha-ctc.pt2",
             sha256: pt2Sha,
             meta_pt2_sha256: pt2Meta.pt2Sha256 || null,
             meta_sha256_match: pt2ShaMatches,
@@ -991,7 +991,7 @@ export REQ_ISOLATION="${AUTOSKILL_REQ_ISOLATION:-auto}"
       verify: {
         description: "验证工具包（独立于运行时包，仅用于验收与回归）",
         task_tools: taskTools,
-        includes: ["formal/", "tests/", "scripts/", "skills/blood/", "skills/autoskill/examples/"],
+        includes: ["formal/", "tests/", "scripts/", "skills/blood/", "autoSkill/examples/"],
       },
     },
     platform_matrix: {

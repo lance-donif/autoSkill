@@ -95,10 +95,11 @@ export const Config = Object.assign(validateConfig, {
 
 function resolveBloodBinary() {
   const exe = process.platform === 'win32' ? 'autoskill-blood.exe' : 'autoskill-blood';
+  const skillDir = join(PACKAGE_ROOT, 'autoSkill');
   const candidates = [
     process.env.AUTOSKILL_BLOOD_BIN,
+    join(skillDir, exe),
     join(PACKAGE_ROOT, exe),
-    join(PACKAGE_ROOT, 'skills', 'autoskill', exe),
   ].filter(Boolean);
   for (const cand of candidates) {
     if (existsSync(cand)) return { command: cand, prefix: [] };
@@ -156,9 +157,14 @@ export function buildRuntimeEnv(workspace, hostToken) {
           : '';
     env.AUTOSKILL_HOST_TOKEN = configuredToken || randomBytes(32).toString('hex');
   }
-  env.AUTOSKILL_ROOT = env.AUTOSKILL_ROOT || PACKAGE_ROOT;
-  const uiDir = join(PACKAGE_ROOT, 'frontend');
-  if (!env.AUTOSKILL_UI_DIR && existsSync(uiDir)) env.AUTOSKILL_UI_DIR = uiDir;
+  const skillDir = join(PACKAGE_ROOT, 'autoSkill');
+  env.AUTOSKILL_ROOT = env.AUTOSKILL_ROOT || (existsSync(skillDir) ? skillDir : PACKAGE_ROOT);
+  const skillUiDir = join(skillDir, 'frontend');
+  const repoUiDir = join(PACKAGE_ROOT, 'frontend');
+  if (!env.AUTOSKILL_UI_DIR) {
+    if (existsSync(skillUiDir)) env.AUTOSKILL_UI_DIR = skillUiDir;
+    else if (existsSync(repoUiDir)) env.AUTOSKILL_UI_DIR = repoUiDir;
+  }
   if (workspace) env.AUTOSKILL_DATA_DIR = workspace;
 
   const target =
@@ -167,13 +173,23 @@ export function buildRuntimeEnv(workspace, hostToken) {
       : process.arch === 'arm64'
         ? 'linux-arm64'
         : 'linux-x64';
-  const vendorDir = join(PACKAGE_ROOT, 'vendor', target);
+  const skillVendorDir = join(skillDir, 'vendor', target);
+  const repoVendorDir = join(PACKAGE_ROOT, 'vendor', target);
+  const vendorDir = existsSync(skillVendorDir) ? skillVendorDir : repoVendorDir;
   if (existsSync(vendorDir)) {
-    const nodeBin =
-      process.platform === 'win32'
-        ? join(vendorDir, 'node', 'node.exe')
-        : join(vendorDir, 'node', 'bin', 'node');
+    const nodeDir = process.platform === 'win32' ? join(vendorDir, 'node') : join(vendorDir, 'node', 'bin');
+    const nodeBin = join(nodeDir, process.platform === 'win32' ? 'node.exe' : 'node');
     if (existsSync(nodeBin)) env.AUTOSKILL_NODE_BIN = env.AUTOSKILL_NODE_BIN || nodeBin;
+
+    const vendorBinDir = join(vendorDir, 'bin');
+    const pathSep = process.platform === 'win32' ? ';' : ':';
+    const extraPath = [existsSync(vendorBinDir) ? vendorBinDir : '', existsSync(nodeDir) ? nodeDir : ''].filter(Boolean);
+    if (extraPath.length > 0) {
+      env.PATH = `${extraPath.join(pathSep)}${env.PATH ? pathSep + env.PATH : ''}`;
+    }
+    const abName = process.platform === 'win32' ? 'agent-browser.exe' : 'agent-browser';
+    const abBin = join(vendorBinDir, abName);
+    if (!env.AUTOSKILL_BROWSER_CLI_BIN && existsSync(abBin)) env.AUTOSKILL_BROWSER_CLI_BIN = abBin;
 
     const chromeRoot = join(vendorDir, 'chrome');
     if (!env.AUTOSKILL_BROWSER_PATH && existsSync(chromeRoot)) {
@@ -189,8 +205,12 @@ export function buildRuntimeEnv(workspace, hostToken) {
     }
   }
   const marrowExe = process.platform === 'win32' ? 'marrow_run.exe' : 'marrow_run';
-  const marrowPath = join(PACKAGE_ROOT, marrowExe);
-  if (!env.AUTOSKILL_MARROW_BIN && existsSync(marrowPath)) env.AUTOSKILL_MARROW_BIN = marrowPath;
+  for (const marrowPath of [join(skillDir, marrowExe), join(PACKAGE_ROOT, marrowExe)]) {
+    if (!env.AUTOSKILL_MARROW_BIN && existsSync(marrowPath)) {
+      env.AUTOSKILL_MARROW_BIN = marrowPath;
+      break;
+    }
+  }
   if (process.platform === 'win32' && !env.AUTOSKILL_BROWSER_CLI_BIN && process.env.APPDATA) {
     const npmAb = join(process.env.APPDATA, 'npm', 'node_modules', 'agent-browser', 'bin', 'agent-browser-win32-x64.exe');
     if (existsSync(npmAb)) env.AUTOSKILL_BROWSER_CLI_BIN = npmAb;
@@ -232,7 +252,7 @@ export function probeServer(cfg, timeoutMs = 5000, hostToken = '') {
 }
 
 function registerSkill(ctx, cfg) {
-  const directory = join(PACKAGE_ROOT, 'skills', 'autoskill');
+  const directory = join(PACKAGE_ROOT, 'autoSkill');
   const path = join(directory, 'SKILL.md');
   const text = readFileSync(path, 'utf8');
   const parts = text.split(/^---\r?$/m);

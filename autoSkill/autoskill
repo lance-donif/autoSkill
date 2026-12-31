@@ -1,10 +1,11 @@
 #!/bin/sh
 # autoSkill Blood single-CLI entry point (Linux x64 / ARM64 Kylin & UOS / macOS / Git Bash).
+# Works both inside a standalone autoSkill/ skill folder and inside the source repository.
 set -eu
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-BUNDLE_ROOT=$(CDPATH= cd -- "${SCRIPT_DIR}/../.." && pwd)
-HOOKLESS_PY="${SCRIPT_DIR}/scripts/autoskill-hookless-runtime.py"
+SKILL_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "${SKILL_DIR}/.." && pwd)
+HOOKLESS_PY="${SKILL_DIR}/scripts/autoskill-hookless-runtime.py"
 
 case "$(uname -m)" in
   x86_64|amd64) ARCH_TARGET=linux-x64 ;;
@@ -12,16 +13,28 @@ case "$(uname -m)" in
   *) ARCH_TARGET="" ;;
 esac
 
-export AUTOSKILL_ROOT="${AUTOSKILL_ROOT:-${BUNDLE_ROOT}}"
-if [ -d "${BUNDLE_ROOT}/frontend" ] && [ -z "${AUTOSKILL_UI_DIR:-}" ]; then
-  export AUTOSKILL_UI_DIR="${BUNDLE_ROOT}/frontend"
+export AUTOSKILL_ROOT="${AUTOSKILL_ROOT:-${SKILL_DIR}}"
+if [ -z "${AUTOSKILL_UI_DIR:-}" ]; then
+  if [ -d "${SKILL_DIR}/frontend" ]; then
+    export AUTOSKILL_UI_DIR="${SKILL_DIR}/frontend"
+  elif [ -d "${REPO_ROOT}/frontend" ]; then
+    export AUTOSKILL_UI_DIR="${REPO_ROOT}/frontend"
+  fi
 fi
 
-if [ -n "${ARCH_TARGET}" ] && [ -d "${BUNDLE_ROOT}/vendor/${ARCH_TARGET}" ]; then
-  VENDOR_DIR="${BUNDLE_ROOT}/vendor/${ARCH_TARGET}"
+VENDOR_DIR=""
+if [ -n "${ARCH_TARGET}" ]; then
+  if [ -d "${SKILL_DIR}/vendor/${ARCH_TARGET}" ]; then
+    VENDOR_DIR="${SKILL_DIR}/vendor/${ARCH_TARGET}"
+  elif [ -d "${REPO_ROOT}/vendor/${ARCH_TARGET}" ]; then
+    VENDOR_DIR="${REPO_ROOT}/vendor/${ARCH_TARGET}"
+  fi
+fi
+
+if [ -n "${VENDOR_DIR}" ]; then
   if [ -x "${VENDOR_DIR}/node/bin/node" ]; then
     export AUTOSKILL_NODE_BIN="${AUTOSKILL_NODE_BIN:-${VENDOR_DIR}/node/bin/node}"
-    export PATH="${VENDOR_DIR}/node/bin:${BUNDLE_ROOT}/node_modules/.bin:${PATH}"
+    export PATH="${VENDOR_DIR}/node/bin:${PATH}"
   fi
   if [ -z "${AUTOSKILL_BROWSER_PATH:-}" ]; then
     for cand in "${VENDOR_DIR}"/chrome/chrome-*/chrome; do
@@ -37,12 +50,17 @@ if [ -n "${ARCH_TARGET}" ] && [ -d "${BUNDLE_ROOT}/vendor/${ARCH_TARGET}" ]; the
   if [ -z "${AUTOSKILL_BROWSER_CLI_BIN:-}" ] && [ -x "${VENDOR_DIR}/bin/agent-browser" ]; then
     export AUTOSKILL_BROWSER_CLI_BIN="${VENDOR_DIR}/bin/agent-browser"
   fi
-  if [ -z "${AUTOSKILL_MARROW_BIN:-}" ] && [ -x "${BUNDLE_ROOT}/marrow_run" ]; then
-    export AUTOSKILL_MARROW_BIN="${BUNDLE_ROOT}/marrow_run"
+fi
+
+if [ -z "${AUTOSKILL_MARROW_BIN:-}" ]; then
+  if [ -x "${SKILL_DIR}/marrow_run" ]; then
+    export AUTOSKILL_MARROW_BIN="${SKILL_DIR}/marrow_run"
+  elif [ -x "${REPO_ROOT}/marrow_run" ]; then
+    export AUTOSKILL_MARROW_BIN="${REPO_ROOT}/marrow_run"
   fi
 fi
 
-# Detect G3-R2-10 v4 hookless invocations (skip leading --data-dir options).
+# Detect G3-R2-10 v4 hookless invocations (skip leading --data-dir / --cookie options).
 USE_HOOKLESS=0
 VERB=""
 SUBVERB=""
@@ -75,8 +93,8 @@ done
 
 HAS_NATIVE_BIN=0
 if { [ -n "${AUTOSKILL_BLOOD_BIN:-}" ] && [ -x "${AUTOSKILL_BLOOD_BIN}" ]; } \
-   || [ -x "${BUNDLE_ROOT}/autoskill-blood" ] \
-   || [ -x "${SCRIPT_DIR}/autoskill-blood" ] \
+   || [ -x "${SKILL_DIR}/autoskill-blood" ] \
+   || [ -x "${REPO_ROOT}/autoskill-blood" ] \
    || [ -x "/tmp/autoskill-blood" ] \
    || command -v autoskill-blood >/dev/null 2>&1; then
   HAS_NATIVE_BIN=1
@@ -119,26 +137,26 @@ fi
 
 if [ -n "${AUTOSKILL_BLOOD_BIN:-}" ] && [ -x "${AUTOSKILL_BLOOD_BIN}" ]; then
   exec "${AUTOSKILL_BLOOD_BIN}" "$@"
-elif [ -x "${BUNDLE_ROOT}/autoskill-blood" ]; then
-  exec "${BUNDLE_ROOT}/autoskill-blood" "$@"
-elif [ -x "${SCRIPT_DIR}/autoskill-blood" ]; then
-  exec "${SCRIPT_DIR}/autoskill-blood" "$@"
+elif [ -x "${SKILL_DIR}/autoskill-blood" ]; then
+  exec "${SKILL_DIR}/autoskill-blood" "$@"
+elif [ -x "${REPO_ROOT}/autoskill-blood" ]; then
+  exec "${REPO_ROOT}/autoskill-blood" "$@"
 elif [ -x "/tmp/autoskill-blood" ]; then
   exec "/tmp/autoskill-blood" "$@"
 elif command -v autoskill-blood >/dev/null 2>&1; then
   exec autoskill-blood "$@"
-elif command -v blood >/dev/null 2>&1 && [ -f "${BUNDLE_ROOT}/workspace.blood" ]; then
-  cd "${BUNDLE_ROOT}"
+elif command -v blood >/dev/null 2>&1 && [ -f "${REPO_ROOT}/workspace.blood" ]; then
+  cd "${REPO_ROOT}"
   exec blood run autoskill_bin.main -- "$@"
-elif [ -f "${BUNDLE_ROOT}/workspace.blood" ]; then
+elif [ -f "${REPO_ROOT}/workspace.blood" ]; then
   for BLOOD_BIN in "${BLOOD_HOME:-/tmp/blood-home}/bin/blood" "${BLOOD_HOME:-/tmp/blood-home}/blood"; do
     if [ -x "${BLOOD_BIN}" ]; then
-      cd "${BUNDLE_ROOT}"
+      cd "${REPO_ROOT}"
       exec "${BLOOD_BIN}" run autoskill_bin.main -- "$@"
     fi
   done
 elif [ -f "${HOOKLESS_PY}" ] && command -v python3 >/dev/null 2>&1; then
   exec python3 "${HOOKLESS_PY}" "$@"
 fi
-echo '{"error":"autoskill-blood binary not found. Set AUTOSKILL_BLOOD_BIN or run from an offline bundle / repo with blood installed."}' >&2
+echo '{"error":"autoskill-blood binary not found. Set AUTOSKILL_BLOOD_BIN or run from an autoSkill bundle / repo with blood installed."}' >&2
 exit 3

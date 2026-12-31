@@ -16,12 +16,10 @@
   },
   "files": [
     "plugin",
-    "frontend",
-    "skills",
+    "autoSkill",
     "locale",
     "icon.svg",
-    "cordis.patch.yml",
-    "README.md"
+    "cordis.patch.yml"
   ],
   "dsh": {
     "bundle": {

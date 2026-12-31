@@ -138,7 +138,7 @@ fi
   --max-steps=30 --invariant=consistent --verbosity=1
 run scripts/task-check/contracts.mjs
 "$lean_bin" -DwarningAsError=true formal/TaskLifecycle.lean
-run skills/autoskill/scripts/design-cases.mjs scripts/task-check/interval.json > "$out/cases.json"
+run autoSkill/scripts/design-cases.mjs scripts/task-check/interval.json > "$out/cases.json"
 run --test tests/task-design.test.mjs tests/schedules.test.mjs tests/skills-formal.test.mjs
 run scripts/task-check/fuzz.mjs
 run scripts/task-check/bfs.mjs "$out" --mode=live

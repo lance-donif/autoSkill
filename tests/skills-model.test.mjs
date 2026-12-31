@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-const exporter = fileURLToPath(new URL('../skills/autoskill/scripts/export-report.mjs', import.meta.url));
+const exporter = fileURLToPath(new URL('../autoSkill/scripts/export-report.mjs', import.meta.url));
 
 // Exercise every Link × Status × reason class in formal/Skills.lean, including
 // stale runs both with and without a finalized recording to compare against.

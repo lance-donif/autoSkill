@@ -11,7 +11,7 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 const BIN = process.env.AUTOSKILL_BLOOD_BIN ? resolve(process.env.AUTOSKILL_BLOOD_BIN) : '';
-const EXPORT_SCRIPT = resolve(process.cwd(), 'skills/autoskill/scripts/export-report.mjs');
+const EXPORT_SCRIPT = resolve(process.cwd(), 'autoSkill/scripts/export-report.mjs');
 const REAL_AB_BIN = process.env.AUTOSKILL_BROWSER_CLI_BIN || '';
 const REAL_CHROME = process.env.AUTOSKILL_BROWSER_PATH || '/usr/bin/google-chrome';
 

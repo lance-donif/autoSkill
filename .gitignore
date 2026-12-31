@@ -11,9 +11,15 @@ node_modules/
 # local DeepSeek Harness source checkout
 /dsh/
 # bundled runtime: only in the offline package, never in git
-skills/autoskill/vendor/
+autoSkill/vendor/
 # machine-private data and anything a user records
-skills/autoskill/workspace/
+autoSkill/workspace/
+autoSkill/autoskill-blood
+autoSkill/autoskill-blood.exe
+autoSkill/marrow_run
+autoSkill/marrow_run.exe
+autoSkill/frontend/
+autoSkill/setup-linux.sh
 skills/autoskill-cases/
 # gridline audit captures (scripts/gridlines-audit.mts)
 .gridlines/

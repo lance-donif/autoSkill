@@ -12,13 +12,13 @@
 
 - **`cli/`**：唯一 Blood 包 `autoskill_bin`，直连 `bsqlite`（`autoskill.db`）存储与知识库（`kb`），内置 Blood `http` 客户端做原生 API 回放，经 [`vercel-labs/agent-browser`](https://github.com/vercel-labs/agent-browser)（`agent-browser`）驱动所有浏览器操作。
 - **`frontend/`**：纯 HTML/CSS/JS 仪表盘静态资源（零 TypeScript，由 `serve`/`ui` 托管并转发 `/api/*`）。
-- **`skills/autoskill/`**：面向 AI 的技能文档（`SKILL.md` 与 `references/`）、CLI 入口脚本（`autoskill` / `autoskill.cmd` / `autoskill.ps1`）与内置靶场示例（`examples/shop-demo` 等）。
+- **`autoSkill/`**：面向 AI 的技能文档（`SKILL.md` 与 `references/`）、CLI 入口脚本（`autoskill` / `autoskill.cmd` / `autoskill.ps1`）与内置靶场示例（`examples/shop-demo` 等）。
 
 ---
 
 ## 环境要求与安装
 
-- **Blood** `0.0.27`（+ `clang` + `lld`）
+- **Blood** `0.0.28`（+ `clang` + `lld`）
 - **Node.js** `>=24` 与原生 **`agent-browser`**（离线脚本与浏览器自动化子进程）
 - 本地 Chromium / Chrome（可通过 `AUTOSKILL_BROWSER_PATH` 指定可执行文件路径）
 
@@ -37,7 +37,7 @@ blood run autoskill_bin.main -- version
 ### 1. 环境自检
 
 ```sh
-./skills/autoskill/autoskill doctor
+./autoSkill/autoskill doctor
 # 或显式通过 blood 运行：
 blood run autoskill_bin.main -- doctor
 ```
@@ -46,7 +46,7 @@ blood run autoskill_bin.main -- doctor
 
 ### 2. 录制、回放与截图
 
-以下用 `autoskill` 指代仓库的 `./skills/autoskill/autoskill` 或 Windows 下的 `skills\autoskill\autoskill.cmd`。需要进度界面时，复用宿主仪表盘，或在独立终端用相同的数据目录运行 `autoskill serve 8787 0`，打开 [本地总览](http://127.0.0.1:8787/#/dashboard)。
+以下用 `autoskill` 指代仓库的 `./autoSkill/autoskill` 或 Windows 下的 `autoSkill\autoskill.cmd`。需要进度界面时，复用宿主仪表盘，或在独立终端用相同的数据目录运行 `autoskill serve 8787 0`，打开 [本地总览](http://127.0.0.1:8787/#/dashboard)。
 
 `record` 保存步骤，`pw` 操作当前页面。下例假定示例站点运行在 8792 端口，须按页面快照替换目标选择器。总览从 `record start` 起显示任务，回放时自动更新进度。运行 ID 必须唯一。
 
@@ -67,7 +67,7 @@ autoskill replay shop-demo c_home run_ui_1
 autoskill report shop-demo ./reports
 ```
 
-回放结果的 `screenshots` 列出相对数据目录的 PNG 路径。可在总览和执行详情下载原图。报告包括 `测试用例.xlsx`、`测试简报.md` 和 `Bug清单.md`。批量录制的 `label` 用作步骤说明，详见[回放与资产说明](skills/autoskill/references/replay-and-assets.md)。
+回放结果的 `screenshots` 列出相对数据目录的 PNG 路径。可在总览和执行详情下载原图。报告包括 `测试用例.xlsx`、`测试简报.md` 和 `Bug清单.md`。批量录制的 `label` 用作步骤说明，详见[回放与资产说明](autoSkill/references/replay-and-assets.md)。
 
 ### 3. 接口用例和页面盘点
 
@@ -89,8 +89,8 @@ autoskill kb search shop-demo failure
 
 ## 文档导航
 
-- [skills/autoskill/SKILL.md](skills/autoskill/SKILL.md) — AI 技能主契约
-- [回放与资产说明](skills/autoskill/references/replay-and-assets.md) — 回放、报告与资产目录说明
+- [autoSkill/SKILL.md](autoSkill/SKILL.md) — AI 技能主契约
+- [回放与资产说明](autoSkill/references/replay-and-assets.md) — 回放、报告与资产目录说明
 - [AGENTS.md](AGENTS.md) — 架构边界、Blood 语法铁律与协作规范
 
 ---
@@ -106,7 +106,7 @@ blood test --engine vm --seeds 0:50 -k "pbt:"
 
 ### 形式化验证
 
-在 PATH 中准备 Lean 4.19.0（只用核心库）、Blood 0.0.27、clang、lld 和 Node.js 24，执行 `blood pkg fetch` 后运行 `bash scripts/check-formal.sh`。脚本在临时目录编译证明与 CLI，使用独立的临时 SQLite 数据库。
+在 PATH 中准备 Lean 4.19.0（只用核心库）、Blood 0.0.28、clang、lld 和 Node.js 24，执行 `blood pkg fetch` 后运行 `bash scripts/check-formal.sh`。脚本在临时目录编译证明与 CLI，使用独立的临时 SQLite 数据库。
 
 | 模型（位于 `formal/`） | 证明范围 | 实现检查 |
 | --- | --- | --- |
@@ -127,7 +127,7 @@ Lean 证明针对各文件中定义的模型及前提。实现检查在有限输
 
 ### 按测试任务验证
 
-`bash scripts/check-tasks.sh tools` 查询 npm 最新版本并在项目之外安装实测版本。完整任务使用 Blood 0.0.27、Node 24、Lean 4（TaskLifecycle 已在 4.19.0 和 4.37.1 检查）、Graphviz、Chromium 和项目指定的 `agent-browser`（通过 `AUTOSKILL_BROWSER_CLI_BIN` 指定）。使用独立的输出目录，脚本会写入开发版二进制、用例草稿和图。
+`bash scripts/check-tasks.sh tools` 查询 npm 最新版本并在项目之外安装实测版本。完整任务使用 Blood 0.0.28、Node 24、Lean 4（TaskLifecycle 已在 4.19.0 和 4.37.1 检查）、Graphviz、Chromium 和项目指定的 `agent-browser`（通过 `AUTOSKILL_BROWSER_CLI_BIN` 指定）。使用独立的输出目录，脚本会写入开发版二进制、用例草稿和图。
 
 ```sh
 export AUTOSKILL_BROWSER_PATH="$(command -v chromium)"
@@ -141,4 +141,4 @@ SEED=424242 REPLAY=0:0 bash scripts/check-tasks.sh replay invalid
 - `replay` 可选 `lifecycle`、`edit`、`invalid`、`async`，默认每项 40 轮。失败时用 fast-check 输出的 seed 和 path 重放收缩后的反例。收缩在该生成器范围内进行。上面两条命令在旧版 a2ade70 上分别复现手动任务修改间隔后显示旧文本、接受 0 分钟间隔的问题。修复后应通过。
 - `tasks.svg` 和 `tasks.json` 展示真实 `serve` 入口的任务状态图、最短前缀及各边的请求和返回码。BFS 每次从空数据库重建项目，按空、手动、暂停、启用四种状态合并，只扩展每个状态的首条路径。每步对照前端 API、导出快照、SQLite 和预期状态，导入后应保留任务内容并解除调度。只覆盖一个项目、一个任务及指定的九种动作。
 - Quint 模拟状态轨迹。Z3 和 Lean 检查规则更新、修订号及相关模型性质。异步调度仅控制前端 startOperation 的调用与完成顺序。独立的 `browser` 任务用真实浏览器，先注入预览故障，再正常运行两次，检查中断、提交次数、截图和刷新后结果。
-- `cases.json` 是整数等价类、边界值和 L4 组合的设计样本。可执行 `autoskill context p | node skills/autoskill/scripts/design-cases.mjs scripts/task-check/interval.json --context` 读取项目 p 的知识。只处理 `design-example` 类别中形如 `{"field":"minutes","value":15}` 的结构化示例，跟踪新增草稿的来源。单次采纳率为新增输入对应的知识条数除以本次读到的项目知识条数，空库返回 null。该值无法代表历史使用率、通过率或缺陷检出率。
+- `cases.json` 是整数等价类、边界值和 L4 组合的设计样本。可执行 `autoskill context p | node autoSkill/scripts/design-cases.mjs scripts/task-check/interval.json --context` 读取项目 p 的知识。只处理 `design-example` 类别中形如 `{"field":"minutes","value":15}` 的结构化示例，跟踪新增草稿的来源。单次采纳率为新增输入对应的知识条数除以本次读到的项目知识条数，空库返回 null。该值无法代表历史使用率、通过率或缺陷检出率。

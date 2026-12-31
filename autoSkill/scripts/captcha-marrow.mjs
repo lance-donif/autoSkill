@@ -9,8 +9,9 @@ import { fileURLToPath } from 'node:url';
 import { inflateSync } from 'node:zlib';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
-const BUNDLE_ROOT = resolve(SCRIPT_DIR, '..', '..', '..');
-const MODEL_DIR = resolve(SCRIPT_DIR, '..', 'models', 'captcha');
+const SKILL_ROOT = resolve(SCRIPT_DIR, '..');
+const REPO_ROOT = resolve(SCRIPT_DIR, '..', '..');
+const MODEL_DIR = resolve(SKILL_ROOT, 'models', 'captcha');
 const DEFAULT_PT2 = join(MODEL_DIR, 'captcha-ctc.pt2');
 const DEFAULT_META = join(MODEL_DIR, 'captcha-ctc.json');
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -21,8 +22,10 @@ function findMarrowBin() {
   const candidates = [
     process.env.AUTOSKILL_MARROW_BIN,
     process.env.AUTOSKILL_ROOT ? join(process.env.AUTOSKILL_ROOT, exeName) : '',
-    join(BUNDLE_ROOT, exeName),
-    join(BUNDLE_ROOT, 'marrow_run'),
+    join(SKILL_ROOT, exeName),
+    join(SKILL_ROOT, 'marrow_run'),
+    join(REPO_ROOT, exeName),
+    join(REPO_ROOT, 'marrow_run'),
     '/tmp/autoskill-marrow-run',
   ].filter(Boolean);
   for (const c of candidates) {

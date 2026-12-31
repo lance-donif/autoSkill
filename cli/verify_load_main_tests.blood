@@ -90,7 +90,7 @@ test "mod_load_main: banner version and format invariants" {
             && b1.contains("bsqlite")
             && b1.contains("agent-browser")
             && b1.contains("api-replay")
-            && b1.contains("blood 0.0.27")
+            && b1.contains("blood 0.0.28")
     }
 }
 
@@ -149,9 +149,9 @@ test "mod_load_main: env-aware helpers bundle_path node_bin and report_command" 
     verify.property(verify.TrialOptions { name: "lm_env_helpers", seed: 1206u64, trials: 60u64 }) { mut t =>
         provide { std.sys.Host } {
             let rel = [
-                "skills/autoskill/scripts/export-report.mjs",
-                "skills/autoskill/scripts/captcha-marrow.mjs",
-                "skills/autoskill/models/captcha/captcha-ctc.pt2",
+                "autoSkill/scripts/export-report.mjs",
+                "autoSkill/scripts/captcha-marrow.mjs",
+                "autoSkill/models/captcha/captcha-ctc.pt2",
             ][t.pick(3)]
             let pid = ["proj_a", "demo-1", "svc_x"][t.pick(3)]
             let dir = ["/tmp/as-data-a", "./local-data"][t.pick(2)]
@@ -166,7 +166,7 @@ test "mod_load_main: env-aware helpers bundle_path node_bin and report_command" 
                 && nb != ""
                 && cmd.timeout_ns == 30_000_000_000
                 && cmd.args.len() == 3u64
-                && cmd.args[0].ends_with("skills/autoskill/scripts/export-report.mjs")
+                && cmd.args[0].ends_with("scripts/export-report.mjs")
                 && cmd.args[1] == dir
                 && cmd.args[2] == pid
         }

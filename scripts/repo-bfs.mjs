@@ -497,7 +497,7 @@ async function run() {
     enqueue('entry:openapi', 'entry', 1, {}, 'root:repo', 'http_api', []);
     enqueue('entry:auth_roles', 'entry', 1, {}, 'root:repo', 'auth_roles', []);
     enqueue('entry:plugin', 'entry', 1, {}, 'root:repo', 'dsh_plugin', []);
-    enqueue('entry:skill', 'entry', 1, { rel: 'skills/autoskill/SKILL.md' }, 'root:repo', 'skill_doc', []);
+    enqueue('entry:skill', 'entry', 1, { rel: 'autoSkill/SKILL.md' }, 'root:repo', 'skill_doc', []);
 
     let processed = 0;
     while (queue.length > 0) {

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 
-const read = path => readFileSync(new URL('../skills/autoskill/' + path, import.meta.url), 'utf8');
+const read = path => readFileSync(new URL('../autoSkill/' + path, import.meta.url), 'utf8');
 const shLines = text => [...text.matchAll(/```sh\n([\s\S]*?)```/g)]
   .flatMap(match => match[1].trim().split(/\r?\n/));
 

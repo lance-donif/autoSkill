@@ -13,7 +13,7 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 const BLOOD_BIN = process.env.AUTOSKILL_BLOOD_BIN || '/tmp/autoskill-bin/autoskill-blood';
-const EXPORT_SCRIPT = resolve('skills/autoskill/scripts/export-report.mjs');
+const EXPORT_SCRIPT = resolve('autoSkill/scripts/export-report.mjs');
 
 function canonNetstringDigest(prefix, domain, fields) {
   let frame = `AUTOSKILL_CANON_V1\n${domain}\n${fields.length}\n`;

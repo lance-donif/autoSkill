@@ -1,6 +1,6 @@
 # CAPTCHA CTC model notice
 
-The runtime marrow export `skills/autoskill/models/captcha/captcha-ctc.pt2` was trained by this
+The runtime marrow export `autoSkill/models/captcha/captcha-ctc.pt2` was trained by this
 project from the Apache-2.0 PP-OCRv6 tiny recognition checkpoint at PaddleOCR `v3.7.0`, commit
 `b03f46425e8ff4442b268ce449e3eef758146cd4`.
 
@@ -25,7 +25,7 @@ additional squared-norm constants are derived from the same centres.
 
 Original model SHA-256: `be9dd198e7dff674254d96a9a0d6a21d0653bed3e4d8dc9afc3f325cbee3e3b4`.
 Optimized model SHA-256: `b58376af1642a97b0df1be84642170c1f9a88203b86b062c3fe3d272e1759662`.
-Runtime `.pt2` model SHA-256 (`skills/autoskill/models/captcha/captcha-ctc.pt2`): `afc92dfb2b1decdeaff6cfac8c055e6a758d8d537f84f84d5fff28b7acb6c305`.
+Runtime `.pt2` model SHA-256 (`autoSkill/models/captcha/captcha-ctc.pt2`): `afc92dfb2b1decdeaff6cfac8c055e6a758d8d537f84f84d5fff28b7acb6c305`.
 
 On the fixed 1920-image research corpus, output probabilities and CTC strings
 were identical. The corpus is not a target-site acceptance set; this rewrite

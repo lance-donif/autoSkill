@@ -17,11 +17,11 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createShopServer, USERS as SHOP_USERS } from '../skills/autoskill/examples/shop-demo/server.mjs';
+import { createShopServer, USERS as SHOP_USERS } from '../autoSkill/examples/shop-demo/server.mjs';
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, '..');
-const AUTOSKILL_BIN = join(REPO_ROOT, 'skills', 'autoskill', 'autoskill');
+const AUTOSKILL_BIN = join(REPO_ROOT, 'autoSkill', 'autoskill');
 const BENCHMARK_ROOT = process.env.AUTOSKILL_BENCHMARK_ROOT || resolve(REPO_ROOT, '..', 'benchmark_sites');
 
 const MIME_TYPES = Object.freeze({

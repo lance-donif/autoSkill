@@ -24,7 +24,7 @@ concurrency:
 env:
   npm_config_offline: 'false'
   pnpm_config_offline: 'false'
-  BLOOD_VERSION: '0.0.27'
+  BLOOD_VERSION: '0.0.28'
   MARROW_VERSION: 'v0.3.5'
   MARROW_COMMIT: 'd770f11dab568f34f565bc678aa8c14d1330b1c6'
   MARROW_BLOOD_VERSION: '0.0.25'
@@ -155,60 +155,38 @@ jobs:
           $assets = Join-Path $env:RUNNER_TEMP 'assets-win'
           $stageRoot = Join-Path $env:RUNNER_TEMP 'stage-win'
           $bundle = Join-Path $stageRoot 'autoSkill-Windows-x64-Offline'
-          New-Item -ItemType Directory -Force -Path "$bundle\vendor\win-x64\bin" | Out-Null
+          $skillDir = Join-Path $bundle 'autoSkill'
+          New-Item -ItemType Directory -Force -Path "$skillDir\vendor\win-x64\bin" | Out-Null
 
-          Copy-Item autoskill-blood.exe, marrow_run.exe, package.json, cordis.patch.yml, icon.svg, README.md $bundle -Force
-          Copy-Item "$assets\bin\rg.exe", "$assets\bin\agent-browser.exe" "$bundle\vendor\win-x64\bin" -Force
-          # App-Local deploy vcruntime140.dll so fresh offline Win10/11 machines without VC++ Redist work out of the box
+          # Bundle root: ONLY DSH plugin required files/dirs + self-contained autoSkill/
+          Copy-Item package.json, cordis.patch.yml, icon.svg $bundle -Force
+          Copy-Item plugin $bundle -Recurse -Force
+          Copy-Item locale $bundle -Recurse -Force
+
+          # Self-contained autoSkill/ skill directory (can be copied standalone to anyone)
+          Copy-Item autoSkill\* $skillDir -Recurse -Force
+          Copy-Item autoskill-blood.exe, marrow_run.exe $skillDir -Force
+          Copy-Item frontend "$skillDir\frontend" -Recurse -Force
+          Copy-Item "$assets\bin\rg.exe", "$assets\bin\agent-browser.exe" "$skillDir\vendor\win-x64\bin" -Force
+          # App-Local deploy vcruntime140.dll next to autoskill-blood.exe so fresh offline Win10/11 machines work out of the box
           $vcSrc = Get-ChildItem -Path "$env:ProgramFiles\Microsoft Visual Studio" -Recurse -Filter 'vcruntime140.dll' -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -match 'x64\\Microsoft\.VC\d+\.CRT\\vcruntime140\.dll$' } |
             Sort-Object FullName -Descending |
             Select-Object -First 1 -ExpandProperty FullName
           if (-not $vcSrc) { $vcSrc = Join-Path $env:SystemRoot 'System32\vcruntime140.dll' }
           if (-not (Test-Path -PathType Leaf -LiteralPath $vcSrc)) { throw "vcruntime140.dll not found on runner" }
-          Copy-Item -LiteralPath $vcSrc -Destination "$bundle\vcruntime140.dll" -Force
+          Copy-Item -LiteralPath $vcSrc -Destination "$skillDir\vcruntime140.dll" -Force
           Write-Host "BUNDLED_VCRUNTIME: $vcSrc"
 
-          Copy-Item plugin $bundle -Recurse -Force
-          Copy-Item locale $bundle -Recurse -Force
-          Copy-Item frontend $bundle -Recurse -Force
-          Copy-Item skills $bundle -Recurse -Force
-          Copy-Item node_modules $bundle -Recurse -Force
-          Remove-Item -LiteralPath "$bundle\skills\autoskill\models\captcha\captcha-ctc.onnx" -Force -ErrorAction SilentlyContinue
-          Remove-Item -LiteralPath "$bundle\skills\autoskill\models\captcha\convert_onnx_to_pt2.py" -Force -ErrorAction SilentlyContinue
-          Remove-Item -LiteralPath "$bundle\skills\blood" -Recurse -Force -ErrorAction SilentlyContinue
-          Remove-Item -LiteralPath "$bundle\skills\autoskill\examples" -Recurse -Force -ErrorAction SilentlyContinue
-          if (-not (Test-Path -PathType Leaf -LiteralPath "$bundle\skills\autoskill\models\captcha\captcha-ctc.pt2")) {
-            throw "captcha-ctc.pt2 (13 MB) missing from bundle"
+          Remove-Item -LiteralPath "$skillDir\examples" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath "$skillDir\models\captcha\captcha-ctc.onnx" -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath "$skillDir\models\captcha\convert_onnx_to_pt2.py" -Force -ErrorAction SilentlyContinue
+          if (-not (Test-Path -PathType Leaf -LiteralPath "$skillDir\models\captcha\captcha-ctc.pt2")) {
+            throw "captcha-ctc.pt2 (13 MB) missing from autoSkill/"
           }
 
           $nodeTop = Get-ChildItem -Path "$assets/node-extract" -Directory | Select-Object -First 1
-          Copy-Item $nodeTop.FullName "$bundle\vendor\win-x64\node" -Recurse -Force
-
-          @(
-            "autoSkill Third-Party Notices & Versions",
-            "- autoskill-blood (Blood $($env:BLOOD_VERSION)): Apache-2.0 / MIT",
-            "- marrow_run $($env:MARROW_VERSION) (commit $($env:MARROW_COMMIT), Blood $($env:MARROW_BLOOD_VERSION)): Apache-2.0 / MIT",
-            "- captcha-ctc.pt2 (~13 MB, PaddleOCR CTC): Apache-2.0 (see skills/autoskill/models/captcha/PaddleOCR-LICENSE), MIT (LICENSE), training data CC BY 4.0 / CC0 1.0 / Apache-2.0 (NOTICE.md)",
-            "- Node.js v$($env:NODE_VERSION): MIT",
-            "- agent-browser v$($env:AGENT_BROWSER_VERSION): Apache-2.0",
-            "- ripgrep (rg) v$($env:RG_VERSION): MIT OR Unlicense",
-            "- argparse 3.0.5: PSF-2.0"
-          ) | Out-File -FilePath "$bundle\THIRD_PARTY_NOTICES.txt" -Encoding utf8
-
-          $bundleFiles = @(
-            'autoskill-blood.exe',
-            'marrow_run.exe',
-            'vendor\win-x64\bin\rg.exe',
-            'vendor\win-x64\bin\agent-browser.exe',
-            'skills\autoskill\models\captcha\captcha-ctc.pt2',
-            'vendor\win-x64\node\node.exe'
-          )
-          $bundleSums = foreach ($rel in $bundleFiles) {
-            $h = (Get-FileHash -Path (Join-Path $bundle $rel) -Algorithm SHA256).Hash.ToLower()
-            "$h  $($rel -replace '\\', '/')"
-          }
-          $bundleSums | Out-File -FilePath "$bundle\SHA256SUMS.txt" -Encoding ascii
+          Copy-Item $nodeTop.FullName "$skillDir\vendor\win-x64\node" -Recurse -Force
 
           $zipOut = Join-Path $env:RUNNER_TEMP 'autoSkill-Windows-x64-Offline.zip'
           if (Test-Path $zipOut) { Remove-Item $zipOut -Force }
@@ -217,22 +195,46 @@ jobs:
           $verifyDir = Join-Path $env:RUNNER_TEMP 'verify-win'
           Expand-Archive -Path $zipOut -DestinationPath $verifyDir -Force
           $extracted = Join-Path $verifyDir 'autoSkill-Windows-x64-Offline'
-          foreach ($req in @('vcruntime140.dll', 'cordis.patch.yml', 'icon.svg', 'plugin\index.js', 'plugin\client.js', 'locale\zh.json', 'THIRD_PARTY_NOTICES.txt', 'SHA256SUMS.txt', 'vendor\win-x64\bin\rg.exe', 'vendor\win-x64\bin\agent-browser.exe', 'skills\autoskill\models\captcha\captcha-ctc.pt2')) {
+
+          # Strictly verify root contains ONLY DSH plugin required items + autoSkill/
+          $rootNames = (Get-ChildItem -LiteralPath $extracted | Select-Object -ExpandProperty Name | Sort-Object) -join ','
+          $expectedRoot = (@('autoSkill', 'cordis.patch.yml', 'icon.svg', 'locale', 'package.json', 'plugin') | Sort-Object) -join ','
+          if ($rootNames -ne $expectedRoot) {
+            throw "Unexpected root entries: got [$rootNames], expected [$expectedRoot]"
+          }
+          Write-Host "ROOT_LAYOUT_STRICT_OK: $rootNames"
+
+          foreach ($req in @(
+            'package.json', 'cordis.patch.yml', 'icon.svg', 'plugin\index.js', 'plugin\client.js', 'locale\zh.json',
+            'autoSkill\SKILL.md', 'autoSkill\autoskill.ps1', 'autoSkill\autoskill.cmd', 'autoSkill\autoskill-blood.exe',
+            'autoSkill\vcruntime140.dll', 'autoSkill\marrow_run.exe', 'autoSkill\frontend\index.html',
+            'autoSkill\vendor\win-x64\bin\rg.exe', 'autoSkill\vendor\win-x64\bin\agent-browser.exe',
+            'autoSkill\vendor\win-x64\node\node.exe', 'autoSkill\models\captcha\captcha-ctc.pt2'
+          )) {
             if (-not (Test-Path -PathType Leaf -LiteralPath (Join-Path $extracted $req))) {
               throw "$req missing from extracted bundle"
             }
           }
+
+          # Copy ONLY autoSkill/ into an isolated directory to prove standalone skill distribution works with zero DSH files
+          $standaloneRoot = Join-Path $env:RUNNER_TEMP 'standalone-skill-win'
+          $standaloneSkill = Join-Path $standaloneRoot 'autoSkill'
+          New-Item -ItemType Directory -Force -Path $standaloneRoot | Out-Null
+          Copy-Item (Join-Path $extracted 'autoSkill') $standaloneSkill -Recurse -Force
+
           $env:AUTOSKILL_DATA_DIR = Join-Path $env:RUNNER_TEMP 'smoke-data-win'
-          # Run from a neutral directory to prove the bundle works from any CWD
           Push-Location $env:RUNNER_TEMP
           try {
-            & "$extracted\vendor\win-x64\node\node.exe" --input-type=module -e "import { readFileSync } from 'node:fs'; import { join } from 'node:path'; import { pathToFileURL } from 'node:url'; const root = process.argv[1]; const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')); if (pkg.name !== 'dsh-plugin-autoskill' || pkg.exports?.['./client'] !== './plugin/client.js' || !pkg.dsh?.bundle || !pkg.dsh?.client || !pkg.engines?.dsh) throw new Error('invalid DSH manifest'); const mod = await import(pathToFileURL(join(root, 'plugin', 'index.js')).href); if (mod.name !== 'dsh-plugin-autoskill' || typeof mod.apply !== 'function' || mod.Config({ port: 9123 }).port !== 9123) throw new Error('invalid plugin entry'); console.log('DSH_PLUGIN_OK');" $extracted
+            # 1) Verify DSH plugin manifest & runtime env resolution from full bundle
+            & "$extracted\autoSkill\vendor\win-x64\node\node.exe" --input-type=module -e "import { readFileSync } from 'node:fs'; import { join } from 'node:path'; import { pathToFileURL } from 'node:url'; const root = process.argv[1]; const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')); if (pkg.name !== 'dsh-plugin-autoskill' || pkg.exports?.['./client'] !== './plugin/client.js' || !pkg.dsh?.bundle || !pkg.dsh?.client || !pkg.engines?.dsh) throw new Error('invalid DSH manifest'); const mod = await import(pathToFileURL(join(root, 'plugin', 'index.js')).href); if (mod.name !== 'dsh-plugin-autoskill' || typeof mod.apply !== 'function' || mod.Config({ port: 9123 }).port !== 9123) throw new Error('invalid plugin entry'); const env = mod.buildRuntimeEnv(join(root, '.smoke-ws')); if (!env.AUTOSKILL_ROOT.endsWith('autoSkill') || !env.AUTOSKILL_UI_DIR.endsWith('frontend') || !env.AUTOSKILL_MARROW_BIN) throw new Error('invalid runtime env: ' + JSON.stringify(env)); console.log('DSH_PLUGIN_OK');" $extracted
             if ($LASTEXITCODE -ne 0) { throw "DSH plugin check failed" }
-            $ver = & "$extracted\skills\autoskill\autoskill.ps1" version
-            Write-Host "VERSION: $ver"
-            $doc = & "$extracted\skills\autoskill\autoskill.ps1" doctor
+
+            # 2) Verify standalone autoSkill/ copied out without DSH files works completely on its own
+            $ver = & "$standaloneSkill\autoskill.ps1" version
+            Write-Host "STANDALONE VERSION: $ver"
+            $doc = & "$standaloneSkill\autoskill.ps1" doctor
             $docExit = $LASTEXITCODE
-            Write-Host "DOCTOR (exit=$docExit): $doc"
+            Write-Host "STANDALONE DOCTOR (exit=$docExit): $doc"
             if ($docExit -ne 0 -and $docExit -ne 3) { throw "doctor failed with $docExit" }
             $docObj = $doc | ConvertFrom-Json
             if (-not $docObj.db_writable -or -not $docObj.has_agent_browser) {
@@ -242,23 +244,23 @@ jobs:
               Write-Warning "marrow_run captcha runtime missing; continuing core offline delivery check"
             } else {
               $samplePng = Join-Path $env:RUNNER_TEMP 'smoke-cap.png'
-              $capModule = Join-Path $env:GITHUB_WORKSPACE 'skills\autoskill\examples\shop-demo\captcha-png.mjs'
-              & "$extracted\vendor\win-x64\node\node.exe" --input-type=module -e "import { writeFileSync } from 'node:fs'; import { pathToFileURL } from 'node:url'; const m = await import(pathToFileURL(process.argv[1]).href); writeFileSync(process.argv[2], m.renderCaptchaPng('AB23'));" $capModule $samplePng
+              $capModule = Join-Path $env:GITHUB_WORKSPACE 'autoSkill\examples\shop-demo\captcha-png.mjs'
+              & "$standaloneSkill\vendor\win-x64\node\node.exe" --input-type=module -e "import { writeFileSync } from 'node:fs'; import { pathToFileURL } from 'node:url'; const m = await import(pathToFileURL(process.argv[1]).href); writeFileSync(process.argv[2], m.renderCaptchaPng('AB23'));" $capModule $samplePng
               if ($LASTEXITCODE -ne 0) { throw "captcha sample generation failed" }
-              $cap = & "$extracted\skills\autoskill\autoskill.ps1" captcha $samplePng
-              Write-Host "CAPTCHA: $cap"
+              $cap = & "$standaloneSkill\autoskill.ps1" captcha $samplePng
+              Write-Host "STANDALONE CAPTCHA: $cap"
               if ($LASTEXITCODE -ne 0) { throw "captcha smoke failed: $cap" }
               $capObj = $cap | ConvertFrom-Json
               if (-not $capObj.ok -or -not $capObj.text) { throw "captcha result invalid: $cap" }
             }
             foreach ($v in @('project', 'db', 'task')) {
-              $helpOut = & "$extracted\skills\autoskill\autoskill.ps1" $v --help
+              $helpOut = & "$standaloneSkill\autoskill.ps1" $v --help
               if ($LASTEXITCODE -ne 0) { throw "$v --help failed with ${LASTEXITCODE}: $helpOut" }
             }
-            $pwHelp = & "$extracted\skills\autoskill\autoskill.ps1" pw --help
+            $pwHelp = & "$standaloneSkill\autoskill.ps1" pw --help
             if ($LASTEXITCODE -ne 126) { throw "expected pw --help exit 126 (denied_playwright_command), got ${LASTEXITCODE}: $pwHelp" }
             $global:LASTEXITCODE = 0
-            Write-Host "CLI_HELP_AND_PW_GUARD_OK"
+            Write-Host "STANDALONE_SKILL_AND_PW_GUARD_OK"
           } finally {
             Pop-Location
           }
@@ -446,42 +448,26 @@ jobs:
           bundle_name="autoSkill-Linux-${{ matrix.arch }}-Offline"
           assets="$RUNNER_TEMP/assets-linux"
           bundle="$RUNNER_TEMP/stage-linux/$bundle_name"
-          mkdir -p "$bundle/vendor/linux-${{ matrix.arch }}/bin"
+          skill_dir="$bundle/autoSkill"
+          mkdir -p "$skill_dir/vendor/linux-${{ matrix.arch }}/bin"
 
-          cp autoskill-blood marrow_run package.json cordis.patch.yml icon.svg README.md "$bundle/"
-          cp "$assets/bin/rg" "$assets/bin/agent-browser" "$bundle/vendor/linux-${{ matrix.arch }}/bin/"
-          cp scripts/setup-linux.sh "$bundle/setup-linux.sh"
-          cp -r plugin locale frontend skills node_modules "$bundle/"
-          rm -f "$bundle/skills/autoskill/models/captcha/captcha-ctc.onnx" \
-            "$bundle/skills/autoskill/models/captcha/convert_onnx_to_pt2.py"
-          rm -rf "$bundle/skills/blood" "$bundle/skills/autoskill/examples"
-          test -f "$bundle/skills/autoskill/models/captcha/captcha-ctc.pt2" || { echo "ERROR: captcha-ctc.pt2 (13 MB) missing" >&2; exit 1; }
-          cp -r "$assets/node-extract" "$bundle/vendor/linux-${{ matrix.arch }}/node"
-          chmod +x "$bundle/autoskill-blood" "$bundle/marrow_run" "$bundle/setup-linux.sh" "$bundle/skills/autoskill/autoskill" \
-            "$bundle/vendor/linux-${{ matrix.arch }}/bin/rg" "$bundle/vendor/linux-${{ matrix.arch }}/bin/agent-browser"
+          # Bundle root: ONLY DSH plugin required files/dirs + self-contained autoSkill/
+          cp package.json cordis.patch.yml icon.svg "$bundle/"
+          cp -r plugin locale "$bundle/"
 
-          cat > "$bundle/THIRD_PARTY_NOTICES.txt" <<NOTICES
-          autoSkill Third-Party Notices & Versions
-          - autoskill-blood (Blood ${BLOOD_VERSION}): Apache-2.0 / MIT
-          - marrow_run ${MARROW_VERSION} (commit ${MARROW_COMMIT}, Blood ${MARROW_BLOOD_VERSION}): Apache-2.0 / MIT
-          - captcha-ctc.pt2 (~13 MB, PaddleOCR CTC): Apache-2.0 (see skills/autoskill/models/captcha/PaddleOCR-LICENSE), MIT (LICENSE), training data CC BY 4.0 / CC0 1.0 / Apache-2.0 (NOTICE.md)
-          - Node.js v${NODE_VERSION}: MIT
-          - agent-browser v${AGENT_BROWSER_VERSION}: Apache-2.0
-          - ripgrep (rg) v${RG_VERSION}: MIT OR Unlicense
-          - argparse 3.0.5: PSF-2.0
-          NOTICES
-
-          (
-            cd "$bundle"
-            sha256sum \
-              autoskill-blood \
-              marrow_run \
-              "vendor/linux-${{ matrix.arch }}/bin/rg" \
-              "vendor/linux-${{ matrix.arch }}/bin/agent-browser" \
-              skills/autoskill/models/captcha/captcha-ctc.pt2 \
-              "vendor/linux-${{ matrix.arch }}/node/bin/node" \
-              > SHA256SUMS.txt
-          )
+          # Self-contained autoSkill/ skill directory (can be copied standalone to anyone)
+          cp -r autoSkill/. "$skill_dir/"
+          cp autoskill-blood marrow_run "$skill_dir/"
+          cp scripts/setup-linux.sh "$skill_dir/setup-linux.sh"
+          cp -r frontend "$skill_dir/frontend"
+          cp "$assets/bin/rg" "$assets/bin/agent-browser" "$skill_dir/vendor/linux-${{ matrix.arch }}/bin/"
+          cp -r "$assets/node-extract" "$skill_dir/vendor/linux-${{ matrix.arch }}/node"
+          rm -rf "$skill_dir/examples"
+          rm -f "$skill_dir/models/captcha/captcha-ctc.onnx" \
+            "$skill_dir/models/captcha/convert_onnx_to_pt2.py"
+          test -f "$skill_dir/models/captcha/captcha-ctc.pt2" || { echo "ERROR: captcha-ctc.pt2 (13 MB) missing" >&2; exit 1; }
+          chmod +x "$skill_dir/autoskill-blood" "$skill_dir/marrow_run" "$skill_dir/setup-linux.sh" "$skill_dir/autoskill" \
+            "$skill_dir/vendor/linux-${{ matrix.arch }}/bin/rg" "$skill_dir/vendor/linux-${{ matrix.arch }}/bin/agent-browser"
 
           zip_out="$RUNNER_TEMP/${bundle_name}.zip"
           rm -f "$zip_out"
@@ -493,15 +479,39 @@ jobs:
           mkdir -p "$verify"
           unzip -q "$zip_out" -d "$verify"
           ext="$verify/$bundle_name"
-          for req in cordis.patch.yml icon.svg plugin/index.js plugin/client.js locale/zh.json THIRD_PARTY_NOTICES.txt SHA256SUMS.txt \
-            "vendor/linux-${{ matrix.arch }}/bin/rg" "vendor/linux-${{ matrix.arch }}/bin/agent-browser" \
-            skills/autoskill/models/captcha/captcha-ctc.pt2; do
+
+          # Strictly verify root contains ONLY DSH plugin required items + autoSkill/
+          root_entries="$(LC_ALL=C ls -1 "$ext" | sort | paste -sd, -)"
+          expected_root="autoSkill,cordis.patch.yml,icon.svg,locale,package.json,plugin"
+          if [ "$root_entries" != "$expected_root" ]; then
+            echo "ERROR: unexpected root entries: got [$root_entries], expected [$expected_root]" >&2
+            exit 1
+          fi
+          echo "ROOT_LAYOUT_STRICT_OK: $root_entries"
+
+          for req in \
+            package.json cordis.patch.yml icon.svg plugin/index.js plugin/client.js locale/zh.json \
+            autoSkill/SKILL.md autoSkill/autoskill autoSkill/setup-linux.sh autoSkill/autoskill-blood \
+            autoSkill/marrow_run autoSkill/frontend/index.html \
+            "autoSkill/vendor/linux-${{ matrix.arch }}/bin/rg" \
+            "autoSkill/vendor/linux-${{ matrix.arch }}/bin/agent-browser" \
+            "autoSkill/vendor/linux-${{ matrix.arch }}/node/bin/node" \
+            autoSkill/models/captcha/captcha-ctc.pt2; do
             test -f "$ext/$req" || { echo "ERROR: missing $req in extracted bundle" >&2; exit 1; }
           done
+
+          # Copy ONLY autoSkill/ into an isolated directory to prove standalone skill distribution works with zero DSH files
+          standalone_root="$RUNNER_TEMP/standalone-skill-linux"
+          rm -rf "$standalone_root"
+          mkdir -p "$standalone_root"
+          cp -r "$ext/autoSkill" "$standalone_root/autoSkill"
+          standalone_skill="$standalone_root/autoSkill"
+
           export AUTOSKILL_DATA_DIR="$RUNNER_TEMP/smoke-data-linux"
           (
             cd "$RUNNER_TEMP"
-            "$ext/vendor/linux-${{ matrix.arch }}/node/bin/node" --input-type=module -e "
+            # 1) Verify DSH plugin manifest & runtime env resolution from full bundle
+            "$ext/autoSkill/vendor/linux-${{ matrix.arch }}/node/bin/node" --input-type=module -e "
               import { readFileSync } from 'node:fs';
               import { join } from 'node:path';
               import { pathToFileURL } from 'node:url';
@@ -514,21 +524,27 @@ jobs:
               if (mod.name !== 'dsh-plugin-autoskill' || typeof mod.apply !== 'function' || mod.Config({ port: 9123 }).port !== 9123) {
                 throw new Error('invalid plugin entry');
               }
+              const env = mod.buildRuntimeEnv(join(root, '.smoke-ws'));
+              if (!env.AUTOSKILL_ROOT.endsWith('autoSkill') || !env.AUTOSKILL_UI_DIR.endsWith('frontend') || !env.AUTOSKILL_MARROW_BIN) {
+                throw new Error('invalid runtime env: ' + JSON.stringify(env));
+              }
               console.log('DSH_PLUGIN_OK');
             " "$ext"
-            sh "$ext/setup-linux.sh" version
-            ver="$("$ext/skills/autoskill/autoskill" version)"
-            echo "HOST VERSION: $ver"
+
+            # 2) Verify standalone autoSkill/ copied out without DSH files works completely on its own
+            sh "$standalone_skill/setup-linux.sh" version
+            ver="$("$standalone_skill/autoskill" version)"
+            echo "STANDALONE HOST VERSION: $ver"
             set +e
-            doc="$("$ext/skills/autoskill/autoskill" doctor)"
+            doc="$("$standalone_skill/autoskill" doctor)"
             doc_exit=$?
             set -e
-            echo "HOST DOCTOR (exit=$doc_exit): $doc"
+            echo "STANDALONE HOST DOCTOR (exit=$doc_exit): $doc"
             if [ "$doc_exit" -ne 0 ] && [ "$doc_exit" -ne 3 ]; then
               echo "doctor failed with $doc_exit" >&2
               exit 1
             fi
-            "$ext/vendor/linux-${{ matrix.arch }}/node/bin/node" -e "
+            "$standalone_skill/vendor/linux-${{ matrix.arch }}/node/bin/node" -e "
               const d = JSON.parse(process.argv[1]);
               if (!d.db_writable || !d.has_agent_browser) {
                 throw new Error('doctor incomplete: ' + process.argv[1]);
@@ -538,67 +554,67 @@ jobs:
               }
             " "$doc"
             sample_png="$RUNNER_TEMP/smoke-cap.png"
-            "$ext/vendor/linux-${{ matrix.arch }}/node/bin/node" --input-type=module -e "
+            "$standalone_skill/vendor/linux-${{ matrix.arch }}/node/bin/node" --input-type=module -e "
               import fs from 'node:fs';
-              import { renderCaptchaPng } from '$GITHUB_WORKSPACE/skills/autoskill/examples/shop-demo/captcha-png.mjs';
+              import { renderCaptchaPng } from '$GITHUB_WORKSPACE/autoSkill/examples/shop-demo/captcha-png.mjs';
               fs.writeFileSync('$sample_png', renderCaptchaPng('AB23'));
             "
-            if "$ext/vendor/linux-${{ matrix.arch }}/node/bin/node" -e "process.exit(JSON.parse(process.argv[1]).has_captcha_runtime ? 0 : 1)" "$doc"; then
-              cap="$("$ext/skills/autoskill/autoskill" captcha "$sample_png")"
-              echo "HOST CAPTCHA: $cap"
-              "$ext/vendor/linux-${{ matrix.arch }}/node/bin/node" -e "
+            if "$standalone_skill/vendor/linux-${{ matrix.arch }}/node/bin/node" -e "process.exit(JSON.parse(process.argv[1]).has_captcha_runtime ? 0 : 1)" "$doc"; then
+              cap="$("$standalone_skill/autoskill" captcha "$sample_png")"
+              echo "STANDALONE HOST CAPTCHA: $cap"
+              "$standalone_skill/vendor/linux-${{ matrix.arch }}/node/bin/node" -e "
                 const c = JSON.parse(process.argv[1]);
                 if (!c.ok || !c.text) throw new Error('captcha invalid: ' + process.argv[1]);
               " "$cap"
             fi
             for v in project db task; do
-              "$ext/skills/autoskill/autoskill" "$v" --help >/dev/null
+              "$standalone_skill/autoskill" "$v" --help >/dev/null
             done
             set +e
-            "$ext/skills/autoskill/autoskill" pw --help >/dev/null 2>&1
+            "$standalone_skill/autoskill" pw --help >/dev/null 2>&1
             pw_exit=$?
             set -e
             if [ "$pw_exit" -ne 126 ]; then
               echo "ERROR: expected pw --help exit 126, got $pw_exit" >&2
               exit 1
             fi
-            echo "HOST CLI_HELP_AND_PW_GUARD_OK"
+            echo "STANDALONE HOST CLI_HELP_AND_PW_GUARD_OK"
           )
 
           for img in debian:10 ubuntu:20.04; do
-            echo "=== CONTAINER SMOKE: $img ==="
+            echo "=== STANDALONE CONTAINER SMOKE: $img ==="
             docker run --rm \
-              -v "$ext:/bundle:ro" \
+              -v "$standalone_skill:/autoSkill:ro" \
               -v "$RUNNER_TEMP/smoke-cap.png:/tmp/smoke-cap.png:ro" \
               -e AUTOSKILL_DATA_DIR=/tmp/as-data \
               "$img" sh -c '
                 set -eu
                 echo "GLIBC: $(ldd --version | head -n1)"
-                echo "VERSION: $(/bundle/skills/autoskill/autoskill version)"
+                echo "VERSION: $(/autoSkill/autoskill version)"
                 set +e
-                doc=$(/bundle/skills/autoskill/autoskill doctor)
+                doc=$(/autoSkill/autoskill doctor)
                 doc_exit=$?
                 set -e
                 echo "DOCTOR (exit=$doc_exit): $doc"
                 if [ "$doc_exit" -ne 0 ] && [ "$doc_exit" -ne 3 ]; then exit 1; fi
-                /bundle/vendor/linux-${{ matrix.arch }}/node/bin/node -e "
+                /autoSkill/vendor/linux-${{ matrix.arch }}/node/bin/node -e "
                   const d = JSON.parse(process.argv[1]);
                   if (!d.db_writable || !d.has_agent_browser) process.exit(1);
                   if (!d.has_captcha_runtime) console.warn(\"WARNING: marrow_run missing in container\");
                 " "$doc"
-                if /bundle/vendor/linux-${{ matrix.arch }}/node/bin/node -e "process.exit(JSON.parse(process.argv[1]).has_captcha_runtime ? 0 : 1)" "$doc"; then
-                  cap=$(/bundle/skills/autoskill/autoskill captcha /tmp/smoke-cap.png)
+                if /autoSkill/vendor/linux-${{ matrix.arch }}/node/bin/node -e "process.exit(JSON.parse(process.argv[1]).has_captcha_runtime ? 0 : 1)" "$doc"; then
+                  cap=$(/autoSkill/autoskill captcha /tmp/smoke-cap.png)
                   echo "CAPTCHA: $cap"
-                  /bundle/vendor/linux-${{ matrix.arch }}/node/bin/node -e "
+                  /autoSkill/vendor/linux-${{ matrix.arch }}/node/bin/node -e "
                     const c = JSON.parse(process.argv[1]);
                     if (!c.ok || !c.text) process.exit(1);
                   " "$cap"
                 fi
                 for v in project db task; do
-                  /bundle/skills/autoskill/autoskill "$v" --help >/dev/null
+                  /autoSkill/autoskill "$v" --help >/dev/null
                 done
                 set +e
-                /bundle/skills/autoskill/autoskill pw --help >/dev/null 2>&1
+                /autoSkill/autoskill pw --help >/dev/null 2>&1
                 pw_exit=$?
                 set -e
                 if [ "$pw_exit" -ne 126 ]; then exit 1; fi
@@ -641,36 +657,34 @@ jobs:
           cat > "$notes" <<EOF
           ## autoSkill Blood 测试离线包 (${RELEASE_TAG})
 
-          离线包已内置 Node / \`agent-browser\` / \`rg\` / OCR 运行时；**不内置 Chrome**，默认使用本机 Chrome（或通过 \`AUTOSKILL_BROWSER_PATH\` 指定）：
-          - **\`autoskill-blood\`**（Blood \`${BLOOD_VERSION}\` 原生 \`--release\` 单二进制）
-          - **\`marrow_run\`**（\`codepawl/marrow ${MARROW_VERSION}\`，Blood \`${MARROW_BLOOD_VERSION}\` 构建的纯 Blood CPU 验证码推理引擎）+ \`captcha-ctc.pt2\` 模型（13 MB）
-          - **\`agent-browser\`**（\`v${AGENT_BROWSER_VERSION}\` 原生二进制，Apache-2.0，经 CDP 直连本机 Chrome/Chromium）
-          - **\`rg\`**（ripgrep \`${RG_VERSION}\`，Linux ABI \`glibc <= 2.28\` / x64 静态 musl）
-          - **Node.js \`v${NODE_VERSION}\`**（\`engines.node >= 24.15.0\`，\`glibc >= 2.28\`）
-          - **\`node_modules/\`**（扁平无软链接，已移除 \`@playwright/cli\`，仅保留 \`argparse\` 等轻量依赖）
-          - **\`frontend/\`** 纯 HTML/CSS/JS 前端界面
-          - **\`skills/autoskill/\`** 技能文档、脚本与启动器
-          - **\`plugin/\` + \`cordis.patch.yml\` + \`locale/\` + \`icon.svg\`**（纯 JS DSH 插件壳，含 \`/api/autoskill.host\`、白名单环境变量与宿主安全校验）
-          - **\`THIRD_PARTY_NOTICES.txt\` + \`SHA256SUMS.txt\`**（开源许可证清单、版本与 SHA-256 校验值）
-          - **Windows 包附带 \`vcruntime140.dll\`**（App-Local 部署，兼容未装 VC++ 运行库的 Win10/11 裸机）
+          ### 极简目录结构（DSH 插件 + 独立可分发 \`autoSkill/\`）
+          解压后根目录仅包含 **DSH 插件必需文件/目录**（\`package.json\`、\`cordis.patch.yml\`、\`icon.svg\`、\`plugin/\`、\`locale/\`）和唯一的自包含目录 **\`autoSkill/\`**。
+          - **作为 DSH 插件使用**：整包解压供 DSH 加载。
+          - **作为独立 AI Skill 给别人使用**：直接把 \`autoSkill/\` 目录单独拷走即可开箱运行，零外部依赖（仅需目标机装有 Chrome/Chromium，或通过 \`AUTOSKILL_BROWSER_PATH\` 指定）。
+
+          \`autoSkill/\` 内置组件：
+          - **\`SKILL.md\` + \`references/\` + \`scripts/\`**（含精简规约卡、报告导出、验证码桥接、纯无 Hook 前缀树运行时）
+          - **\`autoskill-blood\`**（Blood \`${BLOOD_VERSION}\` 原生 \`--release\` 单二进制；Windows 附带 App-Local \`vcruntime140.dll\`）
+          - **\`marrow_run\`**（\`codepawl/marrow ${MARROW_VERSION}\`，Blood \`${MARROW_BLOOD_VERSION}\`）+ \`models/captcha/captcha-ctc.pt2\`（13 MB）
+          - **\`vendor/<platform>/\`**：内置 Node.js \`v${NODE_VERSION}\`、\`agent-browser v${AGENT_BROWSER_VERSION}\`、\`rg v${RG_VERSION}\`
+          - **\`frontend/\`**：纯 HTML/CSS/JS 本地仪表盘静态资源
+          - **\`autoskill\` / \`autoskill.cmd\` / \`autoskill.ps1\`**（及 Linux \`setup-linux.sh\`）
 
           ### 兼容性基线与包说明
           | 文件 | 适用平台 | 二进制 ABI 基线 |
           | --- | --- | --- |
-          | \`autoSkill-Windows-x64-Offline.zip\` | Windows 10/11 x64 | 自带 \`vcruntime140.dll\`，免装 VC++ Redist |
-          | \`autoSkill-Linux-x64-Offline.zip\` | Linux x86_64（统信 UOS V20 / 银河麒麟 V10 x86_64） | \`glibc >= 2.28\`（AlmaLinux 8 构建，已过 \`debian:10\` 与 \`ubuntu:20.04\` 容器实测） |
-          | \`autoSkill-Linux-arm64-Offline.zip\` | Linux ARM64（银河麒麟 Kylin V10 / 统信 UOS V20 ARM64） | \`glibc >= 2.28\`（AlmaLinux 8 构建，已过 \`debian:10\` 与 \`ubuntu:20.04\` 容器实测） |
-          | \`SHA256SUMS.txt\` | SHA-256 校验文件 | — |
+          | \`autoSkill-Windows-x64-Offline.zip\` | Windows 10/11 x64 | \`autoSkill/\` 内置 \`vcruntime140.dll\`，免装 VC++ Redist |
+          | \`autoSkill-Linux-x64-Offline.zip\` | Linux x86_64（统信 UOS V20 / 银河麒麟 V10 x86_64） | \`glibc >= 2.28\`（AlmaLinux 8 构建，已过 \`debian:10\` / \`ubuntu:20.04\` 独立 \`autoSkill/\` 容器实测） |
+          | \`autoSkill-Linux-arm64-Offline.zip\` | Linux ARM64（银河麒麟 Kylin V10 / 统信 UOS V20 ARM64） | \`glibc >= 2.28\`（AlmaLinux 8 构建，已过 \`debian:10\` / \`ubuntu:20.04\` 独立 \`autoSkill/\` 容器实测） |
+          | \`SHA256SUMS.txt\` | 发布包 SHA-256 校验文件 | — |
 
-          ### 本版主要更新（T01–T12 独立复核通过）
-          1. **数据、证据与执行可信（T01–T03, T06）**：规范化 netstring 版本摘要、统一 Schema v3（含 \`db migrate|verify|rollback\` 与 \`autoskill_design_tasks\` 账本）、单一读模型 \`evidence_view.blood\` 与严格节点截断。
-          2. **知识库、主动设计与异步调度（T04–T05, T07）**：Markdown 真源 + FTS5/\`rg\` 三路检索、规则与内网 OpenAI 兼容回退设计、8 状态异步 worker（\`TaskWorker.qnt\` + \`bsqlite\` 退避重试 + \`--parent-pid\` 自退出）。
-          3. **复杂回放、安全边界与接口收敛（T08–T10）**：真实 \`agent-browser\` 多角色隔离/变量 fail-closed/有界分支、多 Cookie 与未闭合秘密脱敏、退役 9 条 \`501\`、敏感 GET Bearer 校验与 \`Host\` 端口绑定、统一 7 桶双 BFS 与 39 项 VM PBT。
-          4. **离线交付与精简（T11–T12）**：升级 \`marrow_run\` 至 \`${MARROW_VERSION}\`（Blood \`${MARROW_BLOOD_VERSION}\` 构建）、清理 \`pnpm-lock.yaml\`/\`pnpm-workspace.yaml\` 残留、\`unshare -rnm\` 真断网隔离验证及 \`--meta\` 修复。
+          ### 本版主要更新
+          1. **目录完全重构**：根目录只留 DSH 必需项 + 单一自包含 \`autoSkill/\` 目录（支持单独拷走当成独立 Skill 使用，移除包内 \`README.md\` / \`node_modules/\` 等冗余项）。
+          2. **第四阶段 G3-R2-10 纯无 Hook 前缀树与单真源去重**：统一 Schema v4 超集与双向互通、\`locator-lock\` / \`trie-plan\` / \`trie-autopilot\`、双模稳定回放、HMAC 封口报告、Worker 父进程心跳防孤儿退出、前端游标分页、生产 6 行克隆簇清零。
 
           ### 快速验证
-          - **Linux / 麒麟 / 统信**：解压后执行 \`sh setup-linux.sh\`（自动修复权限并运行 \`doctor\` 自检）。
-          - **Windows**：解压后在 PowerShell 执行 \`.\\skills\\autoskill\\autoskill.ps1 doctor\`（或 CMD 下运行 \`skills\\autoskill\\autoskill.cmd doctor\`）。
+          - **Linux / 麒麟 / 统信**：执行 \`sh autoSkill/setup-linux.sh\`（或进入独立拷出的 \`autoSkill/\` 目录执行 \`sh setup-linux.sh\`）。
+          - **Windows**：在 PowerShell 执行 \`.\\autoSkill\\autoskill.ps1 doctor\`（或 CMD 下运行 \`autoSkill\\autoskill.cmd doctor\`）。
           - **本地 UI**：运行 \`autoskill ui 8787\` 打开前端面板。
 
           > 注：本版本为测试预发布包（prerelease），不会覆盖稳定版 \`v3.4.22\`。

@@ -16,7 +16,7 @@ concurrency:
 env:
   npm_config_offline: 'false'
   pnpm_config_offline: 'false'
-  BLOOD_VERSION: '0.0.27'
+  BLOOD_VERSION: '0.0.28'
 
 jobs:
   blood-gate:
@@ -88,22 +88,25 @@ jobs:
           blood pkg fetch
           ./scripts/check.sh gate
 
-      - name: Syntax-check shell, plugin, scripts, and API contracts
+      - name: Syntax-check shell, plugin, scripts, Python runtime, and API contracts
         run: |
           set -euo pipefail
           bash -n scripts/check.sh scripts/check-formal.sh scripts/check-tasks.sh scripts/verify-offline.sh
-          sh -n scripts/setup-linux.sh skills/autoskill/autoskill
+          sh -n scripts/setup-linux.sh autoSkill/autoskill
+          python3 -m py_compile autoSkill/scripts/autoskill-hookless-runtime.py
           node --check plugin/index.js
           node --check plugin/client.js
-          node --check skills/autoskill/scripts/captcha-marrow.mjs
-          node --check skills/autoskill/scripts/export-report.mjs
-          node --check skills/autoskill/scripts/design-cases.mjs
+          node --check autoSkill/scripts/captcha-marrow.mjs
+          node --check autoSkill/scripts/export-report.mjs
+          node --check autoSkill/scripts/design-cases.mjs
           node --check scripts/check-api-contracts.mjs
           node --check scripts/eval-kb-metrics.mjs
           node --check scripts/repo-bfs.mjs
           node --check scripts/task-check/bfs.mjs
           node --check scripts/task-check/browser.mjs
+          node --check scripts/verify-g3-hookless-oss.mjs
           node scripts/check-api-contracts.mjs
+          node scripts/verify-g3-hookless-oss.mjs --gate=A
           node --input-type=module -e "
             import assert from 'node:assert/strict';
             import { readFileSync } from 'node:fs';
@@ -111,10 +114,13 @@ jobs:
             const pkg = JSON.parse(readFileSync('./package.json', 'utf8'));
             assert.equal(pkg.name, 'dsh-plugin-autoskill');
             assert.equal(pkg.exports['./client'], './plugin/client.js');
+            assert.ok(pkg.files.includes('autoSkill') && !pkg.files.includes('skills') && !pkg.files.includes('README.md'));
             assert.ok(pkg.dsh?.bundle?.patch && pkg.dsh?.client && pkg.engines?.dsh);
             assert.equal(plugin.name, 'dsh-plugin-autoskill');
             assert.equal(plugin.Config({ port: 9123 }).port, 9123);
             assert.throws(() => plugin.Config({ port: 1 }));
+            const env = plugin.buildRuntimeEnv('/tmp/autoskill-ci-ws');
+            assert.ok(env.AUTOSKILL_ROOT.endsWith('autoSkill'), 'expected AUTOSKILL_ROOT to resolve autoSkill/');
             console.log('DSH_CONTRACT_OK');
           "
 
@@ -137,6 +143,7 @@ jobs:
           node --test --test-concurrency=1 \
             tests/plugin.test.mjs \
             tests/frontend-e2e-contract.test.mjs \
+            tests/navigation-model.test.mjs \
             tests/openapi-live.test.mjs \
             tests/storage.test.mjs \
             tests/storage-rollback.test.mjs \
@@ -151,8 +158,11 @@ jobs:
             tests/schedules.test.mjs \
             tests/load.test.mjs \
             tests/report.test.mjs \
+            tests/skill.test.mjs \
             tests/skills-formal.test.mjs \
+            tests/skills-model.test.mjs \
             tests/dsh-formal.test.mjs \
+            tests/dsh-model.test.mjs \
             tests/repo-bfs.test.mjs \
             tests/t10-offline-e2e.test.mjs \
             tests/replay-agent-browser.test.mjs

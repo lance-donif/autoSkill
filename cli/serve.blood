@@ -2137,7 +2137,8 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
         std.sys.IoError { .. } => { let _ = write_json_line("{\"error\":\"bind_failed\",\"port\":$port}"); return 3 }
     }
     defer std.sys.Net.close_quiet(move listener)
-    let ui_dir = std.sys.Env.var("AUTOSKILL_UI_DIR") ?? "frontend"
+    let skill_ui = skill_asset_path("frontend")
+    let ui_dir = std.sys.Env.var_non_empty("AUTOSKILL_UI_DIR") ?? (if std.sys.Fs.exists(std.path.join(skill_ui, "index.html")) ?? false { skill_ui } else { "frontend" })
     let version_mode = normalize_version_mode(std.sys.Env.var("AUTOSKILL_VERSION_READ_MODE") ?? "")
     let evidence_view_mode = normalize_evidence_view_mode(std.sys.Env.var("AUTOSKILL_EVIDENCE_VIEW_MODE") ?? "")
     let store_mode = normalize_store_mode(std.sys.Env.var("AUTOSKILL_STORE_MODE") ?? "")
@@ -2464,11 +2465,21 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             if !diag_ok {
                                 resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_json\"}")
                             } else if diag_verify {
-                                let req_files = ["package.json", "cordis.patch.yml", "plugin/index.js", "plugin/client.js", "frontend/index.html", "skills/autoskill/SKILL.md"]
+                                let standalone = !(std.sys.Fs.exists(bundle_path("package.json")) ?? false)
+                                let req_files: Vec<str> = if standalone {
+                                    ["SKILL.md", "scripts/export-report.mjs", "scripts/captcha-marrow.mjs", "frontend/index.html"]
+                                } else {
+                                    ["package.json", "cordis.patch.yml", "plugin/index.js", "plugin/client.js", "autoSkill/SKILL.md", "frontend/index.html"]
+                                }
                                 let miss = ""
                                 let mcnt: u64 = 0
                                 for rf in req_files {
-                                    if !(std.sys.Fs.exists(bundle_path(rf)) ?? false) {
+                                    let ok_f = if rf == "frontend/index.html" {
+                                        (std.sys.Fs.exists(skill_asset_path(rf)) ?? false) || (std.sys.Fs.exists(bundle_path(rf)) ?? false)
+                                    } else {
+                                        std.sys.Fs.exists(if standalone { skill_asset_path(rf) } else { bundle_path(rf) }) ?? false
+                                    }
+                                    if !ok_f {
                                         if mcnt > 0 { miss.push(",") }
                                         miss.push(std.json.encode(rf))
                                         mcnt += 1
@@ -2486,8 +2497,8 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                     || ab_res.source == "path"
                                 let has_pw = has_ab
                                 let has_marrow = (match std.sys.Env.var_non_empty("AUTOSKILL_MARROW_BIN") { .Some(mp) => std.sys.Fs.exists(mp) ?? false, .None => false })
-                                    || (std.sys.Fs.exists(bundle_path("marrow_run")) ?? false)
-                                    || (std.sys.Fs.exists(bundle_path("marrow_run.exe")) ?? false)
+                                    || (std.sys.Fs.exists(skill_asset_path("marrow_run")) ?? false)
+                                    || (std.sys.Fs.exists(skill_asset_path("marrow_run.exe")) ?? false)
                                     || (std.sys.Fs.exists("/tmp/autoskill-marrow-run") ?? false)
                                     || (std.sys.which("marrow_run", .BinaryOnly) is .Some(_))
                                 let ok_all = has_browser && db_ok && has_pw

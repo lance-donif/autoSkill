@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
-import { design as jsDesign } from '../skills/autoskill/scripts/design-cases.mjs';
+import { design as jsDesign } from '../autoSkill/scripts/design-cases.mjs';
 
 const repoRoot = resolve(new URL('..', import.meta.url).pathname);
 const intervalSpec = JSON.parse(readFileSync(resolve(repoRoot, 'scripts/task-check/interval.json'), 'utf8'));
@@ -81,7 +81,7 @@ test('design-diff: compiled Blood CLI matches design-cases.mjs on interval.json 
     // CLI delegation through design-cases.mjs with AUTOSKILL_BLOOD_BIN emits parity metadata.
     const delegated = JSON.parse(execFileSync(
       process.execPath,
-      ['skills/autoskill/scripts/design-cases.mjs', 'scripts/task-check/interval.json'],
+      ['autoSkill/scripts/design-cases.mjs', 'scripts/task-check/interval.json'],
       { cwd: repoRoot, encoding: 'utf8', env: { ...process.env, AUTOSKILL_BLOOD_BIN: bin, AUTOSKILL_AI_MODE: 'off' } },
     ));
     assert.equal(delegated.length, 11);
