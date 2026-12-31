@@ -336,6 +336,23 @@ priv fn replay_collect_page_errors(session: str) -> str needs { std.sys.Env, std
     scrub_text(trimmed, 180)
 }
 
+priv fn replay_poll_err_info(act: str, r_to: bool, r_out: str, r_err: str) -> (bool, str, str) {
+    let fc = classify_ui_error_code(act, r_to, r_out, r_err)
+    let detail = if r_err.trim() != "" { r_err.clone() } else { r_out.clone() }
+    let fatal = r_to || r_err == "agent_browser_spawn_failed"
+    (fatal, fc, detail)
+}
+
+priv fn replay_finish_poll_fail(session: str, step_num: u64, st: RecordedStep, fc: str, detail: str, with_errs: bool) -> (bool, str, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let full_detail = if with_errs {
+        let page_errs = replay_collect_page_errors(session)
+        if page_errs != "" { "$detail [page_errors: $page_errs]" } else { detail }
+    } else {
+        detail
+    }
+    (false, fc.clone(), format_ui_failure(step_num, st, fc, full_detail), "")
+}
+
 priv fn run_ui_leaf_step(
     data_dir: str,
     run_id: str,
@@ -443,119 +460,77 @@ priv fn run_ui_leaf_step(
         let detail = if r_err.trim() != "" { r_err } else { r_out }
         return (false, fc.clone(), format_ui_failure(step_num, st, fc, detail), "")
     }
-    if act == "assert_visible" {
+    if act == "assert_visible" || act == "assert_text" || act == "assert_url" || act == "wait_url" {
         let timeout_ns: u64 = 15_000_000_000
-        let cmds = ab_step_to_commands(expanded_step, ctx.session, false, false)
+        let is_url = act == "assert_url" || act == "wait_url"
+        let err_code = if act == "wait_url" { "wait_url_failed" } else if act == "assert_url" { "assert_url_failed" } else if act == "assert_text" { "assert_text_failed" } else { "assert_visible_failed" }
+        if (act == "assert_text" || is_url) && step_val.trim() == "" {
+            let msg = if is_url { "expected url pattern is empty" } else { "expected text is empty after expansion" }
+            return (false, err_code.clone(), format_ui_failure(step_num, st, err_code, msg), "")
+        }
+        let cmds: Vec<Vec<str>> = if is_url {
+            let url_cmd = ab_session_args(ctx.session)
+            url_cmd.push("get")
+            url_cmd.push("url")
+            [url_cmd]
+        } else {
+            ab_step_to_commands(expanded_step, ctx.session, false, false)
+        }
         if cmds.len() == 0 {
             return (false, "unstable_or_invalid_locator", format_ui_failure(step_num, st, "unstable_or_invalid_locator", step_target), "")
         }
-        let attempt: u64 = 0
-        let last_fc = "assert_visible_failed"
-        let last_detail = "element not visible"
-        while attempt < 12 {
-            let (r_ok, r_to, r_out, r_err, _) = replay_exec_with_frame_fallback(act, expanded_step, ctx.session, cmds, timeout_ns)
-            if r_ok {
-                let vis_val = ui_unquote_eval_text(r_out).trim()
-                if vis_val == "true" {
-                    return (true, "", "", "")
-                }
-                if vis_val.starts_with("frame_not_ready") {
-                    last_fc = classify_ui_error_code(act, false, vis_val, "")
-                    last_detail = vis_val
-                } else {
-                    last_fc = "assert_visible_failed"
-                    last_detail = "element not visible: $vis_val"
-                }
-            } else {
-                last_fc = classify_ui_error_code(act, r_to, r_out, r_err)
-                last_detail = if r_err.trim() != "" { r_err } else { r_out }
-                if r_to || r_err == "agent_browser_spawn_failed" {
-                    return (false, last_fc.clone(), format_ui_failure(step_num, st, last_fc, last_detail), "")
-                }
-            }
-            attempt += 1
-            if attempt < 12 { std.sys.Clock.sleep(std.time.millis(250)) }
-        }
-        return (false, last_fc.clone(), format_ui_failure(step_num, st, last_fc, last_detail), "")
-    }
-    if act == "assert_text" {
-        let timeout_ns: u64 = 15_000_000_000
-        if step_val.trim() == "" {
-            return (false, "assert_text_failed", format_ui_failure(step_num, st, "assert_text_failed", "expected text is empty after expansion"), "")
-        }
-        let cmds = ab_step_to_commands(expanded_step, ctx.session, false, false)
-        if cmds.len() == 0 {
-            return (false, "unstable_or_invalid_locator", format_ui_failure(step_num, st, "unstable_or_invalid_locator", step_target), "")
-        }
-        let attempt: u64 = 0
-        let last_fc = "assert_text_failed"
-        let last_detail = "expected text not found"
-        while attempt < 12 {
-            let (r_ok, r_to, r_out, r_err, used_frame_fb) = replay_exec_with_frame_fallback(act, expanded_step, ctx.session, cmds, timeout_ns)
-            if r_ok {
-                let actual_text = ui_unquote_eval_text(r_out)
-                if used_frame_fb && (actual_text == "element_not_found" || actual_text.starts_with("frame_not_ready")) {
-                    last_fc = classify_ui_error_code(act, false, actual_text, "")
-                    last_detail = actual_text
-                } else if actual_text.contains(step_val) {
-                    return (true, "", "", "")
-                } else {
-                    last_fc = "assert_text_failed"
-                    let exp_snip = scrub_text(step_val, 80)
-                    let act_snip = scrub_text(actual_text.trim(), 140)
-                    last_detail = "expected text not found (expected: \"$exp_snip\", actual: \"$act_snip\")"
-                }
-            } else {
-                last_fc = classify_ui_error_code(act, r_to, r_out, r_err)
-                last_detail = if r_err.trim() != "" { r_err } else { r_out }
-                if r_to || r_err == "agent_browser_spawn_failed" {
-                    return (false, last_fc.clone(), format_ui_failure(step_num, st, last_fc, last_detail), "")
-                }
-            }
-            attempt += 1
-            if attempt < 12 { std.sys.Clock.sleep(std.time.millis(250)) }
-        }
-        let page_errs = replay_collect_page_errors(ctx.session)
-        let full_detail = if page_errs != "" { "$last_detail [page_errors: $page_errs]" } else { last_detail }
-        return (false, last_fc.clone(), format_ui_failure(step_num, st, last_fc, full_detail), "")
-    }
-    if act == "assert_url" || act == "wait_url" {
-        let timeout_ns: u64 = 15_000_000_000
-        let err_code = if act == "wait_url" { "wait_url_failed" } else { "assert_url_failed" }
-        if step_val.trim() == "" {
-            return (false, err_code.clone(), format_ui_failure(step_num, st, err_code, "expected url pattern is empty"), "")
-        }
-        let url_cmd = ab_session_args(ctx.session)
-        url_cmd.push("get")
-        url_cmd.push("url")
-        let cmds: Vec<Vec<str>> = [url_cmd]
         let max_polls: u64 = if act == "wait_url" { 32 } else { 12 }
         let attempt: u64 = 0
         let last_fc = err_code.clone()
-        let last_detail = "expected url not matched"
+        let last_detail = if is_url { "expected url not matched" } else if act == "assert_text" { "expected text not found" } else { "element not visible" }
         while attempt < max_polls {
-            let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
-            if r_ok {
-                let actual_url = ui_unquote_eval_text(r_out).trim()
-                if url_matches_pattern(actual_url, step_val) {
-                    return (true, "", "", "")
-                }
-                let exp_snip = scrub_text(step_val, 80)
-                let act_snip = scrub_text(actual_url, 140)
-                last_detail = "url mismatch (expected: \"$exp_snip\", actual: \"$act_snip\")"
+            let (r_ok, r_to, r_out, r_err, used_frame_fb) = if is_url {
+                let (ok, to, out, err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
+                (ok, to, out, err, false)
             } else {
-                last_fc = classify_ui_error_code(act, r_to, r_out, r_err)
-                last_detail = if r_err.trim() != "" { r_err } else { r_out }
-                if r_to || r_err == "agent_browser_spawn_failed" {
-                    return (false, last_fc.clone(), format_ui_failure(step_num, st, last_fc, last_detail), "")
+                replay_exec_with_frame_fallback(act, expanded_step, ctx.session, cmds, timeout_ns)
+            }
+            if r_ok {
+                let actual_raw = ui_unquote_eval_text(r_out)
+                if act == "assert_visible" {
+                    let vis_val = actual_raw.trim()
+                    if vis_val == "true" { return (true, "", "", "") }
+                    if vis_val.starts_with("frame_not_ready") {
+                        last_fc = classify_ui_error_code(act, false, vis_val, "")
+                        last_detail = vis_val
+                    } else {
+                        last_fc = "assert_visible_failed"
+                        last_detail = "element not visible: $vis_val"
+                    }
+                } else if act == "assert_text" {
+                    if used_frame_fb && (actual_raw == "element_not_found" || actual_raw.starts_with("frame_not_ready")) {
+                        last_fc = classify_ui_error_code(act, false, actual_raw, "")
+                        last_detail = actual_raw
+                    } else if actual_raw.contains(step_val) {
+                        return (true, "", "", "")
+                    } else {
+                        last_fc = "assert_text_failed"
+                        let exp_snip = scrub_text(step_val, 80)
+                        let act_snip = scrub_text(actual_raw.trim(), 140)
+                        last_detail = "expected text not found (expected: \"$exp_snip\", actual: \"$act_snip\")"
+                    }
+                } else {
+                    let actual_url = actual_raw.trim()
+                    if url_matches_pattern(actual_url, step_val) { return (true, "", "", "") }
+                    let exp_snip = scrub_text(step_val, 80)
+                    let act_snip = scrub_text(actual_url, 140)
+                    last_detail = "url mismatch (expected: \"$exp_snip\", actual: \"$act_snip\")"
                 }
+            } else {
+                let (fatal, fc, det) = replay_poll_err_info(act, r_to, r_out, r_err)
+                if fatal { return replay_finish_poll_fail(ctx.session, step_num, st, fc, det, false) }
+                last_fc = fc
+                last_detail = det
             }
             attempt += 1
             if attempt < max_polls { std.sys.Clock.sleep(std.time.millis(250)) }
         }
-        let page_errs = replay_collect_page_errors(ctx.session)
-        let full_detail = if page_errs != "" { "$last_detail [page_errors: $page_errs]" } else { last_detail }
-        return (false, last_fc.clone(), format_ui_failure(step_num, st, last_fc, full_detail), "")
+        return replay_finish_poll_fail(ctx.session, step_num, st, last_fc, last_detail, act != "assert_visible")
     }
     let timeout_ns: u64 = if act == "goto" || act == "reload" { 30_000_000_000 } else { 15_000_000_000 }
     let is_first_goto = act == "goto" && !saw_goto
