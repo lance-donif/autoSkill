@@ -167,25 +167,8 @@ priv fn ui_check_cancel_or_deadline(data_dir: str, run_id: str, deadline_ms: u64
 }
 
 priv fn expand_env_placeholders_tracking(raw: str, mut ctx: ab_FlowContext) -> str needs { std.sys.Env } {
-    let out = ""
-    let rest = raw.clone()
-    let open = r"${ENV:"
-    let guard: u64 = 0
-    while guard < 64 {
-        let start = rest.find(open) ?? { out.push(rest); return out }
-        out.push(rest[0..start])
-        let after = rest[start + open.len()..rest.len()]
-        let end = after.find("}") ?? { out.push(rest[start..rest.len()]); return out }
-        let name = after[0..end].trim()
-        if is_valid_var_name(name) {
-            let val = std.sys.Env.var(name) ?? ""
-            ab_ctx_record_secret(mut ctx, val)
-            out.push(val)
-        }
-        rest = after[end + 1..after.len()].clone()
-        guard += 1
-    }
-    out.push(rest)
+    let (out, vals) = placeholder_expand_env(raw)
+    for v in vals { ab_ctx_record_secret(mut ctx, v) }
     out
 }
 
@@ -195,27 +178,27 @@ priv fn expand_env_placeholders_tracking_checked(raw: str, mut ctx: ab_FlowConte
     let open = r"${ENV:"
     let guard: u64 = 0
     while guard < 64 {
-        let start = rest.find(open) ?? {
-            out.push(rest)
+        let tok = placeholder_next_token(rest, open)
+        if tok.kind == 0 {
+            out.push(tok.prefix)
             if out.contains(r"${ENV:") {
                 return (false, "", "unresolved_env_placeholder")
             }
             return (true, out, "")
         }
-        out.push(rest[0..start])
-        let after = rest[start + open.len()..rest.len()]
-        let end = after.find("}") ?? return (false, "", "unresolved_env_placeholder")
-        let name = after[0..end].trim()
-        if !is_valid_var_name(name) {
+        if tok.kind == 1 {
+            return (false, "", "unresolved_env_placeholder")
+        }
+        out.push(tok.prefix)
+        if !is_valid_var_name(tok.name) {
             return (false, "", "invalid_env_var_name")
         }
-        let val_opt = std.sys.Env.var(name)
-        let .Some(val) = val_opt else {
-            return (false, "", "missing_env_var:$name")
+        let .Some(val) = std.sys.Env.var(tok.name) else {
+            return (false, "", "missing_env_var:${tok.name}")
         }
         ab_ctx_record_secret(mut ctx, val)
         out.push(val)
-        rest = after[end + 1..after.len()].clone()
+        rest = tok.tail
         guard += 1
     }
     if rest.contains(r"${ENV:") {
@@ -256,6 +239,46 @@ priv fn read_screenshot(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
 }
 
 // Never hold a database transaction while the browser is working.
+priv fn replay_api_step_row(
+    run_id: str,
+    step_index: i64,
+    action: str,
+    ok: bool,
+    error_code: str,
+    recorded_at: str
+) -> StoreRunStepRow {
+    StoreRunStepRow {
+        run_id: run_id.clone(),
+        step_index: step_index,
+        parent_step_index: 0,
+        role: "api",
+        action: action.clone(),
+        status: if ok { "passed" } else { "failed" },
+        evidence_path: "",
+        error_code: error_code.clone(),
+        recorded_at: recorded_at.clone()
+    }
+}
+
+priv fn replay_exec_with_frame_fallback(
+    act: str,
+    expanded_step: RecordedStep,
+    session: str,
+    cmds: Vec<Vec<str>>,
+    timeout_ns: u64
+) -> (bool, bool, str, str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (r_ok, r_to, r_out, r_err) = ab_exec_commands(session, cmds, timeout_ns)
+    if !r_ok {
+        let fc = classify_ui_error_code(act, r_to, r_out, r_err)
+        if fc == "locator_not_found" || fc == "iframe_context_timeout" {
+            if try_frame_eval_fallback(act, expanded_step, session, timeout_ns) is .Some((fb_ok, fb_to, fb_out, fb_err)) {
+                return (fb_ok, fb_to, fb_out, fb_err, true)
+            }
+        }
+    }
+    (r_ok, r_to, r_out, r_err, false)
+}
+
 priv fn save_ui_progress(data_dir: str, run_id: str, completed: u64) -> bool needs { std.sys.Clock, std.sys.Fs } {
     let .Some(state) = load_state(data_dir) else { return false }
     let .Some(idx) = state.runs.find_index({ r => r.id == run_id }) else { return false }
@@ -373,18 +396,7 @@ priv fn run_ui_leaf_step(
         if cmds.len() == 0 {
             return (false, "unstable_or_invalid_locator", format_ui_failure(step_num, st, "unstable_or_invalid_locator", step_target), "")
         }
-        let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
-        if !r_ok {
-            let fc = classify_ui_error_code(act, r_to, r_out, r_err)
-            if fc == "locator_not_found" || fc == "iframe_context_timeout" {
-                if try_frame_eval_fallback(act, expanded_step, ctx.session, timeout_ns) is .Some((fb_ok, fb_to, fb_out, fb_err)) {
-                    r_ok = fb_ok
-                    r_to = fb_to
-                    r_out = fb_out
-                    r_err = fb_err
-                }
-            }
-        }
+        let (r_ok, r_to, r_out, r_err, _) = replay_exec_with_frame_fallback(act, expanded_step, ctx.session, cmds, timeout_ns)
         if !r_ok {
             let fc = classify_ui_error_code(act, r_to, r_out, r_err)
             let detail = if r_err.trim() != "" { r_err } else { r_out }
@@ -409,20 +421,7 @@ priv fn run_ui_leaf_step(
         if cmds.len() == 0 {
             return (false, "unstable_or_invalid_locator", format_ui_failure(step_num, st, "unstable_or_invalid_locator", step_target), "")
         }
-        let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
-        let used_frame_fb = false
-        if !r_ok {
-            let fc = classify_ui_error_code(act, r_to, r_out, r_err)
-            if fc == "locator_not_found" || fc == "iframe_context_timeout" {
-                if try_frame_eval_fallback(act, expanded_step, ctx.session, timeout_ns) is .Some((fb_ok, fb_to, fb_out, fb_err)) {
-                    r_ok = fb_ok
-                    r_to = fb_to
-                    r_out = fb_out
-                    r_err = fb_err
-                    used_frame_fb = true
-                }
-            }
-        }
+        let (r_ok, r_to, r_out, r_err, used_frame_fb) = replay_exec_with_frame_fallback(act, expanded_step, ctx.session, cmds, timeout_ns)
         if !r_ok {
             let fc = classify_ui_error_code(act, r_to, r_out, r_err)
             let detail = if r_err.trim() != "" { r_err } else { r_out }
@@ -445,18 +444,7 @@ priv fn run_ui_leaf_step(
     if cmds.len() == 0 {
         return (false, "unstable_or_invalid_locator", format_ui_failure(step_num, st, "unstable_or_invalid_locator", step_target), "")
     }
-    let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
-    if !r_ok {
-        let fc = classify_ui_error_code(act, r_to, r_out, r_err)
-        if fc == "locator_not_found" || fc == "iframe_context_timeout" {
-            if try_frame_eval_fallback(act, expanded_step, ctx.session, timeout_ns) is .Some((fb_ok, fb_to, fb_out, fb_err)) {
-                r_ok = fb_ok
-                r_to = fb_to
-                r_out = fb_out
-                r_err = fb_err
-            }
-        }
-    }
+    let (r_ok, r_to, r_out, r_err, _) = replay_exec_with_frame_fallback(act, expanded_step, ctx.session, cmds, timeout_ns)
     if !r_ok {
         let fc = classify_ui_error_code(act, r_to, r_out, r_err)
         let detail = if r_err.trim() != "" && r_err != "step_${act}_failed" { r_err } else { r_out }
@@ -1013,17 +1001,7 @@ priv fn request_checked_with_steps(project_base: str, spec: ApiSpec, timeout: u6
     let next_idx: i64 = 1
     let status_ok = actual_status == spec.expect_status
     if emit_steps {
-        step_rows.push(StoreRunStepRow {
-            run_id: run_id.clone(),
-            step_index: next_idx,
-            parent_step_index: 0,
-            role: "api",
-            action: "assert_status",
-            status: if status_ok { "passed" } else { "failed" },
-            evidence_path: "",
-            error_code: if status_ok { "" } else { "api_status_mismatch: expected ${spec.expect_status} got $actual_status" },
-            recorded_at: recorded_at.clone()
-        })
+        step_rows.push(replay_api_step_row(run_id, next_idx, "assert_status", status_ok, if status_ok { "" } else { "api_status_mismatch: expected ${spec.expect_status} got $actual_status" }, recorded_at))
         next_idx += 1
     }
     if !status_ok {
@@ -1044,17 +1022,7 @@ priv fn request_checked_with_steps(project_base: str, spec: ApiSpec, timeout: u6
     for needle in spec.expect_contains {
         if needle.trim() == "" {
             if emit_steps {
-                step_rows.push(StoreRunStepRow {
-                    run_id: run_id.clone(),
-                    step_index: next_idx,
-                    parent_step_index: 0,
-                    role: "api",
-                    action: "body_contains:$ci",
-                    status: "failed",
-                    evidence_path: "",
-                    error_code: "api_expect_contains_empty",
-                    recorded_at: recorded_at.clone()
-                })
+                step_rows.push(replay_api_step_row(run_id, next_idx, "body_contains:$ci", false, "api_expect_contains_empty", recorded_at))
                 step_rows[0].status = "failed"
                 step_rows[0].error_code = "api_expect_contains_empty"
             }
@@ -1062,17 +1030,7 @@ priv fn request_checked_with_steps(project_base: str, spec: ApiSpec, timeout: u6
         }
         let matched = text.contains(needle)
         if emit_steps {
-            step_rows.push(StoreRunStepRow {
-                run_id: run_id.clone(),
-                step_index: next_idx,
-                parent_step_index: 0,
-                role: "api",
-                action: "body_contains:$ci",
-                status: if matched { "passed" } else { "failed" },
-                evidence_path: "",
-                error_code: if matched { "" } else { "api_body_missing_expected" },
-                recorded_at: recorded_at.clone()
-            })
+            step_rows.push(replay_api_step_row(run_id, next_idx, "body_contains:$ci", matched, if matched { "" } else { "api_body_missing_expected" }, recorded_at))
             next_idx += 1
         }
         if !matched {
@@ -1087,17 +1045,7 @@ priv fn request_checked_with_steps(project_base: str, spec: ApiSpec, timeout: u6
     if spec.expect_json_key.trim() != "" {
         let matched = check_api_json_assertion(text, spec.expect_json_key.trim(), spec.expect_json_value)
         if emit_steps {
-            step_rows.push(StoreRunStepRow {
-                run_id: run_id.clone(),
-                step_index: next_idx,
-                parent_step_index: 0,
-                role: "api",
-                action: "json_eq",
-                status: if matched { "passed" } else { "failed" },
-                evidence_path: "",
-                error_code: if matched { "" } else { "api_json_assertion_failed" },
-                recorded_at: recorded_at.clone()
-            })
+            step_rows.push(replay_api_step_row(run_id, next_idx, "json_eq", matched, if matched { "" } else { "api_json_assertion_failed" }, recorded_at))
         }
         if !matched {
             if emit_steps {

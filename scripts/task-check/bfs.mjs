@@ -433,8 +433,9 @@ async function run() {
 
   // Build unified mutually-exclusive nodes[] (sum(buckets) === total_nodes)
   const unifiedNodes = new Map();
-  for (const [key, v] of explored.entries()) {
-    unifiedNodes.set(key, {
+  function addUnifiedNode(key, v, bucket, reason) {
+    if (unifiedNodes.has(key)) return;
+    const node = {
       id: key,
       key,
       role: v.role,
@@ -442,46 +443,17 @@ async function run() {
       business_state: v.business_state,
       context: v.context,
       depth: v.depth,
-      bucket: v.bucket || 'passed_2xx',
+      bucket,
       status_code: v.status_code ?? null,
       shortest_path: v.prefix || [],
       prefix: v.prefix || [],
-    });
+    };
+    if (reason !== undefined) node.reason = reason;
+    unifiedNodes.set(key, node);
   }
-  for (const [key, v] of skipped.entries()) {
-    if (unifiedNodes.has(key)) continue;
-    unifiedNodes.set(key, {
-      id: key,
-      key,
-      role: v.role,
-      page: v.page,
-      business_state: v.business_state,
-      context: v.context,
-      depth: v.depth,
-      bucket: 'skipped',
-      status_code: v.status_code ?? null,
-      shortest_path: v.prefix || [],
-      prefix: v.prefix || [],
-      reason: v.reason,
-    });
-  }
-  for (const [key, v] of unexplored.entries()) {
-    if (unifiedNodes.has(key)) continue;
-    unifiedNodes.set(key, {
-      id: key,
-      key,
-      role: v.role,
-      page: v.page,
-      business_state: v.business_state,
-      context: v.context,
-      depth: v.depth,
-      bucket: 'unexplored',
-      status_code: v.status_code ?? null,
-      shortest_path: v.prefix || [],
-      prefix: v.prefix || [],
-      reason: v.reason,
-    });
-  }
+  for (const [key, v] of explored.entries()) addUnifiedNode(key, v, v.bucket || 'passed_2xx');
+  for (const [key, v] of skipped.entries()) addUnifiedNode(key, v, 'skipped', v.reason);
+  for (const [key, v] of unexplored.entries()) addUnifiedNode(key, v, 'unexplored', v.reason);
 
   const buckets = Object.fromEntries(BUCKET_NAMES.map((b) => [b, 0]));
   const brokenList = [];

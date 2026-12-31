@@ -688,36 +688,20 @@ priv fn km_record_executed_for_run(
 
     let db_path = std.path.join(data_dir, "autoskill.db")
     if !kb_file_exists_any(db_path) { return (false, 0, "db_not_found") }
-    let attempts: u64 = 0
-    while attempts < 20 {
-        let open_res: Result<bsqlite.Database, StoreError> = try { .Ok(store_open_writer_retry_ex(db_path, false)?) } catch { e => .Err(e) }
-        match open_res {
-            .Err(e) => return (false, 0, store_err_code(e))
-            .Ok(db) => {
-                let beg_err = store_exec_err(mut db, "BEGIN IMMEDIATE")
-                if !(beg_err is .None) {
-                    db.close()
-                    if beg_err is .Busy && attempts + 1 < 20 {
-                        std.sys.Clock.sleep(std.time.millis(15))
-                        attempts += 1
-                        continue
-                    }
-                    return (false, 0, store_err_code(beg_err))
-                }
-                let (ins_ok, inserted_n, ins_err) = store_insert_executed_for_run_tx(mut db, pid, cid, cver, rid, norm_status, now_iso)
-                if !ins_ok {
-                    store_rollback_and_close(move db)
-                    return (false, 0, ins_err)
-                }
-                let com_err = store_exec_err(mut db, "COMMIT")
-                if !(com_err is .None) {
-                    store_rollback_and_close(move db)
-                    return (false, 0, store_err_code(com_err))
-                }
-                db.close()
-                return (true, inserted_n, "")
-            }
-        }
+    let db = match store_open_tx_retry(db_path, false, "BEGIN IMMEDIATE") {
+        .Ok(d) => d
+        .Err(e) => return (false, 0, store_err_code(e))
     }
-    (false, 0, "db_busy")
+    let (ins_ok, inserted_n, ins_err) = store_insert_executed_for_run_tx(mut db, pid, cid, cver, rid, norm_status, now_iso)
+    if !ins_ok {
+        store_rollback_and_close(move db)
+        return (false, 0, ins_err)
+    }
+    let com_err = store_exec_err(mut db, "COMMIT")
+    if !(com_err is .None) {
+        store_rollback_and_close(move db)
+        return (false, 0, store_err_code(com_err))
+    }
+    db.close()
+    (true, inserted_n, "")
 }

@@ -806,34 +806,15 @@ priv fn design_eng_orthogonal_with_reserved(
     design_eng_Result { cases: cases, errors: [] }
 }
 
-priv fn design_eng_orthogonal(
-    q: u64,
-    factors: Vec<design_eng_Factor>,
-    rule_source: str,
-    accept_assertion: str,
-    steps: Vec<str>,
-    cleanup: Vec<str>
-) -> design_eng_Result {
+priv fn design_eng_orthogonal(q: u64, factors: Vec<design_eng_Factor>, rule_source: str, accept_assertion: str, steps: Vec<str>, cleanup: Vec<str>) -> design_eng_Result {
     design_eng_orthogonal_with_reserved(q, factors, "", rule_source, accept_assertion, steps, cleanup)
 }
 
-priv fn design_eng_orthogonal_l4(
-    factors: Vec<design_eng_Factor>,
-    rule_source: str,
-    accept_assertion: str,
-    steps: Vec<str>,
-    cleanup: Vec<str>
-) -> design_eng_Result {
+priv fn design_eng_orthogonal_l4(factors: Vec<design_eng_Factor>, rule_source: str, accept_assertion: str, steps: Vec<str>, cleanup: Vec<str>) -> design_eng_Result {
     design_eng_orthogonal_with_reserved(2, factors, "", rule_source, accept_assertion, steps, cleanup)
 }
 
-priv fn design_eng_orthogonal_l9(
-    factors: Vec<design_eng_Factor>,
-    rule_source: str,
-    accept_assertion: str,
-    steps: Vec<str>,
-    cleanup: Vec<str>
-) -> design_eng_Result {
+priv fn design_eng_orthogonal_l9(factors: Vec<design_eng_Factor>, rule_source: str, accept_assertion: str, steps: Vec<str>, cleanup: Vec<str>) -> design_eng_Result {
     design_eng_orthogonal_with_reserved(3, factors, "", rule_source, accept_assertion, steps, cleanup)
 }
 
@@ -1586,6 +1567,38 @@ priv fn design_eng_is_valid_source(s: str) -> bool {
     s == "inventory_summary" || s == "rules_only" || s == "ai_assisted" || s == "rules_fallback"
 }
 
+priv fn design_base_response(
+    ok: bool,
+    error: str,
+    project_id: str,
+    design_task_id: str,
+    period: str,
+    source: str,
+    fallback_reason: str,
+    ai_error_detail: str,
+    validation_issues: Vec<RuleValidationIssue>,
+    errors: Vec<str>,
+    kb_refs: Vec<DesignKnowledgeRef>,
+    preconditions: Vec<str>,
+    forbidden_combos: Vec<DesignForbiddenCombo>
+) -> DesignGenerateResponse {
+    DesignGenerateResponse {
+        ok: ok,
+        error: error.clone(),
+        project_id: project_id.clone(),
+        design_task_id: design_task_id.clone(),
+        period: period.clone(),
+        source: source.clone(),
+        fallback_reason: fallback_reason.clone(),
+        ai_error_detail: ai_error_detail.clone(),
+        validation_issues: validation_issues.clone(),
+        errors: errors.clone(),
+        knowledge_refs: kb_refs.clone(),
+        preconditions: preconditions.clone(),
+        forbidden_combos: forbidden_combos.clone()
+    }
+}
+
 priv fn design_generate_core(
     req: DesignGenerateRequest,
     kb_refs: Vec<DesignKnowledgeRef>,
@@ -1636,21 +1649,11 @@ priv fn design_generate_core(
         }
         for iss in issues { validation_issues.push(iss.clone()) }
         if rule_spec_has_errors(issues) {
-            return DesignGenerateResponse {
-                ok: false,
-                error: "rule_validation_failed",
-                project_id: req.project_id.clone(),
-                design_task_id: task_id,
-                period: period,
-                source: eff_source,
-                fallback_reason: eff_fallback,
-                ai_error_detail: eff_detail,
-                validation_issues: validation_issues,
-                errors: ["rule_validation_failed"],
-                knowledge_refs: kb_refs.clone(),
-                preconditions: preconditions,
-                forbidden_combos: forbidden
-            }
+            return design_base_response(
+                false, "rule_validation_failed", req.project_id.clone(), task_id, period,
+                eff_source, eff_fallback, eff_detail, validation_issues,
+                ["rule_validation_failed"], kb_refs.clone(), preconditions, forbidden
+            )
         }
         if default_src == "" {
             default_src = if spec.requirement_id.trim() != "" { spec.requirement_id.trim().clone() } else { spec.knowledge_source.trim().clone() }
@@ -1874,59 +1877,35 @@ priv fn design_generate_core(
         }
     }
 
+    let kb_summary = DesignKnowledgeSummary {
+        read: kb_read,
+        eligible: kb_eligible,
+        eligible_ids: kb_eligible_ids,
+        used: kb_used,
+        adoption: kb_search_ratio_opt(kb_used.len(), kb_read)
+    }
     if errors.len() > 0 {
-        return DesignGenerateResponse {
-            ok: false,
-            error: errors[0].clone(),
-            project_id: req.project_id.clone(),
-            design_task_id: task_id,
-            period: period,
-            source: eff_source,
-            fallback_reason: eff_fallback,
-            ai_error_detail: eff_detail,
-            validation_issues: validation_issues,
-            errors: errors,
-            uncompletable_pairs: uncompletable,
-            forbidden_combos: forbidden,
-            preconditions: preconditions,
-            knowledge_refs: kb_refs.clone(),
-            knowledge_summary: DesignKnowledgeSummary {
-                read: kb_read,
-                eligible: kb_eligible,
-                eligible_ids: kb_eligible_ids,
-                used: kb_used,
-                adoption: kb_search_ratio_opt(kb_used.len(), kb_read)
-            },
-            pairwise_stats: pw_stats
-        }
+        let resp = design_base_response(
+            false, errors[0].clone(), req.project_id.clone(), task_id, period,
+            eff_source, eff_fallback, eff_detail, validation_issues,
+            errors, kb_refs.clone(), preconditions, forbidden
+        )
+        resp.uncompletable_pairs = uncompletable
+        resp.knowledge_summary = kb_summary
+        resp.pairwise_stats = pw_stats
+        return resp
     }
 
     // Re-number primary draft IDs deterministically if generated cases exist.
-    let kb_adoption = kb_search_ratio_opt(kb_used.len(), kb_read)
-    DesignGenerateResponse {
-        ok: true,
-        error: "",
-        project_id: req.project_id.clone(),
-        design_task_id: task_id,
-        period: period,
-        source: eff_source,
-        fallback_reason: eff_fallback,
-        ai_error_detail: eff_detail,
-        cases: cases,
-        total: cases.len(),
-        validation_issues: validation_issues,
-        errors: [],
-        uncompletable_pairs: uncompletable,
-        forbidden_combos: forbidden,
-        preconditions: preconditions,
-        knowledge_refs: kb_refs.clone(),
-        knowledge_summary: DesignKnowledgeSummary {
-            read: kb_read,
-            eligible: kb_eligible,
-            eligible_ids: kb_eligible_ids,
-            used: kb_used,
-            adoption: kb_adoption
-        },
-        pairwise_stats: pw_stats
-    }
+    let resp = design_base_response(
+        true, "", req.project_id.clone(), task_id, period,
+        eff_source, eff_fallback, eff_detail, validation_issues,
+        [], kb_refs.clone(), preconditions, forbidden
+    )
+    resp.total = cases.len()
+    resp.cases = cases
+    resp.uncompletable_pairs = uncompletable
+    resp.knowledge_summary = kb_summary
+    resp.pairwise_stats = pw_stats
+    resp
 }

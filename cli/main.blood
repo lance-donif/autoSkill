@@ -9,17 +9,20 @@ priv fn help_text() -> str {
     s.push("  version | help\n")
     s.push("  serve | ui [port] [max_reqs] [data_dir]\n")
     s.push("  project list | add <id> <name> <base_url> | delete <id>\n")
-    s.push("  case list [project] | show <project> <case_id> | add-api <project> <case_id> <title> <method> <url> <expect_status> <expect_contains> [body_json] | delete <project> <case_id>\n")
+    s.push("  case list [project] | show <project> <case_id> | add-api <project> <case_id> <title> <method> <url> <expect_status> <expect_contains> [body_json] | lint-ast <file_or_json> | delete <project> <case_id>\n")
     s.push("  record start|step|steps|undo|cancel|stop|finish|status|help\n")
     s.push("  load <project> <case> [requests] [concurrency]\n")
-    s.push("  replay <project> <case> <run_id>\n")
+    s.push("  replay <project> <case> <run_id> [--mode <mode>] [--gate <gate>]\n")
+    s.push("  locator-lock <project> <page_key> <locator_key> <selector> [strategy] [--data-dir <dir>]\n")
+    s.push("  trie-plan <project> <cluster_id> <prefix_steps_csv> [--strategy <name>] [--data-dir <dir>]\n")
+    s.push("  trie-autopilot <project> <case_id> [--cluster <cid>] [--script-file <path>] [--priority <n>] [--data-dir <dir>]\n")
     s.push("  inventory list <project> | scan <project> <page_id> <url>\n")
     s.push("  kb list [project] | upsert <project> <category> <title> <content> | search <project> <query> | metrics <project> [--period YYYY-MM] [--recompute] | delete <id> | scrub <text>\n")
     s.push("  design validate <spec.json> | generate <spec.json> [--project <pid>] [--kb-query <q>] [--route rg|fts5|scan] [--task-id <id>] [--period <period>] [--ai off|intranet_openai]\n")
     s.push("  context [project_id] [data_dir]\n")
     s.push("  pw | run-pw <subcommand> [args...]\n")
     s.push("  captcha <image.png>\n")
-    s.push("  report <project> [out_dir] [meta.json]\n")
+    s.push("  report <project> [out_dir] [meta.json] [--seal]\n")
     s.push("  db migrate [--data-dir <dir>] [--checkpoint <id>] | verify [--data-dir <dir>] | rollback --backup <path> [--data-dir <dir>]\n")
     s.push("  worker run|once|drain|pause|resume|reconcile [--data-dir <dir>] ...\n")
     s.push("  task enqueue|status|cancel <id> [--project <pid>] [--idempotency-key <key>] [--data-dir <dir>] ...\n")
@@ -125,7 +128,14 @@ pub fn main() -> u8 {
             let report = std.json.decode<LoadResult>(result) ?? return 2
             return if report.failed > 0 { 1 } else { 0 }
         }
-        if verb == "replay" { return replay_cli(args, default_dir) }
+        if verb == "replay" {
+            let (handled, code) = trie_replay_cli(args, default_dir)
+            if handled { return code }
+            return replay_cli(args, default_dir)
+        }
+        if verb == "locator-lock" { return locator_lock_cli(args, default_dir) }
+        if verb == "trie-plan" { return trie_plan_cli(args, default_dir) }
+        if verb == "trie-autopilot" { return trie_autopilot_cli(args, default_dir) }
         if verb == "inventory" { return inventory_cli(args, default_dir) }
         if verb == "kb" { return kb_cli(args, default_dir) }
         if verb == "design" { return design_cli(args, default_dir) }
@@ -201,11 +211,27 @@ pub fn main() -> u8 {
             return if out.timed_out { 124 } else { code }
         }
         if verb == "report" {
-            if args.len() < 2 || args.len() > 4 || !is_valid_id(args[1]) {
-                let _ = write_json_line("{\"ok\":false,\"error\":\"usage: autoskill-blood report <project> [out_dir] [meta.json]\"}")
+            let want_seal = false
+            let rpos: Vec<str> = []
+            let ri: u64 = 1
+            while ri < args.len() {
+                if args[ri] == "--seal" { want_seal = true; ri += 1 }
+                else { rpos.push(args[ri].clone()); ri += 1 }
+            }
+            if rpos.len() < 1 || rpos.len() > 3 || !is_valid_id(rpos[0]) {
+                let _ = write_json_line("{\"ok\":false,\"error\":\"usage: autoskill-blood report <project> [out_dir] [meta.json] [--seal]\"}")
                 return 2
             }
-            let pid = args[1].clone()
+            let pid = rpos[0].clone()
+            let seal_hash = ""
+            if want_seal {
+                let (s_ok, s_hash, s_err) = trie_report_seal_check(default_dir, pid)
+                seal_hash = s_hash
+                if !s_ok {
+                    let _ = write_json_line("{\"ok\":false,\"exit\":44,\"error\":${std.json.encode(s_err)},\"seal_hash\":${std.json.encode(seal_hash)}}")
+                    return 44
+                }
+            }
             let .Some(state) = load_state(default_dir) else {
                 let _ = write_json_line("{\"ok\":false,\"error\":\"db_read_failed\"}")
                 return 3
@@ -225,21 +251,21 @@ pub fn main() -> u8 {
                 let _ = write_json_line("{\"ok\":false,\"error\":\"report_view_write_failed\"}")
                 return 3
             }
-            if (args.len() >= 3 && args[2].trim().starts_with("-")) || (args.len() == 4 && args[3].trim().starts_with("-")) {
+            if (rpos.len() >= 2 && rpos[1].trim().starts_with("-")) || (rpos.len() == 3 && rpos[2].trim().starts_with("-")) {
                 let _ = write_json_line("{\"ok\":false,\"error\":\"invalid_report_argument\"}")
                 return 2
             }
             let cmd = report_command_with_view(tmp_view, pid)
-            if args.len() >= 3 {
+            if rpos.len() >= 2 {
                 cmd.args.push("--out-dir")
-                cmd.args.push(args[2].clone())
+                cmd.args.push(rpos[1].clone())
             } else {
                 cmd.args.push("--out-dir")
                 cmd.args.push(std.path.join(std.path.join(default_dir, "reports"), pid))
             }
-            if args.len() == 4 {
+            if rpos.len() == 3 {
                 cmd.args.push("--meta")
-                cmd.args.push(args[3].clone())
+                cmd.args.push(rpos[2].clone())
             }
             let out = std.sys.Process.run_status(cmd) catch {
                 std.sys.IoError { .. } => {
@@ -247,7 +273,14 @@ pub fn main() -> u8 {
                     return 3
                 }
             }
-            if out.stdout.trim() != "" { let _ = write_json_line(out.stdout.trim()) }
+            if out.stdout.trim() != "" {
+                let trimmed = out.stdout.trim()
+                if want_seal && trimmed.len() > 1 && trimmed.ends_with("}") {
+                    let _ = write_json_line("${trimmed[0..trimmed.len() - 1]},\"seal_ok\":true,\"completion_seal_hmac\":${std.json.encode(seal_hash)}}")
+                } else {
+                    let _ = write_json_line(trimmed)
+                }
+            }
             else if out.stderr.trim() != "" { let _ = write_json_line(scrub_text(out.stderr, 400)) }
             let code: u8 = match out.status {
                 .Code { code } => code

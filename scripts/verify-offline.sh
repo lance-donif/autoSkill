@@ -901,8 +901,14 @@ export REQ_ISOLATION="${AUTOSKILL_REQ_ISOLATION:-auto}"
   for (const top of ["package.json", "cordis.patch.yml", "icon.svg", "README.md", "plugin", "locale", "frontend", "skills"]) {
     collectRuntime(top);
   }
+  const runtimePyAllowlist = new Set([
+    "skills/autoskill/scripts/autoskill-hookless-runtime.py",
+  ]);
   const badInRuntime = runtimeStaticFiles.filter(f =>
-    f.endsWith(".onnx") || f.endsWith(".py") || f.startsWith("skills/blood/") || f.startsWith("skills/autoskill/examples/")
+    f.endsWith(".onnx")
+    || (f.endsWith(".py") && !runtimePyAllowlist.has(f))
+    || f.startsWith("skills/blood/")
+    || f.startsWith("skills/autoskill/examples/")
   );
 
   // Verify captcha-ctc.pt2 SHA-256 matches captcha-ctc.json pt2Sha256

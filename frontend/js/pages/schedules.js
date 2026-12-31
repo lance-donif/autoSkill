@@ -8,18 +8,59 @@ import { drawer, closeOverlay, confirm, menuItem, moreMenu, preferredHeaded } fr
 
 const DAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 const ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai';
+const DEFAULT_TASK_LIMIT = 50;
+let taskPagerScope = '';
+let taskCursorStack = [];
 
 function calendarZone(rule) {
   return rule && ['daily', 'weekly'].includes(rule.kind) ? rule.timezone || 'Asia/Shanghai' : null;
 }
 
+function readTaskNextCursor(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  const raw = payload.next_cursor;
+  if (raw && typeof raw === 'object') {
+    const ms = raw.cursor_ms ?? payload.next_cursor_ms;
+    const id = raw.cursor_id ?? payload.next_cursor_id ?? '';
+    if (ms != null && ms !== '') return { cursor_ms: String(ms), cursor_id: String(id), after_id: null };
+  }
+  if (typeof raw === 'string' && raw) return { after_id: raw, cursor_ms: null, cursor_id: null };
+  if (payload.next_cursor_id) {
+    const ms = payload.next_cursor_ms;
+    return ms != null && ms !== ''
+      ? { cursor_ms: String(ms), cursor_id: String(payload.next_cursor_id), after_id: null }
+      : { after_id: String(payload.next_cursor_id), cursor_ms: null, cursor_id: null };
+  }
+  return null;
+}
+
 export async function readView() {
-  const query = scopeQuery();
+  const { params } = route();
+  const afterId = params.get('after_id') || '';
+  const cursorMs = params.get('cursor_ms') || '';
+  const cursorId = cursorMs ? (params.get('cursor_id') || '') : '';
+  const offset = Math.max(0, Number(params.get('offset') || 0) || 0);
+  const limit = Math.max(1, Number(params.get('limit') || DEFAULT_TASK_LIMIT) || DEFAULT_TASK_LIMIT);
+  const useCursor = Boolean(afterId || cursorMs);
+  const query = scopeQuery({
+    limit,
+    ...(useCursor ? { after_id: afterId, cursor_ms: cursorMs, cursor_id: cursorId } : { offset: offset || '' }),
+  });
   const emptyProject = scope().projects.length > 0;
-  const requestedNew = route().params.has('new');
+  const requestedNew = params.has('new');
   const [taskPayload, projects] = await Promise.all([api('/tasks' + query), projectIndex()]);
   const tasks = Array.isArray(taskPayload) ? taskPayload : (Array.isArray(taskPayload?.items) ? taskPayload.items : []);
-  return { tasks: tasks.map(task => ({...task, data_id: taskPayload.data_id})), projects, emptyProject, requestedNew };
+  const dataId = Array.isArray(taskPayload) ? '' : (taskPayload?.data_id || '');
+  const total = typeof taskPayload?.total === 'number' ? taskPayload.total : tasks.length;
+  const scopeKey = `${dataId}|${scope().projects.join(',')}|${limit}`;
+  if (taskPagerScope !== scopeKey || (!useCursor && offset === 0)) {
+    taskPagerScope = scopeKey;
+    taskCursorStack = [];
+  }
+  const nextCursor = readTaskNextCursor(taskPayload);
+  const cursorNow = useCursor ? { after_id: afterId || null, cursor_ms: cursorMs || null, cursor_id: cursorId || null } : null;
+  const pagination = { limit, offset, total, useCursor, cursorNow, nextCursor, count: tasks.length, params: Object.fromEntries(params) };
+  return { tasks: tasks.map(task => ({...task, data_id: dataId})), projects, emptyProject, requestedNew, pagination };
 }
 
 async function setEnabled(event, task) {
@@ -75,6 +116,36 @@ function ScheduleTable({ tasks, projects }) {
     v('tbody', null, tasks.map((task) => v(TaskRow, { key: task.id, task, projects })))));
 }
 
+function TaskPager({ pagination }) {
+  if (!pagination) return null;
+  const { limit, offset, total, useCursor, cursorNow, nextCursor, count, params } = pagination;
+  const hasPrev = useCursor || offset > 0;
+  const hasNext = Boolean(nextCursor) || (!useCursor && offset + limit < total);
+  if (!hasPrev && !hasNext) return null;
+  const goPrev = () => {
+    if (useCursor) {
+      const prev = taskCursorStack.pop() || {};
+      go('schedules', { ...params, offset: null, after_id: prev.after_id || null, cursor_ms: prev.cursor_ms || null, cursor_id: prev.cursor_id || null });
+      return;
+    }
+    const prevOffset = Math.max(0, offset - limit);
+    go('schedules', { ...params, offset: prevOffset || null, after_id: null, cursor_ms: null, cursor_id: null });
+  };
+  const goNext = () => {
+    if (nextCursor) {
+      taskCursorStack.push(cursorNow || {});
+      go('schedules', { ...params, offset: null, after_id: nextCursor.after_id || null, cursor_ms: nextCursor.cursor_ms || null, cursor_id: nextCursor.cursor_id || null });
+      return;
+    }
+    go('schedules', { ...params, offset: offset + limit, after_id: null, cursor_ms: null, cursor_id: null });
+  };
+  const summary = useCursor ? `本页 ${count} 条 / 共 ${total} 条` : `${offset + 1}–${Math.min(offset + limit, total)} / ${total}`;
+  return v('nav', { class: 'card-body row', 'aria-label': '定时任务分页', style: 'justify-content:flex-end;gap:8px' },
+    v('span', { class: 'sub num' }, summary),
+    v('button', { type: 'button', class: 'btn sm', disabled: !hasPrev, onClick: goPrev }, '上一页'),
+    v('button', { type: 'button', class: 'btn sm', disabled: !hasNext, onClick: goNext }, '下一页'));
+}
+
 export class View extends Component {
   componentDidMount() { this.openRequestedEditor(); }
 
@@ -88,7 +159,7 @@ export class View extends Component {
 
   create = () => editor(null, refresh, this.props.projects);
 
-  render({ tasks, projects, emptyProject }) {
+  render({ tasks, projects, emptyProject, pagination }) {
     const enabled = tasks.filter((task) => task.enabled).length;
     const create = () => v('button', { type: 'button', class: 'btn primary', disabled: !projects.length, onClick: this.create },
       v(Glyph, { name: 'plus' }), '新建定时任务');
@@ -98,7 +169,7 @@ export class View extends Component {
       tasks.length > 0 && create()),
       v('p', {class:'sub'}, '任务由正在运行的本机服务执行。关闭服务后，错过的多次执行将在重启后合并为一次。'),
       v('section', { class: 'card' }, tasks.length
-        ? v(ScheduleTable, { tasks, projects })
+        ? [v(ScheduleTable, { tasks, projects }), v(TaskPager, { pagination })]
         : v('div', { class: 'empty' }, v('div', { class: 'art' }, v(Glyph, { name: 'clock' })),
           v('h3', null, emptyProject ? '项目暂无定时任务' : '暂无定时任务'),
           v('div', { class: 'row wrap' }, projects.length ? create()

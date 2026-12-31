@@ -785,4 +785,159 @@ theorem constraint_boundary_slot_injective (a b : ConstraintBoundaryKind)
     a = b := by
   cases a <;> cases b <;> first | rfl | cases hEq
 
+/-! ## 24. Scoped POM Uniqueness, Zero-Area Clone Exclusion, Prefix-DAG Dual Replay & Hookless Seal (G3-R2-10) -/
+
+/-- Locator candidate evaluated within a scoped container anchor. -/
+structure LocatorCandidate where
+  selectorId : Nat
+  containerRank : Nat
+  strictMatchCount : Nat
+  boundingAreaPx : Nat
+  isVisible : Bool
+  isOffscreen : Bool
+  deriving DecidableEq, Repr
+
+/-- Eligibility predicate for locking a scoped POM locator. -/
+def isEligibleLocator (c : LocatorCandidate) : Bool :=
+  (c.strictMatchCount == 1) && (c.boundingAreaPx > 0) && c.isVisible && !c.isOffscreen
+
+/-- Locked scoped POM locator selector witnessing strict uniqueness inside its container. -/
+def selectScopedPom (c : LocatorCandidate) : Option LocatorCandidate :=
+  if isEligibleLocator c then some c else none
+
+/-- G3-R2-10 (1): Any accepted scoped POM locator strictly matches exactly 1 element
+    with positive bounding area and is neither hidden nor offscreen. -/
+theorem scoped_pom_strict_unique (c selected : LocatorCandidate)
+    (hSel : selectScopedPom c = some selected) :
+    selected.strictMatchCount = 1 ∧
+    selected.boundingAreaPx > 0 ∧
+    selected.isVisible = true ∧
+    selected.isOffscreen = false := by
+  unfold selectScopedPom isEligibleLocator at hSel
+  by_cases hElig : ((c.strictMatchCount == 1) && (c.boundingAreaPx > 0) && c.isVisible && !c.isOffscreen) = true
+  · simp [hElig] at hSel
+    subst hSel
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, Bool.not_eq_true'] at hElig
+    exact ⟨hElig.1.1.1, hElig.1.1.2, hElig.1.2, hElig.2⟩
+  · simp [hElig] at hSel
+
+/-- G3-R2-10 (2): A zero-area, hidden, or offscreen clone candidate is never selected
+    as a locked locator (filters e.g. Mailchimp -5000px and hidden DOM clones). -/
+theorem zero_area_clone_never_selected (c : LocatorCandidate)
+    (hClone : c.boundingAreaPx = 0 ∨ c.isVisible = false ∨ c.isOffscreen = true) :
+    selectScopedPom c = none := by
+  unfold selectScopedPom isEligibleLocator
+  rcases hClone with hArea | hHid | hOff
+  · simp [hArea]
+  · simp [hHid]
+  · simp [hOff]
+
+/-- Execution verdict produced by a replay mode (trie vs clean-room standalone). -/
+inductive ReplayVerdict where
+  | pass
+  | fail (code : Nat)
+  deriving DecidableEq, Repr
+
+/-- Materialized case carrying both L3 leaf delta and standalone expanded steps. -/
+structure DualCase where
+  caseId : Nat
+  l3LeafSteps : Nat
+  prefixSteps : Nat
+  standaloneSteps : Nat
+  trieVerdict : ReplayVerdict
+  standaloneVerdict : ReplayVerdict
+  deriving DecidableEq, Repr
+
+/-- Canary equivalence gate holds iff every case in the suite has matching trie and standalone verdicts. -/
+def dualReplayEquivalent (cases : List DualCase) : Prop :=
+  ∀ c, c ∈ cases → c.trieVerdict = c.standaloneVerdict
+
+/-- Total steps for a prefix-DAG cluster where shared setup executes once. -/
+def totalTrieSteps (setupSteps : Nat) (cases : List DualCase) : Nat :=
+  setupSteps + cases.foldr (fun c acc => c.l3LeafSteps + acc) 0
+
+/-- Total steps for flat clean-room execution of expanded standalone cases. -/
+def totalFlatSteps (cases : List DualCase) : Nat :=
+  cases.foldr (fun c acc => c.standaloneSteps + acc) 0
+
+/-- G3-R2-10 (3): When the canary equivalence gate succeeds and each case expands to
+    `prefixCost + l3LeafSteps`, trie replay agrees with standalone replay on every case
+    and strictly reduces total steps whenever there are at least 2 cases and positive prefix cost. -/
+theorem prefix_dag_dual_replay_equivalence (cases : List DualCase) (prefixCost : Nat)
+    (hEquiv : dualReplayEquivalent cases)
+    (hExp : ∀ c, c ∈ cases → c.standaloneSteps = prefixCost + c.l3LeafSteps)
+    (hMulti : cases.length ≥ 2)
+    (hPosPrefix : prefixCost > 0) :
+    (∀ c, c ∈ cases → c.trieVerdict = c.standaloneVerdict) ∧
+    totalTrieSteps prefixCost cases < totalFlatSteps cases := by
+  refine ⟨hEquiv, ?_⟩
+  have hFlat : ∀ (xs : List DualCase),
+      (∀ c, c ∈ xs → c.standaloneSteps = prefixCost + c.l3LeafSteps) →
+      totalFlatSteps xs = xs.length * prefixCost + xs.foldr (fun c acc => c.l3LeafSteps + acc) 0 := by
+    intro xs hxs
+    induction xs with
+    | nil => simp [totalFlatSteps]
+    | cons x rest ih =>
+      have hx := hxs x (by simp)
+      have hrest := ih (fun c hc => hxs c (by simp [hc]))
+      simp only [totalFlatSteps, List.foldr_cons, List.length_cons] at hrest ⊢
+      rw [hx, hrest]
+      rw [Nat.add_mul, Nat.one_mul]
+      omega
+  have hFlatEq := hFlat cases hExp
+  unfold totalTrieSteps
+  rw [hFlatEq]
+  have hMul : 2 * prefixCost ≤ cases.length * prefixCost := Nat.mul_le_mul_right prefixCost hMulti
+  omega
+
+/-- Hookless report seal state for a test project. -/
+structure HooklessSealState where
+  frozenDenominator : Nat
+  plannedCount : Nat
+  pendingCases : Nat
+  astErrors : Nat
+  canaryEquivalent : Bool
+  sealValid : Bool
+  deriving DecidableEq, Repr
+
+/-- Exact G3-R2-10 exit-code gate classifier for `report --seal`. -/
+def hooklessSealExit (s : HooklessSealState) : Nat :=
+  if s.plannedCount < s.frozenDenominator then 42
+  else if s.astErrors > 0 then 43
+  else if s.pendingCases > 0 then 44
+  else if !s.canaryEquivalent then 45
+  else if !s.sealValid then 46
+  else 0
+
+/-- G3-R2-10 (4): A sealed exit code 0 implies complete, non-shrunk, AST-clean,
+    100%-canary-equivalent, HMAC-valid completion. -/
+theorem hookless_seal_completeness (s : HooklessSealState)
+    (hZero : hooklessSealExit s = 0) :
+    s.plannedCount ≥ s.frozenDenominator ∧
+    s.astErrors = 0 ∧
+    s.pendingCases = 0 ∧
+    s.canaryEquivalent = true ∧
+    s.sealValid = true := by
+  unfold hooklessSealExit at hZero
+  split at hZero
+  · contradiction
+  · rename_i hNotShrink
+    split at hZero
+    · contradiction
+    · rename_i hNoAst
+      split at hZero
+      · contradiction
+      · rename_i hNoPending
+        split at hZero
+        · contradiction
+        · rename_i hCanary
+          split at hZero
+          · contradiction
+          · rename_i hSeal
+            refine ⟨Nat.le_of_not_lt hNotShrink, ?_, ?_, ?_, ?_⟩
+            · omega
+            · omega
+            · cases hC : s.canaryEquivalent <;> simp_all
+            · cases hS : s.sealValid <;> simp_all
+
 end AutoSkill

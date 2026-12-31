@@ -1,8 +1,7 @@
 # CAPTCHA CTC model notice
 
-`skills/autoskill/models/captcha/captcha-ctc.onnx` (source ONNX) and the runtime marrow export
-`skills/autoskill/models/captcha/captcha-ctc.pt2` were trained by this project from the Apache-2.0
-PP-OCRv6 tiny recognition checkpoint at PaddleOCR `v3.7.0`, commit
+The runtime marrow export `skills/autoskill/models/captcha/captcha-ctc.pt2` was trained by this
+project from the Apache-2.0 PP-OCRv6 tiny recognition checkpoint at PaddleOCR `v3.7.0`, commit
 `b03f46425e8ff4442b268ce449e3eef758146cd4`.
 
 Training data included project-generated samples plus these pinned public datasets:

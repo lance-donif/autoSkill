@@ -1,6 +1,6 @@
 // Projects and cases: see what exists, run one case or a batch, open a case to read its steps, and view 8-dimension coverage & evidence.
 import { Component, h as v } from '../../vendor/preact-10.29.1.js';
-import { api, apiUrl, attempt, deleteSelection, fmtNumber, fmtPercent, fmtTime, h, href, icon, onChange, refresh, route, scope, scopeQuery, toast } from '../core.js';
+import { api, apiUrl, attempt, deleteSelection, fmtNumber, fmtPercent, fmtTime, go, h, href, icon, onChange, refresh, route, scope, scopeQuery, toast } from '../core.js';
 import { ALL_FOLDERS, FolderTree, folderEditor, folderPath, folderSelection, moveCases } from '../folders.js';
 import { caseProjects, refreshShell, state } from '../shell.js';
 import { statePill, stateResults } from '../status-view.js';
@@ -13,11 +13,14 @@ const selected = new Map(); // "project/case" -> {project_id, case_id}
 const sidebarModeByProject = new Map(); // projectId -> 'folders' | 'execution'
 const execNodeSelection = new Map(); // projectId -> node_id | '__all__'
 const ALL_EXEC_NODES = '__all__';
+const CASE_PAGE_LIMIT = 50;
 let kind = '';
 let query = '';
 let deletionErrors = [];
 let deletionWarnings = [];
 let handledEntry = '';
+let casePagerScope = '';
+let caseCursorTrail = [];
 onChange(() => { if (route().page !== 'cases') handledEntry = ''; });
 
 const keyOf = (item) => `${item.project_id}/${item.case_id}`;
@@ -152,9 +155,35 @@ function groupCasesByProject(items, candidates, workspaceIdentity) {
   return byProject;
 }
 
+function extractCaseNextCursor(data) {
+  if (typeof data?.next_cursor === 'string' && data.next_cursor) return { after_id: data.next_cursor };
+  if (data?.next_cursor && typeof data.next_cursor === 'object') {
+    const ms = data.next_cursor.cursor_ms ?? data.next_cursor_ms;
+    const id = data.next_cursor.cursor_id ?? data.next_cursor_id ?? '';
+    return ms != null && ms !== '' ? { cursor_ms: String(ms), cursor_id: String(id) } : null;
+  }
+  if (data?.next_cursor_id) {
+    return data.next_cursor_ms != null && data.next_cursor_ms !== ''
+      ? { cursor_ms: String(data.next_cursor_ms), cursor_id: String(data.next_cursor_id) }
+      : { after_id: String(data.next_cursor_id) };
+  }
+  return null;
+}
+
 export async function readView({ isCurrent }) {
   const scopeIds = scope().projects;
   const { params } = route();
+  const afterId = params.get('after_id') || '';
+  const cursorMs = params.get('cursor_ms') || '';
+  const cursorId = cursorMs ? (params.get('cursor_id') || '') : '';
+  const offset = Math.max(0, Number(params.get('offset') || 0) || 0);
+  const limit = Math.max(1, Number(params.get('limit') || CASE_PAGE_LIMIT) || CASE_PAGE_LIMIT);
+  const useCursor = Boolean(afterId || cursorMs);
+  const caseQueryParams = {
+    include_candidates: '1',
+    limit,
+    ...(useCursor ? { after_id: afterId, cursor_ms: cursorMs, cursor_id: cursorId } : { offset: offset || '' }),
+  };
   const knownProjects = state.allProjects.length
     ? (scopeIds.length ? state.allProjects.filter((project) => scopeIds.includes(project.id)) : state.allProjects)
     : [];
@@ -174,7 +203,7 @@ export async function readView({ isCurrent }) {
         .catch(() => [project.id, null]),
     );
   }
-  const [data, allPublished] = await Promise.all([api(`/cases${scopeQuery({ include_candidates: '1' })}`), caseProjects()]);
+  const [data, allPublished] = await Promise.all([api(`/cases${scopeQuery(caseQueryParams)}`), caseProjects()]);
   if (isCurrent() && [...selected.values()].some((item) => item.workspace_identity !== data.workspace_identity)) {
     selected.clear();
     folderSelection.clear();
@@ -202,6 +231,21 @@ export async function readView({ isCurrent }) {
   ]);
   if (!isCurrent()) return null;
   pruneStaleFolderSelections(treeEntries);
+  const scopeKey = `${data.workspace_identity || ''}|${scopeIds.join(',')}|${limit}`;
+  if (casePagerScope !== scopeKey || (!useCursor && offset === 0)) {
+    casePagerScope = scopeKey;
+    caseCursorTrail = [];
+  }
+  const pagination = {
+    limit,
+    offset,
+    total: Number(data.total ?? 0),
+    count: (data.items || []).length,
+    useCursor,
+    current: useCursor ? { after_id: afterId || null, cursor_ms: cursorMs || null, cursor_id: cursorId || null } : null,
+    next: extractCaseNextCursor(data),
+    params: Object.fromEntries(params),
+  };
   return {
     data,
     projects,
@@ -211,6 +255,7 @@ export async function readView({ isCurrent }) {
     hasProjects: !!available.length,
     candidateTotal: candidates.length,
     settings: params.get('settings'),
+    pagination,
   };
 }
 
@@ -366,7 +411,7 @@ export class View extends Component {
 
   updateSelection = () => this.forceUpdate();
 
-  render({ data, projects, byProject, coverageByProject, hasProjects, candidateTotal = 0 }, { trees, execTrees, query: typed, kind: current }) {
+  render({ data, projects, byProject, coverageByProject, hasProjects, candidateTotal = 0, pagination }, { trees, execTrees, query: typed, kind: current }) {
     const search = searchText(typed);
     const visibleKeys = new Set();
     const cards = projects.map((project) => {
@@ -417,9 +462,32 @@ export class View extends Component {
         hasProjects && v(Filters, { current, typed, setKind: this.setKind, setQuery: this.setQuery })),
       v(NativeRegion, { class: 'native-inline', version: JSON.stringify([deletionWarnings, deletionErrors]), build: caseDeletionNotice }),
       v('div', { class: 'stack' }, cards.length ? cards : v('div', { class: 'card' }, v(EmptyCases, card))),
+      pagination && v(CasesPager, { pagination }),
       v(CaseSelection, { visibleKeys, trees, scopedProjects: new Set(projects.map((project) => project.id)), update: this.updateSelection }),
     ];
   }
+}
+
+function CasesPager({ pagination }) {
+  const { limit, offset, total, count, useCursor, current, next, params } = pagination;
+  const canPrev = useCursor || offset > 0;
+  const canNext = Boolean(next) || (!useCursor && offset + limit < total);
+  if (!canPrev && !canNext) return null;
+  const jump = (patch) => go('cases', { ...params, ...patch });
+  const onPrev = () => {
+    if (!useCursor) { jump({ offset: Math.max(0, offset - limit) || null, after_id: null, cursor_ms: null, cursor_id: null }); return; }
+    const back = caseCursorTrail.pop() || {};
+    jump({ offset: null, after_id: back.after_id || null, cursor_ms: back.cursor_ms || null, cursor_id: back.cursor_id || null });
+  };
+  const onNext = () => {
+    if (!next) { jump({ offset: offset + limit, after_id: null, cursor_ms: null, cursor_id: null }); return; }
+    caseCursorTrail.push(current || {});
+    jump({ offset: null, after_id: next.after_id || null, cursor_ms: next.cursor_ms || null, cursor_id: next.cursor_id || null });
+  };
+  return v('nav', { class: 'card card-body row', 'aria-label': '测试用例分页', style: 'justify-content:flex-end;gap:8px;margin-top:12px' },
+    v('span', { class: 'sub num' }, useCursor ? `本页 ${count} 条 / 共 ${total} 条` : `${offset + 1}–${Math.min(offset + limit, total)} / ${total}`),
+    v('button', { type: 'button', class: 'btn sm', disabled: !canPrev, onClick: onPrev }, '上一页'),
+    v('button', { type: 'button', class: 'btn sm', disabled: !canNext, onClick: onNext }, '下一页'));
 }
 
 function matchesCaseFilter(item, tree, folderId, current, search) {

@@ -43,14 +43,7 @@ priv fn run_detached_capture(res: ab_BinResolution, extra_args: Vec<str>, env_li
     if res.source == "missing" {
         return (false, false, "", "agent_browser_not_found")
     }
-    let options = std.sys.SpawnOptions {
-        stdin: std.sys.StdinMode.Null,
-        stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Capture,
-        own_group: true,
-        reset_sigpipe: true,
-        detached: true,
-    }
+    let options = ab_spawn_opts(true, true)
     let cmd = pw_build_cmd(res, extra_args.clone(), env_list.clone())
     let spawn_err = ""
     let child_opt: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, options)?) } catch {
@@ -58,14 +51,7 @@ priv fn run_detached_capture(res: ab_BinResolution, extra_args: Vec<str>, env_li
             let k1 = pw_io_kind_label(kind)
             if std.os.target() is .Windows {
                 let cmd2 = pw_build_cmd(res, extra_args, env_list)
-                let fallback_opts = std.sys.SpawnOptions {
-                    stdin: std.sys.StdinMode.Null,
-                    stdout: std.sys.Stream.Capture,
-                    stderr: std.sys.Stream.Capture,
-                    own_group: false,
-                    reset_sigpipe: true,
-                    detached: false,
-                }
+                let fallback_opts = ab_spawn_opts(true, false)
                 try { .Some(std.sys.spawn_io(cmd2, fallback_opts)?) } catch {
                     std.sys.IoError { kind: k2_raw, .. } => {
                         spawn_err = "agent_browser_spawn_failed:detached_${k1},attached_${pw_io_kind_label(k2_raw)}"

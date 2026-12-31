@@ -2187,6 +2187,9 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
             if task_worker_mode == "async" && tw_has_marker(tw_active_marker(data_dir)) {
                 let _ = tw_recover_expired_leases(data_dir)
             }
+            if task_worker_embed {
+                tw_refresh_parent_heartbeat(data_dir, false)
+            }
             if task_worker_embed && !worker_circuit_open {
                 let exited_reason = ""
                 let alive = false
@@ -2988,6 +2991,7 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                         if l_ok {
                             let kb_store_mode = if is_get && st_info.format == "legacy_kv" { "readonly_legacy" } else { store_mode }
                             let res = kb_live_route(req, fresh, token, data_dir, version_mode, kb_store_mode)
+                            resp_out = res.response.clone()
                             if res.dirty {
                                 state_cache.valid = false
                                 let next_st = res.state.clone()
@@ -3048,19 +3052,13 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                             if next_st.runs.find_index({ r => r.id == target_rid }) is .Some(ridx) {
                                                 let r = next_st.runs[ridx]
                                                 let (km_ok, _, km_err) = km_record_executed_for_run(data_dir, r.project_id, r.case_id, r.case_version, r.id, r.status, now_iso)
-                                                if !km_ok {
-                                                    resp_out = http_json_response(500, "Internal Server Error", "{\"ok\":false,\"error\":\"ku_executed_write_failed\",\"detail\":${std.json.encode(km_err)}}")
+                                                resp_out = if !km_ok {
+                                                    http_json_response(500, "Internal Server Error", "{\"ok\":false,\"error\":\"ku_executed_write_failed\",\"detail\":${std.json.encode(km_err)}}")
                                                 } else {
-                                                    resp_out = res.response
+                                                    res.response.clone()
                                                 }
-                                            } else {
-                                                resp_out = res.response
                                             }
-                                        } else {
-                                            resp_out = res.response
                                         }
-                                    } else {
-                                        resp_out = res.response
                                     }
                                 }
                             } else {
@@ -3075,17 +3073,9 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                             if !ad_ok {
                                                 let st_txt = if ad_code == 422u16 { "Unprocessable Entity" } else if ad_code == 400u16 { "Bad Request" } else { "Error" }
                                                 resp_out = http_json_response(ad_code.to_u64(), st_txt, "{\"ok\":false,\"error\":${std.json.encode(ad_err)},\"error_code\":${std.json.encode(ad_err)}}")
-                                            } else {
-                                                resp_out = res.response
                                             }
-                                        } else {
-                                            resp_out = res.response
                                         }
-                                    } else {
-                                        resp_out = res.response
                                     }
-                                } else {
-                                    resp_out = res.response
                                 }
                             }
                         } else { resp_out = store_err_http_response(l_err, l_msg) }
@@ -3113,6 +3103,9 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
             std.sys.IoError { .. } => { std.sys.Net.close_quiet(move client); continue }
         }
         std.sys.Net.close_quiet(move client)
+    }
+    if task_worker_embed {
+        tw_refresh_parent_heartbeat(data_dir, true)
     }
     match worker_child {
         .Some(ch) => std.sys.IoChild.abort(move ch),

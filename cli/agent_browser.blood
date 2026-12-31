@@ -635,6 +635,17 @@ priv fn ab_build_batch_json(steps: Vec<RecordedStep>) -> str {
     out
 }
 
+priv fn ab_spawn_opts(use_pipe: bool, detached: bool) -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: if use_pipe { std.sys.Stream.Capture } else { std.sys.Stream.Null },
+        stderr: if use_pipe { std.sys.Stream.Capture } else { std.sys.Stream.Null },
+        own_group: detached,
+        reset_sigpipe: true,
+        detached: detached,
+    }
+}
+
 priv fn ab_force_close(session: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let res = ab_resolve_bin()
     if res.source == "missing" { return }
@@ -643,14 +654,7 @@ priv fn ab_force_close(session: str) needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     for a in sargs { cmd.args.push(a.clone()) }
     cmd.args.push("close")
     cmd.env = .Some(ab_env_for_session(session))
-    let options = std.sys.SpawnOptions {
-        stdin: std.sys.StdinMode.Null,
-        stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Capture,
-        own_group: true,
-        reset_sigpipe: true,
-        detached: true,
-    }
+    let options = ab_spawn_opts(true, true)
     let child_opt: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, options)?) } catch {
         std.sys.IoError { .. } => {
             if std.os.target() is .Windows {
@@ -658,14 +662,7 @@ priv fn ab_force_close(session: str) needs { std.sys.Env, std.sys.Fs, std.sys.Pr
                 for a in sargs { cmd2.args.push(a.clone()) }
                 cmd2.args.push("close")
                 cmd2.env = .Some(ab_env_for_session(session))
-                let fallback_opts = std.sys.SpawnOptions {
-                    stdin: std.sys.StdinMode.Null,
-                    stdout: std.sys.Stream.Capture,
-                    stderr: std.sys.Stream.Capture,
-                    own_group: false,
-                    reset_sigpipe: true,
-                    detached: false,
-                }
+                let fallback_opts = ab_spawn_opts(true, false)
                 try { .Some(std.sys.spawn_io(cmd2, fallback_opts)?) } catch {
                     std.sys.IoError { .. } => .None
                 }
@@ -1053,22 +1050,24 @@ priv fn ab_ctx_expand_vars(ctx: ab_FlowContext, raw: str) -> str {
     let out = ""
     let rest = raw.clone()
     let open = r"${VAR:"
+    let found = false
+    let prefix = rest.clone()
     let guard: u64 = 0
     while guard < 64 {
-        let start = rest.find(open) ?? { out.push(rest); return out }
-        out.push(rest[0..start])
-        let after = rest[start + open.len()..rest.len()]
-        let end = after.find("}") ?? { out.push(rest[start..rest.len()]); return out }
-        let name = after[0..end].trim()
-        if is_valid_var_name(name) {
-            if ab_ctx_get_var(ctx, name) is .Some(v) {
+        let tok = placeholder_next_token(rest, open)
+        found = tok.kind == 2
+        prefix = tok.prefix
+        if !found { break }
+        out.push(prefix)
+        if is_valid_var_name(tok.name) {
+            if ab_ctx_get_var(ctx, tok.name) is .Some(v) {
                 out.push(v)
             }
         }
-        rest = after[end + 1..after.len()].clone()
+        rest = tok.tail
         guard += 1
     }
-    out.push(rest)
+    if found { out.push(rest) } else { out.push(prefix) }
     out
 }
 
@@ -1078,25 +1077,26 @@ priv fn ab_ctx_expand_vars_checked(ctx: ab_FlowContext, raw: str) -> (bool, str,
     let open = r"${VAR:"
     let guard: u64 = 0
     while guard < 64 {
-        let start = rest.find(open) ?? {
-            out.push(rest)
+        let tok = placeholder_next_token(rest, open)
+        if tok.kind == 0 {
+            out.push(tok.prefix)
             if out.contains(r"${VAR:") {
                 return (false, "", "unresolved_var")
             }
             return (true, out, "")
         }
-        out.push(rest[0..start])
-        let after = rest[start + open.len()..rest.len()]
-        let end = after.find("}") ?? return (false, "", "unresolved_var")
-        let name = after[0..end].trim()
-        if !is_valid_var_name(name) {
+        if tok.kind == 1 {
+            return (false, "", "unresolved_var")
+        }
+        out.push(tok.prefix)
+        if !is_valid_var_name(tok.name) {
             return (false, "", "invalid_var_name")
         }
-        let .Some(v) = ab_ctx_get_var(ctx, name) else {
-            return (false, "", "unresolved_var:$name")
+        let .Some(v) = ab_ctx_get_var(ctx, tok.name) else {
+            return (false, "", "unresolved_var:${tok.name}")
         }
         out.push(v)
-        rest = after[end + 1..after.len()].clone()
+        rest = tok.tail
         guard += 1
     }
     if rest.contains(r"${VAR:") {
@@ -1185,14 +1185,7 @@ priv fn ab_chmod_private_file(path: str) -> bool needs { std.sys.Env, std.sys.Fs
     let cmd = std.sys.command("chmod")
     cmd.args.push("600")
     cmd.args.push(path.clone())
-    let options = std.sys.SpawnOptions {
-        stdin: std.sys.StdinMode.Null,
-        stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Capture,
-        own_group: true,
-        reset_sigpipe: true,
-        detached: true,
-    }
+    let options = ab_spawn_opts(true, true)
     let child = std.sys.spawn_io(cmd, options) catch {
         std.sys.IoError { .. } => return false
     }

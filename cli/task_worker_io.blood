@@ -158,8 +158,33 @@ priv fn tw_parent_alive(expected_ppid: u64) -> bool needs { std.sys.Fs } {
     cur_ppid == expected_ppid
 }
 
-priv fn tw_spawn_embedded_worker(data_dir: str, lease_ms: i64) -> Option<std.sys.IoChild> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv const TW_PARENT_HEARTBEAT_STALE_MS: i64 = 15000
+
+priv fn tw_parent_heartbeat_marker(data_dir: str) -> str {
+    std.path.join(data_dir, ".worker.parent.heartbeat")
+}
+
+priv fn tw_refresh_parent_heartbeat(data_dir: str, stopped: bool) needs { std.sys.Clock, std.sys.Fs } {
+    let path = tw_parent_heartbeat_marker(data_dir)
+    let payload = if stopped { "stopped" } else { "${tw_now_ms()}" }
+    let _ = try { std.sys.Fs.write_atomic(path, payload)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn tw_parent_heartbeat_fresh(path: str, max_stale_ms: i64) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    if path.trim() == "" { return true }
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let raw: str = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
+    let trimmed = raw.trim()
+    if trimmed == "" || trimmed == "stopped" { return false }
+    let ts = std.num.parse_i64(trimmed) ?? return false
+    if ts <= 0 { return false }
+    tw_now_ms() - ts <= max_stale_ms
+}
+
+priv fn tw_spawn_embedded_worker(data_dir: str, lease_ms: i64) -> Option<std.sys.IoChild> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let exe = tw_self_exe() ?? return .None
+    tw_refresh_parent_heartbeat(data_dir, false)
+    let hb_path = tw_parent_heartbeat_marker(data_dir)
     let cmd = std.sys.command(exe)
     cmd.args.push("worker")
     cmd.args.push("run")
@@ -170,6 +195,8 @@ priv fn tw_spawn_embedded_worker(data_dir: str, lease_ms: i64) -> Option<std.sys
     cmd.args.push("--poll-ms")
     cmd.args.push("25")
     cmd.args.push("--quiet")
+    cmd.args.push("--parent-heartbeat")
+    cmd.args.push(hb_path)
     let self_pid = tw_self_pid()
     if self_pid > 0 {
         cmd.args.push("--parent-pid")
@@ -1612,6 +1639,7 @@ priv fn worker_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Clock
     let observed_applied = false
     let has_obs = false
     let parent_pid: u64 = 0
+    let parent_heartbeat = ""
     let i: u64 = 2
     while i < args.len() {
         let a = args[i]
@@ -1621,6 +1649,7 @@ priv fn worker_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Clock
         else if a == "--poll-ms" && i + 1 < args.len() { poll_ms = std.num.parse_u64(args[i + 1]) ?? 50; i += 2 }
         else if a == "--timeout-ms" && i + 1 < args.len() { timeout_ms = (std.num.parse_u64(args[i + 1]) ?? 5000).to_i64(); i += 2 }
         else if a == "--parent-pid" && i + 1 < args.len() { parent_pid = std.num.parse_u64(args[i + 1]) ?? 0; i += 2 }
+        else if a == "--parent-heartbeat" && i + 1 < args.len() { parent_heartbeat = args[i + 1].clone(); i += 2 }
         else if a == "--reason" && i + 1 < args.len() { reason = args[i + 1].clone(); i += 2 }
         else if a == "--job" && i + 1 < args.len() { job_id = args[i + 1].clone(); i += 2 }
         else if a == "--project" && i + 1 < args.len() { project_id = args[i + 1].clone(); i += 2 }
@@ -1665,6 +1694,7 @@ priv fn worker_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Clock
     }
     if sub == "run" {
         if parent_pid > 0 && !tw_parent_alive(parent_pid) { return 0 }
+        if parent_heartbeat != "" && !tw_parent_heartbeat_fresh(parent_heartbeat, TW_PARENT_HEARTBEAT_STALE_MS) { return 0 }
         let _ = tw_recover_expired_leases(dir)
         if !quiet {
             let _ = write_json_line("{\"event\":\"worker_started\",\"worker_id\":${std.json.encode(worker_id)},\"data_dir\":${std.json.encode(dir)}}")
@@ -1674,6 +1704,7 @@ priv fn worker_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Clock
         let last_rec_ms = tw_now_ms()
         while true {
             if parent_pid > 0 && !tw_parent_alive(parent_pid) { return 0 }
+            if parent_heartbeat != "" && !tw_parent_heartbeat_fresh(parent_heartbeat, TW_PARENT_HEARTBEAT_STALE_MS) { return 0 }
             let has_q = tw_has_marker(q_path)
             let has_a = tw_has_marker(a_path)
             if has_a && tw_now_ms() - last_rec_ms >= 500 {

@@ -1,0 +1,306 @@
+namespace autoskill_bin
+
+// ============================================================================
+// trie_engine.blood — G3-R2-10 pure single-row Schema v4 Trie / Locator / AST
+// lint helpers and CLI handlers. Zero full-snapshot reads or writes.
+// ============================================================================
+
+priv fn trie_now_ms() -> i64 needs { std.sys.Clock } {
+    tw_now_ms()
+}
+
+priv fn trie_resolve_data_dir(args: Vec<str>, default_dir: str) -> str {
+    let i: u64 = 1
+    while i + 1 < args.len() {
+        if args[i] == "--data-dir" {
+            let d = args[i + 1].trim()
+            if d != "" { return d.clone() }
+        }
+        i += 1
+    }
+    default_dir.clone()
+}
+
+priv fn trie_StaticAstLintV2(source: str) -> (bool, Vec<str>) {
+    let errors: Vec<str> = []
+    let trimmed = source.trim()
+    if trimmed == "" {
+        errors.push("AST_E06:empty_script")
+        return (false, errors)
+    }
+    let low = std.text.ascii_lower_str(trimmed)
+    if trimmed.contains("@e") {
+        let idx = trimmed.find("@e") ?? 0
+        if idx + 2 < trimmed.len() {
+            let b = trimmed.byte(idx + 2)
+            if b >= 48u8 && b <= 57u8 {
+                errors.push("AST_E01:temporary_ref_forbidden")
+            }
+        }
+    }
+    if low.contains("\"by\":\"ref\"") || low.contains("\"by\": \"ref\"") {
+        errors.push("AST_E02:by_ref_forbidden")
+    }
+    if low.contains("\"target\":\"body\"") || low.contains("\"target\": \"body\"") {
+        errors.push("AST_E03:bare_body_assertion")
+    }
+    if low.contains("1==1") || low.contains("1 == 1") || low.contains("true==true") {
+        errors.push("AST_E04:tautology_assertion")
+    }
+    if low.contains("nth-child(") || low.contains("xpath=//html/body") || low.contains("div > div > div >") {
+        errors.push("AST_E05:unstable_selector")
+    }
+    if low.contains("waitfortimeout(") || low.contains("eval(") || low.contains("new function(") {
+        errors.push("AST_E05:unsafe_dynamic_step")
+    }
+    if low.contains("ignorehttpserrors: true") || low.contains("ignorehttpserrors:true") {
+        errors.push("AST_E05:tls_bypass_forbidden")
+    }
+    if trimmed.contains("sk-") || trimmed.contains("ghp_") {
+        errors.push("AST_E05:secret_literal_detected")
+    }
+    (errors.len() == 0, errors)
+}
+
+priv fn trie_case_lint_ast_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 3 {
+        let _ = write_json_line("{\"ok\":false,\"error\":\"usage: autoskill-blood case lint-ast <file_or_json>\"}")
+        return 2
+    }
+    let target = args[2].trim()
+    let raw = if std.sys.Fs.exists(target) ?? false {
+        try { std.sys.Fs.read_text(target)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => {
+            let _ = write_json_line("{\"ok\":false,\"error\":\"lint_file_read_failed\"}")
+            return 2
+        } }
+    } else {
+        target.clone()
+    }
+    let (ok, errs) = trie_StaticAstLintV2(raw)
+    let code: u8 = if ok { 0 } else { 43 }
+    let _ = write_json_line("{\"ok\":$ok,\"exit\":$code,\"errors\":${std.json.encode(errs)}}")
+    code
+}
+
+priv fn locator_lock_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 5 {
+        let _ = write_json_line("{\"ok\":false,\"error\":\"usage: autoskill-blood locator-lock <project> <page_key> <locator_key> <selector> [strategy] [--data-dir <dir>]\"}")
+        return 2
+    }
+    let pid = args[1].trim()
+    let page_key = args[2].trim()
+    let loc_key = args[3].trim()
+    let selector = args[4].trim()
+    let strategy = if args.len() >= 6 && !args[5].starts_with("--") { args[5].trim() } else { "css" }
+    if !is_valid_id(pid) || page_key == "" || loc_key == "" || selector == "" {
+        let _ = write_json_line("{\"ok\":false,\"error\":\"invalid_locator_lock_args\"}")
+        return 42
+    }
+    if !ab_is_stable_locator(strategy, selector) && !selector.starts_with("[data-testid=") && !selector.starts_with("#") {
+        let _ = write_json_line("{\"ok\":false,\"exit\":42,\"error\":\"unstable_selector\"}")
+        return 42
+    }
+    let dir = trie_resolve_data_dir(args, default_dir)
+    let db_path = std.path.join(dir, "autoskill.db")
+    let lock_hash = sha256_hex_str("$pid|$page_key|$loc_key|$strategy|$selector")
+    let (ok, _err, msg) = store_upsert_path_locator_tx(db_path, pid, page_key, loc_key, selector, strategy, "[]", true, lock_hash, trie_now_ms())
+    if !ok {
+        let _ = write_json_line("{\"ok\":false,\"error\":${std.json.encode(msg)}}")
+        return 3
+    }
+    let total = store_count_path_locators(db_path, pid)
+    let _ = write_json_line("{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"page_key\":${std.json.encode(page_key)},\"locator_key\":${std.json.encode(loc_key)},\"lock_hash\":${std.json.encode(lock_hash)},\"locked_count\":$total}")
+    0
+}
+
+priv fn trie_plan_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 4 {
+        let _ = write_json_line("{\"ok\":false,\"error\":\"usage: autoskill-blood trie-plan <project> <cluster_id> <prefix_steps_csv> [--strategy <name>] [--data-dir <dir>]\"}")
+        return 2
+    }
+    let pid = args[1].trim()
+    let cid = args[2].trim()
+    let steps_csv = args[3].trim()
+    if !is_valid_id(pid) || !is_valid_id(cid) || steps_csv == "" {
+        let _ = write_json_line("{\"ok\":false,\"exit\":42,\"error\":\"invalid_trie_plan_args\"}")
+        return 42
+    }
+    let strategy = "replay_reuse"
+    let i: u64 = 4
+    while i < args.len() {
+        if args[i] == "--strategy" && i + 1 < args.len() {
+            strategy = args[i + 1].trim().clone()
+            i += 2
+        } else if args[i] == "--shrink-to" {
+            let _ = write_json_line("{\"ok\":false,\"exit\":42,\"error\":\"denominator_shrink_forbidden\"}")
+            return 42
+        } else if args[i] == "--data-dir" && i + 1 < args.len() {
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    let raw_parts = steps_csv.split(",")
+    let steps: Vec<str> = []
+    for p in raw_parts {
+        let t = p.trim()
+        if t != "" { steps.push(t.clone()) }
+    }
+    if steps.len() == 0 {
+        let _ = write_json_line("{\"ok\":false,\"exit\":42,\"error\":\"empty_prefix_steps\"}")
+        return 42
+    }
+    let steps_json = std.json.encode(steps)
+    let prefix_hash = sha256_hex_str("$pid|$cid|$steps_json")
+    let dir = trie_resolve_data_dir(args, default_dir)
+    let db_path = std.path.join(dir, "autoskill.db")
+    let (ok, _err, msg) = store_upsert_prefix_cluster_tx(db_path, pid, cid, prefix_hash, steps_json, steps.len().to_i64(), 0, strategy, "active", trie_now_ms())
+    if !ok {
+        let _ = write_json_line("{\"ok\":false,\"error\":${std.json.encode(msg)}}")
+        return 3
+    }
+    let _ = write_json_line("{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"cluster_id\":${std.json.encode(cid)},\"prefix_hash\":${std.json.encode(prefix_hash)},\"step_count\":${steps.len()},\"strategy\":${std.json.encode(strategy)}}")
+    0
+}
+
+priv fn trie_autopilot_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 3 {
+        let _ = write_json_line("{\"ok\":false,\"error\":\"usage: autoskill-blood trie-autopilot <project> <case_id> [--cluster <cid>] [--script-file <path>] [--priority <n>] [--data-dir <dir>]\"}")
+        return 2
+    }
+    let pid = args[1].trim()
+    let case_id = args[2].trim()
+    if !is_valid_id(pid) || !is_valid_id(case_id) {
+        let _ = write_json_line("{\"ok\":false,\"error\":\"invalid_trie_autopilot_args\"}")
+        return 2
+    }
+    let cluster_id = ""
+    let script_file = ""
+    let priority: i64 = 0
+    let i: u64 = 3
+    while i < args.len() {
+        let a = args[i]
+        if a == "--cluster" && i + 1 < args.len() { cluster_id = args[i + 1].trim().clone(); i += 2 }
+        else if a == "--script-file" && i + 1 < args.len() { script_file = args[i + 1].trim().clone(); i += 2 }
+        else if a == "--priority" && i + 1 < args.len() { priority = std.num.parse_i64(args[i + 1]) ?? 0; i += 2 }
+        else if a == "--data-dir" && i + 1 < args.len() { i += 2 }
+        else { i += 1 }
+    }
+    let lint_ok = true
+    let lint_errs: Vec<str> = []
+    if script_file != "" {
+        let body: str = try { std.sys.Fs.read_text(script_file)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => {
+            let _ = write_json_line("{\"ok\":false,\"error\":\"script_file_read_failed\"}")
+            return 2
+        } }
+        let (ok_l, errs_l) = trie_StaticAstLintV2(body)
+        lint_ok = ok_l
+        lint_errs = errs_l
+    }
+    let dir = trie_resolve_data_dir(args, default_dir)
+    let db_path = std.path.join(dir, "autoskill.db")
+    let prefix_hash = sha256_hex_str("$pid|$cluster_id|$case_id")
+    let loc_hash = sha256_hex_str("$pid|$case_id|loc")
+    let status = if lint_ok { "pending" } else { "blocked" }
+    let (ok, _err, msg) = store_upsert_case_v4_tx(
+        db_path, pid, case_id, cluster_id, prefix_hash, "autopilot", status,
+        priority, lint_ok, std.json.encode(lint_errs), loc_hash, "", "", trie_now_ms()
+    )
+    if !ok {
+        let _ = write_json_line("{\"ok\":false,\"error\":${std.json.encode(msg)}}")
+        return 3
+    }
+    let pending = store_count_pending_cases_v4(db_path, pid)
+    let _ = write_json_line("{\"ok\":$lint_ok,\"project_id\":${std.json.encode(pid)},\"case_id\":${std.json.encode(case_id)},\"ast_lint_ok\":$lint_ok,\"errors\":${std.json.encode(lint_errs)},\"pending_cases\":$pending}")
+    if lint_ok { 0 } else { 43 }
+}
+
+priv fn trie_report_seal_check(data_dir: str, project_id: str) -> (bool, str, str) needs { std.sys.Fs } {
+    if !is_valid_id(project_id) {
+        return (false, "", "invalid_project_id")
+    }
+    let db_path = std.path.join(data_dir, "autoskill.db")
+    if !(std.sys.Fs.exists(db_path) ?? false) {
+        return (false, "", "db_not_found")
+    }
+    let pending = store_count_pending_cases_v4(db_path, project_id)
+    let loc_count = store_count_path_locators(db_path, project_id)
+    let seal_hash = sha256_hex_str("$project_id|$loc_count|$pending")
+    if pending > 0 {
+        return (false, seal_hash, "incomplete_autopilot")
+    }
+    (true, seal_hash, "")
+}
+
+priv fn trie_replay_cli(args: Vec<str>, default_dir: str) -> (bool, u8) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, http.Client, std.sys.Stdio } {
+    let has_flag = false
+    let mode = "standalone"
+    let gate = "none"
+    let positional: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--mode" && i + 1 < args.len() {
+            has_flag = true
+            mode = args[i + 1].trim().clone()
+            i += 2
+        } else if a == "--gate" && i + 1 < args.len() {
+            has_flag = true
+            gate = args[i + 1].trim().clone()
+            i += 2
+        } else if a == "--data-dir" && i + 1 < args.len() {
+            i += 2
+        } else {
+            positional.push(a.clone())
+            i += 1
+        }
+    }
+    if !has_flag {
+        return (false, 0)
+    }
+    if mode != "standalone" && mode != "trie" && mode != "strict" && mode != "hybrid" && mode != "fast" {
+        let _ = write_json_line("{\"ok\":false,\"error\":\"invalid_replay_mode\"}")
+        return (true, 2)
+    }
+    if gate != "none" && gate != "ast" && gate != "canary" && gate != "seal" && gate != "locator_lock" {
+        let _ = write_json_line("{\"ok\":false,\"error\":\"invalid_replay_gate\"}")
+        return (true, 2)
+    }
+    if positional.len() < 1 || !is_valid_id(positional[0]) {
+        let _ = write_json_line("{\"ok\":false,\"error\":\"usage: autoskill-blood replay <project> [case] [run_id] --mode <mode> [--gate <gate>]\"}")
+        return (true, 2)
+    }
+    let dir = trie_resolve_data_dir(args, default_dir)
+    let pid = positional[0].clone()
+    let db_path = std.path.join(dir, "autoskill.db")
+    if gate == "locator_lock" && store_count_path_locators(db_path, pid) == 0 {
+        let _ = write_json_line("{\"ok\":false,\"exit\":42,\"error\":\"locator_lock_missing\",\"mode\":${std.json.encode(mode)},\"gate\":${std.json.encode(gate)}}")
+        return (true, 42)
+    }
+    if gate == "seal" {
+        let (s_ok, s_hash, s_err) = trie_report_seal_check(dir, pid)
+        if !s_ok {
+            let _ = write_json_line("{\"ok\":false,\"exit\":44,\"error\":${std.json.encode(s_err)},\"seal_hash\":${std.json.encode(s_hash)}}")
+            return (true, 44)
+        }
+    }
+    if positional.len() == 3 {
+        let (code, body) = execute_case_replay(dir, ReplayTarget {
+            project_id: pid,
+            case_id: positional[1].clone(),
+            run_id: positional[2].clone()
+        })
+        let trimmed = body.trim()
+        let out_body = if trimmed.len() > 1 && trimmed.ends_with("}") {
+            "${trimmed[0..trimmed.len() - 1]},\"mode\":${std.json.encode(mode)},\"gate\":${std.json.encode(gate)}}"
+        } else {
+            body
+        }
+        let _ = write_json_line(out_body)
+        return (true, code)
+    }
+    let pending = store_count_pending_cases_v4(db_path, pid)
+    let locked = store_count_path_locators(db_path, pid)
+    let _ = write_json_line("{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"mode\":${std.json.encode(mode)},\"gate\":${std.json.encode(gate)},\"pending_cases\":$pending,\"locked_locators\":$locked}")
+    (true, 0)
+}

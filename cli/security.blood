@@ -641,24 +641,53 @@ priv fn json_escape(s: str) -> str {
     s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
 }
 
-priv fn expand_env_placeholders(raw: str) -> str needs { std.sys.Env } {
+priv struct PlaceholderToken {
+    kind: u8
+    prefix: str
+    name: str
+    tail: str
+}
+
+priv fn placeholder_next_token(rest: str, open: str) -> PlaceholderToken {
+    let start = rest.find(open) ?? return PlaceholderToken { kind: 0, prefix: rest.clone(), name: "", tail: "" }
+    let after = rest[start + open.len()..rest.len()]
+    let end = after.find("}") ?? return PlaceholderToken { kind: 1, prefix: rest.clone(), name: "", tail: "" }
+    PlaceholderToken {
+        kind: 2,
+        prefix: rest[0..start].clone(),
+        name: after[0..end].trim().clone(),
+        tail: after[end + 1..after.len()].clone()
+    }
+}
+
+priv fn placeholder_expand_env(raw: str) -> (str, Vec<str>) needs { std.sys.Env } {
     let out = ""
+    let vals: Vec<str> = []
     let rest = raw.clone()
     let open = r"${ENV:"
+    let found = false
+    let prefix = rest.clone()
     let guard: u64 = 0
     while guard < 64 {
-        let start = rest.find(open) ?? { out.push(rest); return out }
-        out.push(rest[0..start])
-        let after = rest[start + open.len()..rest.len()]
-        let end = after.find("}") ?? { out.push(rest[start..rest.len()]); return out }
-        let name = after[0..end].trim()
-        if is_valid_var_name(name) {
-            out.push(std.sys.Env.var(name) ?? "")
+        let tok = placeholder_next_token(rest, open)
+        found = tok.kind == 2
+        prefix = tok.prefix
+        if !found { break }
+        out.push(prefix)
+        if is_valid_var_name(tok.name) {
+            let val = std.sys.Env.var(tok.name) ?? ""
+            vals.push(val.clone())
+            out.push(val)
         }
-        rest = after[end + 1..after.len()].clone()
+        rest = tok.tail
         guard += 1
     }
-    out.push(rest)
+    if found { out.push(rest) } else { out.push(prefix) }
+    (out, vals)
+}
+
+priv fn expand_env_placeholders(raw: str) -> str needs { std.sys.Env } {
+    let (out, _) = placeholder_expand_env(raw)
     out
 }
 
@@ -668,26 +697,26 @@ priv fn expand_env_placeholders_checked(raw: str) -> (bool, str, str) needs { st
     let open = r"${ENV:"
     let guard: u64 = 0
     while guard < 64 {
-        let start = rest.find(open) ?? {
-            out.push(rest)
+        let tok = placeholder_next_token(rest, open)
+        if tok.kind == 0 {
+            out.push(tok.prefix)
             if out.contains(r"${VAR:") || out.contains(r"${ENV:") {
                 return (false, "", "unresolved_placeholder")
             }
             return (true, out, "")
         }
-        out.push(rest[0..start])
-        let after = rest[start + open.len()..rest.len()]
-        let end = after.find("}") ?? return (false, "", "unresolved_env_placeholder")
-        let name = after[0..end].trim()
-        if !is_valid_var_name(name) {
+        if tok.kind == 1 {
+            return (false, "", "unresolved_env_placeholder")
+        }
+        out.push(tok.prefix)
+        if !is_valid_var_name(tok.name) {
             return (false, "", "invalid_env_var_name")
         }
-        let val_opt = std.sys.Env.var(name)
-        let .Some(val) = val_opt else {
-            return (false, "", "missing_env_var:$name")
+        let .Some(val) = std.sys.Env.var(tok.name) else {
+            return (false, "", "missing_env_var:${tok.name}")
         }
         out.push(val)
-        rest = after[end + 1..after.len()].clone()
+        rest = tok.tail
         guard += 1
     }
     if rest.contains(r"${ENV:") || rest.contains(r"${VAR:") {

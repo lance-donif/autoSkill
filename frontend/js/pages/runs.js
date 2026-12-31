@@ -50,8 +50,13 @@ let selectionScope = '';
 let deletionErrors = [];
 let deletionTimer = null;
 let checkingDeletions = false;
+let historyPagerScope = '';
+let historyCursorStack = [];
 const deleting = (run) => !!run.delete_requested && !run.deletion_error;
-const changeHistory = (patch) => go('runs', { ...Object.fromEntries(route().params), ...patch, offset: null });
+const changeHistory = (patch) => {
+  historyCursorStack = [];
+  go('runs', { ...Object.fromEntries(route().params), ...patch, offset: null, after_id: null, cursor_ms: null, cursor_id: null });
+};
 const stateAxes = {
   phase: '执行阶段',
   outcome: '综合结果',
@@ -103,6 +108,22 @@ async function readRun(id, params, isCurrent) {
   return { run, coverage, focus: params.get('case') };
 }
 
+function nextHistoryCursor(data) {
+  const nc = data?.next_cursor;
+  if (nc && typeof nc === 'object') {
+    const ms = nc.cursor_ms ?? data?.next_cursor_ms;
+    const id = nc.cursor_id ?? data?.next_cursor_id ?? '';
+    return ms != null && ms !== '' ? { cursor_ms: String(ms), cursor_id: String(id) } : null;
+  }
+  if (typeof nc === 'string' && nc) return { after_id: nc };
+  if (data?.next_cursor_id) {
+    return data.next_cursor_ms != null && data.next_cursor_ms !== ''
+      ? { cursor_ms: String(data.next_cursor_ms), cursor_id: String(data.next_cursor_id) }
+      : { after_id: String(data.next_cursor_id) };
+  }
+  return null;
+}
+
 export async function readView({ id, isCurrent }) {
   const { params } = route();
   if (id) return readRun(id, params, isCurrent);
@@ -110,16 +131,31 @@ export async function readView({ id, isCurrent }) {
   const bookmarked = params.get('status');
   const status = bookmarked === 'NotPassed' ? 'Fail' : bookmarked || '';
   const filters = Object.fromEntries(Object.keys(stateAxes).filter((key) => params.get(key)).map((key) => [key, params.get(key)]));
-  const offset = Number(params.get('offset') || 0);
+  const limit = Math.max(1, Number(params.get('limit') || PAGE) || PAGE);
+  const offset = Math.max(0, Number(params.get('offset') || 0) || 0);
+  const afterId = params.get('after_id') || '';
+  const cursorMs = params.get('cursor_ms') || '';
+  const cursorId = cursorMs ? (params.get('cursor_id') || '') : '';
+  const useCursor = Boolean(afterId || cursorMs);
   const endpoint = mode === 'results' ? '/results' : '/runs';
-  const data = await api(`${endpoint}${scopeQuery({ status, cycle: params.get('cycle'), ...filters, limit: PAGE, offset })}`);
+  const paging = useCursor
+    ? { limit, after_id: afterId, cursor_ms: cursorMs, cursor_id: cursorId }
+    : { limit, offset };
+  const data = await api(`${endpoint}${scopeQuery({ status, cycle: params.get('cycle'), ...filters, ...paging })}`);
   if (!isCurrent()) return null;
-  if (offset > 0 && offset >= data.total) {
-    go('runs', { ...Object.fromEntries(params), offset: Math.max(0, Math.floor((data.total - 1) / PAGE) * PAGE) || null });
+  if (!useCursor && offset > 0 && offset >= data.total) {
+    go('runs', { ...Object.fromEntries(params), offset: Math.max(0, Math.floor((data.total - 1) / limit) * limit) || null });
     return null;
   }
+  const scopeKey = JSON.stringify([data.workspace_identity || '', mode, status, params.get('cycle') || '', filters, limit, scope().projects, scope().range]);
+  if (historyPagerScope !== scopeKey || (!useCursor && offset === 0)) {
+    historyPagerScope = scopeKey;
+    historyCursorStack = [];
+  }
+  const nextCursor = nextHistoryCursor(data);
+  const currentCursor = useCursor ? { after_id: afterId || null, cursor_ms: cursorMs || null, cursor_id: cursorId || null } : null;
   updateSelection(data, params, mode);
-  return { data, params, mode, status, filters, offset };
+  return { data, params, mode, status, filters, offset, limit, useCursor, currentCursor, nextCursor };
 }
 
 function DeletionNotices() {
@@ -154,10 +190,20 @@ class HistoryView extends Component {
 
   selectionChanged = () => this.forceUpdate();
 
-  render({ data, params, mode, status, filters, offset }) {
+  render({ data, params, mode, status, filters, offset, limit = PAGE, useCursor, currentCursor, nextCursor }) {
     const filtered = !!(status || Object.keys(filters).length);
     const regular = mode === 'runs';
-    const move = (page) => go('runs', { ...Object.fromEntries(params), offset: page || null });
+    const baseParams = Object.fromEntries(params);
+    const moveOffset = (page) => go('runs', { ...baseParams, offset: page || null, after_id: null, cursor_ms: null, cursor_id: null });
+    const movePrevCursor = () => {
+      const prev = historyCursorStack.pop() || {};
+      go('runs', { ...baseParams, offset: null, after_id: prev.after_id || null, cursor_ms: prev.cursor_ms || null, cursor_id: prev.cursor_id || null });
+    };
+    const moveNextCursor = () => {
+      historyCursorStack.push(currentCursor || {});
+      go('runs', { ...baseParams, offset: null, after_id: nextCursor.after_id || null, cursor_ms: nextCursor.cursor_ms || null, cursor_id: nextCursor.cursor_id || null });
+    };
+    const showCursorNav = useCursor || Boolean(nextCursor);
     const chosen = [...selected.values()];
     return [
       v('div', { class: 'page-head' },
@@ -172,10 +218,14 @@ class HistoryView extends Component {
           data.items.length > 0
             ? (regular ? v(RunTable, { items: data.items, params, update: this.selectionChanged }) : v(ResultTable, { items: data.items, params }))
             : v(NativeRegion, { version: filtered, build: () => emptyHistory(filtered) })),
-        data.total > PAGE && v('div', { class: 'card-body row', style: 'justify-content:flex-end' },
-          v('span', { class: 'sub num' }, `${offset + 1}–${Math.min(offset + PAGE, data.total)} / ${data.total}`),
-          v('button', { class: 'btn sm', disabled: offset === 0, onClick: () => move(Math.max(0, offset - PAGE)) }, '上一页'),
-          v('button', { class: 'btn sm', disabled: offset + PAGE >= data.total, onClick: () => move(offset + PAGE) }, '下一页'))),
+        showCursorNav && v('nav', { class: 'card-body row', 'aria-label': '执行记录分页', style: 'justify-content:flex-end;gap:8px' },
+          v('span', { class: 'sub num' }, `本页 ${data.items.length} 条 / 共 ${data.total} 条`),
+          v('button', { type: 'button', class: 'btn sm', disabled: !useCursor, onClick: movePrevCursor }, '上一页'),
+          v('button', { type: 'button', class: 'btn sm', disabled: !nextCursor, onClick: moveNextCursor }, '下一页')),
+        !showCursorNav && data.total > limit && v('nav', { class: 'card-body row', 'aria-label': '执行记录分页', style: 'justify-content:flex-end;gap:8px' },
+          v('span', { class: 'sub num' }, `${offset + 1}–${Math.min(offset + limit, data.total)} / ${data.total}`),
+          v('button', { type: 'button', class: 'btn sm', disabled: offset === 0, onClick: () => moveOffset(Math.max(0, offset - limit)) }, '上一页'),
+          v('button', { type: 'button', class: 'btn sm', disabled: offset + limit >= data.total, onClick: () => moveOffset(offset + limit) }, '下一页'))),
       v('div', { 'data-history-region': 'selection' }, chosen.length > 0 && v('div', { class: 'select-bar' },
         v('b', { class: 'grow' }, `已选 ${chosen.length} 次运行`),
         v('button', { class: 'btn ghost', onClick: () => { selected.clear(); this.selectionChanged(); } }, '清除'),

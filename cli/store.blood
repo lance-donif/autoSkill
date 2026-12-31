@@ -696,10 +696,30 @@ priv fn store_v2_index_ddl() -> Vec<str> {
     ]
 }
 
+priv fn store_v4_table_ddl() -> Vec<str> {
+    [
+        "CREATE TABLE IF NOT EXISTS autoskill_path_locators (project_id TEXT NOT NULL, page_key TEXT NOT NULL DEFAULT '', route TEXT NOT NULL DEFAULT '', locator_key TEXT NOT NULL, primary_selector TEXT NOT NULL DEFAULT '', selector TEXT NOT NULL DEFAULT '', strategy TEXT NOT NULL DEFAULT 'role', fallback_selectors_json TEXT NOT NULL DEFAULT '[]', is_stable INTEGER NOT NULL DEFAULT 1, lock_hash TEXT NOT NULL DEFAULT '', container_anchor TEXT NOT NULL DEFAULT '', container_priority INTEGER NOT NULL DEFAULT 99, tier TEXT NOT NULL DEFAULT '', tag TEXT NOT NULL DEFAULT '', input_type TEXT NOT NULL DEFAULT '', label TEXT NOT NULL DEFAULT '', placeholder TEXT NOT NULL DEFAULT '', name_attr TEXT NOT NULL DEFAULT '', strict_match_count INTEGER NOT NULL DEFAULT 1, bounding_area_px REAL NOT NULL DEFAULT 0, hidden_clones_filtered INTEGER NOT NULL DEFAULT 0, verified_at_ms INTEGER NOT NULL DEFAULT 0, hit_count INTEGER NOT NULL DEFAULT 0, fail_count INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (project_id, page_key, route, locator_key))",
+        "CREATE TABLE IF NOT EXISTS autoskill_prefix_clusters (project_id TEXT NOT NULL, cluster_id TEXT NOT NULL, ord INTEGER NOT NULL DEFAULT 0, level_l0 TEXT NOT NULL DEFAULT '', route TEXT NOT NULL DEFAULT '', container_anchor TEXT NOT NULL DEFAULT '', prefix_hash TEXT NOT NULL DEFAULT '', prefix_steps_json TEXT NOT NULL DEFAULT '[]', setup_steps_json TEXT NOT NULL DEFAULT '[]', base_state_hash TEXT NOT NULL DEFAULT '', step_count INTEGER NOT NULL DEFAULT 0, case_count INTEGER NOT NULL DEFAULT 0, strategy TEXT NOT NULL DEFAULT 'replay_reuse', status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('active','stale','archived','pending','running','completed','passed','failed','blocked','draft')), updated_at_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (project_id, cluster_id))",
+        "CREATE TABLE IF NOT EXISTS autoskill_cases_v4 (project_id TEXT NOT NULL, case_id TEXT NOT NULL, cluster_id TEXT NOT NULL DEFAULT '', ord INTEGER NOT NULL DEFAULT 0, route TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', test_type TEXT NOT NULL DEFAULT 'functional', leaf_kind TEXT NOT NULL DEFAULT 'positive', prefix_hash TEXT NOT NULL DEFAULT '', source_kind TEXT NOT NULL DEFAULT 'manual' CHECK(source_kind IN ('manual','recorded','trie_plan','autopilot','migrated')), status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('active','stale','archived','pending','locked','running','completed','passed','failed','blocked','draft')), verdict TEXT NOT NULL DEFAULT 'pending', reproduced_bug INTEGER NOT NULL DEFAULT 0, bug_code TEXT NOT NULL DEFAULT '', actual_reason TEXT NOT NULL DEFAULT '', base_state_hash TEXT NOT NULL DEFAULT '', screenshot_path TEXT NOT NULL DEFAULT '', l3_leaf_delta_json TEXT NOT NULL DEFAULT '[]', standalone_expanded_steps_json TEXT NOT NULL DEFAULT '[]', expected_text TEXT NOT NULL DEFAULT '', priority INTEGER NOT NULL DEFAULT 0, ast_lint_ok INTEGER NOT NULL DEFAULT 0, ast_lint_errors_json TEXT NOT NULL DEFAULT '[]', locator_lock_hash TEXT NOT NULL DEFAULT '', expected_revision TEXT NOT NULL DEFAULT '', last_run_id TEXT NOT NULL DEFAULT '', updated_at_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (project_id, case_id))"
+    ]
+}
+
+priv fn store_v4_index_ddl() -> Vec<str> {
+    [
+        "CREATE INDEX IF NOT EXISTS idx_path_locators_proj_stable ON autoskill_path_locators(project_id, is_stable, page_key)",
+        "CREATE INDEX IF NOT EXISTS idx_path_locators_proj_hash ON autoskill_path_locators(project_id, lock_hash)",
+        "CREATE INDEX IF NOT EXISTS idx_prefix_clusters_proj_hash ON autoskill_prefix_clusters(project_id, prefix_hash)",
+        "CREATE INDEX IF NOT EXISTS idx_cases_v4_proj_status_prio ON autoskill_cases_v4(project_id, status, priority DESC, case_id)",
+        "CREATE INDEX IF NOT EXISTS idx_cases_v4_proj_cluster ON autoskill_cases_v4(project_id, cluster_id, case_id)"
+    ]
+}
+
 priv fn store_v2_ddl() -> Vec<str> {
     let out: Vec<str> = []
     for s in store_v2_table_ddl() { out.push(s.clone()) }
+    for s in store_v4_table_ddl() { out.push(s.clone()) }
     for s in store_v2_index_ddl() { out.push(s.clone()) }
+    for s in store_v4_index_ddl() { out.push(s.clone()) }
     out
 }
 
@@ -707,7 +727,13 @@ priv fn store_init_v2_schema(mut db: bsqlite.Database) -> bool needs { std.sys.F
     for ddl in store_v2_table_ddl() {
         let _ = db.exec(ddl) ?? return false
     }
+    for ddl in store_v4_table_ddl() {
+        let _ = db.exec(ddl) ?? return false
+    }
     for idx in store_v2_index_ddl() {
+        let _ = db.exec(idx) ?? return false
+    }
+    for idx in store_v4_index_ddl() {
         let _ = db.exec(idx) ?? return false
     }
     let _ = db.exec("INSERT OR IGNORE INTO autoskill_revisions (id, revision, updated_at) VALUES (1, 0, '')") ?? return false
@@ -740,6 +766,210 @@ priv fn store_ensure_v2_meta_and_user_ver(mut db: bsqlite.Database, checkpoint_i
 
 priv fn store_init_normalized(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
     store_init_v2_schema(mut db)
+}
+
+priv fn store_open_tx_retry_with(db_path: str, is_writer: bool, enable_wal: bool, begin_sql: str) -> Result<bsqlite.Database, StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    let attempts: u64 = 0
+    while attempts < 20 {
+        let open_res: Result<bsqlite.Database, StoreError> = if is_writer {
+            try { .Ok(store_open_writer_retry_ex(db_path, enable_wal)?) } catch { e => .Err(e) }
+        } else {
+            try { .Ok(store_open_reader(db_path)?) } catch { e => .Err(e) }
+        }
+        match open_res {
+            .Err(open_err) => {
+                if open_err is .Busy && attempts + 1 < 20 {
+                    std.sys.Clock.sleep(std.time.millis(15))
+                    attempts += 1
+                    continue
+                }
+                return .Err(open_err)
+            }
+            .Ok(db) => {
+                let beg_err = store_exec_err(mut db, begin_sql)
+                if !(beg_err is .None) {
+                    db.close()
+                    if beg_err is .Busy && attempts + 1 < 20 {
+                        std.sys.Clock.sleep(std.time.millis(15))
+                        attempts += 1
+                        continue
+                    }
+                    return .Err(beg_err)
+                }
+                return .Ok(db)
+            }
+        }
+    }
+    .Err(.Busy)
+}
+
+priv fn store_open_tx_retry(db_path: str, enable_wal: bool, begin_sql: str) -> Result<bsqlite.Database, StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    store_open_tx_retry_with(db_path, true, enable_wal, begin_sql)
+}
+
+priv fn store_open_read_tx_retry(db_path: str) -> Result<bsqlite.Database, StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    store_open_tx_retry_with(db_path, false, false, "BEGIN")
+}
+
+priv fn store_v4_exec_tx(db_path: str, sql: str, params: Vec<bsqlite.OwnedVal>, err_code: str) -> (bool, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+    let db = match store_open_tx_retry(db_path, true, "BEGIN IMMEDIATE") {
+        .Ok(d) => d
+        .Err(e) => return (false, e, store_err_code(e))
+    }
+    if !store_init_v2_schema(mut db) {
+        store_rollback_and_close(move db)
+        return (false, .Io, "schema_init_failed")
+    }
+    let exec_err = try { let _ = db.exec_params(sql, params)?; StoreError.None } catch { e => store_map_bsqlite_err(e) }
+    if !(exec_err is .None) {
+        store_rollback_and_close(move db)
+        return (false, exec_err, err_code.clone())
+    }
+    let com_err = store_exec_err(mut db, "COMMIT")
+    if !(com_err is .None) {
+        store_rollback_and_close(move db)
+        return (false, com_err, store_err_code(com_err))
+    }
+    db.close()
+    (true, .None, "")
+}
+
+priv fn store_upsert_path_locator_tx(
+    db_path: str,
+    project_id: str,
+    page_key: str,
+    locator_key: str,
+    primary_selector: str,
+    strategy: str,
+    fallback_selectors_json: str,
+    is_stable: bool,
+    lock_hash: str,
+    now_ms: i64
+) -> (bool, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+    if !is_valid_id(project_id) || page_key.trim() == "" || locator_key.trim() == "" || primary_selector.trim() == "" {
+        return (false, .Validation, "invalid_path_locator")
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(project_id),
+        bsqlite.OwnedVal.text(scrub_text(page_key.trim(), 256)),
+        bsqlite.OwnedVal.text(scrub_text(page_key.trim(), 256)),
+        bsqlite.OwnedVal.text(scrub_text(locator_key.trim(), 256)),
+        bsqlite.OwnedVal.text(scrub_text(primary_selector.trim(), 512)),
+        bsqlite.OwnedVal.text(scrub_text(primary_selector.trim(), 512)),
+        bsqlite.OwnedVal.text(scrub_text(strategy.trim(), 64)),
+        bsqlite.OwnedVal.text(fallback_selectors_json),
+        bsqlite.OwnedVal.Int(if is_stable { 1 } else { 0 }),
+        bsqlite.OwnedVal.text(lock_hash),
+        bsqlite.OwnedVal.Int(now_ms),
+        bsqlite.OwnedVal.Int(now_ms)
+    ]
+    store_v4_exec_tx(
+        db_path,
+        "INSERT INTO autoskill_path_locators (project_id, page_key, route, locator_key, primary_selector, selector, strategy, fallback_selectors_json, is_stable, lock_hash, verified_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(project_id, page_key, route, locator_key) DO UPDATE SET primary_selector = excluded.primary_selector, selector = excluded.selector, strategy = excluded.strategy, fallback_selectors_json = excluded.fallback_selectors_json, is_stable = excluded.is_stable, lock_hash = excluded.lock_hash, verified_at_ms = excluded.verified_at_ms, updated_at_ms = excluded.updated_at_ms",
+        params,
+        "path_locator_upsert_failed"
+    )
+}
+
+priv fn store_count_path_locators(db_path: str, project_id: str) -> u64 needs { std.sys.Fs } {
+    if !is_valid_id(project_id) || !(std.sys.Fs.exists(db_path) ?? false) { return 0 }
+    let db = store_open_reader(db_path) ?? return 0
+    defer db.close()
+    if !store_table_exists(mut db, "autoskill_path_locators") { return 0 }
+    let rs = db.query_params("SELECT COUNT(*) FROM autoskill_path_locators WHERE project_id = ?", [bsqlite.OwnedVal.text(project_id)]) ?? return 0
+    if rs.len() == 0 { return 0 }
+    let n = (rs.cell(0, 0) ?? return 0).as_i64() ?? 0
+    if n > 0 { n.to_u64() } else { 0 }
+}
+
+priv fn store_upsert_prefix_cluster_tx(
+    db_path: str,
+    project_id: str,
+    cluster_id: str,
+    prefix_hash: str,
+    prefix_steps_json: str,
+    step_count: i64,
+    case_count: i64,
+    strategy: str,
+    status: str,
+    now_ms: i64
+) -> (bool, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+    let eff_status = if status == "stale" || status == "archived" { status } else { "active" }
+    if !is_valid_id(project_id) || !is_valid_id(cluster_id) || prefix_hash.trim() == "" {
+        return (false, .Validation, "invalid_prefix_cluster")
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(project_id),
+        bsqlite.OwnedVal.text(cluster_id),
+        bsqlite.OwnedVal.text(prefix_hash),
+        bsqlite.OwnedVal.text(prefix_steps_json),
+        bsqlite.OwnedVal.Int(step_count),
+        bsqlite.OwnedVal.Int(case_count),
+        bsqlite.OwnedVal.text(scrub_text(strategy.trim(), 64)),
+        bsqlite.OwnedVal.text(eff_status),
+        bsqlite.OwnedVal.Int(now_ms)
+    ]
+    store_v4_exec_tx(
+        db_path,
+        "INSERT INTO autoskill_prefix_clusters (project_id, cluster_id, prefix_hash, prefix_steps_json, step_count, case_count, strategy, status, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(project_id, cluster_id) DO UPDATE SET prefix_hash = excluded.prefix_hash, prefix_steps_json = excluded.prefix_steps_json, step_count = excluded.step_count, case_count = excluded.case_count, strategy = excluded.strategy, status = excluded.status, updated_at_ms = excluded.updated_at_ms",
+        params,
+        "prefix_cluster_upsert_failed"
+    )
+}
+
+priv fn store_upsert_case_v4_tx(
+    db_path: str,
+    project_id: str,
+    case_id: str,
+    cluster_id: str,
+    prefix_hash: str,
+    source_kind: str,
+    status: str,
+    priority: i64,
+    ast_lint_ok: bool,
+    ast_lint_errors_json: str,
+    locator_lock_hash: str,
+    expected_revision: str,
+    last_run_id: str,
+    now_ms: i64
+) -> (bool, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+    let eff_src = if source_kind == "recorded" || source_kind == "trie_plan" || source_kind == "autopilot" || source_kind == "migrated" { source_kind } else { "manual" }
+    let eff_st = if status == "locked" || status == "running" || status == "passed" || status == "failed" || status == "blocked" || status == "archived" { status } else { "pending" }
+    if !is_valid_id(project_id) || !is_valid_id(case_id) {
+        return (false, .Validation, "invalid_case_v4")
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(project_id),
+        bsqlite.OwnedVal.text(case_id),
+        bsqlite.OwnedVal.text(cluster_id),
+        bsqlite.OwnedVal.text(prefix_hash),
+        bsqlite.OwnedVal.text(eff_src),
+        bsqlite.OwnedVal.text(eff_st),
+        bsqlite.OwnedVal.Int(priority),
+        bsqlite.OwnedVal.Int(if ast_lint_ok { 1 } else { 0 }),
+        bsqlite.OwnedVal.text(ast_lint_errors_json),
+        bsqlite.OwnedVal.text(locator_lock_hash),
+        bsqlite.OwnedVal.text(expected_revision),
+        bsqlite.OwnedVal.text(last_run_id),
+        bsqlite.OwnedVal.Int(now_ms)
+    ]
+    store_v4_exec_tx(
+        db_path,
+        "INSERT INTO autoskill_cases_v4 (project_id, case_id, cluster_id, prefix_hash, source_kind, status, priority, ast_lint_ok, ast_lint_errors_json, locator_lock_hash, expected_revision, last_run_id, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(project_id, case_id) DO UPDATE SET cluster_id = excluded.cluster_id, prefix_hash = excluded.prefix_hash, source_kind = excluded.source_kind, status = excluded.status, priority = excluded.priority, ast_lint_ok = excluded.ast_lint_ok, ast_lint_errors_json = excluded.ast_lint_errors_json, locator_lock_hash = excluded.locator_lock_hash, expected_revision = excluded.expected_revision, last_run_id = excluded.last_run_id, updated_at_ms = excluded.updated_at_ms",
+        params,
+        "case_v4_upsert_failed"
+    )
+}
+
+priv fn store_count_pending_cases_v4(db_path: str, project_id: str) -> u64 needs { std.sys.Fs } {
+    if !is_valid_id(project_id) || !(std.sys.Fs.exists(db_path) ?? false) { return 0 }
+    let db = store_open_reader(db_path) ?? return 0
+    defer db.close()
+    if !store_table_exists(mut db, "autoskill_cases_v4") { return 0 }
+    let rs = db.query_params("SELECT COUNT(*) FROM autoskill_cases_v4 WHERE project_id = ? AND status IN ('pending','locked','running')", [bsqlite.OwnedVal.text(project_id)]) ?? return 0
+    if rs.len() == 0 { return 0 }
+    let n = (rs.cell(0, 0) ?? return 0).as_i64() ?? 0
+    if n > 0 { n.to_u64() } else { 0 }
 }
 
 // ============================================================================
@@ -2265,98 +2495,144 @@ priv fn load_state_revision(data_dir: str) -> Option<u64> needs { std.sys.Fs, st
     if ok { .Some(rev) } else { .None }
 }
 
-priv fn store_load_state_core(data_dir: str, store_mode: str, include_status: bool) -> (bool, PersistedState, StoreStatus, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+priv fn store_is_hookless_v4_schemas(schemas: Map<str, str>, uv: u64) -> bool {
+    uv == STORE_SCHEMA_VERSION
+        && !schemas.contains("autoskill_schema_meta")
+        && schemas.contains("autoskill_projects")
+        && schemas.contains("autoskill_path_locators")
+}
+
+priv fn store_bootstrap_hookless_v4_db(db_path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let db = match store_open_tx_retry(db_path, true, "BEGIN IMMEDIATE") {
+        .Ok(d) => d
+        .Err(_) => return false
+    }
+    if !store_init_v2_schema(mut db) {
+        store_rollback_and_close(move db)
+        return false
+    }
+    let p_n = (store_query_u64(mut db, "SELECT COUNT(*) FROM autoskill_projects") ?? 0).to_i64()
+    let r_n = (store_query_u64(mut db, "SELECT COUNT(*) FROM autoskill_runs") ?? 0).to_i64()
+    let c_n = (store_query_u64(mut db, "SELECT COUNT(*) FROM autoskill_cases") ?? 0).to_i64()
+    let c_ui_n = (store_query_u64(mut db, "SELECT COUNT(*) FROM autoskill_cases WHERE kind = 'ui'") ?? 0).to_i64()
+    let c_api_n = (store_query_u64(mut db, "SELECT COUNT(*) FROM autoskill_cases WHERE kind = 'api'") ?? 0).to_i64()
+    let r_ok_n = (store_query_u64(mut db, "SELECT COUNT(*) FROM autoskill_runs WHERE status = 'passed'") ?? 0).to_i64()
+    let r_fail_n = (store_query_u64(mut db, "SELECT COUNT(*) FROM autoskill_runs WHERE status = 'failed'") ?? 0).to_i64()
+    let r_oth_raw = r_n - r_ok_n - r_fail_n
+    let gs_params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(p_n),
+        bsqlite.OwnedVal.Int(c_n),
+        bsqlite.OwnedVal.Int(c_ui_n),
+        bsqlite.OwnedVal.Int(c_api_n),
+        bsqlite.OwnedVal.Int(r_n),
+        bsqlite.OwnedVal.Int(r_ok_n),
+        bsqlite.OwnedVal.Int(r_fail_n),
+        bsqlite.OwnedVal.Int(if r_oth_raw > 0 { r_oth_raw } else { 0 })
+    ]
+    let gs_err = try {
+        let _ = db.exec_params(
+            "UPDATE autoskill_global_stats SET projects_n = ?, cases_n = ?, cases_ui_n = ?, cases_api_n = ?, runs_n = ?, runs_passed_n = ?, runs_failed_n = ?, runs_other_n = ? WHERE id = 1",
+            gs_params
+        )?
+        StoreError.None
+    } catch { e => store_map_bsqlite_err(e) }
+    if !(gs_err is .None) {
+        store_rollback_and_close(move db)
+        return false
+    }
+    if !store_ensure_v2_meta_and_user_ver(mut db, "cp_hookless_bootstrap", "hookless_v4", 0, "", "", "", "") {
+        store_rollback_and_close(move db)
+        return false
+    }
+    let com_err = store_exec_err(mut db, "COMMIT")
+    if !(com_err is .None) {
+        store_rollback_and_close(move db)
+        return false
+    }
+    db.close()
+    true
+}
+
+priv fn store_load_state_core_ex(data_dir: str, store_mode: str, include_status: bool, allow_bootstrap: bool) -> (bool, PersistedState, StoreStatus, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
     let mode = normalize_store_mode(store_mode)
     let db_path = std.path.join(data_dir, "autoskill.db")
     let exists = std.sys.Fs.exists(db_path) ?? return (false, empty_state(), StoreStatus {}, .Io, "db_stat_failed")
     if !exists {
         return (true, empty_state(), StoreStatus { format: "empty_new", schema_version: 0, user_version: 0, checkpoint_id: "", journal_mode: "", revision: 0 }, .None, "")
     }
-    let attempts: u64 = 0
-    while attempts < 20 {
-        let open_res: Result<bsqlite.Database, StoreError> = try { .Ok(store_open_reader(db_path)?) } catch { open_err => .Err(open_err) }
-        match open_res {
-            .Err(open_err) => {
-                if open_err is .Busy && attempts + 1 < 20 {
-                    std.sys.Clock.sleep(std.time.millis(15))
-                    attempts += 1
-                    continue
-                }
-                return (false, empty_state(), StoreStatus { format: "corrupt_or_unknown", schema_version: 0, user_version: 0, checkpoint_id: "", journal_mode: "", revision: 0 }, open_err, store_err_code(open_err))
+    let db = match store_open_read_tx_retry(db_path) {
+        .Err(open_err) => return (false, empty_state(), StoreStatus { format: "corrupt_or_unknown", schema_version: 0, user_version: 0, checkpoint_id: "", journal_mode: "", revision: 0 }, open_err, store_err_code(open_err))
+        .Ok(d) => d
+    }
+    let need_bootstrap = false
+    let schemas_opt = store_load_table_schemas(mut db)
+    let res: (bool, PersistedState, StoreStatus, StoreError, str) = match schemas_opt {
+        .None => (false, empty_state(), StoreStatus { format: "corrupt_or_unknown", schema_version: 0, user_version: 0, checkpoint_id: "", journal_mode: "", revision: 0 }, .Corrupt, "db_corrupt_or_unknown")
+        .Some(schemas) => {
+            let (fmt, sv, uv, cp) = store_detect_format_with_schemas(mut db, schemas)
+            if allow_bootstrap && (fmt is .CorruptOrUnknown) && store_is_hookless_v4_schemas(schemas, uv) {
+                need_bootstrap = true
             }
-            .Ok(db) => {
-                let beg_err = store_exec_err(mut db, "BEGIN")
-                if !(beg_err is .None) {
-                    db.close()
-                    if beg_err is .Busy && attempts + 1 < 20 {
-                        std.sys.Clock.sleep(std.time.millis(15))
-                        attempts += 1
-                        continue
-                    }
-                    return (false, empty_state(), StoreStatus { format: "corrupt_or_unknown", schema_version: 0, user_version: 0, checkpoint_id: "", journal_mode: "", revision: 0 }, beg_err, store_err_code(beg_err))
-                }
-                let schemas_opt = store_load_table_schemas(mut db)
-                let res: (bool, PersistedState, StoreStatus, StoreError, str) = match schemas_opt {
-                    .None => (false, empty_state(), StoreStatus { format: "corrupt_or_unknown", schema_version: 0, user_version: 0, checkpoint_id: "", journal_mode: "", revision: 0 }, .Corrupt, "db_corrupt_or_unknown")
-                    .Some(schemas) => {
-                        let (fmt, sv, uv, cp) = store_detect_format_with_schemas(mut db, schemas)
-                        let jm = if include_status { store_query_str(mut db, "PRAGMA journal_mode") } else { "" }
-                        let (ok, st, err, msg): (bool, PersistedState, StoreError, str) = match fmt {
-                            .EmptyNew => (true, empty_state(), .None, "")
-                            .FutureUnsupported => (false, empty_state(), .FutureVersion, "future_schema_version")
-                            .CorruptOrUnknown => {
-                                if schemas.contains("autoskill_kv") || schemas.contains("autoskill_meta") || (uv != 0 && uv != STORE_SCHEMA_VERSION) {
-                                    (false, empty_state(), .MigrationRequired, "schema_v4_required")
-                                } else {
-                                    (false, empty_state(), .Corrupt, "db_corrupt_or_unknown")
-                                }
-                            }
-                            .LegacyKv => {
-                                if mode == "require_v2" {
-                                    (false, empty_state(), .MigrationRequired, "migration_required")
-                                } else if store_read_legacy_kv_state(mut db) is .Some(st) {
-                                    (true, st, .None, "")
-                                } else {
-                                    (false, empty_state(), .Corrupt, "legacy_kv_corrupt")
-                                }
-                            }
-                            .V1Normalized => {
-                                if mode == "require_v2" {
-                                    (false, empty_state(), .MigrationRequired, "migration_required")
-                                } else if store_load_state_from_normalized_with_schemas(mut db, schemas) is .Some(st) {
-                                    (true, st, .None, "")
-                                } else {
-                                    (false, empty_state(), .Corrupt, "db_read_failed")
-                                }
-                            }
-                            .V2 => {
-                                if store_load_state_from_normalized_with_schemas(mut db, schemas) is .Some(st) {
-                                    (true, st, .None, "")
-                                } else {
-                                    (false, empty_state(), .Corrupt, "db_read_failed")
-                                }
-                            }
-                        }
-                        let status = StoreStatus {
-                            format: store_format_name(fmt),
-                            schema_version: sv,
-                            user_version: uv,
-                            checkpoint_id: cp,
-                            journal_mode: jm,
-                            revision: if ok { st.revision } else { 0 }
-                        }
-                        (ok, st, status, err, msg)
+            let jm = if include_status { store_query_str(mut db, "PRAGMA journal_mode") } else { "" }
+            let (ok, st, err, msg): (bool, PersistedState, StoreError, str) = match fmt {
+                .EmptyNew => (true, empty_state(), .None, "")
+                .FutureUnsupported => (false, empty_state(), .FutureVersion, "future_schema_version")
+                .CorruptOrUnknown => {
+                    if schemas.contains("autoskill_kv") || schemas.contains("autoskill_meta") || (uv != 0 && uv != STORE_SCHEMA_VERSION) {
+                        (false, empty_state(), .MigrationRequired, "schema_v4_required")
+                    } else {
+                        (false, empty_state(), .Corrupt, "db_corrupt_or_unknown")
                     }
                 }
-                if db.is_in_transaction() && !db.is_poisoned() {
-                    let _cm_err = store_exec_err(mut db, "COMMIT")
+                .LegacyKv => {
+                    if mode == "require_v2" {
+                        (false, empty_state(), .MigrationRequired, "migration_required")
+                    } else if store_read_legacy_kv_state(mut db) is .Some(st) {
+                        (true, st, .None, "")
+                    } else {
+                        (false, empty_state(), .Corrupt, "legacy_kv_corrupt")
+                    }
                 }
-                db.close()
-                return res
+                .V1Normalized => {
+                    if mode == "require_v2" {
+                        (false, empty_state(), .MigrationRequired, "migration_required")
+                    } else if store_load_state_from_normalized_with_schemas(mut db, schemas) is .Some(st) {
+                        (true, st, .None, "")
+                    } else {
+                        (false, empty_state(), .Corrupt, "db_read_failed")
+                    }
+                }
+                .V2 => {
+                    if store_load_state_from_normalized_with_schemas(mut db, schemas) is .Some(st) {
+                        (true, st, .None, "")
+                    } else {
+                        (false, empty_state(), .Corrupt, "db_read_failed")
+                    }
+                }
             }
+            let status = StoreStatus {
+                format: store_format_name(fmt),
+                schema_version: sv,
+                user_version: uv,
+                checkpoint_id: cp,
+                journal_mode: jm,
+                revision: if ok { st.revision } else { 0 }
+            }
+            (ok, st, status, err, msg)
         }
     }
-    (false, empty_state(), StoreStatus { format: "corrupt_or_unknown", schema_version: 0, user_version: 0, checkpoint_id: "", journal_mode: "", revision: 0 }, .Busy, "db_busy")
+    if db.is_in_transaction() && !db.is_poisoned() {
+        let _cm_err = store_exec_err(mut db, "COMMIT")
+    }
+    db.close()
+    if need_bootstrap && store_bootstrap_hookless_v4_db(db_path) {
+        return store_load_state_core_ex(data_dir, store_mode, include_status, false)
+    }
+    res
+}
+
+priv fn store_load_state_core(data_dir: str, store_mode: str, include_status: bool) -> (bool, PersistedState, StoreStatus, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+    store_load_state_core_ex(data_dir, store_mode, include_status, true)
 }
 
 priv struct StoreCounts {
@@ -2367,7 +2643,7 @@ priv struct StoreCounts {
     knowledge: u64 = 0
 }
 
-priv fn store_load_state_counts_and_status(data_dir: str, store_mode: str) -> (bool, StoreCounts, StoreStatus, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+priv fn store_load_state_counts_and_status_ex(data_dir: str, store_mode: str, allow_bootstrap: bool) -> (bool, StoreCounts, StoreStatus, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
     let mode = normalize_store_mode(store_mode)
     let db_path = std.path.join(data_dir, "autoskill.db")
     let exists = std.sys.Fs.exists(db_path) ?? return (false, StoreCounts {}, StoreStatus {}, .Io, "db_stat_failed")
@@ -2375,88 +2651,76 @@ priv fn store_load_state_counts_and_status(data_dir: str, store_mode: str) -> (b
         return (true, StoreCounts {}, StoreStatus { format: "empty_new", schema_version: 0, user_version: 0, checkpoint_id: "", journal_mode: "", revision: 0 }, .None, "")
     }
     let bad_status = StoreStatus { format: "corrupt_or_unknown", schema_version: 0, user_version: 0, checkpoint_id: "", journal_mode: "", revision: 0 }
-    let attempts: u64 = 0
-    while attempts < 20 {
-        let open_res: Result<bsqlite.Database, StoreError> = try { .Ok(store_open_reader(db_path)?) } catch { open_err => .Err(open_err) }
-        match open_res {
-            .Err(open_err) => {
-                if open_err is .Busy && attempts + 1 < 20 {
-                    std.sys.Clock.sleep(std.time.millis(15))
-                    attempts += 1
-                    continue
-                }
-                return (false, StoreCounts {}, bad_status, open_err, store_err_code(open_err))
+    let db = match store_open_read_tx_retry(db_path) {
+        .Err(open_err) => return (false, StoreCounts {}, bad_status, open_err, store_err_code(open_err))
+        .Ok(d) => d
+    }
+    let need_bootstrap = false
+    let schemas_opt = store_load_table_schemas(mut db)
+    let res: (bool, StoreCounts, StoreStatus, StoreError, str) = match schemas_opt {
+        .None => (false, StoreCounts {}, bad_status, .Corrupt, "db_corrupt_or_unknown")
+        .Some(schemas) => {
+            let (fmt, sv, uv, cp) = store_detect_format_with_schemas(mut db, schemas)
+            if allow_bootstrap && (fmt is .CorruptOrUnknown) && store_is_hookless_v4_schemas(schemas, uv) {
+                need_bootstrap = true
             }
-            .Ok(db) => {
-                let beg_err = store_exec_err(mut db, "BEGIN")
-                if !(beg_err is .None) {
-                    db.close()
-                    if beg_err is .Busy && attempts + 1 < 20 {
-                        std.sys.Clock.sleep(std.time.millis(15))
-                        attempts += 1
-                        continue
-                    }
-                    return (false, StoreCounts {}, bad_status, beg_err, store_err_code(beg_err))
-                }
-                let schemas_opt = store_load_table_schemas(mut db)
-                let res: (bool, StoreCounts, StoreStatus, StoreError, str) = match schemas_opt {
-                    .None => (false, StoreCounts {}, bad_status, .Corrupt, "db_corrupt_or_unknown")
-                    .Some(schemas) => {
-                        let (fmt, sv, uv, cp) = store_detect_format_with_schemas(mut db, schemas)
-                        let jm = store_query_str(mut db, "PRAGMA journal_mode")
-                        let (ok, cnts, err, msg): (bool, StoreCounts, StoreError, str) = match fmt {
-                            .EmptyNew => (true, StoreCounts {}, .None, "")
-                            .FutureUnsupported => (false, StoreCounts {}, .FutureVersion, "future_schema_version")
-                            .CorruptOrUnknown => {
-                                if schemas.contains("autoskill_kv") || schemas.contains("autoskill_meta") || (uv != 0 && uv != STORE_SCHEMA_VERSION) {
-                                    (false, StoreCounts {}, .MigrationRequired, "schema_v4_required")
-                                } else {
-                                    (false, StoreCounts {}, .Corrupt, "db_corrupt_or_unknown")
-                                }
-                            }
-                            .LegacyKv => {
-                                if mode == "require_v2" {
-                                    (false, StoreCounts {}, .MigrationRequired, "migration_required")
-                                } else if store_read_legacy_kv_state(mut db) is .Some(st) {
-                                    (true, StoreCounts { revision: st.revision, projects: st.projects.len(), cases: st.cases.len(), runs: st.runs.len(), knowledge: st.knowledge.len() }, .None, "")
-                                } else {
-                                    (false, StoreCounts {}, .Corrupt, "legacy_kv_corrupt")
-                                }
-                            }
-                            .V1Normalized | .V2 => {
-                                if (fmt is .V1Normalized) && mode == "require_v2" {
-                                    (false, StoreCounts {}, .MigrationRequired, "migration_required")
-                                } else {
-                                    let rev_opt = store_read_rev_with_schemas(mut db, schemas)
-                                    let gs_opt: Option<StoreGlobalStats> = if schemas.contains("autoskill_global_stats") { store_read_global_stats_tx(mut db) } else { .Some(StoreGlobalStats {}) }
-                                    if rev_opt is .Some(rev) && gs_opt is .Some(gs) {
-                                        (true, StoreCounts { revision: rev, projects: gs.projects_n, cases: gs.cases_n, runs: gs.runs_n, knowledge: gs.knowledge_n }, .None, "")
-                                    } else {
-                                        (false, StoreCounts {}, .Corrupt, "db_read_failed")
-                                    }
-                                }
-                            }
-                        }
-                        let status = StoreStatus {
-                            format: store_format_name(fmt),
-                            schema_version: sv,
-                            user_version: uv,
-                            checkpoint_id: cp,
-                            journal_mode: jm,
-                            revision: if ok { cnts.revision } else { 0 }
-                        }
-                        (ok, cnts, status, err, msg)
+            let jm = store_query_str(mut db, "PRAGMA journal_mode")
+            let (ok, cnts, err, msg): (bool, StoreCounts, StoreError, str) = match fmt {
+                .EmptyNew => (true, StoreCounts {}, .None, "")
+                .FutureUnsupported => (false, StoreCounts {}, .FutureVersion, "future_schema_version")
+                .CorruptOrUnknown => {
+                    if schemas.contains("autoskill_kv") || schemas.contains("autoskill_meta") || (uv != 0 && uv != STORE_SCHEMA_VERSION) {
+                        (false, StoreCounts {}, .MigrationRequired, "schema_v4_required")
+                    } else {
+                        (false, StoreCounts {}, .Corrupt, "db_corrupt_or_unknown")
                     }
                 }
-                if db.is_in_transaction() && !db.is_poisoned() {
-                    let _cm_err = store_exec_err(mut db, "COMMIT")
+                .LegacyKv => {
+                    if mode == "require_v2" {
+                        (false, StoreCounts {}, .MigrationRequired, "migration_required")
+                    } else if store_read_legacy_kv_state(mut db) is .Some(st) {
+                        (true, StoreCounts { revision: st.revision, projects: st.projects.len(), cases: st.cases.len(), runs: st.runs.len(), knowledge: st.knowledge.len() }, .None, "")
+                    } else {
+                        (false, StoreCounts {}, .Corrupt, "legacy_kv_corrupt")
+                    }
                 }
-                db.close()
-                return res
+                .V1Normalized | .V2 => {
+                    if (fmt is .V1Normalized) && mode == "require_v2" {
+                        (false, StoreCounts {}, .MigrationRequired, "migration_required")
+                    } else {
+                        let rev_opt = store_read_rev_with_schemas(mut db, schemas)
+                        let gs_opt: Option<StoreGlobalStats> = if schemas.contains("autoskill_global_stats") { store_read_global_stats_tx(mut db) } else { .Some(StoreGlobalStats {}) }
+                        if rev_opt is .Some(rev) && gs_opt is .Some(gs) {
+                            (true, StoreCounts { revision: rev, projects: gs.projects_n, cases: gs.cases_n, runs: gs.runs_n, knowledge: gs.knowledge_n }, .None, "")
+                        } else {
+                            (false, StoreCounts {}, .Corrupt, "db_read_failed")
+                        }
+                    }
+                }
             }
+            let status = StoreStatus {
+                format: store_format_name(fmt),
+                schema_version: sv,
+                user_version: uv,
+                checkpoint_id: cp,
+                journal_mode: jm,
+                revision: if ok { cnts.revision } else { 0 }
+            }
+            (ok, cnts, status, err, msg)
         }
     }
-    (false, StoreCounts {}, bad_status, .Busy, "db_busy")
+    if db.is_in_transaction() && !db.is_poisoned() {
+        let _cm_err = store_exec_err(mut db, "COMMIT")
+    }
+    db.close()
+    if need_bootstrap && store_bootstrap_hookless_v4_db(db_path) {
+        return store_load_state_counts_and_status_ex(data_dir, store_mode, false)
+    }
+    res
+}
+
+priv fn store_load_state_counts_and_status(data_dir: str, store_mode: str) -> (bool, StoreCounts, StoreStatus, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+    store_load_state_counts_and_status_ex(data_dir, store_mode, true)
 }
 
 priv fn store_load_state_and_status_ex(data_dir: str, store_mode: str) -> (bool, PersistedState, StoreStatus, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
@@ -4129,18 +4393,8 @@ priv fn store_read_all_design_tasks(mut db: bsqlite.Database) -> Vec<StoreDesign
     out
 }
 
-priv fn store_read_all_run_steps(mut db: bsqlite.Database) -> Vec<StoreRunStepRow> needs { std.sys.Fs } {
+priv fn store_parse_run_step_rows(rs: bsqlite.RowSet, has_extra: bool) -> Vec<StoreRunStepRow> {
     let out: Vec<StoreRunStepRow> = []
-    if !store_table_exists(mut db, "autoskill_run_steps") { return out }
-    let has_extra = store_table_has_column(mut db, "autoskill_run_steps", "parent_step_index")
-        && store_table_has_column(mut db, "autoskill_run_steps", "role")
-        && store_table_has_column(mut db, "autoskill_run_steps", "recorded_at")
-    let sql = if has_extra {
-        "SELECT run_id, step_index, parent_step_index, role, action, status, evidence_path, error_code, recorded_at FROM autoskill_run_steps"
-    } else {
-        "SELECT run_id, step_index, action, status, evidence_path, error_code FROM autoskill_run_steps"
-    }
-    let rs = db.query(sql) ?? return out
     let i: u64 = 0
     while i < rs.len() {
         if has_extra {
@@ -4171,6 +4425,20 @@ priv fn store_read_all_run_steps(mut db: bsqlite.Database) -> Vec<StoreRunStepRo
         i += 1
     }
     out
+}
+
+priv fn store_read_all_run_steps(mut db: bsqlite.Database) -> Vec<StoreRunStepRow> needs { std.sys.Fs } {
+    if !store_table_exists(mut db, "autoskill_run_steps") { return [] }
+    let has_extra = store_table_has_column(mut db, "autoskill_run_steps", "parent_step_index")
+        && store_table_has_column(mut db, "autoskill_run_steps", "role")
+        && store_table_has_column(mut db, "autoskill_run_steps", "recorded_at")
+    let sql = if has_extra {
+        "SELECT run_id, step_index, parent_step_index, role, action, status, evidence_path, error_code, recorded_at FROM autoskill_run_steps"
+    } else {
+        "SELECT run_id, step_index, action, status, evidence_path, error_code FROM autoskill_run_steps"
+    }
+    let rs = db.query(sql) ?? return []
+    store_parse_run_step_rows(rs, has_extra)
 }
 
 priv fn store_upsert_run_step_tx(mut db: bsqlite.Database, row: StoreRunStepRow) -> StoreError needs { std.sys.Fs } {
@@ -4251,11 +4519,7 @@ priv fn store_upsert_run_steps_batch(data_dir: str, rows: Vec<StoreRunStepRow>, 
                 let beg_err = store_exec_err(mut db, "BEGIN IMMEDIATE")
                 if !(beg_err is .None) {
                     db.close()
-                    if beg_err is .Busy && attempts + 1 < 20 {
-                        std.sys.Clock.sleep(std.time.millis(15))
-                        attempts += 1
-                        continue
-                    }
+                    if beg_err is .Busy && attempts + 1 < 20 { std.sys.Clock.sleep(std.time.millis(15)); attempts += 1; continue }
                     return (false, beg_err, store_err_code(beg_err))
                 }
                 for row in rows {
@@ -4300,37 +4564,8 @@ priv fn store_read_run_steps_for_run(data_dir: str, run_id: str) -> Vec<StoreRun
     } else {
         "SELECT run_id, step_index, action, status, evidence_path, error_code FROM autoskill_run_steps WHERE run_id = ? ORDER BY step_index ASC"
     }
-    let rs = db.query_params(sql, [bsqlite.OwnedVal.text(run_id)]) ?? return out
-    let i: u64 = 0
-    while i < rs.len() {
-        if has_extra {
-            out.push(StoreRunStepRow {
-                run_id: (rs.cell(i, 0) ?? { i += 1; continue }).as_str() ?? "",
-                step_index: (rs.cell(i, 1) ?? { i += 1; continue }).as_i64() ?? 0,
-                parent_step_index: (rs.cell(i, 2) ?? { i += 1; continue }).as_i64() ?? -1,
-                role: (rs.cell(i, 3) ?? { i += 1; continue }).as_str() ?? "",
-                action: (rs.cell(i, 4) ?? { i += 1; continue }).as_str() ?? "",
-                status: (rs.cell(i, 5) ?? { i += 1; continue }).as_str() ?? "",
-                evidence_path: (rs.cell(i, 6) ?? { i += 1; continue }).as_str() ?? "",
-                error_code: (rs.cell(i, 7) ?? { i += 1; continue }).as_str() ?? "",
-                recorded_at: (rs.cell(i, 8) ?? { i += 1; continue }).as_str() ?? ""
-            })
-        } else {
-            out.push(StoreRunStepRow {
-                run_id: (rs.cell(i, 0) ?? { i += 1; continue }).as_str() ?? "",
-                step_index: (rs.cell(i, 1) ?? { i += 1; continue }).as_i64() ?? 0,
-                parent_step_index: -1,
-                role: "",
-                action: (rs.cell(i, 2) ?? { i += 1; continue }).as_str() ?? "",
-                status: (rs.cell(i, 3) ?? { i += 1; continue }).as_str() ?? "",
-                evidence_path: (rs.cell(i, 4) ?? { i += 1; continue }).as_str() ?? "",
-                error_code: (rs.cell(i, 5) ?? { i += 1; continue }).as_str() ?? "",
-                recorded_at: ""
-            })
-        }
-        i += 1
-    }
-    out
+    let rs = db.query_params(sql, [bsqlite.OwnedVal.text(run_id)]) ?? return []
+    store_parse_run_step_rows(rs, has_extra)
 }
 
 priv fn store_read_run_steps_for_project(data_dir: str, project_id: str) -> Vec<StoreRunStepRow> needs { std.sys.Fs } {
@@ -4353,37 +4588,8 @@ priv fn store_read_run_steps_for_project(data_dir: str, project_id: str) -> Vec<
     } else {
         "SELECT s.run_id, s.step_index, s.action, s.status, s.evidence_path, s.error_code FROM autoskill_run_steps s INNER JOIN autoskill_runs r ON r.id = s.run_id WHERE r.project_id = ? ORDER BY s.run_id ASC, s.step_index ASC"
     }
-    let rs = db.query_params(sql, [bsqlite.OwnedVal.text(project_id)]) ?? return out
-    let i: u64 = 0
-    while i < rs.len() {
-        if has_extra {
-            out.push(StoreRunStepRow {
-                run_id: (rs.cell(i, 0) ?? { i += 1; continue }).as_str() ?? "",
-                step_index: (rs.cell(i, 1) ?? { i += 1; continue }).as_i64() ?? 0,
-                parent_step_index: (rs.cell(i, 2) ?? { i += 1; continue }).as_i64() ?? -1,
-                role: (rs.cell(i, 3) ?? { i += 1; continue }).as_str() ?? "",
-                action: (rs.cell(i, 4) ?? { i += 1; continue }).as_str() ?? "",
-                status: (rs.cell(i, 5) ?? { i += 1; continue }).as_str() ?? "",
-                evidence_path: (rs.cell(i, 6) ?? { i += 1; continue }).as_str() ?? "",
-                error_code: (rs.cell(i, 7) ?? { i += 1; continue }).as_str() ?? "",
-                recorded_at: (rs.cell(i, 8) ?? { i += 1; continue }).as_str() ?? ""
-            })
-        } else {
-            out.push(StoreRunStepRow {
-                run_id: (rs.cell(i, 0) ?? { i += 1; continue }).as_str() ?? "",
-                step_index: (rs.cell(i, 1) ?? { i += 1; continue }).as_i64() ?? 0,
-                parent_step_index: -1,
-                role: "",
-                action: (rs.cell(i, 2) ?? { i += 1; continue }).as_str() ?? "",
-                status: (rs.cell(i, 3) ?? { i += 1; continue }).as_str() ?? "",
-                evidence_path: (rs.cell(i, 4) ?? { i += 1; continue }).as_str() ?? "",
-                error_code: (rs.cell(i, 5) ?? { i += 1; continue }).as_str() ?? "",
-                recorded_at: ""
-            })
-        }
-        i += 1
-    }
-    out
+    let rs = db.query_params(sql, [bsqlite.OwnedVal.text(project_id)]) ?? return []
+    store_parse_run_step_rows(rs, has_extra)
 }
 
 priv fn store_read_assertions_for_project(data_dir: str, project_id: str) -> Vec<StoreAssertionRow> needs { std.sys.Fs } {
@@ -4922,7 +5128,12 @@ priv fn store_verify_db_cli(data_dir: str) -> (bool, str) needs { std.sys.Fs } {
     }
     // Strictly read-only open: db verify must never flip journal_mode or mutate target bytes.
     let db = try { store_open_reader(db_path)? } catch { err => return (false, "{\"ok\":false,\"error\":${std.json.encode(store_err_code(err))}}") }
-    let (fmt, sv, uv, cp) = store_detect_format_db(mut db)
+    let schemas_opt = store_load_table_schemas(mut db)
+    let .Some(schemas) = schemas_opt else {
+        db.close()
+        return (false, "{\"ok\":false,\"error\":\"db_corrupt_or_unknown\"}")
+    }
+    let (fmt, sv, uv, cp) = store_detect_format_with_schemas(mut db, schemas)
     if fmt is .FutureUnsupported {
         db.close()
         return (false, "{\"ok\":false,\"error\":\"future_schema_version\",\"schema_version\":$sv,\"user_version\":$uv}")
@@ -4933,6 +5144,11 @@ priv fn store_verify_db_cli(data_dir: str) -> (bool, str) needs { std.sys.Fs } {
         return (false, "{\"ok\":false,\"error\":\"integrity_failed\",\"detail\":${std.json.encode(ic_msg)}}")
     }
     let jm = store_query_str(mut db, "PRAGMA journal_mode")
+    if (fmt is .CorruptOrUnknown) && store_is_hookless_v4_schemas(schemas, uv) {
+        let p_n = store_query_u64(mut db, "SELECT COUNT(*) FROM autoskill_projects") ?? 0
+        db.close()
+        return (true, "{\"ok\":true,\"format\":\"v4_hookless\",\"schema_version\":4,\"user_version\":4,\"journal_mode\":${std.json.encode(jm)},\"projects\":$p_n}")
+    }
     let st_opt: Option<PersistedState> = match fmt {
         .LegacyKv => store_read_legacy_kv_state(mut db)
         .V1Normalized | .V2 => store_load_state_from_normalized(mut db)
@@ -5387,8 +5603,11 @@ priv fn project_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, 
 
 priv fn case_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if args.len() < 2 || args[1] == "help" || args[1] == "--help" {
-        let _ = write_json_line("usage: autoskill-blood case list [project] | show <project> <case_id> | add-api <project> <case_id> <title> <method> <url> <expect_status> <expect_contains> [body_json] | delete <project> <case_id>")
+        let _ = write_json_line("usage: autoskill-blood case list [project] | show <project> <case_id> | add-api <project> <case_id> <title> <method> <url> <expect_status> <expect_contains> [body_json] | lint-ast <file_or_json> | delete <project> <case_id>")
         return if args.len() < 2 { 2 } else { 0 }
+    }
+    if args[1] == "lint-ast" {
+        return trie_case_lint_ast_cli(args)
     }
     let .Some(state) = load_state(data_dir) else { let _ = write_json_line("{\"error\":\"db_read_failed\"}"); return 3 }
     if args[1] == "list" {

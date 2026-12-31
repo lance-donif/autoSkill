@@ -439,6 +439,21 @@ priv fn kb_file_find_duplicate_id(data_dir: str, project_id: str, doc_id: str, e
     .None
 }
 
+priv fn kb_file_check_revision(cur_rev: str, expected_revision: str, path: str) -> Option<KbFileResult> {
+    if expected_revision != "" && expected_revision != cur_rev {
+        return .Some(KbFileResult {
+            ok: false,
+            status: 409,
+            error: "revision_conflict",
+            path: path.clone(),
+            revision: "",
+            current_revision: cur_rev.clone(),
+            conflict_path: path.clone(),
+        })
+    }
+    .None
+}
+
 // Optimistic-lock atomic write.
 // - If `expected_revision` is non-empty and does not match the current file's
 //   `content_revision` (or `"new"` when creating), returns HTTP-like `status: 409`.
@@ -480,16 +495,8 @@ priv fn kb_file_save_checked(
             return kb_file_fail(400, "unreadable_or_symlink", clean_rel)
         }
         let cur_rev = kb_file_content_revision(existing)
-        if expected_revision != "" && expected_revision != cur_rev {
-            return KbFileResult {
-                ok: false,
-                status: 409,
-                error: "revision_conflict",
-                path: clean_rel.clone(),
-                revision: "",
-                current_revision: cur_rev,
-                conflict_path: clean_rel,
-            }
+        if kb_file_check_revision(cur_rev, expected_revision, clean_rel) is .Some(conflict) {
+            return conflict
         }
     } else if expected_revision != "" && expected_revision != "new" {
         return KbFileResult {
@@ -561,16 +568,8 @@ priv fn kb_file_rename(
         return kb_file_fail(400, "unreadable_or_symlink", clean_old)
     }
     let cur_rev = kb_file_content_revision(existing)
-    if expected_revision != "" && expected_revision != cur_rev {
-        return KbFileResult {
-            ok: false,
-            status: 409,
-            error: "revision_conflict",
-            path: clean_old.clone(),
-            revision: "",
-            current_revision: cur_rev,
-            conflict_path: clean_old,
-        }
+    if kb_file_check_revision(cur_rev, expected_revision, clean_old) is .Some(conflict) {
+        return conflict
     }
     let parsed = kb_file_parse_doc(existing)
     if parsed.meta.id != "" {
@@ -648,16 +647,8 @@ priv fn kb_file_archive_delete(
         return kb_file_fail(400, "unreadable_or_symlink", clean_rel)
     }
     let cur_rev = kb_file_content_revision(existing)
-    if expected_revision != "" && expected_revision != cur_rev {
-        return KbFileResult {
-            ok: false,
-            status: 409,
-            error: "revision_conflict",
-            path: clean_rel.clone(),
-            revision: "",
-            current_revision: cur_rev,
-            conflict_path: clean_rel,
-        }
+    if kb_file_check_revision(cur_rev, expected_revision, clean_rel) is .Some(conflict) {
+        return conflict
     }
     let .Some(archive_rel) = kb_file_unique_archive_rel(data_dir, project_id, clean_rel) else {
         return kb_file_fail(500, "archive_path_failed", clean_rel)

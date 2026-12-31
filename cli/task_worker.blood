@@ -530,6 +530,21 @@ priv fn worker_cancel_task(
     }
 }
 
+priv fn worker_interrupted_copy(
+    task: WorkerTaskRecord,
+    now_ms: i64,
+    bump_rev: bool
+) -> WorkerTaskRecord {
+    let next = worker_clone_record(task)
+    next.status = "interrupted"
+    next.revision = if bump_rev { task.revision + 1 } else { task.revision }
+    next.claim_token = ""
+    next.worker_id = ""
+    next.lease_until_ms = 0
+    next.last_heartbeat_ms = if task.last_heartbeat_ms == 0 { now_ms } else { task.last_heartbeat_ms }
+    next
+}
+
 priv fn worker_mark_interrupted(
     task: WorkerTaskRecord,
     now_ms: i64
@@ -551,14 +566,7 @@ priv fn worker_mark_interrupted(
         return worker_reject(task, "not_interruptible", task.write_in_flight, false)
     }
     let next_cleanup = if task.write_in_flight { true } else { task.cleanup_pending }
-    let next_heartbeat = if task.last_heartbeat_ms == 0 { now_ms } else { task.last_heartbeat_ms }
-    let next = worker_clone_record(task)
-    next.status = "interrupted"
-    next.revision = task.revision + 1
-    next.claim_token = ""
-    next.worker_id = ""
-    next.lease_until_ms = 0
-    next.last_heartbeat_ms = next_heartbeat
+    let next = worker_interrupted_copy(task, now_ms, true)
     next.cleanup_pending = next_cleanup
     let reason = if task.write_in_flight { "interrupted_needs_reconciliation" } else { "interrupted" }
     WorkerTransitionResult {
@@ -630,13 +638,7 @@ priv fn worker_reconcile_interrupted(
     if task.write_in_flight {
         if !observed_state_known {
             let needs_rev_bump = task.status != "interrupted"
-            let next = worker_clone_record(task)
-            next.status = "interrupted"
-            next.revision = if needs_rev_bump { task.revision + 1 } else { task.revision }
-            next.claim_token = ""
-            next.worker_id = ""
-            next.lease_until_ms = 0
-            next.last_heartbeat_ms = if task.last_heartbeat_ms == 0 { now_ms } else { task.last_heartbeat_ms }
+            let next = worker_interrupted_copy(task, now_ms, needs_rev_bump)
             next.write_in_flight = true
             next.cleanup_pending = true
             next.recon_state = "unknown"
@@ -665,13 +667,7 @@ priv fn worker_reconcile_interrupted(
             // Write already took effect externally: stay strictly "interrupted",
             // mark observed_applied, clear write_in_flight & cleanup_pending,
             // advance completed_steps without re-running the side effect.
-            let next = worker_clone_record(task)
-            next.status = "interrupted"
-            next.revision = task.revision + 1
-            next.claim_token = ""
-            next.worker_id = ""
-            next.lease_until_ms = 0
-            next.last_heartbeat_ms = if task.last_heartbeat_ms == 0 { now_ms } else { task.last_heartbeat_ms }
+            let next = worker_interrupted_copy(task, now_ms, true)
             if is_final_step || task.completed_steps < task.issued_actions || task.issued_actions == 0 {
                 next.completed_steps = task.completed_steps + 1
             }
@@ -703,13 +699,7 @@ priv fn worker_reconcile_interrupted(
         }
         // Confirmed NOT applied: stay strictly "interrupted" and authorize
         // a linked retry attempt via worker_spawn_retry_attempt.
-        let next = worker_clone_record(task)
-        next.status = "interrupted"
-        next.revision = task.revision + 1
-        next.claim_token = ""
-        next.worker_id = ""
-        next.lease_until_ms = 0
-        next.last_heartbeat_ms = if task.last_heartbeat_ms == 0 { now_ms } else { task.last_heartbeat_ms }
+        let next = worker_interrupted_copy(task, now_ms, true)
         next.write_in_flight = false
         next.cleanup_pending = false
         next.effect_applied = false
