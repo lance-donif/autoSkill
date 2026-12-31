@@ -632,7 +632,8 @@ priv fn kb_search_ripgrep(
     if needle == "" || !kb_file_exists_any(root) {
         return .Some(kb_search_scan(data_dir, q))
     }
-    let bin = if rg_bin.trim() == "" { "rg" } else { rg_bin.trim() }
+    let trimmed_rg = rg_bin.trim()
+    let bin = if trimmed_rg == "" || trimmed_rg == "rg" { rg_bin_from_self() } else { trimmed_rg }
     let cmd = std.sys.command(bin)
     cmd.args.push("--no-config")
     cmd.args.push("--ignore-case")

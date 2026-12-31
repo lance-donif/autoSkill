@@ -70,7 +70,7 @@ jobs:
           "$bloodBinDir" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           & $bloodExe.FullName --version
 
-      - name: Build autoskill-blood.exe (release)
+      - name: Build autoskill.exe (release)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -78,9 +78,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'blood pkg fetch failed' }
           blood check
           if ($LASTEXITCODE -ne 0) { throw 'blood check failed' }
-          blood build autoskill_bin.main --release -o autoskill-blood.exe
+          blood build autoskill_bin.main --release -o autoskill.exe
           if ($LASTEXITCODE -ne 0) { throw 'blood build autoskill_bin failed' }
-          Get-Item autoskill-blood.exe | Select-Object Name, Length
+          Get-Item autoskill.exe | Select-Object Name, Length
 
       - name: Build marrow_run.exe (captcha OCR runtime, Blood ${{ env.MARROW_BLOOD_VERSION }})
         shell: pwsh
@@ -163,12 +163,12 @@ jobs:
           Copy-Item plugin $bundle -Recurse -Force
           Copy-Item locale $bundle -Recurse -Force
 
-          # Self-contained autoSkill/ skill directory (can be copied standalone to anyone)
+          # Self-contained autoSkill/ skill directory (single native autoskill.exe, zero .cmd/.ps1 wrappers)
           Copy-Item autoSkill\* $skillDir -Recurse -Force
-          Copy-Item autoskill-blood.exe, marrow_run.exe $skillDir -Force
+          Copy-Item autoskill.exe, marrow_run.exe $skillDir -Force
           Copy-Item frontend "$skillDir\frontend" -Recurse -Force
           Copy-Item "$assets\bin\rg.exe", "$assets\bin\agent-browser.exe" "$skillDir\vendor\win-x64\bin" -Force
-          # App-Local deploy vcruntime140.dll next to autoskill-blood.exe so fresh offline Win10/11 machines work out of the box
+          # App-Local deploy vcruntime140.dll next to autoskill.exe so fresh offline Win10/11 machines work out of the box
           $vcSrc = Get-ChildItem -Path "$env:ProgramFiles\Microsoft Visual Studio" -Recurse -Filter 'vcruntime140.dll' -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -match 'x64\\Microsoft\.VC\d+\.CRT\\vcruntime140\.dll$' } |
             Sort-Object FullName -Descending |
@@ -206,7 +206,7 @@ jobs:
 
           foreach ($req in @(
             'package.json', 'cordis.patch.yml', 'icon.svg', 'plugin\index.js', 'plugin\client.js', 'locale\zh.json',
-            'autoSkill\SKILL.md', 'autoSkill\autoskill.ps1', 'autoSkill\autoskill.cmd', 'autoSkill\autoskill-blood.exe',
+            'autoSkill\SKILL.md', 'autoSkill\autoskill.exe',
             'autoSkill\vcruntime140.dll', 'autoSkill\marrow_run.exe', 'autoSkill\frontend\index.html',
             'autoSkill\vendor\win-x64\bin\rg.exe', 'autoSkill\vendor\win-x64\bin\agent-browser.exe',
             'autoSkill\vendor\win-x64\node\node.exe', 'autoSkill\models\captcha\captcha-ctc.pt2'
@@ -215,8 +215,13 @@ jobs:
               throw "$req missing from extracted bundle"
             }
           }
+          foreach ($forbidden in @('autoSkill\autoskill.cmd', 'autoSkill\autoskill.ps1', 'autoSkill\autoskill', 'autoSkill\autoskill-blood.exe')) {
+            if (Test-Path -LiteralPath (Join-Path $extracted $forbidden)) {
+              throw "Forbidden wrapper/legacy binary found in bundle: $forbidden"
+            }
+          }
 
-          # Copy ONLY autoSkill/ into an isolated directory to prove standalone skill distribution works with zero DSH files
+          # Copy ONLY autoSkill/ into an isolated directory to prove standalone skill distribution works with zero DSH files and zero env vars
           $standaloneRoot = Join-Path $env:RUNNER_TEMP 'standalone-skill-win'
           $standaloneSkill = Join-Path $standaloneRoot 'autoSkill'
           New-Item -ItemType Directory -Force -Path $standaloneRoot | Out-Null
@@ -229,10 +234,14 @@ jobs:
             & "$extracted\autoSkill\vendor\win-x64\node\node.exe" --input-type=module -e "import { readFileSync } from 'node:fs'; import { join } from 'node:path'; import { pathToFileURL } from 'node:url'; const root = process.argv[1]; const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')); if (pkg.name !== 'dsh-plugin-autoskill' || pkg.exports?.['./client'] !== './plugin/client.js' || !pkg.dsh?.bundle || !pkg.dsh?.client || !pkg.engines?.dsh) throw new Error('invalid DSH manifest'); const mod = await import(pathToFileURL(join(root, 'plugin', 'index.js')).href); if (mod.name !== 'dsh-plugin-autoskill' || typeof mod.apply !== 'function' || mod.Config({ port: 9123 }).port !== 9123) throw new Error('invalid plugin entry'); const env = mod.buildRuntimeEnv(join(root, '.smoke-ws')); if (!env.AUTOSKILL_ROOT.endsWith('autoSkill') || !env.AUTOSKILL_UI_DIR.endsWith('frontend') || !env.AUTOSKILL_MARROW_BIN) throw new Error('invalid runtime env: ' + JSON.stringify(env)); console.log('DSH_PLUGIN_OK');" $extracted
             if ($LASTEXITCODE -ne 0) { throw "DSH plugin check failed" }
 
-            # 2) Verify standalone autoSkill/ copied out without DSH files works completely on its own
-            $ver = & "$standaloneSkill\autoskill.ps1" version
+            # 2) Verify standalone autoSkill/ copied out without DSH files works directly via native autoskill.exe
+            $ver = & "$standaloneSkill\autoskill.exe" version
             Write-Host "STANDALONE VERSION: $ver"
-            $doc = & "$standaloneSkill\autoskill.ps1" doctor
+            $skillsList = & "$standaloneSkill\autoskill.exe" skills list
+            if ($LASTEXITCODE -ne 0 -or ($skillsList -join "`n") -notmatch 'troubleshoot') { throw "skills list failed: $skillsList" }
+            $skillsCore = & "$standaloneSkill\autoskill.exe" skills get core --full
+            if ($LASTEXITCODE -ne 0 -or ($skillsCore -join "`n") -notmatch '完整示例流程') { throw "skills get core --full failed" }
+            $doc = & "$standaloneSkill\autoskill.exe" doctor
             $docExit = $LASTEXITCODE
             Write-Host "STANDALONE DOCTOR (exit=$docExit): $doc"
             if ($docExit -ne 0 -and $docExit -ne 3) { throw "doctor failed with $docExit" }
@@ -247,17 +256,17 @@ jobs:
               $capModule = Join-Path $env:GITHUB_WORKSPACE 'autoSkill\examples\shop-demo\captcha-png.mjs'
               & "$standaloneSkill\vendor\win-x64\node\node.exe" --input-type=module -e "import { writeFileSync } from 'node:fs'; import { pathToFileURL } from 'node:url'; const m = await import(pathToFileURL(process.argv[1]).href); writeFileSync(process.argv[2], m.renderCaptchaPng('AB23'));" $capModule $samplePng
               if ($LASTEXITCODE -ne 0) { throw "captcha sample generation failed" }
-              $cap = & "$standaloneSkill\autoskill.ps1" captcha $samplePng
+              $cap = & "$standaloneSkill\autoskill.exe" captcha $samplePng
               Write-Host "STANDALONE CAPTCHA: $cap"
               if ($LASTEXITCODE -ne 0) { throw "captcha smoke failed: $cap" }
               $capObj = $cap | ConvertFrom-Json
               if (-not $capObj.ok -or -not $capObj.text) { throw "captcha result invalid: $cap" }
             }
-            foreach ($v in @('project', 'db', 'task')) {
-              $helpOut = & "$standaloneSkill\autoskill.ps1" $v --help
+            foreach ($v in @('project', 'db', 'task', 'skills')) {
+              $helpOut = & "$standaloneSkill\autoskill.exe" $v --help
               if ($LASTEXITCODE -ne 0) { throw "$v --help failed with ${LASTEXITCODE}: $helpOut" }
             }
-            $pwHelp = & "$standaloneSkill\autoskill.ps1" pw --help
+            $pwHelp = & "$standaloneSkill\autoskill.exe" pw --help
             if ($LASTEXITCODE -ne 126) { throw "expected pw --help exit 126 (denied_playwright_command), got ${LASTEXITCODE}: $pwHelp" }
             $global:LASTEXITCODE = 0
             Write-Host "STANDALONE_SKILL_AND_PW_GUARD_OK"
@@ -361,7 +370,7 @@ jobs:
             BLOOD_HOME="$marrow_blood_root" "$marrow_blood_bin" pkg fetch
           )
 
-      - name: Build autoskill-blood and marrow_run inside AlmaLinux 8 (glibc 2.28)
+      - name: Build autoskill and marrow_run inside AlmaLinux 8 (glibc 2.28)
         run: |
           set -euo pipefail
           host_uid="$(id -u)"
@@ -386,13 +395,13 @@ jobs:
               chown -R 0:0 /root/.cache/blood
               echo 'Container glibc:' \$(ldd --version | head -n1)
               cd /src
-              blood build autoskill_bin.main --release -o /src/autoskill-blood
+              blood build autoskill_bin.main --release -o /src/autoskill
               cd /marrow
               cat /src/.github/scripts/marrow-truncdfhf2-shim.c >> tools/marrow_run/stream_shim.c
               BLOOD_HOME=\"\$MARROW_BLOOD_HOME\" PATH=\"\$MARROW_BLOOD_DIR:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\" \
                 blood build marrow_run.main --frozen --release -o /src/marrow_run
-              chown ${host_uid}:${host_gid} /src/autoskill-blood /src/marrow_run
-              ls -lh /src/autoskill-blood /src/marrow_run
+              chown ${host_uid}:${host_gid} /src/autoskill /src/marrow_run
+              ls -lh /src/autoskill /src/marrow_run
             "
 
       - name: Fetch and SHA256-verify offline Node.js, rg, and agent-browser
@@ -431,8 +440,8 @@ jobs:
         run: |
           set -euo pipefail
           assets="$RUNNER_TEMP/assets-linux"
-          # Verify autoskill-blood, marrow_run, rg (16.0.0; musl static on x64 has no GLIBC symbols), and agent-browser stay within glibc <= 2.28.
-          for bin in autoskill-blood marrow_run "$assets/bin/rg" "$assets/bin/agent-browser"; do
+          # Verify autoskill, marrow_run, rg (16.0.0; musl static on x64 has no GLIBC symbols), and agent-browser stay within glibc <= 2.28.
+          for bin in autoskill marrow_run "$assets/bin/rg" "$assets/bin/agent-browser"; do
             echo "--- $bin ---"
             syms="$(readelf -V "$bin" 2>/dev/null | grep -oE 'GLIBC_[0-9.]+|GLIBC_ABI_DT_RELR' | sort -Vu || true)"
             echo "$syms" | tr '\n' ' '; echo
@@ -455,9 +464,9 @@ jobs:
           cp package.json cordis.patch.yml icon.svg "$bundle/"
           cp -r plugin locale "$bundle/"
 
-          # Self-contained autoSkill/ skill directory (can be copied standalone to anyone)
+          # Self-contained autoSkill/ skill directory (single native autoskill ELF, zero .cmd/.ps1/.sh wrappers)
           cp -r autoSkill/. "$skill_dir/"
-          cp autoskill-blood marrow_run "$skill_dir/"
+          cp autoskill marrow_run "$skill_dir/"
           cp scripts/setup-linux.sh "$skill_dir/setup-linux.sh"
           cp -r frontend "$skill_dir/frontend"
           cp "$assets/bin/rg" "$assets/bin/agent-browser" "$skill_dir/vendor/linux-${{ matrix.arch }}/bin/"
@@ -466,7 +475,7 @@ jobs:
           rm -f "$skill_dir/models/captcha/captcha-ctc.onnx" \
             "$skill_dir/models/captcha/convert_onnx_to_pt2.py"
           test -f "$skill_dir/models/captcha/captcha-ctc.pt2" || { echo "ERROR: captcha-ctc.pt2 (13 MB) missing" >&2; exit 1; }
-          chmod +x "$skill_dir/autoskill-blood" "$skill_dir/marrow_run" "$skill_dir/setup-linux.sh" "$skill_dir/autoskill" \
+          chmod +x "$skill_dir/autoskill" "$skill_dir/marrow_run" "$skill_dir/setup-linux.sh" \
             "$skill_dir/vendor/linux-${{ matrix.arch }}/bin/rg" "$skill_dir/vendor/linux-${{ matrix.arch }}/bin/agent-browser"
 
           zip_out="$RUNNER_TEMP/${bundle_name}.zip"
@@ -491,7 +500,7 @@ jobs:
 
           for req in \
             package.json cordis.patch.yml icon.svg plugin/index.js plugin/client.js locale/zh.json \
-            autoSkill/SKILL.md autoSkill/autoskill autoSkill/setup-linux.sh autoSkill/autoskill-blood \
+            autoSkill/SKILL.md autoSkill/autoskill autoSkill/setup-linux.sh \
             autoSkill/marrow_run autoSkill/frontend/index.html \
             "autoSkill/vendor/linux-${{ matrix.arch }}/bin/rg" \
             "autoSkill/vendor/linux-${{ matrix.arch }}/bin/agent-browser" \
@@ -499,6 +508,13 @@ jobs:
             autoSkill/models/captcha/captcha-ctc.pt2; do
             test -f "$ext/$req" || { echo "ERROR: missing $req in extracted bundle" >&2; exit 1; }
           done
+          for forbidden in autoSkill/autoskill.cmd autoSkill/autoskill.ps1 autoSkill/autoskill-blood; do
+            if [ -e "$ext/$forbidden" ]; then
+              echo "ERROR: forbidden wrapper/legacy binary found in bundle: $forbidden" >&2
+              exit 1
+            fi
+          done
+          readelf -h "$ext/autoSkill/autoskill" >/dev/null || { echo "ERROR: autoSkill/autoskill is not a native ELF binary" >&2; exit 1; }
 
           # Copy ONLY autoSkill/ into an isolated directory to prove standalone skill distribution works with zero DSH files
           standalone_root="$RUNNER_TEMP/standalone-skill-linux"
@@ -535,6 +551,8 @@ jobs:
             sh "$standalone_skill/setup-linux.sh" version
             ver="$("$standalone_skill/autoskill" version)"
             echo "STANDALONE HOST VERSION: $ver"
+            "$standalone_skill/autoskill" skills list | grep -q "troubleshoot"
+            "$standalone_skill/autoskill" skills get core --full | grep -q "完整示例流程"
             set +e
             doc="$("$standalone_skill/autoskill" doctor)"
             doc_exit=$?
@@ -567,7 +585,7 @@ jobs:
                 if (!c.ok || !c.text) throw new Error('captcha invalid: ' + process.argv[1]);
               " "$cap"
             fi
-            for v in project db task; do
+            for v in project db task skills; do
               "$standalone_skill/autoskill" "$v" --help >/dev/null
             done
             set +e
@@ -591,6 +609,8 @@ jobs:
                 set -eu
                 echo "GLIBC: $(ldd --version | head -n1)"
                 echo "VERSION: $(/autoSkill/autoskill version)"
+                /autoSkill/autoskill skills list | grep -q "troubleshoot"
+                /autoSkill/autoskill skills get core --full | grep -q "完整示例流程"
                 set +e
                 doc=$(/autoSkill/autoskill doctor)
                 doc_exit=$?
@@ -610,7 +630,7 @@ jobs:
                     if (!c.ok || !c.text) process.exit(1);
                   " "$cap"
                 fi
-                for v in project db task; do
+                for v in project db task skills; do
                   /autoSkill/autoskill "$v" --help >/dev/null
                 done
                 set +e

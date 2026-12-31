@@ -86,7 +86,7 @@ if [ "$INNER_MODE" -eq 0 ]; then
       ;;
   esac
 
-  BLOOD_BIN="$(abs_path "${AUTOSKILL_BLOOD_BIN:-$(command -v autoskill-blood || true)}")"
+  BLOOD_BIN="$(abs_path "${AUTOSKILL_BLOOD_BIN:-${AUTOSKILL_BIN:-$(command -v autoskill || command -v autoskill-blood || true)}}")"
   RG_BIN="$(abs_path "${AUTOSKILL_RG_BIN:-$(command -v rg || true)}")"
   NODE_BIN="$(abs_path "${AUTOSKILL_NODE_BIN:-$(command -v node || true)}")"
   AB_BIN="$(abs_path "${AUTOSKILL_BROWSER_CLI_BIN:-$(command -v agent-browser || true)}")"

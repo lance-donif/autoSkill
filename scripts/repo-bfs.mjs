@@ -139,7 +139,7 @@ function extractSkillLinks(mdText, relFile) {
 function extractCliVerbs() {
   const src = readFileSync(join(REPO_ROOT, 'cli/main.blood'), 'utf8');
   const verbs = new Set();
-  for (const m of src.matchAll(/verb == "([^"]+)"/g)) {
+  for (const m of src.matchAll(/\bverb == "([^"]+)"/g)) {
     verbs.add(m[1]);
   }
   return [...verbs];

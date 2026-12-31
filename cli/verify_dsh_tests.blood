@@ -206,7 +206,7 @@ impl verify.Named<DshEntryAct> for DshEntryModel {
 }
 
 priv fn dsh_entry_name(platform_idx: u8) -> str {
-    if platform_idx == 0u8 { "autoskill.cmd" } else { "autoskill" }
+    if platform_idx == 0u8 { "autoskill.exe" } else { "autoskill" }
 }
 
 priv fn dsh_workspace(ws_idx: u8) -> str {
@@ -282,7 +282,7 @@ impl verify.Model<DshEntryState, DshEntryAct> for DshEntryModel {
         let quoted_entry = json_escape(entry.clone())
         let quoted_ws = json_escape(ws.clone())
 
-        if s.platform_idx == 0u8 && entry != "autoskill.cmd" {
+        if s.platform_idx == 0u8 && entry != "autoskill.exe" {
             broken.push(verify.FailureId.invariant("dsh_entry", verify.FailureKind.Custom("win_entry_mismatch")))
         }
         if s.platform_idx > 0u8 && entry != "autoskill" {

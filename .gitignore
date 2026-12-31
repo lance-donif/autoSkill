@@ -14,6 +14,8 @@ node_modules/
 autoSkill/vendor/
 # machine-private data and anything a user records
 autoSkill/workspace/
+autoSkill/autoskill
+autoSkill/autoskill.exe
 autoSkill/autoskill-blood
 autoSkill/autoskill-blood.exe
 autoSkill/marrow_run
@@ -27,6 +29,8 @@ skills/autoskill-cases/
 日志.md
 .playwright-cli/
 # local native builds
+/autoskill
+/autoskill.exe
 /autoskill-blood
 /autoskill-blood.exe
 /marrow_run

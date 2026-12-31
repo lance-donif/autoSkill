@@ -74,7 +74,7 @@ priv fn ab_win_resolve_candidate(raw: str, source: str, hint: str) -> Option<ab_
     .None
 }
 
-priv fn ab_resolve_bin() -> ab_BinResolution needs { std.sys.Env, std.sys.Fs } {
+priv fn ab_resolve_bin() -> ab_BinResolution needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let hint = if std.sys.Env.var_non_empty("AUTOSKILL_PW_BIN") is .Some(_) {
         "AUTOSKILL_PW_BIN detected; agent-browser is the default adapter (set AUTOSKILL_BROWSER_CLI_BIN to override)"
     } else {
@@ -216,7 +216,7 @@ priv fn ab_resolve_bin() -> ab_BinResolution needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
-priv fn ab_command_for_resolution(res: ab_BinResolution) -> std.sys.Command needs { std.sys.Env } {
+priv fn ab_command_for_resolution(res: ab_BinResolution) -> std.sys.Command needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if res.is_js {
         let cmd = std.sys.command(node_bin())
         cmd.args.push(res.bin.clone())
@@ -236,7 +236,7 @@ priv fn ab_command_for_resolution(res: ab_BinResolution) -> std.sys.Command need
     std.sys.command(res.bin.clone())
 }
 
-priv fn ab_env() -> Vec<str> needs { std.sys.Env } {
+priv fn ab_env() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let env: Vec<str> = []
     for key in ["PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT",
                 "ProgramFiles", "ProgramFiles(x86)", "CommonProgramFiles", "NODE_PATH",
@@ -253,6 +253,8 @@ priv fn ab_env() -> Vec<str> needs { std.sys.Env } {
     if std.sys.Env.var_non_empty("AGENT_BROWSER_EXECUTABLE_PATH") is .None {
         if std.sys.Env.var_non_empty("AUTOSKILL_BROWSER_PATH") is .Some(exe) {
             env.push("AGENT_BROWSER_EXECUTABLE_PATH=$exe")
+        } else if vendor_chrome_executable() is .Some(exe) {
+            env.push("AGENT_BROWSER_EXECUTABLE_PATH=$exe")
         }
     }
     // Strictly disable online browser auto-downloads for offline/airgapped runs.
@@ -262,7 +264,7 @@ priv fn ab_env() -> Vec<str> needs { std.sys.Env } {
     env
 }
 
-priv fn ab_env_for_session(session: str) -> Vec<str> needs { std.sys.Env } {
+priv fn ab_env_for_session(session: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let raw = ab_env()
     let env: Vec<str> = []
     for item in raw {
@@ -276,7 +278,7 @@ priv fn ab_env_for_session(session: str) -> Vec<str> needs { std.sys.Env } {
     env
 }
 
-priv fn ab_env_for_session_checked(session: str) -> (bool, Vec<str>, str) needs { std.sys.Env } {
+priv fn ab_env_for_session_checked(session: str) -> (bool, Vec<str>, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let env = ab_env_for_session(session)
     let s = session.trim()
     if s == "" || !is_valid_id(s) {

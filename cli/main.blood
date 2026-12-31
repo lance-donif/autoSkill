@@ -1,12 +1,13 @@
 namespace autoskill_bin
 
 priv fn banner() -> str {
-    "autoSkill-blood 0.3.0 (single-cli, bsqlite, agent-browser, api-replay, blood 0.0.28)\n"
+    "autoSkill 0.3.0 (native single-cli, bsqlite, agent-browser, api-replay, blood 0.0.28)\n"
 }
 
 priv fn help_text() -> str {
-    let s = "autoskill-blood commands:\n"
+    let s = "autoskill commands:\n"
     s.push("  version | help\n")
+    s.push("  skills list | get <core|trie|api|design|troubleshoot> [--full]\n")
     s.push("  serve | ui [port] [max_reqs] [data_dir]\n")
     s.push("  project list | add <id> <name> <base_url> | delete <id>\n")
     s.push("  case list [project] | show <project> <case_id> | add-api <project> <case_id> <title> <method> <url> <expect_status> <expect_contains> [body_json] | lint-ast <file_or_json> | delete <project> <case_id>\n")
@@ -36,8 +37,103 @@ priv fn data_directory(args: Vec<str>, index: u64) -> str needs { std.sys.Env } 
     std.path.join(std.sys.temp_dir(), "autoskill-blood-data")
 }
 
-priv fn browser_executable() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+priv fn path_parent_host(p: str) -> Option<str> {
+    if std.path.parent_view_in(std.path.host_flavor(), p) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    .None
+}
+
+priv fn self_bundle_root() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => return .None }
+    let .Some(dir) = path_parent_host(exe) else { return .None }
+    if dir == "" { return .None }
+    if (std.sys.Fs.exists(std.path.join(dir, "SKILL.md")) ?? false)
+        || (std.sys.Fs.exists(std.path.join(dir, "scripts/export-report.mjs")) ?? false)
+        || (std.sys.Fs.exists(std.path.join(dir, "vendor")) ?? false)
+        || (std.sys.Fs.exists(std.path.join(dir, "autoSkill/SKILL.md")) ?? false) {
+        return .Some(dir)
+    }
+    .None
+}
+
+priv fn bundle_path(rel: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var_non_empty("AUTOSKILL_ROOT") is .Some(root) {
+        return std.path.join(root, rel)
+    }
+    if std.sys.Env.var_non_empty("AUTOSKILL_BUNDLE_DIR") is .Some(root) {
+        return std.path.join(root, rel)
+    }
+    if std.sys.Env.var_non_empty("AUTOSKILL_UI_DIR") is .Some(ui) {
+        let trimmed = strip_trailing_slash(ui)
+        if trimmed.ends_with("/frontend") && trimmed.len() > 9 {
+            return std.path.join(trimmed[0..trimmed.len() - 9].clone(), rel)
+        }
+    }
+    if self_bundle_root() is .Some(root) {
+        return std.path.join(root, rel)
+    }
+    rel.clone()
+}
+
+priv fn skill_asset_path(rel: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let direct = bundle_path(rel)
+    if std.sys.Fs.exists(direct) ?? false { return direct }
+    let nested = bundle_path(std.path.join("autoSkill", rel))
+    if std.sys.Fs.exists(nested) ?? false { return nested }
+    direct
+}
+
+priv fn vendor_rel_candidates(win_rel: str, linux_x64_rel: str, linux_arm64_rel: str) -> Vec<str> {
+    if std.os.target() is .Windows {
+        [win_rel.clone()]
+    } else {
+        [linux_x64_rel.clone(), linux_arm64_rel.clone()]
+    }
+}
+
+priv fn vendor_asset_from_self(rels: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if self_bundle_root() is .Some(root) {
+        for rel in rels {
+            let direct = std.path.join(root, rel)
+            if std.sys.Fs.exists(direct) ?? false { return .Some(direct) }
+            let nested = std.path.join(std.path.join(root, "autoSkill"), rel)
+            if std.sys.Fs.exists(nested) ?? false { return .Some(nested) }
+        }
+    }
+    .None
+}
+
+priv fn vendor_asset_path(rels: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    for rel in rels {
+        let p = skill_asset_path(rel)
+        if std.sys.Fs.exists(p) ?? false { return .Some(p) }
+    }
+    .None
+}
+
+priv fn vendor_chrome_executable() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let exe_name = if std.os.target() is .Windows { "chrome.exe" } else { "chrome" }
+    let chrome_dirs = vendor_rel_candidates("vendor/win-x64/chrome", "vendor/linux-x64/chrome", "vendor/linux-arm64/chrome")
+    for rel in chrome_dirs {
+        let root = skill_asset_path(rel)
+        if !(std.sys.Fs.exists(root) ?? false) { continue }
+        let entries = std.sys.Fs.list(root) ?? continue
+        for entry in entries {
+            if entry.name.starts_with("chrome-") {
+                let cand = std.path.join(std.path.join(root, entry.name), exe_name)
+                if std.sys.Fs.exists(cand) ?? false { return .Some(cand) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn browser_executable() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if std.sys.Env.var_non_empty("AUTOSKILL_BROWSER_PATH") is .Some(path) {
+        return .Some(path)
+    }
+    if vendor_chrome_executable() is .Some(path) {
         return .Some(path)
     }
     for name in ["google-chrome", "chrome", "chromium", "msedge"] {
@@ -56,7 +152,7 @@ priv fn browser_executable() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     .None
 }
 
-priv fn browser_installed() -> bool needs { std.sys.Fs, std.sys.Env } {
+priv fn browser_installed() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let path = browser_executable() ?? return false
     std.sys.Fs.exists(path) ?? false
 }
@@ -68,33 +164,68 @@ priv fn writable_directory(dir: str) -> bool needs { std.sys.Fs } {
     true
 }
 
-priv fn bundle_path(rel: str) -> str needs { std.sys.Env } {
-    if std.sys.Env.var_non_empty("AUTOSKILL_ROOT") is .Some(root) {
-        return std.path.join(root, rel)
-    }
-    if std.sys.Env.var_non_empty("AUTOSKILL_BUNDLE_DIR") is .Some(root) {
-        return std.path.join(root, rel)
-    }
-    if std.sys.Env.var_non_empty("AUTOSKILL_UI_DIR") is .Some(ui) {
-        let trimmed = strip_trailing_slash(ui)
-        if trimmed.ends_with("/frontend") && trimmed.len() > 9 {
-            return std.path.join(trimmed[0..trimmed.len() - 9].clone(), rel)
+priv fn node_bin() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var_non_empty("AUTOSKILL_NODE_BIN") is .Some(bin) { return bin }
+    let rels = vendor_rel_candidates("vendor/win-x64/node/node.exe", "vendor/linux-x64/node/bin/node", "vendor/linux-arm64/node/bin/node")
+    if vendor_asset_path(rels) is .Some(p) { return p }
+    "node"
+}
+
+priv fn rg_bin_from_self() -> str needs { std.sys.Fs, std.sys.Process } {
+    let rels = vendor_rel_candidates("vendor/win-x64/bin/rg.exe", "vendor/linux-x64/bin/rg", "vendor/linux-arm64/bin/rg")
+    if vendor_asset_from_self(rels) is .Some(p) { return p }
+    "rg"
+}
+
+priv fn is_hookless_v4_invocation(args: Vec<str>) -> bool {
+    let verb = ""
+    let sub_cmd = ""
+    let skip_next = false
+    let has_mode_or_gate = false
+    let has_seal = false
+    for a in args {
+        if a == "--help" || a == "-h" || a == "help" { return false }
+        if skip_next { skip_next = false; continue }
+        if a == "--data-dir" || a == "--cookie" { skip_next = true; continue }
+        if a.starts_with("--data-dir=") || a.starts_with("--cookie=") { continue }
+        if a == "--mode" || a.starts_with("--mode=") || a == "--gate" || a.starts_with("--gate=") { has_mode_or_gate = true }
+        if a == "--seal" || a.starts_with("--seal=") || a == "--verify-seal" || a.starts_with("--verify-seal=") { has_seal = true }
+        if !a.starts_with("-") {
+            if verb == "" { verb = a.clone() }
+            else if sub_cmd == "" { sub_cmd = a.clone() }
         }
     }
-    rel.clone()
+    if verb == "locator-lock" || verb == "trie-plan" || verb == "trie-autopilot" { return true }
+    if verb == "case" && sub_cmd == "lint-ast" { return true }
+    if verb == "replay" && has_mode_or_gate { return true }
+    if verb == "report" && has_seal { return true }
+    false
 }
 
-priv fn skill_asset_path(rel: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    let direct = bundle_path(rel)
-    if std.sys.Fs.exists(direct) ?? false { return direct }
-    let nested = bundle_path(std.path.join("autoSkill", rel))
-    if std.sys.Fs.exists(nested) ?? false { return nested }
-    nested
-}
-
-priv fn node_bin() -> str needs { std.sys.Env } {
-    if std.sys.Env.var_non_empty("AUTOSKILL_NODE_BIN") is .Some(bin) { return bin }
-    "node"
+priv fn try_forward_hookless_v4(args: Vec<str>) -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if (std.sys.Env.var("AUTOSKILL_FORCE_BLOOD") ?? "") == "1" { return .None }
+    if !is_hookless_v4_invocation(args) { return .None }
+    let py_script = skill_asset_path("scripts/autoskill-hookless-runtime.py")
+    if !(std.sys.Fs.exists(py_script) ?? false) { return .None }
+    let py_candidates: Vec<str> = if std.os.target() is .Windows { ["python.exe", "python3.exe", "python", "python3"] } else { ["python3", "python"] }
+    let py_bin = ""
+    for cand in py_candidates {
+        if std.sys.which(cand, .BinaryOnly) is .Some(found) { py_bin = found; break }
+    }
+    if py_bin == "" { return .None }
+    let cmd = std.sys.command(py_bin)
+    cmd.args.push(py_script)
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.timeout_ns = 300_000_000_000
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    if out.stdout != "" { std.sys.Stdio.write_out(out.stdout) catch { std.sys.IoError { .. } => return .Some(1) } }
+    if out.stderr != "" { std.sys.Stdio.write_err_bytes(out.stderr) catch { std.sys.IoError { .. } => return .Some(1) } }
+    let code: u8 = match out.status {
+        .Code { code } => code
+        .Signal { number } => 128 + number
+        .Unknown => 1
+    }
+    .Some(if out.timed_out { 124 } else { code })
 }
 
 pub fn main() -> u8 {
@@ -105,6 +236,7 @@ pub fn main() -> u8 {
             std.sys.Stdio.write_out(banner()) catch { std.sys.IoError { .. } => return 1 }
             return 0
         }
+        if try_forward_hookless_v4(args) is .Some(code) { return code }
         let verb = args[0]
         if verb == "version" || verb == "--version" {
             std.sys.Stdio.write_out(banner()) catch { std.sys.IoError { .. } => return 1 }
@@ -114,6 +246,7 @@ pub fn main() -> u8 {
             std.sys.Stdio.write_out(help_text()) catch { std.sys.IoError { .. } => return 1 }
             return 0
         }
+        if verb == "skills" { return skills_cli(args) }
         if verb == "serve" || verb == "ui" {
             let port_u64 = if args.len() >= 2 { std.num.parse_u64(args[1]) ?? 8787 } else { 8787 }
             let max_reqs = if args.len() >= 3 { std.num.parse_u64(args[2]) ?? 0 } else { 0 }
@@ -323,7 +456,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn report_command(data_dir: str, pid: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+priv fn report_command(data_dir: str, pid: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let cmd = std.sys.command(node_bin())
     cmd.args.push(skill_asset_path("scripts/export-report.mjs"))
     cmd.args.push(data_dir.clone())
@@ -332,7 +465,7 @@ priv fn report_command(data_dir: str, pid: str) -> std.sys.Command needs { std.s
     cmd
 }
 
-priv fn report_command_with_view(view_path: str, pid: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+priv fn report_command_with_view(view_path: str, pid: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let cmd = std.sys.command(node_bin())
     cmd.args.push(skill_asset_path("scripts/export-report.mjs"))
     cmd.args.push("--view-json")

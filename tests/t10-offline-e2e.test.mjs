@@ -58,7 +58,7 @@ async function startServerWithEvents(dataDir, extraEnv = {}) {
       AUTOSKILL_HOST_TOKEN: '',
       AUTOSKILL_TASK_WORKER_MODE: 'async',
       AUTOSKILL_TASK_WORKER_EMBED: '1',
-      AUTOSKILL_TASK_LEASE_MS: '600',
+      AUTOSKILL_TASK_LEASE_MS: '3000',
       ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],

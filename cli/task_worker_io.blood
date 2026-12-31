@@ -104,9 +104,18 @@ priv fn tw_env_lease_ms() -> i64 needs { std.sys.Env } {
     parsed.to_i64()
 }
 
-priv fn tw_self_exe() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+priv fn tw_self_exe() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if std.sys.Env.var_non_empty("AUTOSKILL_BLOOD_BIN") is .Some(p) {
         if std.sys.Fs.exists(p) ?? false { return .Some(p) }
+    }
+    if std.sys.Env.var_non_empty("AUTOSKILL_BIN") is .Some(p) {
+        if std.sys.Fs.exists(p) ?? false { return .Some(p) }
+    }
+    let self_opt: Option<str> = try { .Some(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => .None }
+    if self_opt is .Some(p) {
+        if p.trim() != "" && (std.sys.Fs.exists(p) ?? false) {
+            return .Some(p)
+        }
     }
     let link_opt: Option<str> = try { .Some(std.sys.Fs.read_link("/proc/self/exe")?) } catch { std.sys.IoError { .. } => .None }
     if link_opt is .Some(link) {

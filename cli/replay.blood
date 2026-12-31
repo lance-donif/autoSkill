@@ -1075,20 +1075,12 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
         return (2, "{\"error\":\"invalid_replay_args\"}")
     }
     let .Some(state) = load_state(data_dir) else { return (3, "{\"error\":\"db_read_failed\"}") }
-    let claiming_queued = false
-    let queued_idx: u64 = 0
-    let ri_chk: u64 = 0
-    while ri_chk < state.runs.len() {
-        let r = state.runs[ri_chk]
+    for r in state.runs {
         if r.id == run_id {
-            if r.status == "queued" && r.project_id == project_id && r.case_id == case_id {
-                claiming_queued = true
-                queued_idx = ri_chk
-            } else {
+            if !(r.status == "queued" && r.project_id == project_id && r.case_id == case_id) {
                 return (2, "{\"error\":\"duplicate_run_id\"}")
             }
         }
-        ri_chk += 1
     }
     let project_base = ""
     let selected_proj = ProjectItem { id: project_id.clone(), name: "", base_url: "" }
@@ -1147,30 +1139,49 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
         if !found { return (2, "{\"error\":\"no_finalized_recording\"}") }
     }
     let snap_cfg_ver = canon_config_version(state.settings, selected_proj)
-    if claiming_queued {
-        state.runs[queued_idx].status = "running"
-        state.runs[queued_idx].reason = ""
-        state.runs[queued_idx].kind = kind.clone()
-        state.runs[queued_idx].recording_id = recording_id.clone()
-        state.runs[queued_idx].case_version = snap_case_ver
-        state.runs[queued_idx].recording_version = snap_rec_ver
-        state.runs[queued_idx].api_version = snap_api_ver
-        state.runs[queued_idx].config_version = snap_cfg_ver
-        state.runs[queued_idx].version_scheme = "AUTOSKILL_CANON_V1"
-    } else {
-        let (ok_start, start_err) = start_run_record(mut state, RunItem {
-            id: run_id.clone(), project_id: project_id.clone(), case_id: case_id.clone(),
-            status: "running", reason: "", kind: kind.clone(),
-            recording_id: recording_id.clone(),
-            case_version: snap_case_ver,
-            recording_version: snap_rec_ver,
-            api_version: snap_api_ver,
-            config_version: snap_cfg_ver,
-            version_scheme: "AUTOSKILL_CANON_V1"
-        })
-        if !ok_start { return (2, "{\"error\":${std.json.encode(start_err)}}") }
+    let start_item = RunItem {
+        id: run_id.clone(), project_id: project_id.clone(), case_id: case_id.clone(),
+        status: "running", reason: "", kind: kind.clone(),
+        recording_id: recording_id.clone(),
+        case_version: snap_case_ver,
+        recording_version: snap_rec_ver,
+        api_version: snap_api_ver,
+        config_version: snap_cfg_ver,
+        version_scheme: "AUTOSKILL_CANON_V1"
     }
-    if !save_state(data_dir, mut state) { return (3, "{\"error\":\"db_write_failed\"}") }
+    let start_saved = false
+    let start_attempt: u64 = 0
+    while start_attempt < 8 {
+        let cur_st = if start_attempt == 0 {
+            state.clone()
+        } else {
+            load_state(data_dir) ?? return (3, "{\"error\":\"db_read_failed\"}")
+        }
+        let q_idx_opt = cur_st.runs.find_index({ r => r.id == run_id && r.project_id == project_id && r.status == "queued" })
+        if q_idx_opt is .Some(q_idx) {
+            cur_st.runs[q_idx].status = "running"
+            cur_st.runs[q_idx].reason = ""
+            cur_st.runs[q_idx].kind = start_item.kind.clone()
+            cur_st.runs[q_idx].recording_id = start_item.recording_id.clone()
+            cur_st.runs[q_idx].case_version = start_item.case_version.clone()
+            cur_st.runs[q_idx].recording_version = start_item.recording_version.clone()
+            cur_st.runs[q_idx].api_version = start_item.api_version.clone()
+            cur_st.runs[q_idx].config_version = start_item.config_version.clone()
+            cur_st.runs[q_idx].version_scheme = "AUTOSKILL_CANON_V1"
+        } else {
+            let (ok_start, start_err) = start_run_record(mut cur_st, start_item)
+            if !ok_start { return (2, "{\"error\":${std.json.encode(start_err)}}") }
+        }
+        let (ok_save, save_err, _) = store_save_state_ex(data_dir, mut cur_st, "auto", "")
+        if ok_save {
+            start_saved = true
+            break
+        }
+        if !(save_err is .Busy) && !(save_err is .Conflict) { break }
+        std.sys.Clock.sleep(std.time.millis(15))
+        start_attempt += 1
+    }
+    if !start_saved { return (3, "{\"error\":\"db_write_failed\"}") }
     let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
     let reason = ""
     let actual_steps: u64 = 0
@@ -1189,33 +1200,46 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
         actual_steps = ui_emitted
     }
     let status = if reason == "" { "passed" } else { "failed" }
-    let .Some(latest) = load_state(data_dir) else { return (3, "{\"error\":\"db_read_failed\"}") }
-    let (finished, outcome) = finish_run_record(mut latest, run_id, status, reason)
-    if !finished { return (1, "{\"error\":${std.json.encode(outcome)}}") }
     let screenshots: Vec<str> = []
-    if latest.runs.find_index({ r => r.id == run_id }) is .Some(idx) {
-        latest.runs[idx].completed_steps = if kind == "api" {
-            actual_steps
-        } else if status == "passed" {
-            ui_steps.len()
-        } else {
-            actual_steps
-        }
-        if kind == "ui" {
-            let i: u64 = 0
-            while i < latest.runs[idx].completed_steps && i < ui_steps.len() {
-                if ui_steps[i].action == "screenshot" { screenshots.push("screenshots/$run_id/step-${i + 1}.png") }
-                i += 1
+    let exec_cver = ""
+    let fin_saved = false
+    let fin_attempt: u64 = 0
+    while fin_attempt < 8 {
+        let .Some(latest) = load_state(data_dir) else { return (3, "{\"error\":\"db_read_failed\"}") }
+        let (finished, outcome) = finish_run_record(mut latest, run_id, status, reason)
+        if !finished { return (1, "{\"error\":${std.json.encode(outcome)}}") }
+        let shots: Vec<str> = []
+        let cver_now = ""
+        if latest.runs.find_index({ r => r.id == run_id }) is .Some(idx) {
+            latest.runs[idx].completed_steps = if kind == "api" {
+                actual_steps
+            } else if status == "passed" {
+                ui_steps.len()
+            } else {
+                actual_steps
             }
+            if kind == "ui" {
+                let i: u64 = 0
+                while i < latest.runs[idx].completed_steps && i < ui_steps.len() {
+                    if ui_steps[i].action == "screenshot" { shots.push("screenshots/$run_id/step-${i + 1}.png") }
+                    i += 1
+                }
+            }
+            cver_now = latest.runs[idx].case_version.clone()
         }
+        // 1. Persist terminal run state FIRST (never let KB contention block terminalization).
+        let (ok_fin, fin_err, _) = store_save_state_ex(data_dir, mut latest, "auto", "")
+        if ok_fin {
+            screenshots = shots
+            exec_cver = cver_now
+            fin_saved = true
+            break
+        }
+        if !(fin_err is .Busy) && !(fin_err is .Conflict) { break }
+        std.sys.Clock.sleep(std.time.millis(15))
+        fin_attempt += 1
     }
-    // 1. Persist terminal run state FIRST (never let KB contention block terminalization).
-    if !save_state(data_dir, mut latest) { return (3, "{\"error\":\"db_write_failed\"}") }
-    let exec_cver = if latest.runs.find_index({ r => r.id == run_id }) is .Some(ridx) {
-        latest.runs[ridx].case_version.clone()
-    } else {
-        ""
-    }
+    if !fin_saved { return (3, "{\"error\":\"db_write_failed\"}") }
     // 2. Record T06 'executed' linkage BEFORE best-effort KB failure write.
     let (km_ok, _, km_err) = km_record_executed_for_run(data_dir, project_id, case_id, exec_cver, run_id, status, now_iso)
     if !km_ok {

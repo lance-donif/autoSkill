@@ -26,7 +26,7 @@ priv fn pw_io_kind_label(kind: std.sys.IoKind) -> str {
     }
 }
 
-priv fn pw_build_cmd(res: ab_BinResolution, extra_args: Vec<str>, env_list: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+priv fn pw_build_cmd(res: ab_BinResolution, extra_args: Vec<str>, env_list: Vec<str>) -> std.sys.Command needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let cmd = ab_command_for_resolution(res)
     for a in extra_args { cmd.args.push(a.clone()) }
     cmd.env = .Some(env_list.clone())
@@ -39,7 +39,7 @@ priv fn pw_build_cmd(res: ab_BinResolution, extra_args: Vec<str>, env_list: Vec<
 // per-handle Job Object so the browser session survives across replay steps. Restricted Windows
 // sandboxes (e.g. DSH) may reject `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`, so retry once
 // attached (`detached: false, own_group: false`) before failing with `IoKind` detail.
-priv fn run_detached_capture(res: ab_BinResolution, extra_args: Vec<str>, env_list: Vec<str>, timeout_ns: u64) -> (bool, bool, str, str) needs { std.sys.Env, std.sys.Process } {
+priv fn run_detached_capture(res: ab_BinResolution, extra_args: Vec<str>, env_list: Vec<str>, timeout_ns: u64) -> (bool, bool, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if res.source == "missing" {
         return (false, false, "", "agent_browser_not_found")
     }

@@ -10,7 +10,7 @@
 ## 项目结构（单一 Blood 包 + Skills + 纯前端三块架构）
 
 - **`cli/`**：**唯一 Blood 包 `autoskill_bin`**（无独立 `backend/` 目录），直连 `bsqlite`（`autoskill.db`）存储与文件知识库（`kb`），内置 `http` 客户端做原生 API 接口回放，经 [`agent-browser`](https://github.com/vercel-labs/agent-browser)（`AUTOSKILL_BROWSER_CLI_BIN`）转发所有浏览器操作，并提供极薄 `serve`/`ui` 子命令托管 `frontend/` 并转发 `/api/*` 请求。
-- **`autoSkill/`**：独立自包含的面向 AI 技能目录（`SKILL.md`、`references/`、入口脚本、运行时脚本、验证码模型与靶场示例；发布包内还包含主程序、`vendor/` 与 `frontend/`，可单独拷走作为独立 Skill 使用）；`skills/blood/` 存放 Blood 官方指南。
+- **`autoSkill/`**：独立自包含的面向 AI 技能目录（仿 `agent-browser` 精简发现入口 `SKILL.md`、`references/`、运行时脚本、验证码模型与靶场示例；发布包内直接放入唯一原生二进制 `autoskill.exe`/`autoskill`（无 `.cmd`/`.ps1` 壳，完整手册由 `autoskill skills list|get` 内嵌输出）及 `vendor/`、`frontend/`，可单独拷走作为独立 Skill 使用）；`skills/blood/` 存放 Blood 官方指南。
 - **`frontend/`**：纯 HTML/CSS/JS 前端静态资源（零 TypeScript，由 `cli/` 的 `serve`/`ui` 子命令托管）。
 - **根级配置**：`workspace.blood`（仅 `members: ["cli"]`）与 `package.lock`（`bsqlite`、`http` 及其传递依赖共 7 个官方包，锁定 `v0.0.28`）；`scripts/check.sh`、`scripts/check-api-contracts.mjs`、`scripts/check-formal.sh`、`scripts/check-tasks.sh` 与 `scripts/verify-replay.ps1` 为校验脚本。
 

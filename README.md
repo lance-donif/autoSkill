@@ -12,7 +12,7 @@
 
 - **`cli/`**：唯一 Blood 包 `autoskill_bin`，直连 `bsqlite`（`autoskill.db`）存储与知识库（`kb`），内置 Blood `http` 客户端做原生 API 回放，经 [`vercel-labs/agent-browser`](https://github.com/vercel-labs/agent-browser)（`agent-browser`）驱动所有浏览器操作。
 - **`frontend/`**：纯 HTML/CSS/JS 仪表盘静态资源（零 TypeScript，由 `serve`/`ui` 托管并转发 `/api/*`）。
-- **`autoSkill/`**：面向 AI 的技能文档（`SKILL.md` 与 `references/`）、CLI 入口脚本（`autoskill` / `autoskill.cmd` / `autoskill.ps1`）与内置靶场示例（`examples/shop-demo` 等）。
+- **`autoSkill/`**：面向 AI 的技能目录（精简发现入口 `SKILL.md` + `references/` + 运行时脚本与内置靶场示例；发布包内直接附带纯原生 `autoskill.exe`/`autoskill` 单文件二进制，无 `.cmd`/`.ps1` 包装壳，完整手册由 `autoskill skills get <core|trie|api|design|troubleshoot>` 内嵌输出）。
 
 ---
 
@@ -34,19 +34,21 @@ blood run autoskill_bin.main -- version
 
 ## 快速开始
 
-### 1. 环境自检
+### 1. 环境自检与查看内置 Skill 手册
 
 ```sh
+./scripts/autoskill-dev.sh doctor
+./scripts/autoskill-dev.sh skills list
+# 或直接编译为原生单文件运行：
+blood build autoskill_bin.main --dev -o autoSkill/autoskill
 ./autoSkill/autoskill doctor
-# 或显式通过 blood 运行：
-blood run autoskill_bin.main -- doctor
 ```
 
-> 若 `blood` 不在 `PATH`，设置 `BLOOD_HOME` 和 `BLOOD_CC=clang`。入口会在 `BLOOD_HOME/bin` 和 `BLOOD_HOME` 下查找编译器。数据库路径默认 `<tmp>/autoskill-blood-data/autoskill.db`，可通过 `AUTOSKILL_DATA_DIR` 覆盖。
+> 若 `blood` 不在 `PATH`，设置 `BLOOD_HOME` 和 `BLOOD_CC=clang`。数据库路径默认 `<tmp>/autoskill-blood-data/autoskill.db`，可通过 `AUTOSKILL_DATA_DIR` 覆盖。
 
 ### 2. 录制、回放与截图
 
-以下用 `autoskill` 指代仓库的 `./autoSkill/autoskill` 或 Windows 下的 `autoSkill\autoskill.cmd`。需要进度界面时，复用宿主仪表盘，或在独立终端用相同的数据目录运行 `autoskill serve 8787 0`，打开 [本地总览](http://127.0.0.1:8787/#/dashboard)。
+以下用 `autoskill` 指代发布包内的原生单文件 `autoSkill/autoskill`（Linux）或 `autoSkill\autoskill.exe`（Windows），源码开发态可用 `./scripts/autoskill-dev.sh` 或 `blood run autoskill_bin.main --`。需要进度界面时，复用宿主仪表盘，或在独立终端用相同的数据目录运行 `autoskill serve 8787 0`，打开 [本地总览](http://127.0.0.1:8787/#/dashboard)。
 
 `record` 保存步骤，`pw` 操作当前页面。下例假定示例站点运行在 8792 端口，须按页面快照替换目标选择器。总览从 `record start` 起显示任务，回放时自动更新进度。运行 ID 必须唯一。
 

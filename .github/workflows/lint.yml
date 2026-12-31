@@ -92,7 +92,7 @@ jobs:
         run: |
           set -euo pipefail
           bash -n scripts/check.sh scripts/check-formal.sh scripts/check-tasks.sh scripts/verify-offline.sh
-          sh -n scripts/setup-linux.sh autoSkill/autoskill
+          sh -n scripts/setup-linux.sh scripts/autoskill-dev.sh
           python3 -m py_compile autoSkill/scripts/autoskill-hookless-runtime.py
           node --check plugin/index.js
           node --check plugin/client.js
@@ -154,7 +154,6 @@ jobs:
             tests/design-diff.test.mjs \
             tests/task-design.test.mjs \
             tests/task-worker-async.test.mjs \
-            tests/worker-stress.test.mjs \
             tests/schedules.test.mjs \
             tests/load.test.mjs \
             tests/report.test.mjs \
@@ -166,6 +165,7 @@ jobs:
             tests/repo-bfs.test.mjs \
             tests/t10-offline-e2e.test.mjs \
             tests/replay-agent-browser.test.mjs
+          node --test tests/worker-stress.test.mjs
 
       - name: Verify real network-isolated offline checks
         run: |

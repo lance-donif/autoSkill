@@ -21,7 +21,8 @@ import { createShopServer, USERS as SHOP_USERS } from '../autoSkill/examples/sho
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, '..');
-const AUTOSKILL_BIN = join(REPO_ROOT, 'autoSkill', 'autoskill');
+const AUTOSKILL_DEV_SH = join(REPO_ROOT, 'scripts', 'autoskill-dev.sh');
+const AUTOSKILL_NATIVE = join(REPO_ROOT, 'autoSkill', process.platform === 'win32' ? 'autoskill.exe' : 'autoskill');
 const BENCHMARK_ROOT = process.env.AUTOSKILL_BENCHMARK_ROOT || resolve(REPO_ROOT, '..', 'benchmark_sites');
 
 const MIME_TYPES = Object.freeze({
@@ -261,7 +262,15 @@ function runAutoskill(args, { dataDir, env = {}, stdin, timeoutMs = 180_000 } = 
     ...(dataDir ? { AUTOSKILL_DATA_DIR: dataDir } : {}),
     ...env,
   };
-  return runAsync('sh', [AUTOSKILL_BIN, ...fullArgs], { env: mergedEnv, stdin, timeoutMs });
+  const directBin = mergedEnv.AUTOSKILL_BLOOD_BIN && existsSync(mergedEnv.AUTOSKILL_BLOOD_BIN)
+    ? mergedEnv.AUTOSKILL_BLOOD_BIN
+    : existsSync(AUTOSKILL_NATIVE)
+      ? AUTOSKILL_NATIVE
+      : '';
+  if (directBin) {
+    return runAsync(directBin, fullArgs, { env: mergedEnv, stdin, timeoutMs });
+  }
+  return runAsync('sh', [AUTOSKILL_DEV_SH, ...fullArgs], { env: mergedEnv, stdin, timeoutMs });
 }
 
 function expectJson(res, label) {

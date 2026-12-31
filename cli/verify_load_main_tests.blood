@@ -84,7 +84,7 @@ test "mod_load_main: banner version and format invariants" {
             && b1.len() > 0u64
             && b1.ends_with("\n")
             && !b1.contains("\r")
-            && b1.contains("autoSkill-blood")
+            && b1.contains("autoSkill")
             && b1.contains("0.3.0")
             && b1.contains("single-cli")
             && b1.contains("bsqlite")
@@ -100,6 +100,7 @@ test "mod_load_main: help_text covers all core subcommands including context and
         let h2 = help_text()
         let required = [
             "version | help",
+            "skills list | get",
             "serve | ui",
             "project list",
             "case list",
@@ -114,9 +115,9 @@ test "mod_load_main: help_text covers all core subcommands including context and
             "captcha <image.png>",
             "report <project> [out_dir] [meta.json]",
             "doctor [data_dir]",
-        ][t.pick(15)]
+        ][t.pick(16)]
         h1 == h2
-            && h1.starts_with("autoskill-blood commands:\n")
+            && h1.starts_with("autoskill commands:\n")
             && h1.ends_with("\n")
             && h1.contains(required)
             && h1.contains("context [project_id]")
@@ -468,4 +469,62 @@ test "mod_load_main: cli dispatch and context 1-3 arg routing exhaustive proof" 
     let space = sp.explore(verify.ExploreOptions { name: "lm_cli_dispatch_fsm", deadlock: false })
     assert space.is_exhausted() && space.states_len() == 56u64
 }
+
+test "mod_load_main: built-in skills CLI list, get topics, and unknown rejection" {
+    let listed = skills_list_text()
+    assert listed.contains("core") && listed.contains("trie") && listed.contains("api") && listed.contains("design") && listed.contains("troubleshoot")
+
+    let .Some(core_short) = skills_get_text("core", false) else { assert false }
+    let .Some(core_full) = skills_get_text("core", true) else { assert false }
+    assert core_short.contains("## 3. 完整示例流程")
+    let env_pat = "$$"
+    env_pat.push("{ENV:VAR}")
+    assert core_short.contains(env_pat)
+    assert !core_short.contains("## 5. 完整命令速查")
+    assert core_full.contains("## 5. 完整命令速查")
+    assert core_full.contains("autoskill skills list")
+
+    let .Some(trie_doc) = skills_get_text("trie", false) else { assert false }
+    assert trie_doc.contains("locator-lock") && trie_doc.contains("42") && trie_doc.contains("46")
+
+    let .Some(api_doc) = skills_get_text("api", false) else { assert false }
+    assert api_doc.contains("case add-api") && api_doc.contains("autoskill load")
+
+    let .Some(design_doc) = skills_get_text("design", false) else { assert false }
+    assert design_doc.contains("design validate") && design_doc.contains("kb search")
+
+    let .Some(ts_doc) = skills_get_text("troubleshoot", false) else { assert false }
+    assert ts_doc.contains("validate_pw_command") && ts_doc.contains("`install`") && ts_doc.contains("`profiles`")
+
+    assert skills_get_text("nonexistent", false) is .None
+
+    provide { std.sys.Host } {
+        assert skills_cli(["skills"]) == 0u8
+        assert skills_cli(["skills", "list"]) == 0u8
+        assert skills_cli(["skills", "--help"]) == 0u8
+        assert skills_cli(["skills", "get", "core"]) == 0u8
+        assert skills_cli(["skills", "get", "core", "--full"]) == 0u8
+        assert skills_cli(["skills", "get", "unknown-topic"]) == 2u8
+        assert skills_cli(["skills", "get"]) == 2u8
+        assert skills_cli(["skills", "bogus"]) == 2u8
+    }
+}
+
+test "mod_load_main: hookless v4 routing detection and path_parent_host" {
+    assert is_hookless_v4_invocation(["locator-lock", "p1", "/home"])
+    assert is_hookless_v4_invocation(["--data-dir", "/tmp/d", "trie-plan", "p1", "--routes", "/a"])
+    assert is_hookless_v4_invocation(["trie-autopilot", "p1", "--yield-on-bug"])
+    assert is_hookless_v4_invocation(["case", "lint-ast", "{}"])
+    assert is_hookless_v4_invocation(["replay", "p1", "--mode", "trie", "--gate", "canary"])
+    assert is_hookless_v4_invocation(["report", "p1", "/tmp/out", "--seal"])
+    assert !is_hookless_v4_invocation(["locator-lock", "--help"])
+    assert !is_hookless_v4_invocation(["replay", "p1", "c1", "r1"])
+    assert !is_hookless_v4_invocation(["report", "p1", "/tmp/out"])
+    assert !is_hookless_v4_invocation(["doctor"])
+    assert !is_hookless_v4_invocation(["skills", "list"])
+
+    let .Some(p) = path_parent_host("/opt/autoSkill/autoskill") else { assert false }
+    assert p == "/opt/autoSkill"
+}
+
 

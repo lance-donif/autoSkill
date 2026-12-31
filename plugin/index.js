@@ -94,12 +94,16 @@ export const Config = Object.assign(validateConfig, {
 });
 
 function resolveBloodBinary() {
-  const exe = process.platform === 'win32' ? 'autoskill-blood.exe' : 'autoskill-blood';
+  const exe = process.platform === 'win32' ? 'autoskill.exe' : 'autoskill';
+  const legacyExe = process.platform === 'win32' ? 'autoskill-blood.exe' : 'autoskill-blood';
   const skillDir = join(PACKAGE_ROOT, 'autoSkill');
   const candidates = [
     process.env.AUTOSKILL_BLOOD_BIN,
+    process.env.AUTOSKILL_BIN,
     join(skillDir, exe),
+    join(skillDir, legacyExe),
     join(PACKAGE_ROOT, exe),
+    join(PACKAGE_ROOT, legacyExe),
   ].filter(Boolean);
   for (const cand of candidates) {
     if (existsSync(cand)) return { command: cand, prefix: [] };
@@ -266,7 +270,7 @@ function registerSkill(ctx, cfg) {
       `Invalid autoSkill metadata: ${path} frontmatter "description" must be a single-line JSON double-quoted string (${err instanceof Error ? err.message : String(err)})`,
     );
   }
-  const entry = join(directory, process.platform === 'win32' ? 'autoskill.cmd' : 'autoskill');
+  const entry = join(directory, process.platform === 'win32' ? 'autoskill.exe' : 'autoskill');
   const workspace = cfg.workspace || process.env.AUTOSKILL_DATA_DIR;
   const binding = workspace ? '调用前将 AUTOSKILL_DATA_DIR 设置为 ' + JSON.stringify(workspace) + '。' : '';
   return ctx.skills.register({

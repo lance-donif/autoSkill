@@ -1,11 +1,11 @@
-﻿#Requires -Version 7.4
+#Requires -Version 7.4
 <#
 .SYNOPSIS
-  Build autoskill-blood.exe (dev incremental by default) with real-time stage progress logs.
+  Build autoSkill\autoskill.exe (dev incremental by default) with real-time stage progress logs.
 .EXAMPLE
   .\scripts\build-exe.ps1
   .\scripts\build-exe.ps1 -Jobs 6
-  .\scripts\build-exe.ps1 -Out .\autoskill-blood.exe -CleanFirst
+  .\scripts\build-exe.ps1 -Out .\autoSkill\autoskill.exe -CleanFirst
 #>
 [CmdletBinding()]
 param(
@@ -20,7 +20,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not $Out) {
-    $Out = Join-Path $repoRoot 'autoskill-blood.exe'
+    $Out = Join-Path $repoRoot 'autoSkill\autoskill.exe'
 } elseif (-not [IO.Path]::IsPathRooted($Out)) {
     $Out = Join-Path $repoRoot $Out
 }

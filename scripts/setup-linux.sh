@@ -27,7 +27,7 @@ if [ ! -f "$vendor/node/bin/node" ]; then
 fi
 
 # Some graphical ZIP extractors drop Unix executable bits. All paths stay inside autoSkill/.
-for bin in "$skill/autoskill-blood" "$skill/marrow_run" "$skill/autoskill" \
+for bin in "$skill/autoskill" "$skill/marrow_run" \
   "$vendor/bin/agent-browser" "$vendor/agent-browser" \
   "$vendor/bin/rg" "$vendor/rg" \
   "$vendor"/node/bin/* \
@@ -37,9 +37,9 @@ for bin in "$skill/autoskill-blood" "$skill/marrow_run" "$skill/autoskill" \
 done
 
 # Verify core offline bundle components (no network downloads).
-# Note: Linux binaries (autoskill-blood, marrow_run, rg 16.0.0, agent-browser) target glibc <= 2.28 ABI.
+# Note: Linux binaries (autoskill, marrow_run, rg 16.0.0, agent-browser) target glibc <= 2.28 ABI.
 model_pt2="$skill/models/captcha/captcha-ctc.pt2"
-for req in "$skill/autoskill-blood" "$skill/marrow_run" "$model_pt2"; do
+for req in "$skill/autoskill" "$skill/marrow_run" "$model_pt2"; do
   if [ ! -f "$req" ]; then
     echo "警告: 缺少核心离线组件：$req" >&2
   fi

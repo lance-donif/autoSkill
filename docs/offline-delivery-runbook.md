@@ -7,12 +7,12 @@
 ### 1.1 运行时包（`runtime`）
 供目标机日常离线运行，仅包含以下组件：
 
-- `autoskill-blood` / `autoskill-blood.exe`：单一 Blood 主程序（锁定 Blood `0.0.28` 与 `package.lock` 中 7 个官方依赖包）。
+- `autoskill` / `autoskill.exe`：单一 Blood 主程序（锁定 Blood `0.0.28` 与 `package.lock` 中 7 个官方依赖包），无 `.cmd`/`.ps1`/`.sh` 包装壳，支持零环境变量自定位同级资产及 `autoskill skills list|get` 内置手册。
 - `vendor/<platform>/bin/agent-browser(.exe)`：原生浏览器控制 CLI（Apache-2.0），经 CDP 连接目标机浏览器。
 - `vendor/<platform>/bin/rg(.exe)`：ripgrep（MIT OR Unlicense），供 UTF-8 Markdown 知识库直接检索。
 - `vendor/<platform>/node/`：Node.js 运行时（MIT，`engines.node >= 24.15.0`），供报告导出等轻量脚本使用。
 - 根目录仅保留 DSH 插件必需文件与目录（`package.json`、`cordis.patch.yml`、`icon.svg`、`plugin/`、`locale/`）及唯一自包含目录 **`autoSkill/`**（整目录可单独拷走直接作为独立 Skill 使用）。
-- `autoSkill/` 内包含：`SKILL.md`、`autoskill`/`autoskill.cmd`/`autoskill.ps1`、`setup-linux.sh`（Linux）、`autoskill-blood(.exe)`、`vcruntime140.dll`（Windows）、`marrow_run(.exe)`、`vendor/<platform>/`（`node`、`agent-browser`、`rg`）、`frontend/`、`references/`、`scripts/`、`models/captcha/captcha-ctc.pt2`（SHA-256: `afc92dfb2b1decdeaff6cfac8c055e6a758d8d537f84f84d5fff28b7acb6c305`）。
+- `autoSkill/` 内包含：`SKILL.md`（精简发现入口）、`autoskill`（Linux 原生 ELF）或 `autoskill.exe` + `vcruntime140.dll`（Windows 原生 PE）、`setup-linux.sh`（Linux 权限检查）、`marrow_run(.exe)`、`vendor/<platform>/`（`node`、`agent-browser`、`rg`）、`frontend/`、`references/`、`scripts/`、`models/captcha/captcha-ctc.pt2`（SHA-256: `afc92dfb2b1decdeaff6cfac8c055e6a758d8d537f84f84d5fff28b7acb6c305`）。
 - 压缩包内不打包 `README.md`、`THIRD_PARTY_NOTICES.txt`、`SHA256SUMS.txt` 或 `node_modules/`；`SHA256SUMS.txt` 作为 GitHub Release 独立附件发布。
 
 **明确排除出运行时包**：

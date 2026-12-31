@@ -52,7 +52,10 @@ try {
     if (-not $env:BLOOD_TEST_TIMEOUT_MS) {
         $env:BLOOD_TEST_TIMEOUT_MS = '30000'
     }
-    $exePath = Join-Path $repoRoot 'autoskill-blood.exe'
+    $exePath = Join-Path $repoRoot 'autoSkill\autoskill.exe'
+    if (-not (Test-Path -LiteralPath $exePath)) {
+        $exePath = Join-Path $repoRoot 'autoskill-blood.exe'
+    }
     if ((Test-Path -LiteralPath $exePath) -and -not $env:AUTOSKILL_BLOOD_BIN) {
         $env:AUTOSKILL_BLOOD_BIN = $exePath
     }

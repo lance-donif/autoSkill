@@ -85,6 +85,7 @@ test('skills formal: frontmatter name, single-line JSON description, and negativ
     assert.equal(typeof parsedDesc, 'string');
     assert.ok(parsedDesc.length >= 20, `${skill}: description too short`);
     assert.match(parsedDesc, /Do NOT use for\b/i, `${skill}: description must include negative boundary`);
+    assert.notEqual(fm.get('hidden'), 'true', `${skill}: must not set hidden: true in frontmatter`);
   }
 });
 
@@ -129,18 +130,23 @@ test('skills formal: all relative markdown links resolve on disk without out-of-
   assert.ok(totalChecked > 0, 'Expected at least one relative markdown link checked across skills');
 });
 
-test('skills formal: every autoskill CLI subcommand in SKILL.md is dispatched in cli/main.blood', () => {
+test('skills formal: every documented autoskill CLI subcommand in SKILL.md and skills_doc.blood is dispatched in cli/main.blood', () => {
   const skillMd = readFileSync(join(AUTOSKILL_DIR, 'SKILL.md'), 'utf8');
+  const skillsDocBlood = readFileSync(join(ROOT, 'cli', 'skills_doc.blood'), 'utf8');
   const mainBlood = readFileSync(join(ROOT, 'cli', 'main.blood'), 'utf8');
 
-  const section5 = skillMd.match(/## 5\. 命令速查([\s\S]*?)## 6\./);
-  assert.ok(section5, 'Expected section 5 in autoSkill/SKILL.md');
+  const docLines = [];
+  for (const m of skillsDocBlood.matchAll(/buf\.push_str\("((?:[^"\\]|\\.)*)"\)/g)) {
+    docLines.push(JSON.parse(`"${m[1]}"`));
+  }
+  const combined = `${skillMd}\n${docLines.join('')}`;
 
   const verbs = new Set();
-  for (const m of section5[1].matchAll(/^autoskill\s+([a-z][a-z0-9-]*)\b/gm)) {
+  for (const m of combined.matchAll(/^autoskill\s+([a-z][a-z0-9-]*)\b/gm)) {
     verbs.add(m[1]);
   }
-  assert.ok(verbs.size >= 15, `Expected >=15 documented CLI verbs, got ${verbs.size}`);
+  assert.ok(verbs.size >= 16, `Expected >=16 documented CLI verbs across SKILL.md + skills_doc.blood, got ${verbs.size}`);
+  assert.ok(verbs.has('skills'), 'Expected documented "skills" verb');
 
   for (const verb of verbs) {
     const dispatched = new RegExp(`verb\\s*==\\s*"${verb}"`).test(mainBlood);
@@ -148,9 +154,9 @@ test('skills formal: every autoskill CLI subcommand in SKILL.md is dispatched in
   }
 });
 
-test('skills formal: validate_pw_command blacklist matches SKILL.md documentation', () => {
+test('skills formal: validate_pw_command blacklist matches built-in troubleshoot skill documentation', () => {
   const secBlood = readFileSync(join(ROOT, 'cli', 'security.blood'), 'utf8');
-  const skillMd = readFileSync(join(AUTOSKILL_DIR, 'SKILL.md'), 'utf8');
+  const skillsDocBlood = readFileSync(join(ROOT, 'cli', 'skills_doc.blood'), 'utf8');
 
   const fnMatch = secBlood.match(/if\s+base\s*==\s*"install"[\s\S]*?return false\s*\}/);
   assert.ok(fnMatch, 'Expected validate_pw_command blacklist block in cli/security.blood');
@@ -158,31 +164,38 @@ test('skills formal: validate_pw_command blacklist matches SKILL.md documentatio
   const denied = [...fnMatch[0].matchAll(/base\s*==\s*"([a-z0-9-]+)"/g)].map((m) => m[1]);
   assert.ok(denied.length >= 20, `Expected >=20 blacklisted pw commands, got ${denied.length}`);
 
-  const lineMatch = skillMd.match(/validate_pw_command`[^\n]+/);
-  assert.ok(lineMatch, 'Expected validate_pw_command description line in autoSkill/SKILL.md');
+  const lineMatch = skillsDocBlood.match(/validate_pw_command`[^\n]+/);
+  assert.ok(lineMatch, 'Expected validate_pw_command description line in cli/skills_doc.blood');
 
   for (const cmd of denied) {
     assert.ok(
       lineMatch[0].includes(`\`${cmd}\``),
-      `Blacklisted pw command "${cmd}" in cli/security.blood is missing from autoSkill/SKILL.md`,
+      `Blacklisted pw command "${cmd}" in cli/security.blood is missing from cli/skills_doc.blood`,
     );
   }
 });
 
-test('skills formal: cross-platform entrypoints and scripts exist and .mjs pass node --check', () => {
+test('skills formal: zero .cmd/.ps1 wrappers in autoSkill/, dev launcher & runtime scripts pass syntax checks', () => {
   const autoskillRoot = AUTOSKILL_DIR;
+  for (const forbidden of ['autoskill.cmd', 'autoskill.ps1']) {
+    assert.ok(
+      !existsSync(join(autoskillRoot, forbidden)),
+      `Forbidden wrapper script must not exist in autoSkill/: ${forbidden}`,
+    );
+  }
+  assert.ok(existsSync(join(ROOT, 'scripts', 'autoskill-dev.sh')), 'Missing dev launcher scripts/autoskill-dev.sh');
+  execFileSync('sh', ['-n', join(ROOT, 'scripts', 'autoskill-dev.sh')], { stdio: 'pipe' });
+
   const requiredFiles = [
-    'autoskill',
-    'autoskill.cmd',
-    'autoskill.ps1',
+    'SKILL.md',
     'scripts/export-report.mjs',
     'scripts/captcha-marrow.mjs',
     'scripts/design-cases.mjs',
   ];
   for (const rel of requiredFiles) {
     const full = join(autoskillRoot, rel);
-    assert.ok(existsSync(full), `Missing required entrypoint/script: ${rel}`);
-    assert.ok(statSync(full).size > 0, `Empty required entrypoint/script: ${rel}`);
+    assert.ok(existsSync(full), `Missing required skill asset: ${rel}`);
+    assert.ok(statSync(full).size > 0, `Empty required skill asset: ${rel}`);
   }
 
   for (const scriptRel of ['scripts/export-report.mjs', 'scripts/captcha-marrow.mjs', 'scripts/design-cases.mjs']) {

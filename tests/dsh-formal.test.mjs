@@ -125,6 +125,7 @@ test('dsh-formal: registerSkill safely quotes workspace paths with spaces, CJK, 
       skill.content.includes(`AUTOSKILL_DATA_DIR 设置为 ${JSON.stringify(expectedResolved)}`),
       `expected JSON-quoted binding for ${ws}`,
     );
+    assert.ok(!skill.content.includes('autoskill.cmd'), 'registerSkill must inject native binary, never autoskill.cmd');
     for (const dispose of cleanups.reverse()) dispose();
     assert.equal(skill, null);
   }
