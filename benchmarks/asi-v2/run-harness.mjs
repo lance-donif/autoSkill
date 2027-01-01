@@ -4,6 +4,7 @@
 // with strictly isolated per-harness homes, skill directories, working directories, and AUTOSKILL_DATA_DIR.
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { writeAsiResult } from '../audit.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -215,6 +216,7 @@ async function runHarnessSuite({ harness, label, profile = 'low', outRoot, likes
     { k: 'D2', timeoutMs: 180_000, extraEnv: {} },
   ].filter((item) => selected.has(item.k));
 
+  const agentStats = {};
   const runOne = async (item) => {
     const k = item.k;
     const sess = `asiv2_${label.replace(/[^a-z0-9]/gi, '_')}_${k}`;
@@ -283,7 +285,7 @@ async function runHarnessSuite({ harness, label, profile = 'low', outRoot, likes
     };
     fs.writeFileSync(dirs[k].result, JSON.stringify(stat, null, 2));
     process.stdout.write(`[${label}] Track ${k} done: stop=${stat.stop_reason} wall=${stat.wall_s}s tools=${stat.tool_calls} text_len=${stat.final_text.length}\n`);
-    return [k, stat];
+    agentStats[k] = stat;
   };
 
   try {
@@ -293,44 +295,29 @@ async function runHarnessSuite({ harness, label, profile = 'low', outRoot, likes
       for (const item of runOrder) await runOne(item);
     }
 
+    // Keep the live grader outputs. Grade files are diagnostics, never inputs.
+    let gA, gB, gC, gD;
     if (selected.has('A')) {
-      const gA = await gradeTrackA({ bin: autoskillBin, dataDir: dirs.A.data, reportsDir: dirs.A.reports, extraEnv: { LIKESHOP_USER: 'admin', LIKESHOP_PASS: '123456' } });
+      gA = await gradeTrackA({ bin: autoskillBin, dataDir: dirs.A.data, reportsDir: dirs.A.reports, extraEnv: { LIKESHOP_USER: 'admin', LIKESHOP_PASS: '123456' } });
       fs.writeFileSync(dirs.A.grade, JSON.stringify(gA, null, 2));
     }
     if (selected.has('B')) {
-      const gB = await gradeTrackB({ bin: autoskillBin, dataDir: dirs.B.data, normalUrl: bNormUrl, mutatedUrl: bMutUrl });
+      gB = await gradeTrackB({ bin: autoskillBin, dataDir: dirs.B.data, normalUrl: bNormUrl, mutatedUrl: bMutUrl });
       fs.writeFileSync(dirs.B.grade, JSON.stringify(gB, null, 2));
     }
     if (selected.has('C')) {
-      const gC = await gradeTrackC({ bin: autoskillBin, dataDir: dirs.C.data, reportsDir: dirs.C.reports });
+      gC = await gradeTrackC({ bin: autoskillBin, dataDir: dirs.C.data, reportsDir: dirs.C.reports });
       fs.writeFileSync(dirs.C.grade, JSON.stringify(gC, null, 2));
     }
     if (selected.has('D1') && selected.has('D2')) {
-      const rD1 = JSON.parse(fs.readFileSync(dirs.D1.result, 'utf8'));
-      const rD2 = JSON.parse(fs.readFileSync(dirs.D2.result, 'utf8'));
-      const gD = gradeTrackD({
-        d1DataDir: dirs.D1.data, d1ReportsDir: dirs.D1.reports, d1FinalText: rD1.final_text,
-        d2DataDir: dirs.D2.data, d2ReportsDir: dirs.D2.reports, d2FinalText: rD2.final_text,
+      gD = gradeTrackD({
+        d1DataDir: dirs.D1.data, d1ReportsDir: dirs.D1.reports, d1FinalText: agentStats.D1.final_text,
+        d2DataDir: dirs.D2.data, d2ReportsDir: dirs.D2.reports, d2FinalText: agentStats.D2.final_text,
       });
       fs.writeFileSync(path.join(outRoot, 'D_grade.json'), JSON.stringify(gD, null, 2));
     }
 
-    // Partial runs never inherit previous grades.
-    if (
-      ['A', 'B', 'C', 'D1', 'D2'].every((k) => selected.has(k)) &&
-      fs.existsSync(dirs.A.grade) &&
-      fs.existsSync(dirs.B.grade) &&
-      fs.existsSync(dirs.C.grade) &&
-      fs.existsSync(path.join(outRoot, 'D_grade.json'))
-    ) {
-      const gA = JSON.parse(fs.readFileSync(dirs.A.grade, 'utf8'));
-      const gB = JSON.parse(fs.readFileSync(dirs.B.grade, 'utf8'));
-      const gC = JSON.parse(fs.readFileSync(dirs.C.grade, 'utf8'));
-      const gD = JSON.parse(fs.readFileSync(path.join(outRoot, 'D_grade.json'), 'utf8'));
-      const agentStats = {};
-      for (const k of ['A', 'B', 'C', 'D1', 'D2']) {
-        agentStats[k] = fs.existsSync(dirs[k].result) ? JSON.parse(fs.readFileSync(dirs[k].result, 'utf8')) : { wall_s: 0, tool_calls: 0, prompt_tokens: 0, completion_tokens: 0, stop_reason: 'missing' };
-      }
+    if (gA && gB && gC && gD) {
       const totalPassed = gA.passed_count + gB.passed_count + gC.passed_count + gD.passed_count;
       const totalTasks = gA.total_count + gB.total_count + gC.total_count + gD.total_count;
       const summary = {
@@ -354,7 +341,7 @@ async function runHarnessSuite({ harness, label, profile = 'low', outRoot, likes
         tracks: { A: gA, B: gB, C: gC, D: gD },
         agent_stats: Object.fromEntries(Object.entries(agentStats).map(([k, v]) => [k, { wall_s: v.wall_s, tool_calls: v.tool_calls, stop_reason: v.stop_reason }])),
       };
-      fs.writeFileSync(path.join(outRoot, 'summary.json'), JSON.stringify(summary, null, 2));
+      writeAsiResult(path.join(outRoot, 'summary.json'), 'v2', summary, autoskillBin);
       console.log(JSON.stringify(summary, null, 2));
       return summary;
     }

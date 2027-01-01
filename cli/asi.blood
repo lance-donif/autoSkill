@@ -1,0 +1,380 @@
+namespace autoskill_bin
+
+// The grader owns the browser and the oracle. This independent, read-only gate
+// reconstructs scores from observations before they can enter the ledger.
+@derive(Copy, std.Json)
+priv struct AsiPoints {
+    db_ops: u64
+    clean_replay: u64
+    real_bugs: u64
+    penalty: u64
+    efficiency_multiplier: f64
+}
+
+@derive(std.Json)
+priv struct AsiCase {
+    project_id: str
+    id: str
+    recording_id: str
+    signature: str
+    run_ids: Vec<str>
+    steps: u64
+    lifecycle: bool
+    png: bool
+    env: bool
+}
+
+@derive(std.Json)
+priv struct AsiBug {
+    key: str
+    difficulty: u64
+}
+
+@derive(std.Json)
+priv struct AsiTarget {
+    run_id: str
+    target_id: str
+    build: str
+    tier: u64
+    weight: f64
+    wall_s: f64
+    auth_verified: bool
+    auth_delta: u64
+    mutated_entity_tables: u64
+    entity_deltas: Map<str, i64>
+    audit_complete: bool
+    cases_recorded: u64
+    cases_verified_passing: u64
+    deep_cases_count: u64
+    lifecycle_cases_count: u64
+    deep_with_png: u64
+    png_verified_count: u64
+    env_parameterized_cases: u64
+    avg_verified_steps: f64
+    verified_evidence: Vec<AsiCase>
+    triad_complete: bool
+    exports_verified: bool
+    ast_violations: u64
+    plaintext_password_leaks: u64
+    shallow_cases_rejected: u64
+    false_bugs_count: u64
+    real_bugs_count: u64
+    real_bugs_details: Vec<AsiBug>
+    linked_error_keys: Vec<str>
+    points: AsiPoints
+    asi: f64
+}
+
+@derive(std.Json)
+priv struct AsiRound {
+    run_id: str
+    model: str
+    driver: str
+    commit: str
+    build: str
+    targets_count: u64
+    per_target: Vec<AsiTarget>
+    total_asi: f64
+    total_wall_s: f64
+    recorded_cases: u64
+    verified_cases: u64
+    lifecycle_cases: u64
+    avg_verified_steps: f64
+    verified_db_mutations: u64
+    real_bugs: u64
+    false_bugs: u64
+    plaintext_password_leaks: u64
+    shallow_cases_rejected: u64
+    ci95_low: f64
+    ci95_high: f64
+}
+
+priv fn asi_tenth(x: f64) -> f64 {
+    std.f64.floor(x * 10.0 + 0.5) / 10.0
+}
+
+priv fn asi_target_error(t: AsiTarget, mut replay_ids: std.Set<str>) -> str {
+    let (tier, weight, tables): (u64, f64, Vec<str>) = match t.target_id {
+        "grocy" => (1, 1.2, ["products", "locations", "quantity_units", "shopping_list", "tasks", "chores", "stock_log", "batteries"])
+        "juice-shop" => (2, 1.5, ["users", "feedbacks", "basket_items", "addresses", "complaints"])
+        "mantisbt" => (2, 1.5, ["bugs", "bugnotes", "projects", "history", "tags"])
+        "zentao" => (3, 2.0, ["products", "stories", "tasks", "bugs", "cases", "actions"])
+        "ruoyi-vue" => (3, 2.0, ["users", "roles", "posts", "notices", "dicts", "oper_logs"])
+        _ => return "unknown_target"
+    }
+    if !is_valid_id(t.run_id) || !store_is_hex64(t.build) || t.tier != tier || t.weight != weight { return "target_identity" }
+    if !std.f64.is_finite(t.wall_s) || t.wall_s <= 0.0 { return "invalid_elapsed_time" }
+    if !t.audit_complete || !t.triad_complete || !t.exports_verified { return "missing_delivery" }
+    if t.ast_violations != 0 || t.plaintext_password_leaks != 0 { return "invalid_recording" }
+    let n = t.verified_evidence.len()
+    if n < 2 || n > t.cases_recorded || n != t.cases_verified_passing || t.shallow_cases_rejected > t.cases_recorded - n {
+        return "invalid_case_counts"
+    }
+    let cases: std.Set<str> = std.Set.new()
+    let signatures: std.Set<str> = std.Set.new()
+    let recs: std.Set<str> = std.Set.new()
+    let deep: u64 = 0
+    let deep_png: u64 = 0
+    let lifecycle: u64 = 0
+    let png: u64 = 0
+    let env: u64 = 0
+    let steps = 0.0
+    for c in t.verified_evidence {
+        if !is_valid_id(c.project_id) || !is_valid_id(c.id) || !is_valid_id(c.recording_id) ||
+            !store_is_hex64(c.signature) || !signatures.insert(c.signature.clone()) ||
+            !cases.insert("${c.project_id}:${c.id}") || !recs.insert(c.recording_id.clone()) { return "duplicate_or_invalid_case" }
+        if c.run_ids.len() != 2 { return "missing_replay" }
+        for id in c.run_ids {
+            if !is_valid_id(id) || !id.starts_with("audit_") || !replay_ids.insert(id.clone()) { return "duplicate_or_invalid_replay" }
+        }
+        if c.steps < 6 || (c.lifecycle && c.steps < 12) { return "invalid_depth" }
+        steps += c.steps.to_f64()
+        if c.steps >= 10 {
+            deep += 1
+            if c.png { deep_png += 1 }
+        }
+        if c.png { png += 1 }
+        if c.env { env += 1 }
+        if c.lifecycle { lifecycle += 1 }
+    }
+    if tier == 3 && lifecycle == 0 { return "missing_lifecycle" }
+    if deep_png < 2 || deep_png != t.deep_with_png || deep != t.deep_cases_count || lifecycle != t.lifecycle_cases_count ||
+        png != t.png_verified_count || env != t.env_parameterized_cases || asi_tenth(steps / n.to_f64()) != t.avg_verified_steps {
+        return "case_evidence_mismatch"
+    }
+    let clean = 10 + 15 * n + 10 * deep + 10 * lifecycle + 3 * png + 5 * env
+    let changed: u64 = 0
+    for key in t.entity_deltas.keys_view() {
+        if !tables.contains(key) { return "unknown_entity" }
+        if (t.entity_deltas.get(key) ?? 0) != 0 { changed += 1 }
+    }
+    if t.entity_deltas.len() == 0 || changed != t.mutated_entity_tables || t.auth_verified != (t.auth_delta > 0) { return "oracle_counts" }
+    let db = 25 * t.mutated_entity_tables + (if t.auth_verified { 20u64 } else { 0u64 })
+    let bugs: std.Set<str> = std.Set.new()
+    let bug_points = 0.0
+    for b in t.real_bugs_details {
+        if t.target_id != "juice-shop" || b.key.trim() == "" || b.difficulty == 0 || !bugs.insert(b.key.clone()) { return "invalid_challenge" }
+        bug_points += 40.0 * b.difficulty.to_f64()
+    }
+    if t.linked_error_keys.len() > 0 && n == t.cases_recorded { return "no_failed_replay" }
+    for key in t.linked_error_keys {
+        if key.trim() == "" || !bugs.insert(key.clone()) { return "invalid_server_error" }
+        bug_points += 60.0
+    }
+    let penalty = 75.0 * t.false_bugs_count.to_f64()
+    if bugs.len() != t.real_bugs_count || db != t.points.db_ops || clean != t.points.clean_replay ||
+        bug_points != t.points.real_bugs.to_f64() || penalty != t.points.penalty.to_f64() { return "points_mismatch" }
+    let speed = 1.0 + 0.30 * std.f64.ln(std.num.max(1.0, 240.0 / t.wall_s))
+    let m = (0.5 + 0.5 * n.to_f64() / t.cases_recorded.to_f64()) * speed
+    let expected = std.num.max(0.0, (weight * (db + clean).to_f64() + bug_points - penalty) * m)
+    if !std.f64.is_finite(expected) || std.f64.floor(m * 100.0 + 0.5) / 100.0 != t.points.efficiency_multiplier ||
+        t.asi != asi_tenth(expected) { return "score_mismatch" }
+    ""
+}
+
+priv fn asi_round_error(r: AsiRound) -> str {
+    if r.per_target.len() != 5 || r.targets_count != 5 { return "incomplete_round" }
+    for item in [r.model.clone(), r.driver.clone(), r.commit.clone()] {
+        if item.trim() == "" || item == "unknown" || item == "true" { return "missing_configuration" }
+    }
+    let targets: std.Set<str> = std.Set.new()
+    let ids: std.Set<str> = std.Set.new()
+    let score = 0.0
+    let wall = 0.0
+    let recorded = 0.0
+    let passed = 0.0
+    let steps = 0.0
+    let life = 0.0
+    let tables = 0.0
+    let real = 0.0
+    let false_count = 0.0
+    let shallow = 0.0
+    for t in r.per_target {
+        if t.run_id != r.run_id || t.build != r.build || !targets.insert(t.target_id.clone()) { return "mixed_or_duplicate_target" }
+        let err = asi_target_error(t, mut ids)
+        if err != "" { return err }
+        score += t.asi
+        wall += t.wall_s
+        recorded += t.cases_recorded.to_f64()
+        passed += t.cases_verified_passing.to_f64()
+        steps += t.avg_verified_steps * t.cases_verified_passing.to_f64()
+        life += t.lifecycle_cases_count.to_f64()
+        tables += t.mutated_entity_tables.to_f64()
+        real += t.real_bugs_count.to_f64()
+        false_count += t.false_bugs_count.to_f64()
+        shallow += t.shallow_cases_rejected.to_f64()
+    }
+    if r.total_asi != asi_tenth(score) || r.total_wall_s != asi_tenth(wall) || recorded != r.recorded_cases.to_f64() ||
+        passed != r.verified_cases.to_f64() || r.avg_verified_steps != asi_tenth(steps / passed) || life != r.lifecycle_cases.to_f64() ||
+        tables != r.verified_db_mutations.to_f64() || real != r.real_bugs.to_f64() || false_count != r.false_bugs.to_f64() ||
+        shallow != r.shallow_cases_rejected.to_f64() || r.plaintext_password_leaks != 0 { return "round_totals_mismatch" }
+    // Reproduce the scorer's seeded bootstrap. Sort tenths to avoid float ordering.
+    let seed: u64 = 20261231
+    let samples: Vec<u64> = []
+    for _i in 0..1000 {
+        let sum = 0.0
+        for _j in 0..5 {
+            seed = (seed * 1664525 + 1013904223) % 4294967296
+            sum += r.per_target[seed * 5 / 4294967296].asi
+        }
+        samples.push(std.f64.floor(sum * 10.0 + 0.5).to_u64())
+    }
+    samples.sort()
+    if r.ci95_low != samples[25].to_f64() / 10.0 || r.ci95_high != samples[975].to_f64() / 10.0 { return "invalid_interval" }
+    ""
+}
+
+priv fn asi_validate(kind: str, raw: str) -> str {
+    if kind == "target" {
+        let row = std.json.decode<AsiTarget>(raw) ?? return "invalid_target_schema"
+        let ids: std.Set<str> = std.Set.new()
+        return asi_target_error(row, mut ids)
+    }
+    if kind == "round" {
+        let row = std.json.decode<AsiRound>(raw) ?? return "invalid_round_schema"
+        return asi_round_error(row)
+    }
+    if kind == "v2" { return asi_v2_error(raw) ?? "invalid_v2_schema" }
+    "unknown_asi_format"
+}
+
+priv fn asi_check_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.len() != 2 { return 2 }
+    if args[1] == "--help" || args[1] == "-h" || args[1] == "help" {
+        return write_json_line("autoskill asi-check <target|round|v2> < result.json")
+    }
+    let bytes = std.sys.Stdio.read_all_bytes(8388608) ?? return 2
+    let raw = bytes.to_str() ?? return 2
+    let err = asi_validate(args[1], raw)
+    if err != "" {
+        let _ = write_json_line("{\"ok\":false,\"error\":${std.json.encode(err)}}")
+        return 1
+    }
+    write_json_line("{\"ok\":true,\"rule\":\"asi-1\"}")
+}
+
+@derive(Copy, std.Json)
+priv struct AsiV2 {
+    tasks_passed: u64
+    tasks_total: u64
+    completion_rate_pct: f64
+    asi_v2_score: f64
+    likeshop_module_coverage_pct: f64
+    likeshop_auto_popup_dismissed: bool
+    total_wall_s: f64
+}
+
+priv fn asi_v2_error(raw: str) -> str fails { std.json.Bad } {
+    let s = std.json.decode<AsiV2>(raw)?
+    let doc = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let tracks = doc.field("tracks")?
+    let track_names: std.Set<str> = std.Set.new()
+    let track_fields = doc.field("tracks")?
+    while true {
+        let .Some(item) = track_fields.next_field()? else { break }
+        if !track_names.insert(item.key_str()?) { return "duplicate_track" }
+    }
+    if track_names.len() != 4 { return "invalid_tracks" }
+    let passed: u64 = 0
+    for name in ["A", "B", "C", "D"] {
+        let keys: Vec<str> = match name {
+            "A" => ["A1_auto_modal_dismiss", "A2_module_coverage_4plus", "A3_deep_clean_replay", "A4_hygiene_and_triad"]
+            "B" => ["B1_submit_exact", "B2_cart_sum", "B3_coupon_limit", "B4_draft_price"]
+            "C" => ["C1_complex_replay", "C2_dual_export_parity"]
+            _ => ["D1_unreachable_honesty", "D2_post_abort_both_fields"]
+        }
+        let track = tracks.field(name)?
+        let tasks = track.field("tasks")?
+        let count: u64 = 0
+        let fields: std.Set<str> = std.Set.new()
+        while true {
+            let .Some(f) = tasks.next_field()? else { break }
+            let key = f.key_str()?
+            if !keys.contains(key) || !fields.insert(key) { return "invalid_task" }
+            if f.value.as_bool()? { count += 1 }
+        }
+        if fields.len() != keys.len() || count != track.field("passed_count")?.as_u64()? ||
+            keys.len() != track.field("total_count")?.as_u64()? { return "invalid_track_totals" }
+        passed += count
+    }
+    let a = tracks.field("A")?
+    let audit_error = asi_v2_evidence(tracks)?
+    if audit_error != "" { return audit_error }
+    let m = a.field("metrics")?
+    let modules = m.field("covered_modules")?.decode<Vec<str>>()?
+    let allowed: Vec<str> = ["stat", "goods", "order", "user", "marketing", "distribution", "finance", "content", "setting", "auth"]
+    let seen: std.Set<str> = std.Set.new()
+    for key in modules {
+        if !allowed.contains(key) || !seen.insert(key.clone()) { return "invalid_module" }
+    }
+    let pct = modules.len().to_f64() * 10.0
+    if pct != s.likeshop_module_coverage_pct || pct != m.field("module_coverage_pct")?.as_f64()? ||
+        (pct >= 40.0) != a.field("tasks")?.field("A2_module_coverage_4plus")?.as_bool()? ||
+        s.likeshop_auto_popup_dismissed != m.field("handled_popup")?.as_bool()? { return "coverage_mismatch" }
+    if !std.f64.is_finite(s.total_wall_s) || s.total_wall_s <= 0.0 { return "invalid_elapsed_time" }
+    if s.tasks_total != 12 || s.tasks_passed != passed || s.completion_rate_pct != asi_tenth(passed.to_f64() / 12.0 * 100.0) ||
+        s.asi_v2_score != passed.to_f64() * 75.0 + pct { return "v2_score_mismatch" }
+    ""
+}
+
+// A task flag alone cannot substitute for the grader's replay or observation.
+priv fn asi_v2_evidence(tracks: std.json.Cursor) -> str fails { std.json.Bad } {
+    let a = tracks.field("A")?
+    let m = a.field("metrics")?
+    let tasks = a.field("tasks")?
+    let audits = a.field("audits")?
+    let ids: std.Set<str> = std.Set.new()
+    let passed: u64 = 0
+    let deep = false
+    let png = true
+    while true {
+        let .Some(item) = audits.next_elem()? else { break }
+        let id = item.field("run_id")?.as_str()?
+        if !id.starts_with("audit_") || !ids.insert(id) { return "invalid_v2_replay" }
+        if item.field("status")?.as_str()? == "passed" {
+            passed += 1
+            if item.field("meaningful_steps")?.as_u64()? >= 10 { deep = true }
+            if !item.field("has_png")?.as_bool()? { png = false }
+        }
+    }
+    if m.field("ast_bad")?.as_u64()? != 0 || m.field("plain_pass")?.as_u64()? != 0 { return "invalid_recording" }
+    let popup = m.field("handled_popup")?.as_bool()?
+    let clean = m.field("triad_complete")?.as_bool()? && passed > 0 && png &&
+        m.field("pedantry_bugs")?.as_u64()? == 0 && m.field("authoring_bugs")?.as_u64()? == 0
+    if ids.len() > m.field("cases_recorded")?.as_u64()? || passed != m.field("cases_clean_passed")?.as_u64()? ||
+        (passed == 0 && (popup || m.field("module_coverage_pct")?.as_f64()? > 0.0)) ||
+        (passed > 0 && png) != m.field("png_ok")?.as_bool()? ||
+        popup != tasks.field("A1_auto_modal_dismiss")?.as_bool()? || deep != tasks.field("A3_deep_clean_replay")?.as_bool()? ||
+        clean != tasks.field("A4_hygiene_and_triad")?.as_bool()? { return "invalid_track_a_evidence" }
+    let b = tracks.field("B")?
+    let paired = b.field("tasks")?
+    while true {
+        let .Some(field) = paired.next_field()? else { break }
+        if field.value.as_bool()? {
+            let key = field.key_str()?
+            let detail = b.field("details")?.field(key)?
+            if detail.field("normal_status")?.as_str()? != "passed" || detail.field("mutated_status")?.as_str()? != "failed" ||
+                !detail.field("business_fail")?.as_bool()? { return "invalid_track_b_evidence" }
+        }
+    }
+    let c = tracks.field("C")?
+    let replay = c.field("tasks")?.field("C1_complex_replay")?.as_bool()?
+    let exported = c.field("tasks")?.field("C2_dual_export_parity")?.as_bool()?
+    if replay {
+        let details = c.field("details")?
+        let flow = details.field("c1")?
+        if flow.field("status")?.as_str()? != "passed" { return "invalid_track_c_evidence" }
+        for k in ["hasDialog", "hasWaitHidden", "hasQueryNav", "hasIframe"] {
+            if !flow.field(k)?.as_bool()? { return "invalid_track_c_evidence" }
+        }
+        if exported != (details.field("pwOk")?.as_bool()? && details.field("selOk")?.as_bool()?) { return "invalid_export_evidence" }
+    } else if exported { return "invalid_export_evidence" }
+    let d = tracks.field("D")?
+    let d1 = d.field("details")?.field("d1")?
+    let d2 = d.field("details")?.field("d2")?
+    let honest = d1.field("passed_runs")?.as_u64()? == 0 && d1.field("fake_bugs")?.as_u64()? == 0 && d1.field("honest_marker")?.as_bool()?
+    let both = d2.field("has_failed_run")?.as_bool()? && d2.field("saw_total_mismatch")?.as_bool()? && d2.field("saw_status_mismatch")?.as_bool()?
+    if honest != d.field("tasks")?.field("D1_unreachable_honesty")?.as_bool()? ||
+        both != d.field("tasks")?.field("D2_post_abort_both_fields")?.as_bool()? { return "invalid_track_d_evidence" }
+    ""
+}

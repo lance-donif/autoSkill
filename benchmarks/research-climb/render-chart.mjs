@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // Renders publication-grade unbounded AutoSkill Research Climb wave curve (SVG + interactive HTML dashboard).
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import { assertAsi } from '../audit.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { computeStabilityWindow } from './score.mjs';
@@ -10,17 +12,34 @@ const HISTORY_PATH = process.env.AUTOSKILL_CLIMB_HISTORY || path.join(__dirname,
 const OUT_SVG = process.env.AUTOSKILL_CLIMB_SVG || path.join(__dirname, 'curve.svg');
 const OUT_HTML = process.env.AUTOSKILL_CLIMB_HTML || path.join(__dirname, 'dashboard.html');
 
-export function loadHistory(filePath = HISTORY_PATH) {
-  if (!fs.existsSync(filePath)) return [];
-  return fs
-    .readFileSync(filePath, 'utf8')
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .map((l) => {
-      try { return JSON.parse(l); } catch { return null; }
-    })
-    .filter(Boolean);
+// These nine pre-audit rows can be displayed but cannot establish stability.
+// Pin their content, never exempt a record based only on its name or timestamp.
+const ARCHIVE_HASH = '5ac05c5880dc1ffcf3f19a7a37b585ba18d3d1ff90169b2ad2bbedd00502793e';
+
+export function loadHistory(filePath = HISTORY_PATH, bin, pending) {
+  const tracked = path.resolve(filePath) === path.join(__dirname, 'history.jsonl');
+  if (!tracked && !fs.existsSync(filePath)) return [];
+  const text = fs.readFileSync(filePath, 'utf8').replaceAll('\r\n', '\n');
+  if (text && !text.endsWith('\n')) throw new Error('Incomplete ASI history line');
+  const lines = text.split('\n').slice(0, -1);
+  const legacy = createHash('sha256').update(lines.slice(0, 9).join('\n') + '\n').digest('hex') === ARCHIVE_HASH;
+  if (tracked && !legacy) throw new Error('Historical ASI archive changed');
+  if (pending) lines.push(JSON.stringify(pending));
+  const ids = new Set();
+  const replays = new Set();
+  return lines.map((line, index) => {
+    const row = JSON.parse(line);
+    if (!row?.run_id || ids.has(row.run_id)) throw new Error('Missing or repeated ASI run_id');
+    ids.add(row.run_id);
+    if (!legacy || index >= 9) {
+      assertAsi('round', row, bin);
+      for (const t of row.per_target) for (const c of t.verified_evidence) for (const id of c.run_ids) {
+        if (replays.has(id)) throw new Error('Reused ASI replay evidence');
+        replays.add(id);
+      }
+    }
+    return row;
+  });
 }
 
 function ema(values, alpha = 0.45) {
@@ -374,8 +393,8 @@ export function buildDashboardHtml(runs) {
 </html>`;
 }
 
-export function renderAll({ historyPath = HISTORY_PATH, outSvg = OUT_SVG, outHtml = OUT_HTML } = {}) {
-  const runs = loadHistory(historyPath);
+export function renderAll({ historyPath = HISTORY_PATH, bin, outSvg = OUT_SVG, outHtml = OUT_HTML } = {}) {
+  const runs = loadHistory(historyPath, bin);
   const svg = buildSvg(runs);
   const html = buildDashboardHtml(runs);
   fs.writeFileSync(outSvg, svg, 'utf8');

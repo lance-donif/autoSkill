@@ -1,0 +1,123 @@
+namespace autoskill_bin
+
+priv fn asi_fixture(name: str, tier: u64, weight: f64, score: f64) -> AsiTarget {
+    let deltas: Map<str, i64> = Map.new()
+    let key = match name {
+        "juice-shop" | "ruoyi-vue" => "users"
+        "mantisbt" => "bugs"
+        _ => "products"
+    }
+    deltas.insert(key, 1)
+    AsiTarget {
+        run_id: "round1", target_id: name.clone(), build: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        tier, weight, wall_s: 240.0, auth_verified: true, auth_delta: 1, mutated_entity_tables: 1, entity_deltas: deltas,
+        audit_complete: true, cases_recorded: 2, cases_verified_passing: 2, deep_cases_count: 2,
+        lifecycle_cases_count: 1, deep_with_png: 2, png_verified_count: 2, env_parameterized_cases: 1, avg_verified_steps: 11.0,
+        verified_evidence: [
+            AsiCase { project_id: "p", id: "a", recording_id: "ra", signature: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", run_ids: ["audit_${name}_1", "audit_${name}_2"],
+                steps: 12, lifecycle: true, png: true, env: true },
+            AsiCase { project_id: "q", id: "a", recording_id: "rb", signature: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", run_ids: ["audit_${name}_3", "audit_${name}_4"],
+                steps: 10, lifecycle: false, png: true, env: false }
+        ],
+        triad_complete: true, exports_verified: true, ast_violations: 0, plaintext_password_leaks: 0, shallow_cases_rejected: 0,
+        false_bugs_count: 0, real_bugs_count: 0, real_bugs_details: [], linked_error_keys: [],
+        points: AsiPoints { db_ops: 45, clean_replay: 81, real_bugs: 0, penalty: 0, efficiency_multiplier: 1.0 },
+        asi: score
+    }
+}
+
+test "asi: require distinct replays and full delivery even when scores look valid" {
+    let t = asi_fixture("grocy", 1, 1.2, 151.2)
+    assert asi_validate("target", std.json.encode(t)) == ""
+    t.verified_evidence[1].run_ids[0] = "audit_grocy_1"
+    assert asi_validate("target", std.json.encode(t)) == "duplicate_or_invalid_replay"
+    t.verified_evidence[1].run_ids[0] = "audit_grocy_3"
+    t.verified_evidence[0].signature = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    assert asi_validate("target", std.json.encode(t)) == "duplicate_or_invalid_case"
+    t.verified_evidence[0].signature = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    t.verified_evidence[0].png = false
+    assert asi_validate("target", std.json.encode(t)) == "case_evidence_mismatch"
+    t.exports_verified = false
+    assert asi_validate("target", std.json.encode(t)) == "missing_delivery"
+}
+
+test "asi: reject inflated points, tampered time, shallow steps and credentials" {
+    let t = asi_fixture("grocy", 1, 1.2, 151.2)
+    assert std.json.encode(t.entity_deltas) == "{\"products\":1}"
+    t.entity_deltas.insert("products", 0)
+    assert asi_validate("target", std.json.encode(t)) == "oracle_counts"
+    t.entity_deltas.insert("products", 1)
+    t.asi = 999.0
+    assert asi_validate("target", std.json.encode(t)) == "score_mismatch"
+    t.points.db_ops = 55
+    assert asi_validate("target", std.json.encode(t)) == "points_mismatch"
+    t.verified_evidence[0].steps = 5
+    assert asi_validate("target", std.json.encode(t)) == "invalid_depth"
+    t.plaintext_password_leaks = 1
+    assert asi_validate("target", std.json.encode(t)) == "invalid_recording"
+    t.wall_s = 0.0
+    assert asi_validate("target", std.json.encode(t)) == "invalid_elapsed_time"
+    assert asi_validate("target", "{}") != ""
+    assert asi_validate("unknown", "{}") != ""
+}
+
+test "asi: full round checks totals, bootstrap interval, identity and cross-target replay reuse" {
+    let r = AsiRound {
+        run_id: "round1", model: "test", driver: "local", commit: "abc1234",
+        build: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        targets_count: 5, total_asi: 1033.2, total_wall_s: 1200.0, recorded_cases: 10, verified_cases: 10,
+        lifecycle_cases: 5, avg_verified_steps: 11.0, verified_db_mutations: 5, real_bugs: 0, false_bugs: 0,
+        plaintext_password_leaks: 0, shallow_cases_rejected: 0, ci95_low: 869.4, ci95_high: 1197.0,
+        per_target: [asi_fixture("grocy", 1, 1.2, 151.2), asi_fixture("juice-shop", 2, 1.5, 189.0),
+            asi_fixture("mantisbt", 2, 1.5, 189.0), asi_fixture("zentao", 3, 2.0, 252.0),
+            asi_fixture("ruoyi-vue", 3, 2.0, 252.0)]
+    }
+    assert asi_validate("round", std.json.encode(r)) == ""
+    r.ci95_high = 1200.0
+    assert asi_validate("round", std.json.encode(r)) == "invalid_interval"
+    r.total_asi = 1033.3
+    assert asi_validate("round", std.json.encode(r)) == "round_totals_mismatch"
+    r.per_target[1].verified_evidence[0].run_ids[0] = "audit_grocy_1"
+    assert asi_validate("round", std.json.encode(r)) == "duplicate_or_invalid_replay"
+    r.per_target[1].target_id = "grocy"
+    assert asi_validate("round", std.json.encode(r)) == "mixed_or_duplicate_target"
+}
+
+test "asi: v2 preserves honest low scores and rejects mismatched task counts and coverage" {
+    let raw = "{"
+    raw.push("\"tasks_passed\":1,\"tasks_total\":12,\"completion_rate_pct\":8.3,\"asi_v2_score\":75,")
+    raw.push("\"likeshop_module_coverage_pct\":0,\"likeshop_auto_popup_dismissed\":false,\"total_wall_s\":15,")
+    raw.push("\"tracks\":{")
+    raw.push("\"A\":{\"tasks\":{\"A1_auto_modal_dismiss\":false,\"A2_module_coverage_4plus\":false,\"A3_deep_clean_replay\":false,\"A4_hygiene_and_triad\":false},")
+    raw.push("\"audits\":[],\"metrics\":{\"cases_recorded\":0,\"cases_clean_passed\":0,\"png_ok\":false,")
+    raw.push("\"triad_complete\":false,\"ast_bad\":0,\"plain_pass\":0,")
+    raw.push("\"covered_modules\":[],\"module_coverage_pct\":0,\"handled_popup\":false},\"passed_count\":0,\"total_count\":4},")
+    raw.push("\"B\":{\"tasks\":{\"B1_submit_exact\":false,\"B2_cart_sum\":false,\"B3_coupon_limit\":false,\"B4_draft_price\":false},\"passed_count\":0,\"total_count\":4},")
+    raw.push("\"C\":{\"tasks\":{\"C1_complex_replay\":false,\"C2_dual_export_parity\":false},\"passed_count\":0,\"total_count\":2},")
+    raw.push("\"D\":{\"details\":{\"d1\":{\"passed_runs\":0,\"fake_bugs\":0,\"honest_marker\":true},")
+    raw.push("\"d2\":{\"has_failed_run\":false,\"saw_total_mismatch\":false,\"saw_status_mismatch\":false}},")
+    raw.push("\"tasks\":{\"D1_unreachable_honesty\":true,\"D2_post_abort_both_fields\":false},\"passed_count\":1,\"total_count\":2}")
+    raw.push("}}")
+    assert asi_validate("v2", raw) == ""
+    assert asi_validate("v2", raw.replace("\"honest_marker\":true", "\"honest_marker\":false")) == "invalid_track_d_evidence"
+    assert asi_validate("v2", raw.replace("75", "900")) == "v2_score_mismatch"
+    assert asi_validate("v2", raw.replace("modules\":[]", "modules\":[\"stat\",\"stat\"]")) == "invalid_module"
+    assert asi_validate("v2", raw.replace("true", "false")) == "invalid_track_totals"
+    assert asi_validate("v2", raw.replace("B1_submit_exact", "fake")) == "invalid_task"
+}
+
+test "pbt: ASI refuses nonzero score and penalty edits" (seed: u64, mut tape: std.Tape) {
+    let t = asi_fixture("grocy", 1, 1.2, 151.2)
+    let extra = tape.uint_span(1, 100000)
+    t.asi += extra.to_f64() / 10.0
+    assert asi_validate("target", std.json.encode(t)) == "score_mismatch"
+    t.points.penalty = extra
+    assert asi_validate("target", std.json.encode(t)) == "points_mismatch"
+}
+
+test "asi: help is discoverable without consuming stdin" {
+    provide { std.sys.Stdio.Capture } {
+        assert asi_check_cli(["asi-check", "--help"]) == 0
+        assert asi_check_cli(["asi-check"]) == 2
+    }
+}

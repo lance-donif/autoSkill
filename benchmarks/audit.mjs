@@ -48,12 +48,17 @@ export function hasRunPng(dataDir, runId, steps) {
 // Check the CLI result against the actual persisted run, including the exact finalized recording.
 // An infrastructure error must never count as an expected business failure in mutation grading.
 export function verifyReplay(dataDir, c, runId, exit, stdout) {
+  let result;
+  try { result = JSON.parse(String(stdout || '').trim().split(/\r?\n/).at(-1)); } catch { /* invalid output */ }
+  return verifyStoredReplay(dataDir, c, runId, exit, result && { ...result, run_id: result.id });
+}
+
+export function verifyStoredReplay(dataDir, c, runId, exit, result) {
   const invalid = (reason) => ({ run_id: runId, exit, status: 'invalid', reason, completed_steps: 0, has_png: false });
   let db;
   try {
-    const result = JSON.parse(String(stdout || '').trim().split(/\r?\n/).at(-1));
     if (!result || (exit !== 0 && exit !== 1) || result.status !== (exit === 0 ? 'passed' : 'failed') ||
-        result.id !== runId || result.project_id !== c.project_id || result.case_id !== c.id || !c.recording_id) {
+        result.run_id !== runId || result.project_id !== c.project_id || result.case_id !== c.id || !c.recording_id) {
       return invalid('invalid_replay_result');
     }
     db = new DatabaseSync(path.join(dataDir, 'autoskill.db'), { readOnly: true });
@@ -182,4 +187,35 @@ export function verifyExport(bin, dataDir, c, framework, file) {
     else execFileSync('python3', ['-I', '-c', 'import sys; compile(sys.stdin.read(), "<export>", "exec")'], options);
     return true;
   } catch { return false; }
+}
+
+// Only accept an explicit decision from a compatible native validator. An old
+// CLI printing help, invalid JSON or an unavailable validator must fail closed.
+export function assertAsi(kind, value, bin) {
+  let output;
+  try {
+    output = execFileSync(process.env.AUTOSKILL_BLOOD_BIN || bin || 'autoskill', ['asi-check', kind], {
+      input: JSON.stringify(value), encoding: 'utf8', timeout: 15000, stdio: 'pipe',
+    });
+  } catch (error) {
+    let reason;
+    try { reason = JSON.parse(error.stdout).error; } catch { /* missing or outdated binary */ }
+    throw new Error('Blood ASI rejected ' + kind + ' / ' +
+      (/^[a-z0-9_]{1,64}$/.test(reason || '') ? reason : 'validator_unavailable'));
+  }
+  let verdict;
+  try { verdict = JSON.parse(output); } catch { throw new Error('Invalid Blood ASI response'); }
+  if (verdict?.ok !== true || verdict.rule !== 'asi-1') throw new Error('Incompatible Blood ASI validator');
+}
+
+export function writeAsiResult(file, kind, value, bin) {
+  const rejected = file.replace(/\.json$/, '.rejected.json');
+  if (fs.existsSync(file) || fs.existsSync(rejected)) throw new Error('Result exists. Use a fresh output directory.');
+  try {
+    assertAsi(kind, value, bin);
+  } catch (error) {
+    fs.writeFileSync(rejected, JSON.stringify({ error: error.message, result: value }, null, 2), { flag: 'wx' });
+    throw error;
+  }
+  fs.writeFileSync(file, JSON.stringify(value, null, 2), { flag: 'wx' });
 }

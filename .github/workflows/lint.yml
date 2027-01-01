@@ -143,6 +143,7 @@ jobs:
           export AUTOSKILL_BLOOD_BIN="$RUNNER_TEMP/autoskill-ci-dev"
           export AUTOSKILL_DATA_DIR="$RUNNER_TEMP/autoskill-ci-data"
           blood build autoskill_bin.main --dev -o "$AUTOSKILL_BLOOD_BIN"
+          node benchmarks/research-climb/run-session.mjs check-history
           node --test --test-concurrency=4 \
             tests/plugin.test.mjs \
             tests/frontend-e2e-contract.test.mjs \

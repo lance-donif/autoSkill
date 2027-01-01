@@ -7,6 +7,7 @@ priv fn banner() -> str {
 priv fn help_text() -> str {
     let s = "autoskill commands:\n"
     s.push("  version | help\n")
+    s.push("  asi-check <target|round|v2> (JSON on stdin)\n")
     s.push("  skills list | get <core|trie|api|design|troubleshoot> [--full]\n")
     s.push("  serve | ui [port] [max_reqs] [data_dir]\n")
     s.push("  project list | add <id> <name> <base_url> | delete <id>\n")
@@ -227,6 +228,7 @@ pub fn main() -> u8 {
             std.sys.Stdio.write_out(help_text()) catch { std.sys.IoError { .. } => return 1 }
             return 0
         }
+        if verb == "asi-check" { return asi_check_cli(args) }
         if verb == "skills" { return skills_cli(args) }
         if verb == "serve" || verb == "ui" {
             let port_u64 = if args.len() >= 2 { std.num.parse_u64(args[1]) ?? 8787 } else { 8787 }

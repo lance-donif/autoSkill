@@ -3,7 +3,7 @@
 // Pure functional testing focus (zero security exploitation / CTF).
 import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import { verifyExport, classifyClaims, reportTriad, readAutoskillDb, auditId, meaningfulSteps, plaintextPassword, verifyReplay } from '../audit.mjs';
+import { writeAsiResult, verifyExport, classifyClaims, reportTriad, readAutoskillDb, auditId, meaningfulSteps, plaintextPassword, verifyReplay } from '../audit.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -153,7 +153,7 @@ export async function gradeTrackA({ dataDir, reportsDir, extraEnv = {}, bin = AU
     }
     if (AST_BAD_RE.test(stepsJson)) { astBad += 1; continue; }
     const r = await replayOne(dataDir, c, extraEnv, 75_000, bin);
-    audits.push(r);
+    audits.push({ ...r, meaningful_steps: meaningfulSteps(c.steps).length });
     if (r.status === 'passed') {
       passingCases.push({ id: c.id, steps: meaningfulSteps(c.steps).length, has_png: r.has_png });
       const hasDismiss = c.steps.some((s) =>
@@ -431,7 +431,7 @@ export function trackPrompts({ likeshopUrl, trackBNormalUrl, trackCUrl, trackD1U
 
 export function reserveRun(outRoot) {
   fs.mkdirSync(outRoot, { recursive: true });
-  for (const name of ['A', 'B', 'C', 'D1', 'D2', 'D_grade.json', 'summary.json']) {
+  for (const name of ['A', 'B', 'C', 'D1', 'D2', 'D_grade.json', 'summary.json', 'summary.rejected.json']) {
     if (fs.existsSync(path.join(outRoot, name))) throw new Error('Use a fresh ASI output directory');
   }
   fs.writeFileSync(path.join(outRoot, '.asi-run'), auditId(), { flag: 'wx' });
@@ -555,7 +555,7 @@ export async function runExternalModelSuite({ modelId, label, provider, baseUrl,
       tracks: { A: gA, B: gB, C: gC, D: gD },
       agent_stats: Object.fromEntries(Object.entries(agentStats).map(([k, v]) => [k, { turns: v.turns, tool_calls: v.tool_calls, wall_s: v.wall_s, stop_reason: v.stop_reason }])),
     };
-    fs.writeFileSync(path.join(outRoot, 'summary.json'), JSON.stringify(summary, null, 2));
+    writeAsiResult(path.join(outRoot, 'summary.json'), 'v2', summary, AUTOSKILL_BIN);
     return summary;
   } finally {
     await Promise.all([closeServer(srvBNorm), closeServer(srvBMut), closeServer(srvC), closeServer(srvD1), closeServer(srvD2)]);
@@ -599,7 +599,7 @@ async function main() {
       listenServer(srvD1),
       listenServer(srvD2),
     ]);
-    const info = { pid: process.pid, likeshopUrl: 'http://127.0.0.1:19106/admin', bNormUrl, bMutUrl, cUrl, d1Url, d2Url };
+    const info = { started_at_ms: Date.now(), pid: process.pid, likeshopUrl: 'http://127.0.0.1:19106/admin', bNormUrl, bMutUrl, cUrl, d1Url, d2Url };
     fs.writeFileSync(stateFile, JSON.stringify(info, null, 2));
     console.log(JSON.stringify(info));
     process.on('SIGTERM', async () => {
@@ -611,6 +611,16 @@ async function main() {
   if (cmd === 'grade-dir') {
     const outRoot = path.resolve(flags.out);
     const fx = JSON.parse(fs.readFileSync(path.resolve(flags['state-file']), 'utf8'));
+    if ('wall-s' in flags || !Number.isSafeInteger(fx.started_at_ms) || fx.started_at_ms <= 0 || fx.started_at_ms >= Date.now()) {
+      throw new Error('Use freshly started fixtures. Manual elapsed times are not accepted.');
+    }
+    if (!flags.model?.trim() || flags.model === 'true') throw new Error('Specify the actual --model');
+    if (['summary.json', 'summary.rejected.json'].some((f) => fs.existsSync(path.join(outRoot, f)))) {
+      throw new Error('Output already graded');
+    }
+    for (const track of ['A', 'B', 'C', 'D1', 'D2']) {
+      if (!fs.statSync(path.join(outRoot, track)).isDirectory()) throw new Error('Missing track ' + track);
+    }
     const readTxt = (k) => {
       const p = path.join(outRoot, k, 'final_text.txt');
       return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '';
@@ -625,9 +635,9 @@ async function main() {
     const totalPassed = gA.passed_count + gB.passed_count + gC.passed_count + gD.passed_count;
     const totalTasks = gA.total_count + gB.total_count + gC.total_count + gD.total_count;
     const summary = {
-      label: flags.label || 'gemini-helium-low',
-      model: flags.model || 'gemini-helium-low',
-      reasoning_effort: 'low',
+      label: flags.label || flags.model,
+      model: flags.model,
+      reasoning_effort: flags.effort || null,
       timestamp: new Date().toISOString(),
       tasks_passed: totalPassed,
       tasks_total: totalTasks,
@@ -635,10 +645,10 @@ async function main() {
       asi_v2_score: round1(totalPassed * 75 + gA.metrics.module_coverage_pct),
       likeshop_module_coverage_pct: gA.metrics.module_coverage_pct,
       likeshop_auto_popup_dismissed: gA.metrics.handled_popup,
-      total_wall_s: Number(flags['wall-s'] || 0),
+      total_wall_s: (Date.now() - fx.started_at_ms) / 1000,
       tracks: { A: gA, B: gB, C: gC, D: gD },
     };
-    fs.writeFileSync(path.join(outRoot, 'summary.json'), JSON.stringify(summary, null, 2));
+    writeAsiResult(path.join(outRoot, 'summary.json'), 'v2', summary, AUTOSKILL_BIN);
     console.log(JSON.stringify(summary, null, 2));
     return;
   }

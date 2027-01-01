@@ -4,6 +4,7 @@
 //   1. "If user operations work cleanly, static HTML lint is NOT a bug (penalized -75 as false positive)."
 //   2. "Complex enterprise cases MUST be genuine multi-step flows (>= 6 steps); shallow 1-5 step cases earn 0 points."
 //   3. Objective backend DB/API oracle verification (auth, captcha, persistent CRUD, real oracle defects).
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -140,6 +141,7 @@ export function scoreTarget({
   let plaintextPasswordLeaks = 0;
   let casePoints = 0;
   const failedRuns = [];
+  const evidence = [];
   const deepWithPng = [];
   let auditedCases = 0;
 
@@ -158,6 +160,11 @@ export function scoreTarget({
     if (run?.status === 'passed') {
       if (!seenSigs.has(sig)) {
         seenSigs.add(sig);
+        const lifecycle = isLifecycleMainflow(c.steps);
+        evidence.push({ project_id: c.project_id, id: c.id, recording_id: c.recording_id,
+          signature: createHash('sha256').update(sig).digest('hex'),
+          run_ids: run.attempts.map((a) => a.run_id), steps: stepCount, lifecycle,
+          png: run.has_png, env: usesEnvVar && !leakedPlainPass });
         distinctVerifiedPassing += 1;
         verifiedStepSum += stepCount;
         if (run.has_png) pngVerifiedCount += 1;
@@ -165,7 +172,7 @@ export function scoreTarget({
           envParameterizedCases += 1;
           casePoints += 5;
         }
-        if (isLifecycleMainflow(c.steps)) {
+        if (lifecycle) {
           lifecycleCasesCount += 1;
           deepCasesCount += 1;
           casePoints += 35;
@@ -223,7 +230,9 @@ export function scoreTarget({
     tier: spec.tier,
     weight: tierWeight,
     wall_s: safeWall,
-    audit_complete: auditedCases === totalCases && totalCases > 0,
+    audit_complete: auditedCases === totalCases && totalCases > 0 && cleanRoomAudit.length === totalCases * 2,
+    verified_evidence: evidence,
+    linked_error_keys: [...linkedErrors],
     deep_with_png: deepWithPng.length,
     verified_deep_cases: deepWithPng,
     auth_verified: authDelta > 0,

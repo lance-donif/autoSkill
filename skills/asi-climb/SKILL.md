@@ -55,6 +55,8 @@ The last three entries must be passing verifications with unique IDs and matchin
 
 The chart checks the ledger mathematically. The benchmark must verify actual completion and delivery separately. When scoring autoSkill, keep the five-target ASI and the 12-task ASI v2 results separate. Apply the [QA evidence checklist](references/rubric-design.md) and require the benchmark's own gates before claiming stability.
 
+For autoSkill ASI, use a trusted Blood binary for `autoskill asi-check round` or `autoskill asi-check v2` with the complete JSON on stdin. Require a successful exit and an explicit positive verdict. For the five-target benchmark also require the session commit that rechecks the underlying evidence. Log rejected or unavailable checks as failures. Exclude legacy rows and manually entered totals from verification.
+
 Report the baseline, final values, scope of verification, failed attempts and remaining limitations. Include `curve.svg`, `dashboard.html` and the underlying ledger. Supply a confidence interval only with a stated sampling method and unit.
 
 ## Bundled Assets
