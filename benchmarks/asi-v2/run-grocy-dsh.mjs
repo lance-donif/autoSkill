@@ -3,13 +3,13 @@
  * 4-shard concurrent DSH (DeepSeek-V4.1-Flash-1017) functional benchmark on Grocy Master Data & Stock.
  * Runs all 4 sub-modules concurrently in isolated sessions/data dirs, then clean-room replays & grades every case.
  */
-import { execFile, spawn } from 'node:child_process';
-import { promisify } from 'node:util';
+import { spawn } from 'node:child_process';
+import { readAutoskillDb, reportTriad, meaningfulSteps } from '../audit.mjs';
+import { findReportsDir, replayOne } from './suite.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const execFileAsync = promisify(execFile);
 const HOME = process.env.HOME;
 const LOCAL_BIN = path.join(HOME, '.local', 'bin');
 const SKILL_DIR = path.join(HOME, '.dsh', 'skills', 'autoskill');
@@ -122,38 +122,20 @@ function runShard(shard) {
 }
 
 async function gradeGrocyDir(label, dataDir, repDir) {
-  const env = {
-    ...process.env,
-    AUTOSKILL_DATA_DIR: dataDir,
-    AUTOSKILL_PKG_DIR: SKILL_DIR,
-    AUTOSKILL_BROWSER_CLI_BIN: '/home/antigravity/.local/share/autoskill-tools/bin/agent-browser',
-    AUTOSKILL_BROWSER_PATH: '/usr/bin/google-chrome',
-    GROCY_USER: 'admin',
-    GROCY_PASS: 'admin',
-  };
-  let cases = [];
-  try {
-    const { stdout } = await execFileAsync(BIN, ['case', 'list', 'grocy_stock'], { env, encoding: 'utf8', timeout: 15_000 });
-    cases = JSON.parse(stdout).items || [];
-  } catch {}
+  const credentials = { AUTOSKILL_ROOT: SKILL_DIR, GROCY_USER: 'admin', GROCY_PASS: 'admin' };
+  const cases = readAutoskillDb(dataDir).cases.filter((c) => c.project_id === 'grocy_stock');
   const results = [];
   let passed = 0;
   let totalSteps = 0;
   for (const c of cases) {
-    const rid = `audit_grocy_${Date.now().toString(36)}_${c.id}`.slice(0, 60);
-    try {
-      const { stdout } = await execFileAsync(BIN, ['replay', 'grocy_stock', c.id, rid], { env, encoding: 'utf8', timeout: 120_000 });
-      const j = JSON.parse(stdout.trim().split('\n').pop());
-      const ok = j.status === 'passed';
-      if (ok) { passed += 1; totalSteps += Number(j.completed_steps || 0); }
-      results.push({ case_id: c.id, status: j.status, steps: j.completed_steps || 0, reason: j.reason || '' });
-    } catch (e) {
-      const out = String(e.stdout || e.stderr || e.message).trim().split('\n').pop();
-      results.push({ case_id: c.id, status: 'failed', steps: 0, reason: out.slice(0, 120) });
+    const r = await replayOne(dataDir, c, credentials, 120_000, BIN);
+    if (r.status === 'passed') {
+      passed++;
+      totalSteps += meaningfulSteps(c.steps).length;
     }
+    results.push({ case_id: c.id, run_id: r.run_id, status: r.status, steps: r.completed_steps, reason: r.reason });
   }
-  const repFiles = fs.existsSync(repDir) ? fs.readdirSync(repDir) : [];
-  const triad = repFiles.some((f) => f.includes('测试简报') || f.includes('测试报告')) && repFiles.some((f) => f.includes('测试用例')) && repFiles.some((f) => f.includes('Bug'));
+  const triad = reportTriad(findReportsDir(dataDir, repDir));
   return { label, recorded: cases.length, passed, totalSteps, triad, results };
 }
 

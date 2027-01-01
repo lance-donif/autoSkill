@@ -217,7 +217,7 @@ export function buildDashboardHtml(runs) {
         <div class="t-head">
           <div>
             <div class="t-name">${esc(t.target_name)}</div>
-            <div class="t-meta">Tier ${t.tier} (${t.weight}x) · ${t.wall_s}s · Deep Cases ${t.cases_verified_passing}/${t.cases_recorded} (avg ${t.avg_verified_steps || 0} steps)</div>
+            <div class="t-meta">Tier ${t.tier} (${t.weight}x) · ${t.wall_s}s · Verified Cases ${t.cases_verified_passing}/${t.cases_recorded} (avg ${t.avg_verified_steps || 0} steps)</div>
           </div>
           <div class="t-asi">${Number(t.asi).toFixed(1)}</div>
         </div>
@@ -333,8 +333,8 @@ export function buildDashboardHtml(runs) {
     </div>
     <div class="kpi">
       <div class="kpi-label">3-Run Stability Gate</div>
-      <div class="kpi-val" style="color:${stab.stable ? 'var(--green)' : 'var(--amber)'}">${stab.stable ? 'STABLE' : (stab.ready ? `CV ${stab.cv_pct}%` : `${runs.length}/3`)}</div>
-      <div class="kpi-sub">${stab.ready ? `Mean ${stab.mean_asi} ± ${stab.stddev_asi} (spread ${stab.spread_pct}%)` : 'Need 3 consecutive stable runs'}</div>
+      <div class="kpi-val" style="color:${stab.stable ? 'var(--green)' : 'var(--amber)'}">${stab.stable ? 'STABLE' : (stab.ready ? `CV ${stab.cv_pct}%` : 'UNVERIFIED')}</div>
+      <div class="kpi-sub">${stab.ready ? `Mean ${stab.mean_asi} ± ${stab.stddev_asi} (spread ${stab.spread_pct}%)` : 'Need three complete, comparable rounds'}</div>
     </div>
   </div>
 

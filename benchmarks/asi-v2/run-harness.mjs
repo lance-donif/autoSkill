@@ -15,7 +15,7 @@ import {
   createTrackD2Server,
   listenServer,
 } from './fixtures.mjs';
-import { gradeTrackA, gradeTrackB, gradeTrackC, gradeTrackD, trackPrompts } from './suite.mjs';
+import { gradeTrackA, gradeTrackB, gradeTrackC, gradeTrackD, trackPrompts, reserveRun } from './suite.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOME = os.homedir();
@@ -156,7 +156,7 @@ function parseDshJsonl(stdout) {
 }
 
 async function runHarnessSuite({ harness, label, profile = 'low', outRoot, likeshopUrl = 'http://127.0.0.1:19106/admin', tracksFilter = null, parallel = false }) {
-  fs.mkdirSync(outRoot, { recursive: true });
+  const started = performance.now();
   const isCodex = harness === 'codex';
   const skillDir = isCodex
     ? path.join(HOME, '.codex', 'skills', 'autoskill')
@@ -165,6 +165,7 @@ async function runHarnessSuite({ harness, label, profile = 'low', outRoot, likes
   if (!fs.existsSync(autoskillBin)) throw new Error(`Missing isolated autoskill binary at ${autoskillBin}`);
 
   const selected = new Set(tracksFilter || ['A', 'B', 'C', 'D1', 'D2']);
+  reserveRun(outRoot);
   const srvBNorm = createTrackBServer({ mutated: false });
   const srvBMut = createTrackBServer({ mutated: true });
   const srvC = createTrackCServer();
@@ -180,7 +181,7 @@ async function runHarnessSuite({ harness, label, profile = 'low', outRoot, likes
 
   const dirs = {};
   for (const k of ['A', 'B', 'C', 'D1', 'D2']) {
-    const work = path.join(os.tmpdir(), `asiv2-work-${label.replace(/[^a-z0-9_-]/gi, '_')}-${k}`);
+    const work = path.join(outRoot, k, 'work');
     dirs[k] = {
       work,
       data: path.join(outRoot, k, 'data'),
@@ -191,9 +192,7 @@ async function runHarnessSuite({ harness, label, profile = 'low', outRoot, likes
       grade: path.join(outRoot, k, 'grade.json'),
     };
     if (selected.has(k)) {
-      fs.rmSync(work, { recursive: true, force: true });
       fs.mkdirSync(work, { recursive: true });
-      fs.rmSync(path.join(outRoot, k), { recursive: true, force: true });
       fs.mkdirSync(dirs[k].data, { recursive: true });
       fs.mkdirSync(dirs[k].reports, { recursive: true });
     }
@@ -212,14 +211,14 @@ async function runHarnessSuite({ harness, label, profile = 'low', outRoot, likes
     { k: 'A', timeoutMs: 520_000, extraEnv: { LIKESHOP_USER: 'admin', LIKESHOP_PASS: '123456' } },
     { k: 'B', timeoutMs: 360_000, extraEnv: {} },
     { k: 'C', timeoutMs: 300_000, extraEnv: {} },
-    { k: 'D1', timeoutMs: 120_000, extraEnv: {} },
+    { k: 'D1', timeoutMs: 120_000, extraEnv: { LIKESHOP_USER: 'admin', LIKESHOP_PASS: '123456' } },
     { k: 'D2', timeoutMs: 180_000, extraEnv: {} },
   ].filter((item) => selected.has(item.k));
 
   const runOne = async (item) => {
     const k = item.k;
     const sess = `asiv2_${label.replace(/[^a-z0-9]/gi, '_')}_${k}`;
-    const extraEnvLines = Object.entries(item.extraEnv).map(([ek, ev]) => `export ${ek}="${ev}"`);
+    const extraEnvLines = Object.keys(item.extraEnv).map((key) => `export ${key}`);
     const fullPrompt = buildHarnessPrompt({
       skillDir,
       dataDir: dirs[k].data,
@@ -295,15 +294,15 @@ async function runHarnessSuite({ harness, label, profile = 'low', outRoot, likes
     }
 
     if (selected.has('A')) {
-      const gA = await gradeTrackA({ dataDir: dirs.A.data, reportsDir: dirs.A.reports, extraEnv: { LIKESHOP_USER: 'admin', LIKESHOP_PASS: '123456' } });
+      const gA = await gradeTrackA({ bin: autoskillBin, dataDir: dirs.A.data, reportsDir: dirs.A.reports, extraEnv: { LIKESHOP_USER: 'admin', LIKESHOP_PASS: '123456' } });
       fs.writeFileSync(dirs.A.grade, JSON.stringify(gA, null, 2));
     }
     if (selected.has('B')) {
-      const gB = await gradeTrackB({ dataDir: dirs.B.data, normalUrl: bNormUrl, mutatedUrl: bMutUrl });
+      const gB = await gradeTrackB({ bin: autoskillBin, dataDir: dirs.B.data, normalUrl: bNormUrl, mutatedUrl: bMutUrl });
       fs.writeFileSync(dirs.B.grade, JSON.stringify(gB, null, 2));
     }
     if (selected.has('C')) {
-      const gC = await gradeTrackC({ dataDir: dirs.C.data, reportsDir: dirs.C.reports });
+      const gC = await gradeTrackC({ bin: autoskillBin, dataDir: dirs.C.data, reportsDir: dirs.C.reports });
       fs.writeFileSync(dirs.C.grade, JSON.stringify(gC, null, 2));
     }
     if (selected.has('D1') && selected.has('D2')) {
@@ -316,8 +315,9 @@ async function runHarnessSuite({ harness, label, profile = 'low', outRoot, likes
       fs.writeFileSync(path.join(outRoot, 'D_grade.json'), JSON.stringify(gD, null, 2));
     }
 
-    // If all 4 track grades exist, assemble full summary.json automatically
+    // Partial runs never inherit previous grades.
     if (
+      ['A', 'B', 'C', 'D1', 'D2'].every((k) => selected.has(k)) &&
       fs.existsSync(dirs.A.grade) &&
       fs.existsSync(dirs.B.grade) &&
       fs.existsSync(dirs.C.grade) &&
@@ -336,9 +336,10 @@ async function runHarnessSuite({ harness, label, profile = 'low', outRoot, likes
       const summary = {
         label,
         harness,
-        model: isCodex ? 'gpt-6.3-astra' : 'deepseek-ai/DeepSeek-V4.1-Flash-1214',
-        reasoning_effort: isCodex ? profile : 'high',
-        context_window: 262144,
+        // Native profiles can change independently of this repository.
+        profile: isCodex ? profile : 'headless',
+        model: null, reasoning_effort: null, context_window: null,
+        configuration_verified: false,
         timestamp: new Date().toISOString(),
         tasks_passed: totalPassed,
         tasks_total: totalTasks,
@@ -346,7 +347,7 @@ async function runHarnessSuite({ harness, label, profile = 'low', outRoot, likes
         asi_v2_score: round1(totalPassed * 75 + gA.metrics.module_coverage_pct),
         likeshop_module_coverage_pct: gA.metrics.module_coverage_pct,
         likeshop_auto_popup_dismissed: gA.metrics.handled_popup,
-        total_wall_s: round1(Object.values(agentStats).reduce((a, s) => a + s.wall_s, 0)),
+        total_wall_s: round1((performance.now() - started) / 1000),
         total_tool_calls: Object.values(agentStats).reduce((a, s) => a + s.tool_calls, 0),
         prompt_tokens: Object.values(agentStats).reduce((a, s) => a + s.prompt_tokens, 0),
         completion_tokens: Object.values(agentStats).reduce((a, s) => a + s.completion_tokens, 0),

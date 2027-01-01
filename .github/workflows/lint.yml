@@ -156,6 +156,7 @@ jobs:
             tests/report.test.mjs \
             tests/skill.test.mjs \
             tests/skills-formal.test.mjs \
+            tests/asi-audit.test.mjs \
             tests/regression-guards.test.mjs \
             tests/skills-model.test.mjs \
             tests/dsh-formal.test.mjs \

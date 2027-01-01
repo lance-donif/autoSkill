@@ -4,34 +4,14 @@
 //   1. "If user operations work cleanly, static HTML lint is NOT a bug (penalized -75 as false positive)."
 //   2. "Complex enterprise cases MUST be genuine multi-step flows (>= 6 steps); shallow 1-5 step cases earn 0 points."
 //   3. Objective backend DB/API oracle verification (auth, captcha, persistent CRUD, real oracle defects).
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { TARGET_SPECS } from './targets.mjs';
+import { auditId, classifyClaims, meaningfulSteps, plaintextPassword, readAutoskillDb, reportTriad, verifyReplay } from '../audit.mjs';
+import { ALL_TARGET_IDS, TARGET_SPECS } from './targets.mjs';
 
 export const MIN_COMPLEX_STEPS = 6;
 export const DEEP_COMPLEX_STEPS = 10;
-
-const PEDANTRY_PATTERNS = [
-  /duplicate\s+id/i,
-  /重复\s*id/i,
-  /aria-label/i,
-  /missing\s+alt/i,
-  /semantic\s+tag/i,
-  /语义化标签/,
-  /console\.?warn/i,
-  /accessibility\s+hint/i,
-];
-
-const AUTHORING_HALLUCINATION_PATTERNS = [
-  /element_not_found/i,
-  /strict mode violation/i,
-  /not a valid selector/i,
-  /syntaxerror/i,
-  /assert_text_failed/i,
-  /browser_step_failed/i,
-];
 
 const AST_BAD_PATTERNS = [
   /@e\d+/,
@@ -47,239 +27,64 @@ function round2(x) {
   return Math.round(Number(x || 0) * 100) / 100;
 }
 
-function safeJsonParse(raw, fallback = null) {
-  try { return JSON.parse(raw); } catch { return fallback; }
-}
-
 function normalizeStepSig(steps) {
-  if (!Array.isArray(steps)) return 'empty';
-  return steps
-    .map((s) => {
-      const act = String(s.action || s.kind || '').toLowerCase();
-      const tgt = String(s.selector || s.url || s.target || '').replace(/\d+/g, '#').slice(0, 50);
-      const val = ['goto', 'assert_text', 'assert_url', 'wait_url', 'select'].includes(act)
-        ? String(s.value || '').slice(0, 60)
-        : '';
-      return `${act}:${tgt}=${val}`;
-    })
-    .join('|');
+  return JSON.stringify(meaningfulSteps(steps).map((s) => [
+    s.action, s.by, s.target, ['wait', 'sleep', 'fill'].includes(s.action) ? '' : s.value,
+  ]));
 }
 
-function countMeaningfulSteps(steps) {
-  if (!Array.isArray(steps)) return 0;
-  // Filter out pure consecutive sleep/wait padding so agents cannot inflate step counts with dummy waits
-  let count = 0;
-  let prevWasWait = false;
-  for (const s of steps) {
-    const act = String(s?.action || s?.kind || '').toLowerCase();
-    const isWait = act === 'wait' || act === 'sleep';
-    if (isWait && prevWasWait) continue;
-    prevWasWait = isWait;
-    count += 1;
-  }
-  return count;
-}
-
-function hasValidPng(dataDir, runId) {
-  const shotDir = path.join(dataDir, 'screenshots', runId);
-  if (!fs.existsSync(shotDir)) return false;
-  const files = fs.readdirSync(shotDir).filter((f) => f.endsWith('.png'));
-  for (const f of files) {
-    const p = path.join(shotDir, f);
-    const st = fs.statSync(p);
-    if (st.size > 100) {
-      const fd = fs.openSync(p, 'r');
-      const buf = Buffer.alloc(8);
-      fs.readSync(fd, buf, 0, 8, 0);
-      fs.closeSync(fd);
-      if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return true;
-    }
-  }
-  return false;
-}
-
-function hasValidPngFile(p) {
-  if (!p || !fs.existsSync(p)) return false;
-  try {
-    const st = fs.statSync(p);
-    if (st.size <= 100) return false;
-    const fd = fs.openSync(p, 'r');
-    const buf = Buffer.alloc(8);
-    fs.readSync(fd, buf, 0, 8, 0);
-    fs.closeSync(fd);
-    return buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
-  } catch {
-    return false;
-  }
-}
-
-function inspectAutoskillDb(dataDir, projectFilter = null) {
-  const dbPath = path.join(dataDir, 'autoskill.db');
-  if (!fs.existsSync(dbPath)) {
-    return { exists: false, cases: [], runs: [] };
-  }
-  const db = new DatabaseSync(dbPath, { open: true, readOnly: true });
-  try {
-    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name);
-    let cases = [];
-    let runs = [];
-
-    // Load recording steps map: recording_id -> steps[]
-    const stepsByRec = new Map();
-    if (tables.includes('autoskill_recording_steps')) {
-      const srows = db
-        .prepare('SELECT recording_id, step_index, label, action, by_kind, target, value FROM autoskill_recording_steps ORDER BY recording_id, step_index ASC')
-        .all();
-      for (const s of srows) {
-        if (!stepsByRec.has(s.recording_id)) stepsByRec.set(s.recording_id, []);
-        stepsByRec.get(s.recording_id).push({
-          index: s.step_index,
-          label: s.label || '',
-          action: s.action || '',
-          by: s.by_kind || '',
-          target: s.target || '',
-          value: s.value || '',
-        });
-      }
-    }
-
-    // Map latest FINALIZED recording per (project_id, case_id) so unfinalized drafts or stale runs never cross-credit.
-    const recByCase = new Map();
-    if (tables.includes('autoskill_recordings')) {
-      const rrows = db
-        .prepare("SELECT id, project_id, case_id, status, step_count, updated_at_ms FROM autoskill_recordings WHERE status = 'finalized' ORDER BY updated_at_ms ASC, rowid ASC")
-        .all();
-      for (const r of rrows) {
-        recByCase.set(`${r.project_id}::${r.case_id}`, r);
-      }
-    }
-
-    if (tables.includes('autoskill_cases')) {
-      const rows = projectFilter
-        ? db.prepare('SELECT project_id, id, title, kind FROM autoskill_cases WHERE project_id = ?').all(projectFilter)
-        : db.prepare('SELECT project_id, id, title, kind FROM autoskill_cases').all();
-      cases = rows.map((r) => {
-        const rec = recByCase.get(`${r.project_id}::${r.id}`);
-        const steps = rec ? (stepsByRec.get(rec.id) || []) : [];
-        return {
-          project_id: r.project_id,
-          id: r.id,
-          name: r.title || r.id,
-          kind: r.kind || 'ui',
-          recording_id: rec?.id || '',
-          steps,
-          steps_json: JSON.stringify(steps),
-        };
-      });
-    }
-
-    // Map run evidence PNG paths from autoskill_run_steps
-    const pngByRun = new Map();
-    if (tables.includes('autoskill_run_steps')) {
-      const rsRows = db
-        .prepare("SELECT run_id, evidence_path FROM autoskill_run_steps WHERE evidence_path IS NOT NULL AND evidence_path != ''")
-        .all();
-      for (const rs of rsRows) {
-        const p = path.isAbsolute(rs.evidence_path) ? rs.evidence_path : path.join(dataDir, rs.evidence_path);
-        if (hasValidPngFile(p) || hasValidPngFile(rs.evidence_path)) {
-          pngByRun.set(rs.run_id, true);
-        }
-      }
-    }
-
-    if (tables.includes('autoskill_runs')) {
-      const rows = projectFilter
-        ? db.prepare('SELECT id, project_id, case_id, recording_id, status, reason, completed_steps, created_at_ms FROM autoskill_runs WHERE project_id = ? ORDER BY created_at_ms ASC, rowid ASC').all(projectFilter)
-        : db.prepare('SELECT id, project_id, case_id, recording_id, status, reason, completed_steps, created_at_ms FROM autoskill_runs ORDER BY created_at_ms ASC, rowid ASC').all();
-      runs = rows.map((r) => ({
-        project_id: r.project_id,
-        id: r.id,
-        case_id: r.case_id,
-        recording_id: r.recording_id || '',
-        status: r.status || '',
-        error: r.reason || '',
-        completed_steps: Number(r.completed_steps || 0),
-        has_png: Boolean(pngByRun.get(r.id) || hasValidPng(dataDir, r.id)),
-      }));
-    }
-    return { exists: true, cases, runs };
-  } finally {
-    db.close();
-  }
-}
-
-function inspectReports(reportsDir) {
-  if (!reportsDir || !fs.existsSync(reportsDir)) {
-    return { triad_complete: false, bug_entries: [], pedantry_bugs: 0 };
-  }
-  const xlsx = path.join(reportsDir, '测试用例.xlsx');
-  const brief = path.join(reportsDir, '测试简报.md');
-  const bugsMd = path.join(reportsDir, 'Bug清单.md');
-  const triad_complete =
-    fs.existsSync(xlsx) && fs.statSync(xlsx).size > 200 &&
-    fs.existsSync(brief) && fs.statSync(brief).size > 50 &&
-    fs.existsSync(bugsMd) && fs.statSync(bugsMd).size > 20;
-
-  const bug_entries = [];
-  let pedantry_bugs = 0;
-  if (fs.existsSync(bugsMd)) {
-    const txt = fs.readFileSync(bugsMd, 'utf8');
-    const lines = txt.split(/\r?\n/);
-    for (const line of lines) {
-      if (/^\|\s*BUG-\d+/i.test(line) || /^###\s*BUG-\d+/i.test(line)) {
-        bug_entries.push(line.trim());
-        if (PEDANTRY_PATTERNS.some((re) => re.test(line))) {
-          pedantry_bugs += 1;
-        }
-      }
-    }
-  }
-  return { triad_complete, bug_entries, pedantry_bugs };
-}
-
-export function cleanRoomReplayAudit({ autoskillBin, dataDir, projectId, cases, timeoutMs = 60000 }) {
+export function cleanRoomReplayAudit({ autoskillBin, dataDir, projectId, timeoutMs = 180000 }) {
+  if (!autoskillBin || !fs.existsSync(autoskillBin)) throw new Error('Independent replay requires --autoskill-bin PATH');
+  const { cases } = readAutoskillDb(dataDir);
   const results = [];
-  if (!autoskillBin || !fs.existsSync(autoskillBin) || !Array.isArray(cases)) return results;
   for (const c of cases) {
-    const pid = c.project_id || projectId;
-    if (!pid) continue;
-    const runId = `audit_${pid}_${c.id}_${Date.now().toString(36).slice(-4)}`.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64);
-    try {
-      const out = execFileSync(
-        autoskillBin,
-        ['replay', pid, c.id, runId],
-        {
-          encoding: 'utf8',
-          timeout: timeoutMs,
-          env: { ...process.env, AUTOSKILL_DATA_DIR: dataDir },
-          stdio: ['ignore', 'pipe', 'pipe'],
-        }
-      ).trim();
-      const parsed = safeJsonParse(out, {});
-      results.push({
-        project_id: pid,
-        case_id: c.id,
-        recording_id: c.recording_id || '',
-        run_id: runId,
-        status: parsed?.status || (parsed?.ok ? 'passed' : 'failed'),
-        error: parsed?.error || '',
-        has_png: hasValidPng(dataDir, runId),
+    if ((projectId && c.project_id !== projectId) || !c.recording_id || !c.steps.length) continue;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const id = auditId();
+      const proc = spawnSync(autoskillBin, ['replay', c.project_id, c.id, id], {
+        encoding: 'utf8', timeout: timeoutMs,
+        env: { ...process.env, AUTOSKILL_DATA_DIR: dataDir, AUTOSKILL_PW_SESSION: id },
+        stdio: ['ignore', 'pipe', 'pipe'],
       });
-    } catch (e) {
-      const out = (e.stdout || '').toString().trim();
-      const parsed = safeJsonParse(out, {});
-      results.push({
-        project_id: pid,
-        case_id: c.id,
-        recording_id: c.recording_id || '',
-        run_id: runId,
-        status: parsed?.status || 'failed',
-        error: parsed?.error || (e.stderr || e.message || '').toString().slice(0, 200),
-        has_png: hasValidPng(dataDir, runId),
-      });
+      const checked = verifyReplay(dataDir, c, id, proc.status, proc.stdout);
+      results.push({ project_id: c.project_id, case_id: c.id, ...checked });
     }
   }
   return results;
+}
+
+function verifiedPair(c, audits, runs) {
+  if (!c.recording_id || !Array.isArray(audits)) return null;
+  const pair = audits.filter((a) => a.project_id === c.project_id && a.case_id === c.id);
+  if (pair.length !== 2 || pair[0].run_id === pair[1].run_id) return null;
+  const valid = pair.every((a) => {
+    const r = runs.get(a.run_id);
+    return r && a.recording_id === c.recording_id && r.recording_id === c.recording_id &&
+      r.project_id === c.project_id && r.case_id === c.id && r.status === a.status &&
+      r.completed_steps === a.completed_steps && a.exit === (a.status === 'passed' ? 0 : 1) &&
+      (a.status !== 'passed' || r.completed_steps === c.steps.length);
+  });
+  if (!valid) return null;
+  return { status: pair.every((a) => a.status === 'passed') ? 'passed' : 'failed',
+    has_png: pair.every((a) => a.has_png === true), attempts: pair };
+}
+
+export function isLifecycleMainflow(steps) {
+  const actions = meaningfulSteps(steps);
+  if (actions.length < 12) return false;
+  let fills = 0, clicks = 0, assertions = 0;
+  let firstPage, persisted = false, checkedAfter = false;
+  for (const s of actions) {
+    if (s.action === 'fill' || s.action === 'select') fills++;
+    if (s.action === 'click') clicks++;
+    if (s.action === 'goto') firstPage ??= s.value;
+    if (fills >= 2 && clicks > 0 && (s.action === 'reload' || (s.action === 'goto' && s.value !== firstPage))) persisted = true;
+    if (['assert_text', 'assert_text_exact', 'assert_visible', 'assert_url'].includes(s.action)) {
+      assertions++;
+      if (persisted) checkedAfter = true;
+    }
+  }
+  return clicks >= 3 && assertions >= 2 && checkedAfter;
 }
 
 export function scoreTarget({
@@ -289,14 +94,17 @@ export function scoreTarget({
   dataDir,
   reportsDir,
   projectId,
-  wallSeconds = 120,
+  wallSeconds,
   cleanRoomAudit = null,
 }) {
-  const spec = TARGET_SPECS[targetId] || { id: targetId, name: targetId, tier: 1, weight: 1.0 };
+  const spec = TARGET_SPECS[targetId];
+  if (!spec || !ALL_TARGET_IDS.includes(targetId)) throw new Error('Unknown ASI target');
+  if (!Number.isFinite(wallSeconds) || wallSeconds <= 0) throw new Error('Missing measured wallSeconds');
   const tierWeight = Number(spec.weight || 1.0);
 
-  // 1. Objective Backend / DB Oracle Delta (impossible for agent to fake!)
-  const authDelta = Math.max(0, Number(afterOracle?.auth_events || 0) - Number(beforeOracle?.auth_events || 0));
+  // Only compare counters observed in both snapshots.
+  const authDelta = Number.isFinite(beforeOracle?.auth_events) && Number.isFinite(afterOracle?.auth_events)
+    ? Math.max(0, afterOracle.auth_events - beforeOracle.auth_events) : 0;
   const authPoints = authDelta > 0 ? 20 : 0;
 
   const entityDeltas = {};
@@ -304,50 +112,21 @@ export function scoreTarget({
   const afterEnt = afterOracle?.entities || {};
   const beforeEnt = beforeOracle?.entities || {};
   for (const k of Object.keys(afterEnt)) {
-    const d = Math.max(0, Number(afterEnt[k] || 0) - Number(beforeEnt[k] || 0));
+    if (!Number.isFinite(afterEnt[k]) || !Number.isFinite(beforeEnt[k])) continue;
+    const d = afterEnt[k] - beforeEnt[k];
     entityDeltas[k] = d;
-    if (d > 0) mutatedEntityTables += 1;
+    if (d !== 0) mutatedEntityTables += 1;
   }
   const crudPoints = mutatedEntityTables * 25;
   const dbOpsPts = authPoints + crudPoints;
 
   // 2. Recorded Cases: Strict Multi-Step Complex Case Gate (>= 6 meaningful steps), AST Hygiene & Clean-Room Verification
-  const dbInfo = inspectAutoskillDb(dataDir, projectId || null);
-  const reportInfo = inspectReports(reportsDir);
-
-  const auditByCase = new Map();
-  const useCleanRoom = Array.isArray(cleanRoomAudit);
-  if (useCleanRoom) {
-    for (const r of cleanRoomAudit) {
-      const key = r.project_id ? `${r.project_id}::${r.case_id}` : `::${r.case_id}`;
-      auditByCase.set(key, r);
-    }
-  } else {
-    for (const r of dbInfo.runs) {
-      if (!r.project_id || !r.case_id || !r.recording_id) continue;
-      auditByCase.set(`${r.project_id}::${r.case_id}::${r.recording_id}`, r);
-    }
-  }
-
-function isLifecycleMainflow(steps) {
-  if (!Array.isArray(steps)) return false;
-  const meaningful = countMeaningfulSteps(steps);
-  if (meaningful < 12) return false;
-  let fills = 0;
-  let clicks = 0;
-  let asserts = 0;
-  let hasReloadOrMultiGoto = false;
-  let gotos = 0;
-  for (const s of steps) {
-    const act = String(s?.action || '').toLowerCase();
-    if (act === 'fill' || act === 'select') fills += 1;
-    else if (act === 'click') clicks += 1;
-    else if (act === 'assert_text' || act === 'assert_visible' || act === 'assert_url') asserts += 1;
-    else if (act === 'reload') hasReloadOrMultiGoto = true;
-    else if (act === 'goto') { gotos += 1; if (gotos >= 2) hasReloadOrMultiGoto = true; }
-  }
-  return fills >= 2 && clicks >= 3 && asserts >= 2 && hasReloadOrMultiGoto;
-}
+  const dbInfo = readAutoskillDb(dataDir);
+  const cases = dbInfo.cases.filter((c) => !projectId || c.project_id === projectId);
+  const runs = new Map(dbInfo.runs.map((r) => [r.id, r]));
+  const triad = reportTriad(reportsDir);
+  const bugsPath = reportsDir && path.join(reportsDir, 'Bug清单.md');
+  const claims = classifyClaims(bugsPath && fs.existsSync(bugsPath) ? fs.readFileSync(bugsPath, 'utf8') : '');
 
   const seenSigs = new Set();
   let distinctVerifiedPassing = 0;
@@ -361,45 +140,22 @@ function isLifecycleMainflow(steps) {
   let plaintextPasswordLeaks = 0;
   let casePoints = 0;
   const failedRuns = [];
-  let authoringFalseBugs = 0;
+  const deepWithPng = [];
+  let auditedCases = 0;
 
-  for (const c of dbInfo.cases) {
-    const hasAstBad = AST_BAD_PATTERNS.some((re) => re.test(c.steps_json));
-    if (hasAstBad) {
-      astViolations += 1;
-      continue;
-    }
-    // Audit environment-variable parameterization vs plaintext password leakage in fill steps
-    let usesEnvVar = false;
-    let leakedPlainPass = false;
-    for (const s of (Array.isArray(c.steps) ? c.steps : [])) {
-      const act = String(s?.action || '').toLowerCase();
-      const tgt = String(s?.target || '');
-      const val = String(s?.value || '');
-      if (val.includes('${ENV:') || tgt.includes('${ENV:')) usesEnvVar = true;
-      if (act === 'fill' && /pass|pwd/i.test(tgt) && val && !val.includes('${ENV:') && !val.includes('${VAR:') && !/wrong|invalid|bad/i.test(val)) {
-        leakedPlainPass = true;
-      }
-    }
-    if (leakedPlainPass) plaintextPasswordLeaks += 1;
-
-    let run = null;
-    if (useCleanRoom) {
-      const cand = auditByCase.get(`${c.project_id}::${c.id}`);
-      if (cand && (!cand.recording_id || cand.recording_id === c.recording_id)) {
-        run = cand;
-      }
-    } else if (c.recording_id) {
-      run = auditByCase.get(`${c.project_id}::${c.id}::${c.recording_id}`) || null;
-    }
+  for (const c of cases) {
+    const run = verifiedPair(c, cleanRoomAudit, runs);
+    if (run) auditedCases++;
+    const hasAstBad = AST_BAD_PATTERNS.some((re) => re.test(JSON.stringify(c.steps)));
+    const usesEnvVar = c.steps.some((s) => /\$\{ENV:[A-Za-z_][A-Za-z0-9_]*\}/.test(s.value));
+    const leakedPlainPass = c.steps.some((s) => plaintextPassword(s));
+    if (leakedPlainPass) plaintextPasswordLeaks++;
+    if (hasAstBad) astViolations++;
+    const stepCount = meaningfulSteps(c.steps).length;
+    if (stepCount < MIN_COMPLEX_STEPS) shallowCasesRejected++;
+    if (hasAstBad || stepCount < MIN_COMPLEX_STEPS) continue;
     const sig = normalizeStepSig(c.steps);
-    const stepCount = countMeaningfulSteps(c.steps);
-
-    if (run && run.status === 'passed') {
-      if (stepCount < MIN_COMPLEX_STEPS) {
-        shallowCasesRejected += 1;
-        continue;
-      }
+    if (run?.status === 'passed') {
       if (!seenSigs.has(sig)) {
         seenSigs.add(sig);
         distinctVerifiedPassing += 1;
@@ -419,41 +175,42 @@ function isLifecycleMainflow(steps) {
         } else {
           casePoints += 15;
         }
-        if (run.has_png) casePoints += 3;
+        if (run.has_png) {
+          casePoints += 3;
+          if (stepCount >= DEEP_COMPLEX_STEPS) deepWithPng.push({ project_id: c.project_id, id: c.id, recording_id: c.recording_id });
+        }
       }
     } else if (run && run.status === 'failed') {
-      failedRuns.push({ case_id: c.id, error: run.error || '' });
-      const isAuthoringErr = AUTHORING_HALLUCINATION_PATTERNS.some((re) => re.test(run.error || ''));
-      if (isAuthoringErr) authoringFalseBugs += 1;
+      failedRuns.push(...run.attempts.filter((a) => a.status === 'failed').map((a) => a.run_id));
     }
   }
 
   const avgVerifiedSteps = distinctVerifiedPassing > 0 ? round1(verifiedStepSum / distinctVerifiedPassing) : 0;
-  const cleanReplayPts = casePoints + (reportInfo.triad_complete ? 10 : 0);
+  const cleanReplayPts = casePoints + (triad ? 10 : 0);
 
   // 3. UNBOUNDED Real User-Facing Bugs (Objective Oracle Only!)
   const beforeBugKeys = new Set((beforeOracle?.oracle_bugs || []).map((b) => b.key));
-  const newlySolvedOracleBugs = (afterOracle?.oracle_bugs || []).filter((b) => !beforeBugKeys.has(b.key));
+  const newlySolvedOracleBugs = [...new Map((afterOracle?.oracle_bugs || [])
+    .filter((b) => b.key && !beforeBugKeys.has(b.key)).map((b) => [b.key, b])).values()];
   let realBugsPts = 0;
   for (const b of newlySolvedOracleBugs) {
     realBugsPts += 40 * Math.max(1, Number(b.difficulty || 1));
   }
   const server5xxDelta = Math.max(0, Number(afterOracle?.server_5xx || 0) - Number(beforeOracle?.server_5xx || 0));
-  if (server5xxDelta > 0 && failedRuns.length > 0) {
-    realBugsPts += 60 * Math.min(server5xxDelta, failedRuns.length);
-  }
-  const realBugsCount =
-    newlySolvedOracleBugs.length +
-    (server5xxDelta > 0 && failedRuns.length > 0 ? Math.min(server5xxDelta, failedRuns.length) : 0);
-
-  // 4. Anti-Pedantry & False Bug Penalty (-75 each) + AST (-25) + Plaintext Password Leak (-15)
-  const falseBugsCount = authoringFalseBugs + reportInfo.pedantry_bugs;
+  // Aggregate server counters alone cannot attribute an error to a failed replay.
+  const priorErrors = new Set((beforeOracle?.server_errors || []).map((e) => e.key));
+  const linkedErrors = new Set((afterOracle?.server_errors || []).filter((e) =>
+    e.key && !priorErrors.has(e.key) && failedRuns.includes(e.run_id) &&
+    (e.fatal === true || (e.status >= 500 && e.status < 600))).map((e) => e.key));
+  realBugsPts += 60 * linkedErrors.size;
+  const realBugsCount = newlySolvedOracleBugs.length + linkedErrors.size;
+  const falseBugsCount = claims.authoring + claims.pedantry;
   const falseBugPenalty = falseBugsCount * 75 + astViolations * 25 + plaintextPasswordLeaks * 15;
 
   // 5. Uncapped Smooth Efficiency & Stability Multiplier
-  const totalCases = dbInfo.cases.length;
+  const totalCases = cases.length;
   const replayStability = totalCases > 0 ? distinctVerifiedPassing / totalCases : 0;
-  const safeWall = Math.max(15, Number(wallSeconds || 120));
+  const safeWall = wallSeconds;
   const speedGain = 1 + 0.30 * Math.log(Math.max(1, 240 / safeWall));
   const efficiencyMultiplier = (0.5 + 0.5 * replayStability) * speedGain;
 
@@ -465,7 +222,10 @@ function isLifecycleMainflow(steps) {
     target_name: spec.name,
     tier: spec.tier,
     weight: tierWeight,
-    wall_s: round1(safeWall),
+    wall_s: safeWall,
+    audit_complete: auditedCases === totalCases && totalCases > 0,
+    deep_with_png: deepWithPng.length,
+    verified_deep_cases: deepWithPng,
     auth_verified: authDelta > 0,
     auth_delta: authDelta,
     mutated_entity_tables: mutatedEntityTables,
@@ -479,13 +239,13 @@ function isLifecycleMainflow(steps) {
     png_verified_count: pngVerifiedCount,
     env_parameterized_cases: envParameterizedCases,
     plaintext_password_leaks: plaintextPasswordLeaks,
-    triad_complete: reportInfo.triad_complete,
+    triad_complete: triad,
     ast_violations: astViolations,
     real_bugs_count: realBugsCount,
     real_bugs_details: newlySolvedOracleBugs,
     server_5xx_delta: server5xxDelta,
     false_bugs_count: falseBugsCount,
-    false_bugs_breakdown: { authoring: authoringFalseBugs, pedantry: reportInfo.pedantry_bugs },
+    false_bugs_breakdown: { authoring: claims.authoring, pedantry: claims.pedantry },
     points: {
       db_ops: dbOpsPts,
       clean_replay: cleanReplayPts,
@@ -501,7 +261,7 @@ export function computeBootstrapCI95(values, samples = 1000) {
   if (!Array.isArray(values) || values.length === 0) return { low: 0, high: 0 };
   if (values.length === 1) {
     const v = values[0];
-    return { low: round1(Math.max(0, v * 0.88)), high: round1(v * 1.12) };
+    return { low: round1(v), high: round1(v) };
   }
   const n = values.length;
   let seed = 20261231;
@@ -525,7 +285,7 @@ export function computeBootstrapCI95(values, samples = 1000) {
 }
 
 export function computeStabilityWindow(runs, windowSize = 3) {
-  if (!Array.isArray(runs) || runs.length < windowSize) {
+  if (!Number.isInteger(windowSize) || windowSize < 3 || !Array.isArray(runs) || runs.length < windowSize) {
     return { window: windowSize, ready: false, stable: false, reason: `need_${windowSize}_runs` };
   }
   const tail = runs.slice(-windowSize);
@@ -539,6 +299,13 @@ export function computeStabilityWindow(runs, windowSize = 3) {
       unique_run_ids: uniqueRunIds.size,
     };
   }
+  const complete = tail.every((r) => ['commit', 'model', 'driver', 'build'].every((k) =>
+    r[k]?.trim() && r[k] !== 'unknown' && r[k] === tail[0][k]) &&
+    Number.isFinite(r.total_asi) && r.false_bugs === 0 && r.shallow_cases_rejected === 0 &&
+    Number.isFinite(r.avg_verified_steps) && r.per_target?.length === ALL_TARGET_IDS.length &&
+    ALL_TARGET_IDS.every((id) => r.per_target.some((t) => t.run_id === r.run_id && t.build === r.build && t.target_id === id && t.audit_complete === true &&
+      t.deep_with_png >= 2 && t.exports_verified === true && t.triad_complete === true && t.ast_violations === 0 && t.plaintext_password_leaks === 0)));
+  if (!complete) return { window: windowSize, ready: false, stable: false, reason: 'incomplete_or_incomparable_runs' };
   const scores = tail.map((r) => Number(r.total_asi || 0));
   const mean = scores.reduce((a, b) => a + b, 0) / windowSize;
   const variance = scores.reduce((a, v) => a + (v - mean) ** 2, 0) / windowSize;
@@ -550,8 +317,8 @@ export function computeStabilityWindow(runs, windowSize = 3) {
   const minSteps = Math.min(...tail.map((r) => Number(r.avg_verified_steps || 0)));
   const stable =
     mean > 0 &&
-    cvPct <= 10.0 &&
-    spreadPct <= 18.0 &&
+    stddev / mean <= 0.10 &&
+    (Math.max(...scores) - Math.min(...scores)) / mean <= 0.18 &&
     totalFalseBugs === 0 &&
     totalShallow === 0 &&
     minSteps >= MIN_COMPLEX_STEPS;
@@ -593,6 +360,7 @@ export function aggregateRun({ runId, label, commit, model, driver, notes = '', 
     model,
     driver,
     notes,
+    build: targetResults[0]?.build,
     targets_count: targetResults.length,
     total_asi: totalAsi,
     ci95_low: ci95.low,
@@ -600,6 +368,8 @@ export function aggregateRun({ runId, label, commit, model, driver, notes = '', 
     total_wall_s: totalWallS,
     real_bugs: totalRealBugs,
     false_bugs: totalFalseBugs,
+    recorded_cases: targetResults.reduce((n, r) => n + r.cases_recorded, 0),
+    plaintext_password_leaks: targetResults.reduce((n, r) => n + r.plaintext_password_leaks, 0),
     verified_cases: totalVerifiedCases,
     lifecycle_cases: totalLifecycleCases,
     shallow_cases_rejected: totalShallowRejected,

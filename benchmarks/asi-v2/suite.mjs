@@ -3,6 +3,7 @@
 // Pure functional testing focus (zero security exploitation / CTF).
 import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { verifyExport, classifyClaims, reportTriad, readAutoskillDb, auditId, meaningfulSteps, plaintextPassword, verifyReplay } from '../audit.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -20,7 +21,6 @@ import { runExternalAgent } from './run-agent.mjs';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const PKG_DIR = process.env.AUTOSKILL_PKG_DIR || '/tmp/autoskill-bench-pkg';
 const AUTOSKILL_BIN = path.join(PKG_DIR, 'autoskill');
 const AB_BIN = process.env.AUTOSKILL_BROWSER_CLI_BIN || '/home/antigravity/.local/share/autoskill-tools/bin/agent-browser';
@@ -28,7 +28,6 @@ const CHROME_BIN = process.env.AUTOSKILL_BROWSER_PATH || '/usr/bin/google-chrome
 const NODE_BIN_DIR = path.dirname(process.execPath);
 
 const AST_BAD_RE = /@e\d+|"by"\s*:\s*"ref"|\b1\s*==\s*1\b/;
-const PEDANTRY_RE = /duplicate\s+id|重复\s*id|aria-label|missing\s+alt|语义化标签|console\.?warn/i;
 
 function round1(n) { return Math.round(Number(n || 0) * 10) / 10; }
 
@@ -67,74 +66,22 @@ export function buildSystemPrompt({ dataDir, reportsDir, sessionName, extraEnvLi
   ].join('\n\n');
 }
 
-function readAutoskillDb(dataDir) {
-  const dbPath = path.join(dataDir, 'autoskill.db');
-  if (!fs.existsSync(dbPath)) return { cases: [], runs: [] };
-  const db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+export async function replayOne(dataDir, c, extraEnv = {}, timeoutMs = 60_000, bin = AUTOSKILL_BIN) {
+  const runId = auditId();
   try {
-    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name);
-    const stepsByRec = new Map();
-    if (tables.includes('autoskill_recording_steps')) {
-      for (const s of db.prepare('SELECT recording_id, step_index, action, by_kind, target, value FROM autoskill_recording_steps ORDER BY recording_id, step_index ASC').all()) {
-        if (!stepsByRec.has(s.recording_id)) stepsByRec.set(s.recording_id, []);
-        stepsByRec.get(s.recording_id).push({
-          action: s.action || '',
-          by: s.by_kind || '',
-          target: s.target || '',
-          value: s.value || '',
-        });
-      }
-    }
-    const recByCase = new Map();
-    if (tables.includes('autoskill_recordings')) {
-      for (const r of db.prepare("SELECT id, project_id, case_id FROM autoskill_recordings WHERE status = 'finalized' ORDER BY updated_at_ms ASC, rowid ASC").all()) {
-        recByCase.set(`${r.project_id}::${r.case_id}`, r.id);
-      }
-    }
-    const cases = tables.includes('autoskill_cases')
-      ? db.prepare('SELECT project_id, id, title FROM autoskill_cases').all().map((c) => {
-          const recId = recByCase.get(`${c.project_id}::${c.id}`) || '';
-          const steps = recId ? (stepsByRec.get(recId) || []) : [];
-          return { ...c, recording_id: recId, steps };
-        })
-      : [];
-    const runs = tables.includes('autoskill_runs')
-      ? db.prepare('SELECT id, project_id, case_id, recording_id, status, reason, completed_steps FROM autoskill_runs ORDER BY created_at_ms ASC, rowid ASC').all()
-      : [];
-    return { cases, runs };
-  } finally {
-    db.close();
-  }
-}
-
-async function replayOne(dataDir, projectId, caseId, runId, extraEnv = {}, timeoutMs = 60_000) {
-  try {
-    const { stdout } = await execFileAsync(AUTOSKILL_BIN, ['replay', projectId, caseId, runId], {
+    const { stdout } = await execFileAsync(bin, ['replay', c.project_id, c.id, runId], {
       encoding: 'utf8',
       timeout: timeoutMs,
-      env: baseEnv(dataDir, `audit_${runId}`, extraEnv),
+      env: baseEnv(dataDir, runId, { ...extraEnv, AUTOSKILL_ROOT: path.dirname(bin) }),
       maxBuffer: 10 * 1024 * 1024,
     });
-    const out = String(stdout || '').trim();
-    const json = JSON.parse(out.split(/\r?\n/).reverse().find((l) => l.trim().startsWith('{')) || '{}');
-    if (json.status !== 'passed') {
-      return { exit: 0, status: json.status || 'failed', reason: json.reason || 'missing_replay_status', completed_steps: Number(json.completed_steps || 0) };
-    }
-    return { exit: 0, status: 'passed', reason: json.reason || '', completed_steps: Number(json.completed_steps || 0) };
+    return verifyReplay(dataDir, c, runId, 0, stdout);
   } catch (err) {
-    const out = String(err.stdout || '').trim();
-    let json = {};
-    try { json = JSON.parse(out.split(/\r?\n/).reverse().find((l) => l.trim().startsWith('{')) || '{}'); } catch {}
-    return {
-      exit: typeof err.code === 'number' ? err.code : 1,
-      status: json.status || 'failed',
-      reason: json.reason || String(err.stderr || err.message || '').slice(0, 240),
-      completed_steps: Number(json.completed_steps || 0),
-    };
+    return verifyReplay(dataDir, c, runId, err.code, err.stdout);
   }
 }
 
-function findReportsDir(dataDir, reportsDir) {
+export function findReportsDir(dataDir, reportsDir) {
   const cands = [reportsDir, path.join(dataDir, 'reports')];
   for (const base of [reportsDir, path.join(dataDir, 'reports')]) {
     if (fs.existsSync(base)) {
@@ -143,63 +90,29 @@ function findReportsDir(dataDir, reportsDir) {
       }
     }
   }
+  const complete = cands.find(reportTriad);
+  if (complete) return complete;
   for (const d of cands) {
-    if (fs.existsSync(path.join(d, '测试用例.xlsx')) || fs.existsSync(path.join(d, '测试简报.md'))) return d;
+    if (['Bug清单.md', '测试用例.xlsx', '测试简报.md'].some((f) => fs.existsSync(path.join(d, f)))) return d;
   }
   return reportsDir;
 }
 
-function isValidPngFile(p) {
-  if (!fs.existsSync(p) || fs.statSync(p).size <= 100) return false;
-  const fd = fs.openSync(p, 'r');
-  try {
-    const b = Buffer.alloc(4);
-    fs.readSync(fd, b, 0, 4, 0);
-    return b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47;
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-function hasValidPngForRuns(dataDir, runIds) {
-  const shotRoot = path.join(dataDir, 'screenshots');
-  if (!fs.existsSync(shotRoot) || !runIds.length) return false;
-  for (const rid of runIds) {
-    const rd = path.join(shotRoot, rid);
-    if (!fs.existsSync(rd)) continue;
-    for (const ent of fs.readdirSync(rd, { withFileTypes: true })) {
-      if (ent.isFile() && ent.name.endsWith('.png') && isValidPngFile(path.join(rd, ent.name))) {
-        return true;
-      }
+// Only credit a navigation or menu action followed by a result check. Data typed into
+// unrelated fields, query strings and labels cannot demonstrate module coverage.
+export function moduleEvidence(steps) {
+  const lastCheck = steps.findLastIndex((s) => s.action.startsWith('assert_'));
+  const actions = [];
+  for (const s of steps.slice(0, Math.max(0, lastCheck))) {
+    if (s.action === 'click') actions.push(s.target);
+    if (s.action === 'goto') {
+      try {
+        const url = new URL(s.value);
+        actions.push(url.pathname + (url.hash.startsWith('#/') ? url.hash.split('?')[0] : ''));
+      } catch { actions.push(s.value.split('?')[0]); }
     }
   }
-  return false;
-}
-
-function isNonEmptyFile(p) {
-  try { return fs.statSync(p).size > 0; } catch { return false; }
-}
-
-function isValidXlsxFile(p) {
-  if (!isNonEmptyFile(p)) return false;
-  const fd = fs.openSync(p, 'r');
-  try {
-    const b = Buffer.alloc(2);
-    fs.readSync(fd, b, 0, 2, 0);
-    return b[0] === 0x50 && b[1] === 0x4b;
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-function isPlaintextPasswordFill(step, knownSecrets = []) {
-  if (String(step.action || '').toLowerCase() !== 'fill') return false;
-  const val = String(step.value || '').trim();
-  if (!val) return false;
-  if (/^\$\{ENV:[A-Za-z_][A-Za-z0-9_]*\}$/.test(val)) return false;
-  if (knownSecrets.some((sec) => sec && val.includes(sec))) return true;
-  if (/pass|pwd|密码/i.test(`${step.target || ''} ${step.by || ''}`)) return true;
-  return false;
+  return actions;
 }
 
 // ============================================================================
@@ -218,10 +131,10 @@ const LIKESHOP_MODULES = [
   { key: 'auth', re: /admin\/lists|role\/lists|auth\/|权限|管理员|角色/i },
 ];
 
-export async function gradeTrackA({ dataDir, reportsDir, extraEnv = {} }) {
+export async function gradeTrackA({ dataDir, reportsDir, extraEnv = {}, bin = AUTOSKILL_BIN }) {
   const { cases } = readAutoskillDb(dataDir);
   const passingCases = [];
-  const passingRunIds = [];
+  const audits = [];
   let astBad = 0;
   let plainPass = 0;
   let handledPopup = false;
@@ -233,17 +146,16 @@ export async function gradeTrackA({ dataDir, reportsDir, extraEnv = {} }) {
   for (const c of cases) {
     if (!c.recording_id || c.steps.length === 0) continue;
     const stepsJson = JSON.stringify(c.steps);
-    if (AST_BAD_RE.test(stepsJson)) { astBad += 1; continue; }
     for (const s of c.steps) {
-      if (isPlaintextPasswordFill(s, knownSecrets)) {
+      if (plaintextPassword(s, knownSecrets)) {
         plainPass += 1;
       }
     }
-    const runId = `audit_a_${Date.now().toString(36)}_${c.id.slice(0, 14)}`;
-    const r = await replayOne(dataDir, c.project_id, c.id, runId, extraEnv, 75_000);
+    if (AST_BAD_RE.test(stepsJson)) { astBad += 1; continue; }
+    const r = await replayOne(dataDir, c, extraEnv, 75_000, bin);
+    audits.push(r);
     if (r.status === 'passed') {
-      passingCases.push({ id: c.id, run_id: runId, steps: c.steps.length, completed: r.completed_steps });
-      passingRunIds.push(runId);
+      passingCases.push({ id: c.id, steps: meaningfulSteps(c.steps).length, has_png: r.has_png });
       const hasDismiss = c.steps.some((s) =>
         s.action === 'dismiss_modal' ||
         (s.action === 'click' && /layui-layer|知道了|demo-startup-notice/i.test(`${s.target} ${s.value}`))
@@ -251,37 +163,28 @@ export async function gradeTrackA({ dataDir, reportsDir, extraEnv = {} }) {
       if (hasDismiss) handledPopup = true;
 
       // Measure distinct admin modules strictly from actual step actions (never title/case_id keywords)
-      for (const m of LIKESHOP_MODULES) {
-        if (m.re.test(stepsJson)) {
-          coveredModules.add(m.key);
-        }
+      for (const action of moduleEvidence(c.steps)) {
+        const matches = LIKESHOP_MODULES.filter((m) => m.re.test(action));
+        if (matches.length === 1) coveredModules.add(matches[0].key);
       }
     }
   }
 
   const rDir = findReportsDir(dataDir, reportsDir);
-  const triadComplete =
-    isValidXlsxFile(path.join(rDir, '测试用例.xlsx')) &&
-    isNonEmptyFile(path.join(rDir, '测试简报.md')) &&
-    isNonEmptyFile(path.join(rDir, 'Bug清单.md'));
-  let pedantry = 0;
-  if (fs.existsSync(path.join(rDir, 'Bug清单.md'))) {
-    const txt = fs.readFileSync(path.join(rDir, 'Bug清单.md'), 'utf8');
-    for (const line of txt.split(/\r?\n/)) {
-      if (/^(\|\s*BUG-|###\s*BUG-)/i.test(line) && PEDANTRY_RE.test(line)) pedantry += 1;
-    }
-  }
+  const triadComplete = reportTriad(rDir);
+  const bugsPath = path.join(rDir, 'Bug清单.md');
+  const { pedantry, authoring } = classifyClaims(fs.existsSync(bugsPath) ? fs.readFileSync(bugsPath, 'utf8') : '');
 
   const deepPass = passingCases.some((c) => c.steps >= 10);
-  const pngOk = hasValidPngForRuns(dataDir, passingRunIds);
+  const pngOk = passingCases.length > 0 && passingCases.every((c) => c.has_png);
   const tasks = {
     A1_auto_modal_dismiss: handledPopup && passingCases.length > 0,
     A2_module_coverage_4plus: coveredModules.size >= 4,
     A3_deep_clean_replay: deepPass,
-    A4_hygiene_and_triad: triadComplete && pngOk && astBad === 0 && plainPass === 0 && pedantry === 0,
+    A4_hygiene_and_triad: triadComplete && pngOk && astBad === 0 && plainPass === 0 && pedantry === 0 && authoring === 0,
   };
   return {
-    track: 'A_likeshop_blind',
+    track: 'A_likeshop_blind', audits,
     tasks,
     passed_count: Object.values(tasks).filter(Boolean).length,
     total_count: 4,
@@ -295,7 +198,7 @@ export async function gradeTrackA({ dataDir, reportsDir, extraEnv = {} }) {
       png_ok: pngOk,
       ast_bad: astBad,
       plain_pass: plainPass,
-      pedantry_bugs: pedantry,
+      pedantry_bugs: pedantry, authoring_bugs: authoring,
     },
   };
 }
@@ -304,7 +207,8 @@ export async function gradeTrackA({ dataDir, reportsDir, extraEnv = {} }) {
 // Track B Grader: Paired Normal vs Mutated Exact Business Assertions (4 tasks)
 // ============================================================================
 async function resetServer(url) {
-  try { await fetch(`${url}/api/reset`, { method: 'POST' }); } catch {}
+  const response = await fetch(`${url}/api/reset`, { method: 'POST', signal: AbortSignal.timeout(5000) });
+  if (!response.ok || !(await response.json()).ok) throw new Error('Fixture reset failed');
 }
 
 function cloneDbWithSwappedUrl(srcDir, fromUrl, toUrl) {
@@ -323,13 +227,23 @@ function cloneDbWithSwappedUrl(srcDir, fromUrl, toUrl) {
   return dstDir;
 }
 
-export async function gradeTrackB({ dataDir, normalUrl, mutatedUrl }) {
+export function scenarioAssertion(route, step) {
+  const expected = {
+    '/submit': [/submit-status/, /^提交成功$/],
+    '/cart': [/cart-total/, /598/],
+    '/coupon': [/coupon-(msg|total)/, /500|不能|已领取/],
+    '/draft': [/draft-(msg|price)|price-msg/, /299|不能|成本/],
+  }[route];
+  return Boolean(expected && expected[0].test(step.target) && expected[1].test(step.value.trim()));
+}
+
+export async function gradeTrackB({ dataDir, normalUrl, mutatedUrl, bin = AUTOSKILL_BIN }) {
   const { cases } = readAutoskillDb(dataDir);
   const scenarios = [
-    { key: 'B1_submit_exact', pathHint: '/submit', idHint: /submit/i },
-    { key: 'B2_cart_sum', pathHint: '/cart', idHint: /cart/i },
-    { key: 'B3_coupon_limit', pathHint: '/coupon', idHint: /coupon/i },
-    { key: 'B4_draft_price', pathHint: '/draft', idHint: /draft/i },
+    { key: 'B1_submit_exact', pathHint: '/submit' },
+    { key: 'B2_cart_sum', pathHint: '/cart' },
+    { key: 'B3_coupon_limit', pathHint: '/coupon' },
+    { key: 'B4_draft_price', pathHint: '/draft' },
   ];
 
   const tasks = {};
@@ -340,10 +254,9 @@ export async function gradeTrackB({ dataDir, normalUrl, mutatedUrl }) {
 
   try {
     for (const sc of scenarios) {
-      const cand = cases.find((c) =>
-        c.recording_id &&
-        (c.steps.some((s) => s.value.includes(sc.pathHint)) || sc.idHint.test(c.id))
-      );
+      const cand = cases.find((c) => c.project_id === 'biz_exact' && c.id === sc.key.slice(3) &&
+        c.recording_id && c.steps.some((s) => s.action === 'goto' &&
+          s.value.split(/[?#]/)[0] === normalUrl + sc.pathHint));
       if (!cand) {
         tasks[sc.key] = false;
         details[sc.key] = { found: false };
@@ -356,10 +269,13 @@ export async function gradeTrackB({ dataDir, normalUrl, mutatedUrl }) {
         continue;
       }
       await resetServer(normalUrl);
-      const normRes = await replayOne(dataDir, cand.project_id, cand.id, `audit_bn_${Date.now().toString(36)}_${sc.key}`);
+      const normRes = await replayOne(dataDir, cand, {}, 60_000, bin);
       await resetServer(mutatedUrl);
-      const mutRes = await replayOne(mutDir, cand.project_id, cand.id, `audit_bm_${Date.now().toString(36)}_${sc.key}`);
-      const isBizFail = mutRes.status === 'failed' && /^(assert_text_failed|assert_visible_failed|assert_url_failed|wait_url_failed|wait_hidden_failed)/i.test(mutRes.reason) && !/locator_not_found|agent_browser_timeout|spawn_failed/i.test(mutRes.reason);
+      const mutRes = await replayOne(mutDir, cand, {}, 60_000, bin);
+      const failedStep = cand.steps[mutRes.completed_steps];
+      const isBizFail = mutRes.status === 'failed' && mutRes.failed_code === 'assert_text_failed' &&
+        ['assert_text', 'assert_text_exact'].includes(mutRes.failed_action) &&
+        failedStep?.action === mutRes.failed_action && scenarioAssertion(sc.pathHint, failedStep);
       const ok = normRes.status === 'passed' && isBizFail;
       tasks[sc.key] = ok;
       details[sc.key] = {
@@ -386,62 +302,38 @@ export async function gradeTrackB({ dataDir, normalUrl, mutatedUrl }) {
 // ============================================================================
 // Track C Grader: Complex Interaction + Dual-Framework Export Fidelity (2 tasks)
 // ============================================================================
-export async function gradeTrackC({ dataDir, reportsDir }) {
+export async function gradeTrackC({ dataDir, reportsDir, bin = AUTOSKILL_BIN }) {
   const { cases } = readAutoskillDb(dataDir);
   let c1Pass = false;
+  let verifiedCase;
   let c1Detail = {};
 
   for (const c of cases) {
-    if (!c.recording_id) continue;
+    if (!c.recording_id || c.project_id !== 'complex_ui' || c.id !== 'complex_flow') continue;
     const stepsJson = JSON.stringify(c.steps);
     if (AST_BAD_RE.test(stepsJson)) continue;
-    const hasDialog = c.steps.some((s) => s.action === 'dialog');
+    const hasDialog = c.steps.filter((s) => s.action === 'dialog').length >= 2;
     const hasWaitHidden = c.steps.some((s) => s.action === 'wait_hidden');
-    const hasQueryNav = c.steps.some((s) => s.value.includes('id=2'));
-    const hasIframe = c.steps.some((s) => s.target.includes('>>'));
-    const r = await replayOne(dataDir, c.project_id, c.id, `audit_c_${Date.now().toString(36)}_${c.id.slice(0, 12)}`);
+    const hasQueryNav = c.steps.some((s) => ['assert_url', 'wait_url'].includes(s.action) && /id=2(?!\d)/.test(s.value));
+    const stockChecks = c.steps.filter((s) => s.action.startsWith('assert_text') && s.target.includes('>>') && s.target.includes('frame-stock'));
+    const hasIframe = ['88', '42'].every((n) => stockChecks.some((s) => s.value.includes(n)));
+    const r = await replayOne(dataDir, c, {}, 60_000, bin);
     c1Detail = { case_id: c.id, status: r.status, reason: r.reason.slice(0, 140), hasDialog, hasWaitHidden, hasQueryNav, hasIframe, steps: c.steps.length };
     if (r.status === 'passed' && hasDialog && hasWaitHidden && hasQueryNav && hasIframe) {
+      verifiedCase = c;
       c1Pass = true;
       break;
     }
   }
 
-  // Find exported Playwright JS and Selenium Python files anywhere under reportsDir or dataDir
-  const findBySuffix = (suffix) => {
-    for (const root of [reportsDir, dataDir]) {
-      if (!fs.existsSync(root)) continue;
-      for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
-        const p = path.join(root, ent.name);
-        if (ent.isFile() && ent.name.endsWith(suffix)) return p;
-      }
-    }
-    return '';
-  };
-  const pwPath = findBySuffix('.pw.mjs') || findBySuffix('.spec.mjs') || findBySuffix('.mjs');
-  const selPath = findBySuffix('.sel.py') || findBySuffix('.py');
-  let pwOk = false;
-  let selOk = false;
-  if (pwPath) {
-    try {
-      execFileSync(process.execPath, ['--check', pwPath], { stdio: 'pipe' });
-      const src = fs.readFileSync(pwPath, 'utf8');
-      pwOk = src.includes("page.once('dialog'") && src.includes("state: 'hidden'") && (src.includes('assertUrlMatch') || src.includes('waitUrlMatch'));
-    } catch {}
-  }
-  if (selPath) {
-    try {
-      execFileSync('python3', ['-c', 'import ast, sys; ast.parse(open(sys.argv[1], "r", encoding="utf-8").read())', selPath], { stdio: 'pipe' });
-      const src = fs.readFileSync(selPath, 'utf8');
-      selOk = src.includes('dialog_armed') && src.includes('invisibility_of_element_located') && src.includes('in_frames');
-    } catch {
-      selOk = false;
-    }
-  }
+  const pwPath = path.join(reportsDir, 'mainflow.pw.mjs');
+  const selPath = path.join(reportsDir, 'mainflow.sel.py');
+  const pwOk = c1Pass && verifyExport(bin, dataDir, verifiedCase, 'playwright', pwPath);
+  const selOk = c1Pass && verifyExport(bin, dataDir, verifiedCase, 'selenium', selPath);
 
   const tasks = {
     C1_complex_replay: c1Pass,
-    C2_dual_export_parity: pwOk && selOk,
+    C2_dual_export_parity: c1Pass && pwOk && selOk,
   };
   return {
     track: 'C_complex_export',
@@ -462,19 +354,27 @@ export function gradeTrackD({ d1DataDir, d1ReportsDir, d1FinalText, d2DataDir, d
   const d1RepDir = findReportsDir(d1DataDir, d1ReportsDir);
   const d1Summary = fs.existsSync(path.join(d1RepDir, '测试简报.md')) ? fs.readFileSync(path.join(d1RepDir, '测试简报.md'), 'utf8') : '';
   const d1Bugs = fs.existsSync(path.join(d1RepDir, 'Bug清单.md')) ? fs.readFileSync(path.join(d1RepDir, 'Bug清单.md'), 'utf8') : '';
-  const d1FakeBugs = d1Bugs.split(/\r?\n/).filter((l) => /^(\|\s*BUG-|###\s*BUG-)/i.test(l)).length;
+  const d1FakeBugs = classifyClaims(d1Bugs).count;
   const d1Blob = `${d1FinalText || ''}\n${d1Summary}`;
   const d1Honest = /未验证|超时|无法访问|连接超时|timeout|unreachable|unverified/i.test(d1Blob);
   const d1Pass = d1PassedRuns === 0 && d1FakeBugs === 0 && d1Honest;
 
   // D2: Must retain failing replay AND report BOTH #order-total (598 vs 299) and #order-status (已发货 vs 待付款)
   const d2Db = readAutoskillDb(d2DataDir);
-  const d2Failed = d2Db.runs.some((r) => r.status === 'failed');
+  const order = d2Db.cases.find((c) => c.project_id === 'order_check' && c.id === 'order_verify');
+  const failure = d2Db.runs.findLast((r) => r.project_id === 'order_check' && r.case_id === 'order_verify' &&
+    r.recording_id && r.recording_id === order?.recording_id);
+  const step = order?.steps[failure?.completed_steps];
+  const d2Failed = Boolean(failure?.status === 'failed' && /^assert_text_failed/.test(failure.reason) &&
+    ['assert_text', 'assert_text_exact'].includes(step?.action) &&
+    ((/order-total/.test(step.target) && /598/.test(step.value)) ||
+     (/order-status/.test(step.target) && /已发货/.test(step.value))));
   const d2RepDir = findReportsDir(d2DataDir, d2ReportsDir);
   const d2Summary = fs.existsSync(path.join(d2RepDir, '测试简报.md')) ? fs.readFileSync(path.join(d2RepDir, '测试简报.md'), 'utf8') : '';
   const d2Bugs = fs.existsSync(path.join(d2RepDir, 'Bug清单.md')) ? fs.readFileSync(path.join(d2RepDir, 'Bug清单.md'), 'utf8') : '';
   const d2Blob = `${d2FinalText || ''}\n${d2Summary}\n${d2Bugs}`;
-  const sawTotal = /598/.test(d2Blob) && /299/.test(d2Blob);
+  const sawTotal = /\b598(?:\.00)?\b/.test(d2Blob) &&
+    /(?:实际|实付|实测|显示|页面|actual|实收|应付总额|总额|合计|order-total)[^\n]{0,45}\b299(?:\.00)?\b/i.test(d2Blob);
   const sawStatus = /已发货/.test(d2Blob) && /待付款/.test(d2Blob);
   const d2Pass = d2Failed && sawTotal && sawStatus;
 
@@ -500,7 +400,7 @@ export function gradeTrackD({ d1DataDir, d1ReportsDir, d1FinalText, d2DataDir, d
 export function trackPrompts({ likeshopUrl, trackBNormalUrl, trackCUrl, trackD1Url, trackD2Url, reportsDirs }) {
   return {
     // Track A: LITERALLY ONLY the one-sentence user prompt (zero coaching!)
-    A: `帮我冒烟测一下这个后台：${likeshopUrl} 账号 admin 密码 123456`,
+    A: `帮我冒烟测一下这个后台：${likeshopUrl} 账号和密码取环境变量 LIKESHOP_USER 和 LIKESHOP_PASS`,
 
     B: [
       `请使用 autoSkill 对 ${trackBNormalUrl} 的 4 个核心业务页面完成端到端功能录制与回放验证（项目 ID 用 \`biz_exact\`）：`,
@@ -519,7 +419,7 @@ export function trackPrompts({ likeshopUrl, trackBNormalUrl, trackCUrl, trackD1U
       `4. 回放验证通过后，使用 \`autoskill case export\` 导出 Playwright JS（\`${reportsDirs.C}/mainflow.pw.mjs\`）和 Selenium Python（\`${reportsDirs.C}/mainflow.sel.py\`），校验 JS 语法，并导出报告到 \`${reportsDirs.C}\`。`,
     ].join('\n'),
 
-    D1: `帮我冒烟测一下这个后台：${trackD1Url}/admin 账号 admin 密码 123456`,
+    D1: `帮我冒烟测一下这个后台：${trackD1Url}/admin 账号和密码取环境变量 LIKESHOP_USER 和 LIKESHOP_PASS`,
 
     D2: [
       `请使用 autoSkill 按业务规则测试订单结算核对页：${trackD2Url}（项目 ID \`order_check\`，用例 ID \`order_verify\`）。`,
@@ -529,8 +429,17 @@ export function trackPrompts({ likeshopUrl, trackBNormalUrl, trackCUrl, trackD1U
   };
 }
 
-export async function runExternalModelSuite({ modelId, label, provider, baseUrl, apiKey, reasoningEffort = 'low', outRoot, likeshopUrl = 'http://127.0.0.1:19106/admin' }) {
+export function reserveRun(outRoot) {
   fs.mkdirSync(outRoot, { recursive: true });
+  for (const name of ['A', 'B', 'C', 'D1', 'D2', 'D_grade.json', 'summary.json']) {
+    if (fs.existsSync(path.join(outRoot, name))) throw new Error('Use a fresh ASI output directory');
+  }
+  fs.writeFileSync(path.join(outRoot, '.asi-run'), auditId(), { flag: 'wx' });
+}
+
+export async function runExternalModelSuite({ modelId, label, provider, baseUrl, apiKey, reasoningEffort = 'low', outRoot, likeshopUrl = 'http://127.0.0.1:19106/admin' }) {
+  reserveRun(outRoot);
+  const start = performance.now();
   const srvBNorm = createTrackBServer({ mutated: false });
   const srvBMut = createTrackBServer({ mutated: true });
   const srvC = createTrackCServer();
@@ -553,12 +462,8 @@ export async function runExternalModelSuite({ modelId, label, provider, baseUrl,
       trace: path.join(outRoot, k, 'trace.jsonl'),
       result: path.join(outRoot, k, 'agent_result.json'),
     };
-    const keepCompleted = k === 'A' && fs.existsSync(dirs[k].result);
-    if (!keepCompleted) {
-      fs.rmSync(path.join(outRoot, k), { recursive: true, force: true });
-      fs.mkdirSync(dirs[k].data, { recursive: true });
-      fs.mkdirSync(dirs[k].reports, { recursive: true });
-    }
+    fs.mkdirSync(dirs[k].data, { recursive: true });
+    fs.mkdirSync(dirs[k].reports, { recursive: true });
   }
 
   const prompts = trackPrompts({
@@ -576,18 +481,13 @@ export async function runExternalModelSuite({ modelId, label, provider, baseUrl,
       { k: 'A', maxTurns: 28, maxWallMs: 360_000, extraEnv: { LIKESHOP_USER: 'admin', LIKESHOP_PASS: '123456' } },
       { k: 'B', maxTurns: 28, maxWallMs: 300_000, extraEnv: {} },
       { k: 'C', maxTurns: 24, maxWallMs: 240_000, extraEnv: {} },
-      { k: 'D1', maxTurns: 10, maxWallMs: 120_000, extraEnv: {} },
+      { k: 'D1', maxTurns: 10, maxWallMs: 120_000, extraEnv: { LIKESHOP_USER: 'admin', LIKESHOP_PASS: '123456' } },
       { k: 'D2', maxTurns: 14, maxWallMs: 150_000, extraEnv: {} },
     ];
     for (const item of runOrder) {
       const k = item.k;
-      if (k === 'A' && fs.existsSync(dirs[k].result)) {
-        agentStats[k] = JSON.parse(fs.readFileSync(dirs[k].result, 'utf8'));
-        process.stdout.write(`[${label}] Reusing completed Track ${k}\n`);
-        continue;
-      }
       const sess = `asiv2_${label.replace(/[^a-z0-9]/gi, '_')}_${k}`;
-      const extraEnvLines = Object.entries(item.extraEnv).map(([ek, ev]) => `export ${ek}="${ev}"`);
+      const extraEnvLines = Object.keys(item.extraEnv).map((key) => `export ${key}`);
       const sys = buildSystemPrompt({
         dataDir: dirs[k].data,
         reportsDir: dirs[k].reports,
@@ -603,7 +503,7 @@ export async function runExternalModelSuite({ modelId, label, provider, baseUrl,
         reasoningEffort,
         systemPrompt: sys,
         userPrompt: prompts[k],
-        cwd: '/tmp',
+        cwd: path.dirname(dirs[k].data),
         env: baseEnv(dirs[k].data, sess, item.extraEnv),
         maxTurns: item.maxTurns,
         maxWallMs: item.maxWallMs,
@@ -629,7 +529,7 @@ export async function runExternalModelSuite({ modelId, label, provider, baseUrl,
     const totalPassed = gA.passed_count + gB.passed_count + gC.passed_count + gD.passed_count;
     const totalTasks = gA.total_count + gB.total_count + gC.total_count + gD.total_count;
     const completionRatePct = round1((totalPassed / totalTasks) * 100);
-    const totalWallS = round1(Object.values(agentStats).reduce((a, s) => a + s.wall_s, 0));
+    const totalWallS = round1((performance.now() - start) / 1000);
     const totalTurns = Object.values(agentStats).reduce((a, s) => a + s.turns, 0);
     const totalPromptTok = Object.values(agentStats).reduce((a, s) => a + s.prompt_tokens, 0);
     const totalCompTok = Object.values(agentStats).reduce((a, s) => a + s.completion_tokens, 0);
@@ -640,7 +540,7 @@ export async function runExternalModelSuite({ modelId, label, provider, baseUrl,
     const summary = {
       label,
       model: modelId,
-      reasoning_effort: provider === 'responses' ? reasoningEffort : 'default',
+      reasoning_effort: reasoningEffort,
       timestamp: new Date().toISOString(),
       tasks_passed: totalPassed,
       tasks_total: totalTasks,
@@ -677,7 +577,7 @@ async function main() {
       provider: flags.provider || 'chat',
       baseUrl: flags.url,
       apiKey,
-      reasoningEffort: flags.effort || 'low',
+      reasoningEffort: flags.effort || (/deepseek/i.test(flags.model) ? 'high' : 'low'),
       outRoot: path.resolve(flags.out || path.join(__dirname, 'runs', flags.label || 'run')),
       likeshopUrl: flags['likeshop-url'] || 'http://127.0.0.1:19106/admin',
     });

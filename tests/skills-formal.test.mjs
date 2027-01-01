@@ -278,7 +278,7 @@ test('skills formal: asi-climb chart script enforces Gate 0, plateau pivot detec
   assert.equal(flat.summary.recommend_pivot, true);
 
   // Duplicate run_id must be rejected
-  assert.throws(() => execFileSync(process.execPath, [chartScript, 'log', dir, '--run', 'r2', '--score', '120', '--status', 'keep'], { stdio: 'pipe' }));
+  assert.throws(() => execFileSync(process.execPath, [chartScript, 'log', dir, '--run', 'r2', '--score', '120', '--status', 'keep', '--correctness', 'pass'], { stdio: 'pipe' }));
 
   // Bold pivot beats frontier & resets plateau; 3 consistent runs reach stability
   const piv = run(['log', dir, '--run', 'r3', '--label', 'Rewrite', '--score', '180', '--status', 'pivot', '--correctness', 'pass']);
@@ -286,8 +286,13 @@ test('skills formal: asi-climb chart script enforces Gate 0, plateau pivot detec
   assert.equal(piv.summary.plateau_streak, 0);
   assert.equal(piv.summary.recommend_pivot, false);
 
-  run(['log', dir, '--run', 'r4', '--label', 'Stab-2', '--score', '182', '--status', 'keep', '--correctness', 'pass']);
-  const s3 = run(['log', dir, '--run', 'r5', '--label', 'Stab-3', '--score', '179', '--status', 'keep', '--correctness', 'pass']);
+  const verify = (id, score) => run(['log', dir, '--run', id, '--score', score, '--status', 'verify',
+    '--candidate', 'build-3', '--protocol', 'parser-fixed', '--correctness', 'pass']);
+  verify('r4', '180');
+  assert.equal(verify('r5', '182').summary.stability.ready, false);
+  const s3 = verify('r6', '179');
+  assert.equal(s3.summary.best_score, 180);
+  assert.equal(s3.summary.plateau_streak, 0);
   assert.equal(s3.summary.stability.ready, true);
   assert.equal(s3.summary.stability.stable, true);
 

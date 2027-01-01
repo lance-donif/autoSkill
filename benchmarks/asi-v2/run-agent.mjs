@@ -74,10 +74,18 @@ export async function runExternalAgent({
   let finalText = '';
   let stopReason = 'completed';
 
+  const redact = (value) => {
+    for (const secret of [apiKey, env?.LIKESHOP_PASS]) {
+      if (secret) value = value.replaceAll(secret, '[redacted]');
+    }
+    return value;
+  };
+  const shellEnv = Object.fromEntries(Object.entries(env || process.env).filter(([k, value]) =>
+    value !== apiKey && !/API_KEY|ACCESS_TOKEN|SECRET_KEY/i.test(k)));
   const trace = (obj) => {
     if (!tracePath) return;
     fs.mkdirSync(path.dirname(tracePath), { recursive: true });
-    fs.appendFileSync(tracePath, `${JSON.stringify({ t_ms: Date.now() - startedAt, ...obj })}\n`);
+    fs.appendFileSync(tracePath, `${JSON.stringify({ t_ms: Date.now() - startedAt, ...obj }, (_, value) => typeof value === 'string' ? redact(value) : value)}\n`);
   };
 
   if (provider === 'responses') {
@@ -132,7 +140,7 @@ export async function runExternalAgent({
         let cmd = '';
         try { cmd = String(JSON.parse(fc.arguments || '{}').cmd || ''); } catch { cmd = ''; }
         const res = cmd
-          ? await execShell(cmd, { cwd, env })
+          ? await execShell(cmd, { cwd, env: shellEnv })
           : { exitCode: 2, output: '[error] missing cmd argument' };
         trace({ turn: turns, tool: fc.name, cmd: cmd.slice(0, 260), exit: res.exitCode, out_preview: res.output.slice(0, 260) });
         input.push({ type: 'function_call_output', call_id: fc.call_id, output: res.output });
@@ -163,7 +171,7 @@ export async function runExternalAgent({
       const resp = await fetchJsonRetry(`${baseUrl.replace(/\/$/, '')}/v1/chat/completions`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
-        body: JSON.stringify({ model, messages, tools, max_tokens: 2048 }),
+        body: JSON.stringify({ model, messages, tools, reasoning_effort: reasoningEffort, max_tokens: 2048 }),
       });
       promptTokens += Number(resp.usage?.prompt_tokens || 0);
       completionTokens += Number(resp.usage?.completion_tokens || 0);
@@ -176,6 +184,7 @@ export async function runExternalAgent({
       messages.push({
         role: 'assistant',
         content: msg.content || '',
+        ...(msg.reasoning_content ? { reasoning_content: msg.reasoning_content } : {}),
         ...(calls.length > 0 ? { tool_calls: calls } : {}),
       });
       if (calls.length === 0) break;
@@ -185,7 +194,7 @@ export async function runExternalAgent({
         let cmd = '';
         try { cmd = String(JSON.parse(tc.function?.arguments || '{}').cmd || ''); } catch { cmd = ''; }
         const res = cmd
-          ? await execShell(cmd, { cwd, env })
+          ? await execShell(cmd, { cwd, env: shellEnv })
           : { exitCode: 2, output: '[error] missing cmd argument' };
         trace({ turn: turns, tool: tc.function?.name, cmd: cmd.slice(0, 260), exit: res.exitCode, out_preview: res.output.slice(0, 260) });
         messages.push({ role: 'tool', tool_call_id: tc.id, content: res.output });
@@ -206,7 +215,7 @@ export async function runExternalAgent({
     prompt_tokens: promptTokens,
     completion_tokens: completionTokens,
     stop_reason: stopReason,
-    final_text: finalText,
+    final_text: redact(finalText),
   };
 }
 

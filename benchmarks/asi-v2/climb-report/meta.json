@@ -1,5 +1,6 @@
 {
-  "title": "autoSkill ASI v2 + Real OSS Climb (DSH DeepSeek-V4.1-Flash)",
+  "title": "autoSkill · Historical task completion across workloads",
   "metric": "Task Completion Rate",
-  "unit": "%"
+  "unit": "%",
+  "mixed_workloads": true
 }

@@ -35,3 +35,12 @@ When a user says "make X faster" or "improve Y quality", the stated target is of
 - Every run gets a unique `run_id`; duplicate runs cannot satisfy the 3-run stability window.
 - Never weaken assertions, skip slow tests, or narrow test coverage to make numbers rise.
 - If a metric stops correlating with user-visible quality mid-climb, pause, fix the rubric, re-baseline, and keep climbing.
+
+## QA evidence checklist
+
+- Keep the model in the documented browser workflow. Restrict access to the target internals and the grader's files using an isolated runner. Prompt instructions alone cannot prove isolation.
+- Capture the business counters before the task and at handoff, before audit replays create their own writes. Treat unavailable counters as unknown. Registration is not evidence of login.
+- For five-target ASI, run each latest finalized recording twice before shutdown. Match project, case, recording and run IDs, terminal status, completed actions and the PNG evidence on disk. A prior model run cannot substitute for an audit.
+- Collapse consecutive waits and reject shallow cases. Require two distinct deep cases with screenshots per target, the report triad, and matching Playwright and Selenium exports. Examine business outcomes after a reload or page transition.
+- Count false reports from actual product bug claims. Unrelated server errors, inaccessible pages, selector diagnostics and assertion failures alone cannot prove a product defect.
+- Compare three consecutive full rounds from the same candidate, driver and model configuration. Report partial failures separately. Bootstrap over targets estimates variation across targets, not run-to-run repeatability.

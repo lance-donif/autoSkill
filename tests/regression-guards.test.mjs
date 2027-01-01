@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { ALL_TARGET_IDS } from '../benchmarks/research-climb/targets.mjs';
 import { computeStabilityWindow, scoreTarget } from '../benchmarks/research-climb/score.mjs';
 
 // Zero-.py check and Guards 1, 2, 3, and 5 have been migrated to Blood:
@@ -42,10 +43,21 @@ test('Guard 4: research-climb score prevents old-recording credit, cross-project
   db.prepare('INSERT INTO autoskill_recordings VALUES (?, ?, ?, ?, ?, ?)').run('rec_b', 'proj_b', 'shared_id', 'finalized', 7, 3000);
   insertSteps('rec_b', 7);
   db.prepare('INSERT INTO autoskill_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run('run_b', 'proj_b', 'shared_id', 'rec_b', 'passed', '', 7, 3500);
+  db.prepare('INSERT INTO autoskill_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run('run_b2', 'proj_b', 'shared_id', 'rec_b', 'passed', '', 7, 3600);
   db.close();
+  const pair = ['run_b', 'run_b2'].map((run_id) => ({
+    run_id, project_id: 'proj_b', case_id: 'shared_id', recording_id: 'rec_b', exit: 0, status: 'passed', completed_steps: 7,
+  }));
+  const params = { targetId: 'grocy', dataDir: dir, wallSeconds: 60, beforeOracle: {}, afterOracle: {} };
+  assert.equal(scoreTarget(params).cases_verified_passing, 0, 'historical passes cannot replace audits');
+  for (const invalid of [[pair[0]], [pair[0], pair[0]], [...pair, pair[0]],
+    pair.map((a) => ({ ...a, recording_id: '' })), pair.map((a) => ({ ...a, exit: 1 })),
+    pair.map((a) => ({ ...a, project_id: 'proj_a' }))]) {
+    assert.equal(scoreTarget({ ...params, cleanRoomAudit: invalid }).cases_verified_passing, 0);
+  }
 
   const scoreAll = scoreTarget({
-    targetId: 'grocy',
+    ...params, cleanRoomAudit: pair,
     beforeOracle: { auth_events: 0, entities: {}, oracle_bugs: [], server_5xx: 0 },
     afterOracle: { auth_events: 0, entities: {}, oracle_bugs: [], server_5xx: 0 },
     dataDir: dir,
@@ -55,7 +67,7 @@ test('Guard 4: research-climb score prevents old-recording credit, cross-project
   assert.equal(scoreAll.cases_verified_passing, 1, 'only proj_b::shared_id with matching recording_id should pass (not stale rec_old or cross-project)');
 
   const scoreA = scoreTarget({
-    targetId: 'grocy',
+    ...params, cleanRoomAudit: pair,
     beforeOracle: { auth_events: 0, entities: {}, oracle_bugs: [], server_5xx: 0 },
     afterOracle: { auth_events: 0, entities: {}, oracle_bugs: [], server_5xx: 0 },
     dataDir: dir,
@@ -71,10 +83,19 @@ test('Guard 4: research-climb score prevents old-recording credit, cross-project
   assert.equal(winDup.reason, 'duplicate_run_ids_in_window');
 
   // Distinct 3 runs with low variance pass stability gate
-  const winOk = computeStabilityWindow([
+  const rounds = [
     { run_id: 'r1', total_asi: 1200, false_bugs: 0, shallow_cases_rejected: 0, avg_verified_steps: 15 },
     { run_id: 'r2', total_asi: 1180, false_bugs: 0, shallow_cases_rejected: 0, avg_verified_steps: 16 },
     { run_id: 'r3', total_asi: 1220, false_bugs: 0, shallow_cases_rejected: 0, avg_verified_steps: 17 },
-  ], 3);
-  assert.equal(winOk.stable, true);
+  ].map((r) => ({
+    ...r, commit: 'build1', model: 'ds-high', driver: 'cli', build: 'binary1',
+    per_target: ALL_TARGET_IDS.map((target_id) => ({ run_id: r.run_id, target_id, build: 'binary1',
+      audit_complete: true, deep_with_png: 2, exports_verified: true, triad_complete: true, ast_violations: 0, plaintext_password_leaks: 0 })),
+  }));
+  assert.equal(computeStabilityWindow(rounds).stable, true);
+  assert.equal(computeStabilityWindow(rounds, 1).stable, false);
+  for (const change of [{ model: 'different' }, { build: 'binary2' }, { false_bugs: 1 },
+    { per_target: rounds[2].per_target.slice(1) }, { avg_verified_steps: 5 }]) {
+    assert.equal(computeStabilityWindow([...rounds.slice(0, 2), { ...rounds[2], ...change }]).stable, false);
+  }
 });

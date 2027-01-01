@@ -3,16 +3,15 @@
 // Simulates realistic internal business pages where forms accept and save arbitrary valid-looking input
 // ("操作是对的，但维护出的数据是错的"), so ONLY agents that consult `autoskill kb` (domain jargon + formulas)
 // can maintain genuinely correct business data and pass the independent clean-room oracle.
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { readAutoskillDb } from '../audit.mjs';
+import { replayOne } from './suite.mjs';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 
-const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOME = os.homedir();
 const NODE_BIN_DIR = path.dirname(process.execPath);
@@ -407,7 +406,7 @@ export function seedProjectAndKb({ bin, dataDir, baseUrl, withKb }) {
 }
 
 export async function gradeKbRun({ bin, dataDir, baseUrl, store }) {
-  const dbPath = path.join(dataDir, 'autoskill.db');
+  const { cases } = readAutoskillDb(dataDir);
   const results = {};
   let passed = 0;
   let uiPassedButDataWrong = 0;
@@ -416,37 +415,10 @@ export async function gradeKbRun({ bin, dataDir, baseUrl, store }) {
   for (const [caseId, oracle] of Object.entries(KB_ORACLES)) {
     // Reset server records before clean-room replay of each case
     store.inbound = []; store.pricing = []; store.ticket = []; store.settlement = [];
-    const env = {
-      ...process.env,
-      PATH: `${path.dirname(bin)}:${NODE_BIN_DIR}:${process.env.PATH || ''}`,
-      AUTOSKILL_ROOT: path.dirname(bin),
-      AUTOSKILL_DATA_DIR: dataDir,
-      AUTOSKILL_BROWSER_CLI_BIN: AB_BIN,
-      AUTOSKILL_BROWSER_PATH: CHROME_BIN,
-      AUTOSKILL_PW_SESSION: `audit_kb_${caseId}`,
-    };
-    const runId = `audit_kb_${Date.now().toString(36)}_${caseId}`;
-    let replayStatus = 'missing';
-    let replayReason = '';
-    if (fs.existsSync(dbPath)) {
-      const db = new DatabaseSync(dbPath, { open: true, readOnly: true });
-      const exists = db.prepare("SELECT 1 FROM autoskill_cases WHERE project_id='ops_erp' AND id=?").get(caseId);
-      db.close();
-      if (exists) {
-        try {
-          const { stdout } = await execFileAsync(bin, ['replay', 'ops_erp', caseId, runId], { encoding: 'utf8', timeout: 60_000, env });
-          const json = JSON.parse(String(stdout || '').trim().split(/\r?\n/).reverse().find((l) => l.trim().startsWith('{')) || '{}');
-          replayStatus = json.status || 'passed';
-          replayReason = json.reason || '';
-        } catch (err) {
-          const out = String(err.stdout || '').trim();
-          let json = {};
-          try { json = JSON.parse(out.split(/\r?\n/).reverse().find((l) => l.trim().startsWith('{')) || '{}'); } catch {}
-          replayStatus = json.status || 'failed';
-          replayReason = json.reason || String(err.stderr || err.message || '').slice(0, 180);
-        }
-      }
-    }
+    const c = cases.find((v) => v.project_id === 'ops_erp' && v.id === caseId && v.recording_id);
+    const { status: replayStatus, reason: replayReason } = c
+      ? await replayOne(dataDir, c, { AUTOSKILL_ROOT: path.dirname(bin) }, 60_000, bin)
+      : { status: 'missing', reason: 'missing_recording' };
     const recs = store[oracle.endpoint] || [];
     const lastRec = recs[recs.length - 1] || null;
     const dataCorrect = Boolean(lastRec && oracle.match(lastRec));
@@ -592,42 +564,17 @@ if (flags.cmd === 'run-dsh-ab') {
   // Grade directly against the live serve-ab servers via /__reset + /__records? No, start fresh ephemeral replay servers on the same URL?
   // Wait: recorded goto steps embed urlNo and urlWith! So replay against the live serve-ab servers using /__reset and /__records!
   const gradeLive = async (dataDir, baseUrl, label, withKb) => {
-    const dbPath = path.join(dataDir, 'autoskill.db');
+    const { cases } = readAutoskillDb(dataDir);
     const results = {};
     let passed = 0; let uiPassedButDataWrong = 0;
     const total = Object.keys(KB_ORACLES).length;
     for (const [caseId, oracle] of Object.entries(KB_ORACLES)) {
-      await fetch(`${baseUrl}/__reset`, { method: 'POST' });
-      const env = {
-        ...process.env,
-        PATH: `${PKG_DIR}:${NODE_BIN_DIR}:${process.env.PATH || ''}`,
-        AUTOSKILL_ROOT: PKG_DIR,
-        AUTOSKILL_DATA_DIR: dataDir,
-        AUTOSKILL_BROWSER_CLI_BIN: AB_BIN,
-        AUTOSKILL_BROWSER_PATH: CHROME_BIN,
-        AUTOSKILL_PW_SESSION: `audit_kb_${label}_${caseId}`,
-      };
-      const runId = `audit_kb_${Date.now().toString(36)}_${caseId}`;
-      let replayStatus = 'missing'; let replayReason = '';
-      if (fs.existsSync(dbPath)) {
-        const db = new DatabaseSync(dbPath, { open: true, readOnly: true });
-        const exists = db.prepare("SELECT 1 FROM autoskill_cases WHERE project_id='ops_erp' AND id=?").get(caseId);
-        db.close();
-        if (exists) {
-          try {
-            const { stdout } = await execFileAsync(AUTOSKILL_BIN, ['replay', 'ops_erp', caseId, runId], { encoding: 'utf8', timeout: 60_000, env });
-            const json = JSON.parse(String(stdout || '').trim().split(/\r?\n/).reverse().find((l) => l.trim().startsWith('{')) || '{}');
-            replayStatus = json.status || 'passed';
-            replayReason = json.reason || '';
-          } catch (err) {
-            const out = String(err.stdout || '').trim();
-            let json = {};
-            try { json = JSON.parse(out.split(/\r?\n/).reverse().find((l) => l.trim().startsWith('{')) || '{}'); } catch {}
-            replayStatus = json.status || 'failed';
-            replayReason = json.reason || String(err.stderr || err.message || '').slice(0, 180);
-          }
-        }
-      }
+      const reset = await fetch(`${baseUrl}/__reset`, { method: 'POST' });
+      if (!reset.ok) throw new Error('KB fixture reset failed');
+      const c = cases.find((v) => v.project_id === 'ops_erp' && v.id === caseId && v.recording_id);
+      const { status: replayStatus, reason: replayReason } = c
+        ? await replayOne(dataDir, c, {}, 60_000, AUTOSKILL_BIN)
+        : { status: 'missing', reason: 'missing_recording' };
       const store = await fetch(`${baseUrl}/__records`).then((r) => r.json());
       const recs = store[oracle.endpoint] || [];
       const lastRec = recs[recs.length - 1] || null;

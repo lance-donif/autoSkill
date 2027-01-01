@@ -13,59 +13,49 @@ Never accept a proposed metric blindly—initial targets are often noisy proxies
 
 1. **Hard Correctness Oracle (Gate 0)**: Define an automated, ground-truth check (functional tests, differential output comparison against a reference, invariants, negative probes). **Any failure scores `0` and is immediately discarded**—speed or metric gains never trade off correctness.
 2. **Primary Metric + Guardrails**: Choose an unbounded or composite metric aligned with the real goal (real wall-clock latency/throughput, P95, memory, pass depth, objective quality score) plus explicit penalties for gaming or false positives. Keep distinct error classes separate—never lump unrelated failures into one generic bucket.
-3. **One-Time Delegation**: Present the Scoring Contract, baseline command, and refactoring scope to the user **once**. After approval, execute autonomously without asking permission for individual edits or rewrites.
+3. **Scope** — Use the user's existing authorization. State the baseline, workload, allowed edits and stop rule. Ask only when a missing decision affects correctness or authorization. If the user limits the work to review or local checks, keep live runs disabled and mark them unverified.
 
-## 2. Git Safety Net & Baseline
+## 2. Baseline and isolation
 
-```sh
-git status --short                              # start clean
-git tag -f climb-baseline                       # instant lossless rollback anchor
-node skills/asi-climb/scripts/climb-chart.mjs init <climb-dir>
-```
+Inspect the working tree and record the starting revision. Preserve unrelated changes. Use a separate worktree for risky experiments, and keep the ledger outside any directory you might revert. Never overwrite existing tags, discard an entire shared working tree, or publish without authorization.
 
-Measure the unmodified codebase on fixed inputs and log `run-0` as `baseline`:
+Use a new directory for each workload, model, reasoning setting, metric, or scoring revision. Choose a nonnegative higher-is-better metric. Convert latency to throughput or inverse latency before logging it. Record the raw measurement separately.
 
 ```sh
-node skills/asi-climb/scripts/climb-chart.mjs log <climb-dir> \
-  --run base-0 --label "Baseline" --score <N> --status baseline --correctness pass --wall-s <sec>
+git status --short
+git rev-parse HEAD
+node skills/asi-climb/scripts/climb-chart.mjs init "$ledger" --metric "$metric"
+node skills/asi-climb/scripts/climb-chart.mjs log "$ledger" \
+  --run base-0 --label Baseline --score "$score" --status baseline --correctness pass --wall-s "$elapsed"
 ```
 
-## 3. Hill-Climbing Loop
+## 3. Iteration
 
-For each iteration, commit to **one clear hypothesis** and execute:
+1. Pick one measurable hypothesis. Freeze the oracle, inputs and model settings before editing.
+2. Run the agreed correctness checks. On failure log `--status discard --correctness fail`, preserve the evidence, and undo only this experiment's edits. An unavailable check is unverified and cannot count as a pass.
+3. Log `--status keep` for a verified improvement beyond noise, or `--status pivot` for a successful change of approach. Log a valid non-improvement as `--status discard --correctness pass`. Keep all attempts visible. Do not relabel old measurements after changing a rubric.
+4. Inspect `node skills/asi-climb/scripts/climb-chart.mjs status "$ledger"`. Two consecutive non-improvements are a signal to profile the main cost and reconsider the hypothesis. Use the [pivot playbook](references/pivot-playbook.md) when measurements support a redesign.
 
-1. **Hypothesize & Edit**: Modify any code, algorithm, data structure, or boundary freely—no artificial line-count or module restrictions. Functionality must remain **equivalent or strictly better**, never worse.
-2. **Verify Gate 0 (Correctness First)**: Run the full correctness oracle and existing test suite. If anything fails, **discard immediately** (`git checkout -- .` or `git reset --hard`) and log `--status discard --correctness fail`.
-3. **Score & Decide**:
-   - **Keep**: `correctness == pass` AND (`score > best`, or `score == best` with strictly simpler code). Commit with a concise hypothesis message and log `--status keep`.
-   - **Discard**: `score <= best` (or within noise). Revert the working tree to the last kept commit and log `--status discard` with the lesson learned so dead ends are never retried.
-4. **Update Chart**: `climb-chart.mjs log` automatically regenerates `<climb-dir>/curve.svg` and `<climb-dir>/dashboard.html`.
+## 4. Independent verification
 
-## 4. Breaking Local Optima — Bold Pivot Protocol
+Freeze the final candidate. Set `candidate` to an immutable build identifier covering the binary and relevant skill files. Set `protocol` to an identifier covering the metric version, model, reasoning effort, context, target set, input seed and runtime settings. Keep a manifest with the raw observations for each run.
 
-Incremental tuning often traps agents in a wrong direction (e.g., stacking caches/memoization on an inefficient core until stale data breaks correctness). Check plateau status after every round:
+Run three independent measurements on that candidate. After **each** measurement log the actual result with its own run ID and evidence path.
 
 ```sh
-node skills/asi-climb/scripts/climb-chart.mjs status <climb-dir>
+node skills/asi-climb/scripts/climb-chart.mjs log "$ledger" \
+  --run "$run_id" --status verify --candidate "$candidate" --protocol "$protocol" \
+  --correctness "$verdict" --score "$score" --wall-s "$elapsed" --note "$evidence"
+node skills/asi-climb/scripts/climb-chart.mjs status "$ledger"
 ```
 
-**Trigger a Bold Pivot** immediately when ANY condition holds (see [references/pivot-playbook.md](references/pivot-playbook.md)):
-- `plateau_streak >= 2` (two consecutive non-improving rounds),
-- The next idea is another cache, memo layer, or workaround on top of an already-patched path, or
-- Profiling shows the dominant cost sits outside the component currently being tweaked.
+The last three entries must be passing verifications with unique IDs and matching candidate, protocol and revision. A failure or edit restarts the sequence. The checker uses the unrounded population CV and range divided by the mean, with limits of 10% and 18%. A zero mean cannot qualify. Verification samples do not move the best score or count toward a plateau.
 
-**How to Pivot**:
-1. Checkpoint current best (`git tag -f climb-best`).
-2. Step back to **first principles**: profile end-to-end, question the data layout, algorithm, I/O pattern, concurrency model, or abstraction boundary.
-3. **Delete dead layers and rewrite cleanly**—because Git guarantees instant rollback, test structural rewrites boldly instead of timidly patching symptoms.
-4. Judge the rewrite strictly by the same Gate 0 oracle + metric. Log kept rewrites with `--status pivot`.
+## 5. Handoff
 
-## 5. Stability Gate & Handoff
+The chart checks the ledger mathematically. The benchmark must verify actual completion and delivery separately. When scoring autoSkill, keep the five-target ASI and the 12-task ASI v2 results separate. Apply the [QA evidence checklist](references/rubric-design.md) and require the benchmark's own gates before claiming stability.
 
-Do not declare victory on a single lucky spike:
-- Run **3 independent verification runs** with unique `--run` IDs on the final candidate.
-- Require `correctness == pass` on all 3 runs, `CV <= 10%`, and `spread <= 18%` (checked automatically by `climb-chart.mjs status`).
-- Deliver: final diff/commits, before → after metric delta, stability summary, and the rendered `curve.svg` / `dashboard.html`.
+Report the baseline, final values, scope of verification, failed attempts and remaining limitations. Include `curve.svg`, `dashboard.html` and the underlying ledger. Supply a confidence interval only with a stated sampling method and unit.
 
 ## Bundled Assets
 

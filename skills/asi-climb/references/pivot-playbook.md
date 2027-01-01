@@ -18,19 +18,17 @@ Stop incremental patching immediately if you see any of these symptoms:
 
 ## 3. Git-Backed Bold Refactoring Protocol
 
-Because Git makes every experiment reversible in one command, treat architectural rewrites as low-risk hypotheses:
+Record the last verified revision and preserve any uncommitted user changes. For a rewrite of a committed candidate, isolate the experiment in a new worktree.
 
 ```sh
-git tag -f climb-best                         # pin best known good commit
-git checkout -b climb/pivot-<topic>           # isolate bold rewrite (optional)
-# ... delete bad layers, rewrite core data structure / algorithm / I/O boundary ...
+git worktree add --detach "$experiment_dir" "$best_revision"
 ```
 
 1. **Simplify first, optimize second**: Remove stale caches and redundant layers before adding new machinery—simpler data flow often beats complex caching in both speed and correctness.
 2. **Preserve or improve behavior**: Run the full Gate 0 correctness oracle (including edge cases and concurrency/mutation tests). If correctness regresses, fix the design or abort—never paper over a broken rewrite with another special case.
-3. **Compare apples-to-apples**: Benchmark the rewritten branch against `climb-best` on the exact same workload.
+3. **Compare apples-to-apples**: Benchmark the rewritten branch against the recorded best revision on the exact same workload.
    - If strictly better (or equal score with dramatically cleaner code): merge/keep and log `--status pivot`.
-   - If worse: `git reset --hard climb-best`, log `--status discard` with the measured numbers and why the hypothesis failed, then pick a different structural lever.
+   - If worse, leave the shared checkout intact, log `--status discard` with the measured numbers and why the hypothesis failed, then pick a different structural lever.
 
 ## 4. High-Leverage Structural Levers
 

@@ -5,6 +5,8 @@
 //   commit  <run_id> --label ... --model ... --driver ... [--notes ...] -> aggregates all graded targets, appends history.jsonl, renders SVG + HTML dashboard
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import { reportTriad, readAutoskillDb, verifyExport } from '../audit.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { TARGET_SPECS, ALL_TARGET_IDS } from './targets.mjs';
@@ -38,21 +40,29 @@ function parseFlags(args) {
 
 async function cmdPrepare(runId, targetId) {
   const spec = TARGET_SPECS[targetId];
-  if (!spec) throw new Error(`Unknown target: ${targetId}`);
+  if (!ALL_TARGET_IDS.includes(targetId)) throw new Error(`Unknown target: ${targetId}`);
   const tDir = path.join(RUNS_DIR, runId, targetId);
   const dataDir = path.join(tDir, 'data');
   const reportsDir = path.join(tDir, 'reports');
-  fs.rmSync(tDir, { recursive: true, force: true });
+  if (fs.existsSync(tDir)) throw new Error('Session already exists. Use a fresh run_id.');
   fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(reportsDir, { recursive: true });
 
-  await spec.start();
-  const beforeOracle = spec.oracleSnapshot();
+  let beforeOracle;
+  try {
+    await spec.start();
+    beforeOracle = spec.oracleSnapshot();
+  } catch (error) {
+    await spec.stop();
+    throw error;
+  }
   const meta = {
     run_id: runId,
     target_id: targetId,
     url: spec.url,
-    credentials: spec.credentials,
+    credentials: spec.credentials.password
+      ? { username: spec.credentials.username, password: '${ENV:ASI_PASSWORD}' }
+      : spec.credentials,
     data_dir: dataDir,
     reports_dir: reportsDir,
     started_at_ms: Date.now(),
@@ -64,52 +74,38 @@ async function cmdPrepare(runId, targetId) {
 
 async function cmdGrade(runId, targetId, flags) {
   const spec = TARGET_SPECS[targetId];
-  if (!spec) throw new Error(`Unknown target: ${targetId}`);
+  if (!ALL_TARGET_IDS.includes(targetId)) throw new Error(`Unknown target: ${targetId}`);
   const tDir = path.join(RUNS_DIR, runId, targetId);
   const metaPath = path.join(tDir, 'session.json');
   if (!fs.existsSync(metaPath)) throw new Error(`Missing session.json at ${metaPath}`);
   const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
 
-  const afterOracle = spec.oracleSnapshot();
-  const wallSeconds = flags['wall-s']
-    ? Number(flags['wall-s'])
-    : Math.max(1, (Date.now() - Number(meta.started_at_ms || Date.now())) / 1000);
-
-  let cleanRoomAudit = null;
-  if (flags['autoskill-bin'] && flags['audit-replay'] === 'true') {
-    // Optional independent live replay verification before tearing down the target container
-    const projectFilter = flags['project-id'] || null;
-    const { DatabaseSync } = await import('node:sqlite');
-    const dbPath = path.join(meta.data_dir, 'autoskill.db');
-    if (fs.existsSync(dbPath)) {
-      const db = new DatabaseSync(dbPath, { open: true, readOnly: true });
-      let cases = [];
-      try {
-        const recByCase = new Map();
-        const rrows = db
-          .prepare("SELECT id, project_id, case_id FROM autoskill_recordings WHERE status = 'finalized' ORDER BY updated_at_ms ASC, rowid ASC")
-          .all();
-        for (const r of rrows) recByCase.set(`${r.project_id}::${r.case_id}`, r.id);
-        const rows = projectFilter
-          ? db.prepare('SELECT id, project_id FROM autoskill_cases WHERE project_id = ?').all(projectFilter)
-          : db.prepare('SELECT id, project_id FROM autoskill_cases').all();
-        cases = rows.map((r) => ({
-          id: r.id,
-          project_id: r.project_id,
-          recording_id: recByCase.get(`${r.project_id}::${r.id}`) || '',
-        }));
-      } catch {}
-      db.close();
-      if (cases.length > 0) {
-        cleanRoomAudit = cleanRoomReplayAudit({
-          autoskillBin: flags['autoskill-bin'],
-          dataDir: meta.data_dir,
-          projectId: projectFilter || targetId,
-          cases,
-        });
-      }
-    }
+  if (meta.run_id !== runId || meta.target_id !== targetId || fs.existsSync(path.join(tDir, 'score.json'))) {
+    throw new Error('Session mismatch or already graded');
   }
+  if ('wall-s' in flags || ('audit-replay' in flags && flags['audit-replay'] !== 'true')) {
+    throw new Error('Elapsed time is measured and independent audit is mandatory');
+  }
+  const bin = flags['autoskill-bin'];
+  if (!bin || !fs.statSync(bin).isFile()) throw new Error('Required --autoskill-bin PATH');
+  if (flags['project-id'] && readAutoskillDb(meta.data_dir).cases.some((c) => c.project_id !== flags['project-id'])) {
+    throw new Error('A project filter cannot exclude recorded cases');
+  }
+  const build = createHash('sha256').update(fs.readFileSync(bin)).digest('hex');
+  if (spec.credentials.password) process.env.ASI_PASSWORD = spec.credentials.password;
+  try {
+    await gradePreparedSession({ spec, meta, bin, build, runId, targetId, tDir, flags });
+  } finally {
+    if (flags['keep-running'] !== 'true') await spec.stop();
+  }
+}
+
+async function gradePreparedSession({ spec, meta, bin, build, runId, targetId, tDir, flags }) {
+  // Snapshot before replay so the grader's own writes cannot earn model credit.
+  const afterOracle = spec.oracleSnapshot();
+  const cleanRoomAudit = cleanRoomReplayAudit({ autoskillBin: bin, dataDir: meta.data_dir });
+  const wallSeconds = (Date.now() - meta.started_at_ms) / 1000;
+  fs.writeFileSync(path.join(tDir, 'audit.json'), JSON.stringify(cleanRoomAudit, null, 2));
 
   // Locate actual reports directory (agent may export directly to reportsDir or reportsDir/<projectId> or dataDir/reports/<projectId>)
   let resolvedReportsDir = meta.reports_dir;
@@ -129,7 +125,8 @@ async function cmdGrade(runId, targetId, flags) {
     }
   }
   for (const d of candidateDirs) {
-    if (fs.existsSync(path.join(d, '测试用例.xlsx')) || fs.existsSync(path.join(d, 'Bug清单.md'))) {
+    if (fs.existsSync(path.join(d, 'Bug清单.md'))) resolvedReportsDir = d;
+    if (reportTriad(d)) {
       resolvedReportsDir = d;
       break;
     }
@@ -146,12 +143,15 @@ async function cmdGrade(runId, targetId, flags) {
     cleanRoomAudit,
   });
 
+  const files = [...new Set(candidateDirs)].flatMap((dir) =>
+    fs.readdirSync(dir, { withFileTypes: true }).filter((f) => f.isFile()).map((f) => path.join(dir, f.name)));
+  result.exports_verified = result.verified_deep_cases.some((c) =>
+    files.some((f) => /\.m?js$/.test(f) && verifyExport(bin, meta.data_dir, c, 'playwright', f)) &&
+    files.some((f) => f.endsWith('.py') && verifyExport(bin, meta.data_dir, c, 'selenium', f)));
+  Object.assign(result, { run_id: runId, build });
   fs.writeFileSync(path.join(tDir, 'after_oracle.json'), JSON.stringify(afterOracle, null, 2));
   fs.writeFileSync(path.join(tDir, 'score.json'), JSON.stringify(result, null, 2));
 
-  if (flags['keep-running'] !== 'true') {
-    await spec.stop();
-  }
   console.log(JSON.stringify(result, null, 2));
 }
 
@@ -175,18 +175,23 @@ async function cmdCommit(runId, flags) {
   for (const id of ALL_TARGET_IDS) {
     const scorePath = path.join(rDir, id, 'score.json');
     if (fs.existsSync(scorePath)) {
-      targetResults.push(JSON.parse(fs.readFileSync(scorePath, 'utf8')));
+      const row = JSON.parse(fs.readFileSync(scorePath, 'utf8'));
+      if (row.run_id !== runId || row.target_id !== id || !row.build) throw new Error('Mismatched score for ' + id);
+      targetResults.push(row);
     }
   }
-  if (targetResults.length === 0) {
-    throw new Error(`No graded targets found under ${rDir}`);
+  if (targetResults.length !== ALL_TARGET_IDS.length || new Set(targetResults.map((r) => r.build)).size !== 1) {
+    throw new Error('Commit requires all five targets on one build');
+  }
+  if (!flags.model?.trim() || flags.model === 'true') {
+    throw new Error('Specify the actual --model and reasoning configuration');
   }
 
   const entry = aggregateRun({
     runId,
     label: flags.label || runId,
-    commit: flags.commit || gitShortHead(),
-    model: flags.model || 'gemini-helium-low',
+    commit: gitShortHead(),
+    model: flags.model,
     driver: flags.driver || 'standalone-skill',
     notes: flags.notes || '',
     targetResults,
@@ -200,9 +205,10 @@ async function cmdCommit(runId, flags) {
 async function main() {
   const [cmd, runId, arg3, ...rest] = process.argv.slice(2);
   if (!cmd || cmd === '--help') {
-    console.log('Usage:\n  node run-session.mjs prepare <run_id> <target_id>\n  node run-session.mjs grade <run_id> <target_id> [--wall-s N] [--autoskill-bin PATH] [--audit-replay true]\n  node run-session.mjs commit <run_id> --label "..." --model "..." --driver "..."');
+    console.log('Usage:\n  node run-session.mjs prepare <run_id> <target_id>\n  node run-session.mjs grade <run_id> <target_id> --autoskill-bin PATH\n  node run-session.mjs commit <run_id> --label "..." --model "..." --driver "..."');
     process.exit(0);
   }
+  if (!runId || !/^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(runId)) throw new Error('Invalid run_id');
   if (cmd === 'prepare') {
     await cmdPrepare(runId, arg3);
   } else if (cmd === 'grade') {

@@ -94,6 +94,7 @@ export const TARGET_SPECS = {
         'lscr.io/linuxserver/grocy:latest',
       ]);
       await waitHttp('http://127.0.0.1:19101/login', { timeoutSec: 30, acceptCodes: [200] });
+      await waitHttp(this.url, { timeoutSec: 30 });
       // Wait for SQLite DB creation
       for (let i = 0; i < 15; i++) {
         const chk = shSafe('docker', ['exec', 'rc-grocy', 'sh', '-c', 'test -f /config/data/grocy.db && echo OK']);
@@ -117,20 +118,20 @@ export const TARGET_SPECS = {
       };
       try {
         sh('docker', ['cp', 'rc-grocy:/config/data/grocy.db', tmpDb]);
-        if (fs.existsSync(tmpDb) && fs.statSync(tmpDb).size > 0) {
-          const db = new DatabaseSync(tmpDb, { open: true, readOnly: true });
-          try {
-            const qCount = (tbl) => {
-              try { return Number(db.prepare(`SELECT COUNT(*) AS c FROM ${tbl}`).get()?.c || 0); } catch { return 0; }
-            };
-            authEvents = qCount('sessions');
-            for (const k of Object.keys(entities)) entities[k] = qCount(k);
-          } finally {
-            db.close();
-          }
+        if (!fs.statSync(tmpDb).size) throw new Error('Empty snapshot');
+        const db = new DatabaseSync(tmpDb, { open: true, readOnly: true });
+        try {
+          const qCount = (table) => Number(db.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get().c);
+          authEvents = qCount('sessions');
+          for (const k of Object.keys(entities)) entities[k] = qCount(k);
+        } finally {
+          db.close();
         }
-      } catch {}
-      try { fs.unlinkSync(tmpDb); } catch {}
+      } catch {
+        throw new Error('Oracle snapshot unavailable for ' + this.id);
+      } finally {
+        try { fs.unlinkSync(tmpDb); } catch {}
+      }
       const errs = shSafe('docker', ['exec', 'rc-grocy', 'sh', '-c', "grep -cE 'HTTP/1\\.[01]\" 5[0-9]{2}|PHP Fatal error' /config/log/nginx/error.log /config/log/php/error.log 2>/dev/null || echo 0"]);
       return {
         target: 'grocy',
@@ -179,7 +180,8 @@ export const TARGET_SPECS = {
         solved = list
           .filter((c) => c.solved === true)
           .map((c) => ({ key: c.key, name: c.name, category: c.category, difficulty: Number(c.difficulty || 1) }));
-      } catch {}
+      } catch { throw new Error('Invalid challenge snapshot'); }
+      if (!totalChallenges) throw new Error('No challenge snapshot');
 
       const apiLen = (ep) => {
         const r = shSafe('curl', ['-s', '--max-time', '4', `http://127.0.0.1:19102${ep}`]);
@@ -196,7 +198,7 @@ export const TARGET_SPECS = {
         const db = new DatabaseSync(tmpDb, { open: true, readOnly: true });
         try {
           const qCount = (tbl) => {
-            try { return Number(db.prepare(`SELECT COUNT(*) AS c FROM ${tbl}`).get()?.c || 0); } catch { return 0; }
+            return Number(db.prepare(`SELECT COUNT(*) AS c FROM ${tbl}`).get().c);
           };
           counts.users = qCount('Users');
           counts.feedbacks = Math.max(counts.feedbacks, qCount('Feedbacks'));
@@ -206,11 +208,15 @@ export const TARGET_SPECS = {
         } finally {
           db.close();
         }
-      } catch {}
-      try { fs.unlinkSync(tmpDb); } catch {}
+      } catch {
+        throw new Error('Oracle snapshot unavailable for ' + this.id);
+      } finally {
+        try { fs.unlinkSync(tmpDb); } catch {}
+      }
       return {
         target: 'juice-shop',
-        auth_events: counts.users,
+        // Registration is a user-table write. This fixture exposes no reliable login event counter.
+        auth_events: null,
         entities: counts,
         oracle_bugs: solved,
         oracle_bugs_total_pool: totalChallenges,
@@ -294,7 +300,8 @@ chown nobody:nogroup /apps/zentao/config/my.php 2>/dev/null || chmod 644 /apps/z
     oracleSnapshot() {
       const q = (sql) => {
         const r = shSafe('docker', ['exec', 'rc-zentao', '/opt/zbox/bin/mysql', '-uroot', '-p123456', 'zentao', '-sN', '-e', sql]);
-        return sqlInt(r.out);
+        if (!r.ok || !/^\d+$/.test(r.out)) throw new Error('Oracle counter unavailable for ' + this.id);
+        return Number(r.out);
       };
       return {
         target: 'zentao',
@@ -366,7 +373,8 @@ chown nobody:nogroup /apps/zentao/config/my.php 2>/dev/null || chmod 644 /apps/z
     oracleSnapshot() {
       const q = (sql) => {
         const r = shSafe('docker', ['exec', 'rc-mantis-db', 'mariadb', '-umantis', '-pmantispass', 'bugtracker', '-sN', '-e', sql]);
-        return sqlInt(r.out);
+        if (!r.ok || !/^\d+$/.test(r.out)) throw new Error('Oracle counter unavailable for ' + this.id);
+        return Number(r.out);
       };
       return {
         target: 'mantisbt',
@@ -484,7 +492,8 @@ chown nobody:nogroup /apps/zentao/config/my.php 2>/dev/null || chmod 644 /apps/z
     oracleSnapshot() {
       const q = (sql) => {
         const r = shSafe('docker', ['exec', 'rc-ruoyi-db', 'mariadb', '-uroot', '-prootpass', 'ry-vue', '-sN', '-e', sql]);
-        return sqlInt(r.out);
+        if (!r.ok || !/^\d+$/.test(r.out)) throw new Error('Oracle counter unavailable for ' + this.id);
+        return Number(r.out);
       };
       return {
         target: 'ruoyi-vue',
@@ -498,7 +507,7 @@ chown nobody:nogroup /apps/zentao/config/my.php 2>/dev/null || chmod 644 /apps/z
           oper_logs: q("SELECT COUNT(*) FROM sys_oper_log WHERE status=0"),
         },
         oracle_bugs: [],
-        server_5xx: q("SELECT COUNT(*) FROM sys_oper_log WHERE status=1"),
+        server_5xx: 0, // Failed operations include validation errors, not only HTTP 5xx.
       };
     },
   },

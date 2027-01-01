@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const VALID_STATUS = new Set(['baseline', 'keep', 'pivot', 'discard']);
+const VALID_STATUS = new Set(['baseline', 'keep', 'pivot', 'discard', 'verify']);
 
 function round1(n) { return Math.round(Number(n || 0) * 10) / 10; }
 function round2(n) { return Math.round(Number(n || 0) * 100) / 100; }
@@ -87,12 +87,12 @@ export function summarizeClimb(entries, windowSize = 3) {
     else if (e.status === 'pivot') pivotCount += 1;
     else if (e.status === 'discard') discardCount += 1;
 
-    const improved = ok && e.status !== 'discard' && (bestScore === null || eff > bestScore);
+    const improved = ok && ['baseline', 'keep', 'pivot'].includes(e.status) && (bestScore === null || eff > bestScore);
     if (improved) {
       bestScore = eff;
       bestRunId = e.run_id;
       plateauStreak = 0;
-    } else if (e.status !== 'baseline') {
+    } else if (e.status !== 'baseline' && e.status !== 'verify') {
       plateauStreak += 1;
     }
     bestSeries.push(bestScore ?? 0);
@@ -103,30 +103,27 @@ export function summarizeClimb(entries, windowSize = 3) {
     ? round1(((bestScore - baselineScore) / baselineScore) * 100)
     : null;
 
-  // Stability window over the last N accepted (non-discard) runs.
-  const accepted = entries.filter((e) => e.status !== 'discard');
-  let stability = { window: windowSize, ready: false, stable: false, reason: `need_${windowSize}_accepted_runs` };
-  if (accepted.length >= windowSize) {
-    const tail = accepted.slice(-windowSize);
-    const uniq = new Set(tail.map((r) => r.run_id));
-    const allPass = tail.every((r) => r.correctness === 'pass');
-    const vals = tail.map((r) => Number(r.score));
+  // Never cherry-pick successful samples across a failure or a different experiment.
+  if (!Number.isInteger(windowSize) || windowSize < 3) throw new Error('Need at least 3 verification runs');
+  const tail = entries.slice(-windowSize);
+  const last = tail.at(-1);
+  const sameCandidate = tail.length === windowSize && tail.every((e) =>
+    e.status === 'verify' && e.correctness === 'pass' && Number.isFinite(e.score) && e.score >= 0 &&
+    e.candidate?.trim() && e.candidate === last.candidate && e.protocol?.trim() && e.protocol === last.protocol &&
+    e.commit === last.commit && e.run_id?.trim());
+  let stability = { window: windowSize, ready: false, stable: false, reason: 'need_consecutive_matching_verifications' };
+  if (sameCandidate) {
+    const uniq = new Set(tail.map((e) => e.run_id.trim()));
+    const vals = tail.map((e) => e.score);
     const mean = vals.reduce((a, b) => a + b, 0) / windowSize;
-    const variance = vals.reduce((a, v) => a + (v - mean) ** 2, 0) / windowSize;
-    const std = Math.sqrt(variance);
-    const cvPct = mean > 0 ? round2((std / mean) * 100) : 100;
-    const spreadPct = mean > 0 ? round2(((Math.max(...vals) - Math.min(...vals)) / mean) * 100) : 100;
-    const stable = uniq.size === windowSize && allPass && mean > 0 && cvPct <= 10.0 && spreadPct <= 18.0;
+    const std = Math.sqrt(vals.reduce((a, v) => a + (v - mean) ** 2, 0) / windowSize);
+    const cv = mean > 0 ? std / mean * 100 : 100;
+    const spread = mean > 0 ? (Math.max(...vals) - Math.min(...vals)) / mean * 100 : 100;
     stability = {
-      window: windowSize,
-      ready: true,
-      stable,
-      mean: round1(mean),
-      stddev: round1(std),
-      cv_pct: cvPct,
-      spread_pct: spreadPct,
-      all_correctness_pass: allPass,
-      unique_runs: uniq.size,
+      window: windowSize, ready: true, candidate: last.candidate, protocol: last.protocol,
+      stable: uniq.size === windowSize && mean > 0 && cv <= 10 && spread <= 18,
+      mean: round1(mean), stddev: round1(std), cv_pct: round2(cv), spread_pct: round2(spread),
+      all_correctness_pass: true, unique_runs: uniq.size,
     };
   }
 
@@ -141,7 +138,7 @@ export function summarizeClimb(entries, windowSize = 3) {
     pivot_count: pivotCount,
     discard_count: discardCount,
     plateau_streak: plateauStreak,
-    recommend_pivot: plateauStreak >= 2,
+    recommend_pivot: plateauStreak >= 2 && !stability.stable,
     stability,
     best_series: bestSeries,
   };
@@ -159,7 +156,7 @@ export function renderSvg(entries, meta, summary) {
   for (const e of entries) {
     if (Number.isFinite(e.ci_high)) allY.push(Number(e.ci_high));
   }
-  const yMax = Math.max(10, Math.max(...allY) * 1.15);
+  const yMax = meta.unit === '%' && Math.max(...allY) <= 100 ? 100 : Math.max(10, Math.max(...allY) * 1.15);
   const xAt = (i) => (entries.length <= 1 ? pad.left + plotW / 2 : pad.left + (i / (entries.length - 1)) * plotW);
   const yAt = (v) => pad.top + plotH - (Math.max(0, v) / yMax) * plotH;
 
@@ -183,6 +180,7 @@ export function renderSvg(entries, meta, summary) {
   const colorFor = (e) => {
     if (e.correctness !== 'pass') return '#f43f5e';
     if (e.status === 'pivot') return '#a855f7';
+    if (e.status === 'verify') return '#22d3ee';
     if (e.status === 'keep') return '#10b981';
     if (e.status === 'baseline') return '#38bdf8';
     return '#64748b';
@@ -206,7 +204,7 @@ export function renderSvg(entries, meta, summary) {
       const fill = e.status === 'discard' ? '#0f172a' : col;
       parts.push(`<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="5" fill="${fill}" stroke="${col}" stroke-width="2"/>`);
     }
-    const shortLabel = esc((e.label || e.run_id).slice(0, 14));
+    const shortLabel = esc((e.label || e.run_id).split(' (')[0].slice(0, 18));
     parts.push(`<text x="${cx.toFixed(1)}" y="${H - pad.bottom + 20}" text-anchor="middle" fill="#94a3b8" font-size="10">${shortLabel}</text>`);
     parts.push(`<text x="${cx.toFixed(1)}" y="${(cy - 10).toFixed(1)}" text-anchor="middle" fill="${col}" font-size="10" font-weight="600">${e.correctness === 'pass' ? round1(e.score) : 'FAIL'}</text>`);
     return parts.join('');
@@ -214,14 +212,14 @@ export function renderSvg(entries, meta, summary) {
 
   const unit = meta.unit ? ` ${meta.unit}` : '';
   const deltaTxt = summary.delta_pct === null ? 'n/a' : `${summary.delta_pct >= 0 ? '+' : ''}${summary.delta_pct}%`;
-  const stabBadge = summary.stability.stable
+  const stabBadge = meta.mixed_workloads ? 'Mixed workloads' : summary.stability.stable
     ? `3-Run Stable (CV ${summary.stability.cv_pct}%)`
     : summary.recommend_pivot
       ? `Plateau x${summary.plateau_streak} -> PIVOT`
       : `Runs: ${summary.runs}`;
   const badgeCol = summary.stability.stable ? '#10b981' : summary.recommend_pivot ? '#a855f7' : '#38bdf8';
 
-  const paths = entries.length > 0
+  const paths = meta.mixed_workloads ? '' : entries.length > 0
     ? [
         `<path d="${toLine(summary.best_series)}" fill="none" stroke="#10b981" stroke-width="2.2" stroke-opacity="0.9"/>`,
         `<path d="${toLine(scores)}" fill="none" stroke="#38bdf8" stroke-width="1.8" stroke-opacity="0.8"/>`,
@@ -233,13 +231,13 @@ export function renderSvg(entries, meta, summary) {
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif">
   <rect width="${W}" height="${H}" rx="12" fill="#0f172a"/>
   <text x="${pad.left}" y="30" fill="#f8fafc" font-size="17" font-weight="700">${esc(meta.title)}</text>
-  <text x="${pad.left}" y="49" fill="#94a3b8" font-size="12">Metric: ${esc(meta.metric)} | Best: ${summary.best_score ?? 'n/a'}${esc(unit)} (${deltaTxt} vs baseline)</text>
+  <text x="${pad.left}" y="49" fill="#94a3b8" font-size="12">${meta.mixed_workloads ? 'Task completion (%) · Each point represents a different experiment' : `Metric: ${esc(meta.metric)} | Best: ${summary.best_score ?? 'n/a'}${esc(unit)} (${deltaTxt} vs baseline)`}</text>
   <rect x="${W - 236}" y="18" width="200" height="26" rx="13" fill="${badgeCol}" fill-opacity="0.16" stroke="${badgeCol}" stroke-opacity="0.5"/>
   <text x="${W - 136}" y="35" text-anchor="middle" fill="${badgeCol}" font-size="11" font-weight="600">${esc(stabBadge)}</text>
   ${gridLines.join('\n  ')}
-  ${paths}
+${paths}
   ${markers}
-  <g font-size="11" fill="#cbd5e1">
+  <g font-size="11" fill="#cbd5e1"${meta.mixed_workloads ? ' display="none"' : ''}>
     <line x1="${pad.left}" y1="${H - 16}" x2="${pad.left + 16}" y2="${H - 16}" stroke="#10b981" stroke-width="2.2"/>
     <text x="${pad.left + 22}" y="${H - 12}">Best Frontier</text>
     <line x1="${pad.left + 115}" y1="${H - 16}" x2="${pad.left + 131}" y2="${H - 16}" stroke="#38bdf8" stroke-width="1.8"/>
@@ -295,6 +293,7 @@ export function renderHtml(entries, meta, summary, svg) {
   td.num { text-align: right; font-variant-numeric: tabular-nums; }
   .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; text-transform: uppercase; }
   .b-baseline { background: #0c4a6e; color: #7dd3fc; }
+  .b-verify { background: #164e63; color: #a5f3fc; }
   .b-keep { background: #064e3b; color: #6ee7b7; }
   .b-pivot { background: #4c1d95; color: #d8b4fe; }
   .b-discard { background: #1e293b; color: #94a3b8; }
@@ -304,10 +303,10 @@ export function renderHtml(entries, meta, summary, svg) {
 <body>
 <div class="wrap">
   <div class="kpis">
-    <div class="card"><div class="k">Best ${esc(meta.metric)}</div><div class="v">${summary.best_score ?? '—'}${esc(unit)}</div></div>
+    <div class="card"><div class="k">Best ${esc(meta.metric)}</div><div class="v">${summary.best_score === null ? '—' : summary.best_score + esc(unit)}</div></div>
     <div class="card"><div class="k">vs Baseline</div><div class="v">${esc(deltaTxt)}</div></div>
     <div class="card"><div class="k">Keep / Pivot / Discard</div><div class="v">${summary.keep_count} / ${summary.pivot_count} / ${summary.discard_count}</div></div>
-    <div class="card"><div class="k">Plateau / Stability</div><div class="v">${summary.stability.stable ? 'STABLE' : summary.recommend_pivot ? `PIVOT (${summary.plateau_streak})` : `Streak ${summary.plateau_streak}`}</div></div>
+    <div class="card"><div class="k">Plateau / Stability</div><div class="v">${meta.mixed_workloads ? 'UNVERIFIED' : summary.stability.stable ? 'STABLE' : summary.recommend_pivot ? `PIVOT (${summary.plateau_streak})` : `Streak ${summary.plateau_streak}`}</div></div>
   </div>
   <div class="chart">${svg}</div>
   <table>
@@ -320,10 +319,23 @@ export function renderHtml(entries, meta, summary, svg) {
 `;
 }
 
+function summarizeLedger(entries, meta) {
+  const summary = summarizeClimb(entries);
+  if (meta.mixed_workloads) {
+    summary.stability = { ready: false, stable: false, reason: 'mixed_workloads' };
+    summary.best_score = summary.delta_pct = summary.baseline_score = null;
+    summary.best_series = [];
+    summary.best_run_id = '';
+    summary.recommend_pivot = false;
+    summary.plateau_streak = 0;
+  }
+  return summary;
+}
+
 export function writeCharts(dir) {
   const entries = loadHistory(dir);
   const meta = loadMeta(dir);
-  const summary = summarizeClimb(entries);
+  const summary = summarizeLedger(entries, meta);
   const svg = renderSvg(entries, meta, summary);
   const html = renderHtml(entries, meta, summary, svg);
   fs.mkdirSync(dir, { recursive: true });
@@ -336,17 +348,30 @@ export function writeCharts(dir) {
 
 export function logRun(dir, flags) {
   const runId = String(flags.run || '').trim();
-  if (!runId) throw new Error('Missing --run <id>');
+  if (!runId || runId === 'true') throw new Error('Missing --run <id>');
   const score = Number(flags.score);
-  if (!Number.isFinite(score)) throw new Error(`Invalid --score: ${flags.score}`);
-  const correctness = String(flags.correctness || 'pass').toLowerCase();
+  if (!String(flags.score ?? '').trim() || !Number.isFinite(score) || score < 0) throw new Error(`Invalid --score: ${flags.score}`);
+  const correctness = String(flags.correctness || '').toLowerCase();
   if (correctness !== 'pass' && correctness !== 'fail') {
     throw new Error(`Invalid --correctness: ${correctness} (expected pass|fail)`);
   }
   let status = String(flags.status || 'keep').toLowerCase();
   if (!VALID_STATUS.has(status)) throw new Error(`Invalid --status: ${status}`);
+  const candidate = String(flags.candidate || '').trim();
+  const protocol = String(flags.protocol || '').trim();
+  if (status === 'verify' && (!candidate || !protocol || candidate === 'true' || protocol === 'true')) {
+    throw new Error('Verification requires --candidate <build-id> and --protocol <workload-model-config>');
+  }
   if (correctness === 'fail') status = 'discard';
+  const wall = flags['wall-s'] === undefined ? null : Number(flags['wall-s']);
+  if (wall !== null && !(Number.isFinite(wall) && wall > 0)) throw new Error('Invalid --wall-s');
+  const low = flags['ci-low'] === undefined ? null : Number(flags['ci-low']);
+  const high = flags['ci-high'] === undefined ? null : Number(flags['ci-high']);
+  if ((low !== null || high !== null) && !(Number.isFinite(low) && Number.isFinite(high) && low <= high)) {
+    throw new Error('Expected ordered --ci-low and --ci-high');
+  }
 
+  if (loadMeta(dir).mixed_workloads) throw new Error('Historical mixed workloads are read-only');
   const existing = loadHistory(dir);
   if (existing.some((e) => e.run_id === runId)) {
     throw new Error(`Duplicate run_id already logged: ${runId}`);
@@ -356,13 +381,12 @@ export function logRun(dir, flags) {
     run_id: runId,
     timestamp: new Date().toISOString(),
     label: String(flags.label || runId),
-    score: correctness === 'pass' ? round2(score) : 0,
-    raw_score: round2(score),
+    score: correctness === 'pass' ? score : 0,
+    raw_score: score,
+    candidate, protocol,
     status,
     correctness,
-    wall_s: flags['wall-s'] !== undefined ? round1(Number(flags['wall-s'])) : null,
-    ci_low: flags['ci-low'] !== undefined ? round2(Number(flags['ci-low'])) : null,
-    ci_high: flags['ci-high'] !== undefined ? round2(Number(flags['ci-high'])) : null,
+    wall_s: wall, ci_low: low, ci_high: high,
     commit: String(flags.commit || gitShortSha()),
     note: String(flags.note || ''),
   };
@@ -379,7 +403,7 @@ function main() {
     process.stdout.write([
       'Usage:',
       '  node climb-chart.mjs init <dir> [--title "..."] [--metric "..."] [--unit "..."]',
-      '  node climb-chart.mjs log <dir> --run <id> --score <n> --status <baseline|keep|pivot|discard> [--label "..."] [--correctness pass|fail] [--wall-s <n>] [--ci-low <n>] [--ci-high <n>] [--commit <sha>] [--note "..."]',
+      '  node climb-chart.mjs log <dir> --run <id> --score <n> --status <baseline|keep|pivot|discard|verify> --correctness pass|fail [--candidate <id> --protocol <id>] [--label "..."] [--wall-s <n>] [--ci-low <n>] [--ci-high <n>] [--commit <sha>] [--note "..."]',
       '  node climb-chart.mjs render <dir>',
       '  node climb-chart.mjs status <dir>',
       '',
@@ -388,6 +412,7 @@ function main() {
   }
   const flags = parseFlags(rest);
   if (cmd === 'init') {
+    if (loadHistory(dir).length) throw new Error('Use a new directory for a different scoring contract');
     fs.mkdirSync(dir, { recursive: true });
     const meta = {
       title: flags.title || 'ASI Climb Progress',
@@ -405,7 +430,7 @@ function main() {
     const out = writeCharts(dir);
     process.stdout.write(`${JSON.stringify({ ok: true, ...out }, null, 2)}\n`);
   } else if (cmd === 'status') {
-    const summary = summarizeClimb(loadHistory(dir));
+    const summary = summarizeLedger(loadHistory(dir), loadMeta(dir));
     process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
   } else {
     throw new Error(`Unknown command: ${cmd}`);
