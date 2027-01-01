@@ -242,11 +242,13 @@ priv fn rec_start(mut state: PersistedState, req: StartRecBody) -> (u64, str, bo
 
 priv fn rec_is_whole_env_placeholder(raw: str) -> bool {
     let t = raw.trim()
-    if !t.starts_with("$${") || !t.ends_with("}") || t.len() < 4 { return false }
-    let inner = t[2..t.len() - 1]
-    let body = if inner.starts_with("ENV:") { inner[4..inner.len()] } else { inner }
+    if !t.starts_with("$${ENV:") || !t.ends_with("}") || t.len() < 8 { return false }
+    let body = t[6..t.len() - 1]
     if body == "" { return false }
-    let i: u64 = 0
+    let first = body.byte(0)
+    let first_ok = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) || first == 95u8
+    if !first_ok { return false }
+    let i: u64 = 1
     while i < body.len() {
         let b = body.byte(i)
         let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
@@ -254,6 +256,13 @@ priv fn rec_is_whole_env_placeholder(raw: str) -> bool {
         i += 1
     }
     true
+}
+
+priv fn rec_is_bare_body_assertion(step: RecordedStep) -> bool {
+    let act = std.text.ascii_lower_str(step.action.trim())
+    if !act.starts_with("assert_") { return false }
+    let tgt = std.text.ascii_lower_str(step.target.trim())
+    tgt == "body"
 }
 
 priv fn rec_is_plaintext_password_step(step: RecordedStep) -> bool {
@@ -287,9 +296,14 @@ priv fn rec_step(mut state: PersistedState, recording_id: str, step: RecordedSte
         target: step.target.clone(),
         value: step.value.clone()
     }
+    let warn_json = if rec_is_bare_body_assertion(clean) {
+        ",\"warning\":\"bare_body_assertion_discouraged\",\"warning_hint\":\"Target the specific result element (e.g. #status, #total) instead of body.\""
+    } else {
+        ""
+    }
     state.recordings[idx].steps.push(clean)
     state.recordings[idx].activity_revision = state.revision
-    (200, "{\"ok\":true,\"recording_id\":${std.json.encode(recording_id)},\"steps\":${state.recordings[idx].steps.len()}}", true)
+    (200, "{\"ok\":true,\"recording_id\":${std.json.encode(recording_id)},\"steps\":${state.recordings[idx].steps.len()}$warn_json}", true)
 }
 
 priv fn rec_undo(mut state: PersistedState, recording_id: str) -> (u64, str, bool) {
@@ -546,6 +560,7 @@ priv fn record_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, s
             } else {
                 let bad_idx: i64 = -1
                 let pw_bad_idx: i64 = -1
+                let has_body_warn = false
                 let clean_list: Vec<RecordedStep> = []
                 let k: u64 = 0
                 while k < parsed.len() {
@@ -558,6 +573,7 @@ priv fn record_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, s
                         pw_bad_idx = k.to_i64()
                         break
                     }
+                    if rec_is_bare_body_assertion(norm) { has_body_warn = true }
                     clean_list.push(norm)
                     k += 1
                 }
@@ -570,7 +586,12 @@ priv fn record_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, s
                     for cs in clean_list {
                         state.recordings[ridx].steps.push(cs.clone())
                     }
-                    (200, "{\"ok\":true,\"recording_id\":${std.json.encode(args[2])},\"added\":${clean_list.len()},\"steps\":${state.recordings[ridx].steps.len()}}", true)
+                    let warn_json = if has_body_warn {
+                        ",\"warning\":\"bare_body_assertion_discouraged\",\"warning_hint\":\"Target the specific result element (e.g. #status, #total) instead of body.\""
+                    } else {
+                        ""
+                    }
+                    (200, "{\"ok\":true,\"recording_id\":${std.json.encode(args[2])},\"added\":${clean_list.len()},\"steps\":${state.recordings[ridx].steps.len()}$warn_json}", true)
                 }
             }
         }

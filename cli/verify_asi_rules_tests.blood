@@ -307,4 +307,22 @@ test "asi_rule_11: AST_E03 allows screenshot on body while still rejecting body 
     assert !ok_assert && std.json.encode(errs_assert).contains("AST_E03")
 }
 
+test "asi_rule_12: password fill requires ENV: prefix and bare body assertion warns without breaking exit 200" {
+    let st = empty_state()
+    assert upsert_project(mut st, ProjectItem { id: "p", name: "P", base_url: "http://127.0.0.1:9999" })
+    let (ok_c, _) = upsert_case(mut st, CaseItem { id: "c1", project_id: "p", title: "T", kind: "ui" })
+    assert ok_c
+    let (_, _, ok_s) = rec_start(mut st, StartRecBody { id: "r12", project_id: "p", case_id: "c1", title: "T" })
+    assert ok_s
+    let (c_bare, b_bare, d_bare) = rec_step(mut st, "r12", RecordedStep { action: "fill", by: "css", target: "#password", value: r"${PLAIN_VAR}" })
+    std.test.assert_eq("bare var placeholder rejected 422", c_bare, 422u64)
+    assert !d_bare && b_bare.contains("plaintext_password_forbidden")
+    let (c_env, _, d_env) = rec_step(mut st, "r12", RecordedStep { action: "fill", by: "css", target: "#password", value: r"${ENV:SAFE_PASS}" })
+    std.test.assert_eq("ENV prefix accepted 200", c_env, 200u64)
+    assert d_env
+    let (c_body, b_body, d_body) = rec_step(mut st, "r12", RecordedStep { action: "assert_text", by: "css", target: "body", value: "ok" })
+    std.test.assert_eq("bare body assertion stays 200 for compat", c_body, 200u64)
+    assert d_body && b_body.contains("bare_body_assertion_discouraged")
+}
+
 
