@@ -1,11 +1,19 @@
 namespace autoskill_bin
 
+priv fn asi_sig(ch: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    for _i in 0..64 { buf.push_str(ch) }
+    buf.to_str() ?? ""
+}
+
 priv fn asi_fixture(name: str, tier: u64, weight: f64, score: f64) -> AsiTarget {
     let deltas: Map<str, i64> = Map.new()
-    let key = match name {
-        "juice-shop" | "ruoyi-vue" => "users"
-        "mantisbt" => "bugs"
-        _ => "products"
+    let (key, s1, s2): (str, str, str) = match name {
+        "grocy" => ("products", asi_sig("1"), asi_sig("2"))
+        "juice-shop" => ("users", asi_sig("3"), asi_sig("4"))
+        "mantisbt" => ("bugs", asi_sig("5"), asi_sig("6"))
+        "zentao" => ("products", asi_sig("7"), asi_sig("8"))
+        _ => ("users", asi_sig("9"), asi_sig("a"))
     }
     deltas.insert(key, 1)
     AsiTarget {
@@ -13,11 +21,12 @@ priv fn asi_fixture(name: str, tier: u64, weight: f64, score: f64) -> AsiTarget 
         tier, weight, wall_s: 240.0, auth_verified: true, auth_delta: 1, mutated_entity_tables: 1, entity_deltas: deltas,
         audit_complete: true, cases_recorded: 2, cases_verified_passing: 2, deep_cases_count: 2,
         lifecycle_cases_count: 1, deep_with_png: 2, png_verified_count: 2, env_parameterized_cases: 1, avg_verified_steps: 11.0,
+        verified_step_sum: 22,
         verified_evidence: [
-            AsiCase { project_id: "p", id: "a", recording_id: "ra", signature: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", run_ids: ["audit_${name}_1", "audit_${name}_2"],
-                steps: 12, lifecycle: true, png: true, env: true },
-            AsiCase { project_id: "q", id: "a", recording_id: "rb", signature: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", run_ids: ["audit_${name}_3", "audit_${name}_4"],
-                steps: 10, lifecycle: false, png: true, env: false }
+            AsiCase { project_id: "p", id: "a", recording_id: "ra_${name}", signature: s1, run_ids: ["audit_${name}_1", "audit_${name}_2"],
+                steps: 12, lifecycle: true, png: true, env: true, png_sha256: "" },
+            AsiCase { project_id: "q", id: "a", recording_id: "rb_${name}", signature: s2, run_ids: ["audit_${name}_3", "audit_${name}_4"],
+                steps: 10, lifecycle: false, png: true, env: false, png_sha256: "" }
         ],
         triad_complete: true, exports_verified: true, ast_violations: 0, plaintext_password_leaks: 0, shallow_cases_rejected: 0,
         false_bugs_count: 0, real_bugs_count: 0, real_bugs_details: [], linked_error_keys: [],
@@ -31,22 +40,34 @@ test "asi: require distinct replays and full delivery even when scores look vali
     assert asi_validate("target", std.json.encode(t)) == ""
     t.verified_evidence[1].run_ids[0] = "audit_grocy_1"
     assert asi_validate("target", std.json.encode(t)) == "duplicate_or_invalid_replay"
+    t.verified_evidence[1].run_ids[0] = "audit_"
+    assert asi_validate("target", std.json.encode(t)) == "duplicate_or_invalid_replay"
     t.verified_evidence[1].run_ids[0] = "audit_grocy_3"
-    t.verified_evidence[0].signature = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    t.verified_evidence[0].signature = asi_sig("2")
     assert asi_validate("target", std.json.encode(t)) == "duplicate_or_invalid_case"
-    t.verified_evidence[0].signature = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    t.verified_evidence[0].signature = asi_sig("1")
+    t.verified_evidence[0].png_sha256 = asi_sig("c")
+    t.verified_evidence[1].png_sha256 = asi_sig("c")
+    assert asi_validate("target", std.json.encode(t)) == "duplicate_or_invalid_png"
+    t.verified_evidence[0].png_sha256 = ""
+    t.verified_evidence[1].png_sha256 = ""
     t.verified_evidence[0].png = false
     assert asi_validate("target", std.json.encode(t)) == "case_evidence_mismatch"
     t.exports_verified = false
     assert asi_validate("target", std.json.encode(t)) == "missing_delivery"
 }
 
-test "asi: reject inflated points, tampered time, shallow steps and credentials" {
+test "asi: reject inflated points, difficulty overflow, tampered time, negative deltas, shallow steps and credentials" {
     let t = asi_fixture("grocy", 1, 1.2, 151.2)
     assert std.json.encode(t.entity_deltas) == "{\"products\":1}"
     t.entity_deltas.insert("products", 0)
     assert asi_validate("target", std.json.encode(t)) == "oracle_counts"
+    t.entity_deltas.insert("products", -1)
+    assert asi_validate("target", std.json.encode(t)) == "oracle_counts"
     t.entity_deltas.insert("products", 1)
+    t.verified_step_sum = 23
+    assert asi_validate("target", std.json.encode(t)) == "case_evidence_mismatch"
+    t.verified_step_sum = 22
     t.asi = 999.0
     assert asi_validate("target", std.json.encode(t)) == "score_mismatch"
     t.points.db_ops = 55
@@ -57,33 +78,60 @@ test "asi: reject inflated points, tampered time, shallow steps and credentials"
     assert asi_validate("target", std.json.encode(t)) == "invalid_recording"
     t.wall_s = 0.0
     assert asi_validate("target", std.json.encode(t)) == "invalid_elapsed_time"
+    t.wall_s = 0.0001
+    assert asi_validate("target", std.json.encode(t)) == "invalid_elapsed_time"
     assert asi_validate("target", "{}") != ""
     assert asi_validate("unknown", "{}") != ""
+
+    let js = asi_fixture("juice-shop", 2, 1.5, 189.0)
+    js.real_bugs_details = [AsiBug { key: "hugeBug", difficulty: 999999 }]
+    js.real_bugs_count = 1
+    assert asi_validate("target", std.json.encode(js)) == "invalid_challenge"
 }
 
-test "asi: full round checks totals, bootstrap interval, identity and cross-target replay reuse" {
+test "asi: reject duplicate keys across nested objects" {
+    let t = asi_fixture("grocy", 1, 1.2, 151.2)
+    let encoded = std.json.encode(t)
+    let dup_top = encoded.replace("\"run_id\":\"round1\",", "\"run_id\":\"round1\",\"run_id\":\"round1\",")
+    assert asi_validate("target", dup_top) == "duplicate_json_key"
+    let dup_pts = encoded.replace("\"db_ops\":45,", "\"db_ops\":45,\"db_ops\":45,")
+    assert asi_validate("target", dup_pts) == "duplicate_json_key"
+    let dup_delta = encoded.replace("\"products\":1", "\"products\":1,\"products\":1")
+    assert asi_validate("target", dup_delta) == "duplicate_json_key"
+}
+
+test "asi: full round checks totals, bootstrap interval, identity and cross-target reuse" {
     let r = AsiRound {
         run_id: "round1", model: "test", driver: "local", commit: "abc1234",
         build: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         targets_count: 5, total_asi: 1033.2, total_wall_s: 1200.0, recorded_cases: 10, verified_cases: 10,
-        lifecycle_cases: 5, avg_verified_steps: 11.0, verified_db_mutations: 5, real_bugs: 0, false_bugs: 0,
+        lifecycle_cases: 5, avg_verified_steps: 11.0, raw_verified_steps: 110, verified_db_mutations: 5, real_bugs: 0, false_bugs: 0,
         plaintext_password_leaks: 0, shallow_cases_rejected: 0, ci95_low: 869.4, ci95_high: 1197.0,
         per_target: [asi_fixture("grocy", 1, 1.2, 151.2), asi_fixture("juice-shop", 2, 1.5, 189.0),
             asi_fixture("mantisbt", 2, 1.5, 189.0), asi_fixture("zentao", 3, 2.0, 252.0),
             asi_fixture("ruoyi-vue", 3, 2.0, 252.0)]
     }
     assert asi_validate("round", std.json.encode(r)) == ""
+    r.raw_verified_steps = 111
+    assert asi_validate("round", std.json.encode(r)) == "round_totals_mismatch"
+    r.raw_verified_steps = 110
     r.ci95_high = 1200.0
     assert asi_validate("round", std.json.encode(r)) == "invalid_interval"
     r.total_asi = 1033.3
     assert asi_validate("round", std.json.encode(r)) == "round_totals_mismatch"
     r.per_target[1].verified_evidence[0].run_ids[0] = "audit_grocy_1"
     assert asi_validate("round", std.json.encode(r)) == "duplicate_or_invalid_replay"
+    r.per_target[1].verified_evidence[0].run_ids[0] = "audit_juice-shop_1"
+    r.per_target[1].verified_evidence[0].recording_id = "ra_grocy"
+    assert asi_validate("round", std.json.encode(r)) == "duplicate_or_invalid_case"
+    r.per_target[1].verified_evidence[0].recording_id = "ra_juice-shop"
+    r.per_target[1].verified_evidence[0].signature = asi_sig("1")
+    assert asi_validate("round", std.json.encode(r)) == "duplicate_or_invalid_case"
     r.per_target[1].target_id = "grocy"
     assert asi_validate("round", std.json.encode(r)) == "mixed_or_duplicate_target"
 }
 
-test "asi: v2 preserves honest low scores and rejects mismatched task counts and coverage" {
+test "asi: v2 preserves honest low scores and rejects forged audit entries and nested duplicate keys" {
     let raw = "{"
     raw.push("\"tasks_passed\":1,\"tasks_total\":12,\"completion_rate_pct\":8.3,\"asi_v2_score\":75,")
     raw.push("\"likeshop_module_coverage_pct\":0,\"likeshop_auto_popup_dismissed\":false,\"total_wall_s\":15,")
@@ -104,6 +152,13 @@ test "asi: v2 preserves honest low scores and rejects mismatched task counts and
     assert asi_validate("v2", raw.replace("modules\":[]", "modules\":[\"stat\",\"stat\"]")) == "invalid_module"
     assert asi_validate("v2", raw.replace("true", "false")) == "invalid_track_totals"
     assert asi_validate("v2", raw.replace("B1_submit_exact", "fake")) == "invalid_task"
+    assert asi_validate("v2", raw.replace("\"total_wall_s\":15", "\"total_wall_s\":0.0001")) == "invalid_elapsed_time"
+    assert asi_validate("v2", raw.replace("\"ast_bad\":0,", "\"ast_bad\":0,\"ast_bad\":0,")) == "duplicate_json_key"
+    assert asi_validate("v2", raw.replace("\"passed_runs\":0,", "\"passed_runs\":0,\"passed_runs\":0,")) == "duplicate_json_key"
+    assert asi_validate("v2", raw.replace("\"tasks_passed\":1,", "\"model\":\"\",\"tasks_passed\":1,")) == "missing_configuration"
+    assert asi_validate("v2", raw.replace("\"audits\":[]", "\"audits\":[{\"run_id\":\"audit_\",\"status\":\"failed\"}]")) == "invalid_v2_replay"
+    assert asi_validate("v2", raw.replace("\"audits\":[]", "\"audits\":[{\"run_id\":\"audit_1\",\"status\":\"maybe\"}]")) == "invalid_v2_status"
+    assert asi_validate("v2", raw.replace("\"audits\":[]", "\"audits\":[{\"run_id\":\"audit_1\",\"status\":\"passed\",\"exit\":1,\"meaningful_steps\":10,\"has_png\":true}]")) == "invalid_v2_replay"
 }
 
 test "pbt: ASI refuses nonzero score and penalty edits" (seed: u64, mut tape: std.Tape) {

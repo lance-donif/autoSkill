@@ -5,7 +5,7 @@ priv fn record_usage() -> str {
     s.push("  record status [project]\n")
     s.push("  record step <id> goto <url> | reload | wait <ms(50..10000)> | wait_idle\n")
     s.push("  record step <id> wait_url <pattern> | assert_url <substring>\n")
-    s.push("  record step <id> click|assert_visible|wait_hidden <by> <target>\n")
+    s.push("  record step <id> click|check|uncheck|assert_visible|wait_hidden <by> <target>\n")
     s.push("  record step <id> screenshot css <selector> (saved to screenshots/<run_id>/step-<number>.png)\n")
     s.push("  record step <id> fill|select|assert_text|assert_text_exact <by> <target> <value>\n")
     s.push("  record step <id> dialog accept|dismiss [prompt]   (record BEFORE the action that opens the dialog)\n")
@@ -89,7 +89,7 @@ priv fn validate_recorded_step(step: RecordedStep) -> bool {
             || by == "role" || by == "label" || by == "placeholder" || by == "text"
         return by_ok && !is_sensitive_upload(step.target)
     }
-    let is_loc = act == "click" || act == "assert_visible" || act == "wait_hidden"
+    let is_loc = act == "click" || act == "check" || act == "uncheck" || act == "assert_visible" || act == "wait_hidden"
     let is_val = act == "fill" || act == "select" || is_text_assertion(act)
     if !is_loc && !is_val { return false }
     let by = std.text.ascii_lower_str(step.by.trim())
@@ -120,7 +120,7 @@ priv fn format_ab_cmd_line(args: Vec<str>) -> str {
         out.push(" ")
         let is_kw = i == 0
             || (i == 1 && args.len() >= 2 && (args[0] == "dialog" || args[0] == "get" || args[0] == "is" || args[0] == "find" || args[0] == "state"))
-            || (i == 3 && args.len() >= 4 && args[0] == "find" && (a == "click" || a == "fill" || a == "select"))
+            || (i == 3 && args.len() >= 4 && args[0] == "find" && (a == "click" || a == "check" || a == "uncheck" || a == "fill" || a == "select"))
         if is_kw && !has_shell_metachar(a) && !a.contains(" ") {
             out.push(a)
         } else {
@@ -416,7 +416,7 @@ priv fn record_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, s
         })
     } else if op == "step" && args.len() >= 4 {
         let act = std.text.ascii_lower_str(args[3].trim())
-        let is_loc = act == "click" || act == "assert_visible" || act == "screenshot" || act == "wait_hidden"
+        let is_loc = act == "click" || act == "check" || act == "uncheck" || act == "assert_visible" || act == "screenshot" || act == "wait_hidden"
         let is_val = act == "fill" || act == "select" || is_text_assertion(act)
         if act == "dialog" && (args.len() == 5 || args.len() == 6) {
             rec_step(mut state, args[2], RecordedStep {

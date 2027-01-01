@@ -522,6 +522,6 @@ test "review_e2e: ab_is_agent_browser_pid_cmd rejects unrelated processes and mi
     assert !ab_is_agent_browser_pid_cmd("", "s1")
     assert !ab_is_agent_browser_pid_cmd("/usr/bin/node /opt/agent-browser --session other_sess", "target_sess")
     assert ab_is_agent_browser_pid_cmd("/usr/bin/agent-browser --session target_sess", "target_sess")
-    assert ab_is_agent_browser_pid_cmd("/home/u/agent_browser_daemon", "target_sess")
+    assert !ab_is_agent_browser_pid_cmd("/home/u/agent_browser_daemon", "target_sess")
 }
 

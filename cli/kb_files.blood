@@ -472,6 +472,9 @@ priv fn kb_file_save_checked(
     let .Some(full_path) = kb_file_resolve_path(data_dir, project_id, clean_rel) else {
         return kb_file_fail(400, "path_outside_root", clean_rel)
     }
+    if !kb_safe_path(data_dir, "projects/$project_id/knowledge/$clean_rel", false) {
+        return kb_file_fail(400, "invalid_path", clean_rel)
+    }
     if content.len() > KB_FILE_MAX_BYTES {
         return kb_file_fail(413, "file_too_large", clean_rel)
     }
@@ -549,6 +552,12 @@ priv fn kb_file_rename(
     }
     let .Some(new_full) = kb_file_resolve_path(data_dir, project_id, clean_new) else {
         return kb_file_fail(400, "path_outside_root", clean_new)
+    }
+    if !kb_safe_path(data_dir, "projects/$project_id/knowledge/$clean_old", false) {
+        return kb_file_fail(400, "invalid_old_path", clean_old)
+    }
+    if !kb_safe_path(data_dir, "projects/$project_id/knowledge/$clean_new", false) {
+        return kb_file_fail(400, "invalid_new_path", clean_new)
     }
     if !kb_file_exists_any(old_full) {
         return kb_file_fail(404, "not_found", clean_old)
@@ -640,6 +649,9 @@ priv fn kb_file_archive_delete(
     let .Some(src_full) = kb_file_resolve_path(data_dir, project_id, clean_rel) else {
         return kb_file_fail(400, "path_outside_root", clean_rel)
     }
+    if !kb_safe_path(data_dir, "projects/$project_id/knowledge/$clean_rel", false) {
+        return kb_file_fail(400, "invalid_path", clean_rel)
+    }
     if !kb_file_exists_any(src_full) {
         return kb_file_fail(404, "not_found", clean_rel)
     }
@@ -655,6 +667,9 @@ priv fn kb_file_archive_delete(
     }
     let .Some(archive_full) = kb_file_resolve_path(data_dir, project_id, archive_rel) else {
         return kb_file_fail(400, "path_outside_root", archive_rel)
+    }
+    if !kb_safe_path(data_dir, "projects/$project_id/knowledge/$archive_rel", false) {
+        return kb_file_fail(400, "invalid_path", archive_rel)
     }
     if !kb_file_ensure_parent_dir(archive_full) {
         return kb_file_fail(500, "mkdir_failed", archive_rel)
@@ -699,6 +714,12 @@ priv fn kb_file_restore_archived(
     }
     let .Some(target_full) = kb_file_resolve_path(data_dir, project_id, clean_target) else {
         return kb_file_fail(400, "path_outside_root", clean_target)
+    }
+    if !kb_safe_path(data_dir, "projects/$project_id/knowledge/$clean_arch", false) {
+        return kb_file_fail(400, "invalid_archive_path", clean_arch)
+    }
+    if !kb_safe_path(data_dir, "projects/$project_id/knowledge/$clean_target", false) {
+        return kb_file_fail(400, "invalid_target_path", clean_target)
     }
     if !kb_file_exists_any(arch_full) {
         return kb_file_fail(404, "not_found", clean_arch)

@@ -1,11 +1,18 @@
 #!/usr/bin/env node
 // Zero-dependency hill-climbing ledger, plateau detector, stability checker, and SVG/HTML chart renderer.
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const VALID_STATUS = new Set(['baseline', 'keep', 'pivot', 'discard', 'verify']);
+const GENESIS_HASH = '0'.repeat(64);
+
+function computeEntryHash(entry) {
+  const { entry_hash: _omit, ...body } = entry;
+  return createHash('sha256').update(JSON.stringify(body)).digest('hex');
+}
 
 function round1(n) { return Math.round(Number(n || 0) * 10) / 10; }
 function round2(n) { return Math.round(Number(n || 0) * 100) / 100; }
@@ -47,15 +54,39 @@ function gitShortSha(cwd = process.cwd()) {
   }
 }
 
+export function verifyHistoryChain(entries) {
+  let chainStarted = false;
+  let prevExpected = GENESIS_HASH;
+  for (let i = 0; i < entries.length; i += 1) {
+    const e = entries[i];
+    const hasChainField = e && (e.prev_hash !== undefined || e.entry_hash !== undefined);
+    if (!chainStarted && !hasChainField) continue;
+    if (!hasChainField) throw new Error(`Ledger hash chain broken at line ${i + 1}: missing hash fields`);
+    if (typeof e.prev_hash !== 'string' || typeof e.entry_hash !== 'string') {
+      throw new Error(`Ledger hash chain broken at line ${i + 1}: invalid hash types`);
+    }
+    if (e.prev_hash !== prevExpected) {
+      throw new Error(`Ledger hash chain broken at line ${i + 1}: prev_hash mismatch`);
+    }
+    if (e.entry_hash !== computeEntryHash(e)) {
+      throw new Error(`Ledger hash chain broken at line ${i + 1}: entry_hash mismatch`);
+    }
+    chainStarted = true;
+    prevExpected = e.entry_hash;
+  }
+}
+
 export function loadHistory(dir) {
   const p = path.join(dir, 'history.jsonl');
   if (!fs.existsSync(p)) return [];
-  return fs
+  const entries = fs
     .readFileSync(p, 'utf8')
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean)
     .map((l) => JSON.parse(l));
+  verifyHistoryChain(entries);
+  return entries;
 }
 
 export function loadMeta(dir) {
@@ -373,11 +404,14 @@ export function logRun(dir, flags) {
 
   if (loadMeta(dir).mixed_workloads) throw new Error('Historical mixed workloads are read-only');
   const existing = loadHistory(dir);
-  if (existing.some((e) => e.run_id === runId)) {
+  if (existing.some((e) => String(e.run_id || '').trim() === runId)) {
     throw new Error(`Duplicate run_id already logged: ${runId}`);
   }
+  const lastEntry = existing.at(-1);
+  const prevHash = lastEntry?.entry_hash ? lastEntry.entry_hash : GENESIS_HASH;
 
-  const entry = {
+  const entryBody = {
+    prev_hash: prevHash,
     run_id: runId,
     timestamp: new Date().toISOString(),
     label: String(flags.label || runId),
@@ -390,6 +424,7 @@ export function logRun(dir, flags) {
     commit: String(flags.commit || gitShortSha()),
     note: String(flags.note || ''),
   };
+  const entry = { ...entryBody, entry_hash: computeEntryHash(entryBody) };
 
   fs.mkdirSync(dir, { recursive: true });
   fs.appendFileSync(path.join(dir, 'history.jsonl'), `${JSON.stringify(entry)}\n`, 'utf8');

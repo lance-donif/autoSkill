@@ -86,6 +86,12 @@ priv fn run_detached_capture(res: ab_BinResolution, extra_args: Vec<str>, env_li
     (code == 0, false, out.stdout, out.stderr)
 }
 
+priv fn pw_effective_session(session: str) -> str needs { std.sys.Env } {
+    let s = session.trim()
+    if s != "" { return s.clone() }
+    (std.sys.Env.var_non_empty("AUTOSKILL_PW_SESSION") ?? "").trim().clone()
+}
+
 priv fn pw_env_for_session(session: str) -> Vec<str> needs { std.sys.Env } {
     let raw = pw_env()
     let env: Vec<str> = []
@@ -95,7 +101,7 @@ priv fn pw_env_for_session(session: str) -> Vec<str> needs { std.sys.Env } {
         if item.starts_with("AGENT_BROWSER_EXECUTABLE_PATH=") { has_exe = true }
         env.push(item.clone())
     }
-    let s = session.trim()
+    let s = pw_effective_session(session)
     if s != "" && is_valid_id(s) {
         env.push("AGENT_BROWSER_SESSION=$s")
     }
@@ -117,7 +123,11 @@ priv fn pw_exec(session: str, args: Vec<str>, _raw: bool, timeout_ns: u64) -> (b
     if res.source == "missing" {
         return (false, "", "agent_browser_not_found")
     }
-    let (ok, timed_out, out_s, err_s) = run_detached_capture(res, args, pw_env_for_session(session), timeout_ns)
+    let eff = pw_effective_session(session)
+    if eff != "" && !is_valid_id(eff) {
+        return (false, "", "invalid_browser_session")
+    }
+    let (ok, timed_out, out_s, err_s) = run_detached_capture(res, args, pw_env_for_session(eff), timeout_ns)
     if timed_out { return (false, out_s, "playwright_cli_timeout") }
     if err_s == "agent_browser_not_found" || err_s.starts_with("agent_browser_spawn_failed") {
         return (false, "", err_s)
@@ -153,7 +163,8 @@ priv fn pw_normalize_args(pw_cmd: str, args: Vec<str>) -> Vec<str> {
 }
 
 priv fn run_pw_checked(session: str, pw_cmd: str, args: Vec<str>) -> (u8, bool, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if session != "" && !is_valid_id(session) { return (126, false, "", "invalid_browser_session") }
+    let eff = pw_effective_session(session)
+    if eff != "" && !is_valid_id(eff) { return (126, false, "", "invalid_browser_session") }
     if !validate_pw_command(pw_cmd, "") { return (126, false, "", "denied_playwright_command") }
     for a in args {
         if !validate_pw_command(pw_cmd, a) { return (126, false, "", "denied_playwright_flag") }
@@ -169,8 +180,8 @@ priv fn run_pw_checked(session: str, pw_cmd: str, args: Vec<str>) -> (u8, bool, 
     let timeout_ms = if std.sys.Env.var_non_empty("AUTOSKILL_PW_TIMEOUT_MS") is .Some(raw) { std.num.parse_u64(raw) ?? 25000 } else { 25000 }
     let safe_timeout_ms = std.num.max(std.num.min(timeout_ms, std.u64.MAX / 1_000_000), 1000)
     let timeout_ns = safe_timeout_ms * 1_000_000
-    let (ok, timed_out, out_raw, err_raw) = run_detached_capture(res, full_args, pw_env_for_session(session), timeout_ns)
-    if timed_out { ab_force_close(session) }
+    let (ok, timed_out, out_raw, err_raw) = run_detached_capture(res, full_args, pw_env_for_session(eff), timeout_ns)
+    if timed_out { ab_force_close(eff) }
     let code: u8 = if ok { 0 } else if timed_out { 124 } else { 1 }
     let clean_out = scrub_multiline(out_raw, 16384)
     let clean_err = if timed_out {
@@ -222,7 +233,7 @@ priv fn pw_locator_js(by: str, target: str) -> str {
                 i += 1
             }
             let leaf_q = pw_single_query_js(by, leaf)
-            return "(function(){ let doc = document; const frames = [$chain]; for (let i = 0; i < frames.length; i++) { const sel = frames[i]; let fr = null; try { fr = doc.querySelector(sel); } catch { fr = null; } if (!fr) return { frame_missing: i + 1, el: null }; let cd = null; try { cd = fr.contentDocument || fr.shadowRoot; } catch { cd = null; } if (!cd) return { frame_missing: i + 1, el: null }; doc = cd; } let el = null; try { el = $leaf_q; } catch { el = null; } return { frame_missing: 0, el }; })()"
+            return "(function(){ let doc = document; const frames = [$chain]; for (let i = 0; i < frames.length; i++) { const sel = frames[i]; let fr = null; try { fr = doc.querySelector(sel); } catch { fr = null; } if (!fr) return { frame_missing: i + 1, el: null }; let cd = null; let xerr = false; try { cd = fr.contentDocument || fr.shadowRoot; } catch (e) { if (e && (e.name === 'SecurityError' || /securityerror|cross-origin|blocked a frame/i.test(String(e)))) xerr = true; cd = null; } if (!cd && !xerr) { try { const cw = fr.contentWindow; if (cw && cw.document) cd = cw.document; } catch (e) { if (e && (e.name === 'SecurityError' || /securityerror|cross-origin|blocked a frame/i.test(String(e)))) xerr = true; } } if (xerr) return { frame_missing: 0, frame_cross_origin: i + 1, el: null }; if (!cd) return { frame_missing: i + 1, el: null }; doc = cd; } let el = null; try { el = $leaf_q; } catch { el = null; } return { frame_missing: 0, el }; })()"
         }
     }
     let q = pw_single_query_js(by, target)

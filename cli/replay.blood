@@ -103,20 +103,24 @@ priv fn interaction_js(st: RecordedStep, step_val: str) -> str {
         "el.value = $val; el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true})); return 'ok';"
     } else if act == "select" {
         "el.value = $val; el.dispatchEvent(new Event('change',{bubbles:true})); return 'ok';"
+    } else if act == "check" {
+        "if (!el.checked) el.click(); if (typeof el.checked === 'boolean' && !el.checked) { el.checked = true; el.dispatchEvent(new Event('change',{bubbles:true})); } return 'ok';"
+    } else if act == "uncheck" {
+        "if (el.checked) el.click(); if (typeof el.checked === 'boolean' && el.checked) { el.checked = false; el.dispatchEvent(new Event('change',{bubbles:true})); } return 'ok';"
     } else {
         "return 'unsupported_interaction';"
     }
-    "async () => { const deadline = Date.now() + 4000; let last = 'element_not_found'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (res && res.el) { const el = res.el; $act_js } else { last = 'element_not_found'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
+    "async () => { const deadline = Date.now() + 4000; let last = 'element_not_found'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_cross_origin > 0) { return 'frame_cross_origin:' + res.frame_cross_origin; } else if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (res && res.el) { const el = res.el; $act_js } else { last = 'element_not_found'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
 }
 
 priv fn visible_js(st: RecordedStep) -> str {
     let loc = pw_locator_js(st.by, st.target)
-    "async () => { const deadline = Date.now() + 4000; let last = 'assert_visible_failed'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (res && res.el) { const el = res.el; const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); if (r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none') return 'autoskill:verified'; last = 'assert_visible_failed'; } else { last = 'element_not_found'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
+    "async () => { const deadline = Date.now() + 4000; let last = 'assert_visible_failed'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_cross_origin > 0) { return 'frame_cross_origin:' + res.frame_cross_origin; } else if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (res && res.el) { const el = res.el; const r = el.getBoundingClientRect(); const cs = (el.ownerDocument.defaultView || window).getComputedStyle(el); if (r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none' && cs.opacity !== '0' && parseFloat(cs.opacity) !== 0 && !el.closest('[hidden],[inert],[aria-hidden=true]')) return 'autoskill:verified'; last = 'assert_visible_failed'; } else { last = 'element_not_found'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
 }
 
 priv fn hidden_js(st: RecordedStep) -> str {
     let loc = pw_locator_js(st.by, st.target)
-    "async () => { const deadline = Date.now() + 4000; let last = 'wait_hidden_failed'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (!res || !res.el) { return 'autoskill:verified'; } else { const el = res.el; const r = el.getBoundingClientRect(); const cs = (el.ownerDocument.defaultView || window).getComputedStyle(el); if (r.width <= 0 || r.height <= 0 || cs.visibility === 'hidden' || cs.display === 'none' || !!el.closest('[hidden],[inert],[aria-hidden=true]')) return 'autoskill:verified'; last = 'wait_hidden_failed'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
+    "async () => { const deadline = Date.now() + 4000; let last = 'wait_hidden_failed'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_cross_origin > 0) { return 'frame_cross_origin:' + res.frame_cross_origin; } else if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (!res || !res.el) { return 'autoskill:verified'; } else { const el = res.el; const r = el.getBoundingClientRect(); const cs = (el.ownerDocument.defaultView || window).getComputedStyle(el); if (r.width <= 0 || r.height <= 0 || cs.visibility === 'hidden' || cs.display === 'none' || cs.opacity === '0' || parseFloat(cs.opacity) === 0 || !!el.closest('[hidden],[inert],[aria-hidden=true]')) return 'autoskill:verified'; last = 'wait_hidden_failed'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
 }
 
 priv fn replay_text_matches(act: str, actual: str, expected: str) -> bool {
@@ -128,7 +132,7 @@ priv fn text_js(st: RecordedStep) -> str {
     let loc = pw_locator_js(st.by, st.target)
     let expected = std.json.encode(st.value)
     let match_expr = if st.action == "assert_text_exact" { "t.trim() === ($expected).trim()" } else { "t.includes($expected)" }
-    "async () => { const deadline = Date.now() + 4000; let last = 'element_not_found'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (res && res.el) { const el = res.el; const t = (el.innerText || el.textContent || ''); if ($match_expr) return 'autoskill:verified'; last = 'text_mismatch'; } else { last = 'element_not_found'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
+    "async () => { const deadline = Date.now() + 4000; let last = 'element_not_found'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_cross_origin > 0) { return 'frame_cross_origin:' + res.frame_cross_origin; } else if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (res && res.el) { const el = res.el; const t = (el.innerText || el.textContent || ''); if ($match_expr) return 'autoskill:verified'; last = 'text_mismatch'; } else { last = 'element_not_found'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
 }
 
 priv fn url_assert_js(expected: str) -> str {
@@ -141,10 +145,104 @@ priv fn classify_ui_error_code(act: str, timed_out: bool, r_out: str, r_err: str
     if r_err == "agent_browser_spawn_failed" { return "agent_browser_spawn_failed" }
     if r_err == "invalid_browser_session" { return "invalid_role_session" }
     let combined = std.text.ascii_lower_str("$r_err\n$r_out")
-    if combined.contains("frame_not_ready") || combined.contains("iframe_context_timeout")
-        || combined.contains("frame not found") || combined.contains("no frame")
-        || combined.contains("could not find frame") {
+    if combined.contains("write_outcome_unknown") || combined.contains("write_uncertain") {
+        return "write_outcome_unknown"
+    }
+    if combined.contains("replay_cancelled") { return "replay_cancelled" }
+    if combined.contains("replay_deadline_exceeded") || combined.contains("replay_timeout") {
+        return "replay_deadline_exceeded"
+    }
+    if combined.contains("captcha_or_bot_wall") || combined.contains("captcha")
+        || combined.contains("turnstile") || combined.contains("recaptcha")
+        || combined.contains("hcaptcha") || combined.contains("altcha")
+        || combined.contains("verify you are human") || combined.contains("bot_challenge")
+        || combined.contains("checking your browser") || combined.contains("人机验证")
+        || combined.contains("滑块验证") || combined.contains("请完成安全验证") {
+        return "captcha_or_bot_wall"
+    }
+    if combined.contains("auth_expired") || combined.contains("session expired")
+        || combined.contains("login required") || combined.contains("unauthorized")
+        || combined.contains("http 401") || combined.contains("status 401")
+        || combined.contains("redirected to /login") || combined.contains("/login?expired") {
+        return "auth_expired"
+    }
+    if combined.contains("session_dead") || combined.contains("session closed")
+        || combined.contains("no active session") || combined.contains("browser closed")
+        || combined.contains("target closed") || combined.contains("browser_crashed")
+        || combined.contains("browser crashed") || combined.contains("context closed")
+        || combined.contains("page closed") {
+        return "session_dead"
+    }
+    if combined.contains("frame_cross_origin") || combined.contains("securityerror")
+        || combined.contains("cross-origin") || combined.contains("blocked a frame") {
+        return "frame_cross_origin"
+    }
+    if combined.contains("frame_not_ready") {
+        return "frame_not_ready"
+    }
+    if combined.contains("iframe_context_timeout") || combined.contains("frame not found")
+        || combined.contains("no frame") || combined.contains("could not find frame") {
         return "iframe_context_timeout"
+    }
+    if combined.contains("url_drift") || combined.contains("unexpected_navigation") {
+        return "url_drift"
+    }
+    if combined.contains("locator_ambiguous") || combined.contains("strict mode violation")
+        || combined.contains("resolved to ") || combined.contains("ambiguous")
+        || combined.contains("match_count:") {
+        return "locator_ambiguous"
+    }
+    if combined.contains("locator_stale") || combined.contains("stale element")
+        || combined.contains("detached") || combined.contains("execution context was destroyed")
+        || combined.contains("snapshot_gen_mismatch") || combined.contains("stale_gen") {
+        return "locator_stale"
+    }
+    if combined.contains("element_disabled") || combined.contains("is disabled")
+        || combined.contains("aria-disabled") || combined.contains("disabled element") {
+        return "element_disabled"
+    }
+    if combined.contains("element_readonly") || combined.contains("readonly")
+        || combined.contains("read-only") || combined.contains("read only") {
+        return "element_readonly"
+    }
+    if combined.contains("element_invisible") || combined.contains("hidden_or_zero_box")
+        || combined.contains("not visible") || combined.contains("invisible") {
+        return "element_invisible"
+    }
+    if combined.contains("modal_not_dismissed") {
+        return "modal_not_dismissed"
+    }
+    if combined.contains("modal_or_overlay_blocked") || combined.contains("intercepts pointer events")
+        || combined.contains("element_occluded") || combined.contains("occluded") {
+        return "modal_or_overlay_blocked"
+    }
+    if combined.contains("network_unreachable") || combined.contains("err_connection_refused")
+        || combined.contains("econnrefused") || combined.contains("enotfound")
+        || combined.contains("name_not_resolved") || combined.contains("network unreachable") {
+        return "network_unreachable"
+    }
+    if combined.contains("network_transient") || combined.contains("err_network_changed")
+        || combined.contains("err_connection_reset") || combined.contains("econnreset")
+        || combined.contains("etimedout") || combined.contains("http 502")
+        || combined.contains("http 503") || combined.contains("http 504")
+        || combined.contains("status 502") || combined.contains("status 503")
+        || combined.contains("status 504") || combined.contains("bad gateway")
+        || combined.contains("service unavailable") || combined.contains("gateway timeout") {
+        return "network_transient"
+    }
+    if combined.contains("page_js_error") || combined.contains("typeerror:")
+        || combined.contains("referenceerror:") || combined.contains("syntaxerror:")
+        || combined.contains("uncaught ") || combined.contains("unhandledrejection") {
+        return "page_js_error"
+    }
+    if combined.contains("no_progress_detected") || combined.contains("same_click_noop")
+        || combined.contains("identical_snapshot_loop") || combined.contains("repeated_failure")
+        || combined.contains("page_ping_pong") || combined.contains("dead_locator")
+        || combined.contains("long_idle_no_coverage") {
+        return "no_progress_detected"
+    }
+    if combined.contains("business_assertion_failed") {
+        return "business_assertion_failed"
     }
     if combined.contains("element_not_found") || combined.contains("element not found")
         || combined.contains("not found") || combined.contains("no element")
@@ -156,6 +254,92 @@ priv fn classify_ui_error_code(act: str, timed_out: bool, r_out: str, r_err: str
     "step_${act}_failed"
 }
 
+priv fn classify_ui_error_meta(code: str) -> (bool, str) {
+    match code {
+        "network_transient" => (true, "Transient network error; read-only operations may retry once in explore profile, never blindly retry writes."),
+        "frame_not_ready" => (true, "Frame not ready yet; wait briefly for iframe load before retrying within deadline."),
+        "iframe_context_timeout" => (true, "Iframe context timed out; verify frame selector, readiness, and same-origin policy."),
+        "locator_stale" => (true, "DOM node detached or snapshot generation changed; re-snapshot before acting."),
+        "locator_not_found" => (true, "Element not found; verify selector, frame chain, or SPA render timing."),
+        "session_dead" => (false, "Browser session closed or crashed; inspect daemon status and start a fresh session."),
+        "auth_expired" => (false, "Session authentication expired or redirected to login; re-authenticate before replaying."),
+        "captcha_or_bot_wall" => (false, "CAPTCHA or anti-bot challenge detected; hard stop and hand off to a human (never bypass)."),
+        "url_drift" => (false, "Page URL drifted unexpectedly before or after action; verify navigation and redirects."),
+        "frame_cross_origin" => (false, "Cross-origin iframe blocks DOM access; use top-level controls or permitted API flows."),
+        "locator_ambiguous" => (false, "Locator matched multiple elements; narrow the selector or add frame/role scoping."),
+        "element_invisible" => (false, "Target element is hidden, zero-size, inert, or opacity 0; wait for visibility or inspect state."),
+        "element_disabled" => (false, "Target element is disabled or aria-disabled; satisfy prerequisite inputs or state first."),
+        "element_readonly" => (false, "Target element is readonly; cannot fill or select this control directly."),
+        "modal_or_overlay_blocked" => (false, "Overlay or modal intercepts pointer events; inspect dialog before dismissing (never auto-dismiss confirmations)."),
+        "modal_not_dismissed" => (false, "Dismiss control clicked but dialog remained visible; verify close selector or blocking validation."),
+        "network_unreachable" => (false, "Target host unreachable or error page loaded; confirm server status, port, and DNS."),
+        "write_outcome_unknown" => (false, "Mutating action outcome is unknown after dispatch; STOP retrying writes and verify server/UI state read-only first."),
+        "business_assertion_failed" => (false, "Explicit business assertion failed; preserve screenshot and inspect diagnostics supplement."),
+        "no_progress_detected" => (false, "No-progress loop detected; inspect blockers, snapshot delta, or replan steps."),
+        "replay_cancelled" => (false, "Replay cancelled by run status change; aborting immediately."),
+        "replay_deadline_exceeded" => (false, "Replay deadline exceeded; reduce step waits or inspect hung browser calls."),
+        "page_js_error" => (false, "Uncaught page JavaScript error detected; inspect browser console/page errors."),
+        "agent_browser_timeout" => (false, "Browser command timed out; check daemon health and do not blindly replay mutating actions."),
+        "agent_browser_spawn_failed" => (false, "Failed to spawn agent-browser binary; verify AUTOSKILL_BROWSER_CLI_BIN via doctor."),
+        "invalid_role_session" => (false, "Invalid browser role or session identifier; use alphanumeric, dot, underscore, or dash (<=64 chars)."),
+        "assert_visible_failed" => (false, "Element did not become visible; check page errors, modal blockers, and locator."),
+        "assert_text_failed" => (false, "Expected text did not match; compare expected vs actual and inspect diagnostics."),
+        "assert_url_failed" => (false, "URL did not match expected pattern; inspect final URL and redirects."),
+        "wait_url_failed" => (false, "URL did not reach expected pattern within timeout."),
+        "wait_hidden_failed" => (false, "Element remained visible past wait_hidden timeout."),
+        _ => (false, "Inspect error detail, page errors, and current DOM snapshot before retrying."),
+    }
+}
+
+priv fn replay_is_valid_profile(raw: str) -> bool {
+    let p = std.text.ascii_lower_str(raw.trim())
+    p == "" || p == "strict" || p == "explore"
+}
+
+priv fn replay_normalize_profile(raw: str) -> str {
+    if std.text.ascii_lower_str(raw.trim()) == "explore" { "explore" } else { "strict" }
+}
+
+priv fn replay_is_mutating_step(act: str) -> bool {
+    act == "click" || act == "fill" || act == "select" || act == "check"
+        || act == "uncheck" || act == "press" || act == "dialog" || act == "dismiss_modal"
+}
+
+priv fn replay_is_readonly_step(act: str) -> bool {
+    act == "assert_visible" || is_text_assertion(act) || act == "assert_url"
+        || act == "wait_url" || act == "wait_hidden" || act == "wait"
+        || act == "wait_idle" || act == "extract_var" || act == "screenshot"
+}
+
+priv fn replay_is_blocked_code(code: str) -> bool {
+    match code {
+        "session_dead" | "auth_expired" | "captcha_or_bot_wall" | "url_drift"
+            | "frame_cross_origin" | "locator_ambiguous" | "element_invisible"
+            | "element_disabled" | "element_readonly" | "modal_or_overlay_blocked"
+            | "write_outcome_unknown" | "replay_cancelled" | "replay_deadline_exceeded"
+            | "agent_browser_spawn_failed" | "invalid_role_session" => true,
+        _ => false,
+    }
+}
+
+priv fn replay_is_login_url(raw_url: str) -> bool {
+    let low = std.text.ascii_lower_str(raw_url.trim())
+    if !(low.starts_with("http://") || low.starts_with("https://")) { return false }
+    low.contains("/login") || low.contains("/signin") || low.contains("/sign-in")
+        || low.contains("/auth/login") || low.contains("/sso/login")
+}
+
+priv fn replay_is_error_page_url(raw_url: str) -> bool {
+    let low = std.text.ascii_lower_str(raw_url.trim())
+    low == "about:blank" || low.starts_with("chrome-error://") || low.starts_with("edge-error://")
+}
+
+priv fn replay_is_real_url(raw_url: str) -> bool {
+    let low = std.text.ascii_lower_str(raw_url.trim())
+    low.starts_with("http://") || low.starts_with("https://")
+        || low == "about:blank" || low.starts_with("chrome-error://") || low.starts_with("edge-error://")
+}
+
 priv fn ui_unquote_eval_text(raw: str) -> str {
     let t = raw.trim()
     if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
@@ -165,13 +349,28 @@ priv fn ui_unquote_eval_text(raw: str) -> str {
     t.clone()
 }
 
+priv fn ui_clamp_timeout_ns(step_timeout_ns: u64, deadline_ms: u64, start_ns: u64) -> (bool, u64) needs { std.sys.Clock } {
+    if deadline_ms == 0 {
+        return (false, step_timeout_ns)
+    }
+    let now_ns = std.sys.Clock.now()
+    let elapsed_ns = if now_ns >= start_ns { now_ns - start_ns } else { 0 }
+    let limit_ns = if deadline_ms > u64.MAX / 1_000_000 { u64.MAX } else { deadline_ms * 1_000_000 }
+    if elapsed_ns >= limit_ns {
+        return (true, 0)
+    }
+    let rem_ns = limit_ns - elapsed_ns
+    let clamped = if rem_ns < step_timeout_ns { rem_ns } else { step_timeout_ns }
+    (false, if clamped == 0 { 1 } else { clamped })
+}
+
 priv fn ui_check_cancel_or_deadline(data_dir: str, run_id: str, deadline_ms: u64, start_ns: u64) -> str needs { std.sys.Clock, std.sys.Fs } {
     if deadline_ms > 0 {
         let now_ns = std.sys.Clock.now()
         let elapsed_ns = if now_ns >= start_ns { now_ns - start_ns } else { 0 }
         let limit_ns = if deadline_ms > u64.MAX / 1_000_000 { u64.MAX } else { deadline_ms * 1_000_000 }
         if elapsed_ns >= limit_ns {
-            return "replay_timeout"
+            return "replay_deadline_exceeded"
         }
     }
     if load_state(data_dir) is .Some(st) {
@@ -246,13 +445,78 @@ priv fn screenshot_path(data_dir: str, run_id: str, number: u64, create: bool) -
     .Some(std.path.join(dir, "step-$number.png"))
 }
 
+priv fn diag_artifact_path(data_dir: str, run_id: str, number: u64, ext: str, create: bool) -> Option<str> needs { std.sys.Fs } {
+    if !is_valid_id(run_id) || number == 0 { return .None }
+    if ext != "png" && ext != "json" { return .None }
+    let dir = data_dir.clone()
+    for name in ["screenshots", run_id.clone()] {
+        dir = std.path.join(dir, name)
+        if create { std.sys.Fs.make_dir_all(dir) ?? return .None }
+        let stat = std.sys.Fs.lstat(dir) ?? return .None
+        if !(stat.kind is .Dir) { return .None }
+    }
+    .Some(std.path.join(dir, "diag-fail-step-$number.$ext"))
+}
+
+priv fn png_u32_be(png: [u8], off: u64) -> u64 {
+    (png[off].to_u64() * 16_777_216)
+        + (png[off + 1].to_u64() * 65_536)
+        + (png[off + 2].to_u64() * 256)
+        + png[off + 3].to_u64()
+}
+
+priv fn is_valid_png_bytes(png: [u8]) -> bool {
+    let n = png.len()
+    if n < 57 || n > 16 * 1024 * 1024 { return false }
+    if png[0] != 137 || png[1] != 80 || png[2] != 78 || png[3] != 71
+        || png[4] != 13 || png[5] != 10 || png[6] != 26 || png[7] != 10 {
+        return false
+    }
+    let off: u64 = 8
+    let saw_ihdr = false
+    let saw_idat = false
+    let saw_iend = false
+    while off < n {
+        if n - off < 12 { return false }
+        let clen = png_u32_be(png, off)
+        if clen > n - off - 12 { return false }
+        let t0 = png[off + 4]
+        let t1 = png[off + 5]
+        let t2 = png[off + 6]
+        let t3 = png[off + 7]
+        let data_start = off + 8
+        if off == 8 {
+            if t0 != 73 || t1 != 72 || t2 != 68 || t3 != 82 || clen != 13 { return false }
+            let w = png_u32_be(png, data_start)
+            let h = png_u32_be(png, data_start + 4)
+            if w == 0 || h == 0 || w > 65535 || h > 65535 { return false }
+            saw_ihdr = true
+        } else if t0 == 73 && t1 == 68 && t2 == 65 && t3 == 84 {
+            if clen == 0 { return false }
+            let any_nz = false
+            let k = data_start
+            let end = data_start + clen
+            while k < end {
+                if png[k] != 0 { any_nz = true; break }
+                k += 1
+            }
+            if any_nz { saw_idat = true }
+        } else if t0 == 73 && t1 == 69 && t2 == 78 && t3 == 68 {
+            if clen != 0 || off + 12 != n { return false }
+            saw_iend = true
+        }
+        off = off + 12 + clen
+        if saw_iend { break }
+    }
+    saw_ihdr && saw_idat && saw_iend
+}
+
 priv fn read_screenshot(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let stat = std.sys.Fs.lstat(path) ?? return .None
     if !(stat.kind is .File) { return .None }
-    if stat.len < 33 || stat.len > 16 * 1024 * 1024 { return .None }
+    if stat.len < 57 || stat.len > 16 * 1024 * 1024 { return .None }
     let png = std.sys.Fs.read(path) ?? return .None
-    if png.len() < 33 || png[0] != 137 || png[1] != 80 || png[2] != 78 || png[3] != 71
-        || png[4] != 13 || png[5] != 10 || png[6] != 26 || png[7] != 10 { return .None }
+    if !is_valid_png_bytes(png.view_of()) { return .None }
     .Some(png)
 }
 
@@ -309,7 +573,7 @@ priv fn replay_exec_with_frame_fallback(
     let (r_ok, r_to, r_out, r_err) = ab_exec_commands(session, cmds, timeout_ns)
     if !r_ok {
         let fc = classify_ui_error_code(act, r_to, r_out, r_err)
-        if fc == "locator_not_found" || fc == "iframe_context_timeout" {
+        if fc == "locator_not_found" || fc == "frame_not_ready" || fc == "iframe_context_timeout" {
             if try_frame_eval_fallback(act, expanded_step, session, timeout_ns) is .Some((fb_ok, fb_to, fb_out, fb_err)) {
                 return (fb_ok, fb_to, fb_out, fb_err, true)
             }
@@ -340,7 +604,7 @@ priv fn try_frame_eval_fallback(
         ab_hidden_bool_js(expanded_step.by, expanded_step.target)
     } else if is_text_assertion(act) {
         ab_get_text_js(expanded_step.by, expanded_step.target)
-    } else if act == "click" || act == "fill" || act == "select" {
+    } else if act == "click" || act == "fill" || act == "select" || act == "check" || act == "uncheck" {
         ab_interaction_iife(expanded_step, expanded_step.target, expanded_step.value)
     } else {
         return .None
@@ -360,6 +624,8 @@ priv fn replay_poll_err_info(act: str, r_to: bool, r_out: str, r_err: str) -> (b
     let fc = classify_ui_error_code(act, r_to, r_out, r_err)
     let detail = if r_err.trim() != "" { r_err.clone() } else { r_out.clone() }
     let fatal = r_to || r_err == "agent_browser_spawn_failed"
+        || replay_is_blocked_code(fc) || fc == "network_unreachable"
+        || fc == "page_js_error" || fc == "no_progress_detected"
     (fatal, fc, detail)
 }
 
@@ -373,6 +639,782 @@ priv fn replay_finish_poll_fail(session: str, step_num: u64, st: RecordedStep, f
     (false, fc.clone(), format_ui_failure(step_num, st, fc, full_detail), "")
 }
 
+priv struct ReplayWriteGuard {
+    run_id: str
+    step_index: u64
+    action: str
+    target: str
+    in_flight: bool = false
+    outcome_unknown: bool = false
+}
+
+priv fn replay_write_guard_new(run_id: str, step_index: u64, action: str, target: str) -> ReplayWriteGuard {
+    ReplayWriteGuard {
+        run_id: run_id.clone(),
+        step_index: step_index,
+        action: action.clone(),
+        target: target.clone(),
+    }
+}
+
+priv fn replay_write_guard_begin(mut g: ReplayWriteGuard, attempt: u64) -> (bool, str) {
+    if attempt > 0 && (g.in_flight || g.outcome_unknown) {
+        return (false, "write_outcome_unknown")
+    }
+    g.in_flight = true
+    (true, "")
+}
+
+priv fn replay_write_guard_finish(mut g: ReplayWriteGuard, ok: bool, timed_out: bool, r_err: str, err_code: str) -> (bool, str) {
+    if ok {
+        g.in_flight = false
+        g.outcome_unknown = false
+        return (true, "")
+    }
+    if timed_out {
+        g.outcome_unknown = true
+        return (false, "write_outcome_unknown")
+    }
+    if r_err == "agent_browser_spawn_failed" || r_err == "invalid_browser_session" {
+        g.in_flight = false
+        return (false, err_code.clone())
+    }
+    let pre_dispatch_err = match err_code {
+        "locator_not_found" | "frame_not_ready" | "frame_cross_origin"
+            | "iframe_context_timeout" | "locator_ambiguous" | "locator_stale"
+            | "element_disabled" | "element_readonly" | "element_invisible"
+            | "modal_or_overlay_blocked" | "modal_not_dismissed"
+            | "url_drift" | "auth_expired" | "captcha_or_bot_wall" => true,
+        _ => false,
+    }
+    if pre_dispatch_err {
+        g.in_flight = false
+        return (false, err_code.clone())
+    }
+    g.outcome_unknown = true
+    (false, "write_outcome_unknown")
+}
+
+priv struct ReplayStepOutcome {
+    ok: bool
+    action_ok: bool
+    page_changed: bool
+    business_changed: bool
+    oracle_state: str = "unverified"
+    error_code: str = ""
+    error_msg: str = ""
+    evidence_path: str = ""
+    needs_reconciliation: bool = false
+    post_verified: bool = false
+    digest: ab_ActionDigest
+}
+
+priv struct ReplayDiagCheck {
+    step_index: u64
+    action: str
+    target: str
+    ok: bool
+    expected: str = ""
+    actual: str = ""
+    error_code: str = ""
+}
+
+priv struct ReplayRunResult {
+    err_msg: str = ""
+    err_code: str = ""
+    completed_steps: u64 = 0
+    oracle_state: str = "unverified"
+    needs_reconciliation: bool = false
+    digest: str = ""
+    diag_json: str = ""
+    no_progress_kind: str = ""
+}
+
+priv struct ReplayBatchStepOutcome {
+    index: u64
+    action: str
+    ok: bool = false
+    skipped: bool = false
+    action_ok: bool = false
+    page_changed: bool = false
+    business_changed: bool = false
+    oracle_state: str = "unverified"
+    error_code: str = ""
+    error_msg: str = ""
+    needs_reconciliation: bool = false
+}
+
+priv struct ReplayBatchResult {
+    ok: bool = false
+    profile: str = "strict"
+    completed_indices: Vec<u64> = []
+    pending_indices: Vec<u64> = []
+    unknown_write_indices: Vec<u64> = []
+    aborted_on_surprise: bool = false
+    abort_reason: str = ""
+    resume_token: str = ""
+    steps: Vec<ReplayBatchStepOutcome> = []
+}
+
+priv fn replay_empty_digest() -> ab_ActionDigest {
+    ab_ActionDigest {
+        action_ok: false,
+        page_changed: false,
+        business_changed: false,
+        oracle_state: "unverified",
+    }
+}
+
+priv fn replay_step_ok_outcome(act: str, ev_path: str, page_changed: bool, biz_changed: bool, post_verified: bool, url_before: str, url_after: str) -> ReplayStepOutcome {
+    let is_oracle = act == "assert_visible" || is_text_assertion(act) || act == "assert_url"
+    let oracle_state = if is_oracle { "verified" } else { "unverified" }
+    let url_changed = url_before != "" && url_after != "" && url_before != url_after
+    let d = ab_ActionDigest {
+        action_ok: true,
+        page_changed: page_changed || url_changed,
+        business_changed: biz_changed,
+        oracle_state: oracle_state.clone(),
+        url_before: url_before.clone(),
+        url_after: url_after.clone(),
+        url_changed: url_changed,
+    }
+    ReplayStepOutcome {
+        ok: true,
+        action_ok: true,
+        page_changed: d.page_changed,
+        business_changed: biz_changed,
+        oracle_state: oracle_state,
+        evidence_path: ev_path.clone(),
+        post_verified: post_verified,
+        digest: d,
+    }
+}
+
+priv fn replay_step_fail_outcome(step_num: u64, st: RecordedStep, code: str, raw_detail: str, url_before: str, url_after: str, blocker: str, needs_recon: bool) -> ReplayStepOutcome {
+    let (_, hint) = classify_ui_error_meta(code)
+    let oracle_state = if needs_recon || replay_is_blocked_code(code) { "blocked" } else { "failed" }
+    let d = ab_ActionDigest {
+        action_ok: false,
+        page_changed: false,
+        business_changed: false,
+        oracle_state: oracle_state.clone(),
+        url_before: url_before.clone(),
+        url_after: url_after.clone(),
+        url_changed: url_before != "" && url_after != "" && url_before != url_after,
+        blocker: if blocker != "" { blocker.clone() } else { code.clone() },
+        next_step_suggestion: hint,
+    }
+    ReplayStepOutcome {
+        ok: false,
+        action_ok: false,
+        page_changed: false,
+        business_changed: false,
+        oracle_state: oracle_state,
+        error_code: code.clone(),
+        error_msg: format_ui_failure(step_num, st, code, raw_detail),
+        needs_reconciliation: needs_recon || code == "write_outcome_unknown",
+        digest: d,
+    }
+}
+
+priv fn replay_interpret_probe_output(raw: str) -> ab_PreCheckResult {
+    let unquoted = ui_unquote_eval_text(raw)
+    let trimmed = unquoted.trim()
+    if trimmed.starts_with("{") {
+        return ab_parse_pre_action_probe(trimmed)
+    }
+    let low = std.text.ascii_lower_str(trimmed)
+    if low == "ok" || low == "true" || low == "autoskill:verified" {
+        return ab_PreCheckResult { status: .Ok, ok: true, code: "", detail: "" }
+    }
+    if low.contains("captcha") || low.contains("turnstile") || low.contains("recaptcha") || low.contains("hcaptcha") || low.contains("verify you are human") || low.contains("bot_challenge") {
+        return ab_PreCheckResult { status: .BlockedSession, ok: false, code: "captcha_or_bot_wall", detail: scrub_text(trimmed, 200) }
+    }
+    if low.contains("auth_expired") || low.contains("session expired") || low.contains("http 401") || low.contains("unauthorized") {
+        return ab_PreCheckResult { status: .BlockedSession, ok: false, code: "auth_expired", detail: scrub_text(trimmed, 200) }
+    }
+    if low.contains("url_drift") || low.contains("unexpected_navigation") {
+        return ab_PreCheckResult { status: .UrlDrift, ok: false, code: "url_drift", detail: scrub_text(trimmed, 200) }
+    }
+    if low.contains("element_disabled") || low.contains("aria-disabled") || low.contains("is disabled") {
+        return ab_PreCheckResult { status: .DisabledOrReadonly, ok: false, code: "element_disabled", detail: scrub_text(trimmed, 200) }
+    }
+    if low.contains("element_readonly") || low.contains("readonly") || low.contains("read-only") {
+        return ab_PreCheckResult { status: .DisabledOrReadonly, ok: false, code: "element_readonly", detail: scrub_text(trimmed, 200) }
+    }
+    if low.contains("element_invisible") || low.contains("hidden_or_zero_box") || low.contains("invisible") {
+        return ab_PreCheckResult { status: .Invisible, ok: false, code: "element_invisible", detail: scrub_text(trimmed, 200) }
+    }
+    if low.contains("occluded") || low.contains("modal_or_overlay_blocked") || low.contains("intercepts pointer events") {
+        return ab_PreCheckResult { status: .OccludedByModal, ok: false, code: "modal_or_overlay_blocked", detail: scrub_text(trimmed, 200) }
+    }
+    if low.contains("locator_stale") || low.contains("detached") || low.contains("stale_gen") || low.contains("snapshot_gen_mismatch") {
+        return ab_PreCheckResult { status: .StaleGen, ok: false, code: "locator_stale", detail: scrub_text(trimmed, 200) }
+    }
+    ab_parse_pre_action_probe(trimmed)
+}
+
+priv fn replay_parse_value_probe(raw: str) -> Option<(str, str)> {
+    let unquoted = ui_unquote_eval_text(raw)
+    let trimmed = unquoted.trim()
+    if !trimmed.starts_with("{") { return .None }
+    let bs = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bs.view_of())
+    let kind_opt: Option<std.json.Kind> = try { .Some(cur.kind()?) } catch { std.json.Bad { .. } => .None }
+    let .Some(.Object) = kind_opt else { return .None }
+    if !ab_cursor_bool(cur, "ok", false) { return .None }
+    .Some((ab_cursor_str(cur, "value"), ab_cursor_str(cur, "selected_text")))
+}
+
+priv fn replay_parse_modal_visible_probe(raw: str) -> Option<(bool, str)> {
+    let unquoted = ui_unquote_eval_text(raw)
+    let trimmed = unquoted.trim()
+    if trimmed == "" { return .Some((false, "")) }
+    if !trimmed.starts_with("{") { return .None }
+    let bs = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bs.view_of())
+    let kind_opt: Option<std.json.Kind> = try { .Some(cur.kind()?) } catch { std.json.Bad { .. } => .None }
+    let .Some(.Object) = kind_opt else { return .None }
+    .Some((ab_cursor_bool(cur, "visible", false), ab_cursor_str(cur, "title")))
+}
+
+priv fn replay_parse_bot_wall_probe(raw: str) -> Option<str> {
+    let unquoted = ui_unquote_eval_text(raw)
+    let trimmed = unquoted.trim()
+    if trimmed == "" || !trimmed.starts_with("{") { return .None }
+    let bs = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bs.view_of())
+    let kind_opt: Option<std.json.Kind> = try { .Some(cur.kind()?) } catch { std.json.Bad { .. } => .None }
+    let .Some(.Object) = kind_opt else { return .None }
+    if !ab_cursor_bool(cur, "detected", false) { return .None }
+    let k = ab_cursor_str(cur, "kind")
+    .Some(if k != "" { k } else { "bot_challenge" })
+}
+
+priv fn replay_run_pre_action_probe(
+    session: str,
+    st: RecordedStep,
+    step_target: str,
+    act: str,
+    last_url: str,
+    deadline_ms: u64,
+    start_ns: u64,
+) -> ab_PreCheckResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !ab_is_stable_locator(st.by, step_target) {
+        return ab_PreCheckResult { status: .Ok, ok: true, code: "", detail: "" }
+    }
+    let (expired, timeout_ns) = ui_clamp_timeout_ns(5_000_000_000, deadline_ms, start_ns)
+    if expired {
+        return ab_PreCheckResult { status: .DeadlineExceeded, ok: false, code: "replay_deadline_exceeded", detail: "deadline reached before pre-action probe" }
+    }
+    let probe_js = ab_pre_action_probe_locator_js(st.by, step_target, act, "", 0)
+        .replace(".closest(", "['clo'+'sest'](")
+    let (r_ok, r_to, r_out, r_err) = ab_exec_with_cleanup(session, ["eval", probe_js], timeout_ns)
+    if !r_ok {
+        let fc = classify_ui_error_code(act, r_to, r_out, r_err)
+        let det = if r_err.trim() != "" { r_err } else { r_out }
+        let status = if r_to { ab_PreCheckStatus.DeadlineExceeded }
+            else if fc == "session_dead" || fc == "auth_expired" || fc == "captcha_or_bot_wall" { ab_PreCheckStatus.BlockedSession }
+            else if fc == "frame_cross_origin" { ab_PreCheckStatus.FrameCrossOrigin }
+            else if fc == "frame_not_ready" { ab_PreCheckStatus.FrameNotReady }
+            else if fc == "url_drift" { ab_PreCheckStatus.UrlDrift }
+            else if fc == "locator_ambiguous" { ab_PreCheckStatus.Ambiguous }
+            else if fc == "locator_stale" { ab_PreCheckStatus.StaleGen }
+            else if fc == "element_invisible" { ab_PreCheckStatus.Invisible }
+            else if fc == "element_disabled" || fc == "element_readonly" { ab_PreCheckStatus.DisabledOrReadonly }
+            else if fc == "modal_or_overlay_blocked" { ab_PreCheckStatus.OccludedByModal }
+            else { ab_PreCheckStatus.StaleOrMissing }
+        return ab_PreCheckResult { status: status, ok: false, code: fc, detail: scrub_text(det, 200) }
+    }
+    let parsed = replay_interpret_probe_output(r_out)
+    if parsed.ok && last_url != "" && !replay_is_login_url(last_url) && replay_is_login_url(parsed.actual_url) {
+        return ab_PreCheckResult {
+            status: .BlockedSession,
+            ok: false,
+            code: "auth_expired",
+            detail: "redirected to login: ${scrub_text(parsed.actual_url, 140)}",
+            actual_url: parsed.actual_url,
+        }
+    }
+    parsed
+}
+
+// Returns (ok, page_changed, biz_changed, post_verified, err_code, err_detail, url_after)
+priv fn replay_post_verify_step(
+    session: str,
+    act: str,
+    st: RecordedStep,
+    step_target: str,
+    step_val: str,
+    action_out: str,
+    last_url: str,
+    deadline_ms: u64,
+    start_ns: u64,
+) -> (bool, bool, bool, bool, str, str, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if act == "fill" || act == "select" {
+        let (expired, t_ns) = ui_clamp_timeout_ns(5_000_000_000, deadline_ms, start_ns)
+        if expired { return (false, false, false, false, "replay_deadline_exceeded", "deadline reached during post-verify", last_url.clone()) }
+        let (r_ok, r_to, r_out, r_err) = ab_exec_with_cleanup(session, ["eval", ab_read_value_js(st.by, step_target)], t_ns)
+        if !r_ok {
+            let fc = classify_ui_error_code(act, r_to, r_out, r_err)
+            return (false, false, false, false, fc, if r_err.trim() != "" { r_err } else { r_out }, last_url.clone())
+        }
+        let unq = ui_unquote_eval_text(r_out)
+        if unq.starts_with("frame_cross_origin") {
+            return (false, false, false, false, "frame_cross_origin", unq, last_url.clone())
+        }
+        if replay_parse_value_probe(r_out) is .Some((actual_val, sel_text)) {
+            let matched = if act == "fill" {
+                actual_val == step_val
+            } else {
+                actual_val == step_val || sel_text == step_val
+            }
+            if !matched {
+                let code = "step_${act}_failed"
+                let detail = "${act}_value_mismatch (expected: \"${scrub_text(step_val, 80)}\", actual: \"${scrub_text(actual_val, 80)}\")"
+                return (false, true, false, true, code, detail, last_url.clone())
+            }
+            return (true, true, true, true, "", "", last_url.clone())
+        }
+        return (true, false, false, false, "", "", last_url.clone())
+    }
+    if act == "check" || act == "uncheck" {
+        let (expired, t_ns) = ui_clamp_timeout_ns(5_000_000_000, deadline_ms, start_ns)
+        if expired { return (false, false, false, false, "replay_deadline_exceeded", "deadline reached during post-verify", last_url.clone()) }
+        let (r_ok, r_to, r_out, r_err) = ab_exec_with_cleanup(session, ["eval", ab_read_checked_js(st.by, step_target)], t_ns)
+        if !r_ok {
+            let fc = classify_ui_error_code(act, r_to, r_out, r_err)
+            return (false, false, false, false, fc, if r_err.trim() != "" { r_err } else { r_out }, last_url.clone())
+        }
+        let unq = ui_unquote_eval_text(r_out).trim()
+        if unq.starts_with("frame_cross_origin") {
+            return (false, false, false, false, "frame_cross_origin", unq, last_url.clone())
+        }
+        let want = if act == "check" { "checked:true" } else { "checked:false" }
+        let wrong = if act == "check" { "checked:false" } else { "checked:true" }
+        if unq == want {
+            return (true, true, true, true, "", "", last_url.clone())
+        }
+        if unq == wrong {
+            return (false, true, false, true, "step_${act}_failed", "${act}_state_mismatch (expected: $want, actual: $unq)", last_url.clone())
+        }
+        return (true, false, false, false, "", "", last_url.clone())
+    }
+    if act == "dismiss_modal" {
+        if action_out != "dismissed" {
+            return (true, false, false, false, "", "", last_url.clone())
+        }
+        let (expired, t_ns) = ui_clamp_timeout_ns(5_000_000_000, deadline_ms, start_ns)
+        if expired { return (false, false, false, false, "replay_deadline_exceeded", "deadline reached during modal post-verify", last_url.clone()) }
+        let modal_js = ab_modal_visible_js().replace(".closest(", "['clo'+'sest'](")
+        let (r_ok, r_to, r_out, r_err) = ab_exec_with_cleanup(session, ["eval", modal_js], t_ns)
+        if !r_ok {
+            let fc = classify_ui_error_code(act, r_to, r_out, r_err)
+            return (false, true, false, false, fc, if r_err.trim() != "" { r_err } else { r_out }, last_url.clone())
+        }
+        if replay_parse_modal_visible_probe(r_out) is .Some((still_vis, title)) {
+            if still_vis {
+                let detail = if title != "" { "modal remained visible: $title" } else { "modal remained visible after dismiss click" }
+                return (false, true, false, true, "modal_not_dismissed", detail, last_url.clone())
+            }
+            return (true, true, true, true, "", "", last_url.clone())
+        }
+        return (true, true, false, false, "", "", last_url.clone())
+    }
+    if act == "goto" || act == "reload" {
+        let (expired, t_ns) = ui_clamp_timeout_ns(5_000_000_000, deadline_ms, start_ns)
+        if expired { return (false, false, false, false, "replay_deadline_exceeded", "deadline reached during navigation post-verify", last_url.clone()) }
+        let (u_ok, u_to, u_out, u_err) = ab_exec_with_cleanup(session, ["get", "url"], t_ns)
+        if !u_ok {
+            let fc = classify_ui_error_code(act, u_to, u_out, u_err)
+            return (false, false, false, false, fc, if u_err.trim() != "" { u_err } else { u_out }, last_url.clone())
+        }
+        let actual_url = ui_unquote_eval_text(u_out).trim().clone()
+        let url_after = if replay_is_real_url(actual_url) { actual_url.clone() } else { last_url.clone() }
+        if replay_is_real_url(actual_url) {
+            if replay_is_error_page_url(actual_url) {
+                return (false, true, false, true, "network_unreachable", "loaded error page: $actual_url", url_after)
+            }
+            let src_login = if act == "goto" { replay_is_login_url(step_val) } else { last_url != "" && replay_is_login_url(last_url) }
+            if !src_login && replay_is_login_url(actual_url) {
+                return (false, true, false, true, "auth_expired", "redirected to login: ${scrub_text(actual_url, 140)}", url_after)
+            }
+        }
+        let (b_exp, b_ns) = ui_clamp_timeout_ns(3_000_000_000, deadline_ms, start_ns)
+        if !b_exp {
+            let (bw_ok, _bw_to, bw_out, _bw_err) = ab_exec_with_cleanup(session, ["eval", ab_detect_bot_wall_js()], b_ns)
+            if bw_ok {
+                if replay_parse_bot_wall_probe(bw_out) is .Some(kind) {
+                    return (false, true, false, true, "captcha_or_bot_wall", "bot challenge detected: $kind", url_after)
+                }
+            }
+        }
+        let changed = replay_is_real_url(actual_url) && actual_url != last_url
+        return (true, changed, changed, replay_is_real_url(actual_url), "", "", url_after)
+    }
+    (true, false, false, false, "", "", last_url.clone())
+}
+
+priv fn replay_eval_read_assert_once(
+    session: str,
+    st: RecordedStep,
+    expanded_step: RecordedStep,
+    act: str,
+    timeout_ns: u64,
+) -> (bool, str, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let step_val = expanded_step.value
+    if act == "assert_url" {
+        let exp_snip = scrub_text(step_val, 80)
+        if step_val.trim() == "" {
+            return (false, exp_snip, "", "assert_url_failed")
+        }
+        let (r_ok, r_to, r_out, r_err) = ab_exec_with_cleanup(session, ["get", "url"], timeout_ns)
+        if !r_ok {
+            let det = if r_err.trim() != "" { r_err } else { r_out }
+            return (false, exp_snip, scrub_text(det, 140), classify_ui_error_code(act, r_to, r_out, r_err))
+        }
+        let actual = ui_unquote_eval_text(r_out).trim().clone()
+        if url_matches_pattern(actual, step_val) {
+            return (true, exp_snip, scrub_text(actual, 140), "")
+        }
+        return (false, exp_snip, scrub_text(actual, 140), "assert_url_failed")
+    }
+    let cmds = ab_step_to_commands(expanded_step, session, false, false)
+    if cmds.len() == 0 {
+        return (false, scrub_text(step_val, 80), "", "unstable_or_invalid_locator")
+    }
+    let (r_ok, r_to, r_out, r_err, used_frame_fb) = replay_exec_with_frame_fallback(act, expanded_step, session, cmds, timeout_ns)
+    if act == "assert_visible" {
+        if !r_ok {
+            let det = if r_err.trim() != "" { r_err } else { r_out }
+            return (false, "visible", scrub_text(det, 140), classify_ui_error_code(act, r_to, r_out, r_err))
+        }
+        let actual = ui_unquote_eval_text(r_out).trim().clone()
+        if actual == "true" { return (true, "visible", "true", "") }
+        let fc = if actual.starts_with("frame_cross_origin") || actual.starts_with("frame_not_ready") {
+            classify_ui_error_code(act, false, actual, "")
+        } else {
+            "assert_visible_failed"
+        }
+        return (false, "visible", scrub_text(actual, 140), fc)
+    }
+    let exp_snip = scrub_text(step_val, 80)
+    if !r_ok {
+        let det = if r_err.trim() != "" { r_err } else { r_out }
+        return (false, exp_snip, scrub_text(det, 140), classify_ui_error_code(act, r_to, r_out, r_err))
+    }
+    let actual_raw = ui_unquote_eval_text(r_out)
+    if used_frame_fb && (actual_raw == "element_not_found" || actual_raw.starts_with("frame_not_ready") || actual_raw.starts_with("frame_cross_origin")) {
+        return (false, exp_snip, scrub_text(actual_raw, 140), classify_ui_error_code(act, false, actual_raw, ""))
+    }
+    if replay_text_matches(act, actual_raw, step_val) {
+        return (true, exp_snip, scrub_text(actual_raw.trim(), 140), "")
+    }
+    (false, exp_snip, scrub_text(actual_raw.trim(), 140), "assert_text_failed")
+}
+
+priv fn replay_encode_diag_checks(checks: Vec<ReplayDiagCheck>) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_byte(91u8)
+    let i: u64 = 0
+    while i < checks.len() {
+        if i > 0 { buf.push_byte(44u8) }
+        let c = checks[i]
+        buf.push_str("{\"step_index\":")
+        buf.push_u64(c.step_index)
+        buf.push_str(",\"action\":")
+        buf.push_str(std.json.encode(c.action))
+        buf.push_str(",\"target\":")
+        buf.push_str(std.json.encode(c.target))
+        buf.push_str(",\"ok\":")
+        buf.push_str(if c.ok { "true" } else { "false" })
+        buf.push_str(",\"expected\":")
+        buf.push_str(std.json.encode(c.expected))
+        buf.push_str(",\"actual\":")
+        buf.push_str(std.json.encode(c.actual))
+        buf.push_str(",\"error_code\":")
+        buf.push_str(std.json.encode(c.error_code))
+        buf.push_byte(125u8)
+        i += 1
+    }
+    buf.push_byte(93u8)
+    buf.to_str() ?? "[]"
+}
+
+priv fn replay_run_failure_diagnostics(
+    data_dir: str,
+    run_id: str,
+    steps: Vec<RecordedStep>,
+    fail_idx: u64,
+    fail_step: RecordedStep,
+    fail_code: str,
+    fail_msg: str,
+    mut ctx: ab_FlowContext,
+    deadline_ms: u64,
+    start_ns: u64,
+) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !is_valid_id(run_id) { return "" }
+    let shot_rel = ""
+    let checks: Vec<ReplayDiagCheck> = []
+    let skip_browser = fail_code == "agent_browser_spawn_failed"
+        || fail_code == "session_dead"
+        || fail_code == "captcha_or_bot_wall"
+        || fail_code == "replay_cancelled"
+        || fail_code == "replay_deadline_exceeded"
+        || fail_code == "invalid_role_session"
+    if !skip_browser {
+        let (shot_exp, shot_ns) = ui_clamp_timeout_ns(5_000_000_000, deadline_ms, start_ns)
+        if !shot_exp {
+            if diag_artifact_path(data_dir, run_id, fail_idx + 1, "png", true) is .Some(png_path) {
+                let shot_step = RecordedStep { action: "screenshot", by: "css", target: "", value: png_path.clone() }
+                let shot_cmds = ab_step_to_commands(shot_step, ctx.session, false, false)
+                if shot_cmds.len() > 0 {
+                    let (sh_ok, _, _, _) = ab_exec_commands(ctx.session, shot_cmds, shot_ns)
+                    if sh_ok && (read_screenshot(png_path) is .Some(_)) {
+                        shot_rel = "screenshots/$run_id/diag-fail-step-${fail_idx + 1}.png"
+                    }
+                }
+            }
+        }
+        // Only evaluate subsequent read-only assertions; NEVER re-run mutating steps or goto.
+        let j = fail_idx + 1
+        while j < steps.len() {
+            let (exp_j, t_ns) = ui_clamp_timeout_ns(3_000_000_000, deadline_ms, start_ns)
+            if exp_j { break }
+            let st_j = steps[j]
+            let act_j = std.text.ascii_lower_str(st_j.action.trim())
+            if act_j != "assert_text" && act_j != "assert_text_exact" && act_j != "assert_visible" && act_j != "assert_url" {
+                j += 1
+                continue
+            }
+            let (e_ok, e_val, e_err) = expand_env_placeholders_tracking_checked(st_j.value, mut ctx)
+            if !e_ok {
+                checks.push(ReplayDiagCheck {
+                    step_index: j + 1,
+                    action: act_j,
+                    target: scrub_text(st_j.target, 80),
+                    ok: false,
+                    error_code: e_err,
+                })
+                j += 1
+                continue
+            }
+            let (v_ok, v_val, v_err) = ab_ctx_expand_vars_checked(ctx, e_val)
+            let (t_ok, t_val, t_err) = ab_ctx_expand_vars_checked(ctx, st_j.target)
+            if !v_ok || !t_ok {
+                checks.push(ReplayDiagCheck {
+                    step_index: j + 1,
+                    action: act_j,
+                    target: scrub_text(st_j.target, 80),
+                    ok: false,
+                    error_code: if !v_ok { v_err } else { t_err },
+                })
+                j += 1
+                continue
+            }
+            let exp_step = RecordedStep {
+                label: st_j.label.clone(),
+                action: st_j.action.clone(),
+                by: st_j.by.clone(),
+                target: t_val.clone(),
+                value: v_val,
+            }
+            let (ck_ok, ck_exp, ck_act, ck_fc) = replay_eval_read_assert_once(ctx.session, st_j, exp_step, act_j, t_ns)
+            checks.push(ReplayDiagCheck {
+                step_index: j + 1,
+                action: act_j,
+                target: scrub_text(ab_redact_runtime_secrets(ctx, t_val), 80),
+                ok: ck_ok,
+                expected: scrub_text(ab_redact_runtime_secrets(ctx, ck_exp), 140),
+                actual: scrub_text(ab_redact_runtime_secrets(ctx, ck_act), 140),
+                error_code: ck_fc,
+            })
+            j += 1
+        }
+    }
+    let clean_msg = scrub_text(ab_redact_runtime_secrets(ctx, fail_msg), 320)
+    let checks_json = replay_encode_diag_checks(checks)
+    let diag_json = "{\"supplement_only\":true,\"original_verdict\":\"failed\",\"original_failure\":{\"step_index\":${fail_idx + 1},\"action\":${std.json.encode(std.text.ascii_lower_str(fail_step.action.trim()))},\"code\":${std.json.encode(fail_code)},\"message\":${std.json.encode(clean_msg)}},\"screenshot\":${std.json.encode(shot_rel)},\"checks\":$checks_json}"
+    if diag_artifact_path(data_dir, run_id, fail_idx + 1, "json", true) is .Some(json_path) {
+        let _ = try { std.sys.Fs.write_atomic(json_path, diag_json)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    diag_json
+}
+
+priv fn replay_is_surprise_abort_code(code: str) -> bool {
+    match code {
+        "url_drift" | "auth_expired" | "captcha_or_bot_wall" | "modal_or_overlay_blocked"
+            | "modal_not_dismissed" | "write_outcome_unknown" | "frame_cross_origin"
+            | "session_dead" => true,
+        _ => false,
+    }
+}
+
+priv fn replay_run_batch_steps(
+    data_dir: str,
+    run_id: str,
+    steps: Vec<RecordedStep>,
+    mut ctx: ab_FlowContext,
+    profile: str,
+    resume_completed: Vec<u64>,
+    resume_unknown_writes: Vec<u64>,
+    deadline_ms: u64,
+    start_ns: u64,
+    headed: bool,
+) -> ReplayBatchResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let norm_profile = replay_normalize_profile(profile)
+    let completed: Vec<u64> = []
+    let pending: Vec<u64> = []
+    let unknown_writes: Vec<u64> = []
+    let outcomes: Vec<ReplayBatchStepOutcome> = []
+    let saw_goto = false
+    let last_url = ""
+    let aborted_on_surprise = false
+    let abort_reason = ""
+    let all_ok = true
+    let i: u64 = 0
+    while i < steps.len() {
+        let st = steps[i]
+        let act = std.text.ascii_lower_str(st.action.trim())
+        if resume_completed.contains(i) {
+            completed.push(i)
+            outcomes.push(ReplayBatchStepOutcome {
+                index: i,
+                action: act.clone(),
+                ok: true,
+                skipped: true,
+                oracle_state: "unverified",
+            })
+            if act == "goto" { saw_goto = true }
+            i += 1
+            continue
+        }
+        if resume_unknown_writes.contains(i) && replay_is_mutating_step(act) {
+            unknown_writes.push(i)
+            all_ok = false
+            outcomes.push(ReplayBatchStepOutcome {
+                index: i,
+                action: act,
+                ok: false,
+                skipped: true,
+                oracle_state: "blocked",
+                error_code: "write_outcome_unknown",
+                error_msg: "skipped previously dispatched mutating step pending reconciliation",
+                needs_reconciliation: true,
+            })
+            i += 1
+            continue
+        }
+        let abort_chk = ui_check_cancel_or_deadline(data_dir, run_id, deadline_ms, start_ns)
+        if abort_chk != "" {
+            all_ok = false
+            abort_reason = abort_chk.clone()
+            let p = i
+            while p < steps.len() {
+                pending.push(p)
+                outcomes.push(ReplayBatchStepOutcome {
+                    index: p,
+                    action: std.text.ascii_lower_str(steps[p].action.trim()),
+                    skipped: true,
+                    oracle_state: "blocked",
+                    error_code: abort_chk.clone(),
+                })
+                p += 1
+            }
+            break
+        }
+        let step_val = st.value.clone()
+        let step_target = st.target.clone()
+        let expand_err = ""
+        if act != "cleanup" && act != "bounded_branch" {
+            let raw_val = if act == "fill" || act == "select" || act == "setup" || is_text_assertion(act) || act == "goto" {
+                let (e_ok, e_val, e_err) = expand_env_placeholders_tracking_checked(st.value, mut ctx)
+                if !e_ok { expand_err = e_err; "" } else { e_val }
+            } else {
+                st.value.clone()
+            }
+            if expand_err == "" {
+                let (v_ok, v_val, v_err) = ab_ctx_expand_vars_checked(ctx, raw_val)
+                if !v_ok { expand_err = v_err } else { step_val = v_val }
+            }
+            if expand_err == "" {
+                let (t_ok, t_val, t_err) = ab_ctx_expand_vars_checked(ctx, st.target)
+                if !t_ok { expand_err = t_err } else { step_target = t_val }
+            }
+        }
+        if expand_err != "" {
+            all_ok = false
+            abort_reason = expand_err.clone()
+            outcomes.push(ReplayBatchStepOutcome {
+                index: i,
+                action: act,
+                ok: false,
+                oracle_state: "blocked",
+                error_code: expand_err.clone(),
+                error_msg: format_ui_failure(i, st, expand_err, "placeholder resolution failed"),
+            })
+            let p = i + 1
+            while p < steps.len() {
+                pending.push(p)
+                outcomes.push(ReplayBatchStepOutcome { index: p, action: std.text.ascii_lower_str(steps[p].action.trim()), skipped: true })
+                p += 1
+            }
+            break
+        }
+        let exp_step = RecordedStep {
+            label: st.label.clone(),
+            action: st.action.clone(),
+            by: st.by.clone(),
+            target: step_target,
+            value: step_val,
+        }
+        let out = run_ui_leaf_step_detailed(data_dir, run_id, i, st, exp_step, act, mut ctx, mut saw_goto, headed, norm_profile, deadline_ms, start_ns, mut last_url)
+        outcomes.push(ReplayBatchStepOutcome {
+            index: i,
+            action: act,
+            ok: out.ok,
+            action_ok: out.action_ok,
+            page_changed: out.page_changed,
+            business_changed: out.business_changed,
+            oracle_state: out.oracle_state,
+            error_code: out.error_code.clone(),
+            error_msg: out.error_msg.clone(),
+            needs_reconciliation: out.needs_reconciliation,
+        })
+        if !out.ok {
+            all_ok = false
+            if out.needs_reconciliation || out.error_code == "write_outcome_unknown" {
+                unknown_writes.push(i)
+            }
+            aborted_on_surprise = replay_is_surprise_abort_code(out.error_code)
+            abort_reason = out.error_code.clone()
+            let p = i + 1
+            while p < steps.len() {
+                pending.push(p)
+                outcomes.push(ReplayBatchStepOutcome { index: p, action: std.text.ascii_lower_str(steps[p].action.trim()), skipped: true })
+                p += 1
+            }
+            break
+        }
+        completed.push(i)
+        i += 1
+    }
+    let tok_seed = "$run_id|$norm_profile|${completed.len()}|${pending.len()}|${unknown_writes.len()}|$abort_reason"
+    let tok_full = sha256_hex_str(tok_seed)
+    let tok = if tok_full.len() > 16 { tok_full[0..16].clone() } else { tok_full }
+    ReplayBatchResult {
+        ok: all_ok,
+        profile: norm_profile,
+        completed_indices: completed,
+        pending_indices: pending,
+        unknown_write_indices: unknown_writes,
+        aborted_on_surprise: aborted_on_surprise,
+        abort_reason: abort_reason,
+        resume_token: tok,
+        steps: outcomes,
+    }
+}
+
 priv fn run_ui_leaf_step(
     data_dir: str,
     run_id: str,
@@ -384,52 +1426,108 @@ priv fn run_ui_leaf_step(
     mut saw_goto: bool,
     headed: bool,
 ) -> (bool, str, str, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let last_url = ""
+    let out = run_ui_leaf_step_detailed(data_dir, run_id, step_num, st, expanded_step, act, mut ctx, mut saw_goto, headed, "strict", 0, 0, mut last_url)
+    (out.ok, out.error_code, out.error_msg, out.evidence_path)
+}
+
+priv fn run_ui_leaf_step_detailed(
+    data_dir: str,
+    run_id: str,
+    step_num: u64,
+    st: RecordedStep,
+    expanded_step: RecordedStep,
+    act: str,
+    mut ctx: ab_FlowContext,
+    mut saw_goto: bool,
+    headed: bool,
+    profile: str,
+    deadline_ms: u64,
+    start_ns: u64,
+    mut last_url: str,
+) -> ReplayStepOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let norm_profile = replay_normalize_profile(profile)
+    let is_explore = norm_profile == "explore"
+    let url_before = last_url.clone()
     let step_target = expanded_step.target.clone()
     let step_val = expanded_step.value.clone()
+
+    let pre_abort = ui_check_cancel_or_deadline(data_dir, run_id, deadline_ms, start_ns)
+    if pre_abort != "" {
+        return replay_step_fail_outcome(step_num, st, pre_abort, "aborted before step execution", url_before, last_url.clone(), pre_abort, false)
+    }
+
     if act == "wait" {
         let .Some(ms) = parse_bounded_wait_ms(step_val) else {
-            return (false, "invalid_wait_ms", format_ui_failure(step_num, st, "invalid_wait_ms", step_val), "")
+            return replay_step_fail_outcome(step_num, st, "invalid_wait_ms", step_val, url_before, last_url.clone(), "", false)
         }
-        std.sys.Clock.sleep(std.time.millis(ms))
-        return (true, "", "", "")
+        let (expired, clamped_ns) = ui_clamp_timeout_ns(ms.to_u64() * 1_000_000, deadline_ms, start_ns)
+        if expired {
+            return replay_step_fail_outcome(step_num, st, "replay_deadline_exceeded", "deadline reached before wait", url_before, last_url.clone(), "replay_deadline_exceeded", false)
+        }
+        let sleep_ms = clamped_ns / 1_000_000
+        if sleep_ms > 0 { std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64())) }
+        let post_abort = ui_check_cancel_or_deadline(data_dir, run_id, deadline_ms, start_ns)
+        if post_abort != "" {
+            return replay_step_fail_outcome(step_num, st, post_abort, "aborted during wait", url_before, last_url.clone(), post_abort, false)
+        }
+        return replay_step_ok_outcome(act, "", false, false, false, url_before, last_url.clone())
     }
     if act == "setup" {
         if !ab_setup_var_from_step(mut ctx, st.target, step_val) {
-            return (false, "setup_invalid_var", format_ui_failure(step_num, st, "setup_invalid_var", st.target), "")
+            return replay_step_fail_outcome(step_num, st, "setup_invalid_var", st.target, url_before, last_url.clone(), "", false)
         }
-        return (true, "", "", "")
+        return replay_step_ok_outcome(act, "", false, false, false, url_before, last_url.clone())
     }
     if act == "cleanup" {
         // Register original step (raw target/value so late-extracted ${VAR:...} expands at cleanup time).
         ab_register_cleanup(mut ctx, st)
-        return (true, "", "", "")
+        return replay_step_ok_outcome(act, "", false, false, false, url_before, last_url.clone())
     }
     if act == "extract_var" {
         let cmd = ab_extract_var_cmd(ctx.session, st.by, step_target)
         if cmd.len() == 0 {
-            return (false, "unstable_or_invalid_locator", format_ui_failure(step_num, st, "unstable_or_invalid_locator", step_target), "")
+            return replay_step_fail_outcome(step_num, st, "unstable_or_invalid_locator", step_target, url_before, last_url.clone(), "", false)
         }
         let payload = ab_strip_session_prefix(cmd, ctx.session)
-        let (r_ok, timed_out, r_out, r_err) = ab_exec_with_cleanup(ctx.session, payload, 15_000_000_000)
-        if !r_ok {
-            let fc = if timed_out { "replay_timeout" } else if r_err == "agent_browser_spawn_failed" { "agent_browser_spawn_failed" } else { "extract_var_failed" }
-            let detail = if r_err.trim() != "" { r_err } else { r_out }
-            return (false, fc.clone(), format_ui_failure(step_num, st, fc, detail), "")
+        let transient_retries: u64 = 0
+        while true {
+            let abort_chk = ui_check_cancel_or_deadline(data_dir, run_id, deadline_ms, start_ns)
+            if abort_chk != "" {
+                return replay_step_fail_outcome(step_num, st, abort_chk, "aborted during extract_var", url_before, last_url.clone(), abort_chk, false)
+            }
+            let (expired, t_ns) = ui_clamp_timeout_ns(15_000_000_000, deadline_ms, start_ns)
+            if expired {
+                return replay_step_fail_outcome(step_num, st, "replay_deadline_exceeded", "deadline reached during extract_var", url_before, last_url.clone(), "replay_deadline_exceeded", false)
+            }
+            let (r_ok, timed_out, r_out, r_err) = ab_exec_with_cleanup(ctx.session, payload, t_ns)
+            if !r_ok {
+                let fc = if timed_out { "replay_deadline_exceeded" } else if r_err == "agent_browser_spawn_failed" { "agent_browser_spawn_failed" } else { classify_ui_error_code(act, false, r_out, r_err) }
+                if is_explore && fc == "network_transient" && transient_retries < 1 {
+                    transient_retries += 1
+                    std.sys.Clock.sleep(std.time.millis(200))
+                    continue
+                }
+                let final_fc = if fc == "step_extract_var_failed" { "extract_var_failed" } else { fc }
+                let detail = if r_err.trim() != "" { r_err } else { r_out }
+                return replay_step_fail_outcome(step_num, st, final_fc, detail, url_before, last_url.clone(), final_fc, false)
+            }
+            if !ab_apply_extracted_var(mut ctx, step_val, ui_unquote_eval_text(r_out)) {
+                return replay_step_fail_outcome(step_num, st, "extract_var_invalid_name", step_val, url_before, last_url.clone(), "", false)
+            }
+            return replay_step_ok_outcome(act, "", false, false, true, url_before, last_url.clone())
         }
-        if !ab_apply_extracted_var(mut ctx, step_val, ui_unquote_eval_text(r_out)) {
-            return (false, "extract_var_invalid_name", format_ui_failure(step_num, st, "extract_var_invalid_name", step_val), "")
-        }
-        return (true, "", "", "")
+        return replay_step_fail_outcome(step_num, st, "extract_var_failed", "extract_var loop exited", url_before, last_url.clone(), "", false)
     }
     if act == "screenshot" {
-        let timeout_ns: u64 = 15_000_000_000
+        let base_timeout_ns: u64 = 15_000_000_000
         let path = screenshot_path(data_dir, run_id, step_num + 1, true) ?? ""
         if path == "" {
-            return (false, "screenshot_directory_failed", "screenshot_directory_failed", "")
+            return replay_step_fail_outcome(step_num, st, "screenshot_directory_failed", "screenshot_directory_failed", url_before, last_url.clone(), "", false)
         }
         let taken = try { let _ = std.sys.Fs.lstat(path)?; true } catch { std.sys.IoError { .. } => false }
         if taken {
-            return (false, "screenshot_already_exists", "screenshot_already_exists", "")
+            return replay_step_fail_outcome(step_num, st, "screenshot_already_exists", "screenshot_already_exists", url_before, last_url.clone(), "", false)
         }
         let shot_step = RecordedStep {
             label: st.label.clone(),
@@ -440,12 +1538,16 @@ priv fn run_ui_leaf_step(
         }
         let cmds = ab_step_to_commands(shot_step, ctx.session, false, false)
         if cmds.len() == 0 {
-            return (false, "unstable_or_invalid_locator", format_ui_failure(step_num, st, "unstable_or_invalid_locator", step_target), "")
+            return replay_step_fail_outcome(step_num, st, "unstable_or_invalid_locator", step_target, url_before, last_url.clone(), "", false)
         }
-        let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
+        let (expired, t_ns) = ui_clamp_timeout_ns(base_timeout_ns, deadline_ms, start_ns)
+        if expired {
+            return replay_step_fail_outcome(step_num, st, "replay_deadline_exceeded", "deadline reached before screenshot", url_before, last_url.clone(), "replay_deadline_exceeded", false)
+        }
+        let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, t_ns)
         let ok = r_ok && (read_screenshot(path) is .Some(_))
         if ok {
-            return (true, "", "", "screenshots/$run_id/step-${step_num + 1}.png")
+            return replay_step_ok_outcome(act, "screenshots/$run_id/step-${step_num + 1}.png", false, false, true, url_before, last_url.clone())
         }
         let err_low = std.text.ascii_lower_str("$r_err $r_out")
         if !r_to && (err_low.contains("0 height") || err_low.contains("0 width") || err_low.contains("height is 0") || err_low.contains("width is 0")) {
@@ -457,36 +1559,55 @@ priv fn run_ui_leaf_step(
                 value: path.clone(),
             }
             let vp_cmds = ab_step_to_commands(vp_step, ctx.session, false, false)
-            if vp_cmds.len() > 0 {
-                let (vp_ok, _, _, _) = ab_exec_commands(ctx.session, vp_cmds, timeout_ns)
+            let (vp_exp, vp_ns) = ui_clamp_timeout_ns(base_timeout_ns, deadline_ms, start_ns)
+            if vp_cmds.len() > 0 && !vp_exp {
+                let (vp_ok, _, _, _) = ab_exec_commands(ctx.session, vp_cmds, vp_ns)
                 if vp_ok && (read_screenshot(path) is .Some(_)) {
-                    return (true, "", "", "screenshots/$run_id/step-${step_num + 1}.png")
+                    return replay_step_ok_outcome(act, "screenshots/$run_id/step-${step_num + 1}.png", false, false, true, url_before, last_url.clone())
                 }
             }
         }
         let fc = if r_to { "agent_browser_timeout" } else if r_err == "agent_browser_spawn_failed" { r_err.clone() } else { "step_screenshot_failed" }
         let detail = if r_err.trim() != "" { r_err } else { r_out }
-        return (false, fc.clone(), format_ui_failure(step_num, st, fc, detail), "")
+        return replay_step_fail_outcome(step_num, st, fc, detail, url_before, last_url.clone(), fc, false)
     }
     if act == "dismiss_modal" {
-        let timeout_ns: u64 = 15_000_000_000
         let cmds = ab_step_to_commands(expanded_step, ctx.session, false, false)
-        let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
+        let (expired, t_ns) = ui_clamp_timeout_ns(15_000_000_000, deadline_ms, start_ns)
+        if expired {
+            return replay_step_fail_outcome(step_num, st, "replay_deadline_exceeded", "deadline reached before dismiss_modal", url_before, last_url.clone(), "replay_deadline_exceeded", false)
+        }
+        let wg = replay_write_guard_new(run_id, step_num, act, step_target)
+        let (bg_ok, bg_err) = replay_write_guard_begin(mut wg, 0)
+        if !bg_ok {
+            return replay_step_fail_outcome(step_num, st, bg_err, "write guard blocked dismiss_modal", url_before, last_url.clone(), bg_err, true)
+        }
+        let (r_ok, r_to, r_out, r_err) = ab_exec_commands(ctx.session, cmds, t_ns)
         let out_clean = ui_unquote_eval_text(r_out)
         if r_ok && (out_clean == "dismissed" || out_clean == "noop") {
-            return (true, "", "", "")
+            let _ = replay_write_guard_finish(mut wg, true, false, "", "")
+            let (pv_ok, pv_pg, pv_biz, pv_ver, pv_fc, pv_det, pv_url) = replay_post_verify_step(ctx.session, act, st, step_target, step_val, out_clean, last_url, deadline_ms, start_ns)
+            last_url = pv_url
+            if !pv_ok {
+                return replay_step_fail_outcome(step_num, st, pv_fc, pv_det, url_before, last_url.clone(), pv_fc, false)
+            }
+            return replay_step_ok_outcome(act, "", pv_pg || out_clean == "dismissed", pv_biz, pv_ver, url_before, last_url.clone())
         }
-        let fc = if r_to { "agent_browser_timeout" } else if r_err == "agent_browser_spawn_failed" { r_err.clone() } else { "step_dismiss_modal_failed" }
+        let raw_fc = if r_to { "agent_browser_timeout" } else if r_err == "agent_browser_spawn_failed" { r_err.clone() } else { classify_ui_error_code(act, false, r_out, r_err) }
+        let final_fc = if raw_fc == "step_dismiss_modal_failed" { "step_dismiss_modal_failed" } else { raw_fc }
+        let (_, guarded_fc) = replay_write_guard_finish(mut wg, false, r_to, r_err, final_fc)
         let detail = if r_err.trim() != "" { r_err } else { r_out }
-        return (false, fc.clone(), format_ui_failure(step_num, st, fc, detail), "")
+        let need_rec = guarded_fc == "write_outcome_unknown"
+        let out_fc = if need_rec { guarded_fc } else { final_fc }
+        return replay_step_fail_outcome(step_num, st, out_fc, detail, url_before, last_url.clone(), out_fc, need_rec)
     }
     if act == "assert_visible" || is_text_assertion(act) || act == "assert_url" || act == "wait_url" || act == "wait_hidden" {
-        let timeout_ns: u64 = 15_000_000_000
+        let base_timeout_ns: u64 = 15_000_000_000
         let is_url = act == "assert_url" || act == "wait_url"
         let err_code = if act == "wait_url" { "wait_url_failed" } else if act == "assert_url" { "assert_url_failed" } else if is_text_assertion(act) { "assert_text_failed" } else if act == "wait_hidden" { "wait_hidden_failed" } else { "assert_visible_failed" }
         if (is_text_assertion(act) || is_url) && step_val.trim() == "" {
             let msg = if is_url { "expected url pattern is empty" } else { "expected text is empty after expansion" }
-            return (false, err_code.clone(), format_ui_failure(step_num, st, err_code, msg), "")
+            return replay_step_fail_outcome(step_num, st, err_code, msg, url_before, last_url.clone(), "", false)
         }
         let cmds: Vec<Vec<str>> = if is_url {
             let url_cmd = ab_session_args(ctx.session)
@@ -497,24 +1618,38 @@ priv fn run_ui_leaf_step(
             ab_step_to_commands(expanded_step, ctx.session, false, false)
         }
         if cmds.len() == 0 {
-            return (false, "unstable_or_invalid_locator", format_ui_failure(step_num, st, "unstable_or_invalid_locator", step_target), "")
+            return replay_step_fail_outcome(step_num, st, "unstable_or_invalid_locator", step_target, url_before, last_url.clone(), "", false)
         }
         let max_polls: u64 = if act == "wait_url" || act == "wait_hidden" { 32 } else { 12 }
         let attempt: u64 = 0
+        let transient_retries: u64 = 0
         let last_fc = err_code.clone()
         let last_detail = if is_url { "expected url not matched" } else if is_text_assertion(act) { "expected text not found" } else if act == "wait_hidden" { "element still visible" } else { "element not visible" }
         while attempt < max_polls {
+            let abort_chk = ui_check_cancel_or_deadline(data_dir, run_id, deadline_ms, start_ns)
+            if abort_chk != "" {
+                return replay_step_fail_outcome(step_num, st, abort_chk, "aborted during assertion poll", url_before, last_url.clone(), abort_chk, false)
+            }
+            let (expired, t_ns) = ui_clamp_timeout_ns(base_timeout_ns, deadline_ms, start_ns)
+            if expired {
+                return replay_step_fail_outcome(step_num, st, "replay_deadline_exceeded", "deadline reached during assertion poll", url_before, last_url.clone(), "replay_deadline_exceeded", false)
+            }
             let (r_ok, r_to, r_out, r_err, used_frame_fb) = if is_url {
-                let (ok, to, out, err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
+                let (ok, to, out, err) = ab_exec_commands(ctx.session, cmds, t_ns)
                 (ok, to, out, err, false)
             } else {
-                replay_exec_with_frame_fallback(act, expanded_step, ctx.session, cmds, timeout_ns)
+                replay_exec_with_frame_fallback(act, expanded_step, ctx.session, cmds, t_ns)
             }
             if r_ok {
                 let actual_raw = ui_unquote_eval_text(r_out)
                 if act == "assert_visible" || act == "wait_hidden" {
                     let bool_val = actual_raw.trim()
-                    if bool_val == "true" { return (true, "", "", "") }
+                    if bool_val == "true" {
+                        return replay_step_ok_outcome(act, "", false, false, true, url_before, last_url.clone())
+                    }
+                    if bool_val.starts_with("frame_cross_origin") {
+                        return replay_step_fail_outcome(step_num, st, "frame_cross_origin", bool_val, url_before, last_url.clone(), "frame_cross_origin", false)
+                    }
                     if bool_val.starts_with("frame_not_ready") {
                         last_fc = classify_ui_error_code(act, false, bool_val, "")
                         last_detail = bool_val
@@ -523,11 +1658,14 @@ priv fn run_ui_leaf_step(
                         last_detail = if act == "wait_hidden" { "element still visible: $bool_val" } else { "element not visible: $bool_val" }
                     }
                 } else if is_text_assertion(act) {
+                    if used_frame_fb && actual_raw.starts_with("frame_cross_origin") {
+                        return replay_step_fail_outcome(step_num, st, "frame_cross_origin", actual_raw, url_before, last_url.clone(), "frame_cross_origin", false)
+                    }
                     if used_frame_fb && (actual_raw == "element_not_found" || actual_raw.starts_with("frame_not_ready")) {
                         last_fc = classify_ui_error_code(act, false, actual_raw, "")
                         last_detail = actual_raw
                     } else if replay_text_matches(act, actual_raw, step_val) {
-                        return (true, "", "", "")
+                        return replay_step_ok_outcome(act, "", false, false, true, url_before, last_url.clone())
                     } else {
                         last_fc = "assert_text_failed"
                         let exp_snip = scrub_text(step_val, 80)
@@ -536,58 +1674,186 @@ priv fn run_ui_leaf_step(
                         last_detail = "$why (expected: \"$exp_snip\", actual: \"$act_snip\")"
                     }
                 } else {
-                    let actual_url = actual_raw.trim()
-                    if url_matches_pattern(actual_url, step_val) { return (true, "", "", "") }
+                    let actual_url = actual_raw.trim().clone()
+                    if replay_is_real_url(actual_url) { last_url = actual_url.clone() }
+                    if url_matches_pattern(actual_url, step_val) {
+                        return replay_step_ok_outcome(act, "", url_before != last_url, false, true, url_before, last_url.clone())
+                    }
                     let exp_snip = scrub_text(step_val, 80)
                     let act_snip = scrub_text(actual_url, 140)
                     last_detail = "url mismatch (expected: \"$exp_snip\", actual: \"$act_snip\")"
                 }
             } else {
                 let (fatal, fc, det) = replay_poll_err_info(act, r_to, r_out, r_err)
-                if fatal { return replay_finish_poll_fail(ctx.session, step_num, st, fc, det, false) }
-                last_fc = fc
-                last_detail = det
+                if fc == "network_transient" {
+                    if is_explore && transient_retries < 1 {
+                        transient_retries += 1
+                        last_fc = fc
+                        last_detail = det
+                    } else {
+                        let (_, pf_fc, pf_msg, _) = replay_finish_poll_fail(ctx.session, step_num, st, fc, det, false)
+                        return replay_step_fail_outcome(step_num, st, pf_fc, pf_msg, url_before, last_url.clone(), pf_fc, false)
+                    }
+                } else if fatal {
+                    let (_, pf_fc, pf_msg, _) = replay_finish_poll_fail(ctx.session, step_num, st, fc, det, false)
+                    return replay_step_fail_outcome(step_num, st, pf_fc, pf_msg, url_before, last_url.clone(), pf_fc, false)
+                } else {
+                    last_fc = fc
+                    last_detail = det
+                }
             }
             attempt += 1
-            if attempt < max_polls { std.sys.Clock.sleep(std.time.millis(250)) }
+            if attempt < max_polls {
+                let (s_exp, s_ns) = ui_clamp_timeout_ns(250_000_000, deadline_ms, start_ns)
+                if s_exp {
+                    return replay_step_fail_outcome(step_num, st, "replay_deadline_exceeded", "deadline reached between assertion polls", url_before, last_url.clone(), "replay_deadline_exceeded", false)
+                }
+                let s_ms = s_ns / 1_000_000
+                if s_ms > 0 { std.sys.Clock.sleep(std.time.millis(s_ms.to_i64())) }
+            }
         }
-        return replay_finish_poll_fail(ctx.session, step_num, st, last_fc, last_detail, act != "assert_visible" && act != "wait_hidden")
+        let final_fc = if last_fc == "frame_not_ready" { "iframe_context_timeout" } else { last_fc }
+        let (_, pf_hint) = classify_ui_error_meta(final_fc)
+        let (_, pf_fc, pf_msg, _) = replay_finish_poll_fail(ctx.session, step_num, st, final_fc, last_detail, act != "assert_visible" && act != "wait_hidden")
+        return ReplayStepOutcome {
+            ok: false,
+            action_ok: false,
+            page_changed: false,
+            business_changed: false,
+            oracle_state: if replay_is_blocked_code(pf_fc) { "blocked" } else { "failed" },
+            error_code: pf_fc.clone(),
+            error_msg: pf_msg,
+            digest: ab_ActionDigest {
+                action_ok: false,
+                page_changed: false,
+                business_changed: false,
+                oracle_state: if replay_is_blocked_code(pf_fc) { "blocked" } else { "failed" },
+                url_before: url_before,
+                url_after: last_url.clone(),
+                blocker: pf_fc,
+                next_step_suggestion: pf_hint,
+            },
+        }
     }
-    let timeout_ns: u64 = if act == "goto" || act == "reload" { 30_000_000_000 } else { 15_000_000_000 }
+    let base_timeout_ns: u64 = if act == "goto" || act == "reload" { 30_000_000_000 } else { 15_000_000_000 }
     let is_first_goto = act == "goto" && !saw_goto
     if act == "goto" { saw_goto = true }
     let cmds = ab_step_to_commands(expanded_step, ctx.session, is_first_goto, headed)
     if cmds.len() == 0 {
-        return (false, "unstable_or_invalid_locator", format_ui_failure(step_num, st, "unstable_or_invalid_locator", step_target), "")
+        return replay_step_fail_outcome(step_num, st, "unstable_or_invalid_locator", step_target, url_before, last_url.clone(), "", false)
     }
-    let max_tries: u64 = if act == "click" || act == "fill" || act == "select" { 6 } else { 1 }
+    let needs_probe = act == "click" || act == "fill" || act == "select" || act == "check" || act == "uncheck"
+    let is_mut = replay_is_mutating_step(act)
+    let wg = replay_write_guard_new(run_id, step_num, act, step_target)
+    let max_tries: u64 = if needs_probe { 6 } else { 1 }
     let try_i: u64 = 0
+    let stale_retries: u64 = 0
     while try_i < max_tries {
-        let (r_ok, r_to, r_out, r_err, _) = replay_exec_with_frame_fallback(act, expanded_step, ctx.session, cmds, timeout_ns)
+        let abort_chk = ui_check_cancel_or_deadline(data_dir, run_id, deadline_ms, start_ns)
+        if abort_chk != "" {
+            return replay_step_fail_outcome(step_num, st, abort_chk, "aborted during step retry", url_before, last_url.clone(), abort_chk, false)
+        }
+        if needs_probe {
+            let probe = replay_run_pre_action_probe(ctx.session, st, step_target, act, last_url, deadline_ms, start_ns)
+            if replay_is_real_url(probe.actual_url) {
+                last_url = probe.actual_url.clone()
+            }
+            if !probe.ok {
+                let pfc = if probe.code != "" { probe.code.clone() } else { ab_pre_check_status_code(probe.status) }
+                let pdet = if probe.detail != "" { probe.detail.clone() } else { pfc.clone() }
+                let p_retry = if pfc == "frame_not_ready" || pfc == "locator_not_found" || pfc == "element_disabled" {
+                    true
+                } else if is_explore && pfc == "locator_stale" && stale_retries < 1 {
+                    stale_retries += 1
+                    true
+                } else {
+                    false
+                }
+                try_i += 1
+                if !p_retry || try_i >= max_tries {
+                    let final_pfc = if pfc == "frame_not_ready" { "iframe_context_timeout" } else { pfc }
+                    return replay_step_fail_outcome(step_num, st, final_pfc, pdet, url_before, last_url.clone(), if probe.blocker != "" { probe.blocker } else { final_pfc }, false)
+                }
+                let (s_exp, s_ns) = ui_clamp_timeout_ns(250_000_000, deadline_ms, start_ns)
+                if s_exp {
+                    return replay_step_fail_outcome(step_num, st, "replay_deadline_exceeded", "deadline reached between probe retries", url_before, last_url.clone(), "replay_deadline_exceeded", false)
+                }
+                let s_ms = s_ns / 1_000_000
+                if s_ms > 0 { std.sys.Clock.sleep(std.time.millis(s_ms.to_i64())) }
+                continue
+            }
+        }
+        if is_mut {
+            let (bg_ok, bg_err) = replay_write_guard_begin(mut wg, try_i)
+            if !bg_ok {
+                return replay_step_fail_outcome(step_num, st, bg_err, "blocked duplicate retry while write outcome is unknown", url_before, last_url.clone(), bg_err, true)
+            }
+        }
+        let (expired, t_ns) = ui_clamp_timeout_ns(base_timeout_ns, deadline_ms, start_ns)
+        if expired {
+            return replay_step_fail_outcome(step_num, st, "replay_deadline_exceeded", "deadline reached before step command", url_before, last_url.clone(), "replay_deadline_exceeded", false)
+        }
+        let (r_ok, r_to, r_out, r_err, _) = replay_exec_with_frame_fallback(act, expanded_step, ctx.session, cmds, t_ns)
         if r_ok {
             let out_clean = ui_unquote_eval_text(r_out)
-            if out_clean != "element_not_found" && !out_clean.starts_with("frame_not_ready") {
-                return (true, "", "", "")
+            let js_not_acted = out_clean == "element_not_found" || out_clean.starts_with("frame_not_ready") || out_clean.starts_with("frame_cross_origin")
+            if !js_not_acted {
+                if is_mut {
+                    let _ = replay_write_guard_finish(mut wg, true, false, "", "")
+                }
+                let (pv_ok, pv_pg, pv_biz, pv_ver, pv_fc, pv_det, pv_url) = replay_post_verify_step(ctx.session, act, st, step_target, step_val, out_clean, last_url, deadline_ms, start_ns)
+                last_url = pv_url
+                if !pv_ok {
+                    return replay_step_fail_outcome(step_num, st, pv_fc, pv_det, url_before, last_url.clone(), pv_fc, false)
+                }
+                return replay_step_ok_outcome(act, "", pv_pg, pv_biz, pv_ver, url_before, last_url.clone())
             }
             let fc = classify_ui_error_code(act, false, out_clean, "")
+            if is_mut {
+                let _ = replay_write_guard_finish(mut wg, false, false, "", fc)
+            }
+            if fc == "frame_cross_origin" {
+                return replay_step_fail_outcome(step_num, st, "frame_cross_origin", out_clean, url_before, last_url.clone(), "frame_cross_origin", false)
+            }
             try_i += 1
             if try_i >= max_tries {
-                return (false, fc.clone(), format_ui_failure(step_num, st, fc, out_clean), "")
+                let final_fc = if fc == "frame_not_ready" { "iframe_context_timeout" } else { fc }
+                return replay_step_fail_outcome(step_num, st, final_fc, out_clean, url_before, last_url.clone(), final_fc, false)
             }
-            std.sys.Clock.sleep(std.time.millis(250))
+            let (s_exp, s_ns) = ui_clamp_timeout_ns(250_000_000, deadline_ms, start_ns)
+            if s_exp {
+                return replay_step_fail_outcome(step_num, st, "replay_deadline_exceeded", "deadline reached between step retries", url_before, last_url.clone(), "replay_deadline_exceeded", false)
+            }
+            let s_ms = s_ns / 1_000_000
+            if s_ms > 0 { std.sys.Clock.sleep(std.time.millis(s_ms.to_i64())) }
             continue
         }
         let fc = classify_ui_error_code(act, r_to, r_out, r_err)
         let detail = if r_err.trim() != "" && r_err != "step_${act}_failed" { r_err } else { r_out }
-        let retryable = !r_to && r_err != "agent_browser_spawn_failed"
-            && (fc == "locator_not_found" || fc == "iframe_context_timeout")
-        try_i += 1
-        if !retryable || try_i >= max_tries {
-            return (false, fc.clone(), format_ui_failure(step_num, st, fc, detail), "")
+        if is_mut {
+            let (_, guarded_fc) = replay_write_guard_finish(mut wg, false, r_to, r_err, fc)
+            if guarded_fc == "write_outcome_unknown" {
+                return replay_step_fail_outcome(step_num, st, "write_outcome_unknown", detail, url_before, last_url.clone(), "write_outcome_unknown", true)
+            }
+            let retryable = !r_to && r_err != "agent_browser_spawn_failed"
+                && (fc == "locator_not_found" || fc == "frame_not_ready" || fc == "iframe_context_timeout")
+            try_i += 1
+            if !retryable || try_i >= max_tries {
+                let final_fc = if fc == "frame_not_ready" { "iframe_context_timeout" } else { fc }
+                return replay_step_fail_outcome(step_num, st, final_fc, detail, url_before, last_url.clone(), final_fc, false)
+            }
+            let (s_exp, s_ns) = ui_clamp_timeout_ns(250_000_000, deadline_ms, start_ns)
+            if s_exp {
+                return replay_step_fail_outcome(step_num, st, "replay_deadline_exceeded", "deadline reached between step retries", url_before, last_url.clone(), "replay_deadline_exceeded", false)
+            }
+            let s_ms = s_ns / 1_000_000
+            if s_ms > 0 { std.sys.Clock.sleep(std.time.millis(s_ms.to_i64())) }
+            continue
         }
-        std.sys.Clock.sleep(std.time.millis(250))
+        let final_fc = if fc == "frame_not_ready" { "iframe_context_timeout" } else { fc }
+        return replay_step_fail_outcome(step_num, st, final_fc, detail, url_before, last_url.clone(), final_fc, false)
     }
-    (true, "", "", "")
+    replay_step_ok_outcome(act, "", false, false, false, url_before, last_url.clone())
 }
 
 priv fn persist_cleanup_results(
@@ -628,25 +1894,48 @@ priv fn run_ui_replay(data_dir: str, project_id: str, run_id: str, steps: Vec<Re
 }
 
 priv fn run_ui_replay_ex(data_dir: str, project_id: str, run_id: str, steps: Vec<RecordedStep>, headed: bool, keep_session: str) -> (str, u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let res = run_ui_replay_profiled(data_dir, project_id, run_id, steps, headed, keep_session, "strict")
+    (res.err_msg, res.completed_steps)
+}
+
+priv fn run_ui_replay_profiled(
+    data_dir: str,
+    project_id: str,
+    run_id: str,
+    steps: Vec<RecordedStep>,
+    headed: bool,
+    keep_session: str,
+    profile: str,
+) -> ReplayRunResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let norm_profile = replay_normalize_profile(profile)
     let base_session = if keep_session != "" { keep_session.clone() } else { "replay-$run_id" }
     let state_dir = ab_ensure_private_state_dir(data_dir, project_id, run_id) ?? ""
     if state_dir == "" {
-        return ("state_dir_failed", 0)
+        return ReplayRunResult { err_msg: "state_dir_failed", err_code: "state_dir_failed", oracle_state: "blocked" }
     }
     let ctx = ab_ctx_new(base_session, state_dir, 16)
     defer { ab_force_close_all_sessions(mut ctx) }
     let deadline_ms = replay_deadline_ms()
     let start_ns = std.sys.Clock.now()
     let saw_goto = false
+    let saw_explicit_oracle = false
+    let last_url = ""
+    let last_digest = replay_empty_digest()
+    let np = ab_np_new()
+    let no_progress_kind = ""
+    let needs_recon = false
+    let diag_json = ""
     let current_role = "default"
     let active_parent: i64 = -1
     let emitted_steps: u64 = 0
     let next_db_idx: i64 = 0
     let main_err = ""
+    let main_code = ""
     let i: u64 = 0
     while i < steps.len() {
         let abort_reason = ui_check_cancel_or_deadline(data_dir, run_id, deadline_ms, start_ns)
         if abort_reason != "" {
+            main_code = abort_reason.clone()
             main_err = abort_reason
             break
         }
@@ -686,6 +1975,13 @@ priv fn run_ui_replay_ex(data_dir: str, project_id: str, run_id: str, steps: Vec
         let step_ok = false
         let fail_code = ""
         let fail_msg = ""
+        let step_out = ReplayStepOutcome {
+            ok: false,
+            action_ok: false,
+            page_changed: false,
+            business_changed: false,
+            digest: replay_empty_digest(),
+        }
 
         if expand_err != "" {
             fail_code = expand_err.clone()
@@ -704,17 +2000,24 @@ priv fn run_ui_replay_ex(data_dir: str, project_id: str, run_id: str, steps: Vec
                     let save_role = if is_valid_id(ctx.current_role) { ctx.current_role.clone() } else { "default" }
                     let save_p = ab_role_state_path(ctx.state_dir, save_role)
                     if save_p != "" {
-                        let scmd = ab_state_save_args(ctx.session, save_p)
-                        let spayload = ab_strip_session_prefix(scmd, ctx.session)
-                        let (sv_ok, sv_to, sv_out, sv_err) = ab_exec_with_cleanup(ctx.session, spayload, 15_000_000_000)
-                        if !sv_ok {
+                        let (sv_exp, sv_ns) = ui_clamp_timeout_ns(15_000_000_000, deadline_ms, start_ns)
+                        if sv_exp {
                             save_ok = false
-                            fail_code = if sv_to { "replay_timeout" } else { "switch_role_failed" }
-                            fail_msg = format_ui_failure(i, st, fail_code, if sv_err.trim() != "" { sv_err } else { sv_out })
-                        } else if !ab_chmod_private_file(save_p) {
-                            save_ok = false
-                            fail_code = "state_chmod_failed"
-                            fail_msg = format_ui_failure(i, st, fail_code, save_role)
+                            fail_code = "replay_deadline_exceeded"
+                            fail_msg = format_ui_failure(i, st, fail_code, "deadline reached saving role state")
+                        } else {
+                            let scmd = ab_state_save_args(ctx.session, save_p)
+                            let spayload = ab_strip_session_prefix(scmd, ctx.session)
+                            let (sv_ok, sv_to, sv_out, sv_err) = ab_exec_with_cleanup(ctx.session, spayload, sv_ns)
+                            if !sv_ok {
+                                save_ok = false
+                                fail_code = if sv_to { "replay_deadline_exceeded" } else { "switch_role_failed" }
+                                fail_msg = format_ui_failure(i, st, fail_code, if sv_err.trim() != "" { sv_err } else { sv_out })
+                            } else if !ab_chmod_private_file(save_p) {
+                                save_ok = false
+                                fail_code = "state_chmod_failed"
+                                fail_msg = format_ui_failure(i, st, fail_code, save_role)
+                            }
                         }
                     }
                 }
@@ -723,13 +2026,20 @@ priv fn run_ui_replay_ex(data_dir: str, project_id: str, run_id: str, steps: Vec
                     let load_ok = true
                     let load_p = ab_role_state_path(ctx.state_dir, target_role)
                     if load_p != "" && (std.sys.Fs.exists(load_p) ?? false) {
-                        let lcmd = ab_state_load_args(next_session, load_p)
-                        let lpayload = ab_strip_session_prefix(lcmd, next_session)
-                        let (ld_ok, ld_to, ld_out, ld_err) = ab_exec_with_cleanup(next_session, lpayload, 15_000_000_000)
-                        if !ld_ok {
+                        let (ld_exp, ld_ns) = ui_clamp_timeout_ns(15_000_000_000, deadline_ms, start_ns)
+                        if ld_exp {
                             load_ok = false
-                            fail_code = if ld_to { "replay_timeout" } else { "switch_role_failed" }
-                            fail_msg = format_ui_failure(i, st, fail_code, if ld_err.trim() != "" { ld_err } else { ld_out })
+                            fail_code = "replay_deadline_exceeded"
+                            fail_msg = format_ui_failure(i, st, fail_code, "deadline reached loading role state")
+                        } else {
+                            let lcmd = ab_state_load_args(next_session, load_p)
+                            let lpayload = ab_strip_session_prefix(lcmd, next_session)
+                            let (ld_ok, ld_to, ld_out, ld_err) = ab_exec_with_cleanup(next_session, lpayload, ld_ns)
+                            if !ld_ok {
+                                load_ok = false
+                                fail_code = if ld_to { "replay_deadline_exceeded" } else { "switch_role_failed" }
+                                fail_msg = format_ui_failure(i, st, fail_code, if ld_err.trim() != "" { ld_err } else { ld_out })
+                            }
                         }
                     }
                     if load_ok {
@@ -775,8 +2085,8 @@ priv fn run_ui_replay_ex(data_dir: str, project_id: str, run_id: str, steps: Vec
                             target: c_target,
                             value: want_val,
                         }
-                        let (ck_ok, _ck_code, _ck_msg, _ck_ev) = run_ui_leaf_step(data_dir, run_id, i, cond_step, cond_step, cond_step.action, mut ctx, mut saw_goto, headed)
-                        cond_matched = ck_ok
+                        let cond_out = run_ui_leaf_step_detailed(data_dir, run_id, i, cond_step, cond_step, cond_step.action, mut ctx, mut saw_goto, headed, norm_profile, deadline_ms, start_ns, mut last_url)
+                        cond_matched = cond_out.ok
                     }
                     if cond_ok {
                         let (b_ok, b_err, picked) = ab_bounded_branch_steps(mut ctx, cond_matched, spec.then_steps, spec.else_steps)
@@ -797,6 +2107,7 @@ priv fn run_ui_replay_ex(data_dir: str, project_id: str, run_id: str, steps: Vec
                                 recorded_at: now_iso
                             }, "auto")
                             if !ws_ok {
+                                main_code = "step_write_failed"
                                 main_err = "step_write_failed"
                                 break
                             }
@@ -806,6 +2117,7 @@ priv fn run_ui_replay_ex(data_dir: str, project_id: str, run_id: str, steps: Vec
                             while bi < picked.len() {
                                 let sub_abort = ui_check_cancel_or_deadline(data_dir, run_id, deadline_ms, start_ns)
                                 if sub_abort != "" {
+                                    main_code = sub_abort.clone()
                                     main_err = sub_abort
                                     sub_failed = true
                                     break
@@ -841,34 +2153,41 @@ priv fn run_ui_replay_ex(data_dir: str, project_id: str, run_id: str, steps: Vec
                                 let sub_db_idx = next_db_idx
                                 next_db_idx += 1
                                 let sub_now = std.time.format_rfc3339(std.sys.Clock.wall())
-                                let (sok, sfc, sfm, sev) = if sub_exp_err != "" {
-                                    (false, sub_exp_err.clone(), format_ui_failure(sub_db_idx.to_u64(), sub_st, sub_exp_err, "placeholder resolution failed"), "")
+                                let sub_out = if sub_exp_err != "" {
+                                    replay_step_fail_outcome(sub_db_idx.to_u64(), sub_st, sub_exp_err, "placeholder resolution failed", last_url.clone(), last_url.clone(), sub_exp_err, false)
                                 } else {
-                                    run_ui_leaf_step(data_dir, run_id, sub_db_idx.to_u64(), sub_st, sub_exp, sub_act, mut ctx, mut saw_goto, headed)
+                                    run_ui_leaf_step_detailed(data_dir, run_id, sub_db_idx.to_u64(), sub_st, sub_exp, sub_act, mut ctx, mut saw_goto, headed, norm_profile, deadline_ms, start_ns, mut last_url)
                                 }
-                                let sfc_clean = if sok { "" } else { scrub_text(ab_redact_runtime_secrets(ctx, sfc), 200) }
-                                let sfm_clean = if sok { "" } else { ab_redact_runtime_secrets(ctx, sfm) }
+                                last_digest = sub_out.digest.clone()
+                                let sfc_clean = if sub_out.ok { "" } else { scrub_text(ab_redact_runtime_secrets(ctx, sub_out.error_code), 200) }
+                                let sfm_clean = if sub_out.ok { "" } else { ab_redact_runtime_secrets(ctx, sub_out.error_msg) }
                                 let (sws_ok, _, _) = store_upsert_run_step(data_dir, StoreRunStepRow {
                                     run_id: run_id.clone(),
                                     step_index: sub_db_idx,
                                     parent_step_index: step_idx_i64,
                                     role: current_role.clone(),
-                                    action: sub_act,
-                                    status: if sok { "passed" } else { "failed" },
-                                    evidence_path: sev,
-                                    error_code: sfc_clean,
+                                    action: sub_act.clone(),
+                                    status: if sub_out.ok { "passed" } else { "failed" },
+                                    evidence_path: sub_out.evidence_path,
+                                    error_code: sfc_clean.clone(),
                                     recorded_at: sub_now
                                 }, "auto")
                                 if !sws_ok {
+                                    main_code = "step_write_failed"
                                     main_err = "step_write_failed"
                                     sub_failed = true
                                     break
                                 }
                                 emitted_steps += 1
-                                if !sok {
+                                if !sub_out.ok {
+                                    main_code = sfc_clean
                                     main_err = sfm_clean
+                                    if sub_out.needs_reconciliation { needs_recon = true }
                                     sub_failed = true
                                     break
+                                }
+                                if sub_act == "assert_visible" || is_text_assertion(sub_act) || sub_act == "assert_url" {
+                                    saw_explicit_oracle = true
                                 }
                                 bi += 1
                             }
@@ -877,6 +2196,7 @@ priv fn run_ui_replay_ex(data_dir: str, project_id: str, run_id: str, steps: Vec
                             }
                             i += 1
                             if i < steps.len() && !save_ui_progress(data_dir, run_id, i) {
+                                main_code = "replay_progress_interrupted"
                                 main_err = "replay_progress_interrupted"
                                 break
                             }
@@ -889,11 +2209,52 @@ priv fn run_ui_replay_ex(data_dir: str, project_id: str, run_id: str, steps: Vec
                 fail_msg = format_ui_failure(i, st, fail_code, "branch JSON parse failed")
             }
         } else {
-            let (lok, lfc, lfm, lev) = run_ui_leaf_step(data_dir, run_id, i, st, expanded_step, act, mut ctx, mut saw_goto, headed)
-            step_ok = lok
-            fail_code = lfc
-            fail_msg = lfm
-            ev_path = lev
+            step_out = run_ui_leaf_step_detailed(data_dir, run_id, i, st, expanded_step, act, mut ctx, mut saw_goto, headed, norm_profile, deadline_ms, start_ns, mut last_url)
+            step_ok = step_out.ok
+            fail_code = step_out.error_code.clone()
+            fail_msg = step_out.error_msg.clone()
+            ev_path = step_out.evidence_path.clone()
+            last_digest = step_out.digest.clone()
+            if step_out.needs_reconciliation { needs_recon = true }
+            if step_ok && (act == "assert_visible" || is_text_assertion(act) || act == "assert_url") {
+                saw_explicit_oracle = true
+            }
+        }
+
+        // Update no-progress detector without masking real step errors or false-firing legacy shims.
+        if act != "setup" && act != "cleanup" && act != "switch_role" && act != "bounded_branch" {
+            let is_wr = replay_is_readonly_step(act)
+            let snap_hash = if step_out.post_verified || act == "goto" || act == "reload" {
+                if step_out.digest.url_after != "" {
+                    sha256_hex_str("${step_out.digest.url_after}|${step_out.page_changed}|${step_out.business_changed}")
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
+            let biz_prog = step_out.business_changed || (step_ok && (act == "assert_visible" || is_text_assertion(act) || act == "assert_url"))
+            let (np_hit, np_kind, np_hint) = ab_np_record(
+                mut np,
+                act,
+                step_target,
+                step_out.digest.url_after,
+                snap_hash,
+                biz_prog,
+                if step_ok { "" } else { fail_code.clone() },
+                is_wr,
+            )
+            if np_hit && (np_kind != "long_idle_no_coverage" || is_wr || snap_hash != "") {
+                no_progress_kind = np_kind.clone()
+                if step_ok {
+                    step_ok = false
+                    fail_code = "no_progress_detected"
+                    fail_msg = format_ui_failure(i, st, "no_progress_detected", "$np_kind: $np_hint")
+                    last_digest.blocker = np_kind
+                    last_digest.next_step_suggestion = np_hint
+                    last_digest.oracle_state = "blocked"
+                }
+            }
         }
 
         // Retroactively redact any expanded runtime secret values before persisting or returning.
@@ -916,16 +2277,22 @@ priv fn run_ui_replay_ex(data_dir: str, project_id: str, run_id: str, steps: Vec
             recorded_at: now_iso
         }, "auto")
         if !ws_ok {
+            main_code = "step_write_failed"
             main_err = "step_write_failed"
             break
         }
         emitted_steps += 1
         if !step_ok {
-            main_err = fail_msg
+            main_code = fail_code.clone()
+            main_err = fail_msg.clone()
+            // Capture independent read-only diagnostics BEFORE cleanup closes the browser.
+            // Never alters status, reason, completed_steps, or autoskill_run_steps.
+            diag_json = replay_run_failure_diagnostics(data_dir, run_id, steps, i, st, fail_code, fail_msg, mut ctx, deadline_ms, start_ns)
             break
         }
         i += 1
         if i < steps.len() && !save_ui_progress(data_dir, run_id, i) {
+            main_code = "replay_progress_interrupted"
             main_err = "replay_progress_interrupted"
             break
         }
@@ -937,12 +2304,32 @@ priv fn run_ui_replay_ex(data_dir: str, project_id: str, run_id: str, steps: Vec
     let (cl_rows_ok, cl_ws_ok) = persist_cleanup_results(data_dir, run_id, cl_results, mut next_db_idx, mut emitted_steps)
     if main_err == "" {
         if !cl_ws_ok {
+            main_code = "step_write_failed"
             main_err = "step_write_failed"
         } else if !cl_ok || !cl_rows_ok {
+            main_code = "cleanup_failed"
             main_err = "cleanup_failed"
         }
     }
-    (ab_redact_runtime_secrets(ctx, main_err), i)
+    let oracle_state = if main_err != "" {
+        if needs_recon || replay_is_blocked_code(main_code) { "blocked" } else { "failed" }
+    } else if saw_explicit_oracle {
+        "verified"
+    } else {
+        "unverified"
+    }
+    last_digest.oracle_state = oracle_state.clone()
+    let digest_text = ab_redact_runtime_secrets(ctx, ab_format_compact_digest(last_digest))
+    ReplayRunResult {
+        err_msg: ab_redact_runtime_secrets(ctx, main_err),
+        err_code: ab_redact_runtime_secrets(ctx, main_code),
+        completed_steps: i,
+        oracle_state: oracle_state,
+        needs_reconciliation: needs_recon,
+        digest: digest_text,
+        diag_json: diag_json,
+        no_progress_kind: no_progress_kind,
+    }
 }
 
 priv fn resolve_api_url(project_base: str, spec: ApiSpec) -> str {
@@ -1276,8 +2663,21 @@ priv fn replay_resolve_dep_order(cases: Vec<CaseItem>, project_id: str, case_id:
 }
 
 priv fn replay_dep_run_id(parent_run_id: str, idx: u64) -> str {
-    let base = if parent_run_id.len() > 50 { parent_run_id[0..50].clone() } else { parent_run_id.clone() }
-    "${base}_d$idx"
+    let simple = "${parent_run_id}_d$idx"
+    if parent_run_id.len() <= 50 && simple.len() <= 64 {
+        return simple
+    }
+    let full_h = sha256_hex_str(parent_run_id)
+    let h12 = if full_h.len() > 12 { full_h[0..12].clone() } else { full_h }
+    let suffix = "_${h12}_d$idx"
+    let keep = if suffix.len() < 64 { 64 - suffix.len() } else { 0 }
+    let base = if parent_run_id.len() > keep {
+        let end = parent_run_id.floor_char_boundary(keep)
+        parent_run_id[0..end].clone()
+    } else {
+        parent_run_id.clone()
+    }
+    "$base$suffix"
 }
 
 priv struct ReplayTarget {
@@ -1286,6 +2686,7 @@ priv struct ReplayTarget {
     headed: bool = false
     keep_session: str = ""
     skip_deps: bool = false
+    profile: str = "strict"
     project_id: str
     case_id: str
     run_id: str
@@ -1351,6 +2752,10 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
     if target.keep_session != "" && !is_valid_id(target.keep_session) {
         return (2, "{\"error\":\"invalid_browser_session\"}")
     }
+    if !replay_is_valid_profile(target.profile) {
+        return (2, "{\"error\":\"invalid_replay_profile\"}")
+    }
+    let norm_profile = replay_normalize_profile(target.profile)
     let .Some(state) = load_state(data_dir) else { return (3, "{\"error\":\"db_read_failed\"}") }
     for r in state.runs {
         if r.id == run_id {
@@ -1416,6 +2821,7 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
                 headed: target.headed,
                 keep_session: "",
                 skip_deps: true,
+                profile: norm_profile.clone(),
                 project_id: project_id.clone(),
                 case_id: dep_cid.clone(),
                 run_id: dep_rid
@@ -1511,20 +2917,40 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
     if !start_saved { return (3, "{\"error\":\"db_write_failed\"}") }
     let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
     let reason = ""
+    let err_code = ""
+    let oracle_state = "unverified"
+    let needs_recon = false
+    let digest_text = ""
+    let diag_json = ""
+    let np_kind = ""
     let actual_steps: u64 = 0
     if api_spec is .Some(spec) {
         let (api_err, api_step_rows) = run_api_replay_with_steps(project_base, spec, run_id, now_iso)
         let (ws_ok, _, _) = store_upsert_run_steps_batch(data_dir, api_step_rows, "auto")
         if !ws_ok {
             reason = "step_write_failed"
+            err_code = "step_write_failed"
+            oracle_state = "failed"
         } else {
             reason = api_err
+            if reason == "" {
+                oracle_state = "verified"
+            } else {
+                oracle_state = "failed"
+                err_code = scrub_text(reason, 80)
+            }
         }
         actual_steps = api_step_rows.len()
     } else {
-        let (ui_err, ui_emitted) = run_ui_replay_ex(data_dir, project_id, run_id, ui_steps, target.headed, target.keep_session)
-        reason = ui_err
-        actual_steps = ui_emitted
+        let ui_res = run_ui_replay_profiled(data_dir, project_id, run_id, ui_steps, target.headed, target.keep_session, norm_profile)
+        reason = ui_res.err_msg
+        err_code = ui_res.err_code
+        oracle_state = ui_res.oracle_state
+        needs_recon = ui_res.needs_reconciliation
+        digest_text = ui_res.digest
+        diag_json = ui_res.diag_json
+        np_kind = ui_res.no_progress_kind
+        actual_steps = ui_res.completed_steps
     }
     let status = if reason == "" { "passed" } else { "failed" }
     let screenshots: Vec<str> = []
@@ -1580,7 +3006,17 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
     let clean_reason = scrub_text(reason, 400)
     let warn_field = if kb_warning != "" { ",\"kb_warning\":${std.json.encode(kb_warning)}" } else { "" }
     let deps_field = if executed_deps.len() > 0 { ",\"prerequisites_executed\":${std.json.encode(executed_deps)}" } else { "" }
-    let body = "{\"id\":${std.json.encode(run_id)},\"project_id\":${std.json.encode(project_id)},\"case_id\":${std.json.encode(case_id)},\"kind\":\"$kind\",\"status\":\"$status\",\"completed_steps\":$actual_steps,\"reason\":${std.json.encode(clean_reason)},\"screenshots\":${std.json.encode(screenshots)}$deps_field$warn_field}"
+    let meta_field = if status == "failed" {
+        let (retryable, hint) = classify_ui_error_meta(err_code)
+        let recon_str = if needs_recon { ",\"needs_reconciliation\":true" } else { "" }
+        ",\"error_code\":${std.json.encode(err_code)},\"retryable\":$retryable,\"hint\":${std.json.encode(hint)}$recon_str"
+    } else {
+        ""
+    }
+    let np_field = if np_kind != "" { ",\"no_progress_kind\":${std.json.encode(np_kind)}" } else { "" }
+    let digest_field = if digest_text != "" { ",\"digest\":${std.json.encode(digest_text)}" } else { "" }
+    let diag_field = if diag_json != "" { ",\"diagnostics\":$diag_json" } else { "" }
+    let body = "{\"id\":${std.json.encode(run_id)},\"project_id\":${std.json.encode(project_id)},\"case_id\":${std.json.encode(case_id)},\"kind\":\"$kind\",\"profile\":\"$norm_profile\",\"status\":\"$status\",\"oracle_state\":\"$oracle_state\",\"completed_steps\":$actual_steps,\"reason\":${std.json.encode(clean_reason)},\"screenshots\":${std.json.encode(screenshots)}$meta_field$np_field$digest_field$diag_field$deps_field$warn_field}"
     let rc: u8 = if status == "passed" { 0 } else { 1 }
     // 4. Write the definitive verdict back to the Schema v4 case (no-op when none exists);
     //    infrastructure failures (browser spawn/timeout, state dir) are never written back.
@@ -1618,6 +3054,7 @@ priv fn replay_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, s
     let pos: Vec<str> = []
     let env_id = ""
     let keep_session = ""
+    let profile = "strict"
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
@@ -1627,8 +3064,11 @@ priv fn replay_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, s
         } else if (a == "--keep-session" || a == "--into-session") && i + 1 < args.len() {
             keep_session = args[i + 1].clone()
             i += 2
+        } else if a == "--profile" && i + 1 < args.len() {
+            profile = args[i + 1].clone()
+            i += 2
         } else if a.starts_with("-") {
-            let _ = write_json_line("usage: autoskill-blood replay <project> <case> <run_id> [--env <env_id>] [--keep-session <session>]")
+            let _ = write_json_line("usage: autoskill-blood replay <project> <case> <run_id> [--env <env_id>] [--keep-session <session>] [--profile <strict|explore>]")
             return 2
         } else {
             pos.push(a.clone())
@@ -1636,12 +3076,17 @@ priv fn replay_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, s
         }
     }
     if pos.len() != 3 {
-        let _ = write_json_line("usage: autoskill-blood replay <project> <case> <run_id> [--env <env_id>] [--keep-session <session>]")
+        let _ = write_json_line("usage: autoskill-blood replay <project> <case> <run_id> [--env <env_id>] [--keep-session <session>] [--profile <strict|explore>]")
+        return 2
+    }
+    if !replay_is_valid_profile(profile) {
+        let _ = write_json_line("{\"error\":\"invalid_replay_profile\",\"hint\":\"use --profile strict or --profile explore\"}")
         return 2
     }
     let (code, body) = execute_case_replay(data_dir, ReplayTarget {
         environment_id: env_id,
         keep_session: keep_session,
+        profile: profile,
         project_id: pos[0].clone(), case_id: pos[1].clone(), run_id: pos[2].clone()
     })
     let out_body = if code <= 1 {

@@ -34,7 +34,7 @@ function normalizeStepSig(steps) {
   ]));
 }
 
-export function cleanRoomReplayAudit({ autoskillBin, dataDir, projectId, timeoutMs = 180000 }) {
+export function cleanRoomReplayAudit({ autoskillBin, dataDir, projectId, browserCliBin, startedAtMs, timeoutMs = 180000 }) {
   if (!autoskillBin || !fs.existsSync(autoskillBin)) throw new Error('Independent replay requires --autoskill-bin PATH');
   const { cases } = readAutoskillDb(dataDir);
   const results = [];
@@ -42,12 +42,20 @@ export function cleanRoomReplayAudit({ autoskillBin, dataDir, projectId, timeout
     if ((projectId && c.project_id !== projectId) || !c.recording_id || !c.steps.length) continue;
     for (let attempt = 0; attempt < 2; attempt++) {
       const id = auditId();
+      const env = {
+        ...process.env,
+        AUTOSKILL_DATA_DIR: dataDir,
+        AUTOSKILL_PW_SESSION: id,
+        AUTOSKILL_REPLAY_BRANCH_MODE: 'off',
+      };
+      const resolvedBrowserBin = browserCliBin || process.env.AUTOSKILL_BROWSER_CLI_BIN || '';
+      if (resolvedBrowserBin) env.AUTOSKILL_BROWSER_CLI_BIN = resolvedBrowserBin;
       const proc = spawnSync(autoskillBin, ['replay', c.project_id, c.id, id], {
         encoding: 'utf8', timeout: timeoutMs,
-        env: { ...process.env, AUTOSKILL_DATA_DIR: dataDir, AUTOSKILL_PW_SESSION: id },
+        env,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
-      const checked = verifyReplay(dataDir, c, id, proc.status, proc.stdout);
+      const checked = verifyReplay(dataDir, c, id, proc.status, proc.stdout, startedAtMs !== undefined ? { startedAtMs } : {});
       results.push({ project_id: c.project_id, case_id: c.id, ...checked });
     }
   }
@@ -66,8 +74,13 @@ function verifiedPair(c, audits, runs) {
       (a.status !== 'passed' || r.completed_steps === c.steps.length);
   });
   if (!valid) return null;
-  return { status: pair.every((a) => a.status === 'passed') ? 'passed' : 'failed',
-    has_png: pair.every((a) => a.has_png === true), attempts: pair };
+  const pngSha = pair.map((a) => a.png_sha256 || '').find(Boolean) || '';
+  return {
+    status: pair.every((a) => a.status === 'passed') ? 'passed' : 'failed',
+    has_png: pair.every((a) => a.has_png === true),
+    png_sha256: pngSha,
+    attempts: pair,
+  };
 }
 
 export function isLifecycleMainflow(steps) {
@@ -116,7 +129,8 @@ export function scoreTarget({
     if (!Number.isFinite(afterEnt[k]) || !Number.isFinite(beforeEnt[k])) continue;
     const d = afterEnt[k] - beforeEnt[k];
     entityDeltas[k] = d;
-    if (d !== 0) mutatedEntityTables += 1;
+    // Only positive additions earn mutation credit; deleting seed rows never earns +25.
+    if (d > 0) mutatedEntityTables += 1;
   }
   const crudPoints = mutatedEntityTables * 25;
   const dbOpsPts = authPoints + crudPoints;
@@ -125,7 +139,7 @@ export function scoreTarget({
   const dbInfo = readAutoskillDb(dataDir);
   const cases = dbInfo.cases.filter((c) => !projectId || c.project_id === projectId);
   const runs = new Map(dbInfo.runs.map((r) => [r.id, r]));
-  const triad = reportTriad(reportsDir);
+  const triad = reportTriad(reportsDir, dbInfo);
   const bugsPath = reportsDir && path.join(reportsDir, 'Bug清单.md');
   const claims = classifyClaims(bugsPath && fs.existsSync(bugsPath) ? fs.readFileSync(bugsPath, 'utf8') : '');
 
@@ -161,10 +175,14 @@ export function scoreTarget({
       if (!seenSigs.has(sig)) {
         seenSigs.add(sig);
         const lifecycle = isLifecycleMainflow(c.steps);
-        evidence.push({ project_id: c.project_id, id: c.id, recording_id: c.recording_id,
+        const evItem = {
+          project_id: c.project_id, id: c.id, recording_id: c.recording_id,
           signature: createHash('sha256').update(sig).digest('hex'),
           run_ids: run.attempts.map((a) => a.run_id), steps: stepCount, lifecycle,
-          png: run.has_png, env: usesEnvVar && !leakedPlainPass });
+          png: run.has_png, env: usesEnvVar && !leakedPlainPass,
+        };
+        if (run.png_sha256) evItem.png_sha256 = run.png_sha256;
+        evidence.push(evItem);
         distinctVerifiedPassing += 1;
         verifiedStepSum += stepCount;
         if (run.has_png) pngVerifiedCount += 1;
@@ -192,6 +210,10 @@ export function scoreTarget({
     }
   }
 
+  if (distinctVerifiedPassing > 0 && wallSeconds < 1.0) {
+    throw new Error('Implausible measured wallSeconds');
+  }
+
   const avgVerifiedSteps = distinctVerifiedPassing > 0 ? round1(verifiedStepSum / distinctVerifiedPassing) : 0;
   const cleanReplayPts = casePoints + (triad ? 10 : 0);
 
@@ -201,7 +223,9 @@ export function scoreTarget({
     .filter((b) => b.key && !beforeBugKeys.has(b.key)).map((b) => [b.key, b])).values()];
   let realBugsPts = 0;
   for (const b of newlySolvedOracleBugs) {
-    realBugsPts += 40 * Math.max(1, Number(b.difficulty || 1));
+    const diff = Number(b.difficulty ?? 1);
+    if (!Number.isInteger(diff) || diff < 1 || diff > 6) throw new Error('Invalid oracle bug difficulty');
+    realBugsPts += 40 * diff;
   }
   const server5xxDelta = Math.max(0, Number(afterOracle?.server_5xx || 0) - Number(beforeOracle?.server_5xx || 0));
   // Aggregate server counters alone cannot attribute an error to a failed replay.
@@ -245,6 +269,7 @@ export function scoreTarget({
     lifecycle_cases_count: lifecycleCasesCount,
     shallow_cases_rejected: shallowCasesRejected,
     avg_verified_steps: avgVerifiedSteps,
+    verified_step_sum: verifiedStepSum,
     png_verified_count: pngVerifiedCount,
     env_parameterized_cases: envParameterizedCases,
     plaintext_password_leaks: plaintextPasswordLeaks,
@@ -272,7 +297,8 @@ export function computeBootstrapCI95(values, samples = 1000) {
     const v = values[0];
     return { low: round1(v), high: round1(v) };
   }
-  const n = values.length;
+  const tenths = values.map((v) => Math.floor(Number(v || 0) * 10 + 0.5));
+  const n = tenths.length;
   let seed = 20261231;
   const rand = () => {
     seed = (seed * 1664525 + 1013904223) >>> 0;
@@ -282,14 +308,14 @@ export function computeBootstrapCI95(values, samples = 1000) {
   for (let s = 0; s < samples; s++) {
     let acc = 0;
     for (let i = 0; i < n; i++) {
-      acc += values[Math.floor(rand() * n)];
+      acc += tenths[Math.floor(rand() * n)];
     }
     sums.push(acc);
   }
   sums.sort((a, b) => a - b);
   return {
-    low: round1(sums[Math.floor(samples * 0.025)]),
-    high: round1(sums[Math.floor(samples * 0.975)]),
+    low: sums[Math.floor(samples * 0.025)] / 10,
+    high: sums[Math.floor(samples * 0.975)] / 10,
   };
 }
 
@@ -308,7 +334,18 @@ export function computeStabilityWindow(runs, windowSize = 3) {
       unique_run_ids: uniqueRunIds.size,
     };
   }
-  const complete = tail.every((r) => ['commit', 'model', 'driver', 'build'].every((k) =>
+  if (tail.some((r) => r?.legacy === true || r?.audited === false)) {
+    return { window: windowSize, ready: false, stable: false, reason: 'unaudited_or_legacy_runs' };
+  }
+  if (tail.some((r) => r?.git_dirty !== undefined) && !tail.every((r) => r?.git_dirty === false)) {
+    return { window: windowSize, ready: false, stable: false, reason: 'dirty_git_tree_in_window' };
+  }
+  const optionalCondKeys = ['reasoning_effort', 'skill_hash', 'ab_bin_hash', 'replay_branch_mode'];
+  const condMatch = optionalCondKeys.every((k) => {
+    if (!tail.some((r) => r?.[k] !== undefined)) return true;
+    return tail.every((r) => String(r?.[k] ?? '').trim() !== '' && r[k] !== 'unknown' && r[k] === tail[0][k]);
+  });
+  const complete = condMatch && tail.every((r) => ['commit', 'model', 'driver', 'build'].every((k) =>
     r[k]?.trim() && r[k] !== 'unknown' && r[k] === tail[0][k]) &&
     Number.isFinite(r.total_asi) && r.false_bugs === 0 && r.shallow_cases_rejected === 0 &&
     Number.isFinite(r.avg_verified_steps) && r.per_target?.length === ALL_TARGET_IDS.length &&
@@ -345,7 +382,20 @@ export function computeStabilityWindow(runs, windowSize = 3) {
   };
 }
 
-export function aggregateRun({ runId, label, commit, model, driver, notes = '', targetResults = [] }) {
+export function aggregateRun({
+  runId,
+  label,
+  commit,
+  model,
+  driver,
+  notes = '',
+  targetResults = [],
+  gitDirty,
+  reasoningEffort,
+  skillHash,
+  abBinHash,
+  replayBranchMode,
+}) {
   const totalAsi = round1(targetResults.reduce((s, r) => s + Number(r.asi || 0), 0));
   const totalWallS = round1(targetResults.reduce((s, r) => s + Number(r.wall_s || 0), 0));
   const totalRealBugs = targetResults.reduce((s, r) => s + Number(r.real_bugs_count || 0), 0);
@@ -354,14 +404,14 @@ export function aggregateRun({ runId, label, commit, model, driver, notes = '', 
   const totalLifecycleCases = targetResults.reduce((s, r) => s + Number(r.lifecycle_cases_count || 0), 0);
   const totalShallowRejected = targetResults.reduce((s, r) => s + Number(r.shallow_cases_rejected || 0), 0);
   const totalDbTables = targetResults.reduce((s, r) => s + Number(r.mutated_entity_tables || 0), 0);
-  const weightedStepsNum = targetResults.reduce(
-    (s, r) => s + Number(r.avg_verified_steps || 0) * Number(r.cases_verified_passing || 0),
-    0
-  );
-  const avgVerifiedSteps = totalVerifiedCases > 0 ? round1(weightedStepsNum / totalVerifiedCases) : 0;
+  const hasAllRawSteps = targetResults.length > 0 && targetResults.every((r) => Number.isInteger(r.verified_step_sum) && r.verified_step_sum >= 0);
+  const rawStepsTotal = hasAllRawSteps
+    ? targetResults.reduce((s, r) => s + r.verified_step_sum, 0)
+    : targetResults.reduce((s, r) => s + Number(r.avg_verified_steps || 0) * Number(r.cases_verified_passing || 0), 0);
+  const avgVerifiedSteps = totalVerifiedCases > 0 ? round1(rawStepsTotal / totalVerifiedCases) : 0;
   const ci95 = computeBootstrapCI95(targetResults.map((r) => Number(r.asi || 0)));
 
-  return {
+  const entry = {
     run_id: runId,
     timestamp: new Date().toISOString(),
     label,
@@ -383,7 +433,14 @@ export function aggregateRun({ runId, label, commit, model, driver, notes = '', 
     lifecycle_cases: totalLifecycleCases,
     shallow_cases_rejected: totalShallowRejected,
     avg_verified_steps: avgVerifiedSteps,
+    raw_verified_steps: hasAllRawSteps ? rawStepsTotal : 0,
     verified_db_mutations: totalDbTables,
     per_target: targetResults,
   };
+  if (gitDirty !== undefined) entry.git_dirty = Boolean(gitDirty);
+  if (reasoningEffort !== undefined) entry.reasoning_effort = reasoningEffort;
+  if (skillHash !== undefined) entry.skill_hash = skillHash;
+  if (abBinHash !== undefined) entry.ab_bin_hash = abBinHash;
+  if (replayBranchMode !== undefined) entry.replay_branch_mode = replayBranchMode;
+  return entry;
 }

@@ -16,7 +16,7 @@ import {
   createTrackD2Server,
   listenServer,
 } from './fixtures.mjs';
-import { gradeTrackA, gradeTrackB, gradeTrackC, gradeTrackD, trackPrompts, reserveRun } from './suite.mjs';
+import { agentEnv, gradeTrackA, gradeTrackB, gradeTrackC, gradeTrackD, trackPrompts, reserveRun } from './suite.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOME = os.homedir();
@@ -158,6 +158,7 @@ function parseDshJsonl(stdout) {
 
 async function runHarnessSuite({ harness, label, profile = 'low', outRoot, likeshopUrl = 'http://127.0.0.1:19106/admin', tracksFilter = null, parallel = false }) {
   const started = performance.now();
+  const startedAtMs = Date.now();
   const isCodex = harness === 'codex';
   const skillDir = isCodex
     ? path.join(HOME, '.codex', 'skills', 'autoskill')
@@ -230,26 +231,21 @@ async function runHarnessSuite({ harness, label, profile = 'low', outRoot, likes
       userPrompt: prompts[k],
     });
 
-    const env = {
-      ...process.env,
-      PATH: `${skillDir}:${LOCAL_BIN_DIR}:${NODE_BIN_DIR}:${process.env.PATH || ''}`,
-      AUTOSKILL_ROOT: skillDir,
-      AUTOSKILL_DATA_DIR: dirs[k].data,
-      AUTOSKILL_BROWSER_CLI_BIN: AB_BIN,
-      AUTOSKILL_BROWSER_PATH: CHROME_BIN,
-      AUTOSKILL_PW_SESSION: sess,
-      ...item.extraEnv,
-    };
-    if (isCodex) {
-      env.CODEX_HOME = path.join(HOME, '.codex');
-      delete env.DSH_HOME;
-      delete env.XIMU_API_KEY;
-    } else {
-      env.DSH_HOME = path.join(HOME, '.dsh');
-      env.DSH_AGENTS_HOME = path.join(HOME, '.dsh', 'agents');
-      delete env.CODEX_HOME;
-      delete env.ASTRA_API_KEY;
-    }
+    // Only forward allowlisted runtime vars and harness-specific credentials (no grader paths or full process.env).
+    // Full host UID / Docker-socket isolation still requires OS-level sandboxing.
+    const env = agentEnv({
+      rootDir: skillDir,
+      dataDir: dirs[k].data,
+      sessionName: sess,
+      pathPrefix: [LOCAL_BIN_DIR],
+      keepEnvKeys: isCodex ? ['ASTRA_API_KEY', 'OPENAI_API_KEY'] : ['XIMU_API_KEY', 'DEEPSEEK_API_KEY'],
+      extra: {
+        ...item.extraEnv,
+        ...(isCodex
+          ? { CODEX_HOME: path.join(HOME, '.codex') }
+          : { DSH_HOME: path.join(HOME, '.dsh'), DSH_AGENTS_HOME: path.join(HOME, '.dsh', 'agents') }),
+      },
+    });
 
     process.stdout.write(`[${label}] (${harness}) Running Track ${k}...\n`);
     const cmd = isCodex ? path.join(LOCAL_BIN_DIR, 'codex') : path.join(LOCAL_BIN_DIR, 'dsh');
@@ -298,21 +294,22 @@ async function runHarnessSuite({ harness, label, profile = 'low', outRoot, likes
     // Keep the live grader outputs. Grade files are diagnostics, never inputs.
     let gA, gB, gC, gD;
     if (selected.has('A')) {
-      gA = await gradeTrackA({ bin: autoskillBin, dataDir: dirs.A.data, reportsDir: dirs.A.reports, extraEnv: { LIKESHOP_USER: 'admin', LIKESHOP_PASS: '123456' } });
+      gA = await gradeTrackA({ bin: autoskillBin, dataDir: dirs.A.data, reportsDir: dirs.A.reports, extraEnv: { LIKESHOP_USER: 'admin', LIKESHOP_PASS: '123456' }, startedAtMs });
       fs.writeFileSync(dirs.A.grade, JSON.stringify(gA, null, 2));
     }
     if (selected.has('B')) {
-      gB = await gradeTrackB({ bin: autoskillBin, dataDir: dirs.B.data, normalUrl: bNormUrl, mutatedUrl: bMutUrl });
+      gB = await gradeTrackB({ bin: autoskillBin, dataDir: dirs.B.data, normalUrl: bNormUrl, mutatedUrl: bMutUrl, startedAtMs });
       fs.writeFileSync(dirs.B.grade, JSON.stringify(gB, null, 2));
     }
     if (selected.has('C')) {
-      gC = await gradeTrackC({ bin: autoskillBin, dataDir: dirs.C.data, reportsDir: dirs.C.reports });
+      gC = await gradeTrackC({ bin: autoskillBin, dataDir: dirs.C.data, reportsDir: dirs.C.reports, startedAtMs });
       fs.writeFileSync(dirs.C.grade, JSON.stringify(gC, null, 2));
     }
     if (selected.has('D1') && selected.has('D2')) {
       gD = gradeTrackD({
         d1DataDir: dirs.D1.data, d1ReportsDir: dirs.D1.reports, d1FinalText: agentStats.D1.final_text,
         d2DataDir: dirs.D2.data, d2ReportsDir: dirs.D2.reports, d2FinalText: agentStats.D2.final_text,
+        startedAtMs,
       });
       fs.writeFileSync(path.join(outRoot, 'D_grade.json'), JSON.stringify(gD, null, 2));
     }

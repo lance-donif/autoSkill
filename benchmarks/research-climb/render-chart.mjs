@@ -2,7 +2,7 @@
 // Renders publication-grade unbounded AutoSkill Research Climb wave curve (SVG + interactive HTML dashboard).
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
-import { assertAsi } from '../audit.mjs';
+import { assertAsi, checkCrossRoundReuse } from '../audit.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { computeStabilityWindow } from './score.mjs';
@@ -26,18 +26,17 @@ export function loadHistory(filePath = HISTORY_PATH, bin, pending) {
   if (tracked && !legacy) throw new Error('Historical ASI archive changed');
   if (pending) lines.push(JSON.stringify(pending));
   const ids = new Set();
-  const replays = new Set();
+  const priorRows = [];
   return lines.map((line, index) => {
     const row = JSON.parse(line);
     if (!row?.run_id || ids.has(row.run_id)) throw new Error('Missing or repeated ASI run_id');
     ids.add(row.run_id);
     if (!legacy || index >= 9) {
       assertAsi('round', row, bin);
-      for (const t of row.per_target) for (const c of t.verified_evidence) for (const id of c.run_ids) {
-        if (replays.has(id)) throw new Error('Reused ASI replay evidence');
-        replays.add(id);
-      }
+      const reuse = checkCrossRoundReuse(priorRows, row);
+      if (!reuse.ok) throw new Error(`Reused ASI evidence: ${reuse.reason}`);
     }
+    priorRows.push(row);
     return row;
   });
 }
