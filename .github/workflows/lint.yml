@@ -88,12 +88,15 @@ jobs:
           blood pkg fetch
           ./scripts/check.sh gate
 
-      - name: Syntax-check shell, plugin, scripts, Python runtime, and API contracts
+      - name: Syntax-check shell, plugin, scripts, zero runtime Python, and API contracts
         run: |
           set -euo pipefail
           bash -n scripts/check.sh scripts/check-formal.sh scripts/check-tasks.sh scripts/verify-offline.sh
           sh -n scripts/setup-linux.sh scripts/autoskill-dev.sh
-          python3 -m py_compile autoSkill/scripts/autoskill-hookless-runtime.py
+          if find autoSkill -type f -name '*.py' | grep -q .; then
+            echo "ERROR: unexpected Python files inside autoSkill/ runtime directory" >&2
+            exit 1
+          fi
           node --check plugin/index.js
           node --check plugin/client.js
           node --check autoSkill/scripts/captcha-marrow.mjs
@@ -159,6 +162,7 @@ jobs:
             tests/report.test.mjs \
             tests/skill.test.mjs \
             tests/skills-formal.test.mjs \
+            tests/regression-guards.test.mjs \
             tests/skills-model.test.mjs \
             tests/dsh-formal.test.mjs \
             tests/dsh-model.test.mjs \

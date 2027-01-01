@@ -901,12 +901,9 @@ export REQ_ISOLATION="${AUTOSKILL_REQ_ISOLATION:-auto}"
   for (const top of ["package.json", "cordis.patch.yml", "icon.svg", "plugin", "locale", "frontend", "autoSkill"]) {
     collectRuntime(top);
   }
-  const runtimePyAllowlist = new Set([
-    "autoSkill/scripts/autoskill-hookless-runtime.py",
-  ]);
   const badInRuntime = runtimeStaticFiles.filter(f =>
     f.endsWith(".onnx")
-    || (f.endsWith(".py") && !runtimePyAllowlist.has(f))
+    || f.endsWith(".py")
     || f.startsWith("skills/blood/")
     || f.startsWith("autoSkill/examples/")
   );

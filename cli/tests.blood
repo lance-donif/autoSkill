@@ -466,3 +466,55 @@ test "record wait step enforces 50..10000ms bounds and emits agent-browser wait"
     assert core_doc.contains("case delete")
 }
 
+test "compile_recording_script and native Playwright/Selenium export preserve wait_hidden, assert_url, query params and env vars" {
+    let env_val = "$$"
+    env_val.push("{ENV:DEMO_PASS}")
+    let steps: Vec<RecordedStep> = [
+        RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1:8080/item?id=1#tab" },
+        RecordedStep { action: "fill", by: "label", target: "Password", value: env_val.clone() },
+        RecordedStep { action: "wait_hidden", by: "label", target: "Password", value: "" },
+        RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1:8080/item?id=2#tab" },
+        RecordedStep { action: "wait_url", by: "", target: "", value: "*id=2*" },
+        RecordedStep { action: "assert_text", by: "css", target: "iframe#main >> #title", value: "Item 2" },
+        RecordedStep { action: "screenshot", by: "css", target: "#card", value: "" },
+        RecordedStep { action: "assert_url", by: "", target: "", value: "?id=2" },
+    ]
+    let ab_script = compile_recording_script("Query & WaitHidden", steps.clone())
+    assert !ab_script.contains("el.value = \"\"")
+    assert ab_script.contains("wait_hidden_failed")
+    assert ab_script.contains("assert_url:")
+    assert ab_script.contains("?id=2")
+    assert ab_script.contains("assert_text:")
+    assert ab_script.contains("Item 2")
+
+    let .Some(pw_js) = export_case_script("playwright", "js", "Query & WaitHidden", steps.clone()) else { assert false }
+    assert pw_js.contains("from 'playwright'")
+    assert pw_js.contains("expandVars(")
+    assert pw_js.contains("getByLabel(\"Password\")")
+    assert pw_js.contains("state: 'hidden'")
+    assert pw_js.contains("item?id=1#tab") && pw_js.contains("item?id=2#tab")
+    assert pw_js.contains("frameLocator(\"iframe#main\")")
+    assert pw_js.contains("assertUrlMatch(page")
+
+    let .Some(pw_py) = export_case_script("playwright", "py", "Query & WaitHidden", steps.clone()) else { assert false }
+    assert pw_py.contains("from playwright.sync_api import sync_playwright")
+    assert pw_py.contains("state=\"hidden\"")
+    assert pw_py.contains("frame_locator(\"iframe#main\")")
+    assert pw_py.contains("assert_url_match(page")
+
+    let .Some(sel_py) = export_case_script("selenium", "py", "Query & WaitHidden", steps.clone()) else { assert false }
+    assert sel_py.contains("from selenium import webdriver")
+    assert sel_py.contains("invisibility_of_element_located")
+    assert sel_py.contains("in_frames(driver, [\"iframe#main\"])")
+    assert sel_py.contains("assert_url_match(driver")
+    assert sel_py.contains("item?id=2#tab")
+
+    let .Some(sel_js) = export_case_script("selenium", "js", "Query & WaitHidden", steps.clone()) else { assert false }
+    assert sel_js.contains("from 'selenium-webdriver'")
+    assert sel_js.contains("waitHidden(driver")
+    assert sel_js.contains("withFrames(driver, [\"iframe#main\"]")
+    assert sel_js.contains("assertUrlMatch(driver")
+    assert export_case_script("unknown", "js", "t", steps) is .None
+}
+
+

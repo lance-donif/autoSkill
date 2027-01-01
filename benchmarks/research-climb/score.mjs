@@ -143,11 +143,11 @@ function inspectAutoskillDb(dataDir, projectFilter = null) {
       }
     }
 
-    // Map latest recording per (project_id, case_id)
+    // Map latest FINALIZED recording per (project_id, case_id) so unfinalized drafts or stale runs never cross-credit.
     const recByCase = new Map();
     if (tables.includes('autoskill_recordings')) {
       const rrows = db
-        .prepare('SELECT id, project_id, case_id, status, step_count, updated_at_ms FROM autoskill_recordings ORDER BY updated_at_ms ASC')
+        .prepare("SELECT id, project_id, case_id, status, step_count, updated_at_ms FROM autoskill_recordings WHERE status = 'finalized' ORDER BY updated_at_ms ASC, rowid ASC")
         .all();
       for (const r of rrows) {
         recByCase.set(`${r.project_id}::${r.case_id}`, r);
@@ -189,12 +189,13 @@ function inspectAutoskillDb(dataDir, projectFilter = null) {
 
     if (tables.includes('autoskill_runs')) {
       const rows = projectFilter
-        ? db.prepare('SELECT id, project_id, case_id, status, reason, completed_steps, created_at_ms FROM autoskill_runs WHERE project_id = ? ORDER BY created_at_ms ASC').all(projectFilter)
-        : db.prepare('SELECT id, project_id, case_id, status, reason, completed_steps, created_at_ms FROM autoskill_runs ORDER BY created_at_ms ASC').all();
+        ? db.prepare('SELECT id, project_id, case_id, recording_id, status, reason, completed_steps, created_at_ms FROM autoskill_runs WHERE project_id = ? ORDER BY created_at_ms ASC, rowid ASC').all(projectFilter)
+        : db.prepare('SELECT id, project_id, case_id, recording_id, status, reason, completed_steps, created_at_ms FROM autoskill_runs ORDER BY created_at_ms ASC, rowid ASC').all();
       runs = rows.map((r) => ({
         project_id: r.project_id,
         id: r.id,
         case_id: r.case_id,
+        recording_id: r.recording_id || '',
         status: r.status || '',
         error: r.reason || '',
         completed_steps: Number(r.completed_steps || 0),
@@ -240,11 +241,13 @@ export function cleanRoomReplayAudit({ autoskillBin, dataDir, projectId, cases, 
   const results = [];
   if (!autoskillBin || !fs.existsSync(autoskillBin) || !Array.isArray(cases)) return results;
   for (const c of cases) {
-    const runId = `audit_${c.id}_${Date.now().toString(36).slice(-4)}`;
+    const pid = c.project_id || projectId;
+    if (!pid) continue;
+    const runId = `audit_${pid}_${c.id}_${Date.now().toString(36).slice(-4)}`.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64);
     try {
       const out = execFileSync(
         autoskillBin,
-        ['replay', projectId, c.id, runId],
+        ['replay', pid, c.id, runId],
         {
           encoding: 'utf8',
           timeout: timeoutMs,
@@ -254,7 +257,9 @@ export function cleanRoomReplayAudit({ autoskillBin, dataDir, projectId, cases, 
       ).trim();
       const parsed = safeJsonParse(out, {});
       results.push({
+        project_id: pid,
         case_id: c.id,
+        recording_id: c.recording_id || '',
         run_id: runId,
         status: parsed?.status || (parsed?.ok ? 'passed' : 'failed'),
         error: parsed?.error || '',
@@ -264,7 +269,9 @@ export function cleanRoomReplayAudit({ autoskillBin, dataDir, projectId, cases, 
       const out = (e.stdout || '').toString().trim();
       const parsed = safeJsonParse(out, {});
       results.push({
+        project_id: pid,
         case_id: c.id,
+        recording_id: c.recording_id || '',
         run_id: runId,
         status: parsed?.status || 'failed',
         error: parsed?.error || (e.stderr || e.message || '').toString().slice(0, 200),
@@ -309,10 +316,17 @@ export function scoreTarget({
   const reportInfo = inspectReports(reportsDir);
 
   const auditByCase = new Map();
-  if (Array.isArray(cleanRoomAudit)) {
-    for (const r of cleanRoomAudit) auditByCase.set(r.case_id, r);
+  const useCleanRoom = Array.isArray(cleanRoomAudit);
+  if (useCleanRoom) {
+    for (const r of cleanRoomAudit) {
+      const key = r.project_id ? `${r.project_id}::${r.case_id}` : `::${r.case_id}`;
+      auditByCase.set(key, r);
+    }
   } else {
-    for (const r of dbInfo.runs) auditByCase.set(r.case_id, r);
+    for (const r of dbInfo.runs) {
+      if (!r.project_id || !r.case_id || !r.recording_id) continue;
+      auditByCase.set(`${r.project_id}::${r.case_id}::${r.recording_id}`, r);
+    }
   }
 
 function isLifecycleMainflow(steps) {
@@ -369,7 +383,15 @@ function isLifecycleMainflow(steps) {
     }
     if (leakedPlainPass) plaintextPasswordLeaks += 1;
 
-    const run = auditByCase.get(c.id);
+    let run = null;
+    if (useCleanRoom) {
+      const cand = auditByCase.get(`${c.project_id}::${c.id}`);
+      if (cand && (!cand.recording_id || cand.recording_id === c.recording_id)) {
+        run = cand;
+      }
+    } else if (c.recording_id) {
+      run = auditByCase.get(`${c.project_id}::${c.id}::${c.recording_id}`) || null;
+    }
     const sig = normalizeStepSig(c.steps);
     const stepCount = countMeaningfulSteps(c.steps);
 
@@ -507,6 +529,16 @@ export function computeStabilityWindow(runs, windowSize = 3) {
     return { window: windowSize, ready: false, stable: false, reason: `need_${windowSize}_runs` };
   }
   const tail = runs.slice(-windowSize);
+  const uniqueRunIds = new Set(tail.map((r) => String(r?.run_id || '').trim()).filter(Boolean));
+  if (uniqueRunIds.size < windowSize) {
+    return {
+      window: windowSize,
+      ready: false,
+      stable: false,
+      reason: 'duplicate_run_ids_in_window',
+      unique_run_ids: uniqueRunIds.size,
+    };
+  }
   const scores = tail.map((r) => Number(r.total_asi || 0));
   const mean = scores.reduce((a, b) => a + b, 0) / windowSize;
   const variance = scores.reduce((a, v) => a + (v - mean) ** 2, 0) / windowSize;

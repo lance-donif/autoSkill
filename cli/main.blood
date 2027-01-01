@@ -10,7 +10,7 @@ priv fn help_text() -> str {
     s.push("  skills list | get <core|trie|api|design|troubleshoot> [--full]\n")
     s.push("  serve | ui [port] [max_reqs] [data_dir]\n")
     s.push("  project list | add <id> <name> <base_url> | delete <id>\n")
-    s.push("  case list [project] | show <project> <case_id> | add-api <project> <case_id> <title> <method> <url> <expect_status> <expect_contains> [body_json] | lint-ast <file_or_json> | delete <project> <case_id>\n")
+    s.push("  case list [project] | show <project> <case_id> | export <project> <case_id> <playwright|selenium> [--lang js|py] [--out <file>] | add-api <project> <case_id> <title> <method> <url> <expect_status> <expect_contains> [body_json] | lint-ast <file_or_json> | delete <project> <case_id>\n")
     s.push("  record start|step|steps|undo|cancel|stop|finish|status|help\n")
     s.push("  load <project> <case> [requests] [concurrency]\n")
     s.push("  replay <project> <case> <run_id> [--mode <mode>] [--gate <gate>]\n")
@@ -210,57 +210,6 @@ priv fn rg_bin_from_self() -> str needs { std.sys.Fs, std.sys.Process } {
     "rg"
 }
 
-priv fn is_hookless_v4_invocation(args: Vec<str>) -> bool {
-    let verb = ""
-    let sub_cmd = ""
-    let skip_next = false
-    let has_mode_or_gate = false
-    let has_seal = false
-    for a in args {
-        if a == "--help" || a == "-h" || a == "help" { return false }
-        if skip_next { skip_next = false; continue }
-        if a == "--data-dir" || a == "--cookie" { skip_next = true; continue }
-        if a.starts_with("--data-dir=") || a.starts_with("--cookie=") { continue }
-        if a == "--mode" || a.starts_with("--mode=") || a == "--gate" || a.starts_with("--gate=") { has_mode_or_gate = true }
-        if a == "--seal" || a.starts_with("--seal=") || a == "--verify-seal" || a.starts_with("--verify-seal=") { has_seal = true }
-        if !a.starts_with("-") {
-            if verb == "" { verb = a.clone() }
-            else if sub_cmd == "" { sub_cmd = a.clone() }
-        }
-    }
-    if verb == "locator-lock" || verb == "trie-plan" || verb == "trie-autopilot" { return true }
-    if verb == "case" && sub_cmd == "lint-ast" { return true }
-    if verb == "replay" && has_mode_or_gate { return true }
-    if verb == "report" && has_seal { return true }
-    false
-}
-
-priv fn try_forward_hookless_v4(args: Vec<str>) -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    if (std.sys.Env.var("AUTOSKILL_FORCE_BLOOD") ?? "") == "1" { return .None }
-    if !is_hookless_v4_invocation(args) { return .None }
-    let py_script = skill_asset_path("scripts/autoskill-hookless-runtime.py")
-    if !(std.sys.Fs.exists(py_script) ?? false) { return .None }
-    let py_candidates: Vec<str> = if std.os.target() is .Windows { ["python.exe", "python3.exe", "python", "python3"] } else { ["python3", "python"] }
-    let py_bin = ""
-    for cand in py_candidates {
-        if std.sys.which(cand, .BinaryOnly) is .Some(found) { py_bin = found; break }
-    }
-    if py_bin == "" { return .None }
-    let cmd = std.sys.command(py_bin)
-    cmd.args.push(py_script)
-    for a in args { cmd.args.push(a.clone()) }
-    cmd.timeout_ns = 300_000_000_000
-    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
-    if out.stdout != "" { std.sys.Stdio.write_out(out.stdout) catch { std.sys.IoError { .. } => return .Some(1) } }
-    if out.stderr != "" { std.sys.Stdio.write_err_bytes(out.stderr) catch { std.sys.IoError { .. } => return .Some(1) } }
-    let code: u8 = match out.status {
-        .Code { code } => code
-        .Signal { number } => 128 + number
-        .Unknown => 1
-    }
-    .Some(if out.timed_out { 124 } else { code })
-}
-
 pub fn main() -> u8 {
     let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.ClientFetch(fetch_cfg) } {
@@ -269,7 +218,6 @@ pub fn main() -> u8 {
             std.sys.Stdio.write_out(banner()) catch { std.sys.IoError { .. } => return 1 }
             return 0
         }
-        if try_forward_hookless_v4(args) is .Some(code) { return code }
         let verb = args[0]
         if verb == "version" || verb == "--version" {
             std.sys.Stdio.write_out(banner()) catch { std.sys.IoError { .. } => return 1 }

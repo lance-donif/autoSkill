@@ -6,7 +6,6 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "${SCRIPT_DIR}/.." && pwd)
 SKILL_DIR="${REPO_ROOT}/autoSkill"
-HOOKLESS_PY="${SKILL_DIR}/scripts/autoskill-hookless-runtime.py"
 
 export AUTOSKILL_ROOT="${AUTOSKILL_ROOT:-${SKILL_DIR}}"
 if [ -z "${AUTOSKILL_UI_DIR:-}" ] && [ -d "${REPO_ROOT}/frontend" ]; then
@@ -31,8 +30,6 @@ elif [ -f "${REPO_ROOT}/workspace.blood" ]; then
       exec "${BLOOD_BIN}" run autoskill_bin.main -- "$@"
     fi
   done
-elif [ -f "${HOOKLESS_PY}" ] && command -v python3 >/dev/null 2>&1; then
-  exec python3 "${HOOKLESS_PY}" "$@"
 fi
 
 echo '{"error":"autoskill binary not found. Build with blood build autoskill_bin.main --dev -o autoSkill/autoskill or set AUTOSKILL_BLOOD_BIN."}' >&2

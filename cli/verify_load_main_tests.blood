@@ -510,18 +510,16 @@ test "mod_load_main: built-in skills CLI list, get topics, and unknown rejection
     }
 }
 
-test "mod_load_main: hookless v4 routing detection and path_parent_host" {
-    assert is_hookless_v4_invocation(["locator-lock", "p1", "/home"])
-    assert is_hookless_v4_invocation(["--data-dir", "/tmp/d", "trie-plan", "p1", "--routes", "/a"])
-    assert is_hookless_v4_invocation(["trie-autopilot", "p1", "--yield-on-bug"])
-    assert is_hookless_v4_invocation(["case", "lint-ast", "{}"])
-    assert is_hookless_v4_invocation(["replay", "p1", "--mode", "trie", "--gate", "canary"])
-    assert is_hookless_v4_invocation(["report", "p1", "/tmp/out", "--seal"])
-    assert !is_hookless_v4_invocation(["locator-lock", "--help"])
-    assert !is_hookless_v4_invocation(["replay", "p1", "c1", "r1"])
-    assert !is_hookless_v4_invocation(["report", "p1", "/tmp/out"])
-    assert !is_hookless_v4_invocation(["doctor"])
-    assert !is_hookless_v4_invocation(["skills", "list"])
+test "mod_load_main: native trie AST lint E01-E06 and path_parent_host" {
+    let (ok_bad, errs_bad) = trie_StaticAstLintV2("{\"steps\":[{\"action\":\"click\",\"target\":\"@e12\"},{\"action\":\"assert_exists\",\"target\":\"body\"}],\"standalone_expanded_steps\":[]}")
+    assert !ok_bad
+    let joined = std.json.encode(errs_bad)
+    assert joined.contains("AST_E01")
+    assert joined.contains("AST_E03")
+    assert joined.contains("AST_E06")
+
+    let (ok_good, errs_good) = trie_StaticAstLintV2("{\"steps\":[{\"action\":\"click\",\"by\":\"testid\",\"target\":\"save\"}],\"standalone_expanded_steps\":[{\"action\":\"goto\",\"value\":\"http://127.0.0.1/\"}]}")
+    assert ok_good && errs_good.len() == 0
 
     let .Some(p) = path_parent_host("/opt/autoSkill/autoskill") else { assert false }
     assert p == "/opt/autoSkill"

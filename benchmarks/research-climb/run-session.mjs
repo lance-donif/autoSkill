@@ -78,22 +78,33 @@ async function cmdGrade(runId, targetId, flags) {
   let cleanRoomAudit = null;
   if (flags['autoskill-bin'] && flags['audit-replay'] === 'true') {
     // Optional independent live replay verification before tearing down the target container
-    const projectId = flags['project-id'] || targetId;
+    const projectFilter = flags['project-id'] || null;
     const { DatabaseSync } = await import('node:sqlite');
     const dbPath = path.join(meta.data_dir, 'autoskill.db');
     if (fs.existsSync(dbPath)) {
       const db = new DatabaseSync(dbPath, { open: true, readOnly: true });
       let cases = [];
       try {
-        cases = db.prepare('SELECT id, project_id FROM autoskill_cases').all();
+        const recByCase = new Map();
+        const rrows = db
+          .prepare("SELECT id, project_id, case_id FROM autoskill_recordings WHERE status = 'finalized' ORDER BY updated_at_ms ASC, rowid ASC")
+          .all();
+        for (const r of rrows) recByCase.set(`${r.project_id}::${r.case_id}`, r.id);
+        const rows = projectFilter
+          ? db.prepare('SELECT id, project_id FROM autoskill_cases WHERE project_id = ?').all(projectFilter)
+          : db.prepare('SELECT id, project_id FROM autoskill_cases').all();
+        cases = rows.map((r) => ({
+          id: r.id,
+          project_id: r.project_id,
+          recording_id: recByCase.get(`${r.project_id}::${r.id}`) || '',
+        }));
       } catch {}
       db.close();
       if (cases.length > 0) {
-        const pid = cases[0].project_id || projectId;
         cleanRoomAudit = cleanRoomReplayAudit({
           autoskillBin: flags['autoskill-bin'],
           dataDir: meta.data_dir,
-          projectId: pid,
+          projectId: projectFilter || targetId,
           cases,
         });
       }
@@ -147,6 +158,18 @@ async function cmdGrade(runId, targetId, flags) {
 async function cmdCommit(runId, flags) {
   const rDir = path.join(RUNS_DIR, runId);
   if (!fs.existsSync(rDir)) throw new Error(`Run dir not found: ${rDir}`);
+
+  if (fs.existsSync(HISTORY_PATH)) {
+    const existing = fs
+      .readFileSync(HISTORY_PATH, 'utf8')
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => { try { return JSON.parse(line); } catch { return null; } })
+      .filter(Boolean);
+    if (existing.some((e) => e.run_id === runId)) {
+      throw new Error(`Duplicate run_id already committed in history.jsonl: ${runId}`);
+    }
+  }
 
   const targetResults = [];
   for (const id of ALL_TARGET_IDS) {

@@ -25,6 +25,7 @@ autoskill pw open "https://example.org/"
 autoskill pw snapshot -i -c -u
 autoskill pw diff snapshot
 autoskill replay <项目ID> <用例ID> <运行ID>
+autoskill case export <项目ID> <用例ID> playwright --out case.spec.mjs
 autoskill report <项目ID>
 ```
 

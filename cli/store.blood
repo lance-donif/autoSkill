@@ -977,6 +977,217 @@ priv fn store_count_pending_cases_v4(db_path: str, project_id: str) -> u64 needs
     if n > 0 { n.to_u64() } else { 0 }
 }
 
+priv struct StoreCaseV4Row {
+    case_id: str
+    cluster_id: str
+    route: str
+    source_kind: str
+    status: str
+    verdict: str
+    ast_lint_ok: bool
+    standalone_expanded_steps_json: str
+}
+
+priv fn store_v4_count_query(db_path: str, table_name: str, sql: str, params: Vec<bsqlite.OwnedVal>) -> u64 needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(db_path) ?? false) { return 0 }
+    let db = store_open_reader(db_path) ?? return 0
+    defer db.close()
+    if !store_table_exists(mut db, table_name) { return 0 }
+    let rs = db.query_params(sql, params) ?? return 0
+    if rs.len() == 0 { return 0 }
+    let n = (rs.cell(0, 0) ?? return 0).as_i64() ?? 0
+    if n > 0 { n.to_u64() } else { 0 }
+}
+
+priv fn store_project_exists(db_path: str, project_id: str) -> bool needs { std.sys.Fs } {
+    if !is_valid_id(project_id) { return false }
+    store_v4_count_query(db_path, "autoskill_projects", "SELECT COUNT(*) FROM autoskill_projects WHERE id = ?", [bsqlite.OwnedVal.text(project_id)]) > 0
+}
+
+priv fn store_count_path_locators_for_route(db_path: str, project_id: str, route: str) -> u64 needs { std.sys.Fs } {
+    let rt = route.trim()
+    if !is_valid_id(project_id) || rt == "" { return 0 }
+    store_v4_count_query(
+        db_path,
+        "autoskill_path_locators",
+        "SELECT COUNT(*) FROM autoskill_path_locators WHERE project_id = ? AND (route = ? OR page_key = ?)",
+        [bsqlite.OwnedVal.text(project_id), bsqlite.OwnedVal.text(rt), bsqlite.OwnedVal.text(rt)]
+    )
+}
+
+priv fn store_list_locked_routes(db_path: str, project_id: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if !is_valid_id(project_id) || !(std.sys.Fs.exists(db_path) ?? false) { return out }
+    let db = store_open_reader(db_path) ?? return out
+    defer db.close()
+    if !store_table_exists(mut db, "autoskill_path_locators") { return out }
+    let rs = db.query_params(
+        "SELECT DISTINCT CASE WHEN route != '' THEN route ELSE page_key END AS rt FROM autoskill_path_locators WHERE project_id = ? ORDER BY rt",
+        [bsqlite.OwnedVal.text(project_id)]
+    ) ?? return out
+    let i: u64 = 0
+    while i < rs.len() {
+        let rt = store_cell_str(rs, i, 0).trim()
+        if rt != "" { out.push(rt.clone()) }
+        i += 1
+    }
+    out
+}
+
+priv fn store_count_cases_v4(db_path: str, project_id: str) -> u64 needs { std.sys.Fs } {
+    if !is_valid_id(project_id) { return 0 }
+    store_v4_count_query(db_path, "autoskill_cases_v4", "SELECT COUNT(*) FROM autoskill_cases_v4 WHERE project_id = ?", [bsqlite.OwnedVal.text(project_id)])
+}
+
+priv fn store_count_cases_v4_source(db_path: str, project_id: str, source_kind: str) -> u64 needs { std.sys.Fs } {
+    if !is_valid_id(project_id) { return 0 }
+    store_v4_count_query(
+        db_path,
+        "autoskill_cases_v4",
+        "SELECT COUNT(*) FROM autoskill_cases_v4 WHERE project_id = ? AND source_kind = ?",
+        [bsqlite.OwnedVal.text(project_id), bsqlite.OwnedVal.text(source_kind)]
+    )
+}
+
+priv fn store_count_pending_clusters_v4(db_path: str, project_id: str) -> u64 needs { std.sys.Fs } {
+    if !is_valid_id(project_id) { return 0 }
+    store_v4_count_query(
+        db_path,
+        "autoskill_prefix_clusters",
+        "SELECT COUNT(*) FROM autoskill_prefix_clusters WHERE project_id = ? AND status = 'pending'",
+        [bsqlite.OwnedVal.text(project_id)]
+    )
+}
+
+priv fn store_read_cases_v4_for_project(db_path: str, project_id: str) -> Vec<StoreCaseV4Row> needs { std.sys.Fs } {
+    let out: Vec<StoreCaseV4Row> = []
+    if !is_valid_id(project_id) || !(std.sys.Fs.exists(db_path) ?? false) { return out }
+    let db = store_open_reader(db_path) ?? return out
+    defer db.close()
+    if !store_table_exists(mut db, "autoskill_cases_v4") { return out }
+    let rs = db.query_params(
+        "SELECT case_id, cluster_id, route, source_kind, status, verdict, ast_lint_ok, standalone_expanded_steps_json FROM autoskill_cases_v4 WHERE project_id = ? ORDER BY cluster_id, ord, case_id",
+        [bsqlite.OwnedVal.text(project_id)]
+    ) ?? return out
+    let i: u64 = 0
+    while i < rs.len() {
+        let cid = store_cell_str(rs, i, 0)
+        let clid = store_cell_str(rs, i, 1)
+        let rt = store_cell_str(rs, i, 2)
+        let sk = store_cell_str(rs, i, 3)
+        let st = store_cell_str(rs, i, 4)
+        let vd = store_cell_str(rs, i, 5)
+        let lint_ok = store_cell_i64(rs, i, 6) != 0
+        let exp_json = store_cell_str(rs, i, 7)
+        out.push(StoreCaseV4Row {
+            case_id: cid, cluster_id: clid, route: rt,
+            source_kind: if sk == "" { "manual" } else { sk },
+            status: if st == "" { "pending" } else { st },
+            verdict: if vd == "" { "pending" } else { vd },
+            ast_lint_ok: lint_ok,
+            standalone_expanded_steps_json: if exp_json == "" { "[]" } else { exp_json }
+        })
+        i += 1
+    }
+    out
+}
+
+priv fn store_has_finalized_recording(db_path: str, project_id: str, case_id: str) -> bool needs { std.sys.Fs } {
+    if !is_valid_id(project_id) || !is_valid_id(case_id) { return false }
+    store_v4_count_query(
+        db_path,
+        "autoskill_recordings",
+        "SELECT COUNT(*) FROM autoskill_recordings WHERE project_id = ? AND case_id = ? AND status = 'finalized'",
+        [bsqlite.OwnedVal.text(project_id), bsqlite.OwnedVal.text(case_id)]
+    ) > 0
+}
+
+priv fn store_replace_trie_plan_route_tx(
+    db_path: str,
+    project_id: str,
+    route: str,
+    cluster_id: str,
+    prefix_hash: str,
+    steps_json: str,
+    step_count: i64,
+    strategy: str,
+    case_id: str,
+    now_ms: i64
+) -> (bool, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+    if !is_valid_id(project_id) || !is_valid_id(cluster_id) || !is_valid_id(case_id) || route.trim() == "" {
+        return (false, .Validation, "invalid_trie_plan_row")
+    }
+    let db = match store_open_tx_retry(db_path, true, "BEGIN IMMEDIATE") {
+        .Ok(d) => d
+        .Err(e) => return (false, e, store_err_code(e))
+    }
+    if !store_init_v2_schema(mut db) {
+        store_rollback_and_close(move db)
+        return (false, .Io, "schema_init_failed")
+    }
+    let rt = scrub_text(route.trim(), 256)
+    // Only replace trie_plan-sourced cases for THIS route; never wipe manual/recorded/autopilot/migrated cases.
+    let del_err = try {
+        let _ = db.exec_params(
+            "DELETE FROM autoskill_cases_v4 WHERE project_id = ? AND route = ? AND source_kind = 'trie_plan'",
+            [bsqlite.OwnedVal.text(project_id), bsqlite.OwnedVal.text(rt)]
+        )?
+        StoreError.None
+    } catch { e => store_map_bsqlite_err(e) }
+    if !(del_err is .None) {
+        store_rollback_and_close(move db)
+        return (false, del_err, "trie_plan_delete_failed")
+    }
+    let cl_err = try {
+        let _ = db.exec_params(
+            "INSERT INTO autoskill_prefix_clusters (project_id, cluster_id, route, prefix_hash, prefix_steps_json, setup_steps_json, step_count, case_count, strategy, status, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, 'pending', ?) ON CONFLICT(project_id, cluster_id) DO UPDATE SET route = excluded.route, prefix_hash = excluded.prefix_hash, prefix_steps_json = excluded.prefix_steps_json, setup_steps_json = excluded.setup_steps_json, step_count = excluded.step_count, case_count = excluded.case_count, strategy = excluded.strategy, status = excluded.status, updated_at_ms = excluded.updated_at_ms",
+            [
+                bsqlite.OwnedVal.text(project_id),
+                bsqlite.OwnedVal.text(cluster_id),
+                bsqlite.OwnedVal.text(rt),
+                bsqlite.OwnedVal.text(prefix_hash),
+                bsqlite.OwnedVal.text(steps_json),
+                bsqlite.OwnedVal.text(steps_json),
+                bsqlite.OwnedVal.Int(step_count),
+                bsqlite.OwnedVal.text(scrub_text(strategy.trim(), 64)),
+                bsqlite.OwnedVal.Int(now_ms)
+            ]
+        )?
+        StoreError.None
+    } catch { e => store_map_bsqlite_err(e) }
+    if !(cl_err is .None) {
+        store_rollback_and_close(move db)
+        return (false, cl_err, "prefix_cluster_upsert_failed")
+    }
+    let cs_err = try {
+        let _ = db.exec_params(
+            "INSERT INTO autoskill_cases_v4 (project_id, case_id, cluster_id, route, title, prefix_hash, source_kind, status, verdict, standalone_expanded_steps_json, ast_lint_ok, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, 'trie_plan', 'pending', 'pending', ?, 1, ?) ON CONFLICT(project_id, case_id) DO UPDATE SET cluster_id = excluded.cluster_id, route = excluded.route, title = excluded.title, prefix_hash = excluded.prefix_hash, source_kind = excluded.source_kind, status = excluded.status, verdict = excluded.verdict, standalone_expanded_steps_json = excluded.standalone_expanded_steps_json, ast_lint_ok = excluded.ast_lint_ok, updated_at_ms = excluded.updated_at_ms WHERE autoskill_cases_v4.source_kind = 'trie_plan'",
+            [
+                bsqlite.OwnedVal.text(project_id),
+                bsqlite.OwnedVal.text(case_id),
+                bsqlite.OwnedVal.text(cluster_id),
+                bsqlite.OwnedVal.text(rt),
+                bsqlite.OwnedVal.text("$rt 前缀树用例"),
+                bsqlite.OwnedVal.text(prefix_hash),
+                bsqlite.OwnedVal.text(steps_json),
+                bsqlite.OwnedVal.Int(now_ms)
+            ]
+        )?
+        StoreError.None
+    } catch { e => store_map_bsqlite_err(e) }
+    if !(cs_err is .None) {
+        store_rollback_and_close(move db)
+        return (false, cs_err, "case_v4_upsert_failed")
+    }
+    let com_err = store_exec_err(mut db, "COMMIT")
+    if !(com_err is .None) {
+        store_rollback_and_close(move db)
+        return (false, com_err, store_err_code(com_err))
+    }
+    db.close()
+    (true, .None, "")
+}
+
 // ============================================================================
 // Connection factory & PRAGMA helpers
 // ============================================================================
@@ -5611,13 +5822,16 @@ priv fn project_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, 
 
 priv fn case_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if args.len() < 2 || args[1] == "help" || args[1] == "--help" {
-        let _ = write_json_line("usage: autoskill-blood case list [project] | show <project> <case_id> | add-api <project> <case_id> <title> <method> <url> <expect_status> <expect_contains> [body_json] | lint-ast <file_or_json> | delete <project> <case_id>")
+        let _ = write_json_line("usage: autoskill case list [project] | show <project> <case_id> | export <project> <case_id> <playwright|selenium> [--lang js|py] [--out <file>] | add-api <project> <case_id> <title> <method> <url> <expect_status> <expect_contains> [body_json] | lint-ast <file_or_json> | delete <project> <case_id>")
         return if args.len() < 2 { 2 } else { 0 }
     }
     if args[1] == "lint-ast" {
         return trie_case_lint_ast_cli(args)
     }
     let .Some(state) = load_state(data_dir) else { let _ = write_json_line("{\"error\":\"db_read_failed\"}"); return 3 }
+    if args[1] == "export" {
+        return case_export_cli(args, state)
+    }
     if args[1] == "list" {
         let pid = if args.len() >= 3 { args[2] } else { "" }
         let items: Vec<CaseItem> = []

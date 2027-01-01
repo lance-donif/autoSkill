@@ -683,12 +683,11 @@ jobs:
           - **作为独立 AI Skill 给别人使用**：直接把 \`autoSkill/\` 目录单独拷走即可开箱运行，零外部依赖（仅需目标机装有 Chrome/Chromium，或通过 \`AUTOSKILL_BROWSER_PATH\` 指定）。
 
           \`autoSkill/\` 内置组件：
-          - **\`SKILL.md\` + \`references/\` + \`scripts/\`**（含精简规约卡、报告导出、验证码桥接、纯无 Hook 前缀树运行时）
-          - **\`autoskill-blood\`**（Blood \`${BLOOD_VERSION}\` 原生 \`--release\` 单二进制；Windows 附带 App-Local \`vcruntime140.dll\`）
+          - **\`SKILL.md\` + \`references/\` + \`scripts/\`**（零 Python/Selenium 运行时依赖；完整手册由 \`autoskill skills list|get\` 内嵌输出）
+          - **\`autoskill\` / \`autoskill.exe\`**（Blood \`${BLOOD_VERSION}\` 原生 \`--release\` 单一可执行文件，无 \`.cmd\`/\`.ps1\` 包装壳；Windows 附带 App-Local \`vcruntime140.dll\`）
           - **\`marrow_run\`**（\`codepawl/marrow ${MARROW_VERSION}\`，Blood \`${MARROW_BLOOD_VERSION}\`）+ \`models/captcha/captcha-ctc.pt2\`（13 MB）
           - **\`vendor/<platform>/\`**：内置 Node.js \`v${NODE_VERSION}\`、\`agent-browser v${AGENT_BROWSER_VERSION}\`、\`rg v${RG_VERSION}\`
           - **\`frontend/\`**：纯 HTML/CSS/JS 本地仪表盘静态资源
-          - **\`autoskill\` / \`autoskill.cmd\` / \`autoskill.ps1\`**（及 Linux \`setup-linux.sh\`）
 
           ### 兼容性基线与包说明
           | 文件 | 适用平台 | 二进制 ABI 基线 |
@@ -699,12 +698,13 @@ jobs:
           | \`SHA256SUMS.txt\` | 发布包 SHA-256 校验文件 | — |
 
           ### 本版主要更新
-          1. **目录完全重构**：根目录只留 DSH 必需项 + 单一自包含 \`autoSkill/\` 目录（支持单独拷走当成独立 Skill 使用，移除包内 \`README.md\` / \`node_modules/\` 等冗余项）。
-          2. **第四阶段 G3-R2-10 纯无 Hook 前缀树与单真源去重**：统一 Schema v4 超集与双向互通、\`locator-lock\` / \`trie-plan\` / \`trie-autopilot\`、双模稳定回放、HMAC 封口报告、Worker 父进程心跳防孤儿退出、前端游标分页、生产 6 行克隆簇清零。
+          1. **彻底去除 Python/Selenium 运行时依赖**：全仓收口到单一原生 Blood + \`agent-browser\`，离线包零 \`.py\` 运行时；补齐原生 Blood 侧前缀树门禁（拒未锁定路由、保非 \`trie_plan\` 用例、拒不存在项目与零比对假通过）。
+          2. **新增原生 Blood 用例脚本导出**：\`autoskill case export <项目ID> <用例ID> <playwright|selenium> [--lang js|py] [--out <文件>]\`，纯 Blood 生成可直接回放的 Playwright（JS/Python）与 Selenium（Python/JS）脚本，完整保留等待、定位（含 \`iframe >>\`）、断言、\`\${ENV:...}\` 环境变量与完整查询参数导航。
+          3. **回放五大支柱与实战爬坡加固**：补齐 \`wait\`/\`wait_idle\`/\`wait_url\`/\`wait_hidden\`（支持语义定位且绝不误清空输入框）/\`assert_url\`（导出脚本真实校验），强化异步轮询与错误诊断。
 
           ### 快速验证
-          - **Linux / 麒麟 / 统信**：执行 \`sh autoSkill/setup-linux.sh\`（或进入独立拷出的 \`autoSkill/\` 目录执行 \`sh setup-linux.sh\`）。
-          - **Windows**：在 PowerShell 执行 \`.\\autoSkill\\autoskill.ps1 doctor\`（或 CMD 下运行 \`autoSkill\\autoskill.cmd doctor\`）。
+          - **Linux / 麒麟 / 统信**：执行 \`./autoSkill/autoskill doctor\` 与 \`./autoSkill/autoskill skills list\`。
+          - **Windows**：在 PowerShell / CMD 执行 \`.\\autoSkill\\autoskill.exe doctor\` 与 \`.\\autoSkill\\autoskill.exe skills list\`。
           - **本地 UI**：运行 \`autoskill ui 8787\` 打开前端面板。
 
           > 注：本版本为测试预发布包（prerelease），不会覆盖稳定版 \`v3.4.22\`。

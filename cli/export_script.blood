@@ -1,0 +1,839 @@
+namespace autoskill_bin
+
+// ============================================================================
+// export_script.blood — Pure native Blood Playwright & Selenium test-case
+// exporter. Zero Python/Node runtime required for code generation.
+// Preserves all 5 replay pillars: waits, locators (incl. iframe >>), assertions,
+// ${ENV:...} / ${VAR:...} runtime expansion, and full-URL query navigation.
+// ============================================================================
+
+priv fn exp_clean_title(title: str) -> str {
+    scrub_text(title.replace("\n", " ").replace("\r", " ").trim(), 120)
+}
+
+priv fn exp_js_str(raw: str) -> str {
+    std.json.encode(raw)
+}
+
+priv fn exp_py_str(raw: str) -> str {
+    std.json.encode(raw)
+}
+
+priv fn exp_split_steps_and_cleanups(steps: Vec<RecordedStep>) -> (Vec<RecordedStep>, Vec<RecordedStep>) {
+    let body: Vec<RecordedStep> = []
+    let cleanups: Vec<RecordedStep> = []
+    for st in steps {
+        let act = std.text.ascii_lower_str(st.action.trim())
+        if act == "cleanup" {
+            if ab_resolve_cleanup_step(st) is .Some(inner) { cleanups.push(inner) }
+        } else {
+            body.push(st.clone())
+        }
+    }
+    (body, cleanups)
+}
+
+priv fn exp_expr_js(raw: str) -> str {
+    if raw.contains("$${ENV:") || raw.contains("$${VAR:") {
+        return "expandVars(${exp_js_str(raw)})"
+    }
+    exp_js_str(raw)
+}
+
+priv fn exp_expr_py(raw: str) -> str {
+    if raw.contains("$${ENV:") || raw.contains("$${VAR:") {
+        return "expand_vars(${exp_py_str(raw)})"
+    }
+    exp_py_str(raw)
+}
+
+priv fn exp_pw_locator_js(by: str, target: str) -> str {
+    let (frames, leaf) = ab_split_frame_chain(target)
+    let b = std.text.ascii_lower_str(by.trim())
+    let scope = "page"
+    for fr in frames {
+        scope = "$scope.frameLocator(${exp_js_str(fr)})"
+    }
+    if b == "testid" { return "$scope.getByTestId(${exp_expr_js(leaf)})" }
+    if b == "label" { return "$scope.getByLabel(${exp_expr_js(leaf)})" }
+    if b == "placeholder" { return "$scope.getByPlaceholder(${exp_expr_js(leaf)})" }
+    if b == "text" { return "$scope.getByText(${exp_expr_js(leaf)})" }
+    if b == "role" { return "$scope.getByRole(${exp_expr_js(leaf)})" }
+    if b == "xpath" {
+        let xp = if leaf.starts_with("xpath=") { leaf } else { "xpath=$leaf" }
+        return "$scope.locator(${exp_expr_js(xp)})"
+    }
+    "$scope.locator(${exp_expr_js(leaf)})"
+}
+
+priv fn exp_pw_locator_py(by: str, target: str) -> str {
+    let (frames, leaf) = ab_split_frame_chain(target)
+    let b = std.text.ascii_lower_str(by.trim())
+    let scope = "page"
+    for fr in frames {
+        scope = "$scope.frame_locator(${exp_py_str(fr)})"
+    }
+    if b == "testid" { return "$scope.get_by_test_id(${exp_expr_py(leaf)})" }
+    if b == "label" { return "$scope.get_by_label(${exp_expr_py(leaf)})" }
+    if b == "placeholder" { return "$scope.get_by_placeholder(${exp_expr_py(leaf)})" }
+    if b == "text" { return "$scope.get_by_text(${exp_expr_py(leaf)})" }
+    if b == "role" { return "$scope.get_by_role(${exp_expr_py(leaf)})" }
+    if b == "xpath" {
+        let xp = if leaf.starts_with("xpath=") { leaf } else { "xpath=$leaf" }
+        return "$scope.locator(${exp_expr_py(xp)})"
+    }
+    "$scope.locator(${exp_expr_py(leaf)})"
+}
+
+priv fn exp_sel_by_tuple_py(by: str, leaf: str) -> str {
+    let b = std.text.ascii_lower_str(by.trim())
+    if b == "xpath" {
+        let xp = if leaf.starts_with("xpath=") { leaf[6..leaf.len()].clone() } else { leaf }
+        return "(By.XPATH, ${exp_expr_py(xp)})"
+    }
+    if b == "testid" {
+        let expr = exp_expr_py(leaf)
+        return "(By.CSS_SELECTOR, '[data-testid=\"' + $expr + '\"]')"
+    }
+    if b == "placeholder" {
+        let expr = exp_expr_py(leaf)
+        return "(By.CSS_SELECTOR, '[placeholder=\"' + $expr + '\"]')"
+    }
+    if b == "label" || b == "text" || b == "role" {
+        return "resolve_semantic_locator(${exp_py_str(b)}, ${exp_expr_py(leaf)})"
+    }
+    "(By.CSS_SELECTOR, ${exp_expr_py(leaf)})"
+}
+
+priv fn exp_sel_locator_js(by: str, leaf: str) -> str {
+    let b = std.text.ascii_lower_str(by.trim())
+    if b == "xpath" {
+        let xp = if leaf.starts_with("xpath=") { leaf[6..leaf.len()].clone() } else { leaf }
+        return "By.xpath(${exp_expr_js(xp)})"
+    }
+    if b == "testid" {
+        let expr = exp_expr_js(leaf)
+        return "By.css('[data-testid=\"' + $expr + '\"]')"
+    }
+    if b == "placeholder" {
+        let expr = exp_expr_js(leaf)
+        return "By.css('[placeholder=\"' + $expr + '\"]')"
+    }
+    if b == "label" || b == "text" || b == "role" {
+        return "resolveSemanticBy(${exp_js_str(b)}, ${exp_expr_js(leaf)})"
+    }
+    "By.css(${exp_expr_js(leaf)})"
+}
+
+priv fn exp_push_pw_step_js(mut buf: std.bytes.Bytes, st: RecordedStep, step_num: u64, indent: str) {
+    let act = std.text.ascii_lower_str(st.action.trim())
+    if act == "setup" {
+        buf.push_str("${indent}vars[${exp_js_str(st.target.trim())}] = ${exp_expr_js(st.value)};\n")
+        return
+    }
+    if act == "goto" {
+        buf.push_str("${indent}await page.goto(${exp_expr_js(st.value)}, { waitUntil: 'domcontentloaded' });\n")
+        return
+    }
+    if act == "reload" {
+        buf.push_str("${indent}await page.reload({ waitUntil: 'domcontentloaded' });\n")
+        return
+    }
+    if act == "wait" {
+        let ms = parse_bounded_wait_ms(st.value) ?? 500
+        buf.push_str("${indent}await page.waitForTimeout($ms);\n")
+        return
+    }
+    if act == "wait_idle" {
+        buf.push_str("${indent}await page.waitForLoadState('networkidle');\n")
+        return
+    }
+    if act == "wait_url" {
+        buf.push_str("${indent}await waitUrlMatch(page, ${exp_expr_js(st.value)}, 8000);\n")
+        return
+    }
+    if act == "assert_url" {
+        buf.push_str("${indent}await assertUrlMatch(page, ${exp_expr_js(st.value)}, 3000);\n")
+        return
+    }
+    if act == "press" {
+        buf.push_str("${indent}await page.keyboard.press(${exp_expr_js(st.value)});\n")
+        return
+    }
+    if act == "dialog" {
+        let mode = std.text.ascii_lower_str(st.value.trim())
+        if mode == "dismiss" {
+            buf.push_str("${indent}page.once('dialog', (d) => d.dismiss());\n")
+        } else if st.target.trim() != "" {
+            buf.push_str("${indent}page.once('dialog', (d) => d.accept(${exp_expr_js(st.target.trim())}));\n")
+        } else {
+            buf.push_str("${indent}page.once('dialog', (d) => d.accept());\n")
+        }
+        return
+    }
+    if act == "dismiss_modal" {
+        if st.target.trim() != "" {
+            let loc = exp_pw_locator_js(st.by, st.target)
+            buf.push_str("${indent}if (await $loc.first().isVisible().catch(() => false)) { await $loc.first().click(); }\n")
+        } else {
+            buf.push_str("${indent}await page.keyboard.press('Escape').catch(() => {});\n")
+        }
+        return
+    }
+    let loc = exp_pw_locator_js(st.by, st.target)
+    if act == "click" {
+        buf.push_str("${indent}await $loc.first().click();\n")
+    } else if act == "fill" {
+        buf.push_str("${indent}await $loc.first().fill(${exp_expr_js(st.value)});\n")
+    } else if act == "select" {
+        buf.push_str("${indent}await $loc.first().selectOption(${exp_expr_js(st.value)});\n")
+    } else if act == "wait_hidden" {
+        buf.push_str("${indent}await $loc.first().waitFor({ state: 'hidden', timeout: 8000 });\n")
+    } else if act == "assert_visible" {
+        buf.push_str("${indent}await $loc.first().waitFor({ state: 'visible', timeout: 3000 });\n")
+    } else if act == "assert_text" {
+        buf.push_str("${indent}await assertLocatorText($loc.first(), ${exp_expr_js(st.value)}, 3000);\n")
+    } else if act == "screenshot" {
+        buf.push_str("${indent}await safeScreenshot(page, $loc.first(), 'step-$step_num.png');\n")
+    } else if act == "extract_var" {
+        buf.push_str("${indent}vars[${exp_js_str(st.value.trim())}] = (await $loc.first().innerText()).trim();\n")
+    } else {
+        buf.push_str("${indent}// skipped unsupported action: ${exp_clean_title(act)}\n")
+    }
+}
+
+priv fn export_case_script_playwright_js(title: str, steps: Vec<RecordedStep>) -> str {
+    let safe_title = exp_clean_title(title)
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    buf.push_str("// Generated by autoSkill (native Blood) — Playwright (Node.js ESM)\n")
+    buf.push_str("// Case: $safe_title\n")
+    buf.push_str("import { chromium } from 'playwright';\n\n")
+    buf.push_str("const vars = Object.create(null);\n")
+    buf.push_str("function requireEnv(name) {\n")
+    buf.push_str("  const v = process.env[name];\n")
+    buf.push_str("  if (v === undefined || v === '') throw new Error(`Missing required env var: $${name}`);\n")
+    buf.push_str("  return v;\n}\n")
+    buf.push_str("function expandVars(raw) {\n")
+    buf.push_str("  return String(raw)\n")
+    buf.push_str("    .replace(/\\$$\\{ENV:([A-Za-z_][A-Za-z0-9_]*)\\}/g, (_, k) => requireEnv(k))\n")
+    buf.push_str("    .replace(/\\$$\\{VAR:([A-Za-z_][A-Za-z0-9_]*)\\}/g, (_, k) => {\n")
+    buf.push_str("      if (!(k in vars)) throw new Error(`Missing runtime var: $${k}`);\n")
+    buf.push_str("      return String(vars[k]);\n    });\n}\n")
+    buf.push_str("function matchesUrlPattern(actual, pattern) {\n")
+    buf.push_str("  const pat = String(pattern || '').trim();\n")
+    buf.push_str("  if (!pat) return false;\n")
+    buf.push_str("  if (!pat.includes('*')) return actual.includes(pat);\n")
+    buf.push_str("  let idx = 0;\n")
+    buf.push_str("  for (const seg of pat.split('*').filter(Boolean)) {\n")
+    buf.push_str("    const at = actual.indexOf(seg, idx);\n")
+    buf.push_str("    if (at < 0) return false;\n")
+    buf.push_str("    idx = at + seg.length;\n  }\n  return true;\n}\n")
+    buf.push_str("async function waitUrlMatch(page, pattern, timeoutMs) {\n")
+    buf.push_str("  const deadline = Date.now() + timeoutMs;\n")
+    buf.push_str("  while (Date.now() < deadline) {\n")
+    buf.push_str("    if (matchesUrlPattern(page.url(), pattern)) return;\n")
+    buf.push_str("    await page.waitForTimeout(200);\n  }\n")
+    buf.push_str("  throw new Error(`wait_url_failed: expected $${pattern}, actual $${page.url()}`);\n}\n")
+    buf.push_str("async function assertUrlMatch(page, pattern, timeoutMs) {\n")
+    buf.push_str("  const deadline = Date.now() + timeoutMs;\n")
+    buf.push_str("  while (Date.now() < deadline) {\n")
+    buf.push_str("    if (matchesUrlPattern(page.url(), pattern)) return;\n")
+    buf.push_str("    await page.waitForTimeout(200);\n  }\n")
+    buf.push_str("  throw new Error(`assert_url_failed: expected $${pattern}, actual $${page.url()}`);\n}\n")
+    buf.push_str("async function assertLocatorText(locator, expected, timeoutMs) {\n")
+    buf.push_str("  const deadline = Date.now() + timeoutMs;\n  let last = '';\n")
+    buf.push_str("  while (Date.now() < deadline) {\n")
+    buf.push_str("    last = String(await locator.innerText().catch(() => ''));\n")
+    buf.push_str("    if (last.includes(expected)) return;\n")
+    buf.push_str("    await new Promise((r) => setTimeout(r, 200));\n  }\n")
+    buf.push_str("  throw new Error(`assert_text_failed: expected \"$${expected}\", actual \"$${last.slice(0, 140)}\"`);\n}\n")
+    buf.push_str("async function safeScreenshot(page, locator, outPath) {\n")
+    buf.push_str("  try { await locator.screenshot({ path: outPath }); } catch { await page.screenshot({ path: outPath }); }\n}\n\n")
+    buf.push_str("async function run() {\n")
+    buf.push_str("  const browser = await chromium.launch({ headless: process.env.HEADLESS !== '0' });\n")
+    buf.push_str("  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });\n")
+    buf.push_str("  const page = await context.newPage();\n")
+    buf.push_str("  try {\n")
+    let (body_steps, cleanups) = exp_split_steps_and_cleanups(steps)
+    let i: u64 = 0
+    while i < body_steps.len() { exp_push_pw_step_js(mut buf, body_steps[i], i + 1, "    "); i += 1 }
+    buf.push_str("  } finally {\n")
+    let ci: u64 = 0
+    while ci < cleanups.len() { exp_push_pw_step_js(mut buf, cleanups[ci], body_steps.len() + ci + 1, "    "); ci += 1 }
+    buf.push_str("    await browser.close();\n  }\n}\n\n")
+    buf.push_str("run().catch((err) => { console.error(err); process.exit(1); });\n")
+    buf.to_str() ?? ""
+}
+
+priv fn exp_push_pw_step_py(mut buf: std.bytes.Bytes, st: RecordedStep, step_num: u64, indent: str) {
+    let act = std.text.ascii_lower_str(st.action.trim())
+    if act == "setup" {
+        buf.push_str("${indent}vars_map[${exp_py_str(st.target.trim())}] = ${exp_expr_py(st.value)}\n")
+        return
+    }
+    if act == "goto" {
+        buf.push_str("${indent}page.goto(${exp_expr_py(st.value)}, wait_until=\"domcontentloaded\")\n")
+        return
+    }
+    if act == "reload" {
+        buf.push_str("${indent}page.reload(wait_until=\"domcontentloaded\")\n")
+        return
+    }
+    if act == "wait" {
+        let ms = parse_bounded_wait_ms(st.value) ?? 500
+        buf.push_str("${indent}page.wait_for_timeout($ms)\n")
+        return
+    }
+    if act == "wait_idle" {
+        buf.push_str("${indent}page.wait_for_load_state(\"networkidle\")\n")
+        return
+    }
+    if act == "wait_url" {
+        buf.push_str("${indent}wait_url_match(page, ${exp_expr_py(st.value)}, 8.0)\n")
+        return
+    }
+    if act == "assert_url" {
+        buf.push_str("${indent}assert_url_match(page, ${exp_expr_py(st.value)}, 3.0)\n")
+        return
+    }
+    if act == "press" {
+        buf.push_str("${indent}page.keyboard.press(${exp_expr_py(st.value)})\n")
+        return
+    }
+    if act == "dialog" {
+        let mode = std.text.ascii_lower_str(st.value.trim())
+        if mode == "dismiss" {
+            buf.push_str("${indent}page.once(\"dialog\", lambda d: d.dismiss())\n")
+        } else if st.target.trim() != "" {
+            buf.push_str("${indent}page.once(\"dialog\", lambda d: d.accept(${exp_expr_py(st.target.trim())}))\n")
+        } else {
+            buf.push_str("${indent}page.once(\"dialog\", lambda d: d.accept())\n")
+        }
+        return
+    }
+    if act == "dismiss_modal" {
+        if st.target.trim() != "" {
+            let loc = exp_pw_locator_py(st.by, st.target)
+            buf.push_str("${indent}if $loc.first.is_visible(): $loc.first.click()\n")
+        } else {
+            buf.push_str("${indent}page.keyboard.press(\"Escape\")\n")
+        }
+        return
+    }
+    let loc = exp_pw_locator_py(st.by, st.target)
+    if act == "click" {
+        buf.push_str("${indent}$loc.first.click()\n")
+    } else if act == "fill" {
+        buf.push_str("${indent}$loc.first.fill(${exp_expr_py(st.value)})\n")
+    } else if act == "select" {
+        buf.push_str("${indent}$loc.first.select_option(${exp_expr_py(st.value)})\n")
+    } else if act == "wait_hidden" {
+        buf.push_str("${indent}$loc.first.wait_for(state=\"hidden\", timeout=8000)\n")
+    } else if act == "assert_visible" {
+        buf.push_str("${indent}$loc.first.wait_for(state=\"visible\", timeout=3000)\n")
+    } else if act == "assert_text" {
+        buf.push_str("${indent}assert_locator_text($loc.first, ${exp_expr_py(st.value)}, 3.0)\n")
+    } else if act == "screenshot" {
+        buf.push_str("${indent}safe_screenshot(page, $loc.first, \"step-$step_num.png\")\n")
+    } else if act == "extract_var" {
+        buf.push_str("${indent}vars_map[${exp_py_str(st.value.trim())}] = $loc.first.inner_text().strip()\n")
+    } else {
+        buf.push_str("${indent}# skipped unsupported action: ${exp_clean_title(act)}\n")
+    }
+}
+
+priv fn export_case_script_playwright_py(title: str, steps: Vec<RecordedStep>) -> str {
+    let safe_title = exp_clean_title(title)
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    buf.push_str("#!/usr/bin/env python3\n")
+    buf.push_str("# Generated by autoSkill (native Blood) — Playwright (Python)\n")
+    buf.push_str("# Case: $safe_title\n")
+    buf.push_str("import os, re, time\nfrom playwright.sync_api import sync_playwright\n\n")
+    buf.push_str("vars_map = {}\n")
+    buf.push_str("def require_env(name: str) -> str:\n")
+    buf.push_str("    val = os.environ.get(name, \"\")\n")
+    buf.push_str("    if not val: raise RuntimeError(f\"Missing required env var: {name}\")\n")
+    buf.push_str("    return val\n")
+    buf.push_str("def expand_vars(raw: str) -> str:\n")
+    buf.push_str("    s = re.sub(r\"\\$$\\{ENV:([A-Za-z_][A-Za-z0-9_]*)\\}\", lambda m: require_env(m.group(1)), str(raw))\n")
+    buf.push_str("    return re.sub(r\"\\$$\\{VAR:([A-Za-z_][A-Za-z0-9_]*)\\}\", lambda m: str(vars_map[m.group(1)]), s)\n")
+    buf.push_str("def matches_url_pattern(actual: str, pattern: str) -> bool:\n")
+    buf.push_str("    pat = str(pattern or \"\").strip()\n")
+    buf.push_str("    if not pat: return False\n")
+    buf.push_str("    if \"*\" not in pat: return pat in actual\n")
+    buf.push_str("    idx = 0\n")
+    buf.push_str("    for seg in [p for p in pat.split(\"*\") if p]:\n")
+    buf.push_str("        at = actual.find(seg, idx)\n")
+    buf.push_str("        if at < 0: return False\n")
+    buf.push_str("        idx = at + len(seg)\n    return True\n")
+    buf.push_str("def wait_url_match(page, pattern: str, timeout_s: float) -> None:\n")
+    buf.push_str("    end = time.time() + timeout_s\n")
+    buf.push_str("    while time.time() < end:\n")
+    buf.push_str("        if matches_url_pattern(page.url, pattern): return\n")
+    buf.push_str("        time.sleep(0.2)\n")
+    buf.push_str("    raise AssertionError(f\"wait_url_failed: expected {pattern}, actual {page.url}\")\n")
+    buf.push_str("def assert_url_match(page, pattern: str, timeout_s: float) -> None:\n")
+    buf.push_str("    end = time.time() + timeout_s\n")
+    buf.push_str("    while time.time() < end:\n")
+    buf.push_str("        if matches_url_pattern(page.url, pattern): return\n")
+    buf.push_str("        time.sleep(0.2)\n")
+    buf.push_str("    raise AssertionError(f\"assert_url_failed: expected {pattern}, actual {page.url}\")\n")
+    buf.push_str("def assert_locator_text(loc, expected: str, timeout_s: float) -> None:\n")
+    buf.push_str("    end = time.time() + timeout_s\n    last = \"\"\n")
+    buf.push_str("    while time.time() < end:\n")
+    buf.push_str("        try: last = loc.inner_text()\n        except Exception: last = \"\"\n")
+    buf.push_str("        if expected in last: return\n")
+    buf.push_str("        time.sleep(0.2)\n")
+    buf.push_str("    raise AssertionError(f\"assert_text_failed: expected {expected!r}, actual {last[:140]!r}\")\n")
+    buf.push_str("def safe_screenshot(page, loc, path: str) -> None:\n")
+    buf.push_str("    try: loc.screenshot(path=path)\n    except Exception: page.screenshot(path=path)\n\n")
+    buf.push_str("def run() -> None:\n")
+    buf.push_str("    with sync_playwright() as p:\n")
+    buf.push_str("        browser = p.chromium.launch(headless=os.environ.get(\"HEADLESS\", \"1\") != \"0\")\n")
+    buf.push_str("        page = browser.new_page(viewport={\"width\": 1280, \"height\": 900})\n")
+    buf.push_str("        try:\n")
+    let (body_steps, cleanups) = exp_split_steps_and_cleanups(steps)
+    let i: u64 = 0
+    while i < body_steps.len() { exp_push_pw_step_py(mut buf, body_steps[i], i + 1, "            "); i += 1 }
+    buf.push_str("        finally:\n")
+    let ci: u64 = 0
+    while ci < cleanups.len() { exp_push_pw_step_py(mut buf, cleanups[ci], body_steps.len() + ci + 1, "            "); ci += 1 }
+    buf.push_str("            browser.close()\n\nif __name__ == \"__main__\":\n    run()\n")
+    buf.to_str() ?? ""
+}
+
+priv fn exp_push_sel_step_py(mut buf: std.bytes.Bytes, st: RecordedStep, step_num: u64, indent: str) {
+    let act = std.text.ascii_lower_str(st.action.trim())
+    if act == "setup" {
+        buf.push_str("${indent}vars_map[${exp_py_str(st.target.trim())}] = ${exp_expr_py(st.value)}\n")
+        return
+    }
+    if act == "goto" {
+        buf.push_str("${indent}driver.switch_to.default_content()\n")
+        buf.push_str("${indent}driver.get(${exp_expr_py(st.value)})\n")
+        return
+    }
+    if act == "reload" {
+        buf.push_str("${indent}driver.refresh()\n")
+        return
+    }
+    if act == "wait" {
+        let ms = parse_bounded_wait_ms(st.value) ?? 500
+        buf.push_str("${indent}time.sleep($ms / 1000.0)\n")
+        return
+    }
+    if act == "wait_idle" {
+        buf.push_str("${indent}WebDriverWait(driver, 10).until(lambda d: d.execute_script(\"return document.readyState\") == \"complete\")\n")
+        return
+    }
+    if act == "wait_url" {
+        buf.push_str("${indent}wait_url_match(driver, ${exp_expr_py(st.value)}, 8.0)\n")
+        return
+    }
+    if act == "assert_url" {
+        buf.push_str("${indent}assert_url_match(driver, ${exp_expr_py(st.value)}, 3.0)\n")
+        return
+    }
+    if act == "press" {
+        buf.push_str("${indent}ActionChains(driver).send_keys(map_key(${exp_expr_py(st.value)})).perform()\n")
+        return
+    }
+    if act == "dialog" {
+        let mode = std.text.ascii_lower_str(st.value.trim())
+        buf.push_str("${indent}handle_dialog(driver, ${exp_py_str(mode)}, ${exp_expr_py(st.target.trim())})\n")
+        return
+    }
+    if act == "dismiss_modal" {
+        if st.target.trim() != "" {
+            let (frames, leaf) = ab_split_frame_chain(st.target)
+            let loc = exp_sel_by_tuple_py(st.by, leaf)
+            buf.push_str("${indent}with in_frames(driver, ${std.json.encode(frames)}): click_if_visible(driver, $loc)\n")
+        } else {
+            buf.push_str("${indent}ActionChains(driver).send_keys(Keys.ESCAPE).perform()\n")
+        }
+        return
+    }
+    let (frames, leaf) = ab_split_frame_chain(st.target)
+    let loc = exp_sel_by_tuple_py(st.by, leaf)
+    let fr_list = std.json.encode(frames)
+    let inner_indent = if frames.len() > 0 { "$indent    " } else { indent }
+    if frames.len() > 0 {
+        buf.push_str("${indent}with in_frames(driver, $fr_list):\n")
+    }
+    if act == "click" {
+        buf.push_str("${inner_indent}wait_clickable(driver, $loc).click()\n")
+    } else if act == "fill" {
+        buf.push_str("${inner_indent}el = wait_visible(driver, $loc); el.clear(); el.send_keys(${exp_expr_py(st.value)})\n")
+    } else if act == "select" {
+        buf.push_str("${inner_indent}select_option(wait_visible(driver, $loc), ${exp_expr_py(st.value)})\n")
+    } else if act == "wait_hidden" {
+        buf.push_str("${inner_indent}WebDriverWait(driver, 8).until(EC.invisibility_of_element_located($loc))\n")
+    } else if act == "assert_visible" {
+        buf.push_str("${inner_indent}wait_visible(driver, $loc, timeout=3)\n")
+    } else if act == "assert_text" {
+        buf.push_str("${inner_indent}assert_element_text(driver, $loc, ${exp_expr_py(st.value)}, 3.0)\n")
+    } else if act == "screenshot" {
+        buf.push_str("${inner_indent}safe_screenshot(driver, $loc, \"step-$step_num.png\")\n")
+    } else if act == "extract_var" {
+        buf.push_str("${inner_indent}vars_map[${exp_py_str(st.value.trim())}] = wait_visible(driver, $loc).text.strip()\n")
+    } else {
+        buf.push_str("${inner_indent}# skipped unsupported action: ${exp_clean_title(act)}\n")
+    }
+}
+
+priv fn export_case_script_selenium_py(title: str, steps: Vec<RecordedStep>) -> str {
+    let safe_title = exp_clean_title(title)
+    let buf = std.bytes.Bytes.with_capacity(5120u64)
+    buf.push_str("#!/usr/bin/env python3\n")
+    buf.push_str("# Generated by autoSkill (native Blood) — Selenium WebDriver (Python)\n")
+    buf.push_str("# Case: $safe_title\n")
+    buf.push_str("from contextlib import contextmanager\n")
+    buf.push_str("import os, re, time\n")
+    buf.push_str("from selenium import webdriver\n")
+    buf.push_str("from selenium.webdriver.chrome.options import Options\n")
+    buf.push_str("from selenium.webdriver.common.action_chains import ActionChains\n")
+    buf.push_str("from selenium.webdriver.common.by import By\n")
+    buf.push_str("from selenium.webdriver.common.keys import Keys\n")
+    buf.push_str("from selenium.webdriver.support import expected_conditions as EC\n")
+    buf.push_str("from selenium.webdriver.support.ui import Select, WebDriverWait\n\n")
+    buf.push_str("vars_map = {}\n")
+    buf.push_str("def require_env(name: str) -> str:\n")
+    buf.push_str("    val = os.environ.get(name, \"\")\n")
+    buf.push_str("    if not val: raise RuntimeError(f\"Missing required env var: {name}\")\n")
+    buf.push_str("    return val\n")
+    buf.push_str("def expand_vars(raw: str) -> str:\n")
+    buf.push_str("    s = re.sub(r\"\\$$\\{ENV:([A-Za-z_][A-Za-z0-9_]*)\\}\", lambda m: require_env(m.group(1)), str(raw))\n")
+    buf.push_str("    return re.sub(r\"\\$$\\{VAR:([A-Za-z_][A-Za-z0-9_]*)\\}\", lambda m: str(vars_map[m.group(1)]), s)\n")
+    buf.push_str("def matches_url_pattern(actual: str, pattern: str) -> bool:\n")
+    buf.push_str("    pat = str(pattern or \"\").strip()\n")
+    buf.push_str("    if not pat: return False\n")
+    buf.push_str("    if \"*\" not in pat: return pat in actual\n")
+    buf.push_str("    idx = 0\n")
+    buf.push_str("    for seg in [p for p in pat.split(\"*\") if p]:\n")
+    buf.push_str("        at = actual.find(seg, idx)\n")
+    buf.push_str("        if at < 0: return False\n")
+    buf.push_str("        idx = at + len(seg)\n    return True\n")
+    buf.push_str("def resolve_semantic_locator(kind: str, val: str):\n")
+    buf.push_str("    q = val.replace(\"'\", \"\\'\")\n")
+    buf.push_str("    if kind == \"label\": return (By.XPATH, f\"//label[contains(normalize-space(.),'{q}')]//input | //input[@aria-label='{q}'] | //textarea[@aria-label='{q}']\")\n")
+    buf.push_str("    if kind == \"role\": return (By.XPATH, f\"//*[@role='{q}'] | //{q}\")\n")
+    buf.push_str("    return (By.XPATH, f\"//*[contains(normalize-space(.),'{q}')]\")\n")
+    buf.push_str("@contextmanager\ndef in_frames(driver, frames):\n")
+    buf.push_str("    driver.switch_to.default_content()\n")
+    buf.push_str("    try:\n")
+    buf.push_str("        for f in frames:\n")
+    buf.push_str("            el = WebDriverWait(driver, 8).until(EC.presence_of_element_located((By.CSS_SELECTOR, f)))\n")
+    buf.push_str("            driver.switch_to.frame(el)\n")
+    buf.push_str("        yield\n    finally:\n        driver.switch_to.default_content()\n")
+    buf.push_str("def wait_visible(driver, loc, timeout=8): return WebDriverWait(driver, timeout).until(EC.visibility_of_element_located(loc))\n")
+    buf.push_str("def wait_clickable(driver, loc, timeout=8): return WebDriverWait(driver, timeout).until(EC.element_to_be_clickable(loc))\n")
+    buf.push_str("def click_if_visible(driver, loc):\n")
+    buf.push_str("    els = driver.find_elements(*loc)\n    if els and els[0].is_displayed(): els[0].click()\n")
+    buf.push_str("def select_option(el, val: str):\n")
+    buf.push_str("    sel = Select(el)\n    try: sel.select_by_value(val)\n    except Exception: sel.select_by_visible_text(val)\n")
+    buf.push_str("def map_key(k: str): return getattr(Keys, k.upper(), k)\n")
+    buf.push_str("def handle_dialog(driver, mode: str, prompt: str):\n")
+    buf.push_str("    alert = WebDriverWait(driver, 5).until(EC.alert_is_present())\n")
+    buf.push_str("    if mode == \"dismiss\": alert.dismiss()\n")
+    buf.push_str("    else:\n        if prompt: alert.send_keys(prompt)\n        alert.accept()\n")
+    buf.push_str("def wait_url_match(driver, pattern: str, timeout_s: float) -> None:\n")
+    buf.push_str("    end = time.time() + timeout_s\n")
+    buf.push_str("    while time.time() < end:\n")
+    buf.push_str("        if matches_url_pattern(driver.current_url, pattern): return\n")
+    buf.push_str("        time.sleep(0.2)\n")
+    buf.push_str("    raise AssertionError(f\"wait_url_failed: expected {pattern}, actual {driver.current_url}\")\n")
+    buf.push_str("def assert_url_match(driver, pattern: str, timeout_s: float) -> None:\n")
+    buf.push_str("    end = time.time() + timeout_s\n")
+    buf.push_str("    while time.time() < end:\n")
+    buf.push_str("        if matches_url_pattern(driver.current_url, pattern): return\n")
+    buf.push_str("        time.sleep(0.2)\n")
+    buf.push_str("    raise AssertionError(f\"assert_url_failed: expected {pattern}, actual {driver.current_url}\")\n")
+    buf.push_str("def assert_element_text(driver, loc, expected: str, timeout_s: float) -> None:\n")
+    buf.push_str("    end = time.time() + timeout_s\n    last = \"\"\n")
+    buf.push_str("    while time.time() < end:\n")
+    buf.push_str("        els = driver.find_elements(*loc)\n")
+    buf.push_str("        last = (els[0].text or els[0].get_attribute(\"textContent\") or \"\") if els else \"\"\n")
+    buf.push_str("        if expected in last: return\n")
+    buf.push_str("        time.sleep(0.2)\n")
+    buf.push_str("    raise AssertionError(f\"assert_text_failed: expected {expected!r}, actual {last[:140]!r}\")\n")
+    buf.push_str("def safe_screenshot(driver, loc, path: str) -> None:\n")
+    buf.push_str("    try: wait_visible(driver, loc, timeout=3).screenshot(path)\n    except Exception: driver.save_screenshot(path)\n\n")
+    buf.push_str("def run() -> None:\n")
+    buf.push_str("    opts = Options()\n")
+    buf.push_str("    if os.environ.get(\"HEADLESS\", \"1\") != \"0\": opts.add_argument(\"--headless=new\")\n")
+    buf.push_str("    opts.add_argument(\"--window-size=1280,900\")\n")
+    buf.push_str("    driver = webdriver.Chrome(options=opts)\n")
+    buf.push_str("    try:\n")
+    let (body_steps, cleanups) = exp_split_steps_and_cleanups(steps)
+    let i: u64 = 0
+    while i < body_steps.len() { exp_push_sel_step_py(mut buf, body_steps[i], i + 1, "        "); i += 1 }
+    buf.push_str("    finally:\n")
+    let ci: u64 = 0
+    while ci < cleanups.len() { exp_push_sel_step_py(mut buf, cleanups[ci], body_steps.len() + ci + 1, "        "); ci += 1 }
+    buf.push_str("        driver.quit()\n\nif __name__ == \"__main__\":\n    run()\n")
+    buf.to_str() ?? ""
+}
+
+priv fn exp_push_sel_step_js(mut buf: std.bytes.Bytes, st: RecordedStep, step_num: u64, indent: str) {
+    let act = std.text.ascii_lower_str(st.action.trim())
+    if act == "setup" {
+        buf.push_str("${indent}vars[${exp_js_str(st.target.trim())}] = ${exp_expr_js(st.value)};\n")
+        return
+    }
+    if act == "goto" {
+        buf.push_str("${indent}await driver.switchTo().defaultContent();\n")
+        buf.push_str("${indent}await driver.get(${exp_expr_js(st.value)});\n")
+        return
+    }
+    if act == "reload" {
+        buf.push_str("${indent}await driver.navigate().refresh();\n")
+        return
+    }
+    if act == "wait" {
+        let ms = parse_bounded_wait_ms(st.value) ?? 500
+        buf.push_str("${indent}await driver.sleep($ms);\n")
+        return
+    }
+    if act == "wait_idle" {
+        buf.push_str("${indent}await driver.wait(async () => (await driver.executeScript('return document.readyState')) === 'complete', 10000);\n")
+        return
+    }
+    if act == "wait_url" {
+        buf.push_str("${indent}await waitUrlMatch(driver, ${exp_expr_js(st.value)}, 8000);\n")
+        return
+    }
+    if act == "assert_url" {
+        buf.push_str("${indent}await assertUrlMatch(driver, ${exp_expr_js(st.value)}, 3000);\n")
+        return
+    }
+    if act == "press" {
+        buf.push_str("${indent}await driver.actions().sendKeys(Key[${exp_js_str(std.text.ascii_upper_str(st.value))}] || ${exp_expr_js(st.value)}).perform();\n")
+        return
+    }
+    if act == "dialog" {
+        let mode = std.text.ascii_lower_str(st.value.trim())
+        buf.push_str("${indent}await handleDialog(driver, ${exp_js_str(mode)}, ${exp_expr_js(st.target.trim())});\n")
+        return
+    }
+    if act == "dismiss_modal" {
+        if st.target.trim() != "" {
+            let (frames, leaf) = ab_split_frame_chain(st.target)
+            let loc = exp_sel_locator_js(st.by, leaf)
+            buf.push_str("${indent}await withFrames(driver, ${std.json.encode(frames)}, async () => { await clickIfVisible(driver, $loc); });\n")
+        } else {
+            buf.push_str("${indent}await driver.actions().sendKeys(Key.ESCAPE).perform();\n")
+        }
+        return
+    }
+    let (frames, leaf) = ab_split_frame_chain(st.target)
+    let loc = exp_sel_locator_js(st.by, leaf)
+    let body = if act == "click" {
+        "await (await waitVisible(driver, $loc)).click();"
+    } else if act == "fill" {
+        "const el = await waitVisible(driver, $loc); await el.clear(); await el.sendKeys(${exp_expr_js(st.value)});"
+    } else if act == "select" {
+        "await selectOption(driver, await waitVisible(driver, $loc), ${exp_expr_js(st.value)});"
+    } else if act == "wait_hidden" {
+        "await waitHidden(driver, $loc, 8000);"
+    } else if act == "assert_visible" {
+        "await waitVisible(driver, $loc, 3000);"
+    } else if act == "assert_text" {
+        "await assertElementText(driver, $loc, ${exp_expr_js(st.value)}, 3000);"
+    } else if act == "screenshot" {
+        "await safeScreenshot(driver, $loc, 'step-$step_num.png');"
+    } else if act == "extract_var" {
+        "vars[${exp_js_str(st.value.trim())}] = (await (await waitVisible(driver, $loc)).getText()).trim();"
+    } else {
+        "// skipped unsupported action: ${exp_clean_title(act)}"
+    }
+    if frames.len() > 0 {
+        buf.push_str("${indent}await withFrames(driver, ${std.json.encode(frames)}, async () => { $body });\n")
+    } else {
+        buf.push_str("${indent}$body\n")
+    }
+}
+
+priv fn export_case_script_selenium_js(title: str, steps: Vec<RecordedStep>) -> str {
+    let safe_title = exp_clean_title(title)
+    let buf = std.bytes.Bytes.with_capacity(5120u64)
+    buf.push_str("// Generated by autoSkill (native Blood) — Selenium WebDriver (Node.js ESM)\n")
+    buf.push_str("// Case: $safe_title\n")
+    buf.push_str("import fs from 'node:fs';\n")
+    buf.push_str("import { Builder, By, Key, until } from 'selenium-webdriver';\n")
+    buf.push_str("import chrome from 'selenium-webdriver/chrome.js';\n\n")
+    buf.push_str("const vars = Object.create(null);\n")
+    buf.push_str("function requireEnv(name) {\n")
+    buf.push_str("  const v = process.env[name];\n")
+    buf.push_str("  if (v === undefined || v === '') throw new Error(`Missing required env var: $${name}`);\n")
+    buf.push_str("  return v;\n}\n")
+    buf.push_str("function expandVars(raw) {\n")
+    buf.push_str("  return String(raw)\n")
+    buf.push_str("    .replace(/\\$$\\{ENV:([A-Za-z_][A-Za-z0-9_]*)\\}/g, (_, k) => requireEnv(k))\n")
+    buf.push_str("    .replace(/\\$$\\{VAR:([A-Za-z_][A-Za-z0-9_]*)\\}/g, (_, k) => {\n")
+    buf.push_str("      if (!(k in vars)) throw new Error(`Missing runtime var: $${k}`);\n")
+    buf.push_str("      return String(vars[k]);\n    });\n}\n")
+    buf.push_str("function matchesUrlPattern(actual, pattern) {\n")
+    buf.push_str("  const pat = String(pattern || '').trim();\n")
+    buf.push_str("  if (!pat) return false;\n")
+    buf.push_str("  if (!pat.includes('*')) return actual.includes(pat);\n")
+    buf.push_str("  let idx = 0;\n")
+    buf.push_str("  for (const seg of pat.split('*').filter(Boolean)) {\n")
+    buf.push_str("    const at = actual.indexOf(seg, idx);\n")
+    buf.push_str("    if (at < 0) return false;\n")
+    buf.push_str("    idx = at + seg.length;\n  }\n  return true;\n}\n")
+    buf.push_str("function resolveSemanticBy(kind, val) {\n")
+    buf.push_str("  const q = String(val).replace(/'/g, \"\\\\'\");\n")
+    buf.push_str("  if (kind === 'label') return By.xpath(`//label[contains(normalize-space(.),'$${q}')]//input | //input[@aria-label='$${q}'] | //textarea[@aria-label='$${q}']`);\n")
+    buf.push_str("  if (kind === 'role') return By.xpath(`//*[@role='$${q}'] | //$${q}`);\n")
+    buf.push_str("  return By.xpath(`//*[contains(normalize-space(.),'$${q}')]`);\n}\n")
+    buf.push_str("async function withFrames(driver, frames, fn) {\n")
+    buf.push_str("  await driver.switchTo().defaultContent();\n  try {\n")
+    buf.push_str("    for (const f of frames) { const el = await driver.wait(until.elementLocated(By.css(f)), 8000); await driver.switchTo().frame(el); }\n")
+    buf.push_str("    return await fn();\n  } finally { await driver.switchTo().defaultContent(); }\n}\n")
+    buf.push_str("async function waitVisible(driver, loc, timeout = 8000) {\n")
+    buf.push_str("  const el = await driver.wait(until.elementLocated(loc), timeout);\n")
+    buf.push_str("  return driver.wait(until.elementIsVisible(el), timeout);\n}\n")
+    buf.push_str("async function waitHidden(driver, loc, timeout = 8000) {\n")
+    buf.push_str("  const deadline = Date.now() + timeout;\n")
+    buf.push_str("  while (Date.now() < deadline) {\n")
+    buf.push_str("    const els = await driver.findElements(loc);\n")
+    buf.push_str("    if (els.length === 0 || !(await els[0].isDisplayed().catch(() => false))) return;\n")
+    buf.push_str("    await driver.sleep(200);\n  }\n")
+    buf.push_str("  throw new Error('wait_hidden_failed: element still visible');\n}\n")
+    buf.push_str("async function clickIfVisible(driver, loc) {\n")
+    buf.push_str("  const els = await driver.findElements(loc);\n  if (els.length && (await els[0].isDisplayed().catch(() => false))) await els[0].click();\n}\n")
+    buf.push_str("async function selectOption(driver, el, val) {\n")
+    buf.push_str("  await driver.executeScript('const s=arguments[0],v=arguments[1]; for (const o of s.options) { if (o.value===v||o.text.trim()===v) { s.value=o.value; s.dispatchEvent(new Event(\"change\",{bubbles:true})); return; } } throw new Error(\"option_not_found:\" + v);', el, val);\n}\n")
+    buf.push_str("async function handleDialog(driver, mode, prompt) {\n")
+    buf.push_str("  const alert = await driver.wait(until.alertIsPresent(), 5000);\n")
+    buf.push_str("  if (mode === 'dismiss') await alert.dismiss();\n")
+    buf.push_str("  else { if (prompt) await alert.sendKeys(prompt); await alert.accept(); }\n}\n")
+    buf.push_str("async function waitUrlMatch(driver, pattern, timeoutMs) {\n")
+    buf.push_str("  const deadline = Date.now() + timeoutMs;\n")
+    buf.push_str("  while (Date.now() < deadline) {\n")
+    buf.push_str("    if (matchesUrlPattern(await driver.getCurrentUrl(), pattern)) return;\n")
+    buf.push_str("    await driver.sleep(200);\n  }\n")
+    buf.push_str("  throw new Error(`wait_url_failed: expected $${pattern}, actual $${await driver.getCurrentUrl()}`);\n}\n")
+    buf.push_str("async function assertUrlMatch(driver, pattern, timeoutMs) {\n")
+    buf.push_str("  const deadline = Date.now() + timeoutMs;\n")
+    buf.push_str("  while (Date.now() < deadline) {\n")
+    buf.push_str("    if (matchesUrlPattern(await driver.getCurrentUrl(), pattern)) return;\n")
+    buf.push_str("    await driver.sleep(200);\n  }\n")
+    buf.push_str("  throw new Error(`assert_url_failed: expected $${pattern}, actual $${await driver.getCurrentUrl()}`);\n}\n")
+    buf.push_str("async function assertElementText(driver, loc, expected, timeoutMs) {\n")
+    buf.push_str("  const deadline = Date.now() + timeoutMs;\n  let last = '';\n")
+    buf.push_str("  while (Date.now() < deadline) {\n")
+    buf.push_str("    const els = await driver.findElements(loc);\n")
+    buf.push_str("    last = els.length ? String(await els[0].getText().catch(() => '')) : '';\n")
+    buf.push_str("    if (last.includes(expected)) return;\n")
+    buf.push_str("    await driver.sleep(200);\n  }\n")
+    buf.push_str("  throw new Error(`assert_text_failed: expected \"$${expected}\", actual \"$${last.slice(0, 140)}\"`);\n}\n")
+    buf.push_str("async function safeScreenshot(driver, loc, outPath) {\n")
+    buf.push_str("  const b64 = await (async () => { try { return await (await waitVisible(driver, loc, 3000)).takeScreenshot(); } catch { return await driver.takeScreenshot(); } })();\n")
+    buf.push_str("  fs.writeFileSync(outPath, Buffer.from(b64, 'base64'));\n}\n\n")
+    buf.push_str("async function run() {\n")
+    buf.push_str("  const opts = new chrome.Options();\n")
+    buf.push_str("  if (process.env.HEADLESS !== '0') opts.addArguments('--headless=new');\n")
+    buf.push_str("  opts.addArguments('--window-size=1280,900');\n")
+    buf.push_str("  const driver = await new Builder().forBrowser('chrome').setChromeOptions(opts).build();\n")
+    buf.push_str("  try {\n")
+    let (body_steps, cleanups) = exp_split_steps_and_cleanups(steps)
+    let i: u64 = 0
+    while i < body_steps.len() { exp_push_sel_step_js(mut buf, body_steps[i], i + 1, "    "); i += 1 }
+    buf.push_str("  } finally {\n")
+    let ci: u64 = 0
+    while ci < cleanups.len() { exp_push_sel_step_js(mut buf, cleanups[ci], body_steps.len() + ci + 1, "    "); ci += 1 }
+    buf.push_str("    await driver.quit();\n  }\n}\n\n")
+    buf.push_str("run().catch((err) => { console.error(err); process.exit(1); });\n")
+    buf.to_str() ?? ""
+}
+
+priv fn export_case_script(framework: str, lang: str, title: str, steps: Vec<RecordedStep>) -> Option<str> {
+    let fw = std.text.ascii_lower_str(framework.trim())
+    let lg = std.text.ascii_lower_str(lang.trim())
+    if fw == "playwright" {
+        if lg == "" || lg == "js" || lg == "mjs" { return .Some(export_case_script_playwright_js(title, steps)) }
+        if lg == "py" || lg == "python" { return .Some(export_case_script_playwright_py(title, steps)) }
+        return .None
+    }
+    if fw == "selenium" {
+        if lg == "" || lg == "py" || lg == "python" { return .Some(export_case_script_selenium_py(title, steps)) }
+        if lg == "js" || lg == "mjs" { return .Some(export_case_script_selenium_js(title, steps)) }
+        return .None
+    }
+    .None
+}
+
+priv fn latest_finalized_recording_for_case(state: PersistedState, pid: str, cid: str) -> Option<RecordingSession> {
+    let i = state.recordings.len()
+    while i > 0 {
+        i -= 1
+        let r = state.recordings[i]
+        if r.project_id == pid && r.case_id == cid && r.status == "finalized" {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+priv fn case_export_cli(args: Vec<str>, state: PersistedState) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 5 {
+        let _ = write_json_line("{\"ok\":false,\"error\":\"usage: autoskill case export <project> <case_id> <playwright|selenium> [--lang js|py] [--out <file>] [--json]\"}")
+        return 2
+    }
+    let pid = args[2].trim()
+    let cid = args[3].trim()
+    let fw = std.text.ascii_lower_str(args[4].trim())
+    if !is_valid_id(pid) || !is_valid_id(cid) || (fw != "playwright" && fw != "selenium") {
+        let _ = write_json_line("{\"ok\":false,\"error\":\"invalid_export_args\"}")
+        return 2
+    }
+    let lang = if fw == "playwright" { "js" } else { "py" }
+    let out_file = ""
+    let as_json = false
+    let i: u64 = 5
+    while i < args.len() {
+        let a = args[i]
+        if a == "--lang" && i + 1 < args.len() {
+            lang = std.text.ascii_lower_str(args[i + 1].trim())
+            i += 2
+        } else if a == "--out" && i + 1 < args.len() {
+            out_file = args[i + 1].trim().clone()
+            i += 2
+        } else if a == "--json" {
+            as_json = true
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    if find_case_index(state.cases, pid, cid) is .None {
+        let _ = write_json_line("{\"ok\":false,\"error\":\"case_not_found\",\"project_id\":${std.json.encode(pid)},\"case_id\":${std.json.encode(cid)}}")
+        return 1
+    }
+    let .Some(rec) = latest_finalized_recording_for_case(state, pid, cid) else {
+        let _ = write_json_line("{\"ok\":false,\"error\":\"finalized_recording_not_found\",\"project_id\":${std.json.encode(pid)},\"case_id\":${std.json.encode(cid)}}")
+        return 1
+    }
+    if rec.steps.len() == 0 {
+        let _ = write_json_line("{\"ok\":false,\"error\":\"recording_has_no_steps\"}")
+        return 2
+    }
+    let .Some(code) = export_case_script(fw, lang, rec.title, rec.steps) else {
+        let _ = write_json_line("{\"ok\":false,\"error\":\"unsupported_export_format\",\"framework\":${std.json.encode(fw)},\"lang\":${std.json.encode(lang)}}")
+        return 2
+    }
+    if out_file != "" {
+        let wrote = try { std.sys.Fs.write_atomic(out_file, code)?; true } catch { std.sys.IoError { .. } => false }
+        if !wrote {
+            let _ = write_json_line("{\"ok\":false,\"error\":\"export_file_write_failed\",\"out_file\":${std.json.encode(out_file)}}")
+            return 3
+        }
+        return write_json_line("{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"case_id\":${std.json.encode(cid)},\"recording_id\":${std.json.encode(rec.id)},\"framework\":${std.json.encode(fw)},\"lang\":${std.json.encode(lang)},\"steps\":${rec.steps.len()},\"out_file\":${std.json.encode(out_file)}}")
+    }
+    if as_json {
+        return write_json_line("{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"case_id\":${std.json.encode(cid)},\"recording_id\":${std.json.encode(rec.id)},\"framework\":${std.json.encode(fw)},\"lang\":${std.json.encode(lang)},\"steps\":${rec.steps.len()},\"script\":${std.json.encode(code)}}")
+    }
+    std.sys.Stdio.write_out(code) catch { std.sys.IoError { .. } => return 1 }
+    0
+}

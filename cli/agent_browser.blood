@@ -366,6 +366,11 @@ priv fn ab_visible_bool_js(by: str, target: str) -> str {
     "(() => { const res = $loc; if (res && res.frame_missing > 0) return 'frame_not_ready:' + res.frame_missing; if (!res || !res.el) return 'false'; const el = res.el; const r = el.getBoundingClientRect(); const cs = el.ownerDocument.defaultView.getComputedStyle(el); return (r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none' && !el.closest('[hidden],[inert],[aria-hidden=true]')) ? 'true' : 'false'; })()"
 }
 
+priv fn ab_hidden_bool_js(by: str, target: str) -> str {
+    let loc = pw_locator_js(by, target)
+    "(() => { const res = $loc; if (res && res.frame_missing > 0) return 'frame_not_ready:' + res.frame_missing; if (!res || !res.el) return 'true'; const el = res.el; const r = el.getBoundingClientRect(); const cs = el.ownerDocument.defaultView.getComputedStyle(el); return (r.width <= 0 || r.height <= 0 || cs.visibility === 'hidden' || cs.display === 'none' || !!el.closest('[hidden],[inert],[aria-hidden=true]')) ? 'true' : 'false'; })()"
+}
+
 priv fn ab_get_text_js(by: str, target: str) -> str {
     let loc = pw_locator_js(by, target)
     "(() => { const res = $loc; if (!res) return 'element_not_found'; if (res.frame_missing > 0) return 'frame_not_ready:' + res.frame_missing; if (!res.el) throw Error('element not found'); return String(res.el.innerText ?? res.el.textContent ?? ''); })()"
@@ -447,7 +452,12 @@ priv fn ab_step_action_args(step: RecordedStep, leaf_target: str, is_first_goto:
     }
     if act == "wait_hidden" {
         if !ab_is_stable_locator(step.by, leaf_target) { return [] }
-        let .Some(sel) = ab_css_selector_for_locator(step.by, leaf_target.trim()) else { return [] }
+        let b = std.text.ascii_lower_str(step.by.trim())
+        let leaf = leaf_target.trim()
+        if b == "role" || b == "label" || b == "text" {
+            return ["eval", ab_hidden_bool_js(b, leaf)]
+        }
+        let .Some(sel) = ab_css_selector_for_locator(b, leaf) else { return [] }
         return ["wait", sel, "--state", "hidden"]
     }
     if act == "press" {

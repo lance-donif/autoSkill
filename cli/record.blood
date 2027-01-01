@@ -166,6 +166,14 @@ priv fn compile_recording_script(title: str, steps: Vec<RecordedStep>) -> str {
             }
         } else if act == "wait" {
             out.push("agent-browser wait ${st.value.trim()}\n")
+        } else if act == "assert_url" {
+            let expr = url_assert_js(st.value)
+            let js = "(async () => { const result = await ($expr)(); if (result !== 'autoskill:verified') throw Error('assert_url: ' + result); return result; })()"
+            out.push("agent-browser eval ${command_arg(js)}\n")
+        } else if act == "assert_text" {
+            let expr = text_js(st)
+            let js = "(async () => { const result = await ($expr)(); if (result !== 'autoskill:verified') throw Error('assert_text: ' + result); return result; })()"
+            out.push("agent-browser eval ${command_arg(js)}\n")
         } else if act == "goto" {
             let is_first = !saw_goto
             saw_goto = true
@@ -173,12 +181,12 @@ priv fn compile_recording_script(title: str, steps: Vec<RecordedStep>) -> str {
             out.push(format_ab_cmd_line(gcmd))
         } else {
             let cmds = ab_step_to_commands(st, "", false, false)
-            if cmds.len() > 0 {
+            if cmds.len() > 0 && !(act == "wait_hidden" && (st.by == "role" || st.by == "label" || st.by == "text" || st.target.contains(">>"))) {
                 for c in cmds { out.push(format_ab_cmd_line(c)) }
             } else {
                 let expr = if act == "dismiss_modal" { dismiss_modal_js(st) }
                     else if act == "assert_visible" { visible_js(st) }
-                    else if act == "assert_text" { text_js(st) }
+                    else if act == "wait_hidden" { hidden_js(st) }
                     else { interaction_js(st, st.value) }
                 let js = if act == "dismiss_modal" { expr } else { "(async () => { const result = await ($expr)(); if (!['ok','dismissed','noop','autoskill:verified'].includes(result)) throw Error('$act: ' + result); return result; })()" }
                 out.push("agent-browser eval ${command_arg(js)}\n")

@@ -82,6 +82,7 @@ priv fn skills_doc_core(full: bool) -> str {
         buf.push_str("autoskill serve [端口] [最大请求数]\n")
         buf.push_str("autoskill project list\n")
         buf.push_str("autoskill context [项目ID]\n")
+        buf.push_str("autoskill case export <项目ID> <用例ID> <playwright|selenium> [--lang js|py] [--out <文件>]\n")
         buf.push_str("autoskill case lint-ast <文件或JSON>\n")
         buf.push_str("autoskill record start <录制ID> <项目ID> <用例ID> \"<目的>\"\n")
         buf.push_str("autoskill locator-lock <项目ID> <页面或URL...>\n")

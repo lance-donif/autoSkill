@@ -101,8 +101,10 @@ priv fn interaction_js(st: RecordedStep, step_val: str) -> str {
         "el.click(); return 'ok';"
     } else if act == "fill" {
         "el.value = $val; el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true})); return 'ok';"
-    } else {
+    } else if act == "select" {
         "el.value = $val; el.dispatchEvent(new Event('change',{bubbles:true})); return 'ok';"
+    } else {
+        "return 'unsupported_interaction';"
     }
     "async () => { const deadline = Date.now() + 4000; let last = 'element_not_found'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (res && res.el) { const el = res.el; $act_js } else { last = 'element_not_found'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
 }
@@ -112,10 +114,20 @@ priv fn visible_js(st: RecordedStep) -> str {
     "async () => { const deadline = Date.now() + 4000; let last = 'assert_visible_failed'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (res && res.el) { const el = res.el; const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); if (r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none') return 'autoskill:verified'; last = 'assert_visible_failed'; } else { last = 'element_not_found'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
 }
 
+priv fn hidden_js(st: RecordedStep) -> str {
+    let loc = pw_locator_js(st.by, st.target)
+    "async () => { const deadline = Date.now() + 4000; let last = 'wait_hidden_failed'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (!res || !res.el) { return 'autoskill:verified'; } else { const el = res.el; const r = el.getBoundingClientRect(); const cs = (el.ownerDocument.defaultView || window).getComputedStyle(el); if (r.width <= 0 || r.height <= 0 || cs.visibility === 'hidden' || cs.display === 'none' || !!el.closest('[hidden],[inert],[aria-hidden=true]')) return 'autoskill:verified'; last = 'wait_hidden_failed'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
+}
+
 priv fn text_js(st: RecordedStep) -> str {
     let loc = pw_locator_js(st.by, st.target)
     let expected = std.json.encode(st.value)
     "async () => { const deadline = Date.now() + 4000; let last = 'element_not_found'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (res && res.el) { const el = res.el; const t = (el.innerText || el.textContent || ''); if (t.includes($expected)) return 'autoskill:verified'; last = 'text_mismatch'; } else { last = 'element_not_found'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
+}
+
+priv fn url_assert_js(expected: str) -> str {
+    let exp_json = std.json.encode(expected.trim())
+    "async () => { const pat = $exp_json; const parts = pat.split('*').filter(Boolean); const match = (u) => { if (!pat.includes('*')) return u.includes(pat); let idx = 0; for (const p of parts) { const at = u.indexOf(p, idx); if (at < 0) return false; idx = at + p.length; } return true; }; const deadline = Date.now() + 3000; while (Date.now() < deadline) { if (match(location.href)) return 'autoskill:verified'; await new Promise(r => setTimeout(r, 120)); } return 'url_mismatch:' + location.href; }"
 }
 
 priv fn classify_ui_error_code(act: str, timed_out: bool, r_out: str, r_err: str) -> str {
@@ -283,7 +295,7 @@ priv fn replay_exec_with_frame_fallback(
 ) -> (bool, bool, str, str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     // For iframe >> reads/assertions, evaluate directly inside the target frame document so
     // a trailing `frame main` reset command never overwrites stdout.
-    if (act == "assert_text" || act == "assert_visible") && expanded_step.target.contains(">>") {
+    if (act == "assert_text" || act == "assert_visible" || act == "wait_hidden") && expanded_step.target.contains(">>") {
         if try_frame_eval_fallback(act, expanded_step, session, timeout_ns) is .Some((fb_ok, fb_to, fb_out, fb_err)) {
             return (fb_ok, fb_to, fb_out, fb_err, true)
         }
@@ -318,6 +330,8 @@ priv fn try_frame_eval_fallback(
     if !ab_is_stable_locator(expanded_step.by, expanded_step.target) { return .None }
     let js = if act == "assert_visible" {
         ab_visible_bool_js(expanded_step.by, expanded_step.target)
+    } else if act == "wait_hidden" {
+        ab_hidden_bool_js(expanded_step.by, expanded_step.target)
     } else if act == "assert_text" {
         ab_get_text_js(expanded_step.by, expanded_step.target)
     } else if act == "click" || act == "fill" || act == "select" {
@@ -460,10 +474,11 @@ priv fn run_ui_leaf_step(
         let detail = if r_err.trim() != "" { r_err } else { r_out }
         return (false, fc.clone(), format_ui_failure(step_num, st, fc, detail), "")
     }
-    if act == "assert_visible" || act == "assert_text" || act == "assert_url" || act == "wait_url" {
+    let wait_hidden_poll = act == "wait_hidden" && (expanded_step.by == "role" || expanded_step.by == "label" || expanded_step.by == "text" || expanded_step.target.contains(">>"))
+    if act == "assert_visible" || act == "assert_text" || act == "assert_url" || act == "wait_url" || wait_hidden_poll {
         let timeout_ns: u64 = 15_000_000_000
         let is_url = act == "assert_url" || act == "wait_url"
-        let err_code = if act == "wait_url" { "wait_url_failed" } else if act == "assert_url" { "assert_url_failed" } else if act == "assert_text" { "assert_text_failed" } else { "assert_visible_failed" }
+        let err_code = if act == "wait_url" { "wait_url_failed" } else if act == "assert_url" { "assert_url_failed" } else if act == "assert_text" { "assert_text_failed" } else if act == "wait_hidden" { "wait_hidden_failed" } else { "assert_visible_failed" }
         if (act == "assert_text" || is_url) && step_val.trim() == "" {
             let msg = if is_url { "expected url pattern is empty" } else { "expected text is empty after expansion" }
             return (false, err_code.clone(), format_ui_failure(step_num, st, err_code, msg), "")
@@ -479,10 +494,10 @@ priv fn run_ui_leaf_step(
         if cmds.len() == 0 {
             return (false, "unstable_or_invalid_locator", format_ui_failure(step_num, st, "unstable_or_invalid_locator", step_target), "")
         }
-        let max_polls: u64 = if act == "wait_url" { 32 } else { 12 }
+        let max_polls: u64 = if act == "wait_url" || act == "wait_hidden" { 32 } else { 12 }
         let attempt: u64 = 0
         let last_fc = err_code.clone()
-        let last_detail = if is_url { "expected url not matched" } else if act == "assert_text" { "expected text not found" } else { "element not visible" }
+        let last_detail = if is_url { "expected url not matched" } else if act == "assert_text" { "expected text not found" } else if act == "wait_hidden" { "element still visible" } else { "element not visible" }
         while attempt < max_polls {
             let (r_ok, r_to, r_out, r_err, used_frame_fb) = if is_url {
                 let (ok, to, out, err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
@@ -492,15 +507,15 @@ priv fn run_ui_leaf_step(
             }
             if r_ok {
                 let actual_raw = ui_unquote_eval_text(r_out)
-                if act == "assert_visible" {
-                    let vis_val = actual_raw.trim()
-                    if vis_val == "true" { return (true, "", "", "") }
-                    if vis_val.starts_with("frame_not_ready") {
-                        last_fc = classify_ui_error_code(act, false, vis_val, "")
-                        last_detail = vis_val
+                if act == "assert_visible" || act == "wait_hidden" {
+                    let bool_val = actual_raw.trim()
+                    if bool_val == "true" { return (true, "", "", "") }
+                    if bool_val.starts_with("frame_not_ready") {
+                        last_fc = classify_ui_error_code(act, false, bool_val, "")
+                        last_detail = bool_val
                     } else {
-                        last_fc = "assert_visible_failed"
-                        last_detail = "element not visible: $vis_val"
+                        last_fc = err_code.clone()
+                        last_detail = if act == "wait_hidden" { "element still visible: $bool_val" } else { "element not visible: $bool_val" }
                     }
                 } else if act == "assert_text" {
                     if used_frame_fb && (actual_raw == "element_not_found" || actual_raw.starts_with("frame_not_ready")) {
@@ -530,7 +545,7 @@ priv fn run_ui_leaf_step(
             attempt += 1
             if attempt < max_polls { std.sys.Clock.sleep(std.time.millis(250)) }
         }
-        return replay_finish_poll_fail(ctx.session, step_num, st, last_fc, last_detail, act != "assert_visible")
+        return replay_finish_poll_fail(ctx.session, step_num, st, last_fc, last_detail, act != "assert_visible" && act != "wait_hidden")
     }
     let timeout_ns: u64 = if act == "goto" || act == "reload" { 30_000_000_000 } else { 15_000_000_000 }
     let is_first_goto = act == "goto" && !saw_goto
