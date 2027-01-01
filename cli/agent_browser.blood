@@ -366,6 +366,21 @@ priv fn ab_visible_bool_js(by: str, target: str) -> str {
     "(() => { const res = $loc; if (res && res.frame_missing > 0) return 'frame_not_ready:' + res.frame_missing; if (!res || !res.el) return 'false'; const el = res.el; const r = el.getBoundingClientRect(); const cs = el.ownerDocument.defaultView.getComputedStyle(el); return (r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none' && !el.closest('[hidden],[inert],[aria-hidden=true]')) ? 'true' : 'false'; })()"
 }
 
+/// One-shot dialog pre-arm: the NEXT `alert`/`confirm`/`prompt` raised by the top page or
+/// any same-origin iframe is answered (accept / dismiss, optional prompt text) without a
+/// blocking native dialog, then the original functions are restored. A `dialog` step must
+/// therefore be recorded BEFORE the action that triggers the dialog (Playwright semantics).
+priv fn ab_dialog_arm_js(mode: str, prompt_text: str) -> str {
+    let accept = if mode == "dismiss" { "false" } else { "true" }
+    let ptxt = std.json.encode(prompt_text)
+    "(() => { const accept = $accept; const txt = $ptxt; ${ab_dialog_arm_core_js()} })()"
+}
+
+/// Shared body: expects `accept` (bool) and `txt` (string) in scope; returns 'dialog_armed'.
+priv fn ab_dialog_arm_core_js() -> str {
+    "const wins = [window]; try { for (let i = 0; i < window.frames.length; i++) { try { void window.frames[i].document; wins.push(window.frames[i]); } catch (e) {} } } catch (e) {} let used = false; const saved = wins.map(w => [w, w.alert, w.confirm, w.prompt]); const restore = () => { for (const s of saved) { s[0].alert = s[1]; s[0].confirm = s[2]; s[0].prompt = s[3]; } }; for (const w of wins) { w.alert = function () { if (!used) { used = true; restore(); } }; w.confirm = function () { if (!used) { used = true; restore(); } return accept; }; w.prompt = function (m, d) { if (!used) { used = true; restore(); } return accept ? (txt !== '' ? txt : (d === undefined ? '' : String(d))) : null; }; } return 'dialog_armed';"
+}
+
 priv fn ab_hidden_bool_js(by: str, target: str) -> str {
     let loc = pw_locator_js(by, target)
     "(() => { const res = $loc; if (res && res.frame_missing > 0) return 'frame_not_ready:' + res.frame_missing; if (!res || !res.el) return 'true'; const el = res.el; const r = el.getBoundingClientRect(); const cs = el.ownerDocument.defaultView.getComputedStyle(el); return (r.width <= 0 || r.height <= 0 || cs.visibility === 'hidden' || cs.display === 'none' || !!el.closest('[hidden],[inert],[aria-hidden=true]')) ? 'true' : 'false'; })()"
@@ -454,11 +469,9 @@ priv fn ab_step_action_args(step: RecordedStep, leaf_target: str, is_first_goto:
         if !ab_is_stable_locator(step.by, leaf_target) { return [] }
         let b = std.text.ascii_lower_str(step.by.trim())
         let leaf = leaf_target.trim()
-        if b == "role" || b == "label" || b == "text" {
-            return ["eval", ab_hidden_bool_js(b, leaf)]
-        }
-        let .Some(sel) = ab_css_selector_for_locator(b, leaf) else { return [] }
-        return ["wait", sel, "--state", "hidden"]
+        // agent-browser treats `--state` globally as a storage-state file path, so wait_hidden
+        // always polls via read-only eval JS instead of `wait <sel> --state hidden`.
+        return ["eval", ab_hidden_bool_js(b, leaf)]
     }
     if act == "press" {
         let k = step.value.trim()
@@ -467,14 +480,8 @@ priv fn ab_step_action_args(step: RecordedStep, leaf_target: str, is_first_goto:
     }
     if act == "dialog" {
         let mode = std.text.ascii_lower_str(step.value.trim())
-        if mode == "dismiss" { return ["dialog", "dismiss"] }
-        let args: Vec<str> = ["dialog", "accept"]
-        let ptxt = leaf_target.trim()
-        if ptxt != "" {
-            if ptxt.starts_with("-") { return [] }
-            args.push(ptxt.clone())
-        }
-        return args
+        if mode != "accept" && mode != "dismiss" { return [] }
+        return ["eval", ab_dialog_arm_js(mode, leaf_target.trim())]
     }
     if act == "screenshot" {
         let args: Vec<str> = ["screenshot"]

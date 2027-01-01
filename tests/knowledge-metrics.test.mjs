@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { mkdtempSync, openSync, closeSync, rmSync } from 'node:fs';
@@ -8,6 +8,10 @@ import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { promisify } from 'node:util';
+import { holdFlock } from './support/flock-holder.mjs';
+
+const execFileAsync = promisify(execFile);
 
 const BIN = resolve(process.env.AUTOSKILL_BLOOD_BIN || 'autoskill-blood');
 const PERIOD = '2026-12';
@@ -76,25 +80,19 @@ test('T06-R1: boundary checks, lock-free reads under held .kb.lock, and rollback
 
   // Hold an exclusive flock on `.kb.lock` externally; metrics HTTP & CLI MUST NOT block or return 409 kb_busy.
   const lockPath = join(dir, '.kb.lock');
-  const fd = openSync(lockPath, 'a+');
+  closeSync(openSync(lockPath, 'a+'));
+  const holder = await holdFlock(lockPath);
   try {
-    execFileSync('python3', ['-c', `
-import fcntl, json, subprocess, urllib.request, sys
-fd = open(sys.argv[1], 'a+')
-fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-try:
-    with urllib.request.urlopen(sys.argv[2], timeout=5) as r:
-        assert r.status == 200
-        body = json.loads(r.read().decode())
-        assert body['status'] == 'unknown'
-    out = subprocess.check_output([sys.argv[3], 'kb', 'metrics', 'p1', '--period', '2026-12'], env={**dict(__import__('os').environ), 'AUTOSKILL_DATA_DIR': sys.argv[4]}, timeout=5)
-    assert json.loads(out.decode())['status'] == 'unknown'
-finally:
-    fcntl.flock(fd, fcntl.LOCK_UN)
-    fd.close()
-`, lockPath, `${srv.base}/api/projects/p1/knowledge/metrics?period=2026-12`, BIN, dir], { timeout: 15000 });
+    const res = await fetch(`${srv.base}/api/projects/p1/knowledge/metrics?period=2026-12`, { signal: AbortSignal.timeout(5000) });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).status, 'unknown');
+    const { stdout } = await execFileAsync(BIN, ['kb', 'metrics', 'p1', '--period', '2026-12'], {
+      env: { ...process.env, AUTOSKILL_DATA_DIR: dir },
+      timeout: 5000,
+    });
+    assert.equal(JSON.parse(stdout.trim()).status, 'unknown');
   } finally {
-    closeSync(fd);
+    await holder.release();
   }
 
   // Rollback switch AUTOSKILL_KNOWLEDGE_METRICS_MODE=off returns 503.

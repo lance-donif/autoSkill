@@ -8,7 +8,7 @@ priv fn record_usage() -> str {
     s.push("  record step <id> click|assert_visible|wait_hidden <by> <target>\n")
     s.push("  record step <id> screenshot css <selector> (saved to screenshots/<run_id>/step-<number>.png)\n")
     s.push("  record step <id> fill|select|assert_text <by> <target> <value>\n")
-    s.push("  record step <id> dialog accept|dismiss [prompt]\n")
+    s.push("  record step <id> dialog accept|dismiss [prompt]   (record BEFORE the action that opens the dialog)\n")
     s.push("  record step <id> press <key> | dismiss_modal [<by> <target>]\n")
     s.push("  record steps <id> <steps.json> (JSON array: action, by, target, value, optional public label)\n")
     s.push("  record undo|cancel|stop|finish <id>\n")
@@ -181,7 +181,7 @@ priv fn compile_recording_script(title: str, steps: Vec<RecordedStep>) -> str {
             out.push(format_ab_cmd_line(gcmd))
         } else {
             let cmds = ab_step_to_commands(st, "", false, false)
-            if cmds.len() > 0 && !(act == "wait_hidden" && (st.by == "role" || st.by == "label" || st.by == "text" || st.target.contains(">>"))) {
+            if cmds.len() > 0 && act != "wait_hidden" {
                 for c in cmds { out.push(format_ab_cmd_line(c)) }
             } else {
                 let expr = if act == "dismiss_modal" { dismiss_modal_js(st) }

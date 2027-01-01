@@ -485,7 +485,8 @@ test "mod_load_main: built-in skills CLI list, get topics, and unknown rejection
     assert core_full.contains("autoskill skills list")
 
     let .Some(trie_doc) = skills_get_text("trie", false) else { assert false }
-    assert trie_doc.contains("locator-lock") && trie_doc.contains("42") && trie_doc.contains("46")
+    assert trie_doc.contains("locator-lock") && trie_doc.contains("42") && trie_doc.contains("unlocked_route")
+    assert !trie_doc.contains("--yield-on-bug") && !trie_doc.contains("--resume") && !trie_doc.contains("--max-routes")
 
     let .Some(api_doc) = skills_get_text("api", false) else { assert false }
     assert api_doc.contains("case add-api") && api_doc.contains("autoskill load")

@@ -95,11 +95,14 @@ test "mod_agent_browser: ab_step_to_args covers all 11 actions and rejects @e1" 
 
     let s_dlg_acc = RecordedStep { action: "dialog", by: "", target: "ok", value: "accept" }
     let a_dlg_acc = ab_step_to_args(s_dlg_acc, "", false, false)
-    assert(a_dlg_acc.len() == 3 && a_dlg_acc[0] == "dialog" && a_dlg_acc[1] == "accept" && a_dlg_acc[2] == "ok")
+    // dialog pre-arms the NEXT alert/confirm/prompt (recorded before the trigger); never CDP dialog handling
+    assert(a_dlg_acc.len() == 2 && a_dlg_acc[0] == "eval" && a_dlg_acc[1].contains("const accept = true") && a_dlg_acc[1].contains("const txt = \"ok\"") && a_dlg_acc[1].contains("dialog_armed"))
 
     let s_dlg_dis = RecordedStep { action: "dialog", by: "", target: "", value: "dismiss" }
     let a_dlg_dis = ab_step_to_args(s_dlg_dis, "", false, false)
-    assert(a_dlg_dis.len() == 2 && a_dlg_dis[0] == "dialog" && a_dlg_dis[1] == "dismiss")
+    assert(a_dlg_dis.len() == 2 && a_dlg_dis[0] == "eval" && a_dlg_dis[1].contains("const accept = false") && a_dlg_dis[1].contains("w.confirm = function"))
+    let s_dlg_bad = RecordedStep { action: "dialog", by: "", target: "", value: "ignore" }
+    assert(ab_step_to_args(s_dlg_bad, "", false, false).len() == 0)
 
     let s_shot = RecordedStep { action: "screenshot", by: "css", target: "#main", value: "out.png" }
     let a_shot = ab_step_to_args(s_shot, "", false, false)

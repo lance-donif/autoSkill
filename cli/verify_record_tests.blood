@@ -310,8 +310,9 @@ test "mod_record: compile_recording_script enforces header, open/goto, and close
             && script.contains("agent-browser goto \"http://127.0.0.1:8787/next\"\n")
             && script.contains("agent-browser reload\n")
             && script.contains("agent-browser screenshot \"#app\" \"step-3.png\"\n")
-            && script.contains("agent-browser dialog accept \"ok-prompt\"\n")
-            && script.contains("agent-browser dialog dismiss\n")
+            && script.contains("const accept = true; const txt = \"ok-prompt\"")
+            && script.contains("const accept = false")
+            && !script.contains("agent-browser dialog ")
             && script.contains("agent-browser press \"Enter\"\n")
             && !script.contains("\r")
 

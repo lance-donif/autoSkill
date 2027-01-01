@@ -817,6 +817,12 @@ priv fn store_open_read_tx_retry(db_path: str) -> Result<bsqlite.Database, Store
 }
 
 priv fn store_v4_exec_tx(db_path: str, sql: str, params: Vec<bsqlite.OwnedVal>, err_code: str) -> (bool, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+    store_v4_exec_many_tx(db_path, [sql.clone()], [params.clone()], err_code)
+}
+
+/// Runs several v4 statements in ONE `BEGIN IMMEDIATE` transaction (all-or-nothing).
+priv fn store_v4_exec_many_tx(db_path: str, sqls: Vec<str>, params_list: Vec<Vec<bsqlite.OwnedVal>>, err_code: str) -> (bool, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+    if sqls.len() != params_list.len() { return (false, .Validation, err_code.clone()) }
     let db = match store_open_tx_retry(db_path, true, "BEGIN IMMEDIATE") {
         .Ok(d) => d
         .Err(e) => return (false, e, store_err_code(e))
@@ -825,10 +831,14 @@ priv fn store_v4_exec_tx(db_path: str, sql: str, params: Vec<bsqlite.OwnedVal>, 
         store_rollback_and_close(move db)
         return (false, .Io, "schema_init_failed")
     }
-    let exec_err = try { let _ = db.exec_params(sql, params)?; StoreError.None } catch { e => store_map_bsqlite_err(e) }
-    if !(exec_err is .None) {
-        store_rollback_and_close(move db)
-        return (false, exec_err, err_code.clone())
+    let i: u64 = 0
+    while i < sqls.len() {
+        let exec_err = try { let _ = db.exec_params(sqls[i], params_list[i])?; StoreError.None } catch { e => store_map_bsqlite_err(e) }
+        if !(exec_err is .None) {
+            store_rollback_and_close(move db)
+            return (false, exec_err, err_code.clone())
+        }
+        i += 1
     }
     let com_err = store_exec_err(mut db, "COMMIT")
     if !(com_err is .None) {
@@ -837,6 +847,41 @@ priv fn store_v4_exec_tx(db_path: str, sql: str, params: Vec<bsqlite.OwnedVal>, 
     }
     db.close()
     (true, .None, "")
+}
+
+/// After a DEFINITIVE replay (verdict passed|failed) of a v4 case: mark it completed with
+/// that verdict, and mark the trie_plan placeholder + route-plan cluster of the SAME route
+/// as covered/completed. No-op when the case has no v4 row. Never touches other routes.
+priv fn store_mark_case_v4_replayed_tx(db_path: str, project_id: str, case_id: str, verdict: str, run_id: str, now_ms: i64) -> (bool, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+    if !is_valid_id(project_id) || !is_valid_id(case_id) || (verdict != "passed" && verdict != "failed") {
+        return (false, .Validation, "invalid_case_v4_result")
+    }
+    if !(std.sys.Fs.exists(db_path) ?? false) { return (true, .None, "") }
+    let route_q = "(SELECT route FROM autoskill_cases_v4 WHERE project_id = ? AND case_id = ? AND source_kind <> 'trie_plan')"
+    let sqls: Vec<str> = [
+        "UPDATE autoskill_cases_v4 SET status = 'completed', verdict = ?, last_run_id = ?, updated_at_ms = ? WHERE project_id = ? AND case_id = ? AND source_kind <> 'trie_plan'",
+        "UPDATE autoskill_cases_v4 SET status = 'completed', verdict = 'covered', last_run_id = ?, updated_at_ms = ? WHERE project_id = ? AND source_kind = 'trie_plan' AND route <> '' AND route = $route_q",
+        "UPDATE autoskill_prefix_clusters SET status = 'completed', updated_at_ms = ? WHERE project_id = ? AND route <> '' AND cluster_id LIKE 'cls\\_%' ESCAPE '\\' AND route = $route_q"
+    ]
+    let params_list: Vec<Vec<bsqlite.OwnedVal>> = [
+        [bsqlite.OwnedVal.text(verdict), bsqlite.OwnedVal.text(run_id), bsqlite.OwnedVal.Int(now_ms), bsqlite.OwnedVal.text(project_id), bsqlite.OwnedVal.text(case_id)],
+        [bsqlite.OwnedVal.text(run_id), bsqlite.OwnedVal.Int(now_ms), bsqlite.OwnedVal.text(project_id), bsqlite.OwnedVal.text(project_id), bsqlite.OwnedVal.text(case_id)],
+        [bsqlite.OwnedVal.Int(now_ms), bsqlite.OwnedVal.text(project_id), bsqlite.OwnedVal.text(project_id), bsqlite.OwnedVal.text(case_id)]
+    ]
+    store_v4_exec_many_tx(db_path, sqls, params_list, "case_v4_result_write_failed")
+}
+
+/// Binds an autopilot-enqueued v4 case to a (locked) route so its replay covers that route.
+priv fn store_set_case_v4_route_tx(db_path: str, project_id: str, case_id: str, route: str, now_ms: i64) -> (bool, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+    if !is_valid_id(project_id) || !is_valid_id(case_id) || route.trim() == "" {
+        return (false, .Validation, "invalid_case_v4_route")
+    }
+    store_v4_exec_tx(
+        db_path,
+        "UPDATE autoskill_cases_v4 SET route = ?, updated_at_ms = ? WHERE project_id = ? AND case_id = ? AND source_kind <> 'trie_plan'",
+        [bsqlite.OwnedVal.text(scrub_text(route.trim(), 256)), bsqlite.OwnedVal.Int(now_ms), bsqlite.OwnedVal.text(project_id), bsqlite.OwnedVal.text(case_id)],
+        "case_v4_route_write_failed"
+    )
 }
 
 priv fn store_upsert_path_locator_tx(
@@ -1131,6 +1176,11 @@ priv fn store_replace_trie_plan_route_tx(
         let _ = db.exec_params(
             "DELETE FROM autoskill_cases_v4 WHERE project_id = ? AND route = ? AND source_kind = 'trie_plan'",
             [bsqlite.OwnedVal.text(project_id), bsqlite.OwnedVal.text(rt)]
+        )?
+        // Stale route-plan clusters (older naming / index-based ids) for THIS route only.
+        let _ = db.exec_params(
+            "DELETE FROM autoskill_prefix_clusters WHERE project_id = ? AND route = ? AND cluster_id <> ? AND cluster_id LIKE 'cls\\_%' ESCAPE '\\'",
+            [bsqlite.OwnedVal.text(project_id), bsqlite.OwnedVal.text(rt), bsqlite.OwnedVal.text(cluster_id)]
         )?
         StoreError.None
     } catch { e => store_map_bsqlite_err(e) }

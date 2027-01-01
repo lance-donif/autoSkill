@@ -109,21 +109,95 @@ priv fn trie_case_lint_ast_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys
     code
 }
 
+/// Rejects an unknown `--flag` (or stray dash-prefixed token) fail-closed so that a
+/// mistyped or undocumented option can never be silently swallowed as data.
+priv fn trie_unknown_arg(cmd: str, a: str) -> u8 needs { std.sys.Stdio } {
+    let _ = write_json_line("{\"ok\":false,\"exit\":2,\"error\":\"unknown_argument\",\"command\":${std.json.encode(cmd)},\"argument\":${std.json.encode(a)}}")
+    2
+}
+
+/// IDs used by the trie commands must be valid and must never look like a flag.
+priv fn trie_valid_id(s: str) -> bool {
+    is_valid_id(s) && !s.starts_with("-")
+}
+
+priv fn trie_vec_has(items: Vec<str>, needle: str) -> bool {
+    for it in items {
+        if it == needle { return true }
+    }
+    false
+}
+
+/// Splits trie CLI args (after the verb) into positionals, consuming `--data-dir`.
+/// Returns the first unknown dash-prefixed token (if any) as the error string.
+priv fn trie_split_args(args: Vec<str>, value_flags: Vec<str>) -> (Vec<str>, Vec<str>, str) {
+    let pos: Vec<str> = []
+    let flags: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--data-dir" && i + 1 < args.len() {
+            i += 2
+            continue
+        }
+        if a.starts_with("--data-dir=") {
+            i += 1
+            continue
+        }
+        if a.starts_with("-") {
+            let name = if a.contains("=") { a[0..(a.find("=") ?? a.len())].clone() } else { a.clone() }
+            if !trie_vec_has(value_flags, name) {
+                return (pos, flags, a.clone())
+            }
+            if a.contains("=") {
+                flags.push(name)
+                flags.push(a[(a.find("=") ?? 0) + 1..a.len()].trim().clone())
+                i += 1
+                continue
+            }
+            if i + 1 >= args.len() {
+                return (pos, flags, a.clone())
+            }
+            flags.push(name)
+            flags.push(args[i + 1].trim().clone())
+            i += 2
+            continue
+        }
+        pos.push(a.trim().clone())
+        i += 1
+    }
+    (pos, flags, "")
+}
+
+/// Looks up the value of a `--flag` collected by `trie_split_args`.
+priv fn trie_flag_value(flags: Vec<str>, name: str) -> str {
+    let i: u64 = 0
+    let out = ""
+    while i + 1 < flags.len() {
+        if flags[i] == name { out = flags[i + 1].clone() }
+        i += 2
+    }
+    out
+}
+
 priv fn locator_lock_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let usage = "usage: autoskill locator-lock <project> <page_key> <locator_key> <selector> [strategy] [--data-dir <dir>]"
     if args.len() >= 2 && (args[1] == "--help" || args[1] == "help" || args[1] == "-h") {
-        let _ = write_json_line("usage: autoskill locator-lock <project> <page_key> <locator_key> <selector> [strategy] [--data-dir <dir>]")
+        let _ = write_json_line(usage)
         return 0
     }
-    if args.len() < 5 {
-        let _ = write_json_line("{\"ok\":false,\"error\":\"usage: autoskill locator-lock <project> <page_key> <locator_key> <selector> [strategy] [--data-dir <dir>]\"}")
+    let (pos, _flags, bad) = trie_split_args(args, [])
+    if bad != "" { return trie_unknown_arg("locator-lock", bad) }
+    if pos.len() < 4 || pos.len() > 5 {
+        let _ = write_json_line("{\"ok\":false,\"exit\":2,\"error\":${std.json.encode(usage)}}")
         return 2
     }
-    let pid = args[1].trim()
-    let page_key = args[2].trim()
-    let loc_key = args[3].trim()
-    let selector = args[4].trim()
-    let strategy = if args.len() >= 6 && !args[5].starts_with("--") { args[5].trim() } else { "css" }
-    if !is_valid_id(pid) || page_key == "" || loc_key == "" || selector == "" {
+    let pid = pos[0].clone()
+    let page_key = pos[1].clone()
+    let loc_key = pos[2].clone()
+    let selector = pos[3].clone()
+    let strategy = if pos.len() == 5 { pos[4].clone() } else { "css" }
+    if !trie_valid_id(pid) || page_key == "" || loc_key == "" || selector == "" {
         let _ = write_json_line("{\"ok\":false,\"exit\":42,\"error\":\"invalid_locator_lock_args\"}")
         return 42
     }
@@ -153,47 +227,35 @@ priv fn trie_plan_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Cl
         let _ = write_json_line("usage: autoskill trie-plan <project> [--routes <r1,r2>] | <cluster_id> <prefix_steps_csv> [--route <r>] [--strategy <name>] [--data-dir <dir>]")
         return 0
     }
-    if args.len() < 2 {
-        let _ = write_json_line("{\"ok\":false,\"error\":\"usage: autoskill trie-plan <project> [--routes <r1,r2>] | <cluster_id> <prefix_steps_csv> [--route <r>]\"}")
+    for a in args {
+        if a == "--shrink-to" || a.starts_with("--shrink-to=") {
+            let _ = write_json_line("{\"ok\":false,\"exit\":42,\"error\":\"denominator_shrink_forbidden\"}")
+            return 42
+        }
+    }
+    let (all_pos, flags, bad) = trie_split_args(args, ["--strategy", "--routes", "--route"])
+    if bad != "" { return trie_unknown_arg("trie-plan", bad) }
+    if all_pos.len() < 1 || all_pos.len() > 3 {
+        let _ = write_json_line("{\"ok\":false,\"exit\":2,\"error\":\"usage: autoskill trie-plan <project> [--routes <r1,r2>] | <cluster_id> <prefix_steps_csv> [--route <r>]\"}")
         return 2
     }
-    let pid = args[1].trim()
-    if !is_valid_id(pid) {
+    let pid = all_pos[0].clone()
+    if !trie_valid_id(pid) {
         let _ = write_json_line("{\"ok\":false,\"exit\":42,\"error\":\"invalid_trie_plan_args\"}")
         return 42
     }
-    let strategy = "replay_reuse"
-    let routes_csv = ""
-    let explicit_route = ""
+    let strategy_flag = trie_flag_value(flags, "--strategy")
+    let strategy = if strategy_flag == "" { "replay_reuse" } else { strategy_flag }
+    let routes_csv = trie_flag_value(flags, "--routes")
+    let explicit_route = trie_flag_value(flags, "--route")
     let pos: Vec<str> = []
-    let i: u64 = 2
-    while i < args.len() {
-        let a = args[i]
-        if a == "--strategy" && i + 1 < args.len() {
-            strategy = args[i + 1].trim().clone()
-            i += 2
-        } else if a == "--routes" && i + 1 < args.len() {
-            routes_csv = args[i + 1].trim().clone()
-            i += 2
-        } else if a.starts_with("--routes=") {
-            routes_csv = a[9..a.len()].trim().clone()
-            i += 1
-        } else if a == "--route" && i + 1 < args.len() {
-            explicit_route = args[i + 1].trim().clone()
-            i += 2
-        } else if a == "--shrink-to" || a.starts_with("--shrink-to=") {
-            let _ = write_json_line("{\"ok\":false,\"exit\":42,\"error\":\"denominator_shrink_forbidden\"}")
-            return 42
-        } else if a == "--data-dir" && i + 1 < args.len() {
-            i += 2
-        } else if a.starts_with("--data-dir=") {
-            i += 1
-        } else if !a.starts_with("-") {
-            pos.push(a.trim().clone())
-            i += 1
-        } else {
-            i += 1
-        }
+    let pi: u64 = 1
+    while pi < all_pos.len() {
+        pos.push(all_pos[pi].clone())
+        pi += 1
+    }
+    if routes_csv != "" && pos.len() > 0 {
+        return trie_unknown_arg("trie-plan", pos[0])
     }
     let dir = trie_resolve_data_dir(args, default_dir)
     let db_path = std.path.join(dir, "autoskill.db")
@@ -258,19 +320,18 @@ priv fn trie_plan_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Cl
             return 42
         }
     }
+    // Re-planning a subset of routes is allowed: each route only replaces its own
+    // trie_plan rows, so the frozen denominator can never shrink. Verified below.
     let existing_trie = store_count_cases_v4_source(db_path, pid, "trie_plan")
-    if existing_trie > 0 && routes.len() < existing_trie {
-        let _ = write_json_line("{\"ok\":false,\"exit\":42,\"error\":\"denominator_shrink_forbidden\",\"frozen_denominator\":$existing_trie,\"planned_denominator\":${routes.len()}}")
-        return 42
-    }
     let now_ts = trie_now_ms()
     let planned: u64 = 0
     let ridx: u64 = 0
     while ridx < routes.len() {
         let rt = routes[ridx]
         let slug = trie_slug(rt)
-        let cid = "cls_${ridx}_$slug"
-        let case_id = "tp_${ridx}_$slug"
+        let rhash = sha256_hex_str("$pid|route|${rt.trim()}")
+        let cid = "cls_${slug}_${rhash[0..8]}"
+        let case_id = "tp_${slug}_${rhash[0..8]}"
         let step_arr: Vec<str> = ["goto:$rt"]
         let steps_json = std.json.encode(step_arr)
         let phash = sha256_hex_str("$pid|$cid|$steps_json")
@@ -283,6 +344,10 @@ priv fn trie_plan_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Cl
         ridx += 1
     }
     let total_trie = store_count_cases_v4_source(db_path, pid, "trie_plan")
+    if total_trie < existing_trie {
+        let _ = write_json_line("{\"ok\":false,\"exit\":42,\"error\":\"denominator_shrink_forbidden\",\"frozen_denominator\":$existing_trie,\"planned_denominator\":$total_trie}")
+        return 42
+    }
     let total_all = store_count_cases_v4(db_path, pid)
     let _ = write_json_line("{\"ok\":true,\"project_id\":${std.json.encode(pid)},\"clusters\":$planned,\"leaf_cases\":$planned,\"frozen_denominator\":$total_trie,\"total_v4_cases\":$total_all,\"planned_routes\":${std.json.encode(routes)}}")
     0
@@ -290,17 +355,20 @@ priv fn trie_plan_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Cl
 
 priv fn trie_autopilot_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if args.len() >= 2 && (args[1] == "--help" || args[1] == "help" || args[1] == "-h") {
-        let _ = write_json_line("usage: autoskill trie-autopilot <project> <case_id> [--cluster <cid>] [--script-file <path>] [--priority <n>] [--data-dir <dir>]")
+        let _ = write_json_line("usage: autoskill trie-autopilot <project> <case_id> [--cluster <cid>] [--route <locked_route>] [--script-file <path>] [--priority <n>] [--data-dir <dir>]")
         return 0
     }
-    if args.len() < 3 {
-        let _ = write_json_line("{\"ok\":false,\"error\":\"usage: autoskill trie-autopilot <project> <case_id> [--cluster <cid>] [--script-file <path>] [--priority <n>] [--data-dir <dir>]\"}")
+    let usage = "usage: autoskill trie-autopilot <project> <case_id> [--cluster <cid>] [--route <locked_route>] [--script-file <path>] [--priority <n>] [--data-dir <dir>]"
+    let (pos, flags, bad) = trie_split_args(args, ["--cluster", "--route", "--script-file", "--priority"])
+    if bad != "" { return trie_unknown_arg("trie-autopilot", bad) }
+    if pos.len() != 2 {
+        let _ = write_json_line("{\"ok\":false,\"exit\":2,\"error\":${std.json.encode(usage)}}")
         return 2
     }
-    let pid = args[1].trim()
-    let case_id = args[2].trim()
-    if !is_valid_id(pid) || !is_valid_id(case_id) {
-        let _ = write_json_line("{\"ok\":false,\"error\":\"invalid_trie_autopilot_args\"}")
+    let pid = pos[0].clone()
+    let case_id = pos[1].clone()
+    if !trie_valid_id(pid) || !trie_valid_id(case_id) {
+        let _ = write_json_line("{\"ok\":false,\"exit\":2,\"error\":\"invalid_trie_autopilot_args\"}")
         return 2
     }
     let dir = trie_resolve_data_dir(args, default_dir)
@@ -309,17 +377,24 @@ priv fn trie_autopilot_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.s
         let _ = write_json_line("{\"ok\":false,\"exit\":42,\"error\":\"project_not_found\",\"project_id\":${std.json.encode(pid)}}")
         return 42
     }
-    let cluster_id = ""
-    let script_file = ""
-    let priority: i64 = 0
-    let i: u64 = 3
-    while i < args.len() {
-        let a = args[i]
-        if a == "--cluster" && i + 1 < args.len() { cluster_id = args[i + 1].trim().clone(); i += 2 }
-        else if a == "--script-file" && i + 1 < args.len() { script_file = args[i + 1].trim().clone(); i += 2 }
-        else if a == "--priority" && i + 1 < args.len() { priority = std.num.parse_i64(args[i + 1]) ?? 0; i += 2 }
-        else if a == "--data-dir" && i + 1 < args.len() { i += 2 }
-        else { i += 1 }
+    let cluster_id = trie_flag_value(flags, "--cluster")
+    let script_file = trie_flag_value(flags, "--script-file")
+    let priority_raw = trie_flag_value(flags, "--priority")
+    let priority_opt: Option<i64> = if priority_raw == "" { .Some(0) } else {
+        try { .Some(std.num.parse_i64(priority_raw)?) } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
+    }
+    let .Some(priority) = priority_opt else {
+        let _ = write_json_line("{\"ok\":false,\"exit\":2,\"error\":\"invalid_priority\"}")
+        return 2
+    }
+    if cluster_id != "" && !trie_valid_id(cluster_id) {
+        let _ = write_json_line("{\"ok\":false,\"exit\":2,\"error\":\"invalid_cluster_id\"}")
+        return 2
+    }
+    let bind_route = trie_flag_value(flags, "--route")
+    if bind_route != "" && store_count_path_locators_for_route(db_path, pid, bind_route) == 0 {
+        let _ = write_json_line("{\"ok\":false,\"exit\":42,\"error\":\"unlocked_route\",\"route\":${std.json.encode(bind_route)}}")
+        return 42
     }
     let lint_ok = true
     let lint_errs: Vec<str> = []
@@ -343,9 +418,30 @@ priv fn trie_autopilot_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.s
         let _ = write_json_line("{\"ok\":false,\"error\":${std.json.encode(msg)}}")
         return 3
     }
+    if bind_route != "" {
+        let (r_ok, _r_err, r_msg) = store_set_case_v4_route_tx(db_path, pid, case_id, bind_route, trie_now_ms())
+        if !r_ok {
+            let _ = write_json_line("{\"ok\":false,\"error\":${std.json.encode(r_msg)}}")
+            return 3
+        }
+    }
     let pending = store_count_pending_cases_v4(db_path, pid)
     let _ = write_json_line("{\"ok\":$lint_ok,\"project_id\":${std.json.encode(pid)},\"case_id\":${std.json.encode(case_id)},\"ast_lint_ok\":$lint_ok,\"errors\":${std.json.encode(lint_errs)},\"pending_cases\":$pending}")
     if lint_ok { 0 } else { 43 }
+}
+
+/// Maps a replay outcome to a canary verdict. Only a definitive run (exit 0 / exit 1
+/// with a non-infrastructure reason) may count as `passed` / `failed`; argument, DB,
+/// missing-recording and browser-infrastructure errors are `error` (never a match).
+priv fn trie_canary_verdict(rc: u8, body: str) -> str {
+    if rc == 0 { return "passed" }
+    if rc != 1 { return "error" }
+    let infra = ["\"reason\":\"agent_browser_", "\"reason\":\"state_dir_failed", "\"reason\":\"step_write_failed", "\"reason\":\"db_", "\"error\":"]
+    for m in infra {
+        if body.contains(m) { return "error" }
+    }
+    if !body.contains("\"status\":\"failed\"") { return "error" }
+    "failed"
 }
 
 priv fn trie_report_seal_check(data_dir: str, project_id: str) -> (bool, str, str) needs { std.sys.Fs } {
@@ -480,15 +576,17 @@ priv fn trie_replay_cli(args: Vec<str>, default_dir: str) -> (bool, u8) needs { 
     for vc in v4_cases {
         if !store_has_finalized_recording(db_path, pid, vc.case_id) { continue }
         let rid = "canary_${vc.case_id}_$ts_ns"
-        let (rc, _) = execute_case_replay(dir, ReplayTarget {
+        let (rc, rbody) = execute_case_replay(dir, ReplayTarget {
             project_id: pid.clone(),
             case_id: vc.case_id.clone(),
             run_id: rid
         })
-        let actual_verdict = if rc == 0 { "passed" } else { "failed" }
+        let actual_verdict = trie_canary_verdict(rc, rbody)
         checked += 1
         let expected_v = vc.verdict.trim()
-        let matches = if expected_v == "passed" || expected_v == "failed" {
+        let matches = if actual_verdict == "error" {
+            false
+        } else if expected_v == "passed" || expected_v == "failed" {
             actual_verdict == expected_v
         } else {
             actual_verdict == "passed"

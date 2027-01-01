@@ -170,6 +170,11 @@ jobs:
             tests/t10-offline-e2e.test.mjs \
             tests/replay-agent-browser.test.mjs
           node --test tests/worker-stress.test.mjs
+          node scripts/verify-g3-hookless-oss.mjs --gate=B
+          if rg -n "python3" tests scripts | grep -v "py_compile"; then
+            echo "ERROR: tests/scripts must not depend on python3" >&2
+            exit 1
+          fi
 
       - name: Verify real network-isolated offline checks
         run: |

@@ -118,7 +118,7 @@ test "recording state machine is idempotent, emits agent-browser script, and gua
         RecordedStep { action: "press", by: "", target: "", value: "Escape" },
         RecordedStep { action: "dismiss_modal", by: "", target: "", value: "" }
     ])
-    assert modal_scr.contains("dialog dismiss") && modal_scr.contains("press \"Escape\"") && modal_scr.contains("closest(dialog)")
+    assert modal_scr.contains("const accept = false") && !modal_scr.contains("agent-browser dialog ") && modal_scr.contains("press \"Escape\"") && modal_scr.contains("closest(dialog)")
     assert !modal_scr.contains("--format=json #") && modal_scr.contains("agent-browser eval")
 }
 

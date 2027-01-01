@@ -19,6 +19,11 @@ priv fn exp_py_str(raw: str) -> str {
     std.json.encode(raw)
 }
 
+/// Selenium `execute_script` body: arguments[0]=accept(bool), arguments[1]=prompt text.
+priv fn exp_dialog_arm_args_js() -> str {
+    "const accept = !!arguments[0]; const txt = String(arguments[1] || ''); ${ab_dialog_arm_core_js()}"
+}
+
 priv fn exp_split_steps_and_cleanups(steps: Vec<RecordedStep>) -> (Vec<RecordedStep>, Vec<RecordedStep>) {
     let body: Vec<RecordedStep> = []
     let cleanups: Vec<RecordedStep> = []
@@ -532,10 +537,11 @@ priv fn export_case_script_selenium_py(title: str, steps: Vec<RecordedStep>) -> 
     buf.push_str("def select_option(el, val: str):\n")
     buf.push_str("    sel = Select(el)\n    try: sel.select_by_value(val)\n    except Exception: sel.select_by_visible_text(val)\n")
     buf.push_str("def map_key(k: str): return getattr(Keys, k.upper(), k)\n")
+    // dialog steps are recorded BEFORE the triggering action: pre-arm the next dialog (same JS as native replay)
+    buf.push_str("DIALOG_ARM_JS = ${exp_py_str(exp_dialog_arm_args_js())}\n")
     buf.push_str("def handle_dialog(driver, mode: str, prompt: str):\n")
-    buf.push_str("    alert = WebDriverWait(driver, 5).until(EC.alert_is_present())\n")
-    buf.push_str("    if mode == \"dismiss\": alert.dismiss()\n")
-    buf.push_str("    else:\n        if prompt: alert.send_keys(prompt)\n        alert.accept()\n")
+    buf.push_str("    armed = driver.execute_script(DIALOG_ARM_JS, mode != \"dismiss\", prompt or \"\")\n")
+    buf.push_str("    if armed != \"dialog_armed\": raise AssertionError(f\"dialog_arm_failed: {armed}\")\n")
     buf.push_str("def wait_url_match(driver, pattern: str, timeout_s: float) -> None:\n")
     buf.push_str("    end = time.time() + timeout_s\n")
     buf.push_str("    while time.time() < end:\n")
@@ -704,10 +710,11 @@ priv fn export_case_script_selenium_js(title: str, steps: Vec<RecordedStep>) -> 
     buf.push_str("  const els = await driver.findElements(loc);\n  if (els.length && (await els[0].isDisplayed().catch(() => false))) await els[0].click();\n}\n")
     buf.push_str("async function selectOption(driver, el, val) {\n")
     buf.push_str("  await driver.executeScript('const s=arguments[0],v=arguments[1]; for (const o of s.options) { if (o.value===v||o.text.trim()===v) { s.value=o.value; s.dispatchEvent(new Event(\"change\",{bubbles:true})); return; } } throw new Error(\"option_not_found:\" + v);', el, val);\n}\n")
+    // dialog steps are recorded BEFORE the triggering action: pre-arm the next dialog (same JS as native replay)
+    buf.push_str("const DIALOG_ARM_JS = ${exp_js_str(exp_dialog_arm_args_js())};\n")
     buf.push_str("async function handleDialog(driver, mode, prompt) {\n")
-    buf.push_str("  const alert = await driver.wait(until.alertIsPresent(), 5000);\n")
-    buf.push_str("  if (mode === 'dismiss') await alert.dismiss();\n")
-    buf.push_str("  else { if (prompt) await alert.sendKeys(prompt); await alert.accept(); }\n}\n")
+    buf.push_str("  const armed = await driver.executeScript(DIALOG_ARM_JS, mode !== 'dismiss', prompt || '');\n")
+    buf.push_str("  if (armed !== 'dialog_armed') throw new Error('dialog_arm_failed: ' + armed);\n}\n")
     buf.push_str("async function waitUrlMatch(driver, pattern, timeoutMs) {\n")
     buf.push_str("  const deadline = Date.now() + timeoutMs;\n")
     buf.push_str("  while (Date.now() < deadline) {\n")

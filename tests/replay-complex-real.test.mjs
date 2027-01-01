@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
+import { holdFlock } from './support/flock-holder.mjs';
 
 const execFileAsync = promisify(execFile);
 const BIN = process.env.AUTOSKILL_BLOOD_BIN ? resolve(process.env.AUTOSKILL_BLOOD_BIN) : '';
@@ -78,6 +79,42 @@ async function startFixtureServer() {
           });
         </script>
       </body></html>`);
+      return;
+    }
+
+    if (url.pathname === '/dialog') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><body>
+        <input id="keep" type="text" value="" />
+        <button id="hide-btn" type="button">Hide</button>
+        <button id="probe-btn" type="button">Probe</button>
+        <div id="probe-out">idle</div>
+        <button id="confirm-btn" type="button">Delete</button>
+        <div id="confirm-out">idle</div>
+        <button id="prompt-btn" type="button">Rename</button>
+        <div id="prompt-out">idle</div>
+        <script>
+          const keep = document.getElementById('keep');
+          document.getElementById('hide-btn').addEventListener('click', () => { keep.style.display = 'none'; });
+          document.getElementById('probe-btn').addEventListener('click', () => {
+            document.getElementById('probe-out').textContent = 'value:' + keep.value;
+          });
+          document.getElementById('confirm-btn').addEventListener('click', () => {
+            document.getElementById('confirm-out').textContent = confirm('Sure?') ? 'confirmed' : 'cancelled';
+          });
+          document.getElementById('prompt-btn').addEventListener('click', () => {
+            const v = prompt('Name?');
+            document.getElementById('prompt-out').textContent = v === null ? 'prompt-null' : 'prompt:' + v;
+          });
+        </script>
+      </body></html>`);
+      return;
+    }
+
+    if (url.pathname === '/item') {
+      const id = String(Number(url.searchParams.get('id') || '0'));
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><body><h1 id="item">item-${id}</h1></body></html>`);
       return;
     }
 
@@ -457,7 +494,7 @@ test('T08 API fail-closed, .kb.lock busy decoupling, DB report export zero canar
   assert.equal(apiEmptyRes.code, 1);
   assert.ok(apiEmptyRes.json?.reason.includes('api_expect_contains_empty'), apiEmptyRes.stdout);
 
-  // .kb.lock busy decoupling: hold exclusive flock via python3 while failing API replay runs
+  // .kb.lock busy decoupling: hold exclusive flock via flock(1) while failing API replay runs
   assert.equal((await runCli(['case', 'add-api', 'p2', 'c-kb-busy', 'KB Busy', 'GET', `${srv.baseUrl}/api/info`, '200', 'ok2'], env)).code, 0);
   execDb(dir, `UPDATE autoskill_cases SET json_checks = 1, has_api = 1, api_method = 'GET', api_url = ?, api_path = '' WHERE project_id = 'p2' AND id = ?`, [
     `${srv.baseUrl}/api/info`,
@@ -478,19 +515,8 @@ test('T08 API fail-closed, .kb.lock busy decoupling, DB report export zero canar
   ]);
   const lockPath = join(dir, '.kb.lock');
   await writeFile(lockPath, '', 'utf8');
-  const locker = spawn('python3', ['-c', `
-import fcntl, sys, time
-f = open(sys.argv[1], 'a+')
-fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-sys.stdout.write('LOCKED\\n')
-sys.stdout.flush()
-time.sleep(10)
-`, lockPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const locker = await holdFlock(lockPath);
   try {
-    await new Promise((resolve, reject) => {
-      locker.stdout.once('data', resolve);
-      locker.once('exit', () => reject(new Error('locker exited early')));
-    });
     const busyRes = await runCli(['replay', 'p2', 'c-kb-busy', 'run-kb-busy'], env);
     assert.equal(busyRes.code, 1, `expected exit 1 (not 3), got ${busyRes.code}: ${busyRes.stdout}`);
     assert.equal(busyRes.json?.status, 'failed');
@@ -499,7 +525,7 @@ time.sleep(10)
     assert.equal(execRows.length, 1, 'T06 executed row must be written even when .kb.lock is busy');
     assert.equal(execRows[0].run_status, 'failed');
   } finally {
-    locker.kill('SIGKILL');
+    await locker.release();
   }
 
   // Insert an agent_browser_timeout run & cleanup_failed step + secret canaries, then test DB export-report.mjs
@@ -601,5 +627,98 @@ time.sleep(10)
     assert.equal(cancelExec[0].run_status, 'cancelled');
   } finally {
     srvProc.kill('SIGKILL');
+  }
+});
+
+test('Real Chrome: dialog accept/dismiss/prompt, wait_hidden keeps input value, query-param navigation, and negative cases fail', async (t) => {
+  if (!BIN || !existsSync(BIN)) {
+    t.skip('AUTOSKILL_BLOOD_BIN is not set or does not exist');
+    return;
+  }
+  if (!REAL_AB_BIN) {
+    t.skip('AUTOSKILL_BROWSER_CLI_BIN is not set');
+    return;
+  }
+  const srv = await startFixtureServer();
+  const dir = await mkdtemp(join(tmpdir(), 'autoskill-real-dialog-'));
+  t.after(async () => {
+    await srv.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const env = {
+    ...process.env,
+    AUTOSKILL_DATA_DIR: dir,
+    AUTOSKILL_BROWSER_CLI_BIN: REAL_AB_BIN,
+    AUTOSKILL_BROWSER_PATH: REAL_CHROME,
+  };
+  assert.equal((await runCli(['project', 'add', 'pd', 'DialogDemo', srv.baseUrl], env)).code, 0);
+  const step = (action, by, target, value) => ({ action, by, target, value });
+  const gotoDialog = step('goto', '', '', `${srv.baseUrl}/dialog`);
+  const cases = [
+    {
+      id: 'c-dlg-accept',
+      expect: 'passed',
+      steps: [
+        gotoDialog,
+        step('fill', 'css', '#keep', 'keepme'),
+        step('click', 'css', '#hide-btn', ''),
+        step('wait_hidden', 'css', '#keep', ''),
+        step('click', 'css', '#probe-btn', ''),
+        step('assert_text', 'css', '#probe-out', 'value:keepme'),
+        step('dialog', '', '', 'accept'),
+        step('click', 'css', '#confirm-btn', ''),
+        step('assert_text', 'css', '#confirm-out', 'confirmed'),
+        step('dialog', '', 'neo', 'accept'),
+        step('click', 'css', '#prompt-btn', ''),
+        step('assert_text', 'css', '#prompt-out', 'prompt:neo'),
+      ],
+    },
+    {
+      id: 'c-dlg-dismiss',
+      expect: 'passed',
+      steps: [
+        gotoDialog,
+        step('dialog', '', '', 'dismiss'),
+        step('click', 'css', '#confirm-btn', ''),
+        step('assert_text', 'css', '#confirm-out', 'cancelled'),
+      ],
+    },
+    {
+      id: 'c-dlg-neg',
+      expect: 'failed',
+      steps: [
+        gotoDialog,
+        step('dialog', '', '', 'dismiss'),
+        step('click', 'css', '#confirm-btn', ''),
+        step('assert_text', 'css', '#confirm-out', 'confirmed'),
+      ],
+    },
+    {
+      id: 'c-query-nav',
+      expect: 'passed',
+      steps: [
+        step('goto', '', '', `${srv.baseUrl}/item?id=1`),
+        step('assert_text', 'css', '#item', 'item-1'),
+        step('goto', '', '', `${srv.baseUrl}/item?id=2`),
+        step('assert_url', '', '', '/item?id=2'),
+        step('assert_text', 'css', '#item', 'item-2'),
+      ],
+    },
+    {
+      id: 'c-query-nav-neg',
+      expect: 'failed',
+      steps: [
+        step('goto', '', '', `${srv.baseUrl}/item?id=1`),
+        step('goto', '', '', `${srv.baseUrl}/item?id=2`),
+        step('assert_text', 'css', '#item', 'item-1'),
+      ],
+    },
+  ];
+  for (const c of cases) {
+    await recordAndStop(dir, env, `rec-${c.id}`, 'pd', c.id, c.id, c.steps);
+    const res = await runCli(['replay', 'pd', c.id, `run-${c.id}`], env);
+    assert.equal(res.json?.status, c.expect, `${c.id}: ${res.stdout} ${res.stderr}`);
+    if (c.expect === 'passed') assert.equal(res.code, 0, `${c.id} exit: ${res.stdout}`);
+    else assert.equal(res.code, 1, `${c.id} must exit 1: ${res.stdout}`);
   }
 });

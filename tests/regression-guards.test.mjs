@@ -11,11 +11,11 @@ import { computeStabilityWindow, scoreTarget } from '../benchmarks/research-clim
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BIN = process.env.AUTOSKILL_BLOOD_BIN || '';
 
-function runCli(args, dataDir) {
+function runCli(args, dataDir, extraEnv = {}) {
   try {
     const stdout = execFileSync(BIN, args, {
       encoding: 'utf8',
-      env: { ...process.env, AUTOSKILL_DATA_DIR: dataDir },
+      env: { ...process.env, AUTOSKILL_DATA_DIR: dataDir, ...extraEnv },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     return { status: 0, stdout: stdout.trim(), stderr: '' };
@@ -210,4 +210,65 @@ test('Guard 4: research-climb score prevents old-recording credit, cross-project
     { run_id: 'r3', total_asi: 1220, false_bugs: 0, shallow_cases_rejected: 0, avg_verified_steps: 17 },
   ], 3);
   assert.equal(winOk.stable, true);
+});
+
+test('Guard 5: strict trie args, partial replan, canary infra-error mismatch, and dialog export', (t) => {
+  if (!BIN || !fs.existsSync(BIN)) {
+    t.skip('AUTOSKILL_BLOOD_BIN is not set');
+    return;
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'autoskill-reg-guard5-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  assert.equal(runCli(['project', 'add', 'p5', 'Guard5', 'http://127.0.0.1:18888'], dir).status, 0);
+
+  // Strict arg parsing rejects unknown flags & flag-like IDs with exit 2
+  assert.equal(runCli(['trie-autopilot', 'p5', '--max-routes', '3'], dir).status, 2);
+  assert.equal(runCli(['trie-autopilot', 'p5', 'c1', '--priority', 'high'], dir).status, 2);
+  assert.equal(runCli(['locator-lock', 'p5', '/a', 'btn', '#a', 'css', '--bogus'], dir).status, 2);
+
+  // Partial replan preserves sibling locked routes
+  assert.equal(runCli(['locator-lock', 'p5', '/a', 'btn', '#a', 'css'], dir).status, 0);
+  assert.equal(runCli(['locator-lock', 'p5', '/b', 'btn', '#b', 'css'], dir).status, 0);
+  assert.equal(runCli(['trie-plan', 'p5', '--routes', '/a,/b'], dir).status, 0);
+  const partial = runCli(['trie-plan', 'p5', '--routes', '/b'], dir);
+  assert.equal(partial.status, 0, `partial replan failed: ${partial.stdout}`);
+  assert.equal(JSON.parse(partial.stdout).total_v4_cases, 2);
+
+  // Record a case with dialog step, bind to /a, and mark v4 verdict='failed' to test canary infra-error fail-closed
+  assert.equal(runCli(['record', 'start', 'rec5', 'p5', 'dlg_case', 'Dialog flow'], dir).status, 0);
+  assert.equal(runCli(['record', 'step', 'rec5', 'goto', 'http://127.0.0.1:18888/a'], dir).status, 0);
+  assert.equal(runCli(['record', 'step', 'rec5', 'dialog', 'accept', 'hello'], dir).status, 0);
+  assert.equal(runCli(['record', 'step', 'rec5', 'click', 'css', '#a'], dir).status, 0);
+  assert.equal(runCli(['record', 'finish', 'rec5'], dir).status, 0);
+  assert.equal(runCli(['trie-autopilot', 'p5', 'dlg_case', '--route', '/a'], dir).status, 0);
+
+  // Verify exported Playwright & Selenium scripts arm dialog handling properly
+  const pwJsPath = path.join(dir, 'dlg.pw.mjs');
+  const selJsPath = path.join(dir, 'dlg.sel.mjs');
+  const selPyPath = path.join(dir, 'dlg.sel.py');
+  assert.equal(runCli(['case', 'export', 'p5', 'dlg_case', 'playwright', '--lang', 'js', '--out', pwJsPath], dir).status, 0);
+  assert.equal(runCli(['case', 'export', 'p5', 'dlg_case', 'selenium', '--lang', 'js', '--out', selJsPath], dir).status, 0);
+  assert.equal(runCli(['case', 'export', 'p5', 'dlg_case', 'selenium', '--lang', 'py', '--out', selPyPath], dir).status, 0);
+  execFileSync(process.execPath, ['--check', pwJsPath], { stdio: 'pipe' });
+  execFileSync(process.execPath, ['--check', selJsPath], { stdio: 'pipe' });
+  assert.ok(fs.readFileSync(pwJsPath, 'utf8').includes("page.once('dialog'"));
+  assert.ok(fs.readFileSync(selJsPath, 'utf8').includes('dialog_armed'));
+  assert.ok(fs.readFileSync(selPyPath, 'utf8').includes('dialog_armed'));
+
+  // Seed recorded v4 verdict = 'failed', then run canary with broken browser binary:
+  // infra error MUST count as mismatch (exit 45), NEVER false-match 'failed' as 100%!
+  const db = new DatabaseSync(path.join(dir, 'autoskill.db'));
+  db.prepare("UPDATE autoskill_cases_v4 SET status = 'completed', verdict = 'failed' WHERE project_id = 'p5' AND case_id = 'dlg_case'").run();
+  db.close();
+  const brokenCanary = runCli(
+    ['replay', 'p5', '--mode', 'trie', '--gate', 'canary'],
+    dir,
+    { AUTOSKILL_BROWSER_CLI_BIN: '/nonexistent/agent-browser-missing', PATH: '/usr/bin:/bin' },
+  );
+  assert.equal(brokenCanary.status, 45, `broken browser canary must exit 45, got ${brokenCanary.status}: ${brokenCanary.stdout}`);
+  const cj = JSON.parse(brokenCanary.stdout);
+  assert.equal(cj.ok, false);
+  assert.equal(cj.verdict_equivalence_pct, 0);
+  assert.ok(Array.isArray(cj.mismatches) && cj.mismatches.length >= 1, `expected mismatch entry: ${brokenCanary.stdout}`);
 });

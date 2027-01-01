@@ -1,0 +1,153 @@
+namespace autoskill_bin
+
+// ============================================================================
+// Matrix & property tests: read-only actions × locator kinds, trie CLI args,
+// and canary verdict fail-closed mapping (pkg/verify)
+// ============================================================================
+
+/// True when any generated agent-browser command could change page state.
+priv fn mtx_cmds_mutate(cmds: Vec<Vec<str>>) -> bool {
+    for c in cmds {
+        for a in c {
+            if a == "fill" || a == "select" || a == "click" || a == "type" || a == "check" || a == "uncheck" || a == "--state" { return true }
+            if a.contains(".value =") || a.contains(".value=") || a.contains("el.click()") || a.contains("dispatchEvent(") { return true }
+        }
+    }
+    false
+}
+
+/// True when an exported Playwright step line performs a write/click.
+priv fn mtx_pw_line_mutates(line: str) -> bool {
+    line.contains(".fill(") || line.contains(".clear(") || line.contains(".click(") || line.contains("selectOption(")
+        || line.contains(".type(") || line.contains(".check(")
+}
+
+priv fn mtx_pick_locator(mut t: std.Tape) -> (str, str) {
+    let bys = ["css", "xpath", "testid", "role", "label", "text", "placeholder"]
+    let leafs = ["#save", "//button[@id='ok']", "save-btn", "button", "Email", "Submit order", "请输入账号"]
+    let bi = t.pick(bys.len())
+    let n = t.uint_span(0, 99)
+    let leaf = if bi == 1 { "//button[@id='ok$n']" } else if bi == 0 { "#save$n" } else { "${leafs[bi]}$n" }
+    let target = if t.pick(2) == 1 { "iframe#detail >> $leaf" } else { leaf }
+    (bys[bi].clone(), target)
+}
+
+test "pbt: read_only_actions_never_mutate_page_across_locator_matrix" (seed: u64, mut t: std.Tape) {
+    let actions = ["assert_visible", "assert_text", "wait_hidden", "assert_url", "wait_url"]
+    let act = actions[t.pick(actions.len())].clone()
+    let (by, target) = mtx_pick_locator(mut t)
+    let n = t.uint_span(1, 9999)
+    let value = if act == "assert_text" { "ok$n" } else if act == "assert_url" || act == "wait_url" { "/product?id=$n" } else { "" }
+    let step = RecordedStep { action: act.clone(), by: by.clone(), target: target.clone(), value: value.clone() }
+
+    // Native replay: every read-only action × locator kind is supported and never mutates the page.
+    let cmds = ab_step_to_commands(step, "mtx", false, false)
+    assert(cmds.len() > 0)
+    assert(!mtx_cmds_mutate(cmds))
+
+    // Interaction fallback refuses read-only actions instead of writing values.
+    let ij = interaction_js(step, value)
+    assert(ij.contains("unsupported_interaction"))
+    assert(!ij.contains(".value ="))
+
+    // Exported Playwright step keeps the same read-only semantics.
+    let buf = std.bytes.Bytes.with_capacity(512u64)
+    exp_push_pw_step_js(mut buf, step, 1, "")
+    let line = buf.to_str() ?? ""
+    assert(line != "")
+    assert(!mtx_pw_line_mutates(line))
+}
+
+test "pbt: write_actions_keep_value_and_reject_temp_refs" (seed: u64, mut t: std.Tape) {
+    let actions = ["click", "fill", "select"]
+    let act = actions[t.pick(actions.len())].clone()
+    let (by, target) = mtx_pick_locator(mut t)
+    let n = t.uint_span(1, 9999)
+    let value = if act == "click" { "" } else { "v$n" }
+    let good = RecordedStep { action: act.clone(), by: by.clone(), target: target.clone(), value: value.clone() }
+    let cmds = ab_step_to_commands(good, "mtx", false, false)
+    assert(cmds.len() > 0)
+    if act != "click" {
+        // The recorded value must reach the browser command unchanged.
+        let seen = false
+        for c in cmds {
+            for a in c {
+                if a.contains(value) { seen = true }
+            }
+        }
+        assert(seen)
+    }
+    let bad = RecordedStep { action: act.clone(), by: by.clone(), target: "@e$n", value: value.clone() }
+    assert(ab_step_to_commands(bad, "mtx", false, false).len() == 0)
+}
+
+test "mod_trie: trie_canary_verdict fails closed on infrastructure and argument errors" {
+    assert(trie_canary_verdict(0, "{\"status\":\"passed\"}") == "passed")
+    assert(trie_canary_verdict(1, "{\"status\":\"failed\",\"reason\":\"assert_text_failed: step 3\"}") == "failed")
+    assert(trie_canary_verdict(1, "{\"status\":\"failed\",\"reason\":\"agent_browser_timeout\"}") == "error")
+    assert(trie_canary_verdict(1, "{\"status\":\"failed\",\"reason\":\"agent_browser_spawn_failed\"}") == "error")
+    assert(trie_canary_verdict(1, "{\"status\":\"failed\",\"reason\":\"state_dir_failed\"}") == "error")
+    assert(trie_canary_verdict(1, "{\"status\":\"failed\",\"reason\":\"db_busy\"}") == "error")
+    assert(trie_canary_verdict(1, "{\"error\":\"case_not_found\"}") == "error")
+    assert(trie_canary_verdict(1, "") == "error")
+    assert(trie_canary_verdict(2, "{\"status\":\"failed\"}") == "error")
+    assert(trie_canary_verdict(3, "{\"status\":\"failed\"}") == "error")
+}
+
+test "mod_trie: trie_valid_id rejects flag-like and empty ids" {
+    assert(trie_valid_id("case_1"))
+    assert(!trie_valid_id("--max-routes"))
+    assert(!trie_valid_id("-x"))
+    assert(!trie_valid_id(""))
+}
+
+test "pbt: trie_split_args keeps positionals in order and never swallows unknown flags" (seed: u64, mut t: std.Tape) {
+    let args: Vec<str> = ["trie-autopilot"]
+    let want_pos: Vec<str> = []
+    let want_route = ""
+    let npos = t.uint_span(1, 3)
+    let k: u64 = 0
+    let total = npos + t.uint_span(0, 3)
+    let p: u64 = 0
+    while k < total {
+        if p < npos && (t.pick(2) == 0 || k + (npos - p) >= total) {
+            let id = "id_${t.uint_span(0, 999)}"
+            args.push(id.clone())
+            want_pos.push(id)
+            p += 1
+        } else {
+            let r = "/r${t.uint_span(0, 99)}"
+            if t.pick(2) == 0 {
+                args.push("--route")
+                args.push(r.clone())
+            } else {
+                args.push("--route=$r")
+            }
+            want_route = r
+        }
+        k += 1
+    }
+    let inject = t.pick(3) == 0
+    let bogus = "--bogus-${t.uint_span(0, 99)}"
+    if inject { args.push(bogus.clone()) }
+    let (pos, flags, bad) = trie_split_args(args, ["--route", "--cluster"])
+    if inject {
+        assert(bad == bogus)
+    } else {
+        assert(bad == "")
+        assert(pos.len() == want_pos.len())
+        let i: u64 = 0
+        while i < pos.len() {
+            assert(pos[i] == want_pos[i])
+            i += 1
+        }
+        assert(trie_flag_value(flags, "--route") == want_route)
+    }
+}
+
+test "mod_trie: trie_split_args rejects a value flag with no value" {
+    let (_, _, bad) = trie_split_args(["trie-plan", "p1", "--routes"], ["--routes"])
+    assert(bad == "--routes")
+    let (pos, _, ok) = trie_split_args(["trie-plan", "p1", "--data-dir", "/tmp/x", "--routes", "/a,/b"], ["--routes"])
+    assert(ok == "" && pos.len() == 1 && pos[0] == "p1")
+}

@@ -474,8 +474,7 @@ priv fn run_ui_leaf_step(
         let detail = if r_err.trim() != "" { r_err } else { r_out }
         return (false, fc.clone(), format_ui_failure(step_num, st, fc, detail), "")
     }
-    let wait_hidden_poll = act == "wait_hidden" && (expanded_step.by == "role" || expanded_step.by == "label" || expanded_step.by == "text" || expanded_step.target.contains(">>"))
-    if act == "assert_visible" || act == "assert_text" || act == "assert_url" || act == "wait_url" || wait_hidden_poll {
+    if act == "assert_visible" || act == "assert_text" || act == "assert_url" || act == "wait_url" || act == "wait_hidden" {
         let timeout_ns: u64 = 15_000_000_000
         let is_url = act == "assert_url" || act == "wait_url"
         let err_code = if act == "wait_url" { "wait_url_failed" } else if act == "assert_url" { "assert_url_failed" } else if act == "assert_text" { "assert_text_failed" } else if act == "wait_hidden" { "wait_hidden_failed" } else { "assert_visible_failed" }
@@ -1379,7 +1378,17 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
     let clean_reason = scrub_text(reason, 400)
     let warn_field = if kb_warning != "" { ",\"kb_warning\":${std.json.encode(kb_warning)}" } else { "" }
     let body = "{\"id\":${std.json.encode(run_id)},\"project_id\":${std.json.encode(project_id)},\"case_id\":${std.json.encode(case_id)},\"kind\":\"$kind\",\"status\":\"$status\",\"completed_steps\":$actual_steps,\"reason\":${std.json.encode(clean_reason)},\"screenshots\":${std.json.encode(screenshots)}$warn_field}"
-    (if status == "passed" { 0 } else { 1 }, body)
+    let rc: u8 = if status == "passed" { 0 } else { 1 }
+    // 4. Write the definitive verdict back to the Schema v4 case (no-op when none exists);
+    //    infrastructure failures (browser spawn/timeout, state dir) are never written back.
+    let v4_verdict = trie_canary_verdict(rc, body)
+    if v4_verdict == "passed" || v4_verdict == "failed" {
+        let (v4_ok, _v4_err, v4_msg) = store_mark_case_v4_replayed_tx(std.path.join(data_dir, "autoskill.db"), project_id, case_id, v4_verdict, run_id, tw_now_ms())
+        if !v4_ok {
+            return (3, "{\"error\":\"case_v4_result_write_failed\",\"detail\":${std.json.encode(v4_msg)}}")
+        }
+    }
+    (rc, body)
 }
 
 priv fn best_effort_write_failure_kb(data_dir: str, project_id: str, case_id: str, run_id: str, reason: str) -> str needs { std.sys.Clock, std.sys.Fs } {

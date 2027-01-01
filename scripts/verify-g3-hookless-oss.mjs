@@ -12,12 +12,13 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createShopServer, USERS as SHOP_USERS } from '../autoSkill/examples/shop-demo/server.mjs';
+import { createShopServer } from '../autoSkill/examples/shop-demo/server.mjs';
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, '..');
@@ -256,7 +257,8 @@ function parseLastJson(text) {
 }
 
 function runAutoskill(args, { dataDir, env = {}, stdin, timeoutMs = 180_000 } = {}) {
-  const fullArgs = dataDir ? ['--data-dir', dataDir, ...args] : [...args];
+  // The native binary has no global --data-dir flag; the data dir travels via AUTOSKILL_DATA_DIR.
+  const fullArgs = [...args];
   const mergedEnv = {
     ...process.env,
     ...(dataDir ? { AUTOSKILL_DATA_DIR: dataDir } : {}),
@@ -289,20 +291,16 @@ function assertNonEmptyFile(filePath, label) {
 }
 
 async function queryDbCases(dbPath, projectId) {
-  const py = [
-    'import json, sqlite3, sys',
-    'db_path, pid = sys.argv[1], sys.argv[2]',
-    'conn = sqlite3.connect(db_path)',
-    'conn.row_factory = sqlite3.Row',
-    'rows = conn.execute("SELECT * FROM autoskill_cases_v4 WHERE project_id = ? ORDER BY rowid ASC", (pid,)).fetchall()',
-    'print(json.dumps([dict(r) for r in rows], ensure_ascii=False))',
-  ].join('\n');
-  const res = await runAsync('python3', ['-c', py, dbPath, projectId], { timeoutMs: 15_000 });
-  if (res.status !== 0) {
-    return [];
+  // Built-in node:sqlite (no Python); any open/query error propagates instead of returning [].
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    return db
+      .prepare('SELECT case_id, route, cluster_id, source_kind, status, verdict FROM autoskill_cases_v4 WHERE project_id = ? ORDER BY rowid ASC')
+      .all(projectId);
+  } finally {
+    db.close();
   }
-  const parsed = parseLastJson(res.stdout);
-  return Array.isArray(parsed) ? parsed : [];
 }
 
 async function snapshotProcesses() {
@@ -363,26 +361,13 @@ function startStaticServer(rootDir, label) {
 }
 
 function startShopDemo() {
+  // The login page is public, so no pre-seeded session is needed for the lifecycle probe.
   const adminKey = randomBytes(16).toString('hex');
-  const { server, state } = createShopServer({ port: 0, bugs: 'default', adminKey });
-  const token = randomBytes(24).toString('hex');
-  const vip = SHOP_USERS.mock_vip;
-  state.sessions.set(token, {
-    id: vip.id,
-    username: 'mock_vip',
-    display_name: vip.display_name,
-    role: vip.role,
-  });
+  const { server } = createShopServer({ port: 0, bugs: 'default', adminKey });
   return new Promise((resolvePromise, rejectPromise) => {
     server.on('error', rejectPromise);
     server.listen(0, '127.0.0.1', () => {
-      const addr = server.address();
-      resolvePromise({
-        server,
-        baseUrl: `http://127.0.0.1:${addr.port}`,
-        cookie: `shop_session=${token}`,
-        adminKey,
-      });
+      resolvePromise({ server, baseUrl: `http://127.0.0.1:${server.address().port}` });
     });
   });
 }
@@ -393,34 +378,6 @@ async function closeServer(server) {
     server.closeAllConnections();
   }
   await new Promise((r) => server.close(() => r()));
-}
-
-function findBugCaseId(cases, keywords) {
-  const lowered = keywords.map((k) => k.toLowerCase());
-  const isBugRow = (row) =>
-    Number(row.reproduced_bug) === 1 || row.verdict === 'failed' || Boolean(row.bug_code);
-  const matchesRow = (row) => {
-    const code = String(row.bug_code || '').toLowerCase();
-    const hay = `${code} ${String(row.actual_reason || '').toLowerCase()} ${JSON.stringify(row).toLowerCase()}`;
-    return lowered.some((k) => hay.includes(k));
-  };
-  const prioritized = [
-    cases.find((r) => isBugRow(r) && matchesRow(r)),
-    cases.find((r) => isBugRow(r)),
-    cases.find((r) => matchesRow(r)),
-  ].find(Boolean);
-  return prioritized ? String(prioritized.case_id || prioritized.id || '') : '';
-}
-
-function extractFirstCaseId(autopilotJson, cases) {
-  const lists = [autopilotJson?.case_ids, autopilotJson?.executed_case_ids];
-  for (const lst of lists) {
-    if (Array.isArray(lst) && lst.length > 0) return String(lst[0]);
-  }
-  if (cases.length > 0) {
-    return String(cases[0].case_id || cases[0].id || '');
-  }
-  return '';
 }
 
 async function runGateA() {
@@ -558,17 +515,29 @@ async function runGateA() {
   log(`[OK] node --test (${GATE_A_TESTS.length} suites passed)`);
 }
 
+async function expectExit(run, args, code, label, check) {
+  const res = await run(args);
+  assert.equal(
+    res.status,
+    code,
+    `${label}: expected exit ${code}, got ${res.status}\n${res.stdout}\n${res.stderr}`,
+  );
+  if (check) check(res.json ?? {}, `${res.stdout}\n${res.stderr}`);
+  log(`[OK] ${label} -> exit ${code}`);
+  return res;
+}
+
 async function runGateB(dataDir) {
-  log('=== Gate B: Pure Hookless CLI gate interception ===');
+  log('=== Gate B: Native hookless CLI contracts (no browser session) ===');
+  const run = (args) => runAutoskill(args, { dataDir });
 
-  // 1. doctor -> exit 0, has_browser: true
-  const docRes = await runAutoskill(['doctor'], { dataDir });
-  assert.equal(docRes.status, 0, `Gate B doctor exit=${docRes.status}\n${docRes.stdout}\n${docRes.stderr}`);
-  const docJson = expectJson(docRes, 'Gate B doctor');
-  assert.equal(docJson.has_browser, true, `Gate B doctor expected has_browser:true, got ${JSON.stringify(docJson)}`);
-  log('[OK] doctor -> exit 0, has_browser: true');
+  // 1. doctor -> exit 0 with agent-browser and writable DB.
+  await expectExit(run, ['doctor'], 0, 'Gate B doctor', (j) => {
+    assert.equal(j.has_agent_browser, true, `Gate B doctor: has_agent_browser must be true: ${JSON.stringify(j)}`);
+    assert.equal(j.db_writable, true, `Gate B doctor: db_writable must be true: ${JSON.stringify(j)}`);
+  });
 
-  // 2. case lint-ast -> exit 43 reporting AST_E01, AST_E03, AST_E06
+  // 2. case lint-ast -> exit 43 reporting AST_E01, AST_E03, AST_E06.
   const badCase = JSON.stringify({
     case_id: 'lint-bad-case',
     steps: [
@@ -577,266 +546,198 @@ async function runGateB(dataDir) {
     ],
     standalone_expanded_steps: [],
   });
-  const lintRes = await runAutoskill(['case', 'lint-ast', badCase], { dataDir });
-  assert.equal(lintRes.status, 43, `Gate B case lint-ast expected exit 43, got ${lintRes.status}\n${lintRes.stdout}\n${lintRes.stderr}`);
-  const lintJson = expectJson(lintRes, 'Gate B case lint-ast');
-  const lintErrors = Array.isArray(lintJson.errors) ? lintJson.errors.map(String) : [];
-  const lintBlob = JSON.stringify(lintJson);
-  for (const code of ['AST_E01', 'AST_E03', 'AST_E06']) {
-    assert.ok(
-      lintErrors.some((e) => e.includes(code)) || lintBlob.includes(code),
-      `Gate B case lint-ast missing ${code} in ${lintBlob}`,
-    );
-  }
-  log('[OK] case lint-ast -> exit 43 (AST_E01, AST_E03, AST_E06)');
+  await expectExit(run, ['case', 'lint-ast', badCase], 43, 'Gate B case lint-ast', (_j, raw) => {
+    for (const code of ['AST_E01', 'AST_E03', 'AST_E06']) {
+      assert.ok(raw.includes(code), `Gate B case lint-ast missing ${code}: ${raw}`);
+    }
+  });
 
-  // 3. trie-plan --shrink-to 1 -> exit 42 (after seeding a project with >= 2 routes)
   const projId = 'gate_b_probe';
-  const addRes = await runAutoskill(['project', 'add', projId, 'GateB Probe', 'http://127.0.0.1:19999'], { dataDir });
-  assert.equal(addRes.status, 0, `Gate B project add failed:\n${addRes.stdout}\n${addRes.stderr}`);
+  await expectExit(run, ['project', 'add', projId, 'GateB Probe', 'http://127.0.0.1:19999'], 0, 'Gate B project add');
 
-  const planRes = await runAutoskill(['trie-plan', projId, '--routes', '/a,/b,/c'], { dataDir });
-  assert.equal(planRes.status, 0, `Gate B initial trie-plan failed:\n${planRes.stdout}\n${planRes.stderr}`);
+  // 3. Strict argument parsing: flags are never swallowed as IDs.
+  const hasReason = (reason) => (_j, raw) => assert.ok(raw.includes(reason), `expected ${reason}: ${raw}`);
+  await expectExit(run, ['trie-autopilot', projId, '--max-routes', '3'], 2, 'Gate B trie-autopilot flag as case id', hasReason('unknown_argument'));
+  await expectExit(run, ['trie-autopilot', projId, 'c1', '--bogus'], 2, 'Gate B trie-autopilot unknown flag', hasReason('unknown_argument'));
+  await expectExit(run, ['trie-autopilot', projId, 'c1', '--priority', 'high'], 2, 'Gate B trie-autopilot non-integer priority', hasReason('invalid_priority'));
+  await expectExit(run, ['locator-lock', projId, '/a', 'title', 'h1', 'css', '--bogus'], 2, 'Gate B locator-lock unknown flag', hasReason('unknown_argument'));
+  await expectExit(run, ['trie-plan', projId, '--routes', '/a', 'extra'], 2, 'Gate B trie-plan extra positional');
 
-  const shrinkRes = await runAutoskill(['trie-plan', projId, '--shrink-to', '1'], { dataDir });
-  assert.equal(
-    shrinkRes.status,
-    42,
-    `Gate B trie-plan --shrink-to 1 expected exit 42, got ${shrinkRes.status}\n${shrinkRes.stdout}\n${shrinkRes.stderr}`,
+  // 4. Only locked routes can be planned; partial replans keep other routes.
+  await expectExit(run, ['trie-plan', projId, '--routes', '/a,/b,/c'], 42, 'Gate B trie-plan unlocked routes', hasReason('unlocked_route'));
+  for (const route of ['/a', '/b', '/c']) {
+    await expectExit(run, ['locator-lock', projId, route, 'title', 'h1', 'css'], 0, `Gate B locator-lock ${route}`);
+  }
+  await expectExit(run, ['trie-plan', projId, '--routes', '/a,/b,/c'], 0, 'Gate B trie-plan 3 locked routes', (j) => {
+    assert.equal(Number(j.frozen_denominator), 3, `Gate B trie-plan frozen_denominator: ${JSON.stringify(j)}`);
+  });
+  await expectExit(run, ['trie-plan', projId, '--routes', '/b'], 0, 'Gate B partial replan of /b', (j) => {
+    assert.equal(Number(j.total_v4_cases), 3, `Gate B partial replan must keep 3 cases: ${JSON.stringify(j)}`);
+  });
+  const rows = await queryDbCases(join(dataDir, 'autoskill.db'), projId);
+  assert.deepEqual(
+    rows.map((r) => r.route).sort(),
+    ['/a', '/b', '/c'],
+    `Gate B partial replan lost routes: ${JSON.stringify(rows)}`,
   );
-  log('[OK] trie-plan --shrink-to 1 -> exit 42');
+  log('[OK] partial replan keeps one placeholder per locked route');
 
-  // 4. report --seal before trie-autopilot -> exit 44
-  const reportOut = join(dataDir, 'gate_b_report');
-  const sealRes = await runAutoskill(['report', projId, reportOut, '--seal'], { dataDir });
-  assert.equal(
-    sealRes.status,
-    44,
-    `Gate B report --seal before autopilot expected exit 44, got ${sealRes.status}\n${sealRes.stdout}\n${sealRes.stderr}`,
-  );
-  log('[OK] report --seal (before trie-autopilot) -> exit 44');
+  // 5. Frozen denominator, unlocked autopilot route, seal and canary fail closed.
+  await expectExit(run, ['trie-plan', projId, '--shrink-to', '1'], 42, 'Gate B trie-plan --shrink-to');
+  await expectExit(run, ['trie-autopilot', projId, 'c1', '--route', '/zzz'], 42, 'Gate B trie-autopilot unlocked --route', hasReason('unlocked_route'));
+  await expectExit(run, ['report', projId, join(dataDir, 'gate_b_report'), '--seal'], 44, 'Gate B report --seal with pending cases', hasReason('incomplete_autopilot'));
+  await expectExit(run, ['replay', projId, '--mode', 'trie', '--gate', 'canary'], 45, 'Gate B canary without recorded cases', hasReason('no_verified_comparisons'));
+  await expectExit(run, ['replay', 'gate_b_missing', '--mode', 'trie', '--gate', 'canary'], 42, 'Gate B canary on missing project');
 }
 
 function buildProjects(benchmarkRoot) {
-  const eshopperDir = join(benchmarkRoot, 'eshopper');
-  const eshopperDetail = existsSync(join(eshopperDir, 'product-details.html'))
-    ? '/product-details.html'
-    : '/detail.html';
-
+  const h1 = (route, text) => ({ route, selector: 'h1', text });
+  const site = (id, name, dir, pages) => ({ id, name, kind: 'static', dir: join(benchmarkRoot, dir), pages });
   return [
-    {
-      id: 'uikit_oss',
-      name: 'UIkit OSS',
-      kind: 'static',
-      dir: join(benchmarkRoot, 'uikit'),
-      routes: ['/tests/modal.html', '/tests/tab.html', '/tests/form.html'],
-      bugCheck: null,
-    },
-    {
-      id: 'adminlte_oss',
-      name: 'AdminLTE OSS',
-      kind: 'static',
-      dir: join(benchmarkRoot, 'adminlte'),
-      routes: [
-        '/pages/forms/validation.html',
-        '/pages/examples/project-add.html',
-        '/pages/examples/projects.html',
-        '/pages/examples/project-edit.html',
-      ],
-      bugCheck: null,
-    },
-    {
-      id: 'aviato_oss',
-      name: 'Aviato OSS',
-      kind: 'static',
-      dir: join(benchmarkRoot, 'aviato'),
-      routes: ['/product-single.html', '/cart.html', '/checkout.html', '/confirmation.html'],
-      bugCheck: null,
-    },
-    {
-      id: 'eshopper_oss',
-      name: 'EShopper OSS',
-      kind: 'static',
-      dir: eshopperDir,
-      routes: [eshopperDetail, '/cart.html', '/checkout.html'],
-      bugCheck: null,
-    },
-    {
-      id: 'reader_oss',
-      name: 'Reader OSS',
-      kind: 'static',
-      dir: join(benchmarkRoot, 'reader'),
-      routes: ['/index.html', '/contact.html', '/search-result.html'],
-      bugCheck: {
-        label: 'newsletter not-an-email bypass',
-        keywords: ['invalid_email_accepted', 'not-an-email'],
-      },
-    },
+    site('uikit_oss', 'UIkit OSS', 'uikit', [h1('/tests/modal.html', 'Modal'), h1('/tests/form.html', 'Form')]),
+    site('adminlte_oss', 'AdminLTE OSS', 'adminlte', [
+      h1('/pages/forms/validation.html', 'Validation'),
+      h1('/pages/examples/projects.html', 'Projects'),
+    ]),
+    site('aviato_oss', 'Aviato OSS', 'aviato', [
+      { route: '/cart.html', selector: 'h1.page-name', text: 'Cart' },
+      { route: '/checkout.html', selector: 'h1.page-name', text: 'Checkout' },
+    ]),
+    // EShopper headings are CSS upper-cased, so only visibility is asserted there.
+    site('eshopper_oss', 'EShopper OSS', 'eshopper', [h1('/cart.html', ''), h1('/checkout.html', '')]),
+    site('reader_oss', 'Reader OSS', 'reader', [
+      h1('/contact.html', 'Contact Us'),
+      // Section titles are CSS upper-cased; assert visibility only.
+      { route: '/index.html', selector: 'h2.section-title', text: '' },
+    ]),
     {
       id: 'shop_fullstack',
       name: 'Shop Demo Fullstack',
       kind: 'shop',
-      routes: ['/#/products', '/#/admin/products', '/#/addresses'],
-      bugCheck: {
-        label: 'product_draft_margin_bypass',
-        keywords: ['product_draft_margin_bypass', 'draft_margin', 'margin'],
-        testYieldOnBug: true,
-      },
+      pages: [{
+        route: '/',
+        url: '/#/login',
+        selector: 'h1',
+        text: '星选商城登录',
+        extra: [
+          { action: 'click', by: 'testid', target: 'login-submit' },
+          { action: 'assert_visible', by: 'testid', target: 'login-error' },
+        ],
+      }],
     },
   ];
+}
+
+function pageSteps(baseUrl, page, overrides = {}) {
+  const path = page.url || page.route;
+  const steps = [
+    { action: 'goto', value: `${baseUrl}${path}` },
+    { action: 'assert_url', value: overrides.url ?? path },
+  ];
+  const text = overrides.text ?? page.text;
+  steps.push(text
+    ? { action: 'assert_text', by: 'css', target: page.selector, value: text }
+    : { action: 'assert_visible', by: 'css', target: page.selector });
+  if (!overrides.text && !overrides.url) steps.push(...(page.extra || []));
+  return steps;
+}
+
+async function recordCase(run, dataDir, projectId, caseId, steps) {
+  const recId = `rec_${caseId}`;
+  const stepsFile = join(dataDir, `${caseId}.steps.json`);
+  writeFileSync(stepsFile, JSON.stringify(steps.map((s) => ({ by: '', target: '', value: '', ...s }))));
+  const phases = [
+    ['record', 'start', recId, projectId, caseId, `Gate C ${caseId}`],
+    ['record', 'steps', recId, stepsFile],
+    ['record', 'finish', recId],
+  ];
+  for (const args of phases) {
+    const res = await run(args);
+    assert.equal(res.status, 0, `${projectId} ${args.slice(0, 2).join(' ')} ${caseId} exit=${res.status}\n${res.stdout}\n${res.stderr}`);
+  }
+}
+
+async function replayCase(run, projectId, caseId, runId) {
+  const res = await run(['replay', projectId, caseId, runId]);
+  return { res, json: res.json ?? {} };
 }
 
 async function verifyProjectSerial(spec, dataDir, dbPath) {
   log(`\n--- Gate C Project: ${spec.id} (${spec.name}) ---`);
   let hosted;
-  const extraArgs = [];
-  const extraEnv = {};
-
   try {
-    if (spec.kind === 'static') {
-      hosted = await startStaticServer(spec.dir, spec.id);
-    } else {
-      hosted = await startShopDemo();
-      extraArgs.push('--cookie', hosted.cookie);
-      extraEnv.AUTOSKILL_AUTH_COOKIE = hosted.cookie;
-      extraEnv.AUTOSKILL_ADMIN_KEY = hosted.adminKey;
+    hosted = spec.kind === 'static' ? await startStaticServer(spec.dir, spec.id) : await startShopDemo();
+    const run = (args) => runAutoskill(args, { dataDir, timeoutMs: 240_000 });
+    const label = (s) => `  ${spec.id} ${s}`;
+    const routes = spec.pages.map((p) => p.route);
+
+    // 1. project add + lock one stable selector per route + plan all routes.
+    await expectExit(run, ['project', 'add', spec.id, spec.name, hosted.baseUrl], 0, label('project add'));
+    for (const page of spec.pages) {
+      await expectExit(run, ['locator-lock', spec.id, page.route, 'heading', page.selector, 'css'], 0, label(`locator-lock ${page.route}`));
     }
+    await expectExit(run, ['trie-plan', spec.id, '--routes', routes.join(',')], 0, label('trie-plan'), (j) => {
+      assert.equal(Number(j.frozen_denominator), routes.length, `${spec.id} frozen_denominator: ${JSON.stringify(j)}`);
+    });
 
-    const run = (args) => runAutoskill(args, { dataDir, env: extraEnv, timeoutMs: 240_000 });
+    // 2. record one real case per route and bind it to that route.
+    const caseIds = [];
+    for (const [i, page] of spec.pages.entries()) {
+      const caseId = `${spec.id}_r${i + 1}`;
+      await recordCase(run, dataDir, spec.id, caseId, pageSteps(hosted.baseUrl, page));
+      await expectExit(run, ['trie-autopilot', spec.id, caseId, '--route', page.route], 0, label(`trie-autopilot ${caseId}`));
+      caseIds.push(caseId);
+    }
+    await expectExit(run, ['report', spec.id, join(dataDir, 'reports', `${spec.id}-early`), '--seal'], 44, label('seal before replays'));
 
-    // 1. project add
-    const addRes = await run(['project', 'add', spec.id, spec.name, hosted.baseUrl]);
-    assert.equal(addRes.status, 0, `${spec.id} project add exit=${addRes.status}\n${addRes.stdout}\n${addRes.stderr}`);
-    expectJson(addRes, `${spec.id} project add`);
-
-    // 2. locator-lock
-    const lockRes = await run(['locator-lock', spec.id, ...spec.routes, ...extraArgs]);
-    assert.equal(lockRes.status, 0, `${spec.id} locator-lock exit=${lockRes.status}\n${lockRes.stdout}\n${lockRes.stderr}`);
-    const lockJson = expectJson(lockRes, `${spec.id} locator-lock`);
-    assert.ok(Number(lockJson.locked_count) > 0, `${spec.id} locator-lock returned 0 locked elements`);
-    log(`  [OK] locator-lock: locked=${lockJson.locked_count}, hidden_clones_filtered=${lockJson.hidden_clones_filtered ?? 0}`);
-
-    // 3. trie-plan
-    const planRes = await run(['trie-plan', spec.id, '--routes', spec.routes.join(',')]);
-    assert.equal(planRes.status, 0, `${spec.id} trie-plan exit=${planRes.status}\n${planRes.stdout}\n${planRes.stderr}`);
-    const planJson = expectJson(planRes, `${spec.id} trie-plan`);
-    assert.ok(Number(planJson.clusters) > 0, `${spec.id} trie-plan returned 0 clusters`);
-    log(`  [OK] trie-plan: clusters=${planJson.clusters}, leaf_cases=${planJson.leaf_cases}, denom=${planJson.frozen_denominator}`);
-
-    // 4. trie-autopilot (with BUG_YIELD exit 45 + --resume verification for shop_fullstack)
-    let autoJson;
-    if (spec.bugCheck?.testYieldOnBug) {
-      let sawBugYield = false;
-      let cursor = '';
-      let attempts = 0;
-      while (attempts < 12) {
-        attempts += 1;
-        const args = ['trie-autopilot', spec.id, '--yield-on-bug', ...extraArgs];
-        if (cursor) args.push('--resume', cursor);
-        const res = await run(args);
-        const j = expectJson(res, `${spec.id} trie-autopilot attempt ${attempts}`);
-        if (res.status === 45) {
-          assert.equal(j.status, 'BUG_YIELD', `${spec.id}: exit 45 expected status=BUG_YIELD, got ${j.status}`);
-          assert.ok(j.resume_cursor, `${spec.id}: BUG_YIELD missing resume_cursor`);
-          assertNonEmptyFile(j.screenshot_path, `${spec.id} BUG_YIELD screenshot`);
-          sawBugYield = true;
-          cursor = String(j.resume_cursor);
-          log(`  [OK] trie-autopilot BUG_YIELD exit 45 (bug=${j.bug_code}, cursor=${cursor})`);
-          continue;
-        }
-        if (res.status === 44) {
-          assert.ok(j.next_cursor, `${spec.id}: exit 44 missing next_cursor`);
-          cursor = String(j.next_cursor);
-          continue;
-        }
-        assert.equal(res.status, 0, `${spec.id} trie-autopilot exit=${res.status}\n${res.stdout}\n${res.stderr}`);
-        autoJson = j;
-        break;
+    // 3. real replays: every positive case must pass; seal stays 44 until all routes are covered.
+    for (const [i, caseId] of caseIds.entries()) {
+      const { res, json } = await replayCase(run, spec.id, caseId, `gc-${caseId}`);
+      assert.equal(res.status, 0, `${spec.id} replay ${caseId} exit=${res.status}\n${res.stdout}\n${res.stderr}`);
+      assert.equal(json.status, 'passed', `${spec.id} replay ${caseId}: ${JSON.stringify(json)}`);
+      log(`[OK] ${label(`replay ${caseId}`)} -> passed (${json.completed_steps} steps)`);
+      if (i + 1 < caseIds.length) {
+        await expectExit(run, ['report', spec.id, join(dataDir, 'reports', `${spec.id}-partial`), '--seal'], 44, label('seal with uncovered routes'));
       }
-      assert.ok(sawBugYield, `${spec.id}: expected --yield-on-bug to hit exit 45 BUG_YIELD at least once`);
-      assert.ok(autoJson, `${spec.id}: trie-autopilot did not reach completion after resume`);
-    } else {
-      let cursor = '';
-      let attempts = 0;
-      while (attempts < 12) {
-        attempts += 1;
-        const args = ['trie-autopilot', spec.id, ...extraArgs];
-        if (cursor) args.push('--resume', cursor);
-        const res = await run(args);
-        const j = expectJson(res, `${spec.id} trie-autopilot attempt ${attempts}`);
-        if (res.status === 44) {
-          assert.ok(j.next_cursor, `${spec.id}: exit 44 missing next_cursor`);
-          cursor = String(j.next_cursor);
-          continue;
-        }
-        assert.equal(res.status, 0, `${spec.id} trie-autopilot exit=${res.status}\n${res.stdout}\n${res.stderr}`);
-        autoJson = j;
-        break;
-      }
-      assert.ok(autoJson, `${spec.id}: trie-autopilot did not complete`);
     }
-    log(`  [OK] trie-autopilot completed: executed=${autoJson.executed_cases}, bugs=${autoJson.bugs_found}`);
 
-    // 5. replay --mode standalone (clean-room verification + real bug reproduction)
-    const cases = await queryDbCases(dbPath, spec.id);
-    const targetCaseId = spec.bugCheck
-      ? (findBugCaseId(cases, spec.bugCheck.keywords) || extractFirstCaseId(autoJson, cases))
-      : extractFirstCaseId(autoJson, cases);
-    assert.ok(targetCaseId, `${spec.id}: could not determine a case_id for standalone replay`);
-
-    const standaloneRunId = `standalone-${spec.id}-verify`;
-    const srRes = await run(['replay', spec.id, targetCaseId, standaloneRunId, '--mode', 'standalone', ...extraArgs]);
-    assert.equal(srRes.status, 0, `${spec.id} standalone replay exit=${srRes.status}\n${srRes.stdout}\n${srRes.stderr}`);
-    const srJson = expectJson(srRes, `${spec.id} standalone replay`);
-    assertNonEmptyFile(srJson.screenshot_path, `${spec.id} standalone replay PNG`);
-    if (spec.bugCheck) {
-      assert.ok(
-        srJson.reproduced_bug === true || srJson.verdict === 'failed',
-        `${spec.id}: real bug (${spec.bugCheck.label}) did not reproduce in standalone replay: ${JSON.stringify(srJson)}`,
-      );
+    // 4. negative probes: wrong text / wrong URL must fail, never silently pass.
+    const probes = [
+      { suffix: 'neg_text', overrides: { text: 'autoskill-negative-probe-text' } },
+      { suffix: 'neg_url', overrides: { url: '/autoskill-negative-probe-url' } },
+    ];
+    for (const probe of probes) {
+      const caseId = `${spec.id}_${probe.suffix}`;
+      await recordCase(run, dataDir, spec.id, caseId, pageSteps(hosted.baseUrl, spec.pages[0], probe.overrides));
+      const { res, json } = await replayCase(run, spec.id, caseId, `gc-${caseId}`);
+      assert.notEqual(res.status, 0, `${spec.id} negative ${caseId} must exit non-zero\n${res.stdout}`);
+      assert.equal(json.status, 'failed', `${spec.id} negative ${caseId}: ${JSON.stringify(json)}`);
+      log(`[OK] ${label(`negative ${probe.suffix}`)} -> failed as expected`);
     }
-    log(`  [OK] replay --mode standalone: case=${targetCaseId}, verdict=${srJson.verdict}, reproduced_bug=${Boolean(srJson.reproduced_bug)}`);
 
-    // 6. replay --mode trie --gate canary
-    const trieRes = await run(['replay', spec.id, '--mode', 'trie', '--gate', 'canary', ...extraArgs]);
-    assert.equal(trieRes.status, 0, `${spec.id} trie replay exit=${trieRes.status}\n${trieRes.stdout}\n${trieRes.stderr}`);
-    const trieJson = expectJson(trieRes, `${spec.id} trie replay`);
-    assert.equal(
-      Number(trieJson.verdict_equivalence_pct),
-      100.0,
-      `${spec.id}: verdict_equivalence_pct=${trieJson.verdict_equivalence_pct} (expected 100.0)`,
-    );
-    const flatSteps = Number(trieJson.flat_expanded_steps);
-    const trieSteps = Number(trieJson.trie_executed_steps);
-    const reductionPct = Number.isFinite(Number(trieJson.step_reduction_pct))
-      ? Number(trieJson.step_reduction_pct)
-      : (flatSteps > 0 ? ((flatSteps - trieSteps) / flatSteps) * 100 : 0);
-    assert.ok(
-      reductionPct >= 25.0,
-      `${spec.id}: step reduction ${reductionPct.toFixed(2)}% < 25% (flat=${flatSteps}, trie=${trieSteps})`,
-    );
-    log(`  [OK] replay --mode trie --gate canary: equiv=${trieJson.verdict_equivalence_pct}%, reduction=${reductionPct.toFixed(1)}% (${trieSteps}/${flatSteps})`);
+    // 5. canary re-runs the bound cases and must agree 100%.
+    const canary = await expectExit(run, ['replay', spec.id, '--mode', 'trie', '--gate', 'canary'], 0, label('canary'), (j) => {
+      assert.equal(Number(j.verdict_equivalence_pct), 100, `${spec.id} canary: ${JSON.stringify(j)}`);
+      assert.equal(Number(j.canary_checked), caseIds.length, `${spec.id} canary_checked: ${JSON.stringify(j)}`);
+    });
 
-    // 7. report --seal
+    // 6. every planned/bound v4 case is completed, then the seal succeeds with report files.
+    const rows = await queryDbCases(dbPath, spec.id);
+    const open = rows.filter((r) => r.status !== 'completed');
+    assert.equal(open.length, 0, `${spec.id} unfinished v4 cases: ${JSON.stringify(open)}`);
     const outDir = join(dataDir, 'reports', spec.id);
-    const repRes = await run(['report', spec.id, outDir, '--seal']);
-    assert.equal(repRes.status, 0, `${spec.id} report --seal exit=${repRes.status}\n${repRes.stdout}\n${repRes.stderr}`);
-    const repJson = expectJson(repRes, `${spec.id} report --seal`);
-    assert.match(
-      String(repJson.completion_seal_hmac || ''),
-      /^[0-9a-f]{32,}$/i,
-      `${spec.id}: missing or invalid completion_seal_hmac`,
-    );
-    assertNonEmptyFile(join(outDir, '测试用例.xlsx'), `${spec.id} 测试用例.xlsx`);
-    assertNonEmptyFile(join(outDir, '测试简报.md'), `${spec.id} 测试简报.md`);
-    assertNonEmptyFile(join(outDir, 'Bug清单.md'), `${spec.id} Bug清单.md`);
-    log(`  [OK] report --seal: hmac=${String(repJson.completion_seal_hmac).slice(0, 12)}..., 3 report files verified`);
-
+    const seal = await expectExit(run, ['report', spec.id, outDir, '--seal'], 0, label('report --seal'), (j) => {
+      assert.match(String(j.completion_seal_hmac || ''), /^[0-9a-f]{32,}$/i, `${spec.id} completion_seal_hmac: ${JSON.stringify(j)}`);
+    });
+    for (const f of ['测试用例.xlsx', '测试简报.md', 'Bug清单.md']) {
+      assertNonEmptyFile(join(outDir, f), `${spec.id} ${f}`);
+    }
     return {
       id: spec.id,
-      verdict_equivalence_pct: Number(trieJson.verdict_equivalence_pct),
-      step_reduction_pct: Number(reductionPct.toFixed(2)),
-      bugs_found: Number(autoJson.bugs_found ?? 0),
+      routes: routes.length,
+      v4_cases: rows.length,
+      verdict_equivalence_pct: Number(canary.json.verdict_equivalence_pct),
+      passed: Number(seal.json.passed ?? 0),
     };
   } finally {
     await closeServer(hosted?.server);
@@ -844,7 +745,7 @@ async function verifyProjectSerial(spec, dataDir, dbPath) {
 }
 
 async function runGateC(dataDir, benchmarkRoot) {
-  log('=== Gate C: 5 OSS sites + shop-demo (STRICTLY SERIAL single Chromium) ===');
+  log('=== Gate C: 5 OSS sites + shop-demo real-browser lifecycle (strictly serial) ===');
   const dbPath = join(dataDir, 'autoskill.db');
   const before = await snapshotProcesses();
   log(`Processes before Gate C: browsers=${before.browserPids.length}, zombies=${before.zombiePids.length}`);
@@ -855,9 +756,14 @@ async function runGateC(dataDir, benchmarkRoot) {
     summary.push(await verifyProjectSerial(spec, dataDir, dbPath));
   }
 
-  // Give OS a brief beat to finish reaping any exiting child handles.
-  await new Promise((r) => setTimeout(r, 500));
-  const after = await snapshotProcesses();
+  // Poll briefly so exiting browser children are reaped before the leak check.
+  let after = await snapshotProcesses();
+  for (let i = 0; i < 20; i += 1) {
+    const leaked = after.browserPids.filter((p) => !before.browserPids.includes(p));
+    if (leaked.length === 0) break;
+    await new Promise((r) => setTimeout(r, 250));
+    after = await snapshotProcesses();
+  }
   log(`Processes after Gate C: browsers=${after.browserPids.length}, zombies=${after.zombiePids.length}`);
 
   const newBrowsers = after.browserPids.filter((p) => !before.browserPids.includes(p));

@@ -44,7 +44,7 @@ autoskill skills get design
 autoskill skills get troubleshoot
 ```
 
-- `trie`：G3-R2-10 纯无 Hook 前缀树巡航（`locator-lock`、`trie-plan`、`trie-autopilot`、`--seal` 与退出码 `42–46`）
+- `trie`：G3-R2-10 纯无 Hook 前缀树巡航（`locator-lock`、`trie-plan`、`trie-autopilot`、`--seal` 与退出码 `2`、`42–45`）
 - `api`：原生接口契约测试与只读 GET 压测（另见静态速查 [接口与压测](references/replay-and-assets.md)）
 - `design`：主动用例设计（等价类、边界值、L4/L9 正交、两两覆盖）与知识库检索
 - `troubleshoot`：`doctor` 退出码、数据库/录制异常排查与 `pw` 安全黑名单
