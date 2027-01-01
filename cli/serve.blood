@@ -1602,13 +1602,14 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
     let sess_pid = extract_project_subpath(p, "/session")
     if m == "DELETE" && sess_pid != "" {
         let next = state.clone()
-        let kept: Vec<RecordingSession> = []
-        let removed: u64 = 0
-        for r in next.recordings {
-            if r.project_id == sess_pid { removed += 1 } else { kept.push(r.clone()) }
+        let cleared: u64 = 0
+        for r in mut next.recordings {
+            if r.project_id == sess_pid && r.browser_session != "" {
+                r.browser_session = ""
+                cleared += 1
+            }
         }
-        next.recordings = kept
-        return rr(200, "OK", "{\"ok\":true,\"cleared\":$removed}", next, removed > 0)
+        return rr(200, "OK", "{\"ok\":true,\"cleared\":$cleared}", next, cleared > 0)
     }
     let fl_pid = extract_project_subpath(p, "/folders")
     if fl_pid != "" {
@@ -1632,6 +1633,9 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
             if raw.name.trim() == "" { return rr_err(400, "Bad Request", "invalid_folder_name", state) }
             let next = state.clone()
             let fid = if raw.id != "" { raw.id.clone() } else { "fld_${next.revision}_${next.folders.len() + 1}" }
+            if next.folders.find_index({ f => f.id == fid && f.project_id != fl_pid }) is .Some(_) {
+                return rr_err(409, "Conflict", "folder_project_conflict", state)
+            }
             let par = match raw.parent_id { .Some(v) => v.clone(), .None => "" }
             let item = FolderItem { id: fid, project_id: fl_pid.clone(), name: raw.name.trim().clone(), parent_id: par }
             next.folders.push(item.clone())
@@ -1698,7 +1702,7 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
                         }
                         let assert_json = match c.api {
                             .Some(a) => {
-                                let je = if a.expect_json_key != "" { "{\"${a.expect_json_key}\":${std.json.encode(a.expect_json_value)}}" } else { "{}" }
+                                let je = if a.expect_json_key != "" { "{${std.json.encode(a.expect_json_key)}:${std.json.encode(a.expect_json_value)}}" } else { "{}" }
                                 "{\"status\":${a.expect_status},\"body_contains\":${std.json.encode(a.expect_contains)},\"json_equals\":$je}"
                             }
                             .None => "{\"status\":${c.oracle_status}}"
@@ -2409,7 +2413,9 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                     case_id: b.case_id.clone(),
                                     run_id: rid
                                 })
-                                resp_out = http_json_response(if rc == 0 || rc == 1 { 200 } else { 400 }, if rc == 0 || rc == 1 { "OK" } else { "Bad Request" }, rb)
+                                let http_code = if rc == 0 || rc == 1 { 200 } else if rc == 3 { 500 } else { 400 }
+                                let http_txt = if rc == 0 || rc == 1 { "OK" } else if rc == 3 { "Internal Server Error" } else { "Bad Request" }
+                                resp_out = http_json_response(http_code, http_txt, rb)
                             } else if b.id != "" {
                                 let (l_ok, fresh, l_err, l_msg) = store_load_state_ex(data_dir, store_mode)
                                 if l_ok {
@@ -2457,7 +2463,9 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                             case_id: tgt_case,
                                             run_id: new_rid.clone()
                                         })
-                                        resp_out = http_json_response(if rc == 0 || rc == 1 { 200 } else { 400 }, if rc == 0 || rc == 1 { "OK" } else { "Bad Request" }, rbody)
+                                        let http_code = if rc == 0 || rc == 1 { 200 } else if rc == 3 { 500 } else { 400 }
+                                        let http_txt = if rc == 0 || rc == 1 { "OK" } else if rc == 3 { "Internal Server Error" } else { "Bad Request" }
+                                        resp_out = http_json_response(http_code, http_txt, rbody)
                                     } else {
                                         resp_out = http_json_response(404, "Not Found", "{\"error\":\"run_not_found\"}")
                                     }

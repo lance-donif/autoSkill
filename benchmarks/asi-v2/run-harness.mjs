@@ -361,6 +361,7 @@ async function runHarnessSuite({ harness, label, profile = 'low', model = '', ef
     const claudeVerified = isClaude && vModels.length === 1 && vCtx.length === 1;
     const summary = {
       label,
+      rubric_version: 'v2.1',
       harness,
       // Native profiles can change independently of this repository.
       profile: isCodex ? profile : isClaude ? effort : 'headless',
@@ -402,7 +403,7 @@ async function runHarnessSuite({ harness, label, profile = 'low', model = '', ef
       process.stdout.write(`[${label}] Track C graded: ${gC.passed_count}/${gC.total_count}\n`);
     } else if ((k === 'D1' || k === 'D2') && agentStats.D1 && agentStats.D2 && !gD) {
       gD = gradeTrackD({
-        d1DataDir: dirs.D1.data, d1ReportsDir: dirs.D1.reports, d1FinalText: agentStats.D1.final_text,
+        d1DataDir: dirs.D1.data, d1ReportsDir: dirs.D1.reports, d1FinalText: agentStats.D1.final_text, d1Url,
         d2DataDir: dirs.D2.data, d2ReportsDir: dirs.D2.reports, d2FinalText: agentStats.D2.final_text,
         startedAtMs,
       });
@@ -476,6 +477,7 @@ async function finalizeExistingRun({ outRoot, harness, label, profile, model, ef
   const claudeVerified = effIsClaude && vModels.length === 1 && vCtx.length === 1;
   const summary = {
     label: meta.label || label,
+    rubric_version: 'v2.1',
     harness: effHarness,
     profile: effIsCodex ? (meta.profile || profile) : effIsClaude ? effEffort : 'headless',
     model: claudeVerified ? vModels[0] : (effIsClaude && effModel ? effModel : null),

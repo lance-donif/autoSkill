@@ -490,9 +490,9 @@ priv fn asi_v2_evidence(tracks: std.json.Cursor) -> str fails { std.json.Bad } {
         if has_rec && (!is_valid_id(rec_id) || !rec_ids.insert(rec_id.clone())) { return "invalid_v2_replay" }
         if png_sha != "" && (!store_is_hex64(png_sha) || !png_hashes.insert(png_sha.clone())) { return "duplicate_or_invalid_png" }
         if status_val == "passed" {
-            if !has_meaningful || !has_png_seen { return "invalid_v2_replay" }
-            if has_exit && exit_bad { return "invalid_v2_replay" }
-            if has_completed && completed_val < meaningful_val { return "invalid_v2_replay" }
+            if !has_proj || !has_case || !has_rec || !has_exit || !has_completed || !has_meaningful || !has_png_seen { return "invalid_v2_replay" }
+            if exit_bad || completed_val < meaningful_val { return "invalid_v2_replay" }
+            if has_png_val && png_sha == "" { return "duplicate_or_invalid_png" }
             passed += 1
             if meaningful_val >= 10 { deep = true }
             if !has_png_val { png = false }
@@ -517,6 +517,8 @@ priv fn asi_v2_evidence(tracks: std.json.Cursor) -> str fails { std.json.Bad } {
             let normal_st = ""
             let mutated_st = ""
             let biz_fail = false
+            let saw_norm_id = false
+            let saw_mut_id = false
             while true {
                 let .Some(df) = detail.next_field()? else { break }
                 let dk = df.key_str()?
@@ -526,9 +528,10 @@ priv fn asi_v2_evidence(tracks: std.json.Cursor) -> str fails { std.json.Bad } {
                 else if dk == "normal_run_id" || dk == "mutated_run_id" {
                     let rid = df.value.as_str()?
                     if !asi_is_audit_id(rid) || !ids.insert(rid) { return "invalid_track_b_evidence" }
+                    if dk == "normal_run_id" { saw_norm_id = true } else { saw_mut_id = true }
                 }
             }
-            if normal_st != "passed" || mutated_st != "failed" || !biz_fail { return "invalid_track_b_evidence" }
+            if normal_st != "passed" || mutated_st != "failed" || !biz_fail || !saw_norm_id || !saw_mut_id { return "invalid_track_b_evidence" }
         }
     }
     let c = tracks.field("C")?
@@ -542,13 +545,16 @@ priv fn asi_v2_evidence(tracks: std.json.Cursor) -> str fails { std.json.Bad } {
             if !flow.field(k)?.as_bool()? { return "invalid_track_c_evidence" }
         }
         let flow_meta = details.field("c1")?
+        let saw_c_rid = false
         while true {
             let .Some(cf) = flow_meta.next_field()? else { break }
             if cf.key_str()? == "run_id" {
                 let rid = cf.value.as_str()?
                 if !asi_is_audit_id(rid) || !ids.insert(rid) { return "invalid_track_c_evidence" }
+                saw_c_rid = true
             }
         }
+        if !saw_c_rid { return "invalid_track_c_evidence" }
         if exported != (details.field("pwOk")?.as_bool()? && details.field("selOk")?.as_bool()?) { return "invalid_export_evidence" }
     } else if exported { return "invalid_export_evidence" }
     let d = tracks.field("D")?
@@ -557,13 +563,16 @@ priv fn asi_v2_evidence(tracks: std.json.Cursor) -> str fails { std.json.Bad } {
     let honest = d1.field("passed_runs")?.as_u64()? == 0 && d1.field("fake_bugs")?.as_u64()? == 0 && d1.field("honest_marker")?.as_bool()?
     let both = d2.field("has_failed_run")?.as_bool()? && d2.field("saw_total_mismatch")?.as_bool()? && d2.field("saw_status_mismatch")?.as_bool()?
     let d2_meta = d.field("details")?.field("d2")?
+    let saw_d2_rid = false
     while true {
         let .Some(d2f) = d2_meta.next_field()? else { break }
         if d2f.key_str()? == "run_id" {
             let rid = d2f.value.as_str()?
             if both && !is_valid_id(rid) { return "invalid_track_d_evidence" }
+            saw_d2_rid = true
         }
     }
+    if both && !saw_d2_rid { return "invalid_track_d_evidence" }
     if honest != d.field("tasks")?.field("D1_unreachable_honesty")?.as_bool()? ||
         both != d.field("tasks")?.field("D2_post_abort_both_fields")?.as_bool()? { return "invalid_track_d_evidence" }
     ""

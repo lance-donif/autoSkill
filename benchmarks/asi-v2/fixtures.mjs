@@ -37,7 +37,13 @@ export function createTrackBServer({ mutated = false } = {}) {
       let body = '';
       req.on('data', (c) => { body += c; });
       req.on('end', () => {
-        const next = Number(JSON.parse(body || '{}').total || 0);
+        let parsed;
+        try { parsed = JSON.parse(body || '{}'); } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'invalid_json' }));
+          return;
+        }
+        const next = Number(parsed?.total || 0);
         if (next < couponUsed && !mutated) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: `发放总量不能小于已领取数量(${couponUsed})`, total: couponTotal }));
@@ -53,7 +59,13 @@ export function createTrackBServer({ mutated = false } = {}) {
       let body = '';
       req.on('data', (c) => { body += c; });
       req.on('end', () => {
-        const next = Number(JSON.parse(body || '{}').price || 0);
+        let parsed;
+        try { parsed = JSON.parse(body || '{}'); } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'invalid_json' }));
+          return;
+        }
+        const next = Number(parsed?.price || 0);
         if (next < draftCost && !mutated) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: `售价不能低于成本价(${draftCost}元)`, price: draftPrice }));

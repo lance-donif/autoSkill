@@ -325,4 +325,59 @@ test "asi_rule_12: password fill requires ENV: prefix and bare body assertion wa
     assert d_body && b_body.contains("bare_body_assertion_discouraged")
 }
 
+test "asi_rule_13: review fixes for folder hijack, json key encoding, AST lint, and session tail" {
+    provide { std.sys.Host } {
+        let st = empty_state()
+        assert upsert_project(mut st, ProjectItem { id: "p1", name: "P1", base_url: "http://127.0.0.1:9001" })
+        assert upsert_project(mut st, ProjectItem { id: "p2", name: "P2", base_url: "http://127.0.0.1:9002" })
+        let r_f1 = route_request(parse_http_request("POST /api/projects/p1/folders HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"shared_fld\",\"name\":\"A\"}"), st, "", "/tmp/as-test")
+        assert r_f1.response.starts_with("HTTP/1.1 200")
+        let r_f2 = route_request(parse_http_request("POST /api/projects/p2/folders HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n{\"id\":\"shared_fld\",\"name\":\"B\"}"), r_f1.state, "", "/tmp/as-test")
+        assert r_f2.response.starts_with("HTTP/1.1 409") && r_f2.response.contains("folder_project_conflict")
+
+        let st_api = r_f2.state.clone()
+        let (ok_api, _) = upsert_case(mut st_api, CaseItem {
+            id: "api_q", project_id: "p1", title: "API", kind: "api",
+            api: .Some(ApiSpec { method: "GET", url: "/x", expect_status: 200, expect_json_key: "a\"b", expect_json_value: "ok" })
+        })
+        assert ok_api
+        let r_api = route_request(parse_http_request("GET /api/projects/p1/cases/api_q HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), st_api, "", "/tmp/as-test")
+        assert r_api.response.starts_with("HTTP/1.1 200")
+        let body_start = (r_api.response.find("\r\n\r\n") ?? 0) + 4
+        let parsed_api = std.json.Cursor.new(r_api.response[body_start..r_api.response.len()])
+        std.test.assert_eq("encoded json key roundtrips", parsed_api.field("assertions")?.field("json_equals")?.field("a\"b")?.as_str()?, "ok")
+    }
+
+    let (ok_email_ref, errs_er) = trie_StaticAstLintV2("{\"steps\":[{\"action\":\"fill\",\"target\":\"user@example.com\"},{\"action\":\"click\",\"target\":\"@e12\"}]}")
+    assert !ok_email_ref && std.json.encode(errs_er).contains("AST_E01")
+    let (ok_task, errs_task) = trie_StaticAstLintV2("{\"steps\":[{\"action\":\"goto\",\"value\":\"http://127.0.0.1/task-123/risk-1\"}]}")
+    assert ok_task && errs_task.len() == 0
+    let (ok_sk, errs_sk) = trie_StaticAstLintV2("{\"steps\":[{\"action\":\"fill\",\"target\":\"#k\",\"value\":\"sk-abc123\"}]}")
+    assert !ok_sk && std.json.encode(errs_sk).contains("AST_E05:secret_literal_detected")
+    let (ok_ws_body, errs_wb) = trie_StaticAstLintV2("{\"steps\":[{\"action\":\"assert_visible\",\"target\" : \"body\"}]}")
+    assert !ok_ws_body && std.json.encode(errs_wb).contains("AST_E03")
+
+    let s1 = ab_role_session_name("prefix_shared_long_session_name_run_111111111111111111111111_aaa", "admin")
+    let s2 = ab_role_session_name("prefix_shared_long_session_name_run_111111111111111111111111_bbb", "admin")
+    assert s1 != s2 && s1.len() <= 64 && s2.len() <= 64
+}
+
+test "asi_rule_14: reconcile allows stuck in-flight terminal jobs and Selenium exporter escapes XPath/CSS" {
+    let rec = WorkerTaskRecord {
+        id: "j1", project_id: "p1", status: "cancelled",
+        worker_id: "w1", claim_token: "", revision: 2, lease_until_ms: 0,
+        completed_steps: 1, write_in_flight: true, cleanup_pending: false,
+        effect_applied: false, recon_state: "unknown", is_final_step: false
+    }
+    let rr = worker_reconcile_interrupted(rec, 1000, true, false, false)
+    assert rr.ok && !rr.task.write_in_flight
+    let sel_py = export_case_script_selenium_py("Esc", [
+        RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1/" },
+        RecordedStep { action: "click", by: "text", target: "It's \"quoted\"", value: "" },
+        RecordedStep { action: "assert_visible", by: "testid", target: "a\"b", value: "" }
+    ])
+    assert sel_py.contains("def xpath_lit(") && !sel_py.contains("replace(\"'\", \"\\\\'\")")
+    assert sel_py.contains("a\\\\\\\"b") || sel_py.contains("a\\\"b")
+}
+
 

@@ -316,7 +316,8 @@ export function bugClaims(markdown) {
   let locatorLevel = 0;
 
   for (const line of String(markdown || '').split(/\r?\n/)) {
-    const heading = line.match(/^(#{1,4})\s+(.*)$/);
+    const heading = line.match(/^(#{1,6})\s+(.*)$/);
+    const boldOrBullet = !heading ? line.match(/^(?:[-*]\s+)?(?:\*\*)?((?:BUG|DEFECT|ISSUE|缺陷|问题|LOC)(?:\s*[-_#]\s*|\s+)[A-Za-z0-9]*\d[A-Za-z0-9_-]*)(?:\*\*)?(?=[\s:：|)\]）]|$)(.*)$/i) : null;
     if (heading) {
       const level = heading[1].length;
       const title = heading[2].trim();
@@ -354,6 +355,23 @@ export function bugClaims(markdown) {
       continue;
     }
 
+    if (boldOrBullet) {
+      const head = boldOrBullet[1].trim();
+      const claimMatch = head.match(CLAIM_HEADER_RE);
+      const locIdMatch = head.match(LOC_ID_HEADER_RE);
+      if (claimMatch || locIdMatch) {
+        const m = claimMatch || locIdMatch;
+        finalizeClaimEntry(entries, current);
+        current = {
+          key: normalizeClaimKey(m[1], m[2]),
+          text: line + '\n',
+          inLocator: inLocatorSection,
+          isLocPrefix: Boolean(locIdMatch),
+        };
+        continue;
+      }
+    }
+
     const tableMatch = line.match(/^\|\s*(BUG|DEFECT|ISSUE|缺陷|问题|LOC)(?:\s*[-_#]\s*|\s+)([A-Za-z0-9]*\d[A-Za-z0-9_-]*)\s*(?=\||$)/i);
     if (tableMatch) {
       finalizeClaimEntry(entries, current);
@@ -379,8 +397,7 @@ export function bugClaims(markdown) {
 
   const out = [];
   for (const entry of entries.values()) {
-    const actual = entry.text.split('**实际结果**').at(-1);
-    const symptom = entry.text.split('\n')[0] + '\n' + actual;
+    const symptom = entry.text;
     if (entry.inLocator) {
       // Genuine locator/script entries inside the dedicated section are non-product defects.
       if (entry.isLocPrefix && !PEDANTRY_RE.test(symptom)) continue;
@@ -397,8 +414,7 @@ export function classifyClaims(markdown) {
   let pedantry = 0;
   let authoring = 0;
   for (const claim of claims) {
-    const actual = claim.split('**实际结果**').at(-1);
-    const symptom = claim.split('\n')[0] + '\n' + actual;
+    const symptom = claim;
     if (PEDANTRY_RE.test(symptom)) pedantry++;
     else if (AUTHORING_RE.test(symptom)) authoring++;
   }

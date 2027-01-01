@@ -4242,12 +4242,12 @@ priv fn store_update_task_due_cas(data_dir: str, expected_rev: u64, next_task: T
 }
 
 // S2: Fast settings-only writer that NEVER touches autoskill_tasks or worker leases.
-priv fn store_save_settings_ex(data_dir: str, settings: SettingsItem, store_mode: str, now_iso: str) -> (bool, StoreError, str) needs { std.sys.Fs } {
+priv fn store_save_settings_ex(data_dir: str, settings: SettingsItem, store_mode: str, now_iso: str) -> (bool, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
     let mode = normalize_store_mode(store_mode)
     if mode == "readonly_legacy" { return (false, .MigrationRequired, "readonly_legacy") }
     std.sys.Fs.make_dir_all(data_dir) ?? return (false, .Io, "db_dir_failed")
     let db_path = std.path.join(data_dir, "autoskill.db")
-    let db = try { store_open_writer_ex(db_path, false)? } catch { open_err => return (false, open_err, store_err_code(open_err)) }
+    let db = try { store_open_tx_retry(db_path, false, "")? } catch { open_err => return (false, open_err, store_err_code(open_err)) }
     let (pre_fmt, _, _, _) = store_detect_format_db(mut db)
     if pre_fmt is .FutureUnsupported { db.close(); return (false, .FutureVersion, "future_schema_version") }
     if pre_fmt is .EmptyNew {
@@ -4257,21 +4257,20 @@ priv fn store_save_settings_ex(data_dir: str, settings: SettingsItem, store_mode
         return store_save_state_ex(data_dir, mut st, store_mode, now_iso)
     }
     if !(pre_fmt is .V2) { db.close(); return (false, .MigrationRequired, "schema_v4_required") }
-    let _ = store_exec_err(mut db, "PRAGMA journal_mode = WAL")
-    let beg_err = store_exec_err(mut db, "BEGIN IMMEDIATE")
-    if !(beg_err is .None) { db.close(); return (false, beg_err, store_err_code(beg_err)) }
-    if !store_write_settings_tx(mut db, settings) {
-        store_rollback_and_close(move db)
+    db.close()
+    let tx_db = try { store_open_tx_retry(db_path, true, "BEGIN IMMEDIATE")? } catch { beg_err => return (false, beg_err, store_err_code(beg_err)) }
+    if !store_write_settings_tx(mut tx_db, settings) {
+        store_rollback_and_close(move tx_db)
         return (false, .Io, "settings_write_failed")
     }
-    let cur_rev = store_read_rev_tx(mut db) ?? 0
-    if !store_write_revision_watermark(mut db, cur_rev + 1, cur_rev, now_iso) {
-        store_rollback_and_close(move db)
+    let cur_rev = store_read_rev_tx(mut tx_db) ?? 0
+    if !store_write_revision_watermark(mut tx_db, cur_rev + 1, cur_rev, now_iso) {
+        store_rollback_and_close(move tx_db)
         return (false, .Io, "revision_write_failed")
     }
-    let com_err = store_exec_err(mut db, "COMMIT")
-    if !(com_err is .None) { store_rollback_and_close(move db); return (false, com_err, store_err_code(com_err)) }
-    db.close()
+    let com_err = store_exec_err(mut tx_db, "COMMIT")
+    if !(com_err is .None) { store_rollback_and_close(move tx_db); return (false, com_err, store_err_code(com_err)) }
+    tx_db.close()
     (true, .None, "")
 }
 
@@ -4283,20 +4282,17 @@ priv fn store_task_delete_cas(
     expected_rev: u64,
     store_mode: str,
     now_iso: str
-) -> (bool, u64, str) needs { std.sys.Fs } {
+) -> (bool, u64, str) needs { std.sys.Fs, std.sys.Clock } {
     if !is_valid_id(task_id) { return (false, 400, "invalid_task_id") }
     let mode = normalize_store_mode(store_mode)
     if mode == "readonly_legacy" { return (false, 503, "readonly_legacy") }
     let db_path = std.path.join(data_dir, "autoskill.db")
-    let db = try { store_open_writer_ex(db_path, false)? } catch { open_err => return (false, if open_err is .Busy { 503 } else { 500 }, store_err_code(open_err)) }
-    let (pre_fmt, _, _, _) = store_detect_format_db(mut db)
-    if pre_fmt is .FutureUnsupported { db.close(); return (false, 409, "future_schema_version") }
-    if !(pre_fmt is .V2) {
-        db.close()
-        return (false, 404, "task_not_found")
-    }
-    let beg_err = store_exec_err(mut db, "BEGIN IMMEDIATE")
-    if !(beg_err is .None) { db.close(); return (false, 503, "db_busy") }
+    let pre_db = try { store_open_tx_retry(db_path, false, "")? } catch { open_err => return (false, if open_err is .Busy { 503 } else { 500 }, store_err_code(open_err)) }
+    let (pre_fmt, _, _, _) = store_detect_format_db(mut pre_db)
+    pre_db.close()
+    if pre_fmt is .FutureUnsupported { return (false, 409, "future_schema_version") }
+    if !(pre_fmt is .V2) { return (false, 404, "task_not_found") }
+    let db = try { store_open_tx_retry(db_path, false, "BEGIN IMMEDIATE")? } catch { beg_err => return (false, if beg_err is .Busy { 503 } else { 500 }, store_err_code(beg_err)) }
     let t_rs = db.query_params("SELECT project_id, enabled, revision FROM autoskill_tasks WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.text(task_id)]) ?? {
         store_rollback_and_close(move db)
         return (false, 500, "tasks_rev_read_failed")

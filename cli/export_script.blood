@@ -90,6 +90,10 @@ priv fn exp_pw_locator_py(by: str, target: str) -> str {
     "$scope.locator(${exp_expr_py(leaf)})"
 }
 
+priv fn exp_css_attr_escape(raw: str) -> str {
+    raw.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
 priv fn exp_sel_by_tuple_py(by: str, leaf: str) -> str {
     let b = std.text.ascii_lower_str(by.trim())
     if b == "xpath" {
@@ -97,11 +101,11 @@ priv fn exp_sel_by_tuple_py(by: str, leaf: str) -> str {
         return "(By.XPATH, ${exp_expr_py(xp)})"
     }
     if b == "testid" {
-        let expr = exp_expr_py(leaf)
+        let expr = exp_expr_py(exp_css_attr_escape(leaf))
         return "(By.CSS_SELECTOR, '[data-testid=\"' + $expr + '\"]')"
     }
     if b == "placeholder" {
-        let expr = exp_expr_py(leaf)
+        let expr = exp_expr_py(exp_css_attr_escape(leaf))
         return "(By.CSS_SELECTOR, '[placeholder=\"' + $expr + '\"]')"
     }
     if b == "label" || b == "text" || b == "role" {
@@ -117,11 +121,11 @@ priv fn exp_sel_locator_js(by: str, leaf: str) -> str {
         return "By.xpath(${exp_expr_js(xp)})"
     }
     if b == "testid" {
-        let expr = exp_expr_js(leaf)
+        let expr = exp_expr_js(exp_css_attr_escape(leaf))
         return "By.css('[data-testid=\"' + $expr + '\"]')"
     }
     if b == "placeholder" {
-        let expr = exp_expr_js(leaf)
+        let expr = exp_expr_js(exp_css_attr_escape(leaf))
         return "By.css('[placeholder=\"' + $expr + '\"]')"
     }
     if b == "label" || b == "text" || b == "role" {
@@ -521,11 +525,16 @@ priv fn export_case_script_selenium_py(title: str, steps: Vec<RecordedStep>) -> 
     buf.push_str("        at = actual.find(seg, idx)\n")
     buf.push_str("        if at < 0: return False\n")
     buf.push_str("        idx = at + len(seg)\n    return True\n")
+    buf.push_str("def xpath_lit(val: str) -> str:\n")
+    buf.push_str("    if \"'\" not in val: return f\"'{val}'\"\n")
+    buf.push_str("    if '\"' not in val: return f'\"{val}\"'\n")
+    buf.push_str("    parts = val.split(\"'\")\n")
+    buf.push_str("    return \"concat(\" + \", \\\"'\\\", \".join(f\"'{p}'\" for p in parts) + \")\"\n")
     buf.push_str("def resolve_semantic_locator(kind: str, val: str):\n")
-    buf.push_str("    q = val.replace(\"'\", \"\\'\")\n")
-    buf.push_str("    if kind == \"label\": return (By.XPATH, f\"//label[contains(normalize-space(.),'{q}')]//input | //input[@aria-label='{q}'] | //textarea[@aria-label='{q}']\")\n")
-    buf.push_str("    if kind == \"role\": return (By.XPATH, f\"//*[@role='{q}'] | //{q}\")\n")
-    buf.push_str("    return (By.XPATH, f\"//*[contains(normalize-space(.),'{q}')]\")\n")
+    buf.push_str("    q = xpath_lit(val)\n")
+    buf.push_str("    if kind == \"label\": return (By.XPATH, f\"//label[contains(normalize-space(.),{q})]//input | //input[@aria-label={q}] | //textarea[@aria-label={q}]\")\n")
+    buf.push_str("    if kind == \"role\": return (By.XPATH, f\"//*[@role={q}] | //{val}\")\n")
+    buf.push_str("    return (By.XPATH, f\"//*[contains(normalize-space(.),{q})]\")\n")
     buf.push_str("@contextmanager\ndef in_frames(driver, frames):\n")
     buf.push_str("    driver.switch_to.default_content()\n")
     buf.push_str("    try:\n")

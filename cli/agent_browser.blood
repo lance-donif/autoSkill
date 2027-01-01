@@ -1414,8 +1414,9 @@ priv fn ab_role_session_name(base_session: str, role: str) -> str {
     if combined.len() <= 64 && is_valid_id(combined) { return combined }
     let keep = if r.len() < 63 { 63 - r.len() } else { 0 }
     if keep == 0 { return r.clone() }
-    let cut = b.floor_char_boundary(keep)
-    "${b[0..cut]}-$r"
+    let start = if b.len() > keep { b.len() - keep } else { 0 }
+    let aligned = b.floor_char_boundary(start)
+    "${b[aligned..b.len()]}-$r"
 }
 
 priv fn ab_branch_mode_enabled() -> bool needs { std.sys.Env } {

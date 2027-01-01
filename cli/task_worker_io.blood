@@ -1208,9 +1208,11 @@ priv fn tw_execute_claimed_job(data_dir: str, claimed: TwJobRow, lease_ms: i64) 
         if n > 0 { items_json.push(",") }
         items_json.push(body)
 
-        // Clear write_in_flight immediately after observing the step outcome.
+        // Keep write_in_flight=true when replay outcome is ambiguous (needs_reconciliation:true)
+        // so the worker never silently retries an unknown write.
+        let step_needs_recon = body.contains("\"needs_reconciliation\":true") || body.contains("\"needs_reconciliation\": true")
         let (ok_after, stopped_after) = tw_set_write_in_flight_cas(
-            data_dir, running.job_id, running.claim_token, false, issued, completed, is_final, eff_lease
+            data_dir, running.job_id, running.claim_token, step_needs_recon, issued, completed, is_final, eff_lease
         )
         if !ok_after || stopped_after {
             cancelled = true
@@ -1601,9 +1603,9 @@ priv fn tw_job_detail_json(data_dir: str, job_id: str, project_filter: str) -> (
         [bsqlite.OwnedVal.text(job_id)]
     ) ?? return (200, tw_job_public_json(row))
     let evs = ""
+    let emitted: u64 = 0
     let i: u64 = 0
     while i < ev_rs.len() {
-        if i > 0 { evs.push(",") }
         let seq = (ev_rs.cell(i, 0) ?? { i += 1; continue }).as_i64() ?? 0
         let kind = (ev_rs.cell(i, 1) ?? { i += 1; continue }).as_str() ?? ""
         let wid = (ev_rs.cell(i, 2) ?? { i += 1; continue }).as_str() ?? ""
@@ -1612,7 +1614,9 @@ priv fn tw_job_detail_json(data_dir: str, job_id: str, project_filter: str) -> (
         let rsn = (ev_rs.cell(i, 5) ?? { i += 1; continue }).as_str() ?? ""
         let mut_b = ((ev_rs.cell(i, 6) ?? { i += 1; continue }).as_i64() ?? 0) != 0
         let at_ms = (ev_rs.cell(i, 7) ?? { i += 1; continue }).as_i64() ?? 0
+        if emitted > 0 { evs.push(",") }
         evs.push("{\"seq\":$seq,\"kind\":${std.json.encode(kind)},\"worker_id\":${std.json.encode(wid)},\"revision\":$rev,\"status\":${std.json.encode(st)},\"reason\":${std.json.encode(rsn)},\"mutated\":$mut_b,\"at_ms\":$at_ms}")
+        emitted += 1
         i += 1
     }
     let base = tw_job_public_json(row)

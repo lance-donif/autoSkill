@@ -612,7 +612,8 @@ priv fn worker_reconcile_interrupted(
             event: ev
         }
     }
-    if task.status != "claimed" && task.status != "running" && task.status != "interrupted" {
+    let stuck_in_flight = task.write_in_flight && (task.status == "cancelled" || task.status == "failed" || task.status == "blocked")
+    if task.status != "claimed" && task.status != "running" && task.status != "interrupted" && !stuck_in_flight {
         let ev = WorkerEvent {
             task_id: task.id.clone(),
             kind: "recovery_rejected",

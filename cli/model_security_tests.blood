@@ -12,7 +12,7 @@ priv fn security_dispatch_matrix() needs { std.sys.Clock } {
         projects: [ProjectItem { id: "p1", name: "Demo", base_url: "http://localhost" }],
         recordings: [RecordingSession {
             id: "r1", project_id: "p1", case_id: "c1", title: "Session",
-            status: "recording", steps: [], generated_script: ""
+            status: "recording", browser_session: "sess_1", steps: [], generated_script: ""
         }]
     }
     let before = std.json.encode(initial)

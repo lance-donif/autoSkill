@@ -281,8 +281,9 @@ priv fn router_contracts() needs { std.sys.Clock } {
     let with_rec = with_inv.clone()
     let (rc_ok, _, _) = rec_start(mut with_rec, StartRecBody { id: "r1", project_id: "p1", case_id: "c1", title: "Rec" })
     assert rc_ok == 200
+    with_rec.recordings[0].browser_session = "sess_abc"
     let r_sdel = route_request(parse_http_request("DELETE /api/projects/p1/session HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), with_rec, "", "/tmp/as-test")
-    assert r_sdel.dirty && r_sdel.response.contains("\"cleared\":1") && r_sdel.state.recordings.len() == 0
+    assert r_sdel.dirty && r_sdel.response.contains("\"cleared\":1") && r_sdel.state.recordings.len() == 1 && r_sdel.state.recordings[0].browser_session == ""
     let r_dget = route_request(parse_http_request("GET /api/diagnostics/diag-1 HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r_sdel.state, "", "/tmp/as-test")
     assert r_dget.response.starts_with("HTTP/1.1 404") && r_dget.response.contains("diagnostic_not_found")
     let r_logs = route_request(parse_http_request("GET /api/diagnostics/logs/download HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n"), r_sdel.state, "", "/tmp/as-test")

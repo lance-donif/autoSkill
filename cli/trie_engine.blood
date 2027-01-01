@@ -53,19 +53,26 @@ priv fn trie_StaticAstLintV2(source: str) -> (bool, Vec<str>) {
         return (false, errors)
     }
     let low = std.text.ascii_lower_str(trimmed)
-    if trimmed.contains("@e") {
-        let idx = trimmed.find("@e") ?? 0
-        if idx + 2 < trimmed.len() {
-            let b = trimmed.byte(idx + 2)
+    let has_temp_ref = false
+    let ref_pos: u64 = 0
+    while ref_pos < trimmed.len() {
+        let .Ok(found) = (try { .Ok(trimmed.find_from("@e", ref_pos)?) } catch { NotFound => .Err(()) }) else { break }
+        if found + 2 < trimmed.len() {
+            let b = trimmed.byte(found + 2)
             if b >= 48u8 && b <= 57u8 {
-                errors.push("AST_E01:temporary_ref_forbidden")
+                has_temp_ref = true
+                break
             }
         }
+        ref_pos = found + 2
+    }
+    if has_temp_ref {
+        errors.push("AST_E01:temporary_ref_forbidden")
     }
     if low.contains("\"by\":\"ref\"") || low.contains("\"by\": \"ref\"") {
         errors.push("AST_E02:by_ref_forbidden")
     }
-    let body_assertion = if low.contains("\"target\":\"body\"") || low.contains("\"target\": \"body\"") {
+    let body_assertion = if low.contains("\"target\"") && low.contains("\"body\"") {
         match rec_decode_batch_steps(trimmed) {
             .Ok(steps) => {
                 steps.find_index({ s =>
@@ -74,7 +81,7 @@ priv fn trie_StaticAstLintV2(source: str) -> (bool, Vec<str>) {
                     tgt == "body" && act != "screenshot"
                 }).is_some()
             }
-            .Err(_) => true
+            .Err(_) => low.contains("\"target\":\"body\"") || low.contains("\"target\": \"body\"")
         }
     } else {
         false
@@ -94,7 +101,26 @@ priv fn trie_StaticAstLintV2(source: str) -> (bool, Vec<str>) {
     if low.contains("ignorehttpserrors: true") || low.contains("ignorehttpserrors:true") {
         errors.push("AST_E05:tls_bypass_forbidden")
     }
-    if trimmed.contains("sk-") || trimmed.contains("ghp_") {
+    let has_secret_tok = false
+    for pfx in ["sk-", "ghp_"] {
+        let sp: u64 = 0
+        while sp < trimmed.len() {
+            let .Ok(at) = (try { .Ok(trimmed.find_from(pfx, sp)?) } catch { NotFound => .Err(()) }) else { break }
+            let boundary = if at == 0 {
+                true
+            } else {
+                let prev = trimmed.byte(at - 1)
+                !((prev >= 65u8 && prev <= 90u8) || (prev >= 97u8 && prev <= 122u8) || (prev >= 48u8 && prev <= 57u8) || prev == 95u8)
+            }
+            if boundary && at + pfx.len() < trimmed.len() {
+                has_secret_tok = true
+                break
+            }
+            sp = at + pfx.len()
+        }
+        if has_secret_tok { break }
+    }
+    if has_secret_tok {
         errors.push("AST_E05:secret_literal_detected")
     }
     if low.contains("\"standalone_expanded_steps\":[]") || low.contains("\"standalone_expanded_steps\": []") {
@@ -544,6 +570,23 @@ priv fn trie_replay_cli(args: Vec<str>, default_dir: str) -> (bool, u8) needs { 
         }
     }
     if positional.len() == 3 {
+        if gate == "ast" {
+            let v4_single = store_read_cases_v4_for_project(db_path, pid)
+            let target_cid = positional[1].clone()
+            let bad_single: Vec<str> = []
+            for vc in v4_single {
+                if vc.case_id == target_cid {
+                    let (l_ok, _) = trie_StaticAstLintV2(vc.standalone_expanded_steps_json)
+                    if !vc.ast_lint_ok || !l_ok {
+                        bad_single.push(vc.case_id.clone())
+                    }
+                }
+            }
+            if bad_single.len() > 0 {
+                let _ = write_json_line("{\"ok\":false,\"exit\":43,\"error\":\"ast_gate_failed\",\"failed_cases\":${std.json.encode(bad_single)}}")
+                return (true, 43)
+            }
+        }
         let (code, body) = execute_case_replay(dir, ReplayTarget {
             project_id: pid,
             case_id: positional[1].clone(),
