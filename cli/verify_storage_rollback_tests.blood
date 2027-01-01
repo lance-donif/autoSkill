@@ -1,0 +1,97 @@
+namespace autoskill_bin
+
+// Migrated from tests/storage-rollback.test.mjs (tests 1 & 3: fail-closed legacy_kv refusal,
+// non-mutating db verify/migrate/rollback SHA-256 preservation, user_version=5 & schema_version=5 refusal).
+// Note: live SIGKILL mid-write recovery remains in tests/storage-rollback.test.mjs as an OS crash test.
+
+test "storage_rollback: greenfield schema v4 rejects legacy autoskill_kv fail-closed and preserves bytes" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let dir = std.test.TempDir.with_prefix("as-rb-kv")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let d = dir.path()
+            let db_path = std.path.join(d, "autoskill.db")
+
+            let db = try { store_open_writer(db_path)? } catch { _ => { assert false; return } }
+            let _ = db.exec("CREATE TABLE IF NOT EXISTS autoskill_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)") ?? { db.close(); assert false; return }
+            let _ = db.exec("INSERT INTO autoskill_kv (key, value) VALUES ('state', '{\"revision\":7,\"projects\":[{\"id\":\"p_rb\",\"name\":\"Rollback Demo\",\"base_url\":\"http://127.0.0.1:3000\"}]}')") ?? { db.close(); assert false; return }
+            db.close()
+
+            let orig_sha = store_sha256_file(db_path) ?? { assert false; return }
+
+            let st = empty_state()
+            st.projects.push(ProjectItem { id: "p_bad", name: "Bad", base_url: "http://127.0.0.1:9000" })
+            let (sw_ok, sw_err, sw_msg) = store_save_state_ex(d, mut st, "auto", "2026-12-30T00:00:00Z")
+            assert !sw_ok
+            std.test.assert_eq("legacy save 503", serve_http_status_code(store_err_http_response(sw_err, sw_msg)), 503u64)
+
+            let (ss_ok, ss_err, ss_msg) = store_save_settings_ex(d, SettingsItem { theme: "light" }, "auto", "2026-12-30T00:00:00Z")
+            assert !ss_ok
+            std.test.assert_eq("legacy settings 503", serve_http_status_code(store_err_http_response(ss_err, ss_msg)), 503u64)
+
+            std.test.assert_eq("db verify legacy exit 3", db_cli(["db", "verify", "--data-dir", d.clone()], d), 3u8)
+            std.test.assert_eq("legacy bytes untouched after verify", store_sha256_file(db_path) ?? "", orig_sha)
+            std.test.assert_eq("db migrate legacy exit 3", db_cli(["db", "migrate", "--data-dir", d.clone(), "--checkpoint", "cp_v4_refuse"], d), 3u8)
+            std.test.assert_eq("legacy bytes untouched after migrate", store_sha256_file(db_path) ?? "", orig_sha)
+        }
+    }
+}
+
+test "storage_rollback: db verify, migrate refusal, and rollback backup are strictly non-mutating (SHA-256 unchanged)" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let dir = std.test.TempDir.with_prefix("as-rb-nomut")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let d = dir.path()
+
+            // 1. Real Schema v4 backup: verify and rollback leave external backup byte-identical.
+            let d_src = std.path.join(d, "v4src")
+            std.sys.Fs.make_dir_all(d_src)?
+            let st = empty_state()
+            st.projects.push(ProjectItem { id: "p_bak", name: "Backup Demo", base_url: "http://127.0.0.1:9000" })
+            assert save_state(d_src, mut st)
+            std.test.assert_eq("db verify v4 ok", db_cli(["db", "verify", "--data-dir", d_src.clone()], d_src), 0u8)
+
+            let src_db = std.path.join(d_src, "autoskill.db")
+            let ext_bak = std.path.join(d, "external-v4-backup.db")
+            std.sys.Fs.write(ext_bak, std.sys.Fs.read(src_db)?)?
+            let ext_sha = store_sha256_file(ext_bak) ?? { assert false; return }
+
+            let d_tgt = std.path.join(d, "target")
+            std.sys.Fs.make_dir_all(d_tgt)?
+            std.sys.Fs.write(std.path.join(d_tgt, "autoskill.db-wal"), Vec.filled(64, 0xaau8))?
+            std.sys.Fs.write(std.path.join(d_tgt, "autoskill.db-shm"), Vec.filled(64, 0xbbu8))?
+            std.test.assert_eq("db rollback ok", db_cli(["db", "rollback", "--backup", ext_bak.clone(), "--data-dir", d_tgt.clone()], d_tgt), 0u8)
+            assert !(std.sys.Fs.exists(std.path.join(d_tgt, "autoskill.db-wal")) ?? true)
+            assert !(std.sys.Fs.exists(std.path.join(d_tgt, "autoskill.db-shm")) ?? true)
+            std.test.assert_eq("external backup unchanged", store_sha256_file(ext_bak) ?? "", ext_sha)
+            std.test.assert_eq("restored db matches backup", store_sha256_file(std.path.join(d_tgt, "autoskill.db")) ?? "", ext_sha)
+
+            // 2. user_version=5 future DB: verify and migrate refuse without mutating bytes.
+            let d_uv = std.path.join(d, "uv5")
+            std.sys.Fs.make_dir_all(d_uv)?
+            let uv_db = std.path.join(d_uv, "autoskill.db")
+            let db_u = try { store_open_writer(uv_db)? } catch { _ => { assert false; return } }
+            let _ = db_u.exec("CREATE TABLE autoskill_settings (id INTEGER PRIMARY KEY)") ?? { db_u.close(); assert false; return }
+            let _ = db_u.exec("PRAGMA user_version = 5") ?? { db_u.close(); assert false; return }
+            db_u.close()
+            let uv_sha = store_sha256_file(uv_db) ?? { assert false; return }
+            std.test.assert_eq("uv5 verify exit 3", db_cli(["db", "verify", "--data-dir", d_uv.clone()], d_uv), 3u8)
+            std.test.assert_eq("uv5 verify bytes unchanged", store_sha256_file(uv_db) ?? "", uv_sha)
+            std.test.assert_eq("uv5 migrate exit 3", db_cli(["db", "migrate", "--data-dir", d_uv.clone(), "--checkpoint", "cp_refuse_uv"], d_uv), 3u8)
+            std.test.assert_eq("uv5 migrate bytes unchanged", store_sha256_file(uv_db) ?? "", uv_sha)
+
+            // 3. schema_version=5 future DB: migrate refusal leaves bytes untouched.
+            let d_sv = std.path.join(d, "sv5")
+            std.sys.Fs.make_dir_all(d_sv)?
+            let sv_db = std.path.join(d_sv, "autoskill.db")
+            let db_s = try { store_open_writer(sv_db)? } catch { _ => { assert false; return } }
+            let _ = db_s.exec("CREATE TABLE autoskill_schema_meta (schema_version INTEGER PRIMARY KEY, checkpoint_id TEXT NOT NULL, state TEXT NOT NULL)") ?? { db_s.close(); assert false; return }
+            let _ = db_s.exec("INSERT INTO autoskill_schema_meta VALUES (5, 'fut', 'ready')") ?? { db_s.close(); assert false; return }
+            db_s.close()
+            let sv_sha = store_sha256_file(sv_db) ?? { assert false; return }
+            std.test.assert_eq("sv5 migrate exit 3", db_cli(["db", "migrate", "--data-dir", d_sv.clone(), "--checkpoint", "cp_refuse_sv"], d_sv), 3u8)
+            std.test.assert_eq("sv5 migrate bytes unchanged", store_sha256_file(sv_db) ?? "", sv_sha)
+        }
+    }
+}

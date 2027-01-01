@@ -1,0 +1,127 @@
+namespace autoskill_bin
+
+// Migrated from tests/schedules.test.mjs to pure Blood (uses route_request, dispatch_due, run_batch, http.Client.Stub).
+
+test "schedules_http: one-shot claims once, optimistic-lock PATCH/DELETE, and batch run outcomes" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            let dir = std.test.TempDir.with_prefix("as-sched-http")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let d = dir.path()
+            std.sys.Env.Test.set("AUTOSKILL_DATA_DIR", d)
+            std.sys.Env.Test.set("AUTOSKILL_TASK_WORKER_MODE", "sync_legacy")
+
+            let st = empty_state()
+            let (p_rc, _, st1) = st_http_call_ok("POST", "/api/projects", "{\"id\":\"p1\",\"name\":\"demo\",\"base_url\":\"http://127.0.0.1:18999\"}", d, mut st)
+            std.test.assert_eq("add project", p_rc, 200u64)
+
+            // Create manual task; running it with zero cases must fail 422 no_cases.
+            let (m_rc, m_body, st2) = st_http_call_ok("POST", "/api/tasks", "{\"title\":\"巡检\",\"project_id\":\"p1\"}", d, mut st1)
+            std.test.assert_eq("create manual task", m_rc, 200u64)
+            let manual_id = std.json.Cursor.new(m_body).field("id")?.as_str()?
+            st2.revision = 0
+            assert save_state(d, mut st2)
+            let db_rev1 = (load_state(d) ?? { assert false; return }).revision
+            st2.revision = db_rev1
+            let manual_task = st2.tasks[0].clone()
+
+            let cfg_empty = http.ClientStubConfig.empty()
+            provide { http.Client.Stub(move cfg_empty) } {
+                let (rt_rc, rt_body) = run_task(d, st2, manual_task)
+                std.test.assert_eq("manual empty task 422", rt_rc, 422u64)
+                assert rt_body.contains("no_cases")
+            }
+
+            let st2_live = load_state(d) ?? { assert false; return }
+            let db_rev_post_manual = st2_live.revision
+
+            // Invalid weekly rule (empty days) must return 400.
+            let (bad_rc, _, st3) = st_http_call_ok("POST", "/api/tasks", "{\"title\":\"巡检\",\"project_id\":\"p1\",\"enabled\":true,\"rule\":{\"kind\":\"weekly\",\"time\":\"09:00\",\"days\":[]}}", d, mut st2_live)
+            std.test.assert_eq("invalid weekly rule 400", bad_rc, 400u64)
+
+            // Add good and bad API cases.
+            let (g_rc, _, st4) = st_http_call_ok("POST", "/api/cases", "{\"id\":\"good\",\"title\":\"good\",\"project_id\":\"p1\",\"kind\":\"api\",\"api\":{\"path\":\"/probe\",\"expect_contains\":[\"ok\"]}}", d, mut st3)
+            std.test.assert_eq("add good case", g_rc, 200u64)
+            let (b_rc, _, st5) = st_http_call_ok("POST", "/api/cases", "{\"id\":\"bad\",\"title\":\"bad\",\"project_id\":\"p1\",\"kind\":\"api\",\"api\":{\"path\":\"/probe\",\"expect_contains\":[\"mismatch\"]}}", d, mut st4)
+            std.test.assert_eq("add bad case", b_rc, 200u64)
+
+            // Create one-shot 'at' task slightly in the future; verify next_due matches rule.at.
+            let now_ns = std.sys.Clock.wall().ns
+            let due_iso = std.time.format_rfc3339(std.time.Timestamp { ns: now_ns + 5_000_000_000 })
+            let (s_rc, s_body, st6) = st_http_call_ok("POST", "/api/tasks", "{\"title\":\"巡检\",\"project_id\":\"p1\",\"case_ids\":[\"good\"],\"enabled\":true,\"rule\":{\"kind\":\"at\",\"at\":${std.json.encode(due_iso)}}}", d, mut st5)
+            std.test.assert_eq("create one-shot task", s_rc, 200u64)
+            let sched_id = std.json.Cursor.new(s_body).field("id")?.as_str()?
+            let sched_rev = std.json.Cursor.new(s_body).field("revision")?.as_u64()?
+            let sched_due = std.json.Cursor.new(s_body).field("next_due")?.as_str()?
+            std.test.assert_eq("next_due matches rule.at", sched_due, due_iso)
+            st6.revision = db_rev_post_manual
+            assert save_state(d, mut st6)
+
+            // Backdate next_due in SQLite so dispatch_due claims it immediately without sleeping.
+            let db_path = std.path.join(d, "autoskill.db")
+            let db = try { store_open_writer(db_path)? } catch { _ => { assert false; return } }
+            let past_ms = (now_ns / 1_000_000) - 1000
+            let _ = db.exec("UPDATE autoskill_tasks SET next_due_ms = $past_ms WHERE id = '$sched_id'") ?? { db.close(); assert false; return }
+            db.close()
+
+            let cfg_ok = http.ClientStubConfig.empty()
+                .with_route(http.StubRoute.any(http.StubMatch.Any, http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("ok") }))
+            provide { http.Client.Stub(move cfg_ok) } {
+                assert dispatch_due(d)
+                // Second dispatch must NOT re-claim the already-completed one-shot task.
+                assert !dispatch_due(d)
+            }
+
+            let after_sched = load_state(d) ?? { assert false; return }
+            let db_rev2 = after_sched.revision
+            let done_idx = after_sched.tasks.find_index({ t => t.id == sched_id }) ?? { assert false; return }
+            let done_task = after_sched.tasks[done_idx].clone()
+            assert !done_task.enabled
+            std.test.assert_eq("one-shot last_status passed", done_task.last_status, "passed")
+            std.test.assert_eq("one-shot next_due cleared", done_task.next_due, "")
+            std.test.assert_eq("one-shot created 1 run", after_sched.runs.len(), 1u64)
+
+            // Optimistic-lock PATCH (stale rev -> 409; fresh rev -> 200 with interval rule).
+            let (p_stale, _, _) = st_http_call_ok("PATCH", "/api/tasks/$sched_id", "{\"enabled\":true,\"expected_revision\":$sched_rev}", d, mut after_sched)
+            std.test.assert_eq("stale PATCH 409", p_stale, 409u64)
+
+            let (p_ok, p_body, st7) = st_http_call_ok("PATCH", "/api/tasks/$sched_id", "{\"enabled\":true,\"expected_revision\":${done_task.revision},\"rule\":{\"kind\":\"interval\",\"minutes\":15}}", d, mut after_sched)
+            std.test.assert_eq("fresh PATCH 200", p_ok, 200u64)
+            let changed_rev = std.json.Cursor.new(p_body).field("revision")?.as_u64()?
+            let changed_due = std.json.Cursor.new(p_body).field("next_due")?.as_str()?
+            assert changed_due != ""
+
+            // Optimistic-lock DELETE (wrong data_id -> 409; valid data_id + rev -> 200).
+            let data_id = std.path.normalize(d)
+            let (d_bad, _, _) = st_http_call_ok("DELETE", "/api/tasks/$sched_id", "{\"expected_data_id\":\"wrong\",\"expected_revision\":$changed_rev}", d, mut st7)
+            std.test.assert_eq("wrong data_id DELETE 409", d_bad, 409u64)
+            let (d_ok, _, st8) = st_http_call_ok("DELETE", "/api/tasks/$sched_id", "{\"expected_data_id\":${std.json.encode(data_id)},\"expected_revision\":$changed_rev}", d, mut st7)
+            std.test.assert_eq("valid DELETE 200", d_ok, 200u64)
+            assert st8.tasks.find_index({ t => t.id == manual_id }) is .Some(_)
+            st8.revision = db_rev2
+            assert save_state(d, mut st8)
+
+            // Batch run ['good','bad'] -> 200 with ok=false, ['passed','failed'].
+            let cfg_batch = http.ClientStubConfig.empty()
+                .with_route(http.StubRoute.any(http.StubMatch.Any, http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("ok") }))
+            provide { http.Client.Stub(move cfg_batch) } {
+                let (b_code, b_json, b_status, _) = run_batch(d, [RunLaunchEntry { project_id: "p1", case_ids: ["good", "bad"] }], false, "batch")
+                std.test.assert_eq("batch mixed rc", b_code, 200u64)
+                std.test.assert_eq("batch status failed", b_status, "failed")
+                assert b_json.contains("\"ok\":false")
+                assert b_json.contains("\"status\":\"passed\"")
+                assert b_json.contains("\"status\":\"failed\"")
+
+                // Batch run with missing case -> 422 blocked, empty first id.
+                let (m_code, m_json, m_status, m_first) = run_batch(d, [RunLaunchEntry { project_id: "p1", case_ids: ["missing"] }], false, "batch")
+                std.test.assert_eq("missing case batch 422", m_code, 422u64)
+                std.test.assert_eq("missing case status blocked", m_status, "blocked")
+                std.test.assert_eq("missing case first empty", m_first, "")
+                assert m_json.contains("\"ok\":false")
+            }
+
+            let final_st = load_state(d) ?? { assert false; return }
+            std.test.assert_eq("total runs after one-shot + good + bad", final_st.runs.len(), 3u64)
+        }
+    }
+}

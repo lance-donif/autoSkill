@@ -1,0 +1,219 @@
+namespace autoskill_bin
+
+// Migrated from tests/knowledge-metrics.test.mjs to pure Blood
+// (uses km_query_metrics_io, design_execute_io, store_save_state_with_adopted_ex, execute_case_replay).
+
+test "km_live: T06-R1 boundary checks, lock-free reads under held .kb.lock, and rollback switch" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            let dir = std.test.TempDir.with_prefix("as-km-r1")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let d = dir.path()
+            std.sys.Env.Test.set("AUTOSKILL_DATA_DIR", d)
+            std.sys.Env.Test.set("AUTOSKILL_KNOWLEDGE_METRICS_MODE", "")
+
+            let st = empty_state()
+            assert upsert_project(mut st, ProjectItem { id: "p1", name: "P1", base_url: "http://127.0.0.1:19991" })
+            assert save_state(d, mut st)
+
+            let now_iso = "2026-12-30T00:00:00Z"
+            let (miss_code, _, _) = km_query_metrics_io(d, "missing", "2026-12", false, now_iso)
+            std.test.assert_eq("missing project 404", miss_code, 404u16)
+            let (bad_m, _, _) = km_query_metrics_io(d, "p1", "2026-13", false, now_iso)
+            std.test.assert_eq("invalid month 400", bad_m, 400u16)
+            let (bad_p, _, _) = km_query_metrics_io(d, "p1", "bad", false, now_iso)
+            std.test.assert_eq("malformed period 400", bad_p, 400u16)
+
+            // Untrusted Origin boundary check on route_request.
+            let bad_origin = parse_http_request("GET /api/projects/p1/knowledge/metrics?period=2026-12 HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nOrigin: https://evil.example\r\n\r\n")
+            let o_res = route_request(bad_origin, st, "", d)
+            std.test.assert_eq("evil origin 403", serve_http_status_code(o_res.response), 403u64)
+
+            // Hold an exclusive flock on .kb.lock; km_query_metrics_io MUST stay lock-free and return 200 unknown.
+            let lock_path = std.path.join(d, ".kb.lock")
+            let fd = std.sys.Fs.open(lock_path, .Append)?
+            defer kb_unlock(move fd)
+            std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+            let (lk_code, _, lk_body) = km_query_metrics_io(d, "p1", "2026-12", false, now_iso)
+            std.test.assert_eq("lock-free metrics 200", lk_code, 200u16)
+            std.test.assert_eq("lock-free status unknown", std.json.Cursor.new(lk_body).field("status")?.as_str()?, "unknown")
+
+            // Rollback switch AUTOSKILL_KNOWLEDGE_METRICS_MODE=off returns 503 disabled.
+            std.sys.Env.Test.set("AUTOSKILL_KNOWLEDGE_METRICS_MODE", "off")
+            let (off_code, _, off_body) = km_query_metrics_io(d, "p1", "2026-12", false, now_iso)
+            std.test.assert_eq("mode off 503", off_code, 503u16)
+            std.test.assert_eq("mode off disabled", std.json.Cursor.new(off_body).field("status")?.as_str()?, "disabled")
+        }
+    }
+}
+
+test "km_live: T06-R2/R3/R4 funnel, anti-gaming hit, retry idempotence, and ghost adoption rollback" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            let dir = std.test.TempDir.with_prefix("as-km-r2")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let d = dir.path()
+            let period = "2026-12"
+            let now_iso = "2026-12-30T00:00:00Z"
+            std.sys.Env.Test.set("AUTOSKILL_DATA_DIR", d)
+            std.sys.Env.Test.set("AUTOSKILL_KNOWLEDGE_METRICS_MODE", "")
+
+            let st = empty_state()
+            assert upsert_project(mut st, ProjectItem { id: "p", name: "P", base_url: "http://127.0.0.1:19992" })
+            assert save_state(d, mut st)
+
+            let st_kb = load_state(d) ?? { assert false; return }
+            let (u1, _, st_kb1) = kb_md_call(mut st_kb, "POST", "/api/knowledge/upsert", "{\"id\":\"ex-qty\",\"project_id\":\"p\",\"category\":\"design-example\",\"title\":\"qty example\",\"content\":\"{\\\"field\\\":\\\"qty\\\",\\\"value\\\":5}\"}", d)
+            let (u2, _, _) = kb_md_call(mut st_kb1, "POST", "/api/knowledge/upsert", "{\"id\":\"note-qty\",\"project_id\":\"p\",\"category\":\"note\",\"title\":\"unrelated note\",\"content\":\"qty text unrelated UNREL_NOTE_ONLY\"}", d)
+            std.test.assert_eq("upsert ex-qty", u1, 200u64)
+            std.test.assert_eq("upsert note-qty", u2, 200u64)
+
+            let cfg = http.ClientStubConfig.empty()
+            provide { http.Client.Stub(move cfg) } {
+                // Unrelated non-empty query MUST NOT inflate hit count.
+                let (c1, _, b1) = design_execute_io(d, "p", "{\"design_task_id\":\"dt-no-hit\",\"period\":\"2026-12\",\"query\":\"UNREL_NOTE_ONLY\",\"int_spec\":{\"field\":\"age\",\"min\":1,\"max\":100,\"rule_source\":\"R\",\"accept\":\"ok\",\"reject\":\"bad\"}}", "auto")
+                std.test.assert_eq("no-hit design 200", c1, 200u64)
+                std.test.assert_eq("retrieved 1", std.json.Cursor.new(b1).field("knowledge_events")?.field("retrieved")?.as_u64() ?? 99, 1u64)
+                std.test.assert_eq("hit 0", std.json.Cursor.new(b1).field("knowledge_events")?.field("hit")?.as_u64() ?? 99, 0u64)
+
+                // Zero-hit task is still persisted.
+                let (c2, _, _) = design_execute_io(d, "p", "{\"design_task_id\":\"dt-zero\",\"period\":\"2026-12\",\"query\":\"NO_MATCH_ZZZZ\",\"int_spec\":{\"field\":\"age\",\"min\":1,\"max\":100,\"rule_source\":\"R\",\"accept\":\"ok\",\"reject\":\"bad\"}}", "auto")
+                std.test.assert_eq("zero-hit design 200", c2, 200u64)
+
+                // Deterministic design_task_id on repeated omitted-id requests.
+                let auto_req = "{\"period\":\"2026-12\",\"query\":\"qty\",\"int_spec\":{\"field\":\"qty\",\"min\":1,\"max\":10,\"rule_source\":\"R\",\"accept\":\"ok\",\"reject\":\"bad\"}}"
+                let (ca1, _, ba1) = design_execute_io(d, "p", auto_req, "auto")
+                let (ca2, _, ba2) = design_execute_io(d, "p", auto_req, "auto")
+                std.test.assert_eq("auto1 200", ca1, 200u64)
+                std.test.assert_eq("auto2 200", ca2, 200u64)
+                let auto_tid = std.json.Cursor.new(ba1).field("design_task_id")?.as_str()?
+                std.test.assert_eq("deterministic task id", std.json.Cursor.new(ba2).field("design_task_id")?.as_str()?, auto_tid)
+                let refs = std.json.Cursor.new(ba1).field("knowledge_refs")?
+                let kid = refs.index(0)?.field("knowledge_id")?.as_str()?
+                let kver = refs.index(0)?.field("knowledge_version")?.as_str()?
+                let sid = refs.index(0)?.field("snippet_id")?.as_str()?
+                std.test.assert_eq("hit ref is ex-qty", kid, "ex-qty")
+
+                // Ghost adoption MUST fail 422 and roll back case save atomically.
+                let cur_st = load_state(d) ?? { assert false; return }
+                let ghost_case = CaseItem {
+                    id: "c-ghost", project_id: "p", title: "Ghost", kind: "api",
+                    api: .Some(ApiSpec { method: "GET", url: "/ping", expect_status: 200, expect_contains: ["ok"] })
+                }
+                let ghost_body = "{\"id\":\"c-ghost\",\"project_id\":\"p\",\"title\":\"Ghost\",\"kind\":\"api\",\"design_task_id\":\"dt-no-hit\",\"period\":\"2026-12\",\"knowledge_refs\":[{\"knowledge_id\":\"ex-qty\",\"knowledge_version\":\"kb1:fake\",\"snippet_id\":\"snip_fake\"}]}"
+                cur_st.cases.push(ghost_case.clone())
+                let (g_ok, _, g_msg, g_http) = store_save_state_with_adopted_ex(d, mut cur_st, "auto", now_iso, "p", ghost_case, ghost_body)
+                assert !g_ok
+                std.test.assert_eq("ghost adoption 422", g_http, 422u16)
+                std.test.assert_eq("ghost error", g_msg, "adoption_without_hit_snippet")
+                std.test.assert_eq("ghost case rolled back", (load_state(d) ?? { assert false; return }).cases.len(), 0u64)
+
+                // Valid adoption with omitted period anchors to 2026-12.
+                let ok_st = load_state(d) ?? { assert false; return }
+                let ok_case = CaseItem {
+                    id: "c-ok", project_id: "p", title: "Valid qty 5", kind: "api",
+                    api: .Some(ApiSpec { method: "GET", url: "/health", expect_status: 200, expect_contains: ["ok"] })
+                }
+                let ok_body = "{\"id\":\"c-ok\",\"project_id\":\"p\",\"title\":\"Valid qty 5\",\"kind\":\"api\",\"design_task_id\":${std.json.encode(auto_tid)},\"knowledge_refs\":[{\"knowledge_id\":${std.json.encode(kid)},\"knowledge_version\":${std.json.encode(kver)},\"snippet_id\":${std.json.encode(sid)}}]}"
+                ok_st.cases.push(ok_case.clone())
+                let (v_ok, _, _, _) = store_save_state_with_adopted_ex(d, mut ok_st, "auto", now_iso, "p", ok_case.clone(), ok_body)
+                assert v_ok
+
+                // Idempotent repeat adoption succeeds without double counting.
+                let (rep_ok, _, _) = design_record_case_adopted_events_checked(d, "p", ok_case, ok_body, now_iso)
+                assert rep_ok
+            }
+
+            let (mc, _, mb) = km_query_metrics_io(d, "p", period, false, now_iso)
+            std.test.assert_eq("metrics 200", mc, 200u16)
+            std.test.assert_eq("metrics ok", std.json.Cursor.new(mb).field("status")?.as_str()?, "ok")
+            let counts = std.json.Cursor.new(mb).field("counts")?
+            std.test.assert_eq("design_tasks 3", counts.field("design_tasks")?.as_u64() ?? 99, 3u64)
+            std.test.assert_eq("retrieved_tasks 2", counts.field("retrieved_tasks")?.as_u64() ?? 99, 2u64)
+            std.test.assert_eq("hit_tasks 1", counts.field("hit_tasks")?.as_u64() ?? 99, 1u64)
+            std.test.assert_eq("adopted_tasks 1", counts.field("adopted_tasks")?.as_u64() ?? 99, 1u64)
+        }
+    }
+}
+
+test "km_live: T06-R5/R6 replay links executed, deletes warn without loss, and tampered row halts 409" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            let dir = std.test.TempDir.with_prefix("as-km-r5")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let d = dir.path()
+            let period = "2026-12"
+            let now_iso = "2026-12-30T00:00:00Z"
+            std.sys.Env.Test.set("AUTOSKILL_DATA_DIR", d)
+            std.sys.Env.Test.set("AUTOSKILL_KNOWLEDGE_METRICS_MODE", "")
+
+            let st = empty_state()
+            assert upsert_project(mut st, ProjectItem { id: "p", name: "ReplayProj", base_url: "http://127.0.0.1:19995" })
+            assert save_state(d, mut st)
+            let st_kb = load_state(d) ?? { assert false; return }
+            let (u_rc, _, _) = kb_md_call(mut st_kb, "POST", "/api/knowledge/upsert", "{\"id\":\"ex-limit\",\"project_id\":\"p\",\"category\":\"design-example\",\"title\":\"limit example\",\"content\":\"{\\\"field\\\":\\\"limit\\\",\\\"value\\\":20}\"}", d)
+            std.test.assert_eq("upsert ex-limit", u_rc, 200u64)
+
+            let cfg = http.ClientStubConfig.empty()
+                .with_route(http.StubRoute.any(http.StubMatch.Exact { path: "/health" }, http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("{\"status\":\"ok\"}") }))
+            provide { http.Client.Stub(move cfg) } {
+                let (dc, _, db_json) = design_execute_io(d, "p", "{\"design_task_id\":\"dt-rep-1\",\"period\":\"2026-12\",\"query\":\"limit\",\"int_spec\":{\"field\":\"limit\",\"min\":1,\"max\":100,\"rule_source\":\"R\",\"accept\":\"ok\",\"reject\":\"bad\"}}", "auto")
+                std.test.assert_eq("design 200", dc, 200u64)
+                let ref0 = std.json.Cursor.new(db_json).field("knowledge_refs")?.index(0)?
+                let kid = ref0.field("knowledge_id")?.as_str()?
+                let kver = ref0.field("knowledge_version")?.as_str()?
+                let sid = ref0.field("snippet_id")?.as_str()?
+
+                let cst = load_state(d) ?? { assert false; return }
+                let rep_case = CaseItem {
+                    id: "c-rep", project_id: "p", title: "Limit 20 replay", kind: "api",
+                    api: .Some(ApiSpec { method: "GET", url: "/health", expect_status: 200, expect_contains: ["ok"] })
+                }
+                let rep_body = "{\"id\":\"c-rep\",\"project_id\":\"p\",\"title\":\"Limit 20 replay\",\"kind\":\"api\",\"design_task_id\":\"dt-rep-1\",\"period\":\"2026-12\",\"knowledge_refs\":[{\"knowledge_id\":${std.json.encode(kid)},\"knowledge_version\":${std.json.encode(kver)},\"snippet_id\":${std.json.encode(sid)}}]}"
+                cst.cases.push(rep_case.clone())
+                let (s_ok, _, _, _) = store_save_state_with_adopted_ex(d, mut cst, "auto", now_iso, "p", rep_case, rep_body)
+                assert s_ok
+
+                let (r_rc, r_body) = execute_case_replay(d, ReplayTarget { project_id: "p", case_id: "c-rep", run_id: "run-t06-live-1" })
+                std.test.assert_eq("replay exit 0", r_rc, 0u8)
+                std.test.assert_eq("replay passed", std.json.Cursor.new(r_body).field("status")?.as_str()?, "passed")
+            }
+
+            let (m1_c, _, m1_b) = km_query_metrics_io(d, "p", period, false, now_iso)
+            std.test.assert_eq("m1 200", m1_c, 200u16)
+            std.test.assert_eq("executed_tasks 1", std.json.Cursor.new(m1_b).field("counts")?.field("executed_tasks")?.as_u64() ?? 99, 1u64)
+            std.test.assert_eq("passed 1", std.json.Cursor.new(m1_b).field("run_outcomes")?.field("passed")?.as_u64() ?? 99, 1u64)
+            let orig_digest = std.json.Cursor.new(m1_b).field("reconciliation")?.field("event_set_digest")?.as_str()?
+
+            // Delete case and KB doc -> historical counts preserved with warnings.
+            let del_st = load_state(d) ?? { assert false; return }
+            del_st.cases = []
+            assert save_state(d, mut del_st)
+            let del_st2 = load_state(d) ?? { assert false; return }
+            let (dk_rc, _, _) = kb_md_call(mut del_st2, "DELETE", "/api/knowledge", "{\"id\":\"ex-limit\",\"project_id\":\"p\"}", d)
+            std.test.assert_eq("delete kb 200", dk_rc, 200u64)
+
+            let (md_c, _, md_b) = km_query_metrics_io(d, "p", period, true, now_iso)
+            std.test.assert_eq("mDel 200", md_c, 200u16)
+            std.test.assert_eq("mDel recomputed", std.json.Cursor.new(md_b).field("source")?.as_str()?, "recomputed_from_events")
+            std.test.assert_eq("mDel adopted 1", std.json.Cursor.new(md_b).field("counts")?.field("adopted_tasks")?.as_u64() ?? 99, 1u64)
+            std.test.assert_eq("mDel executed 1", std.json.Cursor.new(md_b).field("counts")?.field("executed_tasks")?.as_u64() ?? 99, 1u64)
+            std.test.assert_eq("deleted_adopted_cases 1", std.json.Cursor.new(md_b).field("reconciliation")?.field("deleted_adopted_cases")?.as_u64() ?? 99, 1u64)
+            std.test.assert_eq("deleted_knowledge_refs 1", std.json.Cursor.new(md_b).field("reconciliation")?.field("deleted_knowledge_refs")?.as_u64() ?? 99, 1u64)
+            std.test.assert_eq("event digest stable", std.json.Cursor.new(md_b).field("reconciliation")?.field("event_set_digest")?.as_str()?, orig_digest)
+
+            // Tamper SQLite with ghost adopted row -> MUST halt 409 anomaly_halted.
+            let db_path = std.path.join(d, "autoskill.db")
+            let db = try { store_open_writer(db_path)? } catch { _ => { assert false; return } }
+            let _ = db.exec("INSERT INTO autoskill_knowledge_usage (event_id, task_id, period, project_id, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id, action_kind, run_status, recorded_at) VALUES ('evt_tampered_ghost', 'dt-tamper', '2026-12', 'p', 'ghost', 'kb1:g', 'snip_g', 'c_g', 'cs1:g', '', 'adopted', '', '2026-12-29T00:00:00Z')") ?? { db.close(); assert false; return }
+            db.close()
+
+            let (h_c, _, h_b) = km_query_metrics_io(d, "p", period, true, now_iso)
+            std.test.assert_eq("tampered halts 409", h_c, 409u16)
+            std.test.assert_eq("anomaly_halted status", std.json.Cursor.new(h_b).field("status")?.as_str()?, "anomaly_halted")
+            assert std.json.Cursor.new(h_b).field("reconciliation")?.field("halted")?.as_bool() ?? false
+            let anoms = std.json.Cursor.new(h_b).field("anomalies")?
+            assert (anoms.next_elem()?) is .Some(_)
+        }
+    }
+}

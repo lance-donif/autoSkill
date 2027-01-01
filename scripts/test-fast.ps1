@@ -105,8 +105,8 @@ try {
             node --test --test-concurrency=4 @pureJsTests tests/plugin.test.mjs
         }
         if (Test-Path -LiteralPath $exePath) {
-            Invoke-Timed "Node agent-browser 回放契约 (replay-agent-browser)" {
-                node --test tests/replay-agent-browser.test.mjs
+            Invoke-Timed "Blood agent-browser 回放契约 (verify_ab_replay_tests)" {
+                blood test --timeout 30 cli/verify_ab_replay_tests.blood
             }
             if ($WithBrowser) {
                 Invoke-Timed "真实浏览器 + API 端到端回放 (verify-replay.ps1)" {

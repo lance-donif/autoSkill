@@ -1,0 +1,90 @@
+namespace autoskill_bin
+
+// Migrated from tests/kb-isolation.test.mjs to pure Blood (uses route_request, kb_list, kb_search, kb_live_route).
+
+test "kb_isolation: dual-project same-title docs, zero cross-project leak, Chinese search, and delete" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("as-kb-iso")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+
+        let st = empty_state()
+        let (pa, _, st1) = st_http_call_ok("POST", "/api/projects", "{\"id\":\"proj-a\",\"name\":\"Project A\",\"base_url\":\"http://127.0.0.1:18001\"}", d, mut st)
+        let (pb, _, st2) = st_http_call_ok("POST", "/api/projects", "{\"id\":\"proj-b\",\"name\":\"Project B\",\"base_url\":\"http://127.0.0.1:18002\"}", d, mut st1)
+        std.test.assert_eq("proj-a", pa, 200u64)
+        std.test.assert_eq("proj-b", pb, 200u64)
+
+        let (da_rc, da_body, st3) = st_http_call_ok("POST", "/api/knowledge/upsert", "{\"id\":\"doc-a-1\",\"project_id\":\"proj-a\",\"category\":\"rule\",\"title\":\"登录校验规则\",\"content\":\"项目A专属：登录接口超时需要指数退避重试 PROJ_A_ONLY_MARKER\"}", d, mut st2)
+        let (db_rc, db_body, st4) = st_http_call_ok("POST", "/api/knowledge/upsert", "{\"id\":\"doc-b-1\",\"project_id\":\"proj-b\",\"category\":\"rule\",\"title\":\"登录校验规则\",\"content\":\"项目B专属：订单创建重复校验幂等键 PROJ_B_ONLY_MARKER\"}", d, mut st3)
+        std.test.assert_eq("upsert doc-a-1", da_rc, 200u64)
+        std.test.assert_eq("upsert doc-b-1", db_rc, 200u64)
+        std.test.assert_eq("doc-a-1 id", std.json.Cursor.new(da_body).field("id")?.as_str()?, "doc-a-1")
+        std.test.assert_eq("doc-b-1 id", std.json.Cursor.new(db_body).field("id")?.as_str()?, "doc-b-1")
+
+        // Strict project listing isolation.
+        let list_a = kb_list(st4, "proj-a")
+        let list_b = kb_list(st4, "proj-b")
+        std.test.assert_eq("list A count", list_a.len(), 1u64)
+        std.test.assert_eq("list B count", list_b.len(), 1u64)
+        assert list_a[0].project_id == "proj-a"
+        assert !list_a[0].content.contains("PROJ_B_ONLY_MARKER")
+        assert list_b[0].project_id == "proj-b"
+        assert !list_b[0].content.contains("PROJ_A_ONLY_MARKER")
+
+        // Chinese keyword search hits own project only; zero cross-project leak.
+        let hit_a = kb_search(st4, "proj-a", "登录接口超时")
+        std.test.assert_eq("hit A len", hit_a.len(), 1u64)
+        std.test.assert_eq("hit A id", hit_a[0].id, "doc-a-1")
+        let hit_b = kb_search(st4, "proj-b", "订单创建重复")
+        std.test.assert_eq("hit B len", hit_b.len(), 1u64)
+        std.test.assert_eq("hit B id", hit_b[0].id, "doc-b-1")
+        std.test.assert_eq("cross A empty", kb_search(st4, "proj-a", "订单创建重复").len(), 0u64)
+        std.test.assert_eq("cross B empty", kb_search(st4, "proj-b", "登录接口超时").len(), 0u64)
+
+        // Delete removes item from list and search without affecting the other project.
+        let (del_rc, _, st5) = st_http_call_ok("DELETE", "/api/knowledge", "{\"id\":\"doc-a-1\"}", d, mut st4)
+        std.test.assert_eq("delete doc-a-1", del_rc, 200u64)
+        std.test.assert_eq("list A after delete", kb_list(st5, "proj-a").len(), 0u64)
+        std.test.assert_eq("search A after delete", kb_search(st5, "proj-a", "登录接口超时").len(), 0u64)
+        let list_b_after = kb_list(st5, "proj-b")
+        std.test.assert_eq("list B preserved", list_b_after.len(), 1u64)
+        std.test.assert_eq("list B id preserved", list_b_after[0].id, "doc-b-1")
+    }
+}
+
+test "kb_isolation: optimistic-lock 409 check on data/import and knowledge content_revision" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("as-kb-iso-lock")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+
+        let st = empty_state()
+        let (_, ds1, st1) = st_http_call_ok("GET", "/api/data/status", "", d, mut st)
+        let data_id = std.json.Cursor.new(ds1).field("data_id")?.as_str()?
+        let old_rev = std.json.Cursor.new(ds1).field("revision")?.as_u64()?
+        let (_, snap, st2) = st_http_call_ok("GET", "/api/data/export", "", d, mut st1)
+
+        let (up_rc, _, st3) = st_http_call_ok("POST", "/api/knowledge/upsert", "{\"id\":\"doc-rev-1\",\"project_id\":\"proj-a\",\"category\":\"rule\",\"title\":\"版本并发测试\",\"content\":\"v1 initial content\"}", d, mut st2)
+        std.test.assert_eq("upsert v1", up_rc, 200u64)
+        assert kb_file_content_revision("v1 initial content") != kb_file_content_revision("v2 updated content")
+
+        // Stale expected_revision must return 409.
+        let stale_imp = "${snap[0..snap.len() - 1]},\"confirm_replace\":true,\"expected_data_id\":${std.json.encode(data_id)},\"expected_revision\":$old_rev}"
+        let (stale_rc, _, st4) = st_http_call_ok("POST", "/api/data/import", stale_imp, d, mut st3)
+        std.test.assert_eq("stale import 409", stale_rc, 409u64)
+
+        let (_, ds2, st5) = st_http_call_ok("GET", "/api/data/status", "", d, mut st4)
+        let fresh_rev = std.json.Cursor.new(ds2).field("revision")?.as_u64()?
+        assert fresh_rev > old_rev
+        let fresh_imp = "${snap[0..snap.len() - 1]},\"confirm_replace\":true,\"expected_data_id\":${std.json.encode(data_id)},\"expected_revision\":$fresh_rev}"
+        let (ok_rc, _, st6) = st_http_call_ok("POST", "/api/data/import", fresh_imp, d, mut st5)
+        std.test.assert_eq("fresh import 200", ok_rc, 200u64)
+
+        // Per-doc content_revision optimistic lock on /api/knowledge/upsert.
+        let (cf_rc, cf_body, _) = st_http_call_ok("POST", "/api/knowledge/upsert", "{\"id\":\"doc-rev-1\",\"project_id\":\"proj-a\",\"category\":\"rule\",\"title\":\"版本并发测试\",\"content\":\"v2 updated content\",\"expected_revision\":\"0000_stale_content_revision\"}", d, mut st6)
+        std.test.assert_eq("knowledge conflict 409", cf_rc, 409u64)
+        std.test.assert_eq("conflict error code", std.json.Cursor.new(cf_body).field("error")?.as_str()?, "revision_conflict")
+        let hint = std.json.Cursor.new(cf_body).field("hint")?.as_str()?
+        assert hint.len() > 0
+    }
+}

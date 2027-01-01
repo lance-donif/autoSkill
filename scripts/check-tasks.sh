@@ -139,7 +139,7 @@ fi
 run scripts/task-check/contracts.mjs
 "$lean_bin" -DwarningAsError=true formal/TaskLifecycle.lean
 run autoSkill/scripts/design-cases.mjs scripts/task-check/interval.json > "$out/cases.json"
-run --test tests/task-design.test.mjs tests/schedules.test.mjs tests/skills-formal.test.mjs
+run --test tests/task-design.test.mjs tests/skills-formal.test.mjs
 run scripts/task-check/fuzz.mjs
 run scripts/task-check/bfs.mjs "$out" --mode=live
 "$dot_bin" -Tsvg "$out/tasks.dot" -o "$out/tasks.svg"

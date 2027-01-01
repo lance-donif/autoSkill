@@ -1,0 +1,227 @@
+namespace autoskill_bin
+
+// Migrated from tests/regression-guards.test.mjs (zero-.py check + Guards 1, 2, 3, 5).
+// Note: Guard 4 tests JS benchmark scorer benchmarks/research-climb/score.mjs and remains in JS.
+
+priv fn rg_collect_py_files(dir: str, mut out: Vec<str>, depth: u64) needs { std.sys.Fs } {
+    if depth > 16 { return }
+    let entries = std.sys.Fs.list(dir) ?? return
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        if name == "" || name == "." || name == ".." {
+            i += 1
+            continue
+        }
+        let full = std.path.join(dir, name)
+        let kind: u8 = try {
+            let st = std.sys.Fs.lstat(full)?
+            if st.kind is .Dir { 1u8 } else if st.kind is .File { 2u8 } else { 0u8 }
+        } catch {
+            std.sys.IoError { .. } => 0u8
+        }
+        if kind == 1u8 {
+            rg_collect_py_files(full, mut out, depth + 1)
+        } else if kind == 2u8 && name.ends_with(".py") {
+            out.push(full)
+        }
+        i += 1
+    }
+}
+
+priv fn rg_syntax_check(bin: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+    out.status is .Code { code: 0 }
+}
+
+test "regression_guards: zero Python runtime files exist inside autoSkill/" {
+    provide { std.sys.Host } {
+        let py_files: Vec<str> = []
+        rg_collect_py_files("autoSkill", mut py_files, 0)
+        std.test.assert_eq("zero .py in autoSkill/", py_files.len(), 0u64)
+    }
+}
+
+test "regression_guards: Guard 1 & 2 unlocked trie-plan preserves non-trie_plan v4 cases and missing/0-cmp fail closed" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let dir = std.test.TempDir.with_prefix("as-rg-g12")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let d = dir.path()
+
+            // Missing project must fail closed on canary replay and report --seal.
+            let cfg_empty = http.ClientStubConfig.empty()
+            provide { http.Client.Stub(move cfg_empty) } {
+                let (matched, miss_rc) = trie_replay_cli(["replay", "no_such_proj", "--mode", "trie", "--gate", "canary"], d)
+                assert matched
+                std.test.assert_eq("missing project canary exit 42", miss_rc, 42u8)
+            }
+            let (seal_ok, _, _) = trie_report_seal_check(d, "no_such_proj")
+            assert !seal_ok
+
+            // Create project, lock /locked, add autopilot v4 case.
+            let st = empty_state()
+            assert upsert_project(mut st, ProjectItem { id: "p1", name: "Demo", base_url: "http://127.0.0.1:18888" })
+            assert save_state(d, mut st)
+            std.test.assert_eq("lock /locked", locator_lock_cli(["locator-lock", "p1", "/locked", "submit_btn", "#submit", "css"], d), 0u8)
+            std.test.assert_eq("autopilot manual_keep", trie_autopilot_cli(["trie-autopilot", "p1", "manual_keep"], d), 0u8)
+            std.test.assert_eq("plan /locked ok", trie_plan_cli(["trie-plan", "p1", "--routes", "/locked"], d), 0u8)
+
+            // Re-planning on unlocked route must fail 42 AND preserve manual_keep + /locked trie_plan.
+            std.test.assert_eq("plan /unlocked rejected 42", trie_plan_cli(["trie-plan", "p1", "--routes", "/unlocked"], d), 42u8)
+
+            let db_path = std.path.join(d, "autoskill.db")
+            let db = try { store_open_reader(db_path)? } catch { _ => { assert false; return } }
+            let rs = db.query("SELECT case_id, source_kind FROM autoskill_cases_v4 WHERE project_id = 'p1' ORDER BY case_id") ?? { db.close(); assert false; return }
+            let has_manual = false
+            let has_plan = false
+            let ri: u64 = 0
+            while ri < rs.len() {
+                let cid = (rs.cell(ri, 0) ?? { db.close(); assert false; return }).as_str() ?? ""
+                let sk = (rs.cell(ri, 1) ?? { db.close(); assert false; return }).as_str() ?? ""
+                if cid == "manual_keep" && sk == "autopilot" { has_manual = true }
+                if sk == "trie_plan" { has_plan = true }
+                ri += 1
+            }
+            db.close()
+            assert has_manual
+            assert has_plan
+
+            // 0 finalized recordings (0 verified comparisons) must fail closed exit 45.
+            let cfg_zero = http.ClientStubConfig.empty()
+            provide { http.Client.Stub(move cfg_zero) } {
+                let (m0, z_rc) = trie_replay_cli(["replay", "p1", "--mode", "trie", "--gate", "canary"], d)
+                assert m0
+                std.test.assert_eq("zero comparison canary exit 45", z_rc, 45u8)
+            }
+        }
+    }
+}
+
+test "regression_guards: Guard 3 native Blood Playwright & Selenium export preserves wait_hidden, assert_url, query params, env vars" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let dir = std.test.TempDir.with_prefix("as-rg-g3")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let d = dir.path()
+
+            let st = empty_state()
+            assert upsert_project(mut st, ProjectItem { id: "shop", name: "Shop", base_url: "http://127.0.0.1:18888" })
+            let (s_code, _, _) = rec_start(mut st, StartRecBody { id: "rec1", project_id: "shop", case_id: "item_flow", title: "Switch query product" })
+            std.test.assert_eq("rec_start", s_code, 200u64)
+            let _ = rec_step(mut st, "rec1", RecordedStep { action: "goto", value: "http://127.0.0.1:18888/product?id=1#tab" })
+            let _ = rec_step(mut st, "rec1", RecordedStep { action: "fill", by: "label", target: "Secret", value: "$${ENV:SHOP_SECRET}" })
+            let _ = rec_step(mut st, "rec1", RecordedStep { action: "wait_hidden", by: "label", target: "Secret" })
+            let _ = rec_step(mut st, "rec1", RecordedStep { action: "goto", value: "http://127.0.0.1:18888/product?id=2#tab" })
+            let _ = rec_step(mut st, "rec1", RecordedStep { action: "assert_text", by: "css", target: "iframe#detail >> #name", value: "Widget Two" })
+            let _ = rec_step(mut st, "rec1", RecordedStep { action: "assert_url", value: "?id=2" })
+            let (f_code, _, _) = rec_finish(mut st, "rec1")
+            std.test.assert_eq("rec_finish", f_code, 200u64)
+
+            let scr = latest_case_script(st, "shop", "item_flow") ?? { assert false; return }
+            assert !scr.contains("el.value = \"\"")
+            assert scr.contains("assert_url:")
+            assert scr.contains("?id=2")
+
+            let pw_js = std.path.join(d, "case.pw.mjs")
+            let sel_js = std.path.join(d, "case.sel.mjs")
+            let pw_py = std.path.join(d, "case.pw.py")
+            let sel_py = std.path.join(d, "case.sel.py")
+            std.test.assert_eq("export pw js", case_export_cli(["case", "export", "shop", "item_flow", "playwright", "--lang", "js", "--out", pw_js.clone()], st), 0u8)
+            std.test.assert_eq("export sel js", case_export_cli(["case", "export", "shop", "item_flow", "selenium", "--lang", "js", "--out", sel_js.clone()], st), 0u8)
+            std.test.assert_eq("export pw py", case_export_cli(["case", "export", "shop", "item_flow", "playwright", "--lang", "py", "--out", pw_py.clone()], st), 0u8)
+            std.test.assert_eq("export sel py", case_export_cli(["case", "export", "shop", "item_flow", "selenium", "--lang", "py", "--out", sel_py.clone()], st), 0u8)
+
+            assert rg_syntax_check("node", ["--check", pw_js.clone()])
+            assert rg_syntax_check("node", ["--check", sel_js.clone()])
+            assert rg_syntax_check("python3", ["-m", "py_compile", pw_py.clone(), sel_py.clone()])
+
+            let pw_js_txt = std.sys.Fs.read_text(pw_js)?
+            let sel_py_txt = std.sys.Fs.read_text(sel_py)?
+            assert pw_js_txt.contains("product?id=1#tab")
+            assert pw_js_txt.contains("product?id=2#tab")
+            assert pw_js_txt.contains("state: 'hidden'")
+            assert pw_js_txt.contains("assertUrlMatch")
+            assert pw_js_txt.contains("expandVars(")
+            assert pw_js_txt.contains("$${ENV:SHOP_SECRET}")
+            assert sel_py_txt.contains("invisibility_of_element_located")
+            assert sel_py_txt.contains("assert_url_match")
+            assert sel_py_txt.contains("in_frames(driver, [\"iframe#detail\"])")
+        }
+    }
+}
+
+test "regression_guards: Guard 5 strict trie args, partial replan, dialog export, and broken browser canary mismatch" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            provide { std.sys.Stdio.Capture } {
+                let dir = std.test.TempDir.with_prefix("as-rg-g5")?
+                defer std.test.TempDir.close_quiet(move dir)
+                let d = dir.path()
+                std.sys.Env.Test.set("AUTOSKILL_BROWSER_CLI_BIN", "/nonexistent/agent-browser-missing")
+                std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+
+                let st = empty_state()
+                assert upsert_project(mut st, ProjectItem { id: "p5", name: "Guard5", base_url: "http://127.0.0.1:18888" })
+                assert save_state(d, mut st)
+
+                std.test.assert_eq("reject flag as case_id", trie_autopilot_cli(["trie-autopilot", "p5", "--max-routes", "3"], d), 2u8)
+                std.test.assert_eq("reject non-int priority", trie_autopilot_cli(["trie-autopilot", "p5", "c1", "--priority", "high"], d), 2u8)
+                std.test.assert_eq("reject unknown locator flag", locator_lock_cli(["locator-lock", "p5", "/a", "btn", "#a", "css", "--bogus"], d), 2u8)
+
+                std.test.assert_eq("lock /a", locator_lock_cli(["locator-lock", "p5", "/a", "btn", "#a", "css"], d), 0u8)
+                std.test.assert_eq("lock /b", locator_lock_cli(["locator-lock", "p5", "/b", "btn", "#b", "css"], d), 0u8)
+                std.test.assert_eq("plan /a,/b", trie_plan_cli(["trie-plan", "p5", "--routes", "/a,/b"], d), 0u8)
+                std.test.assert_eq("partial replan /b", trie_plan_cli(["trie-plan", "p5", "--routes", "/b"], d), 0u8)
+
+                let db_path = std.path.join(d, "autoskill.db")
+                let db = try { store_open_reader(db_path)? } catch { _ => { assert false; return } }
+                let cnt_rs = db.query("SELECT COUNT(*) FROM autoskill_cases_v4 WHERE project_id = 'p5'") ?? { db.close(); assert false; return }
+                let v4_cnt = (cnt_rs.cell(0, 0) ?? { db.close(); assert false; return }).as_i64() ?? 0
+                db.close()
+                std.test.assert_eq("partial replan preserves sibling route", v4_cnt, 2)
+
+                let st2 = load_state(d) ?? { assert false; return }
+                let (rs_code, _, _) = rec_start(mut st2, StartRecBody { id: "rec5", project_id: "p5", case_id: "dlg_case", title: "Dialog flow" })
+                std.test.assert_eq("rec_start dlg", rs_code, 200u64)
+                let _ = rec_step(mut st2, "rec5", RecordedStep { action: "goto", value: "http://127.0.0.1:18888/a" })
+                let _ = rec_step(mut st2, "rec5", RecordedStep { action: "dialog", target: "hello", value: "accept" })
+                let _ = rec_step(mut st2, "rec5", RecordedStep { action: "click", by: "css", target: "#a" })
+                let (rf_code, _, _) = rec_finish(mut st2, "rec5")
+                std.test.assert_eq("rec_finish dlg", rf_code, 200u64)
+                assert save_state(d, mut st2)
+
+                std.test.assert_eq("bind dlg_case", trie_autopilot_cli(["trie-autopilot", "p5", "dlg_case", "--route", "/a"], d), 0u8)
+
+                let pw_js = std.path.join(d, "dlg.pw.mjs")
+                let sel_js = std.path.join(d, "dlg.sel.mjs")
+                let sel_py = std.path.join(d, "dlg.sel.py")
+                std.test.assert_eq("dlg export pw js", case_export_cli(["case", "export", "p5", "dlg_case", "playwright", "--lang", "js", "--out", pw_js.clone()], st2), 0u8)
+                std.test.assert_eq("dlg export sel js", case_export_cli(["case", "export", "p5", "dlg_case", "selenium", "--lang", "js", "--out", sel_js.clone()], st2), 0u8)
+                std.test.assert_eq("dlg export sel py", case_export_cli(["case", "export", "p5", "dlg_case", "selenium", "--lang", "py", "--out", sel_py.clone()], st2), 0u8)
+                assert rg_syntax_check("node", ["--check", pw_js.clone()])
+                assert rg_syntax_check("node", ["--check", sel_js.clone()])
+                assert (std.sys.Fs.read_text(pw_js)?).contains("page.once('dialog'")
+                assert (std.sys.Fs.read_text(sel_js)?).contains("dialog_armed")
+                assert (std.sys.Fs.read_text(sel_py)?).contains("dialog_armed")
+
+                // Mark recorded verdict = 'failed', then run canary with broken browser binary:
+                // infra error MUST mismatch (exit 45), never false-match 'failed' as 100%.
+                let dbw = try { store_open_writer(db_path)? } catch { _ => { assert false; return } }
+                let _ = dbw.exec("UPDATE autoskill_cases_v4 SET status = 'completed', verdict = 'failed' WHERE project_id = 'p5' AND case_id = 'dlg_case'") ?? { dbw.close(); assert false; return }
+                dbw.close()
+
+                let cfg_broken = http.ClientStubConfig.empty()
+                provide { http.Client.Stub(move cfg_broken) } {
+                    let (m5, rc5) = trie_replay_cli(["replay", "p5", "--mode", "trie", "--gate", "canary"], d)
+                    assert m5
+                    std.test.assert_eq("broken browser canary exit 45", rc5, 45u8)
+                }
+            }
+        }
+    }
+}

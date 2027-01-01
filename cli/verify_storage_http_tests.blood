@@ -1,0 +1,222 @@
+namespace autoskill_bin
+
+// Migrated from tests/storage.test.mjs to pure Blood (uses route_request + real bsqlite v4 store).
+
+priv fn st_http_call(
+    mut state: PersistedState,
+    method: str,
+    target: str,
+    body: str,
+    data_dir: str
+) -> (u64, str, PersistedState, bool) needs { std.sys.Clock } {
+    let raw = "$method $target HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    let req = parse_http_request(raw)
+    let res = route_request(req, state, "", data_dir)
+    let status = serve_http_status_code(res.response)
+    let body_pos: Option<u64> = try { .Some(res.response.find("\r\n\r\n")?) } catch { std.NotFound { .. } => .None }
+    let resp_body = match body_pos {
+        .Some(pos) => res.response[pos + 4..res.response.len()].clone()
+        .None => ""
+    }
+    let next = res.state.clone()
+    if res.dirty {
+        next.revision += 1
+    }
+    (status, resp_body, next, res.dirty)
+}
+
+priv fn st_http_call_ok(
+    method: str,
+    target: str,
+    body: str,
+    data_dir: str,
+    mut state: PersistedState
+) -> (u64, str, PersistedState) needs { std.sys.Clock } {
+    let (status, resp_body, next, _) = st_http_call(mut state, method, target, body, data_dir)
+    (status, resp_body, next)
+}
+
+priv fn st_repeat_str(unit: str, count: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(unit.len() * count)
+    let i: u64 = 0
+    while i < count {
+        buf.push_str(unit)
+        i += 1
+    }
+    buf.to_str() ?? ""
+}
+
+test "storage_http: restore checks identity, shape, confirmation and preserves UTF-8 across reads" {
+    provide { std.sys.Host } {
+        let dir1 = std.test.TempDir.with_prefix("as-st-http-1")?
+        defer std.test.TempDir.close_quiet(move dir1)
+        let dir2 = std.test.TempDir.with_prefix("as-st-http-2")?
+        defer std.test.TempDir.close_quiet(move dir2)
+        let d1 = dir1.path()
+        let d2 = dir2.path()
+
+        let s1 = empty_state()
+        let s2 = empty_state()
+
+        let (st_id1, body_id1, s1a) = st_http_call_ok("GET", "/api/data/status", "", d1, mut s1)
+        let (st_id2, body_id2, _) = st_http_call_ok("GET", "/api/data/status", "", d2, mut s2)
+        std.test.assert_eq("status 1", st_id1, 200u64)
+        std.test.assert_eq("status 2", st_id2, 200u64)
+        let id1 = std.json.Cursor.new(body_id1).field("data_id")?.as_str()?
+        let id2 = std.json.Cursor.new(body_id2).field("data_id")?.as_str()?
+        assert id1 != id2
+        s1 = s1a
+
+        let (st_set, _, s1b) = st_http_call_ok("PUT", "/api/settings", "{\"theme\":\"dark\"}", d1, mut s1)
+        std.test.assert_eq("settings dark", st_set, 200u64)
+        s1 = s1b
+
+        // Wrong expected_data_id must conflict on clear and settings.
+        let (st_clr, _, s1c) = st_http_call_ok("POST", "/api/data/clear", "{\"include_projects\":true,\"expected_data_id\":${std.json.encode(id2)}}", d1, mut s1)
+        std.test.assert_eq("clear wrong data_id", st_clr, 409u64)
+        s1 = s1c
+        let (st_set_bad, _, s1d) = st_http_call_ok("PUT", "/api/settings", "{\"expected_data_id\":${std.json.encode(id2)},\"theme\":\"light\"}", d1, mut s1)
+        std.test.assert_eq("settings wrong data_id", st_set_bad, 409u64)
+        s1 = s1d
+
+        let (st_exp, snap_body, s1e) = st_http_call_ok("GET", "/api/data/export", "", d1, mut s1)
+        std.test.assert_eq("export", st_exp, 200u64)
+        let snap_rev = std.json.Cursor.new(snap_body).field("revision")?.as_u64()?
+        s1 = s1e
+
+        // Import without confirm_replace must return 409.
+        let snap_with_id = "${snap_body[0..snap_body.len() - 1]},\"expected_data_id\":${std.json.encode(id1)}}"
+        let (st_nc, _, s1f) = st_http_call_ok("POST", "/api/data/import", snap_with_id, d1, mut s1)
+        std.test.assert_eq("import missing confirm_replace", st_nc, 409u64)
+        s1 = s1f
+
+        // Malformed shape must return 400 and leave state unchanged.
+        let bad_shape = "{\"note\":\"projects\",\"expected_data_id\":${std.json.encode(id1)},\"confirm_replace\":true}"
+        let (st_bs, _, s1g) = st_http_call_ok("POST", "/api/data/import", bad_shape, d1, mut s1)
+        std.test.assert_eq("import bad shape", st_bs, 400u64)
+        s1 = s1g
+        let (st_exp2, snap_body2, s1h) = st_http_call_ok("GET", "/api/data/export", "", d1, mut s1)
+        std.test.assert_eq("export after rejected import", st_exp2, 200u64)
+        std.test.assert_eq("state unchanged after bad import", snap_body2, snap_body)
+        s1 = s1h
+
+        // Import large UTF-8 payload (30,000 CJK chars) and confirm round-trip fidelity + revision +1.
+        let big_name = st_repeat_str("大", 30000)
+        let import_state = decode_snapshot(snap_body) ?? { assert false; return }
+        import_state.projects = [ProjectItem { id: "p1", name: big_name.clone(), base_url: "http://localhost" }]
+        let imp_raw = std.json.encode(import_state)
+        let imp_body = "${imp_raw[0..imp_raw.len() - 1]},\"expected_data_id\":${std.json.encode(id1)},\"confirm_replace\":true}"
+        let (st_imp, _, s1i) = st_http_call_ok("POST", "/api/data/import", imp_body, d1, mut s1)
+        std.test.assert_eq("import utf8", st_imp, 200u64)
+        s1 = s1i
+
+        let (st_res, restored_body, _) = st_http_call_ok("GET", "/api/data/export", "", d1, mut s1)
+        std.test.assert_eq("export restored", st_res, 200u64)
+        let restored = decode_snapshot(restored_body) ?? { assert false; return }
+        std.test.assert_eq("restored project count", restored.projects.len(), 1u64)
+        std.test.assert_eq("restored utf8 name len", restored.projects[0].name.len(), big_name.len())
+        assert restored.projects[0].name == big_name
+        std.test.assert_eq("restored theme", restored.settings.theme, "dark")
+        std.test.assert_eq("revision bumped once", restored.revision, snap_rev + 1)
+    }
+}
+
+test "storage_http: invalid stored state (user_version=5) fails closed 503 without mutating settings" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("as-st-http-v5")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let db_path = std.path.join(d, "autoskill.db")
+
+        let init = empty_state()
+        init.projects.push(ProjectItem { id: "p1", name: "demo", base_url: "http://localhost" })
+        assert save_state(d, mut init)
+
+        let db = try { store_open_writer(db_path)? } catch { _ => { assert false; return } }
+        let meta_rs = db.query("SELECT schema_version FROM autoskill_schema_meta LIMIT 1") ?? { db.close(); assert false; return }
+        std.test.assert_eq("schema_meta version", (meta_rs.cell(0, 0) ?? { db.close(); assert false; return }).as_i64() ?? 0, 4)
+
+        let uv_rs = db.query("PRAGMA user_version") ?? { db.close(); assert false; return }
+        std.test.assert_eq("user_version", (uv_rs.cell(0, 0) ?? { db.close(); assert false; return }).as_i64() ?? 0, 4)
+
+        let tbls = ["autoskill_projects", "autoskill_cases", "autoskill_runs", "autoskill_tasks"]
+        for tbl in tbls {
+            let info = db.query("PRAGMA table_info($tbl)") ?? { db.close(); assert false; return }
+            let ci: u64 = 0
+            while ci < info.len() {
+                let col_name = (info.cell(ci, 1) ?? { db.close(); assert false; return }).as_str() ?? ""
+                assert col_name != "payload_json"
+                ci += 1
+            }
+        }
+
+        let theme_rs = db.query("SELECT theme FROM autoskill_settings WHERE id = 1") ?? { db.close(); assert false; return }
+        let before_theme = (theme_rs.cell(0, 0) ?? { db.close(); assert false; return }).as_str() ?? ""
+
+        // Tamper PRAGMA user_version = 5 (future unsupported schema).
+        let _ = db.exec("PRAGMA user_version = 5") ?? { db.close(); assert false; return }
+        db.close()
+
+        let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+        let bad_settings = SettingsItem { theme: "dark" }
+        let (s_ok, s_err, s_msg) = store_save_settings_ex(d, bad_settings, "auto", now_iso)
+        assert !s_ok
+        let http_resp = store_err_http_response(s_err, s_msg)
+        std.test.assert_eq("future schema settings http 503", serve_http_status_code(http_resp), 503u64)
+
+        let (l_ok, _, l_err, l_msg) = store_load_state_ex(d, "auto")
+        assert !l_ok
+        std.test.assert_eq("future schema load http 503", serve_http_status_code(store_err_http_response(l_err, l_msg)), 503u64)
+
+        let db2 = try { store_open_reader(db_path)? } catch { _ => { assert false; return } }
+        let after_theme_rs = db2.query("SELECT theme FROM autoskill_settings WHERE id = 1") ?? { db2.close(); assert false; return }
+        let after_theme = (after_theme_rs.cell(0, 0) ?? { db2.close(); assert false; return }).as_str() ?? ""
+        let after_uv_rs = db2.query("PRAGMA user_version") ?? { db2.close(); assert false; return }
+        let after_uv = (after_uv_rs.cell(0, 0) ?? { db2.close(); assert false; return }).as_i64() ?? 0
+        db2.close()
+        std.test.assert_eq("theme untouched", after_theme, before_theme)
+        std.test.assert_eq("user_version untouched", after_uv, 5)
+    }
+}
+
+test "storage_http: restore refuses stale confirmation and does not arm imported tasks" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("as-st-http-arm")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+
+        let st = empty_state()
+        let (p_rc, _, st1) = st_http_call_ok("POST", "/api/projects", "{\"id\":\"p1\",\"name\":\"demo\",\"base_url\":\"http://localhost\"}", d, mut st)
+        std.test.assert_eq("add project", p_rc, 200u64)
+        let (t_rc, _, st2) = st_http_call_ok("POST", "/api/tasks", "{\"title\":\"daily\",\"project_id\":\"p1\",\"enabled\":true,\"rule\":{\"kind\":\"daily\",\"time\":\"10:00\"}}", d, mut st1)
+        std.test.assert_eq("add task", t_rc, 200u64)
+
+        let (ds_rc, ds_body, st3) = st_http_call_ok("GET", "/api/data/status", "", d, mut st2)
+        std.test.assert_eq("data status", ds_rc, 200u64)
+        let data_id = std.json.Cursor.new(ds_body).field("data_id")?.as_str()?
+        let old_rev = std.json.Cursor.new(ds_body).field("revision")?.as_u64()?
+
+        let (exp_rc, exp_body, st4) = st_http_call_ok("GET", "/api/data/export", "", d, mut st3)
+        std.test.assert_eq("export", exp_rc, 200u64)
+
+        // Advance revision via settings update.
+        let (set_rc, _, st5) = st_http_call_ok("PUT", "/api/settings", "{\"theme\":\"light\"}", d, mut st4)
+        std.test.assert_eq("bump revision", set_rc, 200u64)
+
+        let stale_body = "${exp_body[0..exp_body.len() - 1]},\"confirm_replace\":true,\"expected_data_id\":${std.json.encode(data_id)},\"expected_revision\":$old_rev}"
+        let (stale_rc, _, st6) = st_http_call_ok("POST", "/api/data/import", stale_body, d, mut st5)
+        std.test.assert_eq("stale import rejected 409", stale_rc, 409u64)
+
+        let (_, ds_body2, st7) = st_http_call_ok("GET", "/api/data/status", "", d, mut st6)
+        let fresh_rev = std.json.Cursor.new(ds_body2).field("revision")?.as_u64()?
+        let fresh_body = "${exp_body[0..exp_body.len() - 1]},\"confirm_replace\":true,\"expected_data_id\":${std.json.encode(data_id)},\"expected_revision\":$fresh_rev}"
+        let (ok_rc, _, st8) = st_http_call_ok("POST", "/api/data/import", fresh_body, d, mut st7)
+        std.test.assert_eq("fresh import ok", ok_rc, 200u64)
+
+        let (tasks_rc, _, _) = st_http_call_ok("GET", "/api/tasks", "", d, mut st8)
+        std.test.assert_eq("get tasks", tasks_rc, 200u64)
+        std.test.assert_eq("task count", st8.tasks.len(), 1u64)
+        assert !st8.tasks[0].enabled
+        std.test.assert_eq("imported task next_due cleared", st8.tasks[0].next_due, "")
+    }
+}

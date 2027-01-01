@@ -1,0 +1,167 @@
+namespace autoskill_bin
+
+// Migrated from tests/kb-markdown.test.mjs to pure Blood (uses kb_live_route, kb_search_fts_rebuild, kb_search_execute).
+
+priv fn kb_md_call(
+    mut state: PersistedState,
+    method: str,
+    target: str,
+    body: str,
+    data_dir: str
+) -> (u64, str, PersistedState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let raw = "$method $target HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    let req = parse_http_request(raw)
+    let res = kb_live_route(req, state, "", data_dir, "canonical", "auto")
+    let status = serve_http_status_code(res.response)
+    let body_pos: Option<u64> = try { .Some(res.response.find("\r\n\r\n")?) } catch { std.NotFound { .. } => .None }
+    let resp_body = match body_pos {
+        .Some(pos) => res.response[pos + 4..res.response.len()].clone()
+        .None => ""
+    }
+    let next = res.state.clone()
+    if res.dirty {
+        next.revision += 1
+    }
+    (status, resp_body, next)
+}
+
+priv fn kb_md_symlink(target: str, link: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("ln")
+    cmd.args.push("-s")
+    cmd.args.push(target.clone())
+    cmd.args.push(link.clone())
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+    out.status is .Code { code: 0 }
+}
+
+test "kb_markdown: exact bytes, external edits, FTS5 rebuild, fallback, traversal guards, and dual-project isolation" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("as-kb-md")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+
+        let st = empty_state()
+        let (pa, _, st1) = kb_md_call(mut st, "POST", "/api/projects", "{\"id\":\"a\",\"name\":\"a\",\"base_url\":\"http://127.0.0.1:9000\"}", d)
+        let (pb, _, st2) = kb_md_call(mut st1, "POST", "/api/projects", "{\"id\":\"b\",\"name\":\"b\",\"base_url\":\"http://127.0.0.1:9000\"}", d)
+        std.test.assert_eq("add a", pa, 200u64)
+        std.test.assert_eq("add b", pb, 200u64)
+        st2.revision = 0
+        assert save_state(d, mut st2)
+        st2 = load_state(d) ?? { assert false; return }
+
+        let root_a = std.path.join(std.path.join(d, "projects"), "a")
+        let kb_a = std.path.join(root_a, "knowledge")
+        let file_a = std.path.join(kb_a, "login.md")
+        let fts_db = std.path.join(root_a, "knowledge_fts.db")
+
+        let init_content = "\n"
+        let scope = "/api/project-materials/a/knowledge"
+        let (cr_rc, cr_body, st3) = kb_md_call(mut st2, "POST", scope, "{\"name\":\"login.md\",\"content\":${std.json.encode(init_content)}}", d)
+        std.test.assert_eq("create login.md", cr_rc, 200u64)
+        std.test.assert_eq("initial rev", std.json.Cursor.new(cr_body).field("content_revision")?.as_str()?, kb_file_content_revision(init_content))
+        std.test.assert_eq("exact file bytes", std.sys.Fs.read_text(file_a)?, init_content)
+
+        // Sequential optimistic-lock write: first wins 200, second with stale hash conflicts 409.
+        let bytes = "  中文登录接口超时\r\nNewYork token\n${st_repeat_str("甲", 1024)}"
+        let api_doc = "$scope/login"
+        let (w1_rc, _, st4) = kb_md_call(mut st3, "PUT", api_doc, "{\"content\":${std.json.encode(bytes)},\"expected_hash\":${std.json.encode(kb_file_content_revision(init_content))}}", d)
+        let (w2_rc, _, st5) = kb_md_call(mut st4, "PUT", api_doc, "{\"content\":\"second\",\"expected_hash\":${std.json.encode(kb_file_content_revision(init_content))}}", d)
+        std.test.assert_eq("first writer 200", w1_rc, 200u64)
+        std.test.assert_eq("stale second writer 409", w2_rc, 409u64)
+        std.test.assert_eq("winning bytes preserved", std.sys.Fs.read_text(file_a)?, bytes)
+
+        // Cross-project upsert collision fails 409 without clobbering project a.
+        let (cross_rc, _, st6) = kb_md_call(mut st5, "POST", "/api/knowledge/upsert", "{\"project_id\":\"b\",\"id\":\"login\",\"content\":\"cross\"}", d)
+        std.test.assert_eq("cross-project upsert 409", cross_rc, 409u64)
+        std.test.assert_eq("project a untouched", std.sys.Fs.read_text(file_a)?, bytes)
+
+        // Path traversal and encoded traversal rejected 400.
+        let (t1_rc, _, st7) = kb_md_call(mut st6, "POST", scope, "{\"name\":\"../escape.md\",\"content\":\"x\"}", d)
+        let (t2_rc, _, st8) = kb_md_call(mut st7, "POST", scope, "{\"name\":\"..%2fescape.md\",\"content\":\"x\"}", d)
+        std.test.assert_eq("traversal rejected", t1_rc, 400u64)
+        std.test.assert_eq("encoded traversal rejected", t2_rc, 400u64)
+
+        // Symlink escape rejected 400 without writing outside knowledge dir.
+        let outside = std.path.join(d, "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        let linked = std.path.join(kb_a, "linked")
+        if kb_md_symlink(outside, linked) {
+            let (sym_rc, _, _) = kb_md_call(mut st8, "POST", scope, "{\"name\":\"linked/a.md\",\"content\":\"evil\"}", d)
+            std.test.assert_eq("symlink escape rejected", sym_rc, 400u64)
+            assert !(std.sys.Fs.exists(std.path.join(outside, "a.md")) ?? false)
+        }
+
+        // External edit reflected on GET, rebuild FTS5, and 3-way route parity.
+        std.sys.Fs.write_atomic(file_a, bytes)?
+        let (g_rc, g_body, st9) = kb_md_call(mut st8, "GET", api_doc, "", d)
+        std.test.assert_eq("get login", g_rc, 200u64)
+        std.test.assert_eq("get content matches", std.json.Cursor.new(g_body).field("content")?.as_str()?, bytes)
+        std.test.assert_eq("get sha256 matches", std.json.Cursor.new(g_body).field("sha256")?.as_str()?, kb_file_content_revision(bytes))
+        assert kb_search_fts_rebuild(d, "a")
+
+        assert kb_refresh(d, mut st9)
+        let terms = ["token", "Token", "York", "登录"]
+        for term in terms {
+            let rg_res = kb_live_search_typed(d, st9.knowledge, "a", term.clone(), "rg")
+            let fts_res = kb_live_search_typed(d, st9.knowledge, "a", term.clone(), "fts5")
+            let scan_res = kb_live_search_typed(d, st9.knowledge, "a", term.clone(), "scan")
+            std.test.assert_eq("rg route", rg_res.route_used, "rg")
+            std.test.assert_eq("rg native", rg_res.native, 1u64)
+            std.test.assert_eq("scan route", scan_res.route_used, "scan")
+            std.test.assert_eq("rg total", rg_res.items.len(), 1u64)
+            std.test.assert_eq("fts total", fts_res.items.len(), 1u64)
+            std.test.assert_eq("scan total", scan_res.items.len(), 1u64)
+            if term == "token" {
+                std.test.assert_eq("fts5 native route", fts_res.route_used, "fts5")
+                std.test.assert_eq("fts5 native hit", fts_res.native, 1u64)
+            }
+            if term == "York" {
+                std.test.assert_eq("fts5 supplemental hit", fts_res.supplemental, 1u64)
+            }
+            if term == "登录" {
+                assert fts_res.degraded
+            }
+        }
+
+        // External overwrite updates search results immediately; corrupt FTS5 degrades cleanly.
+        std.sys.Fs.write_atomic(file_a, "replacement")?
+        let st_ext = st9.clone()
+        assert kb_refresh(d, mut st_ext)
+        std.test.assert_eq("old token gone", kb_live_search_typed(d, st_ext.knowledge, "a", "token", "fts5").items.len(), 0u64)
+        std.test.assert_eq("replacement found", kb_live_search_typed(d, st_ext.knowledge, "a", "replacement", "fts5").items.len(), 1u64)
+
+        std.sys.Fs.write_atomic(fts_db, "damaged index")?
+        assert kb_live_search_typed(d, st_ext.knowledge, "a", "replacement", "fts5").degraded
+        assert kb_search_fts_clear(d, "a") && kb_search_fts_rebuild(d, "a")
+        std.test.assert_eq("rebuilt fts5 healthy", kb_live_search_typed(d, st_ext.knowledge, "a", "replacement", "fts5").native, 1u64)
+
+        std.sys.Fs.remove(fts_db)?
+        std.test.assert_eq("missing fts5 falls back to rg", kb_live_search_typed(d, st_ext.knowledge, "a", "replacement", "fts5").route_used, "rg")
+
+        // Guarded delete rejects stale hash 409, accepts current hash 200.
+        let (d_bad, _, st10) = kb_md_call(mut st9, "DELETE", api_doc, "{\"expected_hash\":${std.json.encode(kb_file_content_revision(bytes))}}", d)
+        std.test.assert_eq("stale delete 409", d_bad, 409u64)
+        let (d_ok, _, st11) = kb_md_call(mut st10, "DELETE", api_doc, "{\"expected_hash\":${std.json.encode(kb_file_content_revision("replacement"))}}", d)
+        std.test.assert_eq("fresh delete 200", d_ok, 200u64)
+        let (g_miss, _, st12) = kb_md_call(mut st11, "GET", api_doc, "", d)
+        std.test.assert_eq("deleted doc 404", g_miss, 404u64)
+
+        // Independent same-filename x.md across two projects: unscoped delete returns 409.
+        let kb_b = std.path.join(std.path.join(std.path.join(d, "projects"), "b"), "knowledge")
+        std.sys.Fs.make_dir_all(kb_b)?
+        let xa = std.path.join(kb_a, "x.md")
+        let xb = std.path.join(kb_b, "x.md")
+        std.sys.Fs.write_atomic(xa, "a")?
+        std.sys.Fs.write_atomic(xb, "b")?
+        let (amb_rc, _, st13) = kb_md_call(mut st12, "DELETE", "/api/knowledge", "{\"id\":\"x\"}", d)
+        std.test.assert_eq("ambiguous delete 409", amb_rc, 409u64)
+        let scoped_b = "/api/project-materials/b/knowledge/x"
+        let (eb_rc, _, st14) = kb_md_call(mut st13, "PUT", scoped_b, "{\"expected_hash\":${std.json.encode(kb_file_content_revision("b"))},\"content\":\"edit\"}", d)
+        std.test.assert_eq("scoped edit b 200", eb_rc, 200u64)
+        std.test.assert_eq("b updated", std.sys.Fs.read_text(xb)?, "edit")
+        std.test.assert_eq("a untouched", std.sys.Fs.read_text(xa)?, "a")
+        let (db_rc, _, _) = kb_md_call(mut st14, "DELETE", scoped_b, "{\"expected_hash\":${std.json.encode(kb_file_content_revision("edit"))}}", d)
+        std.test.assert_eq("scoped delete b 200", db_rc, 200u64)
+        std.test.assert_eq("a still intact", std.sys.Fs.read_text(xa)?, "a")
+    }
+}

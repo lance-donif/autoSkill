@@ -1,0 +1,176 @@
+namespace autoskill_bin
+
+// Migrated from tests/openapi-live.test.mjs to pure Blood
+// (validates docs/openapi.json + exercises live kb_live_route, evidence tree/matrix/report, retired 404, task locks).
+
+test "openapi_live: docs/openapi.json is OpenAPI 3.1.0 and covers core endpoints and schemas" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("docs/openapi.json")?
+        let doc = std.json.Cursor.new(raw)
+        std.test.assert_eq("openapi 3.1.0", doc.field("openapi")?.as_str()?, "3.1.0")
+        assert (doc.field("info")?.field("title")?.as_str() ?? "").len() > 0
+        assert (doc.field("info")?.field("version")?.as_str() ?? "").len() > 0
+
+        let paths = doc.field("paths")?
+        let req_paths = [
+            "/api/project-materials/{pid}/knowledge",
+            "/api/project-materials/{pid}/knowledge/{kid}",
+            "/api/projects/{pid}/knowledge-search",
+            "/api/tasks",
+            "/api/tasks/{tid}",
+            "/api/runs",
+            "/api/runs/{id}",
+            "/api/projects/{pid}/coverage/matrix",
+            "/api/projects/{pid}/coverage/gaps",
+            "/api/projects/{pid}/execution-tree",
+            "/api/projects/{pid}/report",
+            "/api/projects/{pid}/report/view",
+            "/api/projects/{pid}/report/xlsx",
+        ]
+        for p in req_paths {
+            let _ = paths.field(p)?
+        }
+
+        let schemas = doc.field("components")?.field("schemas")?
+        for s in ["CoverageMatrixResponse", "ReportViewResponse", "ExecutionTreeResponse", "NotImplementedResponse", "ConflictResponse"] {
+            let _ = schemas.field(s)?
+        }
+    }
+}
+
+test "openapi_live: knowledge CRUD, 409 conflicts, Chinese search, honest execution-tree, retired 404, and task locks" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("as-openapi-live")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+
+        let st0 = empty_state()
+        let (p1, _, st1) = kb_md_call(mut st0, "POST", "/api/projects", "{\"id\":\"proj_a\",\"name\":\"项目A\",\"base_url\":\"http://127.0.0.1:9001\"}", d)
+        let (p2, _, st2) = kb_md_call(mut st1, "POST", "/api/projects", "{\"id\":\"proj_b\",\"name\":\"项目B\",\"base_url\":\"http://127.0.0.1:9002\"}", d)
+        std.test.assert_eq("proj_a", p1, 200u64)
+        std.test.assert_eq("proj_b", p2, 200u64)
+        st2.revision = 0
+        assert save_state(d, mut st2)
+        st2 = load_state(d) ?? { assert false; return }
+
+        // 1) Knowledge CRUD + 409 content_revision + Chinese search + isolation.
+        let (c_rc, c_body, st3) = kb_md_call(mut st2, "POST", "/api/project-materials/proj_a/knowledge", "{\"id\":\"refund_rule\",\"name\":\"refund_rule.md\",\"title\":\"退款规则\",\"category\":\"business\",\"content\":\"订单退款规则：7天内支持无理由退款。\"}", d)
+        std.test.assert_eq("create kb", c_rc, 200u64)
+        let sha1 = std.json.Cursor.new(c_body).field("sha256")?.as_str()?
+        std.test.assert_eq("sha256 len 64", sha1.len(), 64u64)
+        std.test.assert_eq("content_revision == sha256", std.json.Cursor.new(c_body).field("content_revision")?.as_str()?, sha1)
+
+        let (iso_rc, _, st4) = kb_md_call(mut st3, "POST", "/api/project-materials/proj_b/knowledge", "{\"id\":\"refund_rule\",\"name\":\"refund_rule.md\",\"content\":\"窃取覆盖\"}", d)
+        std.test.assert_eq("cross-project 409", iso_rc, 409u64)
+
+        let (la_rc, la_body, st5) = kb_md_call(mut st4, "GET", "/api/project-materials/proj_a/knowledge", "", d)
+        std.test.assert_eq("list A 200", la_rc, 200u64)
+        std.test.assert_eq("list A total 1", std.json.Cursor.new(la_body).field("total")?.as_u64() ?? 99, 1u64)
+        let (lk_rc, _, st6) = kb_md_call(mut st5, "GET", "/api/project-materials/proj_b/knowledge/refund_rule", "", d)
+        std.test.assert_eq("leak from B 404", lk_rc, 404u64)
+
+        let (bp_rc, bp_body, st7) = kb_md_call(mut st6, "PUT", "/api/project-materials/proj_a/knowledge/refund_rule", "{\"content\":\"过期修改\",\"content_revision\":\"deadbeef\"}", d)
+        std.test.assert_eq("bad rev PUT 409", bp_rc, 409u64)
+        std.test.assert_eq("error_code revision_conflict", std.json.Cursor.new(bp_body).field("error_code")?.as_str()?, "revision_conflict")
+
+        let (gp_rc, gp_body, st8) = kb_md_call(mut st7, "PUT", "/api/project-materials/proj_a/knowledge/refund_rule", "{\"content\":\"订单退款规则：14天内支持原路退款。\",\"content_revision\":${std.json.encode(sha1)}}", d)
+        std.test.assert_eq("good rev PUT 200", gp_rc, 200u64)
+        let sha2 = std.json.Cursor.new(gp_body).field("content_revision")?.as_str()?
+        assert sha2 != sha1
+
+        let (zh_rc, zh_body, st9) = kb_md_call(mut st8, "GET", "/api/projects/proj_a/knowledge-search?q=%E5%8E%9F%E8%B7%AF%E9%80%80%E6%AC%BE", "", d)
+        std.test.assert_eq("zh hit 200", zh_rc, 200u64)
+        std.test.assert_eq("zh hit total 1", std.json.Cursor.new(zh_body).field("total")?.as_u64() ?? 99, 1u64)
+        let (zm_rc, zm_body, st10) = kb_md_call(mut st9, "GET", "/api/projects/proj_a/knowledge-search?q=%E4%B8%8D%E5%AD%98%E5%9C%A8", "", d)
+        std.test.assert_eq("zh miss 200", zm_rc, 200u64)
+        std.test.assert_eq("zh miss total 0", std.json.Cursor.new(zm_body).field("total")?.as_u64() ?? 99, 0u64)
+        let (zo_rc, zo_body, st11) = kb_md_call(mut st10, "GET", "/api/projects/proj_b/knowledge-search?q=%E5%8E%9F%E8%B7%AF%E9%80%80%E6%AC%BE", "", d)
+        std.test.assert_eq("zh other 200", zo_rc, 200u64)
+        std.test.assert_eq("zh other total 0", std.json.Cursor.new(zo_body).field("total")?.as_u64() ?? 99, 0u64)
+
+        let (dk_rc, _, st12) = kb_md_call(mut st11, "DELETE", "/api/project-materials/proj_a/knowledge/refund_rule", "{\"content_revision\":${std.json.encode(sha2)}}", d)
+        std.test.assert_eq("delete kb 200", dk_rc, 200u64)
+
+        // 2) Case + honest execution-tree (negative then positive with real run_steps) + matrix + report/view.
+        let cur = load_state(d) ?? { assert false; return }
+        cur.cases.push(CaseItem { id: "c1", project_id: "proj_a", title: "登录验证", kind: "ui" })
+        assert save_state(d, mut cur)
+        let fresh = load_state(d) ?? { assert false; return }
+        let snap0 = build_evidence_snapshot(d, fresh, "proj_a", "canonical", "canonical")
+        let tree0 = ev_execution_tree_json(snap0)
+        assert !(std.json.Cursor.new(tree0).field("has_step_evidence")?.as_bool() ?? true)
+        std.test.assert_eq("empty tree reason", std.json.Cursor.new(tree0).field("reason")?.as_str()?, "no_parent_child_step_evidence")
+        std.test.assert_eq("empty tree total_cases", std.json.Cursor.new(tree0).field("summary")?.field("total_cases")?.as_u64() ?? 99, 1u64)
+        std.test.assert_eq("empty tree nodes", std.json.Cursor.new(tree0).field("summary")?.field("tree_nodes")?.as_u64() ?? 99, 0u64)
+
+        fresh.runs.push(RunItem { id: "run_tree_1", project_id: "proj_a", case_id: "c1", status: "running", reason: "", kind: "ui" })
+        assert save_state(d, mut fresh)
+        let db_path = std.path.join(d, "autoskill.db")
+        let db = try { store_open_writer(db_path)? } catch { _ => { assert false; return } }
+        let _ = db.exec("INSERT INTO autoskill_run_steps (run_id, step_index, parent_step_index, role, action, status, evidence_path, error_code, recorded_at) VALUES ('run_tree_1', 0, -1, 'default', 'goto', 'passed', '', '', '2026-12-29T00:00:00Z')") ?? { db.close(); assert false; return }
+        let _ = db.exec("INSERT INTO autoskill_run_steps (run_id, step_index, parent_step_index, role, action, status, evidence_path, error_code, recorded_at) VALUES ('run_tree_1', 1, 0, 'admin', 'click', 'passed', '', '', '2026-12-29T00:00:01Z')") ?? { db.close(); assert false; return }
+        db.close()
+
+        let fresh2 = load_state(d) ?? { assert false; return }
+        let snap1 = build_evidence_snapshot(d, fresh2, "proj_a", "canonical", "canonical")
+        let tree1 = ev_execution_tree_json(snap1)
+        assert std.json.Cursor.new(tree1).field("has_step_evidence")?.as_bool() ?? false
+        std.test.assert_eq("positive tree nodes", std.json.Cursor.new(tree1).field("summary")?.field("tree_nodes")?.as_u64() ?? 99, 2u64)
+        std.test.assert_eq("root node id", std.json.Cursor.new(tree1).field("tree")?.index(0)?.field("node_id")?.as_str()?, "run_tree_1:0")
+        std.test.assert_eq("child node id", std.json.Cursor.new(tree1).field("tree")?.index(0)?.field("children")?.index(0)?.field("node_id")?.as_str()?, "run_tree_1:1")
+
+        let mat = ev_coverage_matrix_json(snap1)
+        std.test.assert_eq("matrix total 1", std.json.Cursor.new(mat).field("total")?.as_u64() ?? 99, 1u64)
+        std.test.assert_eq("matrix case c1", std.json.Cursor.new(mat).field("items")?.index(0)?.field("case_id")?.as_str()?, "c1")
+        let rview = ev_report_view_json(fresh2, snap1, fresh2.projects[0])
+        assert std.json.Cursor.new(rview).field("ok")?.as_bool() ?? false
+        std.test.assert_eq("report view project", std.json.Cursor.new(rview).field("project")?.field("id")?.as_str()?, "proj_a")
+
+        // 3) All 9 retired legacy 501 routes return 404; legacy dir import returns 400.
+        let retired = [
+            ("GET", "/api/projects/proj_a/postman", ""),
+            ("GET", "/api/runs/run_missing/error-pack", ""),
+            ("POST", "/api/project-materials/proj_a/knowledge/raw", "{}"),
+            ("PUT", "/api/platform-accounts/acc_1", "{}"),
+            ("POST", "/api/data/export", "{}"),
+            ("POST", "/api/sync/export", "{}"),
+            ("POST", "/api/sync/import", "{}"),
+            ("POST", "/api/sync/scan", "{}"),
+            ("POST", "/api/system/apply-patch", "{}"),
+        ]
+        for (m, p, b) in retired {
+            let (rc, _, _) = kb_md_call(mut st12, m, p, b, d)
+            std.test.assert_eq("retired 404 $m $p", rc, 404u64)
+        }
+        let (st_rc, st_body, _) = kb_md_call(mut st12, "GET", "/api/status", "", d)
+        std.test.assert_eq("status 200", st_rc, 200u64)
+        std.test.assert_eq("runner agent-browser", std.json.Cursor.new(st_body).field("runner")?.as_str()?, "agent-browser")
+        let (dm_rc, _, _) = kb_md_call(mut st12, "GET", "/api/diagnostics/nonexistent-id", "", d)
+        std.test.assert_eq("diag miss 404", dm_rc, 404u64)
+        let (li_rc, li_body, _) = kb_md_call(mut st12, "POST", "/api/data/import", "{\"source\":\"/old\",\"target\":\"/new\"}", d)
+        std.test.assert_eq("legacy import 400", li_rc, 400u64)
+        std.test.assert_eq("legacy import code", std.json.Cursor.new(li_body).field("error_code")?.as_str()?, "legacy_dir_import_unsupported")
+        let (cm_rc, _, _) = kb_md_call(mut st12, "GET", "/api/candidates/cand_1/cases/c1", "", d)
+        std.test.assert_eq("candidate miss 404", cm_rc, 404u64)
+
+        // 4) Task lifecycle optimistic lock (PATCH expected_revision / revision, DELETE stale / fresh).
+        let data_id = std.path.normalize(d)
+        let (tc_rc, tc_body, st_t1) = st_http_call_ok("POST", "/api/tasks", "{\"id\":\"task_lock_1\",\"project_id\":\"proj_a\",\"title\":\"定时巡检\",\"case_ids\":[\"c1\"],\"enabled\":true,\"rule\":{\"kind\":\"interval\",\"minutes\":60}}", d, mut fresh2)
+        std.test.assert_eq("create task_lock_1", tc_rc, 200u64)
+        let rev0 = std.json.Cursor.new(tc_body).field("revision")?.as_u64() ?? 0
+        let (bp1, bp1_b, _) = st_http_call_ok("PATCH", "/api/tasks/task_lock_1", "{\"title\":\"错误修订\",\"expected_revision\":${rev0 + 99}}", d, mut st_t1)
+        std.test.assert_eq("bad expected_revision 409", bp1, 409u64)
+        std.test.assert_eq("bp1 code", std.json.Cursor.new(bp1_b).field("error_code")?.as_str()?, "revision_conflict")
+        let (bp2, bp2_b, _) = st_http_call_ok("PATCH", "/api/tasks/task_lock_1", "{\"title\":\"错误修订别名\",\"revision\":${rev0 + 50}}", d, mut st_t1)
+        std.test.assert_eq("bad revision alias 409", bp2, 409u64)
+        std.test.assert_eq("bp2 code", std.json.Cursor.new(bp2_b).field("error_code")?.as_str()?, "revision_conflict")
+        let (gp, gp_b, st_t2) = st_http_call_ok("PATCH", "/api/tasks/task_lock_1", "{\"title\":\"已更新巡检\",\"expected_revision\":$rev0}", d, mut st_t1)
+        std.test.assert_eq("good PATCH 200", gp, 200u64)
+        std.test.assert_eq("rev incremented", std.json.Cursor.new(gp_b).field("revision")?.as_u64() ?? 0, rev0 + 1)
+        let (bd, bd_b, _) = st_http_call_ok("DELETE", "/api/tasks/task_lock_1", "{\"expected_data_id\":${std.json.encode(data_id)},\"expected_revision\":$rev0}", d, mut st_t2)
+        std.test.assert_eq("stale DELETE 409", bd, 409u64)
+        std.test.assert_eq("bd code", std.json.Cursor.new(bd_b).field("error_code")?.as_str()?, "revision_conflict")
+        let (gd, _, _) = st_http_call_ok("DELETE", "/api/tasks/task_lock_1", "{\"expected_data_id\":${std.json.encode(data_id)},\"expected_revision\":${rev0 + 1}}", d, mut st_t2)
+        std.test.assert_eq("fresh DELETE 200", gd, 200u64)
+    }
+}

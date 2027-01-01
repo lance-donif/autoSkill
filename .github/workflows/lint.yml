@@ -147,18 +147,12 @@ jobs:
             tests/plugin.test.mjs \
             tests/frontend-e2e-contract.test.mjs \
             tests/navigation-model.test.mjs \
-            tests/openapi-live.test.mjs \
-            tests/storage.test.mjs \
             tests/storage-rollback.test.mjs \
             tests/verdict-diff.test.mjs \
-            tests/kb-markdown.test.mjs \
             tests/kb-isolation.test.mjs \
-            tests/knowledge-metrics.test.mjs \
             tests/design-diff.test.mjs \
             tests/task-design.test.mjs \
             tests/task-worker-async.test.mjs \
-            tests/schedules.test.mjs \
-            tests/load.test.mjs \
             tests/report.test.mjs \
             tests/skill.test.mjs \
             tests/skills-formal.test.mjs \
@@ -167,8 +161,7 @@ jobs:
             tests/dsh-formal.test.mjs \
             tests/dsh-model.test.mjs \
             tests/repo-bfs.test.mjs \
-            tests/t10-offline-e2e.test.mjs \
-            tests/replay-agent-browser.test.mjs
+            tests/t10-offline-e2e.test.mjs
           node --test tests/worker-stress.test.mjs
           node scripts/verify-g3-hookless-oss.mjs --gate=B
           if rg -n "python3" tests scripts | grep -v "py_compile"; then

@@ -1,0 +1,86 @@
+namespace autoskill_bin
+
+// Migrated from tests/load.test.mjs to pure Blood (uses execute_load, route_request, std.tasks.PoolTasks, http.Client.Stub).
+
+test "load_http: executes saved assertions, refuses unsafe plans, and scopes history per project" {
+    provide { std.sys.Host } {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let dir = std.test.TempDir.with_prefix("as-load-http")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let d = dir.path()
+
+            let st = empty_state()
+            let (p1_rc, _, st1) = st_http_call_ok("POST", "/api/projects", "{\"id\":\"p1\",\"name\":\"p1\",\"base_url\":\"http://127.0.0.1:18998\"}", d, mut st)
+            let (p2_rc, _, st2) = st_http_call_ok("POST", "/api/projects", "{\"id\":\"p2\",\"name\":\"p2\",\"base_url\":\"http://127.0.0.1:18998\"}", d, mut st1)
+            std.test.assert_eq("p1 add", p1_rc, 200u64)
+            std.test.assert_eq("p2 add", p2_rc, 200u64)
+
+            let (g_rc, _, st3) = st_http_call_ok("POST", "/api/cases", "{\"id\":\"probe\",\"project_id\":\"p1\",\"title\":\"probe\",\"kind\":\"api\",\"api\":{\"path\":\"/probe\",\"method\":\"GET\",\"expect_contains\":[\"expected\"]}}", d, mut st2)
+            let (u_rc, _, st4) = st_http_call_ok("POST", "/api/cases", "{\"id\":\"unsafe\",\"project_id\":\"p1\",\"title\":\"unsafe\",\"kind\":\"api\",\"api\":{\"path\":\"/probe\",\"method\":\"POST\",\"expect_contains\":[\"expected\"]}}", d, mut st3)
+            std.test.assert_eq("probe add", g_rc, 200u64)
+            std.test.assert_eq("unsafe add", u_rc, 200u64)
+            st4.revision = 0
+            assert save_state(d, mut st4)
+
+            let cfg_empty = http.ClientStubConfig.empty()
+            provide { http.Client.Stub(move cfg_empty) } {
+                let bad_plans = [
+                    LoadPlan { project_id: "p1", case_id: "probe", requests: 0, concurrency: 2 },
+                    LoadPlan { project_id: "p1", case_id: "probe", requests: 101, concurrency: 2 },
+                    LoadPlan { project_id: "p1", case_id: "probe", requests: 6, concurrency: 5 },
+                    LoadPlan { project_id: "p1", case_id: "probe", requests: 6, concurrency: 0 },
+                    LoadPlan { project_id: "p1", case_id: "unsafe", requests: 6, concurrency: 2 },
+                ]
+                for bp in bad_plans {
+                    let (b_code, _) = execute_load(d, bp)
+                    std.test.assert_eq("unsafe load plan refused 400", b_code, 400u64)
+                }
+            }
+
+            // Route GET /ok -> expected, GET /bad -> wrong; verify 3 pass / 3 fail / stats / scoping.
+            let st_mixed = load_state(d) ?? { assert false; return }
+            let orig_rev = st_mixed.revision
+            let (_, _, st_m1) = st_http_call_ok("POST", "/api/cases", "{\"id\":\"probe_ok\",\"project_id\":\"p1\",\"title\":\"probe_ok\",\"kind\":\"api\",\"api\":{\"path\":\"/ok\",\"method\":\"GET\",\"expect_contains\":[\"expected\"]}}", d, mut st_mixed)
+            let (_, _, st_m2) = st_http_call_ok("POST", "/api/cases", "{\"id\":\"probe_bad\",\"project_id\":\"p1\",\"title\":\"probe_bad\",\"kind\":\"api\",\"api\":{\"path\":\"/bad\",\"method\":\"GET\",\"expect_contains\":[\"expected\"]}}", d, mut st_m1)
+            st_m2.revision = orig_rev
+            assert save_state(d, mut st_m2)
+
+            let cfg_load = http.ClientStubConfig.empty()
+                .with_route(http.StubRoute.any(http.StubMatch.Exact { path: "/ok" }, http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("expected") }))
+                .with_route(http.StubRoute.any(http.StubMatch.Exact { path: "/bad" }, http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("wrong") }))
+            provide { http.Client.Stub(move cfg_load) } {
+                let (ok_code, ok_body) = execute_load(d, LoadPlan { project_id: "p1", case_id: "probe_ok", requests: 4, concurrency: 2 })
+                std.test.assert_eq("load ok 200", ok_code, 200u64)
+                let ok_res = std.json.decode<LoadResult>(ok_body) ?? { assert false; return }
+                std.test.assert_eq("load ok passed", ok_res.passed, 4u64)
+                std.test.assert_eq("load ok failed", ok_res.failed, 0u64)
+                assert ok_res.max_us == ok_res.p95_us
+
+                let (fail_code, fail_body) = execute_load(d, LoadPlan { project_id: "p1", case_id: "probe_bad", requests: 2, concurrency: 1 })
+                std.test.assert_eq("load bad 200", fail_code, 200u64)
+                let fail_res = std.json.decode<LoadResult>(fail_body) ?? { assert false; return }
+                std.test.assert_eq("load bad passed", fail_res.passed, 0u64)
+                std.test.assert_eq("load bad failed", fail_res.failed, 2u64)
+                std.test.assert_eq("first_error", fail_res.first_error, "api_body_missing_expected")
+                assert fail_res.max_us == fail_res.p95_us
+            }
+
+            let scoped_st = load_state(d) ?? { assert false; return }
+            let (sc12_rc, sc12_body, _) = st_http_call_ok("GET", "/api/load-tests?projects=p2%2Cp1", "", d, mut scoped_st)
+            std.test.assert_eq("scoped p2,p1 load-tests", sc12_rc, 200u64)
+            std.test.assert_eq("scoped p2,p1 total", std.json.Cursor.new(sc12_body).field("total")?.as_u64() ?? 99, 2u64)
+
+            let (sc2_rc, sc2_body, _) = st_http_call_ok("GET", "/api/load-tests?projects=p2", "", d, mut scoped_st)
+            std.test.assert_eq("scoped p2 load-tests", sc2_rc, 200u64)
+            std.test.assert_eq("scoped p2 load-tests total", std.json.Cursor.new(sc2_body).field("total")?.as_u64() ?? 99, 0u64)
+
+            let (sc2c_rc, sc2c_body, _) = st_http_call_ok("GET", "/api/cases?projects=p2", "", d, mut scoped_st)
+            std.test.assert_eq("scoped p2 cases", sc2c_rc, 200u64)
+            std.test.assert_eq("scoped p2 cases total", std.json.Cursor.new(sc2c_body).field("total")?.as_u64() ?? 99, 0u64)
+
+            let (sc2d_rc, sc2d_body, _) = st_http_call_ok("GET", "/api/dashboard?projects=p2", "", d, mut scoped_st)
+            std.test.assert_eq("scoped p2 dashboard", sc2d_rc, 200u64)
+            std.test.assert_eq("scoped p2 dashboard cases", std.json.Cursor.new(sc2d_body).field("cases")?.as_u64() ?? 99, 0u64)
+        }
+    }
+}

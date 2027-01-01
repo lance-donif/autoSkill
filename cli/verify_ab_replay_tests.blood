@@ -1,0 +1,146 @@
+namespace autoskill_bin
+
+// Migrated from tests/replay-agent-browser.test.mjs to pure Blood (uses execute_case_replay + fake sh shim).
+
+priv fn ab_test_write_shim(shim_path: str, log_path: str, env_log: str, fail_match: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let full = std.bytes.Bytes.with_capacity(640)
+    full.push_str("#!/bin/sh\n")
+    full.push_str("echo \"ARGV:$$*\" >> '")
+    full.push_str(log_path)
+    full.push_str("'\n")
+    full.push_str("echo \"ENV:PW=$$PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD|AB=$$AGENT_BROWSER_SKIP_DOWNLOAD|PP=$$PUPPETEER_SKIP_DOWNLOAD|S=$$AGENT_BROWSER_SESSION|L=$$SHIM_SECRET_SHOULD_BE_STRIPPED\" >> '")
+    full.push_str(env_log)
+    full.push_str("'\n")
+    full.push_str("case \"$$*\" in *close*) echo closed; exit 0 ;; esac\n")
+    if fail_match != "" {
+        full.push_str("case \"$$*\" in *\"")
+        full.push_str(fail_match)
+        full.push_str("\"* ) echo \"Error: injected failure on $$*\" >&2; exit 1 ;; esac\n")
+    }
+    full.push_str("case \"$$*\" in *batch*) STDIN_LINE=$$(cat); echo \"BATCH:$$STDIN_LINE\" >> '")
+    full.push_str(log_path)
+    full.push_str("'; echo '[{\"success\":true,\"result\":{\"ok\":true}},{\"success\":true,\"result\":{\"ok\":true}},{\"success\":true,\"result\":{\"ok\":true}}]' ;; *get*text*) echo 'Order Saved OK' ;; *is*visible*) echo 'true' ;; *) echo 'ok' ;; esac\nexit 0\n")
+    let body = full.to_str() ?? return false
+    let wrote = try { std.sys.Fs.write_atomic(shim_path, body)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { return false }
+    let chmod_cmd = std.sys.command("chmod")
+    chmod_cmd.args.push("+x")
+    chmod_cmd.args.push(shim_path.clone())
+    let out = std.sys.Process.run_status(chmod_cmd) catch { std.sys.IoError { .. } => return false }
+    out.status is .Code { code: 0 }
+}
+
+test "ab_replay: success path verifies session scope, iframe batch-stdin reset, offline env, secret strip, and close" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            let dir = std.test.TempDir.with_prefix("as-ab-pass")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let d = dir.path()
+            let shim = std.path.join(d, "agent-browser-shim.sh")
+            let log_file = std.path.join(d, "calls.log")
+            let env_file = std.path.join(d, "env.log")
+            assert ab_test_write_shim(shim, log_file, env_file, "")
+            std.sys.Env.Test.set("AUTOSKILL_BROWSER_CLI_BIN", shim)
+            std.sys.Env.Test.set("SHIM_SECRET_SHOULD_BE_STRIPPED", "must-not-leak")
+
+            let st = empty_state()
+            assert upsert_project(mut st, ProjectItem { id: "demo", name: "Demo", base_url: "http://127.0.0.1:8080" })
+            let (sc, _, _) = rec_start(mut st, StartRecBody { id: "rec-pass", project_id: "demo", case_id: "case-pass", title: "Login flow" })
+            std.test.assert_eq("rec_start", sc, 200u64)
+            let _ = rec_step(mut st, "rec-pass", RecordedStep { action: "goto", value: "http://127.0.0.1:8080/login", label: "Open login" })
+            let _ = rec_step(mut st, "rec-pass", RecordedStep { action: "fill", by: "label", target: "Email", value: "qa@example.test", label: "Fill email" })
+            let _ = rec_step(mut st, "rec-pass", RecordedStep { action: "click", by: "role", target: "button", label: "Submit" })
+            let _ = rec_step(mut st, "rec-pass", RecordedStep { action: "click", by: "testid", target: "iframe#app >> save-btn", label: "Save in iframe" })
+            let _ = rec_step(mut st, "rec-pass", RecordedStep { action: "assert_visible", by: "css", target: "#dashboard", label: "Check visible" })
+            let _ = rec_step(mut st, "rec-pass", RecordedStep { action: "assert_text", by: "css", target: "#status", value: "Order Saved OK", label: "Check text" })
+            let (fc, _, _) = rec_finish(mut st, "rec-pass")
+            std.test.assert_eq("rec_finish", fc, 200u64)
+            assert save_state(d, mut st)
+
+            let cfg = http.ClientStubConfig.empty()
+            provide { http.Client.Stub(move cfg) } {
+                let (rc, body) = execute_case_replay(d, ReplayTarget { project_id: "demo", case_id: "case-pass", run_id: "run-pass-1" })
+                std.test.assert_eq("replay exit 0", rc, 0u8)
+                std.test.assert_eq("replay status passed", std.json.Cursor.new(body).field("status")?.as_str()?, "passed")
+                std.test.assert_eq("replay kind ui", std.json.Cursor.new(body).field("kind")?.as_str()?, "ui")
+                std.test.assert_eq("replay reason empty", std.json.Cursor.new(body).field("reason")?.as_str()?, "")
+            }
+
+            let log_txt = std.sys.Fs.read_text(log_file)?
+            let argv_lines: Vec<str> = []
+            for ln in log_txt.lines() {
+                if ln.starts_with("ARGV:") {
+                    argv_lines.push(ln[5..ln.len()].clone())
+                }
+            }
+            assert argv_lines.len() >= 8
+            for ln in argv_lines {
+                assert ln.starts_with("--session replay-run-pass-1 ")
+            }
+            assert argv_lines[0].contains("open http://127.0.0.1:8080/login")
+            assert log_txt.contains("find label Email fill")
+            assert log_txt.contains("find role button click")
+            assert log_txt.contains("BATCH:[[\"frame\",\"iframe#app\"],[\"click\",\"[data-testid=\\\"save-btn\\\"]\"],[\"frame\",\"main\"]]")
+            assert log_txt.contains("wait #dashboard")
+            assert log_txt.contains("is visible #dashboard")
+            assert log_txt.contains("get text #status")
+            assert !log_txt.contains("wait --text")
+            assert argv_lines[argv_lines.len() - 1].ends_with("close")
+
+            let env_txt = std.sys.Fs.read_text(env_file)?
+            assert env_txt.len() > 0
+            for ln in env_txt.lines() {
+                if ln.starts_with("ENV:") {
+                    std.test.assert_eq("offline env + stripped secret", ln, "ENV:PW=1|AB=1|PP=1|S=replay-run-pass-1|L=")
+                }
+            }
+        }
+    }
+}
+
+test "ab_replay: failure path reports assert_visible_failed, step 3, and forces close" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            let dir = std.test.TempDir.with_prefix("as-ab-fail")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let d = dir.path()
+            let shim = std.path.join(d, "agent-browser-shim.sh")
+            let log_file = std.path.join(d, "calls.log")
+            let env_file = std.path.join(d, "env.log")
+            assert ab_test_write_shim(shim, log_file, env_file, "is visible")
+            std.sys.Env.Test.set("AUTOSKILL_BROWSER_CLI_BIN", shim)
+
+            let st = empty_state()
+            assert upsert_project(mut st, ProjectItem { id: "demo", name: "Demo", base_url: "http://127.0.0.1:8080" })
+            let (sc, _, _) = rec_start(mut st, StartRecBody { id: "rec-fail", project_id: "demo", case_id: "case-fail", title: "Assert fail" })
+            std.test.assert_eq("rec_start", sc, 200u64)
+            let _ = rec_step(mut st, "rec-fail", RecordedStep { action: "goto", value: "http://127.0.0.1:8080/", label: "Open home" })
+            let _ = rec_step(mut st, "rec-fail", RecordedStep { action: "click", by: "css", target: "#go", label: "Click go" })
+            let _ = rec_step(mut st, "rec-fail", RecordedStep { action: "assert_visible", by: "css", target: "#never-appears", label: "Expect panel" })
+            let (fc, _, _) = rec_finish(mut st, "rec-fail")
+            std.test.assert_eq("rec_finish", fc, 200u64)
+            assert save_state(d, mut st)
+
+            let cfg = http.ClientStubConfig.empty()
+            provide { http.Client.Stub(move cfg) } {
+                let (rc, body) = execute_case_replay(d, ReplayTarget { project_id: "demo", case_id: "case-fail", run_id: "run-fail-1" })
+                std.test.assert_eq("replay exit 1", rc, 1u8)
+                std.test.assert_eq("replay status failed", std.json.Cursor.new(body).field("status")?.as_str()?, "failed")
+                std.test.assert_eq("replay kind ui", std.json.Cursor.new(body).field("kind")?.as_str()?, "ui")
+                let reason = std.json.Cursor.new(body).field("reason")?.as_str()?
+                assert reason.contains("assert_visible_failed")
+                assert reason.contains("step 3")
+            }
+
+            let log_txt = std.sys.Fs.read_text(log_file)?
+            let argv_lines: Vec<str> = []
+            for ln in log_txt.lines() {
+                if ln.starts_with("ARGV:") {
+                    argv_lines.push(ln[5..ln.len()].clone())
+                }
+            }
+            assert argv_lines.len() >= 4
+            assert argv_lines[argv_lines.len() - 1].ends_with("close")
+        }
+    }
+}
