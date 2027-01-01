@@ -479,3 +479,48 @@ test "exact text checks the whole result while keyword assertions allow substrin
     assert replay_text_matches("assert_text", "保温咖啡杯 450ml", "保温咖啡杯")
     assert text_js(st).contains("t.trim() ===")
 }
+
+test "mod_replay: goto accepts ENV url template and rewrites project origin across environments" {
+    assert is_http_url_or_var_template(r"${ENV:APP_BASE_URL}/login")
+    assert !is_http_url_or_var_template(r"${ENV:APP_BASE_URL} bad")
+    let steps: Vec<RecordedStep> = [
+        RecordedStep { action: "goto", value: "http://127.0.0.1:4001/login?next=1" },
+        RecordedStep { action: "click", by: "css", target: "#btn" },
+        RecordedStep { action: "goto", value: "http://other.local/page" },
+    ]
+    let rewritten = replay_rewrite_steps_for_env(steps, "http://127.0.0.1:4001/", "http://127.0.0.1:5002/")
+    assert rewritten[0].value == "http://127.0.0.1:5002/login?next=1"
+    assert rewritten[1].target == "#btn"
+    assert rewritten[2].value == "http://other.local/page"
+}
+
+test "mod_replay: dependency resolver orders diamond DAG and rejects cycles or missing deps" {
+    let cases: Vec<CaseItem> = [
+        CaseItem { id: "c_login", project_id: "p1", title: "Login", kind: "api" },
+        CaseItem { id: "c_seed", project_id: "p1", title: "Seed", kind: "api", depends_on: ["c_login"] },
+        CaseItem { id: "c_cfg", project_id: "p1", title: "Cfg", kind: "api", depends_on: ["c_login"] },
+        CaseItem { id: "c_edit", project_id: "p1", title: "Edit", kind: "ui", depends_on: ["c_seed", "c_cfg"] },
+        CaseItem { id: "c_cyc_a", project_id: "p1", title: "A", kind: "ui", depends_on: ["c_cyc_b"] },
+        CaseItem { id: "c_cyc_b", project_id: "p1", title: "B", kind: "ui", depends_on: ["c_cyc_a"] },
+        CaseItem { id: "c_self", project_id: "p1", title: "Self", kind: "ui", depends_on: ["c_self"] },
+        CaseItem { id: "c_miss", project_id: "p1", title: "Miss", kind: "ui", depends_on: ["c_nope"] },
+    ]
+    let (ok0, o0, e0) = replay_resolve_dep_order(cases, "p1", "c_login")
+    assert ok0 && o0.len() == 0 && e0 == ""
+
+    let (ok1, o1, e1) = replay_resolve_dep_order(cases, "p1", "c_edit")
+    assert ok1 && e1 == ""
+    assert o1.len() == 3
+    assert o1[0] == "c_login" && o1[1] == "c_seed" && o1[2] == "c_cfg"
+
+    let (ok2, _, e2) = replay_resolve_dep_order(cases, "p1", "c_cyc_a")
+    assert !ok2 && e2 == "dependency_cycle"
+
+    let (ok3, _, e3) = replay_resolve_dep_order(cases, "p1", "c_self")
+    assert !ok3 && e3 == "dependency_cycle"
+
+    let (ok4, _, e4) = replay_resolve_dep_order(cases, "p1", "c_miss")
+    assert !ok4 && e4 == "missing_dependency:c_nope"
+}
+
+

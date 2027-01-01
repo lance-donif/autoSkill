@@ -624,7 +624,11 @@ priv fn persist_cleanup_results(
 }
 
 priv fn run_ui_replay(data_dir: str, project_id: str, run_id: str, steps: Vec<RecordedStep>, headed: bool) -> (str, u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let base_session = "replay-$run_id"
+    run_ui_replay_ex(data_dir, project_id, run_id, steps, headed, "")
+}
+
+priv fn run_ui_replay_ex(data_dir: str, project_id: str, run_id: str, steps: Vec<RecordedStep>, headed: bool, keep_session: str) -> (str, u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let base_session = if keep_session != "" { keep_session.clone() } else { "replay-$run_id" }
     let state_dir = ab_ensure_private_state_dir(data_dir, project_id, run_id) ?? ""
     if state_dir == "" {
         return ("state_dir_failed", 0)
@@ -926,14 +930,18 @@ priv fn run_ui_replay(data_dir: str, project_id: str, run_id: str, steps: Vec<Re
             break
         }
     }
-    // Always execute registered cleanups in their original (role, session) and persist results (never swallow!).
-    let (cl_ok, cl_results) = ab_run_cleanup_detailed(mut ctx)
-    let (cl_rows_ok, cl_ws_ok) = persist_cleanup_results(data_dir, run_id, cl_results, mut next_db_idx, mut emitted_steps)
-    if main_err == "" {
-        if !cl_ws_ok {
-            main_err = "step_write_failed"
-        } else if !cl_ok || !cl_rows_ok {
-            main_err = "cleanup_failed"
+    if keep_session != "" && main_err == "" {
+        ctx.cleanup_executed = true
+    } else {
+        // Always execute registered cleanups in their original (role, session) and persist results (never swallow!).
+        let (cl_ok, cl_results) = ab_run_cleanup_detailed(mut ctx)
+        let (cl_rows_ok, cl_ws_ok) = persist_cleanup_results(data_dir, run_id, cl_results, mut next_db_idx, mut emitted_steps)
+        if main_err == "" {
+            if !cl_ws_ok {
+                main_err = "step_write_failed"
+            } else if !cl_ok || !cl_rows_ok {
+                main_err = "cleanup_failed"
+            }
         }
     }
     (ab_redact_runtime_secrets(ctx, main_err), i)
@@ -1190,10 +1198,82 @@ priv fn request_checked_with_steps(project_base: str, spec: ApiSpec, timeout: u6
     ("", step_rows)
 }
 
+priv fn replay_rewrite_steps_for_env(steps: Vec<RecordedStep>, from_base: str, to_base: str) -> Vec<RecordedStep> {
+    let from_clean = strip_trailing_slash(from_base.trim())
+    let to_clean = strip_trailing_slash(to_base.trim())
+    let out: Vec<RecordedStep> = []
+    for st in steps {
+        let act = std.text.ascii_lower_str(st.action.trim())
+        if act == "goto" && to_clean != "" {
+            let v = st.value.trim()
+            let next_v = if from_clean != "" && (v == from_clean || v.starts_with("$from_clean/") || v.starts_with("$from_clean?") || v.starts_with("$from_clean#")) {
+                "$to_clean${v[from_clean.len()..v.len()]}"
+            } else {
+                v.clone()
+            }
+            out.push(RecordedStep {
+                label: st.label.clone(), action: st.action.clone(), by: st.by.clone(),
+                target: st.target.clone(), value: next_v
+            })
+        } else {
+            out.push(st.clone())
+        }
+    }
+    out
+}
+
+priv fn replay_dep_dfs(
+    cases: Vec<CaseItem>,
+    project_id: str,
+    cur_id: str,
+    root_id: str,
+    mut visiting: Vec<str>,
+    mut visited: Vec<str>,
+    mut out: Vec<str>
+) -> (bool, str) {
+    if visited.contains(cur_id) { return (true, "") }
+    if visiting.contains(cur_id) { return (false, "dependency_cycle") }
+    let .Some(idx) = find_case_index(cases, project_id, cur_id) else {
+        if cur_id == root_id { return (true, "") }
+        return (false, "missing_dependency:$cur_id")
+    }
+    visiting.push(cur_id.clone())
+    let deps = cases[idx].depends_on.clone()
+    for raw_dep in deps {
+        let dep = raw_dep.trim().clone()
+        if dep == "" { continue }
+        if dep == cur_id { return (false, "dependency_cycle") }
+        let (ok, err) = replay_dep_dfs(cases, project_id, dep, root_id, mut visiting, mut visited, mut out)
+        if !ok { return (false, err) }
+    }
+    let _ = visiting.pop() ?? ""
+    visited.push(cur_id.clone())
+    if cur_id != root_id && !out.contains(cur_id) {
+        out.push(cur_id.clone())
+    }
+    (true, "")
+}
+
+priv fn replay_resolve_dep_order(cases: Vec<CaseItem>, project_id: str, case_id: str) -> (bool, Vec<str>, str) {
+    let visiting: Vec<str> = []
+    let visited: Vec<str> = []
+    let out: Vec<str> = []
+    let (ok, err) = replay_dep_dfs(cases, project_id, case_id, case_id, mut visiting, mut visited, mut out)
+    if !ok { return (false, [], err) }
+    (true, out, "")
+}
+
+priv fn replay_dep_run_id(parent_run_id: str, idx: u64) -> str {
+    let base = if parent_run_id.len() > 50 { parent_run_id[0..50].clone() } else { parent_run_id.clone() }
+    "${base}_d$idx"
+}
+
 priv struct ReplayTarget {
     environment_id: str = ""
     account_id: str = ""
     headed: bool = false
+    keep_session: str = ""
+    skip_deps: bool = false
     project_id: str
     case_id: str
     run_id: str
@@ -1206,6 +1286,9 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
     if !is_valid_id(project_id) || !is_valid_id(case_id) || !is_valid_id(run_id) {
         return (2, "{\"error\":\"invalid_replay_args\"}")
     }
+    if target.keep_session != "" && !is_valid_id(target.keep_session) {
+        return (2, "{\"error\":\"invalid_browser_session\"}")
+    }
     let .Some(state) = load_state(data_dir) else { return (3, "{\"error\":\"db_read_failed\"}") }
     for r in state.runs {
         if r.id == run_id {
@@ -1214,11 +1297,44 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
             }
         }
     }
+    let executed_deps: Vec<str> = []
+    if !target.skip_deps {
+        let (dep_ok, prereqs, dep_err) = replay_resolve_dep_order(state.cases, project_id, case_id)
+        if !dep_ok {
+            return (2, "{\"error\":${std.json.encode(dep_err)}}")
+        }
+        let di: u64 = 0
+        while di < prereqs.len() {
+            let dep_cid = prereqs[di].clone()
+            let dep_rid = replay_dep_run_id(run_id, di)
+            let (dep_rc, dep_body) = execute_case_replay(data_dir, ReplayTarget {
+                environment_id: target.environment_id.clone(),
+                account_id: target.account_id.clone(),
+                headed: target.headed,
+                keep_session: "",
+                skip_deps: true,
+                project_id: project_id.clone(),
+                case_id: dep_cid.clone(),
+                run_id: dep_rid
+            })
+            if dep_rc != 0 {
+                return (1, "{\"error\":\"prerequisite_failed\",\"failed_dependency\":${std.json.encode(dep_cid)},\"detail\":${std.json.encode(scrub_text(dep_body, 300))}}")
+            }
+            executed_deps.push(dep_cid)
+            di += 1
+        }
+        if prereqs.len() > 0 {
+            let .Some(reloaded) = load_state(data_dir) else { return (3, "{\"error\":\"db_read_failed\"}") }
+            state = reloaded
+        }
+    }
+    let orig_project_base = ""
     let project_base = ""
     let selected_proj = ProjectItem { id: project_id.clone(), name: "", base_url: "" }
     for p in state.projects {
         if p.id != project_id { continue }
         selected_proj = p.clone()
+        orig_project_base = p.base_url.clone()
         project_base = p.base_url.clone()
         if target.account_id != "" { return (2, "{\"error\":\"account_injection_unsupported\"}") }
         if target.environment_id != "" {
@@ -1250,7 +1366,6 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
         kind = "api"
         snap_api_ver = canon_api_version(api_spec)
     } else {
-        if target.environment_id != "" { return (2, "{\"error\":\"recorded_url_environment_override_unsupported\"}") }
         let found = false
         let i = state.recordings.len()
         while i > 0 {
@@ -1260,7 +1375,11 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
                 if !replay_valid_steps(rec) {
                     return (2, "{\"error\":\"replay_requires_valid_steps_initial_http_navigation_and_final_assertion\"}")
                 }
-                ui_steps = rec.steps.clone()
+                ui_steps = if target.environment_id != "" {
+                    replay_rewrite_steps_for_env(rec.steps, orig_project_base, project_base)
+                } else {
+                    rec.steps.clone()
+                }
                 recording_id = rec.id.clone()
                 snap_rec_ver = canon_recording_version(rec)
                 state.recordings[i].activity_revision = state.revision
@@ -1327,7 +1446,7 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
         }
         actual_steps = api_step_rows.len()
     } else {
-        let (ui_err, ui_emitted) = run_ui_replay(data_dir, project_id, run_id, ui_steps, target.headed)
+        let (ui_err, ui_emitted) = run_ui_replay_ex(data_dir, project_id, run_id, ui_steps, target.headed, target.keep_session)
         reason = ui_err
         actual_steps = ui_emitted
     }
@@ -1384,7 +1503,8 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
     }
     let clean_reason = scrub_text(reason, 400)
     let warn_field = if kb_warning != "" { ",\"kb_warning\":${std.json.encode(kb_warning)}" } else { "" }
-    let body = "{\"id\":${std.json.encode(run_id)},\"project_id\":${std.json.encode(project_id)},\"case_id\":${std.json.encode(case_id)},\"kind\":\"$kind\",\"status\":\"$status\",\"completed_steps\":$actual_steps,\"reason\":${std.json.encode(clean_reason)},\"screenshots\":${std.json.encode(screenshots)}$warn_field}"
+    let deps_field = if executed_deps.len() > 0 { ",\"prerequisites_executed\":${std.json.encode(executed_deps)}" } else { "" }
+    let body = "{\"id\":${std.json.encode(run_id)},\"project_id\":${std.json.encode(project_id)},\"case_id\":${std.json.encode(case_id)},\"kind\":\"$kind\",\"status\":\"$status\",\"completed_steps\":$actual_steps,\"reason\":${std.json.encode(clean_reason)},\"screenshots\":${std.json.encode(screenshots)}$deps_field$warn_field}"
     let rc: u8 = if status == "passed" { 0 } else { 1 }
     // 4. Write the definitive verdict back to the Schema v4 case (no-op when none exists);
     //    infrastructure failures (browser spawn/timeout, state dir) are never written back.
@@ -1419,15 +1539,37 @@ priv fn best_effort_write_failure_kb(data_dir: str, project_id: str, case_id: st
 }
 
 priv fn replay_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, http.Client, std.sys.Stdio } {
-    if args.len() != 4 {
-        let _ = write_json_line("usage: autoskill-blood replay <project> <case> <run_id>")
+    let pos: Vec<str> = []
+    let env_id = ""
+    let keep_session = ""
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if (a == "--env" || a == "--environment") && i + 1 < args.len() {
+            env_id = args[i + 1].clone()
+            i += 2
+        } else if (a == "--keep-session" || a == "--into-session") && i + 1 < args.len() {
+            keep_session = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("-") {
+            let _ = write_json_line("usage: autoskill-blood replay <project> <case> <run_id> [--env <env_id>] [--keep-session <session>]")
+            return 2
+        } else {
+            pos.push(a.clone())
+            i += 1
+        }
+    }
+    if pos.len() != 3 {
+        let _ = write_json_line("usage: autoskill-blood replay <project> <case> <run_id> [--env <env_id>] [--keep-session <session>]")
         return 2
     }
     let (code, body) = execute_case_replay(data_dir, ReplayTarget {
-        project_id: args[1].clone(), case_id: args[2].clone(), run_id: args[3].clone()
+        environment_id: env_id,
+        keep_session: keep_session,
+        project_id: pos[0].clone(), case_id: pos[1].clone(), run_id: pos[2].clone()
     })
     let out_body = if code <= 1 {
-        let exported = export_and_mark_report_for_run(data_dir, args[1], args[3])
+        let exported = export_and_mark_report_for_run(data_dir, pos[0], pos[2])
         let trimmed = body.trim()
         if trimmed.len() > 1 && trimmed.ends_with("}") {
             "${trimmed[0..trimmed.len() - 1]},\"report_exported\":$exported}"

@@ -38,3 +38,5 @@ skills/autoskill-cases/
 # research climb benchmark ephemeral runtime snapshots & per-run scratch
 benchmarks/research-climb/state/
 benchmarks/research-climb/runs/
+benchmarks/asi-v2/runs/
+

@@ -23,16 +23,16 @@ test "store_v2: unified schema ddl covers 32 tables and 24 indexes" {
     let v4_tbls = store_v4_table_ddl()
     let v4_idxs = store_v4_index_ddl()
     let ddl = store_v2_schema_ddl()
-    assert tbls.len() == 32
+    assert tbls.len() == 33
     assert v4_tbls.len() == 3
     assert idxs.len() == 24
     assert v4_idxs.len() == 5
-    assert ddl.len() == 64
+    assert ddl.len() == 65
 
     // ZERO payload_json on ANY table
     assert !store_v2_test_ddl_has(ddl, "payload_json")
 
-    // Meta / stats / settings / 10 hot / 8 cold / unchanged typed tables
+    // Meta / stats / settings / 10 hot / 9 cold / unchanged typed tables
     for needle in [
         "CREATE TABLE IF NOT EXISTS autoskill_schema_meta",
         "CREATE TABLE IF NOT EXISTS autoskill_revisions",
@@ -52,6 +52,7 @@ test "store_v2: unified schema ddl covers 32 tables and 24 indexes" {
         "CREATE TABLE IF NOT EXISTS autoskill_project_envs",
         "CREATE TABLE IF NOT EXISTS autoskill_project_accounts",
         "CREATE TABLE IF NOT EXISTS autoskill_case_api_specs",
+        "CREATE TABLE IF NOT EXISTS autoskill_case_deps",
         "CREATE TABLE IF NOT EXISTS autoskill_knowledge_bodies",
         "CREATE TABLE IF NOT EXISTS autoskill_recording_steps",
         "CREATE TABLE IF NOT EXISTS autoskill_recording_scripts",

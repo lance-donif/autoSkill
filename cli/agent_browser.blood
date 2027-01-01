@@ -241,7 +241,7 @@ priv fn ab_env() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } 
     for key in ["PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT",
                 "ProgramFiles", "ProgramFiles(x86)", "CommonProgramFiles", "NODE_PATH",
                 "LOCALAPPDATA", "APPDATA", "TMP", "TEMP", "TMPDIR", "LANG", "LC_ALL",
-                "DISPLAY", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "DBUS_SESSION_BUS_ADDRESS",
+                "DISPLAY", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "DBUS_SESSION_BUS_ADDRESS", "AGENT_BROWSER_SOCKET_DIR",
                 "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
                 "PLAYWRIGHT_BROWSERS_PATH", "AUTOSKILL_BROWSER_PATH",
                 "AGENT_BROWSER_SESSION", "AGENT_BROWSER_EXECUTABLE_PATH"] {
@@ -684,7 +684,10 @@ priv fn ab_spawn_opts(use_pipe: bool, detached: bool) -> std.sys.SpawnOptions {
 
 priv fn ab_force_close(session: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let res = ab_resolve_bin()
-    if res.source == "missing" { return }
+    if res.source == "missing" {
+        ab_kill_stuck_daemon(session)
+        return
+    }
     let cmd = ab_command_for_resolution(res)
     let sargs = ab_session_args(session)
     for a in sargs { cmd.args.push(a.clone()) }
@@ -707,19 +710,113 @@ priv fn ab_force_close(session: str) needs { std.sys.Env, std.sys.Fs, std.sys.Pr
             }
         }
     }
-    let .Some(child) = child_opt else { return }
-    let waited = child.wait_within(5_000_000_000) catch {
+    let .Some(child) = child_opt else {
+        ab_kill_stuck_daemon(session)
+        return
+    }
+    let waited = child.wait_within(2_000_000_000) catch {
         std.sys.IoError { .. } => {
             child.abort()
+            ab_kill_stuck_daemon(session)
             return
         }
     }
     if waited is .None {
         child.abort()
+        ab_kill_stuck_daemon(session)
         return
     }
-    let _ = child.close() catch {
-        std.sys.IoError { .. } => return
+    let out = child.close() catch {
+        std.sys.IoError { .. } => {
+            ab_kill_stuck_daemon(session)
+            return
+        }
+    }
+    let code = match out.status {
+        .Code { code } => code
+        .Signal { .. } => 1
+        .Unknown => 1
+    }
+    if code != 0 { ab_kill_stuck_daemon(session) }
+}
+
+priv fn ab_daemon_pid_candidates(session: str, socket_dir: str, xdg_runtime_dir: str, home: str, userprofile: str, windows: bool) -> Vec<str> {
+    let safe_session = if session.trim() == "" { "default" } else { session.trim() }
+    let candidates: Vec<str> = []
+    if socket_dir.trim() != "" {
+        candidates.push(std.path.join(socket_dir, "$safe_session.pid"))
+    } else if xdg_runtime_dir.trim() != "" {
+        candidates.push(std.path.join(std.path.join(xdg_runtime_dir, "agent-browser"), "$safe_session.pid"))
+    } else if windows && userprofile.trim() != "" {
+        candidates.push(std.path.join(std.path.join(userprofile, ".agent-browser"), "$safe_session.pid"))
+    } else if home.trim() != "" {
+        candidates.push(std.path.join(std.path.join(home, ".agent-browser"), "$safe_session.pid"))
+    } else if userprofile.trim() != "" {
+        candidates.push(std.path.join(std.path.join(userprofile, ".agent-browser"), "$safe_session.pid"))
+    } else {
+        candidates.push("/tmp/agent-browser-$safe_session.pid")
+    }
+    candidates
+}
+
+priv fn ab_parse_daemon_pid(raw: str) -> Option<u64> {
+    let value = raw.trim()
+    if value.is_empty() { return .None }
+    for ch in value.chars() {
+        if ch < '0' || ch > '9' { return .None }
+    }
+    let pid = std.num.parse_u64(value) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if pid > 1 { .Some(pid) } else { .None }
+}
+
+priv fn ab_daemon_socket_path(pid_path: str) -> Option<str> {
+    if !pid_path.ends_with(".pid") { return .None }
+    .Some("${pid_path[0..pid_path.len() - 4]}.sock")
+}
+
+priv fn ab_run_signal_cmd(prog: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let command = std.sys.command(prog)
+    for arg in args { command.args.push(arg.clone()) }
+    let _ = std.sys.Process.run_status(command) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn ab_kill_stuck_daemon(session: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let trimmed_session = session.trim()
+    if trimmed_session != "" && !is_valid_id(trimmed_session) { return }
+    let candidates = ab_daemon_pid_candidates(
+        session,
+        std.sys.Env.var_non_empty("AGENT_BROWSER_SOCKET_DIR") ?? "",
+        std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? "",
+        std.sys.Env.var_non_empty("HOME") ?? "",
+        std.sys.Env.var_non_empty("USERPROFILE") ?? "",
+        std.os.target() is .Windows,
+    )
+    for path in candidates {
+        if !(std.sys.Fs.exists(path) ?? false) { continue }
+        let raw = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => return, std.Malformed { .. } => return }
+        let .Some(pid) = ab_parse_daemon_pid(raw) else { return }
+        if std.os.target() is .Windows {
+            let c = std.sys.command("taskkill")
+            c.args.push("/F")
+            c.args.push("/T")
+            c.args.push("/PID")
+            c.args.push("$pid")
+            let child = std.sys.spawn_io(c, ab_spawn_opts(false, true)) catch { std.sys.IoError { .. } => return }
+            let waited = child.wait_within(1_000_000_000) catch { std.sys.IoError { .. } => { child.abort(); return } }
+            if waited is .None { child.abort(); return }
+            let _ = child.close() catch { std.sys.IoError { .. } => return }
+        } else {
+            let term_args: Vec<str> = ["-TERM", "$pid"]
+            let _ = ab_run_signal_cmd("kill", term_args)
+            let children_args: Vec<str> = ["-KILL", "-P", "$pid"]
+            let _ = ab_run_signal_cmd("pkill", children_args)
+            let force_args: Vec<str> = ["-KILL", "$pid"]
+            let _ = ab_run_signal_cmd("kill", force_args)
+        }
+        let _ = store_remove_if_exists(path)
+        if ab_daemon_socket_path(path) is .Some(sock_path) { let _ = store_remove_if_exists(sock_path) }
+        return
     }
 }
 

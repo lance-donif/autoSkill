@@ -336,6 +336,61 @@ priv fn latest_case_script(state: PersistedState, pid: str, cid: str) -> Option<
     .None
 }
 
+@derive(std.Json)
+priv struct BatchStepsEnvelope {
+    steps: Vec<RecordedStep>
+}
+
+priv fn rec_normalize_batch_step(st: RecordedStep) -> RecordedStep {
+    let act = std.text.ascii_lower_str(st.action.trim())
+    let by = std.text.ascii_lower_str(st.by.trim())
+    let tgt = st.target.trim().clone()
+    let val = st.value.clone()
+    let value_only = act == "goto" || act == "wait_url" || act == "assert_url" || act == "wait" || act == "press"
+    if value_only && val.trim() == "" && tgt != "" {
+        RecordedStep {
+            label: scrub_text(st.label, 160),
+            action: act,
+            by: "",
+            target: "",
+            value: tgt
+        }
+    } else {
+        RecordedStep {
+            label: scrub_text(st.label, 160),
+            action: act,
+            by: by,
+            target: tgt,
+            value: val
+        }
+    }
+}
+
+priv fn rec_decode_batch_steps(raw: str) -> Result<Vec<RecordedStep>, str> {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("{") {
+        let env = std.json.decode<BatchStepsEnvelope>(trimmed) catch {
+            e => return .Err(std.text.show(e))
+        }
+        return .Ok(env.steps)
+    }
+    let list = std.json.decode<Vec<RecordedStep>>(trimmed) catch {
+        e => return .Err(std.text.show(e))
+    }
+    .Ok(list)
+}
+
+priv fn rec_cli_finish(mut state: PersistedState, rec_id: str) -> (u64, str, bool) {
+    let ridx = match state.recordings.find_index({ r => r.id == rec_id }) {
+        .Some(idx) => idx
+        .None => return (404, "{\"error\":\"recording_not_found\"}", false)
+    }
+    if state.recordings[ridx].status == "recording" && state.recordings[ridx].steps.len() == 0 {
+        return (400, "{\"error\":\"recording_empty\"}", false)
+    }
+    rec_finish(mut state, rec_id)
+}
+
 priv fn record_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if args.len() == 1 || args[1] == "help" || args[1] == "--help" {
         let _ = write_json_line(record_usage().trim())
@@ -405,9 +460,10 @@ priv fn record_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, s
         if raw_opt.trim() == "" {
             (400, "{\"error\":\"steps_file_empty\"}", false)
         } else {
-            let parsed = std.json.decode<Vec<RecordedStep>>(raw_opt) catch {
-                e => {
-                    let _ = write_json_line("{\"error\":\"invalid_steps_json\",\"detail\":${std.json.encode(std.text.show(e))}}")
+            let parsed = match rec_decode_batch_steps(raw_opt) {
+                .Ok(v) => v
+                .Err(detail) => {
+                    let _ = write_json_line("{\"error\":\"invalid_steps_json\",\"detail\":${std.json.encode(detail)}}")
                     return 2
                 }
             }
@@ -425,18 +481,12 @@ priv fn record_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, s
                 let clean_list: Vec<RecordedStep> = []
                 let k: u64 = 0
                 while k < parsed.len() {
-                    let st = parsed[k]
-                    if !validate_recorded_step(st) {
+                    let norm = rec_normalize_batch_step(parsed[k])
+                    if !validate_recorded_step(norm) {
                         bad_idx = k.to_i64()
                         break
                     }
-                    clean_list.push(RecordedStep {
-                        label: scrub_text(st.label, 160),
-                        action: std.text.ascii_lower_str(st.action.trim()),
-                        by: std.text.ascii_lower_str(st.by.trim()),
-                        target: st.target.trim().clone(),
-                        value: st.value.clone()
-                    })
+                    clean_list.push(norm)
                     k += 1
                 }
                 if bad_idx >= 0 {
@@ -454,8 +504,8 @@ priv fn record_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, s
         rec_undo(mut state, args[2])
     } else if args.len() == 3 && op == "cancel" {
         rec_cancel(mut state, args[2])
-    } else if args.len() == 3 && (op == "stop" || op == "finish") {
-        rec_finish(mut state, args[2])
+    } else if args.len() == 3 && (op == "stop" || op == "finish" || op == "end") {
+        rec_cli_finish(mut state, args[2])
     } else {
         (400, "{\"error\":\"invalid_recording_command\"}", false)
     }

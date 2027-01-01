@@ -486,3 +486,16 @@ test "mod_playwright: exhaustive model proof for pw_locator_js syntax-escape saf
     assert space.is_exhausted() && space.states_len() == 96u64
 }
 
+
+
+test "pw normalization removes only accidental locator prefixes" {
+    verify.property(verify.TrialOptions { name: "pw_normalize_examples", seed: 802u64, trials: 1u64 }) { _ =>
+        pw_normalize_args("fill", ["css", "#id", "val"]) == ["#id", "val"]
+            && pw_normalize_args("click", ["testid", "foo"]) == ["[data-testid=\"foo\"]"]
+            && pw_normalize_args("click", ["testid", "foo", "extra"]) == ["[data-testid=\"foo\"]", "extra"]
+            && pw_normalize_args("fill", ["placeholder", "账号", "admin", "extra"]) == ["[placeholder=\"账号\"]", "admin", "extra"]
+            && pw_normalize_args("click", ["#btn"]) == ["#btn"]
+            && pw_normalize_args("fill", ["#id", "css"]) == ["#id", "css"]
+            && pw_normalize_args("click", ["xpath", "//btn", "extra"]) == ["xpath=//btn", "extra"]
+    }
+}

@@ -1022,7 +1022,8 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
             if pid != "" && c.project_id != pid { continue }
             if ccnt > 0 { citems.push(",") }
             let api_json = std.json.encode(c.api)
-            citems.push("{\"id\":${std.json.encode(c.id)},\"case_id\":${std.json.encode(c.id)},\"project_id\":${std.json.encode(c.project_id)},\"title\":${std.json.encode(c.title)},\"kind\":${std.json.encode(c.kind)},\"oracle_status\":${c.oracle_status},\"json_checks\":${c.json_checks},\"side_effects\":${c.side_effects},\"folder_id\":${std.json.encode(c.folder_id)},\"replayable\":true,\"api\":$api_json}")
+            let deps_json = std.json.encode(c.depends_on)
+            citems.push("{\"id\":${std.json.encode(c.id)},\"case_id\":${std.json.encode(c.id)},\"project_id\":${std.json.encode(c.project_id)},\"title\":${std.json.encode(c.title)},\"kind\":${std.json.encode(c.kind)},\"oracle_status\":${c.oracle_status},\"json_checks\":${c.json_checks},\"side_effects\":${c.side_effects},\"folder_id\":${std.json.encode(c.folder_id)},\"depends_on\":$deps_json,\"replayable\":true,\"api\":$api_json}")
             ccnt += 1
         }
         return rr(200, "OK", "{\"items\":[$citems],\"total\":$ccnt,\"candidates\":[],\"workspace_identity\":${std.json.encode(data_id)}}", state, false)
@@ -1610,8 +1611,17 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
         if m == "GET" {
             let items: Vec<FolderItem> = []
             for f in state.folders { if f.project_id == fl_pid { items.push(f.clone()) } }
+            let assign_pairs = ""
+            let acnt: u64 = 0
+            for c in state.cases {
+                if c.project_id == fl_pid && c.folder_id != "" {
+                    if acnt > 0 { assign_pairs.push(",") }
+                    assign_pairs.push("${std.json.encode(c.id)}:${std.json.encode(c.folder_id)}")
+                    acnt += 1
+                }
+            }
             let fjson = std.json.encode(items)
-            return rr(200, "OK", "{\"items\":$fjson,\"folders\":$fjson,\"assignments\":{},\"revision\":${state.revision},\"total\":${items.len()}}", state, false)
+            return rr(200, "OK", "{\"items\":$fjson,\"folders\":$fjson,\"assignments\":{$assign_pairs},\"revision\":${state.revision},\"total\":${items.len()}}", state, false)
         }
         if m == "POST" {
             let raw = std.json.decode<FolderCreateBody>(req.body) ?? return rr_err(400, "Bad Request", "invalid_json", state)
@@ -1691,7 +1701,7 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
                         }
                         let content_rev = canon_case_edit_revision(c)
                         let case_ver = canon_case_version(c)
-                        let body = "{\"id\":${std.json.encode(c.id)},\"case_id\":${std.json.encode(c.id)},\"project_id\":${std.json.encode(c.project_id)},\"title\":${std.json.encode(c.title)},\"kind\":${std.json.encode(c.kind)},\"module\":\"默认模块\",\"revision\":${state.revision},\"content_revision\":${std.json.encode(content_rev)},\"case_version\":${std.json.encode(case_ver)},\"store_revision\":${state.revision},\"replayable\":$replayable,\"folder_id\":${std.json.encode(c.folder_id)},\"request\":$req_json,\"assertions\":$assert_json}"
+                        let body = "{\"id\":${std.json.encode(c.id)},\"case_id\":${std.json.encode(c.id)},\"project_id\":${std.json.encode(c.project_id)},\"title\":${std.json.encode(c.title)},\"kind\":${std.json.encode(c.kind)},\"module\":\"默认模块\",\"revision\":${state.revision},\"content_revision\":${std.json.encode(content_rev)},\"case_version\":${std.json.encode(case_ver)},\"store_revision\":${state.revision},\"replayable\":$replayable,\"folder_id\":${std.json.encode(c.folder_id)},\"depends_on\":${std.json.encode(c.depends_on)},\"request\":$req_json,\"assertions\":$assert_json}"
                         return rr(200, "OK", body, state, false)
                     }
                 }
@@ -1725,7 +1735,7 @@ priv fn route_data_with_mode(req: HttpRequest, state: PersistedState, data_dir: 
                 let fixed = CaseItem {
                     id: parts[1].clone(), project_id: parts[0].clone(), title: incoming.title,
                     kind: incoming.kind, oracle_status: incoming.oracle_status, json_checks: incoming.json_checks,
-                    side_effects: incoming.side_effects, folder_id: incoming.folder_id, api: incoming.api
+                    side_effects: incoming.side_effects, folder_id: incoming.folder_id, depends_on: incoming.depends_on, api: incoming.api
                 }
                 let next_rev = canon_case_edit_revision(fixed)
                 let next_ver = canon_case_version(fixed)
@@ -2105,7 +2115,8 @@ priv fn cases_response_from_v4(page: StoreCasesPage, data_id: str) -> str {
     for c in page.items {
         if ccnt > 0 { citems.push(",") }
         let api_json = std.json.encode(c.api)
-        citems.push("{\"id\":${std.json.encode(c.id)},\"case_id\":${std.json.encode(c.id)},\"project_id\":${std.json.encode(c.project_id)},\"title\":${std.json.encode(c.title)},\"kind\":${std.json.encode(c.kind)},\"oracle_status\":${c.oracle_status},\"json_checks\":${c.json_checks},\"side_effects\":${c.side_effects},\"folder_id\":${std.json.encode(c.folder_id)},\"replayable\":true,\"api\":$api_json}")
+        let deps_json = std.json.encode(c.depends_on)
+        citems.push("{\"id\":${std.json.encode(c.id)},\"case_id\":${std.json.encode(c.id)},\"project_id\":${std.json.encode(c.project_id)},\"title\":${std.json.encode(c.title)},\"kind\":${std.json.encode(c.kind)},\"oracle_status\":${c.oracle_status},\"json_checks\":${c.json_checks},\"side_effects\":${c.side_effects},\"folder_id\":${std.json.encode(c.folder_id)},\"depends_on\":$deps_json,\"replayable\":true,\"api\":$api_json}")
         ccnt += 1
     }
     let nc_json = if page.next_cursor == "" { "null" } else { std.json.encode(page.next_cursor) }

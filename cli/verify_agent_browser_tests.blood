@@ -1,5 +1,32 @@
 namespace autoskill_bin
 
+test "mod_agent_browser: daemon pid candidates follow agent-browser socket resolution" {
+    let explicit = ab_daemon_pid_candidates("worker", "/run/ab", "/run/user/1", "/home/u", "/Users/u", false)
+    assert(explicit.len() == 1 && explicit[0] == "/run/ab/worker.pid")
+    let xdg = ab_daemon_pid_candidates("", "", "/run/user/1", "/home/u", "", false)
+    assert(xdg.len() == 1 && xdg[0] == "/run/user/1/agent-browser/default.pid")
+    let home = ab_daemon_pid_candidates("qa", "", "", "/home/u", "/Users/u", false)
+    assert(home.len() == 1 && home[0] == "/home/u/.agent-browser/qa.pid")
+    let win_home = ab_daemon_pid_candidates("qa", "", "", "/home/u", "C:/Users/u", true)
+    assert(win_home.len() == 1 && win_home[0] == "C:/Users/u/.agent-browser/qa.pid")
+    let fallback = ab_daemon_pid_candidates("", "", "", "", "", false)
+    assert(fallback.len() == 1 && fallback[0] == "/tmp/agent-browser-default.pid")
+}
+
+test "mod_agent_browser: daemon pid parser accepts only positive process ids" {
+    assert(ab_parse_daemon_pid("2\n") is .Some(2))
+    assert(ab_parse_daemon_pid("1") is .None)
+    assert(ab_parse_daemon_pid("0") is .None)
+    assert(ab_parse_daemon_pid("") is .None)
+    assert(ab_parse_daemon_pid("12x") is .None)
+    assert(ab_parse_daemon_pid("-12") is .None)
+}
+
+test "mod_agent_browser: daemon socket path replaces a trailing pid extension" {
+    assert(ab_daemon_socket_path("/run/agent-browser/worker.pid") is .Some("/run/agent-browser/worker.sock"))
+    assert(ab_daemon_socket_path("/run/agent-browser/worker.pid.old") is .None)
+}
+
 // ============================================================================
 // agent_browser.blood — Unit & property tests (pkg/verify)
 // ============================================================================

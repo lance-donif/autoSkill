@@ -834,3 +834,45 @@ test "mod_record: session recovery, abort, save liveness and terminal reachabili
     assert space.is_exhausted() && space.states_len() == 13u64
 }
 
+test "mod_record: batch steps decode omits optional fields, unwraps envelope, and promotes value-only target" {
+    let raw_arr = "[{\"action\":\"goto\",\"target\":\"http://127.0.0.1:8787/\"},{\"action\":\"click\",\"by\":\"css\",\"target\":\"#btn\"},{\"action\":\"wait_idle\"}]"
+    let decoded = match rec_decode_batch_steps(raw_arr) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
+    assert decoded.len() == 3u64
+    let s0 = rec_normalize_batch_step(decoded[0])
+    let s1 = rec_normalize_batch_step(decoded[1])
+    let s2 = rec_normalize_batch_step(decoded[2])
+    assert s0.action == "goto" && s0.value == "http://127.0.0.1:8787/" && s0.target == "" && validate_recorded_step(s0)
+    assert s1.action == "click" && s1.by == "css" && s1.target == "#btn" && s1.value == "" && validate_recorded_step(s1)
+    assert s2.action == "wait_idle" && validate_recorded_step(s2)
+
+    let raw_env = "{\"steps\":[{\"action\":\"wait_url\",\"target\":\"id=2\"},{\"action\":\"reload\"}]}"
+    let env_steps = match rec_decode_batch_steps(raw_env) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
+    assert env_steps.len() == 2u64
+    let e0 = rec_normalize_batch_step(env_steps[0])
+    assert e0.action == "wait_url" && e0.value == "id=2" && validate_recorded_step(e0)
+
+    let bad = rec_decode_batch_steps("[{\"by\":\"css\"}]")
+    assert bad is .Err(_)
+}
+
+test "mod_record: rec_cli_finish rejects 0-step empty recording and preserves prior finalized recording" {
+    let st = empty_state()
+    let _ = rec_start(mut st, StartRecBody { id: "r_good", project_id: "p1", case_id: "c1", title: "Good" })
+    let _ = rec_step(mut st, "r_good", RecordedStep { action: "goto", value: "http://127.0.0.1:8787/" })
+    let (c_good, _, d_good) = rec_cli_finish(mut st, "r_good")
+    assert c_good == 200 && d_good && st.recordings[0].status == "finalized"
+
+    let _ = rec_start(mut st, StartRecBody { id: "r_empty", project_id: "p1", case_id: "c1", title: "Empty" })
+    let (c_empty, b_empty, d_empty) = rec_cli_finish(mut st, "r_empty")
+    assert c_empty == 400 && !d_empty && b_empty.contains("recording_empty")
+    assert st.recordings[1].status == "recording"
+    assert st.recordings[0].status == "finalized"
+}
+
+

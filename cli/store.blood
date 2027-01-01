@@ -69,6 +69,7 @@ priv struct CaseItem {
     json_checks: u64 = 0
     side_effects: u64 = 0
     folder_id: str = ""
+    depends_on: Vec<str> = []
     api: Option<ApiSpec> = .None
 }
 
@@ -103,9 +104,9 @@ priv struct KnowledgeItem {
 priv struct RecordedStep {
     label: str = ""
     action: str
-    by: str
-    target: str
-    value: str
+    by: str = ""
+    target: str = ""
+    value: str = ""
 }
 
 @derive(std.Json)
@@ -652,6 +653,7 @@ priv fn store_v2_table_ddl() -> Vec<str> {
         "CREATE TABLE IF NOT EXISTS autoskill_project_envs (project_id TEXT NOT NULL, ord INTEGER NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, base_url TEXT NOT NULL DEFAULT '', is_default INTEGER NOT NULL DEFAULT 0, login_required INTEGER NOT NULL DEFAULT 0, account_ids_csv TEXT NOT NULL DEFAULT '', default_account_id TEXT NOT NULL DEFAULT '', PRIMARY KEY (project_id, id))",
         "CREATE TABLE IF NOT EXISTS autoskill_project_accounts (project_id TEXT NOT NULL, ord INTEGER NOT NULL, id TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', username TEXT NOT NULL DEFAULT '', PRIMARY KEY (project_id, id))",
         "CREATE TABLE IF NOT EXISTS autoskill_case_api_specs (project_id TEXT NOT NULL, case_id TEXT NOT NULL, method TEXT NOT NULL DEFAULT 'GET', url TEXT NOT NULL DEFAULT '', path TEXT NOT NULL DEFAULT '', headers_json TEXT NOT NULL DEFAULT '[]', body TEXT NOT NULL DEFAULT '', expect_status INTEGER NOT NULL DEFAULT 200, expect_contains_json TEXT NOT NULL DEFAULT '[]', expect_json_key TEXT NOT NULL DEFAULT '', expect_json_value TEXT NOT NULL DEFAULT '', PRIMARY KEY (project_id, case_id))",
+        "CREATE TABLE IF NOT EXISTS autoskill_case_deps (project_id TEXT NOT NULL, case_id TEXT NOT NULL, ord INTEGER NOT NULL, dep_case_id TEXT NOT NULL, PRIMARY KEY (project_id, case_id, ord))",
         "CREATE TABLE IF NOT EXISTS autoskill_knowledge_bodies (id TEXT PRIMARY KEY, content TEXT NOT NULL DEFAULT '')",
         "CREATE TABLE IF NOT EXISTS autoskill_recording_steps (recording_id TEXT NOT NULL, step_index INTEGER NOT NULL, label TEXT NOT NULL DEFAULT '', action TEXT NOT NULL, by_kind TEXT NOT NULL, target TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (recording_id, step_index))",
         "CREATE TABLE IF NOT EXISTS autoskill_recording_scripts (recording_id TEXT PRIMARY KEY, generated_script TEXT NOT NULL DEFAULT '')",
@@ -2246,7 +2248,31 @@ priv fn store_write_case_tx(mut db: bsqlite.Database, c: CaseItem, now_ms: i64) 
             let _ = db.exec_params("DELETE FROM autoskill_case_api_specs WHERE project_id = ? AND case_id = ?", [bsqlite.OwnedVal.text(c.project_id), bsqlite.OwnedVal.text(c.id)]) ?? return false
         }
     }
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS autoskill_case_deps (project_id TEXT NOT NULL, case_id TEXT NOT NULL, ord INTEGER NOT NULL, dep_case_id TEXT NOT NULL, PRIMARY KEY (project_id, case_id, ord))") ?? return false
+    let _ = db.exec_params("DELETE FROM autoskill_case_deps WHERE project_id = ? AND case_id = ?", [bsqlite.OwnedVal.text(c.project_id), bsqlite.OwnedVal.text(c.id)]) ?? return false
+    let di: i64 = 0
+    for dep in c.depends_on {
+        let d = dep.trim().clone()
+        if d == "" { continue }
+        let _ = db.exec_params(
+            "INSERT INTO autoskill_case_deps (project_id, case_id, ord, dep_case_id) VALUES (?, ?, ?, ?)",
+            [bsqlite.OwnedVal.text(c.project_id), bsqlite.OwnedVal.text(c.id), bsqlite.OwnedVal.Int(di), bsqlite.OwnedVal.text(d)]
+        ) ?? return false
+        di += 1
+    }
     true
+}
+
+priv fn store_read_case_deps_tx(mut db: bsqlite.Database, pid: str, cid: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let rs = db.query_params("SELECT dep_case_id FROM autoskill_case_deps WHERE project_id = ? AND case_id = ? ORDER BY ord ASC", [bsqlite.OwnedVal.text(pid), bsqlite.OwnedVal.text(cid)]) ?? return out
+    let i: u64 = 0
+    while i < rs.len() {
+        let d = store_cell_str(rs, i, 0)
+        if d != "" { out.push(d) }
+        i += 1
+    }
+    out
 }
 
 priv fn store_write_run_tx(mut db: bsqlite.Database, r: RunItem, now_iso: str, now_ms: i64) -> bool needs { std.sys.Fs } {
@@ -2541,6 +2567,11 @@ priv fn store_load_state_from_normalized_with_schemas(mut db: bsqlite.Database, 
             } else {
                 .None
             }
+            let deps: Vec<str> = if schemas.contains("autoskill_case_deps") {
+                store_read_case_deps_tx(mut db, pid, cid)
+            } else {
+                []
+            }
             st.cases.push(CaseItem {
                 id: cid,
                 project_id: pid,
@@ -2550,6 +2581,7 @@ priv fn store_load_state_from_normalized_with_schemas(mut db: bsqlite.Database, 
                 json_checks: store_cell_u64(rs_case, ci, 5),
                 side_effects: store_cell_u64(rs_case, ci, 6),
                 folder_id: store_cell_str(rs_case, ci, 7),
+                depends_on: deps,
                 api: api_opt
             })
             ci += 1
@@ -3713,11 +3745,14 @@ priv fn store_query_cases_page(data_dir: str, store_mode: str, project_id: str, 
     params.push(bsqlite.OwnedVal.Int((lim + 1).to_i64()))
 
     let rs = db.query_params(sql, params) ?? return (false, StoreCasesPage {}, .Corrupt, "db_read_failed")
+    let has_deps_tbl = store_table_exists(mut db, "autoskill_case_deps")
     let items: Vec<CaseItem> = []
     let has_more = rs.len() > lim
     let take = if has_more { lim } else { rs.len() }
     let i: u64 = 0
     while i < take {
+        let pid_row = store_cell_str(rs, i, 0)
+        let cid_row = store_cell_str(rs, i, 1)
         let has_api = store_cell_bool(rs, i, 8)
         let api_opt: Option<ApiSpec> = if has_api {
             .Some(ApiSpec {
@@ -3728,15 +3763,21 @@ priv fn store_query_cases_page(data_dir: str, store_mode: str, project_id: str, 
         } else {
             .None
         }
+        let deps_row: Vec<str> = if has_deps_tbl {
+            store_read_case_deps_tx(mut db, pid_row, cid_row)
+        } else {
+            []
+        }
         items.push(CaseItem {
-            project_id: store_cell_str(rs, i, 0),
-            id: store_cell_str(rs, i, 1),
+            project_id: pid_row,
+            id: cid_row,
             title: store_cell_str(rs, i, 2),
             kind: store_cell_str(rs, i, 3),
             oracle_status: store_cell_u64(rs, i, 4),
             json_checks: store_cell_u64(rs, i, 5),
             side_effects: store_cell_u64(rs, i, 6),
             folder_id: store_cell_str(rs, i, 7),
+            depends_on: deps_row,
             api: api_opt
         })
         i += 1
@@ -4261,10 +4302,14 @@ priv fn store_save_v2_contents(mut db: bsqlite.Database, state: PersistedState, 
         if !store_write_case_tx(mut db, c, now_ms) { return (false, .Io, "cases_write_failed") }
         if !store_upsert_case_v2_meta(mut db, c, now_iso) { return (false, .Io, "case_versions_write_failed") }
     }
+    let has_case_deps = store_table_exists(mut db, "autoskill_case_deps")
     for (epid, ecid) in ex_cases {
         if !store_vec_has_pair(kept_cases, epid, ecid) {
             let dp = [bsqlite.OwnedVal.text(epid), bsqlite.OwnedVal.text(ecid)]
             let _ = db.exec_params("DELETE FROM autoskill_case_api_specs WHERE project_id = ? AND case_id = ?", dp) ?? return (false, .Io, "cases_delete_failed")
+            if has_case_deps {
+                let _ = db.exec_params("DELETE FROM autoskill_case_deps WHERE project_id = ? AND case_id = ?", dp) ?? return (false, .Io, "cases_delete_failed")
+            }
             let _ = db.exec_params("DELETE FROM autoskill_assertions WHERE project_id = ? AND case_id = ?", dp) ?? return (false, .Io, "assertions_delete_failed")
             let _ = db.exec_params("DELETE FROM autoskill_case_versions WHERE project_id = ? AND case_id = ?", dp) ?? return (false, .Io, "case_versions_delete_failed")
             let _ = db.exec_params("DELETE FROM autoskill_cases WHERE project_id = ? AND id = ?", dp) ?? return (false, .Io, "cases_delete_failed")
@@ -5918,6 +5963,25 @@ priv fn case_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, std
         if !delete_case(mut state, args[2], args[3]) { let _ = write_json_line("{\"error\":\"case_not_found\"}"); return 1 }
         if !save_state(data_dir, mut state) { let _ = write_json_line("{\"error\":\"db_write_failed\"}"); return 3 }
         return write_json_line("{\"ok\":true,\"deleted\":${std.json.encode(args[3])}}")
+    }
+    if args[1] == "deps" && args.len() == 5 {
+        let .Some(idx) = find_case_index(state.cases, args[2], args[3]) else {
+            let _ = write_json_line("{\"error\":\"case_not_found\"}"); return 1
+        }
+        let next_deps: Vec<str> = []
+        let raw = args[4].trim()
+        if raw != "" && raw != "clear" && raw != "none" {
+            for part in raw.split(",") {
+                let d = part.trim().clone()
+                if d == "" { continue }
+                if !is_valid_id(d) { let _ = write_json_line("{\"error\":\"invalid_dependency_id\"}"); return 2 }
+                if d == args[3] { let _ = write_json_line("{\"error\":\"self_dependency_not_allowed\"}"); return 2 }
+                if !next_deps.contains(d) { next_deps.push(d) }
+            }
+        }
+        state.cases[idx].depends_on = next_deps.clone()
+        if !save_state(data_dir, mut state) { let _ = write_json_line("{\"error\":\"db_write_failed\"}"); return 3 }
+        return write_json_line("{\"ok\":true,\"case_id\":${std.json.encode(args[3])},\"depends_on\":${std.json.encode(next_deps)}}")
     }
     let _ = write_json_line("{\"error\":\"invalid_case_command\"}")
     2

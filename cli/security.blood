@@ -64,12 +64,13 @@ priv fn is_http_url(u: str) -> bool {
 priv fn is_http_url_or_var_template(u: str) -> bool {
     if is_http_url(u) { return true }
     let s = u.trim()
-    if !s.contains(r"${VAR:") { return false }
+    let has_tpl = s.contains(r"${VAR:") || s.contains(r"${ENV:")
+    if !has_tpl { return false }
     if s.contains(" ") || s.contains("\t") || s.contains("\n") || s.contains("\r") || s.contains("\u{0}") || s.contains("@") {
         return false
     }
     let low = std.text.ascii_lower_str(s)
-    low.starts_with("http://") || low.starts_with("https://") || s.starts_with(r"${VAR:")
+    low.starts_with("http://") || low.starts_with("https://") || s.starts_with(r"${VAR:") || s.starts_with(r"${ENV:")
 }
 
 priv fn url_origin_path(u: str) -> str {

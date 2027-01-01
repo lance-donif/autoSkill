@@ -10,7 +10,7 @@ priv fn help_text() -> str {
     s.push("  skills list | get <core|trie|api|design|troubleshoot> [--full]\n")
     s.push("  serve | ui [port] [max_reqs] [data_dir]\n")
     s.push("  project list | add <id> <name> <base_url> | delete <id>\n")
-    s.push("  case list [project] | show <project> <case_id> | export <project> <case_id> <playwright|selenium> [--lang js|py] [--out <file>] | add-api <project> <case_id> <title> <method> <url> <expect_status> <expect_contains> [body_json] | lint-ast <file_or_json> | delete <project> <case_id>\n")
+    s.push("  case list [project] | show <project> <case_id> | deps <project> <case_id> <dep1,dep2|clear> | export <project> <case_id> <playwright|selenium> [--lang js|py] [--out <file>] | add-api <project> <case_id> <title> <method> <url> <expect_status> <expect_contains> [body_json] | lint-ast <file_or_json> | delete <project> <case_id>\n")
     s.push("  record start|step|steps|undo|cancel|stop|finish|status|help\n")
     s.push("  load <project> <case> [requests] [concurrency]\n")
     s.push("  replay <project> <case> <run_id> [--mode <mode>] [--gate <gate>]\n")
@@ -286,6 +286,10 @@ pub fn main() -> u8 {
             return write_json_line(body)
         }
         if verb == "pw" || verb == "run-pw" {
+            if args.len() >= 2 && (args[1] == "help" || args[1] == "--help" || args[1] == "-h") {
+                let _ = write_json_line("pw: open <url>; snapshot [-i -c -u]; click <sel>; fill <sel> <text>; select <sel> <val>; get text|url|count <sel>; diff snapshot; eval <js>; close. Selectors are direct: no <by> prefix such as css is needed.")
+                return 0
+            }
             if args.len() < 2 {
                 let _ = write_json_line("usage: autoskill-blood pw <subcommand> [args...]")
                 return 2

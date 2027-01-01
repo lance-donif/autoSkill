@@ -137,6 +137,21 @@ priv fn pw_close(session: str, cfg_path: Option<str>) needs { std.sys.Env, std.s
     }
 }
 
+priv fn pw_normalize_args(pw_cmd: str, args: Vec<str>) -> Vec<str> {
+    let cmd = std.text.ascii_lower_str(pw_cmd)
+    let by = if args.len() > 1 { std.text.ascii_lower_str(args[0]) } else { "" }
+    let valid = by == "css" || by == "xpath" || by == "testid" || by == "placeholder"
+    let need = if cmd == "click" || cmd == "hover" || cmd == "focus" || cmd == "dblclick" || cmd == "check" || cmd == "uncheck" || cmd == "wait" { 2u64 } else if cmd == "fill" || cmd == "select" { 3u64 } else { 999u64 }
+    if !valid || args.len() < need { return args.clone() }
+    let out: Vec<str> = []
+    let target = args[1].clone()
+    let selector = if by == "testid" { "[data-testid=${std.json.encode(target)}]" } else if by == "placeholder" { "[placeholder=${std.json.encode(target)}]" } else if by == "xpath" { if target.starts_with("xpath=") { target } else { "xpath=$target" } } else { target }
+    out.push(selector)
+    let i: u64 = 2
+    while i < args.len() { out.push(args[i].clone()); i += 1 }
+    out
+}
+
 priv fn run_pw_checked(session: str, pw_cmd: str, args: Vec<str>) -> (u8, bool, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if session != "" && !is_valid_id(session) { return (126, false, "", "invalid_browser_session") }
     if !validate_pw_command(pw_cmd, "") { return (126, false, "", "denied_playwright_command") }
@@ -148,9 +163,14 @@ priv fn run_pw_checked(session: str, pw_cmd: str, args: Vec<str>) -> (u8, bool, 
         let msg = if res.hint != "" { "agent_browser_not_found (${res.hint})" } else { "agent_browser_not_found" }
         return (127, false, "", msg)
     }
+    let normalized = pw_normalize_args(pw_cmd, args)
     let full_args: Vec<str> = [pw_cmd.clone()]
-    for a in args { full_args.push(a.clone()) }
-    let (ok, timed_out, out_raw, err_raw) = run_detached_capture(res, full_args, pw_env_for_session(session), 30_000_000_000)
+    for a in normalized { full_args.push(a.clone()) }
+    let timeout_ms = if std.sys.Env.var_non_empty("AUTOSKILL_PW_TIMEOUT_MS") is .Some(raw) { std.num.parse_u64(raw) ?? 25000 } else { 25000 }
+    let safe_timeout_ms = std.num.max(std.num.min(timeout_ms, std.u64.MAX / 1_000_000), 1000)
+    let timeout_ns = safe_timeout_ms * 1_000_000
+    let (ok, timed_out, out_raw, err_raw) = run_detached_capture(res, full_args, pw_env_for_session(session), timeout_ns)
+    if timed_out { ab_force_close(session) }
     let code: u8 = if ok { 0 } else if timed_out { 124 } else { 1 }
     let clean_out = scrub_multiline(out_raw, 16384)
     let clean_err = if timed_out {

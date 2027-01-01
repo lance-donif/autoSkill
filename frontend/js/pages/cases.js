@@ -767,16 +767,21 @@ function ProjectCard({ project, items, candidateCount, coverage, result, folderI
     v('div', { class: error && sidebarMode === 'folders' ? '' : 'project-folders' },
       v('div', { class: 'sidebar-pane', style: 'display:flex;flex-direction:column;min-width:0' }, modeSwitcher, sidebarBody),
       v('div', { class: 'folder-content' }, sidebarMode === 'folders' && !error && (tree || folderId === ALL_FOLDERS) &&
-        v(ProjectFolderTools, { project, tree, folderId, count: items.length }),
+        v(ProjectFolderTools, { project, tree, folderId, count: items.length, items }),
       v('div', { class: 'table-scroll', role: 'region', tabIndex: 0, 'aria-label': `${project.name}用例表格` },
         v(ProjectTable, { project, items, evidenceByCase, tree, update })))));
 }
 
-function ProjectFolderTools({ project, tree, folderId, count }) {
+function ProjectFolderTools({ project, tree, folderId, count, items = [] }) {
   const folder = tree?.folders.find((item) => item.id === folderId);
+  const runnable = items.filter((item) => !item.is_candidate);
+  const version = JSON.stringify([folderId, runnable.map(keyOf)]);
   return v('div', { class: 'folder-toolbar row wrap' }, v('div', { class: 'grow' },
     v('h3', {}, folderId === ALL_FOLDERS ? '全部用例' : folderPath(tree, folderId)),
     v('p', { class: 'sub' }, `${count} 条用例`)),
+  runnable.length > 0 && v(NativeRegion, { class: 'native-inline', version, build: () =>
+    runButton(folder ? `运行此目录 (${runnable.length})` : `运行全部 (${runnable.length})`, () => targets(runnable, runTargetFor),
+      { small: true, primary: true, title: folder ? `顺序运行「${folderPath(tree, folderId)}」下的 ${runnable.length} 条用例` : `运行当前列表中的 ${runnable.length} 条用例` }) }),
   folder && v('button', { class: 'btn sm', onClick: () => folderEditor(project, tree, folder.parent_id, folder) }, v(Glyph, { name: 'edit' }), '编辑文件夹'),
   v('button', { class: 'btn sm', disabled: !tree, onClick: () => folderEditor(project, tree, folderId === ALL_FOLDERS ? null : folderId) }, v(Glyph, { name: 'plus' }), '新建文件夹'));
 }
