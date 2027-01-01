@@ -71,19 +71,19 @@ test "km_live: T06-R2/R3/R4 funnel, anti-gaming hit, retry idempotence, and ghos
             let cfg = http.ClientStubConfig.empty()
             provide { http.Client.Stub(move cfg) } {
                 // Unrelated non-empty query MUST NOT inflate hit count.
-                let (c1, _, b1) = design_execute_io(d, "p", "{\"design_task_id\":\"dt-no-hit\",\"period\":\"2026-12\",\"query\":\"UNREL_NOTE_ONLY\",\"int_spec\":{\"field\":\"age\",\"min\":1,\"max\":100,\"rule_source\":\"R\",\"accept\":\"ok\",\"reject\":\"bad\"}}", "auto")
+                let (c1, _, b1) = design_execute_io(DesignExecReq { data_dir: d.clone(), project_id: "p", raw_body: "{\"design_task_id\":\"dt-no-hit\",\"period\":\"2026-12\",\"query\":\"UNREL_NOTE_ONLY\",\"int_spec\":{\"field\":\"age\",\"min\":1,\"max\":100,\"rule_source\":\"R\",\"accept\":\"ok\",\"reject\":\"bad\"}}", store_mode: "auto" })
                 std.test.assert_eq("no-hit design 200", c1, 200u64)
                 std.test.assert_eq("retrieved 1", std.json.Cursor.new(b1).field("knowledge_events")?.field("retrieved")?.as_u64() ?? 99, 1u64)
                 std.test.assert_eq("hit 0", std.json.Cursor.new(b1).field("knowledge_events")?.field("hit")?.as_u64() ?? 99, 0u64)
 
                 // Zero-hit task is still persisted.
-                let (c2, _, _) = design_execute_io(d, "p", "{\"design_task_id\":\"dt-zero\",\"period\":\"2026-12\",\"query\":\"NO_MATCH_ZZZZ\",\"int_spec\":{\"field\":\"age\",\"min\":1,\"max\":100,\"rule_source\":\"R\",\"accept\":\"ok\",\"reject\":\"bad\"}}", "auto")
+                let (c2, _, _) = design_execute_io(DesignExecReq { data_dir: d.clone(), project_id: "p", raw_body: "{\"design_task_id\":\"dt-zero\",\"period\":\"2026-12\",\"query\":\"NO_MATCH_ZZZZ\",\"int_spec\":{\"field\":\"age\",\"min\":1,\"max\":100,\"rule_source\":\"R\",\"accept\":\"ok\",\"reject\":\"bad\"}}", store_mode: "auto" })
                 std.test.assert_eq("zero-hit design 200", c2, 200u64)
 
                 // Deterministic design_task_id on repeated omitted-id requests.
                 let auto_req = "{\"period\":\"2026-12\",\"query\":\"qty\",\"int_spec\":{\"field\":\"qty\",\"min\":1,\"max\":10,\"rule_source\":\"R\",\"accept\":\"ok\",\"reject\":\"bad\"}}"
-                let (ca1, _, ba1) = design_execute_io(d, "p", auto_req, "auto")
-                let (ca2, _, ba2) = design_execute_io(d, "p", auto_req, "auto")
+                let (ca1, _, ba1) = design_execute_io(DesignExecReq { data_dir: d.clone(), project_id: "p", raw_body: auto_req.clone(), store_mode: "auto" })
+                let (ca2, _, ba2) = design_execute_io(DesignExecReq { data_dir: d.clone(), project_id: "p", raw_body: auto_req.clone(), store_mode: "auto" })
                 std.test.assert_eq("auto1 200", ca1, 200u64)
                 std.test.assert_eq("auto2 200", ca2, 200u64)
                 let auto_tid = std.json.Cursor.new(ba1).field("design_task_id")?.as_str()?
@@ -116,7 +116,7 @@ test "km_live: T06-R2/R3/R4 funnel, anti-gaming hit, retry idempotence, and ghos
                 }
                 let ok_body = "{\"id\":\"c-ok\",\"project_id\":\"p\",\"title\":\"Valid qty 5\",\"kind\":\"api\",\"design_task_id\":${std.json.encode(auto_tid)},\"knowledge_refs\":[{\"knowledge_id\":${std.json.encode(kid)},\"knowledge_version\":${std.json.encode(kver)},\"snippet_id\":${std.json.encode(sid)}}]}"
                 ok_st.cases.push(ok_case.clone())
-                let (v_ok, _, _, _) = store_save_state_with_adopted_ex(d, mut ok_st, "auto", now_iso, "p", ok_case.clone(), ok_body)
+                let (v_ok, _, _, _) = store_save_state_with_adopted_ex(d, mut ok_st, "auto", now_iso, "p", ok_case, ok_body)
                 assert v_ok
 
                 // Idempotent repeat adoption succeeds without double counting.
@@ -157,7 +157,7 @@ test "km_live: T06-R5/R6 replay links executed, deletes warn without loss, and t
             let cfg = http.ClientStubConfig.empty()
                 .with_route(http.StubRoute.any(http.StubMatch.Exact { path: "/health" }, http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("{\"status\":\"ok\"}") }))
             provide { http.Client.Stub(move cfg) } {
-                let (dc, _, db_json) = design_execute_io(d, "p", "{\"design_task_id\":\"dt-rep-1\",\"period\":\"2026-12\",\"query\":\"limit\",\"int_spec\":{\"field\":\"limit\",\"min\":1,\"max\":100,\"rule_source\":\"R\",\"accept\":\"ok\",\"reject\":\"bad\"}}", "auto")
+                let (dc, _, db_json) = design_execute_io(DesignExecReq { data_dir: d.clone(), project_id: "p", raw_body: "{\"design_task_id\":\"dt-rep-1\",\"period\":\"2026-12\",\"query\":\"limit\",\"int_spec\":{\"field\":\"limit\",\"min\":1,\"max\":100,\"rule_source\":\"R\",\"accept\":\"ok\",\"reject\":\"bad\"}}", store_mode: "auto" })
                 std.test.assert_eq("design 200", dc, 200u64)
                 let ref0 = std.json.Cursor.new(db_json).field("knowledge_refs")?.index(0)?
                 let kid = ref0.field("knowledge_id")?.as_str()?

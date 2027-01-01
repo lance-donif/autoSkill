@@ -141,7 +141,7 @@ priv fn run_task_direct(data_dir: str, task: TaskItem) -> (u64, str) needs { std
         let after_id = ""
         let page_guard: u64 = 0
         while page_guard < 10000 {
-            let (c_ok, page, _, _) = store_query_cases_page(data_dir, "auto", task.project_id, "", "", after_id, 200)
+            let (c_ok, page, _, _) = store_query_cases_page(StoreCasesQuery { data_dir: data_dir.clone(), store_mode: "auto", project_id: task.project_id.clone(), folder_id: "", kind: "", after_id: after_id.clone(), limit: 200 })
             if !c_ok { return (500, "{\"error\":\"db_read_failed\"}") }
             for item in page.items {
                 entries.push(RunLaunchEntry { environment_id: task.environment_id.clone(), account_id: task.account_id.clone(), project_id: item.project_id.clone(), case_id: item.id.clone() })
@@ -202,7 +202,7 @@ priv fn dispatch_due(data_dir: str) -> bool needs { std.sys.Clock, std.sys.Env, 
                 task.enabled = false
                 task.next_due = ""
             }
-            let (u_ok, _, _) = store_update_task_due_cas(data_dir, expected_rev, task.clone(), now_iso)
+            let (u_ok, _, _) = store_update_task_due_cas(data_dir, expected_rev, task, now_iso)
             if u_ok { let _ = run_task_direct(data_dir, task) }
             return true
         }
@@ -214,10 +214,19 @@ priv fn dispatch_due(data_dir: str) -> bool needs { std.sys.Clock, std.sys.Env, 
             task.enabled = false
             task.next_due = ""
         }
-        let (u_ok, _, _) = store_update_task_due_cas(data_dir, expected_rev, task.clone(), now_iso)
+        let (u_ok, _, _) = store_update_task_due_cas(data_dir, expected_rev, task, now_iso)
         if u_ok {
             let ik = "sched:${task.id}:rev:${task.revision}"
-            let _ = tw_enqueue_task_job(data_dir, task.id, task.project_id, ik, "schedule", 0, 0, 1)
+            let _ = tw_enqueue_task_job(TwEnqueueReq {
+                data_dir: data_dir.clone(),
+                task_id: task.id.clone(),
+                req_project_id: task.project_id.clone(),
+                idem_key: ik,
+                source: "schedule",
+                priority: 0,
+                timeout_ms: 0,
+                max_attempts: 1,
+            })
         }
     }
     pending

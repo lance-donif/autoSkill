@@ -44,7 +44,7 @@ priv fn run_detached_capture(res: ab_BinResolution, extra_args: Vec<str>, env_li
         return (false, false, "", "agent_browser_not_found")
     }
     let options = ab_spawn_opts(true, true)
-    let cmd = pw_build_cmd(res, extra_args.clone(), env_list.clone())
+    let cmd = pw_build_cmd(res, extra_args, env_list)
     let spawn_err = ""
     let child_opt: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, options)?) } catch {
         std.sys.IoError { kind, .. } => {

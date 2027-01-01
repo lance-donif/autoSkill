@@ -289,7 +289,7 @@ test "mod_record: validate_recorded_step enforces per-action constraints" {
 test "mod_record: compile_recording_script enforces header, open/goto, and close tail" {
     verify.property(verify.TrialOptions { name: "mod_rec_compile_script", seed: 1205u64, trials: 120u64 }) { mut t =>
         let raw_title = ["Demo\nFlow", "Line1\r\nLine2", "Plain Title"][t.pick(3)]
-        let empty_script = compile_recording_script(raw_title.clone(), [])
+        let empty_script = compile_recording_script(raw_title, [])
         let empty_ok = empty_script.starts_with("# agent-browser replay script: ")
             && empty_script.ends_with("agent-browser close\n")
             && !empty_script.contains("\r")
@@ -324,8 +324,8 @@ test "mod_record: command_arg quotes shell metacharacters safely" {
     verify.property(verify.TrialOptions { name: "mod_rec_command_arg", seed: 1206u64, trials: 100u64 }) { mut t =>
         let plain = ["http://127.0.0.1:8787/", "Enter", "btn.save"][t.pick(3)]
         let meta = [r"a$b", "x`y`z", "p\\q", "hi!", "it's$1"][t.pick(5)]
-        let q_plain = command_arg(plain.clone())
-        let q_meta = command_arg(meta.clone())
+        let q_plain = command_arg(plain)
+        let q_meta = command_arg(meta)
         let plain_ok = q_plain == std.json.encode(plain)
         let meta_ok = q_meta.starts_with("'") && q_meta.ends_with("'")
         let sq_ok = command_arg("it's$1") == "'it'\"'\"'s$1'"

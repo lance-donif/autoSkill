@@ -241,7 +241,7 @@ test "t02_probe: store_v2 re-migration preserves historical autoskill_knowledge_
         assert store_v2_migrate_state(db_path, state, "cp_ku_001")
 
         let db = try { store_open_writer(db_path)? } catch { _ => { assert false; return } }
-        let evt_id = store_compute_ku_event_id("p_ku", "2026-12", "task_hist_1", "adopted", "kb_1", "sha256:real", "snip_1", "c_1", "cs1:real", "r_1")
+        let evt_id = store_compute_ku_event_id(StoreKuEventKey { project_id: "p_ku", period: "2026-12", task_id: "task_hist_1", action_kind: "adopted", knowledge_id: "kb_1", knowledge_version: "sha256:real", snippet_id: "snip_1", case_id: "c_1", case_version: "cs1:real", run_id: "r_1" })
         let params = [
             bsqlite.OwnedVal.text(evt_id),
             bsqlite.OwnedVal.text("task_hist_1"),
@@ -539,7 +539,7 @@ test "store_v3: v2 -> v3 shadow migration preserves KU rows, accepts executed, r
         let _ = db.exec("DROP TABLE IF EXISTS autoskill_design_tasks") ?? { db.close(); assert false; return }
         let _ = db.exec("DROP TABLE IF EXISTS autoskill_knowledge_usage") ?? { db.close(); assert false; return }
         let _ = db.exec("CREATE TABLE autoskill_knowledge_usage (event_id TEXT PRIMARY KEY, task_id TEXT NOT NULL DEFAULT '', period TEXT NOT NULL DEFAULT '', project_id TEXT NOT NULL DEFAULT '', knowledge_id TEXT NOT NULL DEFAULT '', knowledge_version TEXT NOT NULL DEFAULT '', snippet_id TEXT NOT NULL DEFAULT '', case_id TEXT NOT NULL DEFAULT '', case_version TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', action_kind TEXT NOT NULL DEFAULT 'indexed' CHECK(action_kind IN ('indexed','retrieved','hit','adopted','rejected','unreferenced')), recorded_at TEXT NOT NULL DEFAULT '', UNIQUE (project_id, period, task_id, action_kind, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id))") ?? { db.close(); assert false; return }
-        let keep_eid = store_compute_ku_event_id("p3", "2026-12", "t_keep", "adopted", "kb_1", "kb1:abc", "snip_1", "c_1", "cs1:1", "")
+        let keep_eid = store_compute_ku_event_id(StoreKuEventKey { project_id: "p3", period: "2026-12", task_id: "t_keep", action_kind: "adopted", knowledge_id: "kb_1", knowledge_version: "kb1:abc", snippet_id: "snip_1", case_id: "c_1", case_version: "cs1:1", run_id: "" })
         let _ = db.exec_params(
             "INSERT INTO autoskill_knowledge_usage (event_id, task_id, period, project_id, knowledge_id, knowledge_version, snippet_id, case_id, case_version, run_id, action_kind, recorded_at) VALUES (?, 't_keep', '2026-12', 'p3', 'kb_1', 'kb1:abc', 'snip_1', 'c_1', 'cs1:1', '', 'adopted', '2026-12-29T00:00:00Z')",
             [bsqlite.OwnedVal.text(keep_eid)]
@@ -559,7 +559,7 @@ test "store_v3: v2 -> v3 shadow migration preserves KU rows, accepts executed, r
         assert store_table_has_column(mut db2, "autoskill_knowledge_usage", "run_status")
         let kept_n = store_v2_query_count(mut db2, "SELECT COUNT(*) FROM autoskill_knowledge_usage WHERE task_id = 't_keep' AND action_kind = 'adopted'") ?? 0
         assert kept_n == 1
-        let exec_eid = store_compute_ku_event_id("p3", "2026-12", "t_keep", "executed", "kb_1", "kb1:abc", "snip_1", "c_1", "cs1:1", "r_1")
+        let exec_eid = store_compute_ku_event_id(StoreKuEventKey { project_id: "p3", period: "2026-12", task_id: "t_keep", action_kind: "executed", knowledge_id: "kb_1", knowledge_version: "kb1:abc", snippet_id: "snip_1", case_id: "c_1", case_version: "cs1:1", run_id: "r_1" })
         let (ins_ok, ins_chg, _) = store_insert_ku_tx(mut db2, StoreKuRow {
             event_id: exec_eid, task_id: "t_keep", period: "2026-12", project_id: "p3",
             knowledge_id: "kb_1", knowledge_version: "kb1:abc", snippet_id: "snip_1",

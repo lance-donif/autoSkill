@@ -1,0 +1,206 @@
+namespace autoskill_bin
+
+// Pure Blood regression tests for issues caught during live ASI v2 runs (r4-claude & r4-helium & r4-dsh).
+
+priv fn ar_write_shim(dir: str, name: str, body: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let p = std.path.join(dir, name)
+    let _ = std.sys.Fs.write_atomic(p, body) catch { std.sys.IoError { .. } => return "" }
+    let cmd = std.sys.command("chmod")
+    cmd.args.push("+x")
+    cmd.args.push(p.clone())
+    let _ = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return "" }
+    p
+}
+
+test "asi_rule_01: recording updated_at_ms and run created_at_ms populate on save and resist laundering" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("as-ar01")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let st = empty_state()
+        assert upsert_project(mut st, ProjectItem { id: "p", name: "P", base_url: "http://127.0.0.1:9999" })
+        let (ok_c, _) = upsert_case(mut st, CaseItem { id: "c1", project_id: "p", title: "C1", kind: "ui" })
+        assert ok_c
+        let (_, _, ok_start) = rec_start(mut st, StartRecBody { id: "r1", project_id: "p", case_id: "c1", title: "T1" })
+        assert ok_start
+        let (_, _, ok_step) = rec_step(mut st, "r1", RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1:9999/" })
+        assert ok_step
+        let (_, _, ok_fin) = rec_finish(mut st, "r1")
+        assert ok_fin
+        let (s1_ok, _, _) = store_save_state_ex(d, mut st, "auto", "2027-01-01T10:00:00Z")
+        assert s1_ok
+        let db_path = std.path.join(d, "autoskill.db")
+        let db1 = bsqlite.Database.open(db_path)?
+        let rs1 = db1.query("SELECT updated_at_ms FROM autoskill_recordings WHERE id = 'r1'") ?? { db1.close(); assert false; return }
+        let t1 = store_cell_i64(rs1, 0, 0)
+        db1.close()
+        assert t1 > 0
+
+        // Unrelated later save with empty timestamp MUST NOT zero updated_at_ms.
+        let (s2_ok, _, _) = store_save_state_ex(d, mut st, "auto", "")
+        assert s2_ok
+        let db2 = bsqlite.Database.open(db_path)?
+        let rs2 = db2.query("SELECT updated_at_ms FROM autoskill_recordings WHERE id = 'r1'") ?? { db2.close(); assert false; return }
+        let t2 = store_cell_i64(rs2, 0, 0)
+        db2.close()
+        std.test.assert_eq("empty save preserves recording ts", t2, t1)
+
+        // Unrelated later save with newer timestamp (even when replay bumps activity_revision) MUST NOT launder unchanged recording's ts.
+        st.recordings[0].activity_revision += 10
+        let _ = start_run_record(mut st, RunItem { id: "run1", project_id: "p", case_id: "c1", status: "running", reason: "", kind: "ui", recording_id: "r1" })
+        let (s3_ok, _, _) = store_save_state_ex(d, mut st, "auto", "2027-01-02T10:00:00Z")
+        assert s3_ok
+        let db3 = bsqlite.Database.open(db_path)?
+        let rs3 = db3.query("SELECT updated_at_ms FROM autoskill_recordings WHERE id = 'r1'") ?? { db3.close(); assert false; return }
+        let t3 = store_cell_i64(rs3, 0, 0)
+        let rr3 = db3.query("SELECT created_at_ms FROM autoskill_runs WHERE id = 'run1'") ?? { db3.close(); assert false; return }
+        let rt3 = store_cell_i64(rr3, 0, 0)
+        db3.close()
+        std.test.assert_eq("replay activity_revision bump does not launder recording ts", t3, t1)
+        assert rt3 > t1
+
+        // record_cli sets non-zero updated_at_ms on real CLI invocation.
+        let rc = record_cli(["record", "start", "r2", "p", "c1", "Fresh"], d)
+        std.test.assert_eq("record_cli start rc", rc, 0u8)
+        let db4 = bsqlite.Database.open(db_path)?
+        let rs4 = db4.query("SELECT updated_at_ms FROM autoskill_recordings WHERE id = 'r2'") ?? { db4.close(); assert false; return }
+        let t4 = store_cell_i64(rs4, 0, 0)
+        db4.close()
+        assert t4 > 0
+    }
+}
+
+test "asi_rule_02: auth_expired allows entry/logout redirects and blocks unexpected mid-session bounce" {
+    // Initial navigation to /admin redirecting to login page is normal, not auth_expired.
+    assert !replay_should_flag_auth_expired(ReplayAuthCheckCtx { act: "goto", last_url: "", target_url: "http://127.0.0.1:19106/admin", actual_url: "http://127.0.0.1:19106/admin/account/login.html" })
+    // Initial navigation to deep protected /orders redirecting to /login?expired=1 MUST be auth_expired.
+    assert replay_should_flag_auth_expired(ReplayAuthCheckCtx { act: "goto", last_url: "", target_url: "http://127.0.0.1:8080/orders", actual_url: "http://127.0.0.1:8080/login?expired=1" })
+    // Explicit navigation to logout redirecting to login page is normal.
+    assert !replay_should_flag_auth_expired(ReplayAuthCheckCtx { act: "goto", last_url: "http://127.0.0.1:19106/admin/index/index.html", target_url: "http://127.0.0.1:19106/admin/account/logout.html", actual_url: "http://127.0.0.1:19106/admin/account/login.html" })
+    // assert_url / wait_url checking login target after logout is normal.
+    assert !replay_should_flag_auth_expired(ReplayAuthCheckCtx { act: "assert_url", last_url: "http://127.0.0.1:19106/admin/index/index.html", target_url: "/login", actual_url: "http://127.0.0.1:19106/admin/account/login.html" })
+    // Mid-session protected navigation unexpectedly bouncing to login MUST still be auth_expired.
+    assert replay_should_flag_auth_expired(ReplayAuthCheckCtx { act: "goto", last_url: "http://127.0.0.1:19106/admin/index/index.html", target_url: "http://127.0.0.1:19106/admin/goods/lists.html", actual_url: "http://127.0.0.1:19106/admin/account/login.html" })
+    // Non-navigation action unexpectedly sitting on login page after authenticated page MUST still be auth_expired.
+    assert replay_should_flag_auth_expired(ReplayAuthCheckCtx { act: "click", last_url: "http://127.0.0.1:19106/admin/goods/lists.html", target_url: "", actual_url: "http://127.0.0.1:19106/admin/account/login.html" })
+}
+
+test "asi_rule_03: ab_np_record resets idle_count on interactive actions while catching consecutive idle loops" {
+    let tr_ok = ab_np_new()
+    let (h1, _, _) = ab_np_record(mut tr_ok, AbNpEvent { action: "goto", target: "", url: "/cart", snap_hash: "s1", business_changed: false, error_code: "", is_wait_or_read: false })
+    let (h2, _, _) = ab_np_record(mut tr_ok, AbNpEvent { action: "wait_idle", target: "", url: "/cart", snap_hash: "", business_changed: false, error_code: "", is_wait_or_read: true })
+    let (h3, _, _) = ab_np_record(mut tr_ok, AbNpEvent { action: "click", target: "#reset", url: "/cart", snap_hash: "", business_changed: false, error_code: "", is_wait_or_read: false })
+    let (h4, _, _) = ab_np_record(mut tr_ok, AbNpEvent { action: "wait_idle", target: "", url: "/cart", snap_hash: "", business_changed: false, error_code: "", is_wait_or_read: true })
+    let (h5, _, _) = ab_np_record(mut tr_ok, AbNpEvent { action: "click", target: "#add", url: "/cart", snap_hash: "", business_changed: false, error_code: "", is_wait_or_read: false })
+    let (h6, _, _) = ab_np_record(mut tr_ok, AbNpEvent { action: "wait_idle", target: "", url: "/cart", snap_hash: "", business_changed: false, error_code: "", is_wait_or_read: true })
+    let (h7, _, _) = ab_np_record(mut tr_ok, AbNpEvent { action: "click", target: "#save", url: "/cart", snap_hash: "", business_changed: false, error_code: "", is_wait_or_read: false })
+    let (h8, _, _) = ab_np_record(mut tr_ok, AbNpEvent { action: "wait_idle", target: "", url: "/cart", snap_hash: "", business_changed: false, error_code: "", is_wait_or_read: true })
+    let (h9, _, _) = ab_np_record(mut tr_ok, AbNpEvent { action: "click", target: "#confirm", url: "/cart", snap_hash: "", business_changed: false, error_code: "", is_wait_or_read: false })
+    let (h10, _, _) = ab_np_record(mut tr_ok, AbNpEvent { action: "wait_idle", target: "", url: "/cart", snap_hash: "", business_changed: false, error_code: "", is_wait_or_read: true })
+    assert !h1 && !h2 && !h3 && !h4 && !h5 && !h6 && !h7 && !h8 && !h9 && !h10
+
+    // 6 consecutive wait_idle steps with NO intervening action MUST still trigger long_idle_no_coverage.
+    let tr_idle = ab_np_new()
+    let _ = ab_np_record(mut tr_idle, AbNpEvent { action: "wait_idle", target: "", url: "/cart", snap_hash: "", business_changed: false, error_code: "", is_wait_or_read: true })
+    let _ = ab_np_record(mut tr_idle, AbNpEvent { action: "wait_idle", target: "", url: "/cart", snap_hash: "", business_changed: false, error_code: "", is_wait_or_read: true })
+    let _ = ab_np_record(mut tr_idle, AbNpEvent { action: "wait_idle", target: "", url: "/cart", snap_hash: "", business_changed: false, error_code: "", is_wait_or_read: true })
+    let _ = ab_np_record(mut tr_idle, AbNpEvent { action: "wait_idle", target: "", url: "/cart", snap_hash: "", business_changed: false, error_code: "", is_wait_or_read: true })
+    let _ = ab_np_record(mut tr_idle, AbNpEvent { action: "wait_idle", target: "", url: "/cart", snap_hash: "", business_changed: false, error_code: "", is_wait_or_read: true })
+    let (hit, kind, _) = ab_np_record(mut tr_idle, AbNpEvent { action: "wait_idle", target: "", url: "/cart", snap_hash: "", business_changed: false, error_code: "", is_wait_or_read: true })
+    assert hit
+    std.test.assert_eq("consecutive waits hit long_idle", kind, "long_idle_no_coverage")
+}
+
+test "asi_rule_04: dismiss_modal polls animated close before failing modal_not_dismissed" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            let dir = std.test.TempDir.with_prefix("as-ar04")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let d = dir.path()
+            let count_file = std.path.join(d, "poll_count")
+            let anim_shim = ar_write_shim(d, "shim_anim.sh", """
+#!/bin/sh
+n=0
+if [ -f "$count_file" ]; then n=$$(cat "$count_file"); fi
+n=$$((n + 1))
+echo "$$n" > "$count_file"
+if [ "$$n" -lt 3 ]; then
+  echo '{"visible":true,"title":"演示环境公告"}'
+else
+  echo '{"visible":false,"title":""}'
+fi
+exit 0
+""")
+            assert anim_shim != ""
+            std.sys.Env.Test.set("AUTOSKILL_BROWSER_CLI_BIN", anim_shim)
+            let st = RecordedStep { action: "dismiss_modal", by: "", target: "", value: "" }
+            let (ok_anim, _, biz_anim, _, err_anim, _, _) = replay_post_verify_step(ReplayPostVerifyCtx {
+                session: "ar04_anim", act: "dismiss_modal", step_target: "", step_val: "",
+                action_out: "dismissed", last_url: "http://127.0.0.1:19106/admin/index",
+                deadline_ms: 10_000, start_ns: std.sys.Clock.now()
+            }, st)
+            assert ok_anim && biz_anim
+            std.test.assert_eq("animated modal clears without error", err_anim, "")
+
+            let stuck_shim = ar_write_shim(d, "shim_stuck.sh", """
+#!/bin/sh
+echo '{"visible":true,"title":"演示环境公告"}'
+exit 0
+""")
+            assert stuck_shim != ""
+            std.sys.Env.Test.set("AUTOSKILL_BROWSER_CLI_BIN", stuck_shim)
+            let (ok_stuck, _, _, _, err_stuck, det_stuck, _) = replay_post_verify_step(ReplayPostVerifyCtx {
+                session: "ar04_stuck", act: "dismiss_modal", step_target: "", step_val: "",
+                action_out: "dismissed", last_url: "http://127.0.0.1:19106/admin/index",
+                deadline_ms: 10_000, start_ns: std.sys.Clock.now()
+            }, st)
+            assert !ok_stuck
+            std.test.assert_eq("stuck modal fails modal_not_dismissed", err_stuck, "modal_not_dismissed")
+            assert det_stuck.contains("演示环境公告")
+        }
+    }
+}
+
+test "asi_rule_05: project add non-ASCII id returns exit 2 with actionable hint" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("as-ar05")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let out = ""
+        let rc: u8 = 0
+        provide { std.sys.Stdio.Capture } {
+            rc = project_cli(["project", "add", "admin后台", "Admin", "http://127.0.0.1:19106"], d)
+            out = std.sys.Stdio.Capture.stdout_text()?
+        }
+        std.test.assert_eq("non-ascii project id exit 2", rc, 2u8)
+        assert out.contains("invalid_project_args")
+        assert out.contains("ASCII")
+    }
+}
+
+test "asi_rule_06: iframe >> fill routes directly through atomic frame eval" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            let dir = std.test.TempDir.with_prefix("as-ar06")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let d = dir.path()
+            let log_file = std.path.join(d, "calls.log")
+            let shim = ar_write_shim(d, "shim_iframe.sh", """
+#!/bin/sh
+echo "$$*" >> "$log_file"
+echo "ok"
+exit 0
+""")
+            assert shim != ""
+            std.sys.Env.Test.set("AUTOSKILL_BROWSER_CLI_BIN", shim)
+            let step = RecordedStep { action: "fill", by: "css", target: ".layui-layer-iframe iframe >> input[name=\"title\"]", value: "demo" }
+            let cmds = ab_step_to_commands(step, "ar06", false, false)
+            let (ok, _, out, _, used_fb) = replay_exec_with_frame_fallback("fill", step, "ar06", cmds, 5_000_000_000)
+            assert ok && used_fb
+            assert out.contains("ok")
+            let log = std.sys.Fs.read_text(log_file)?
+            assert log.contains(" eval ")
+            assert !log.contains(" frame main")
+        }
+    }
+}

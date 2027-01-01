@@ -645,7 +645,7 @@ priv fn tw_update_run_status_tx(mut db: bsqlite.Database, run_id: str, new_statu
     if !store_stats_delta_run_tx(mut db, proj_id, cur_st, new_status) { return false }
     let norm_ns = km_normalize_run_status(new_status)
     if norm_ns == "passed" || norm_ns == "failed" || norm_ns == "blocked" || norm_ns == "cancelled" || norm_ns == "interrupted" {
-        let (ins_ok, _, ins_err) = store_insert_executed_for_run_tx(mut db, proj_id, case_id, case_ver, run_id, norm_ns, now_iso)
+        let (ins_ok, _, ins_err) = store_insert_executed_for_run_tx(mut db, StoreExecutedRunRow { project_id: proj_id.clone(), case_id: case_id.clone(), case_version: case_ver.clone(), run_id: run_id.clone(), norm_status: norm_ns.clone(), now_iso: now_iso.clone() })
         if !ins_ok {
             let err_code = if ins_err != "" { ins_err } else { "ku_executed_insert_failed" }
             let _ = tw_append_event_tx(mut db, proj_id, WorkerEvent {
@@ -702,16 +702,26 @@ priv fn tw_case_is_side_effect(state: PersistedState, entry: RunLaunchEntry) -> 
     false
 }
 
-priv fn tw_enqueue_task_job(
-    data_dir: str,
-    task_id: str,
-    req_project_id: str,
-    idem_key: str,
-    source: str,
-    priority: u64,
-    timeout_ms: i64,
+priv struct TwEnqueueReq {
+    data_dir: str
+    task_id: str
+    req_project_id: str
+    idem_key: str
+    source: str
+    priority: u64
+    timeout_ms: i64
     max_attempts: u64
-) -> (u64, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+}
+
+priv fn tw_enqueue_task_job(req: TwEnqueueReq) -> (u64, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let data_dir = req.data_dir
+    let task_id = req.task_id
+    let req_project_id = req.req_project_id
+    let idem_key = req.idem_key
+    let source = req.source
+    let priority = req.priority
+    let timeout_ms = req.timeout_ms
+    let max_attempts = req.max_attempts
     if !is_valid_id(task_id) {
         return (400, "{\"ok\":false,\"error\":\"invalid_task_id\"}")
     }
@@ -1056,7 +1066,7 @@ priv fn tw_transition_job_cas(
         store_rollback_and_close(move db)
         return .None
     }
-    let _ = tw_project_job_to_task_tx(mut db, updated, updated.run_id.clone(), fin_iso)
+    let _ = tw_project_job_to_task_tx(mut db, updated, updated.run_id, fin_iso)
     if worker_is_terminal_status(updated.status) {
         let _ = tw_update_run_status_tx(mut db, updated.run_id, updated.status, error_code, updated.completed_steps, fin_iso)
     }
@@ -1268,7 +1278,7 @@ priv fn tw_mark_job_interrupted(data_dir: str, job_id: str, error_code: str) -> 
         at_ms: now_ms
     })
     let .Some(updated) = tw_read_job_tx(mut db, job_id) else { store_rollback_and_close(move db); return false }
-    let _ = tw_project_job_to_task_tx(mut db, updated, updated.run_id.clone(), fin_iso)
+    let _ = tw_project_job_to_task_tx(mut db, updated, updated.run_id, fin_iso)
     let _ = tw_update_run_status_tx(mut db, updated.run_id, "interrupted", error_code, updated.completed_steps, fin_iso)
     if !(store_exec_err(mut db, "COMMIT") is .None) { store_rollback_and_close(move db); return false }
     db.close()
@@ -1360,7 +1370,7 @@ priv fn tw_recover_expired_leases(data_dir: str) -> (u64, u64) needs { std.sys.C
             at_ms: now_ms
         })
         if tw_read_job_tx(mut db, row.job_id) is .Some(updated) {
-            let _ = tw_project_job_to_task_tx(mut db, updated, updated.run_id.clone(), fin_iso)
+            let _ = tw_project_job_to_task_tx(mut db, updated, updated.run_id, fin_iso)
             let _ = tw_update_run_status_tx(mut db, updated.run_id, "interrupted", ec, updated.completed_steps, fin_iso)
         }
         interrupted += 1
@@ -1469,7 +1479,7 @@ priv fn tw_cancel_job(
         ) ?? { store_rollback_and_close(move db); return (500, "{\"ok\":false,\"error\":\"cancel_write_failed\"}") }
         let _ = tw_append_event_tx(mut db, row.project_id, ca.event)
         if tw_read_job_tx(mut db, row.job_id) is .Some(updated) {
-            let _ = tw_project_job_to_task_tx(mut db, updated, updated.run_id.clone(), fin_iso)
+            let _ = tw_project_job_to_task_tx(mut db, updated, updated.run_id, fin_iso)
             let _ = tw_update_run_status_tx(mut db, updated.run_id, "cancelled", "cancelled_by_user", updated.completed_steps, fin_iso)
         }
     }
@@ -1516,7 +1526,7 @@ priv fn tw_reconcile_job(
     ) ?? { store_rollback_and_close(move db); return (500, "{\"ok\":false,\"error\":\"reconcile_write_failed\"}") }
     let _ = tw_append_event_tx(mut db, row.project_id, rr.event)
     if tw_read_job_tx(mut db, row.job_id) is .Some(updated) {
-        let _ = tw_project_job_to_task_tx(mut db, updated, updated.run_id.clone(), "")
+        let _ = tw_project_job_to_task_tx(mut db, updated, updated.run_id, "")
     }
     if !(store_exec_err(mut db, "COMMIT") is .None) { store_rollback_and_close(move db); return (500, "{\"ok\":false,\"error\":\"commit_failed\"}") }
     db.close()
@@ -1816,7 +1826,11 @@ priv fn task_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Clock, 
         }
     }
     if sub == "enqueue" {
-        let (code, body) = tw_enqueue_task_job(dir, target_id, project_id, idem_key, "cli", priority, timeout_ms, max_attempts)
+        let (code, body) = tw_enqueue_task_job(TwEnqueueReq {
+            data_dir: dir.clone(), task_id: target_id.clone(), req_project_id: project_id.clone(),
+            idem_key: idem_key.clone(), source: "cli", priority: priority,
+            timeout_ms: timeout_ms, max_attempts: max_attempts,
+        })
         let _ = write_json_line(body)
         return if code < 300 { 0 } else { 3 }
     }

@@ -641,13 +641,12 @@ priv fn build_evidence_snapshot_from_rows(
     }
     for r in state.runs {
         if r.project_id != pid { continue }
-        cov_runs.push(verdict_run_from_store_cfg(
-            r,
-            if vmode == "legacy_v1" { "" } else { r.case_version.clone() },
-            if vmode == "legacy_v1" { "" } else { r.recording_version.clone() },
-            if vmode == "legacy_v1" { "" } else { r.api_version.clone() },
-            if vmode == "legacy_v1" { "" } else { r.config_version.clone() }
-        ))
+        cov_runs.push(verdict_run_from_store_cfg(r, VerdictVersions {
+            case_version: if vmode == "legacy_v1" { "" } else { r.case_version.clone() },
+            recording_version: if vmode == "legacy_v1" { "" } else { r.recording_version.clone() },
+            api_version: if vmode == "legacy_v1" { "" } else { r.api_version.clone() },
+            config_version: if vmode == "legacy_v1" { "" } else { r.config_version.clone() },
+        }))
     }
     for g in graphs {
         let g_cid = ev_find_run_case_id(run_case_ids, g.run_id)

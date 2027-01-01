@@ -212,7 +212,7 @@ priv fn locator_lock_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys
         return 42
     }
     let lock_hash = sha256_hex_str("$pid|$page_key|$loc_key|$strategy|$selector")
-    let (ok, _err, msg) = store_upsert_path_locator_tx(db_path, pid, page_key, loc_key, selector, strategy, "[]", true, lock_hash, trie_now_ms())
+    let (ok, _err, msg) = store_upsert_path_locator_tx(StorePathLocatorRow { db_path: db_path.clone(), project_id: pid.clone(), page_key: page_key.clone(), locator_key: loc_key.clone(), primary_selector: selector.clone(), strategy: strategy.clone(), fallback_selectors_json: "[]", is_stable: true, lock_hash: lock_hash.clone(), now_ms: trie_now_ms() })
     if !ok {
         let _ = write_json_line("{\"ok\":false,\"error\":${std.json.encode(msg)}}")
         return 3
@@ -288,7 +288,7 @@ priv fn trie_plan_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Cl
         }
         let steps_json = std.json.encode(steps)
         let prefix_hash = sha256_hex_str("$pid|$cid|$steps_json")
-        let (ok, _err, msg) = store_upsert_prefix_cluster_tx(db_path, pid, cid, prefix_hash, steps_json, steps.len().to_i64(), 0, strategy, "active", trie_now_ms())
+        let (ok, _err, msg) = store_upsert_prefix_cluster_tx(StorePrefixClusterRow { db_path: db_path.clone(), project_id: pid.clone(), cluster_id: cid.clone(), prefix_hash: prefix_hash.clone(), prefix_steps_json: steps_json.clone(), step_count: steps.len().to_i64(), case_count: 0, strategy: strategy.clone(), status: "active", now_ms: trie_now_ms() })
         if !ok {
             let _ = write_json_line("{\"ok\":false,\"error\":${std.json.encode(msg)}}")
             return 3
@@ -335,7 +335,7 @@ priv fn trie_plan_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.sys.Cl
         let step_arr: Vec<str> = ["goto:$rt"]
         let steps_json = std.json.encode(step_arr)
         let phash = sha256_hex_str("$pid|$cid|$steps_json")
-        let (ok, _err, msg) = store_replace_trie_plan_route_tx(db_path, pid, rt, cid, phash, steps_json, 1, strategy, case_id, now_ts)
+        let (ok, _err, msg) = store_replace_trie_plan_route_tx(StoreTriePlanRoute { db_path: db_path.clone(), project_id: pid.clone(), route: rt.clone(), cluster_id: cid.clone(), prefix_hash: phash.clone(), steps_json: steps_json.clone(), step_count: 1, strategy: strategy.clone(), case_id: case_id.clone(), now_ms: now_ts })
         if !ok {
             let _ = write_json_line("{\"ok\":false,\"error\":${std.json.encode(msg)}}")
             return 3
@@ -410,16 +410,13 @@ priv fn trie_autopilot_cli(args: Vec<str>, default_dir: str) -> u8 needs { std.s
     let prefix_hash = sha256_hex_str("$pid|$cluster_id|$case_id")
     let loc_hash = sha256_hex_str("$pid|$case_id|loc")
     let status = if lint_ok { "pending" } else { "blocked" }
-    let (ok, _err, msg) = store_upsert_case_v4_tx(
-        db_path, pid, case_id, cluster_id, prefix_hash, "autopilot", status,
-        priority, lint_ok, std.json.encode(lint_errs), loc_hash, "", "", trie_now_ms()
-    )
+    let (ok, _err, msg) = store_upsert_case_v4_tx(StoreV4CaseRow { db_path: db_path.clone(), project_id: pid.clone(), case_id: case_id.clone(), cluster_id: cluster_id.clone(), prefix_hash: prefix_hash.clone(), source_kind: "autopilot", status: status.clone(), priority: priority, ast_lint_ok: lint_ok, ast_lint_errors_json: std.json.encode(lint_errs), locator_lock_hash: loc_hash.clone(), expected_revision: "", last_run_id: "", now_ms: trie_now_ms() })
     if !ok {
         let _ = write_json_line("{\"ok\":false,\"error\":${std.json.encode(msg)}}")
         return 3
     }
     if bind_route != "" {
-        let (r_ok, _r_err, r_msg) = store_set_case_v4_route_tx(db_path, pid, case_id, bind_route, trie_now_ms())
+        let (r_ok, _r_err, r_msg) = store_set_case_v4_route_tx(StoreV4Route { db_path: db_path.clone(), project_id: pid.clone(), case_id: case_id.clone(), route: bind_route.clone(), now_ms: trie_now_ms() })
         if !r_ok {
             let _ = write_json_line("{\"ok\":false,\"error\":${std.json.encode(r_msg)}}")
             return 3

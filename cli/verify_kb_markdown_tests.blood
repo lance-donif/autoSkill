@@ -11,7 +11,7 @@ priv fn kb_md_call(
 ) -> (u64, str, PersistedState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let raw = "$method $target HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
     let req = parse_http_request(raw)
-    let res = kb_live_route(req, state, "", data_dir, "canonical", "auto")
+    let res = kb_live_route(req, state, KbLiveCtx { token: "", dir: data_dir.clone(), mode: "canonical", store_mode: "auto" })
     let status = serve_http_status_code(res.response)
     let body_pos: Option<u64> = try { .Some(res.response.find("\r\n\r\n")?) } catch { std.NotFound { .. } => .None }
     let resp_body = match body_pos {
@@ -102,9 +102,9 @@ test "kb_markdown: exact bytes, external edits, FTS5 rebuild, fallback, traversa
         assert kb_refresh(d, mut st9)
         let terms = ["token", "Token", "York", "登录"]
         for term in terms {
-            let rg_res = kb_live_search_typed(d, st9.knowledge, "a", term.clone(), "rg")
-            let fts_res = kb_live_search_typed(d, st9.knowledge, "a", term.clone(), "fts5")
-            let scan_res = kb_live_search_typed(d, st9.knowledge, "a", term.clone(), "scan")
+            let rg_res = kb_live_search_typed(d, st9.knowledge, "a", term, "rg")
+            let fts_res = kb_live_search_typed(d, st9.knowledge, "a", term, "fts5")
+            let scan_res = kb_live_search_typed(d, st9.knowledge, "a", term, "scan")
             std.test.assert_eq("rg route", rg_res.route_used, "rg")
             std.test.assert_eq("rg native", rg_res.native, 1u64)
             std.test.assert_eq("scan route", scan_res.route_used, "scan")

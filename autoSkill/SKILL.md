@@ -20,7 +20,7 @@ autoskill skills get core --full
 
 For every smoke/functional request, including a one-sentence request: never stop after browsing with `pw` or produce a 0-case report; do not wander into `examples/`. Spend at most 4–6 `pw` commands probing login, startup popup, and top menus, then immediately record and clean-room `replay` Case 1 (login using `${ENV:...}` credentials + startup-popup dismissal via `dismiss_modal`/close button + dashboard assertion + screenshot) and modular cases covering at least 4 core modules (click parent menu first or `goto` verified module URLs for collapsed submenus) before optional deep CRUD modals. Export the report triad once core smoke cases pass. Batch steps via `autoskill record steps <rec> <steps.json>` (only `action` is required; omitted `by`/`target`/`value` default to empty).
 
-Unreachable fail-fast: if `autoskill pw open <url>` returns `playwright_cli_timeout` or stays on `about:blank`, run at most one short probe (e.g. `curl -sS -m 5 -I <url>`); if still unreachable, stop immediately without 30–60s retries, run `autoskill pw close`, and mark unreached items as `未验证`.
+Unreachable fail-fast: if `autoskill pw open <url>` returns `playwright_cli_timeout` or stays on `about:blank`, run at most one short probe (e.g. `curl -sS -m 5 -I <url>`); if still unreachable, stop immediately without 30–60s retries or inspecting `export-report.mjs`: run `autoskill kb add <ID> environment "target unreachable"`, `autoskill pw close`, and `autoskill report <ID> --out <dir>`, then mark unreached items as `未验证`.
 
 Syntax contrast: `autoskill pw` takes selectors directly (`pw fill "#id" "val"`); `autoskill record step` requires `<by>` (`record step r1 fill css "#id" "val"`). `pw` never needs a `css` prefix. `autoskill pw help` lists common commands.
 
@@ -70,5 +70,5 @@ autoskill skills get troubleshoot
 ## Hard rules
 
 - **单一入口与真实判定**：只用 `autoskill` CLI，勿直调 `scripts/*.mjs`；禁止换工具或篡改断言凑绿灯。
-- **凭据与验证码红线**：`pw fill` 用 `"$VAR"`，`record step` 必用单引号 `'${ENV:VAR}'`，禁明文入库/日志/截图/报告；`captcha <img>` 仅限自有靶场，第三方验证码即停。
-- **ID 与参数规范**：ID 限 `[A-Za-z0-9._-]{1,64}`（禁 `.`/`..`）；网址及特殊参数加引号；并发浏览器设 `AUTOSKILL_PW_SESSION` 隔离。
+- **凭据与验证码红线**：`pw fill` 用 `"$VAR"`，`record step` 必用单引号 `'${ENV:VAR}'`（错误密码负向用例同样使用占位符，禁写明文假密码），禁明文入库/日志/截图/报告；`captcha <img>` 仅限自有靶场，第三方验证码即停。
+- **ID 与参数规范**：ID 限 ASCII `[A-Za-z0-9._-]{1,64}`（禁中文/空格/`.`.`..`）；网址及特殊参数加引号；并发浏览器设 `AUTOSKILL_PW_SESSION` 隔离。

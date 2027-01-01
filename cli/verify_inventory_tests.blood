@@ -41,9 +41,9 @@ test "mod_inventory: inventory_control_id determinism non-empty and sensitivity"
             shadow_path: shadow_path
         }
 
-        let id1 = inventory_control_id(page, c1.clone())
-        let id2 = inventory_control_id(page, c1.clone())
-        let id_other_page = inventory_control_id(other_page, c1.clone())
+        let id1 = inventory_control_id(page, c1)
+        let id2 = inventory_control_id(page, c1)
+        let id_other_page = inventory_control_id(other_page, c1)
         let id_other_sel = inventory_control_id(page, c_diff_sel)
         let id_other_frame = inventory_control_id(page, c_diff_frame)
 
@@ -124,8 +124,8 @@ test "mod_inventory: put_inventory_snapshot cross-project isolation and validati
             controls: [InvControlInput { control_id: "", page_id: "other_page", selector: "#ok", label: "OK", control_kind: "button" }]
         }
 
-        let (c_bad_pid, _, d_bad_pid) = put_inventory_snapshot(mut st, "a/b", good_snap.clone())
-        let (c_missing, _, d_missing) = put_inventory_snapshot(mut st, "ghost", good_snap.clone())
+        let (c_bad_pid, _, d_bad_pid) = put_inventory_snapshot(mut st, "a/b", good_snap)
+        let (c_missing, _, d_missing) = put_inventory_snapshot(mut st, "ghost", good_snap)
         let (c_bad_url, _, d_bad_url) = put_inventory_snapshot(mut st, "proj_a", bad_url_snap)
         let (c_bad_ctrl, _, d_bad_ctrl) = put_inventory_snapshot(mut st, "proj_a", bad_ctrl_snap)
         let (c_ok, _, d_ok) = put_inventory_snapshot(mut st, "proj_a", good_snap)
@@ -377,7 +377,7 @@ impl verify.Model<InvStoreState, InvStoreAct> for InvStoreModel {
         for entry in st.inventory {
             let pid_page = entry.snapshot.page.page_id.clone()
             for c in entry.snapshot.controls {
-                let re_id = inventory_control_id(pid_page, c.clone())
+                let re_id = inventory_control_id(pid_page, c)
                 if c.page_id != pid_page
                     || c.control_id == ""
                     || !c.control_id.starts_with("ctrl_")
@@ -391,7 +391,7 @@ impl verify.Model<InvStoreState, InvStoreAct> for InvStoreModel {
 
         // Invalid project_id and unknown project must fail without mutating state
         let probe = make_inv_store_snap("probe", "http://127.0.0.1:8787/probe", "#p", "Probe")
-        let (c_bad, _, d_bad) = put_inventory_snapshot(mut st, "a/b", probe.clone())
+        let (c_bad, _, d_bad) = put_inventory_snapshot(mut st, "a/b", probe)
         let (c_miss, _, d_miss) = put_inventory_snapshot(mut st, "ghost", probe)
         if c_bad != 400 || d_bad || c_miss != 404 || d_miss || st.inventory.len() != want_total {
             broken.push(verify.FailureId.invariant("inv_store", verify.FailureKind.Custom("invalid_project_mutated")))
@@ -533,7 +533,7 @@ impl verify.Model<InvControlSetState, InvControlSetAct> for InvControlSetModel {
             // Control ID uniqueness and deterministic normalization
             let seen: Vec<str> = []
             for c in ctrls {
-                let re_id = inventory_control_id("dash", c.clone())
+                let re_id = inventory_control_id("dash", c)
                 if c.control_id == "" || c.control_id != re_id || seen.any({ id => id == c.control_id }) {
                     broken.push(verify.FailureId.invariant("inv_set", verify.FailureKind.Custom("control_id_not_unique_or_norm")))
                 }

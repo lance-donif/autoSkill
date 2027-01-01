@@ -843,7 +843,20 @@ priv fn exp_inject_prereq_block(script: str, is_js: bool, block: str) -> str {
     "${script[0..pos]}$block${script[pos..script.len()]}"
 }
 
-priv fn export_case_script_with_deps(state: PersistedState, pid: str, cid: str, fw: str, lang: str, title: str, steps: Vec<RecordedStep>) -> (bool, str, str) {
+priv struct ExportCaseTarget {
+    project_id: str
+    case_id: str
+    framework: str
+    lang: str
+    title: str
+}
+
+priv fn export_case_script_with_deps(state: PersistedState, tgt: ExportCaseTarget, steps: Vec<RecordedStep>) -> (bool, str, str) {
+    let pid = tgt.project_id
+    let cid = tgt.case_id
+    let fw = tgt.framework
+    let lang = tgt.lang
+    let title = tgt.title
     let (dep_ok, prereqs, dep_err) = replay_resolve_dep_order(state.cases, pid, cid)
     if !dep_ok {
         return (false, "", dep_err)
@@ -963,7 +976,13 @@ priv fn case_export_cli(args: Vec<str>, state: PersistedState) -> u8 needs { std
         let _ = write_json_line("{\"ok\":false,\"error\":\"recording_has_no_steps\"}")
         return 2
     }
-    let (exp_ok, code, exp_err) = export_case_script_with_deps(state, pid, cid, fw, lang, rec.title, rec.steps)
+    let (exp_ok, code, exp_err) = export_case_script_with_deps(state, ExportCaseTarget {
+        project_id: pid.clone(),
+        case_id: cid.clone(),
+        framework: fw.clone(),
+        lang: lang.clone(),
+        title: rec.title.clone(),
+    }, rec.steps)
     if !exp_ok {
         let _ = write_json_line("{\"ok\":false,\"error\":${std.json.encode(exp_err)},\"framework\":${std.json.encode(fw)},\"lang\":${std.json.encode(lang)}}")
         return 2

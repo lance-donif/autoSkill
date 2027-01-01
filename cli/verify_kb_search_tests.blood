@@ -76,11 +76,11 @@ test "kb_search: B2 archive_failure avoids overwrite across case_version and run
         defer std.test.TempDir.close_quiet(move dir)
         let data_dir = std.test.TempDir.path(dir)
 
-        let r1 = kb_search_archive_failure(data_dir, "proj_f", "case_login", "v1", "run_1", "Timeout on submit")
+        let r1 = kb_search_archive_failure(KbFailureArchive { data_dir: data_dir.clone(), project_id: "proj_f", case_id: "case_login", case_version: "v1", run_id: "run_1", summary: "Timeout on submit" })
         assert r1.ok && r1.status == 200
-        let r2 = kb_search_archive_failure(data_dir, "proj_f", "case_login", "v1", "run_2", "500 Internal Error")
+        let r2 = kb_search_archive_failure(KbFailureArchive { data_dir: data_dir.clone(), project_id: "proj_f", case_id: "case_login", case_version: "v1", run_id: "run_2", summary: "500 Internal Error" })
         assert r2.ok && r2.status == 200
-        let r3 = kb_search_archive_failure(data_dir, "proj_f", "case_login", "v2", "run_1", "Selector changed")
+        let r3 = kb_search_archive_failure(KbFailureArchive { data_dir: data_dir.clone(), project_id: "proj_f", case_id: "case_login", case_version: "v2", run_id: "run_1", summary: "Selector changed" })
         assert r3.ok && r3.status == 200
 
         assert r1.path != r2.path
@@ -88,7 +88,7 @@ test "kb_search: B2 archive_failure avoids overwrite across case_version and run
         assert r2.path != r3.path
 
         // Identical re-archive is idempotent.
-        let r1_dup = kb_search_archive_failure(data_dir, "proj_f", "case_login", "v1", "run_1", "Timeout on submit")
+        let r1_dup = kb_search_archive_failure(KbFailureArchive { data_dir: data_dir.clone(), project_id: "proj_f", case_id: "case_login", case_version: "v1", run_id: "run_1", summary: "Timeout on submit" })
         assert r1_dup.ok && r1_dup.revision == r1.revision
 
         let .Some(root) = kb_file_root(data_dir, "proj_f") else { assert false; return }
@@ -127,8 +127,8 @@ test "kb_search: B3 project isolation, zh/en scan, missing-rg degrade, and FTS5 
             },
             body: "# 项目B私有\nLogin secret phrase UNIQUE_PROJ_B.\n",
         })
-        assert kb_file_save_checked(data_dir, "proj_a", "rules/login_a.md", doc_a, "new").ok
-        assert kb_file_save_checked(data_dir, "proj_b", "rules/secret_b.md", doc_b, "new").ok
+        assert kb_file_save_checked(KbSaveReq { data_dir: data_dir.clone(), project_id: "proj_a", rel_path: "rules/login_a.md", content: doc_a.clone(), expected_revision: "new" }).ok
+        assert kb_file_save_checked(KbSaveReq { data_dir: data_dir.clone(), project_id: "proj_b", rel_path: "rules/secret_b.md", content: doc_b.clone(), expected_revision: "new" }).ok
 
         // Dual-project isolation: proj_a cannot see proj_b content.
         let iso = kb_search_scan(data_dir, KbSearchQuery { project_id: "proj_a", query: "UNIQUE_PROJ_B" })

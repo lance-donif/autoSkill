@@ -1,15 +1,15 @@
 namespace autoskill_bin
 
 test "mod_agent_browser: daemon pid candidates follow agent-browser socket resolution" {
-    let explicit = ab_daemon_pid_candidates("worker", "/run/ab", "/run/user/1", "/home/u", "/Users/u", false)
+    let explicit = ab_daemon_pid_candidates(AbDaemonEnv { session: "worker", socket_dir: "/run/ab", xdg_runtime_dir: "/run/user/1", home: "/home/u", userprofile: "/Users/u", windows: false })
     assert(explicit.len() == 1 && explicit[0] == "/run/ab/worker.pid")
-    let xdg = ab_daemon_pid_candidates("", "", "/run/user/1", "/home/u", "", false)
+    let xdg = ab_daemon_pid_candidates(AbDaemonEnv { session: "", socket_dir: "", xdg_runtime_dir: "/run/user/1", home: "/home/u", userprofile: "", windows: false })
     assert(xdg.len() == 1 && xdg[0] == "/run/user/1/agent-browser/default.pid")
-    let home = ab_daemon_pid_candidates("qa", "", "", "/home/u", "/Users/u", false)
+    let home = ab_daemon_pid_candidates(AbDaemonEnv { session: "qa", socket_dir: "", xdg_runtime_dir: "", home: "/home/u", userprofile: "/Users/u", windows: false })
     assert(home.len() == 1 && home[0] == "/home/u/.agent-browser/qa.pid")
-    let win_home = ab_daemon_pid_candidates("qa", "", "", "/home/u", "C:/Users/u", true)
+    let win_home = ab_daemon_pid_candidates(AbDaemonEnv { session: "qa", socket_dir: "", xdg_runtime_dir: "", home: "/home/u", userprofile: "C:/Users/u", windows: true })
     assert(win_home.len() == 1 && win_home[0] == "C:/Users/u/.agent-browser/qa.pid")
-    let fallback = ab_daemon_pid_candidates("", "", "", "", "", false)
+    let fallback = ab_daemon_pid_candidates(AbDaemonEnv { session: "", socket_dir: "", xdg_runtime_dir: "", home: "", userprofile: "", windows: false })
     assert(fallback.len() == 1 && fallback[0] == "/tmp/agent-browser-default.pid")
 }
 

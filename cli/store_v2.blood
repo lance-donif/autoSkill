@@ -173,7 +173,7 @@ priv fn store_v2_migrate_state(db_path: str, state: PersistedState, checkpoint_i
         return false
     }
     let digest = store_state_digest(state)
-    if !store_ensure_v2_meta_and_user_ver(mut db, cp_id, "v2_migrate_state", cur_rev, "", "", digest, "") {
+    if !store_ensure_v2_meta_and_user_ver(mut db, StoreV2MetaInfo { checkpoint_id: cp_id.clone(), source_format: "v2_migrate_state", source_rev: cur_rev, backup_path: "", backup_sha256: "", state_digest: digest.clone(), now_iso: "" }) {
         store_rollback_and_close(move db)
         return false
     }
@@ -223,7 +223,7 @@ priv fn store_v2_verify_roundtrip(db_path: str, state: PersistedState) -> bool n
     // Knowledge usage must contain AT LEAST the indexed event for every knowledge item (may also contain historical adopted/hit/retrieved events).
     for kb in state.knowledge {
         let kb_ver = canon_knowledge_version(kb)
-        let evt_id = store_compute_ku_event_id(kb.project_id, "", "", "indexed", kb.id, kb_ver, "", "", "", "")
+        let evt_id = store_compute_ku_event_id(StoreKuEventKey { project_id: kb.project_id.clone(), period: "", task_id: "", action_kind: "indexed", knowledge_id: kb.id.clone(), knowledge_version: kb_ver.clone(), snippet_id: "", case_id: "", case_version: "", run_id: "" })
         let ku_rs = db.query_params("SELECT event_id FROM autoskill_knowledge_usage WHERE event_id = ? LIMIT 1", [bsqlite.OwnedVal.text(evt_id)]) ?? return false
         if ku_rs.len() != 1 { return false }
     }

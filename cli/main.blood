@@ -174,7 +174,7 @@ priv fn node_bin() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
 
 priv fn run_node_cmd_with_fallback(cmd: std.sys.Command) -> (bool, bool, str, str, u8) needs { std.sys.Process } {
     let first = try {
-        let out = std.sys.Process.run_status(cmd.clone())?
+        let out = std.sys.Process.run_status(cmd)?
         let code: u8 = match out.status {
             .Code { code } => code
             .Signal { number } => 128 + number

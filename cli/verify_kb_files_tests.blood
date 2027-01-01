@@ -46,7 +46,7 @@ test "kb_files: init layout creates required files and directories idempotently"
             },
             body: "# Custom Index\nKeep me.\n",
         })
-        let saved = kb_file_save_checked(data_dir, "proj_alpha", "index.md", custom, "")
+        let saved = kb_file_save_checked(KbSaveReq { data_dir: data_dir.clone(), project_id: "proj_alpha", rel_path: "index.md", content: custom.clone(), expected_revision: "" })
         assert saved.ok
 
         let init2 = kb_file_init_layout(data_dir, "proj_alpha")
@@ -99,11 +99,11 @@ test "kb_files: rejects traversal, dotdot, absolute paths, bad extensions, and e
         let data_dir = std.test.TempDir.path(dir)
         let _ = kb_file_init_layout(data_dir, "proj_sec")
 
-        let r1 = kb_file_save_checked(data_dir, "proj_sec", "../escape.md", "# nope\n", "")
+        let r1 = kb_file_save_checked(KbSaveReq { data_dir: data_dir.clone(), project_id: "proj_sec", rel_path: "../escape.md", content: "# nope\n", expected_revision: "" })
         assert !r1.ok && r1.status == 400
-        let r2 = kb_file_save_checked(data_dir, "proj_sec", "rules/bad.sh", "echo hi\n", "")
+        let r2 = kb_file_save_checked(KbSaveReq { data_dir: data_dir.clone(), project_id: "proj_sec", rel_path: "rules/bad.sh", content: "echo hi\n", expected_revision: "" })
         assert !r2.ok && r2.status == 400
-        let r3 = kb_file_save_checked(data_dir, "proj_sec", "/tmp/abs.md", "# abs\n", "")
+        let r3 = kb_file_save_checked(KbSaveReq { data_dir: data_dir.clone(), project_id: "proj_sec", rel_path: "/tmp/abs.md", content: "# abs\n", expected_revision: "" })
         assert !r3.ok && r3.status == 400
 
         // Oversized content (> 2 MiB) rejected with 413.
@@ -112,7 +112,7 @@ test "kb_files: rejects traversal, dotdot, absolute paths, bad extensions, and e
         while big.len() <= KB_FILE_MAX_BYTES {
             big.push(big.clone())
         }
-        let r_big = kb_file_save_checked(data_dir, "proj_sec", "rules/big.md", big, "")
+        let r_big = kb_file_save_checked(KbSaveReq { data_dir: data_dir.clone(), project_id: "proj_sec", rel_path: "rules/big.md", content: big.clone(), expected_revision: "" })
         assert !r_big.ok && r_big.status == 413
     }
 }
@@ -174,12 +174,12 @@ test "kb_files: content_revision, optimistic lock 409 conflict, and duplicate ID
         assert rev1 == kb_file_content_revision(v1)
 
         // Create with expected_revision = "new".
-        let save1 = kb_file_save_checked(data_dir, "proj_rev", "rules/checkout.md", v1, "new")
+        let save1 = kb_file_save_checked(KbSaveReq { data_dir: data_dir.clone(), project_id: "proj_rev", rel_path: "rules/checkout.md", content: v1.clone(), expected_revision: "new" })
         assert save1.ok && save1.status == 200
         assert save1.revision == rev1
 
         // Creating again with "new" fails with 409 conflict.
-        let save_dup_new = kb_file_save_checked(data_dir, "proj_rev", "rules/checkout.md", v1, "new")
+        let save_dup_new = kb_file_save_checked(KbSaveReq { data_dir: data_dir.clone(), project_id: "proj_rev", rel_path: "rules/checkout.md", content: v1.clone(), expected_revision: "new" })
         assert !save_dup_new.ok && save_dup_new.status == 409
         assert save_dup_new.current_revision == rev1
 
@@ -194,13 +194,13 @@ test "kb_files: content_revision, optimistic lock 409 conflict, and duplicate ID
             },
             body: "# Checkout v2\n",
         })
-        let bad_rev = kb_file_save_checked(data_dir, "proj_rev", "rules/checkout.md", v2, "0000stale")
+        let bad_rev = kb_file_save_checked(KbSaveReq { data_dir: data_dir.clone(), project_id: "proj_rev", rel_path: "rules/checkout.md", content: v2.clone(), expected_revision: "0000stale" })
         assert !bad_rev.ok && bad_rev.status == 409
         assert bad_rev.error == "revision_conflict"
         assert bad_rev.current_revision == rev1
 
         // Saving with matching revision succeeds atomically.
-        let save2 = kb_file_save_checked(data_dir, "proj_rev", "rules/checkout.md", v2, rev1)
+        let save2 = kb_file_save_checked(KbSaveReq { data_dir: data_dir.clone(), project_id: "proj_rev", rel_path: "rules/checkout.md", content: v2.clone(), expected_revision: rev1.clone() })
         assert save2.ok && save2.status == 200
         assert save2.revision == kb_file_content_revision(v2)
         assert save2.revision != rev1
@@ -216,7 +216,7 @@ test "kb_files: content_revision, optimistic lock 409 conflict, and duplicate ID
             },
             body: "# Duplicate ID\n",
         })
-        let save_dup_id = kb_file_save_checked(data_dir, "proj_rev", "flows/dup.md", dup_doc, "new")
+        let save_dup_id = kb_file_save_checked(KbSaveReq { data_dir: data_dir.clone(), project_id: "proj_rev", rel_path: "flows/dup.md", content: dup_doc.clone(), expected_revision: "new" })
         assert !save_dup_id.ok && save_dup_id.status == 409
         assert save_dup_id.error == "duplicate_id"
         assert save_dup_id.conflict_path == "rules/checkout.md"
@@ -241,11 +241,11 @@ test "kb_files: rename preserves ID and archive delete is recoverable" {
             },
             body: "# Signup Flow\nStep 1: open /signup\n",
         })
-        let saved = kb_file_save_checked(data_dir, "proj_life", "flows/signup_old.md", content, "new")
+        let saved = kb_file_save_checked(KbSaveReq { data_dir: data_dir.clone(), project_id: "proj_life", rel_path: "flows/signup_old.md", content: content.clone(), expected_revision: "new" })
         assert saved.ok
 
         // Rename preserves ID and removes old path.
-        let ren = kb_file_rename(data_dir, "proj_life", "flows/signup_old.md", "flows/signup_new.md", saved.revision)
+        let ren = kb_file_rename(KbRenameReq { data_dir: data_dir.clone(), project_id: "proj_life", old_rel_path: "flows/signup_old.md", new_rel_path: "flows/signup_new.md", expected_revision: saved.revision.clone() })
         assert ren.ok && ren.status == 200
         assert ren.path == "flows/signup_new.md"
         assert !(std.sys.Fs.exists(std.path.join(root, "flows/signup_old.md")) ?? true)
@@ -255,7 +255,7 @@ test "kb_files: rename preserves ID and archive delete is recoverable" {
         assert moved_doc.body.contains("Step 1: open /signup")
 
         // Recoverable archive delete moves file into .archive/.
-        let arch = kb_file_archive_delete(data_dir, "proj_life", "flows/signup_new.md", ren.revision)
+        let arch = kb_file_archive_delete(KbArchiveReq { data_dir: data_dir.clone(), project_id: "proj_life", rel_path: "flows/signup_new.md", expected_revision: ren.revision.clone() })
         assert arch.ok && arch.status == 200
         assert arch.path.starts_with(".archive/")
         assert !(std.sys.Fs.exists(std.path.join(root, "flows/signup_new.md")) ?? true)
@@ -263,7 +263,7 @@ test "kb_files: rename preserves ID and archive delete is recoverable" {
         assert kb_file_parse_doc(arch_raw).meta.id == "flow_signup"
 
         // Archived ID no longer blocks duplicate ID scan, and restore brings it back.
-        let rest = kb_file_restore_archived(data_dir, "proj_life", arch.path, "flows/signup_restored.md")
+        let rest = kb_file_restore_archived(KbRestoreReq { data_dir: data_dir.clone(), project_id: "proj_life", archive_rel_path: arch.path.clone(), target_rel_path: "flows/signup_restored.md" })
         assert rest.ok && rest.status == 200
         assert !(std.sys.Fs.exists(std.path.join(root, arch.path)) ?? true)
         let rest_raw = std.sys.Fs.read_text(std.path.join(root, "flows/signup_restored.md"))?

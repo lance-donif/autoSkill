@@ -548,18 +548,30 @@ priv fn store_is_hex64(s: str) -> bool {
     true
 }
 
-priv fn store_compute_ku_event_id(
-    project_id: str,
-    period: str,
-    task_id: str,
-    action_kind: str,
-    knowledge_id: str,
-    knowledge_version: str,
-    snippet_id: str,
-    case_id: str,
-    case_version: str,
+priv struct StoreKuEventKey {
+    project_id: str
+    period: str
+    task_id: str
+    action_kind: str
+    knowledge_id: str
+    knowledge_version: str
+    snippet_id: str
+    case_id: str
+    case_version: str
     run_id: str
-) -> str {
+}
+
+priv fn store_compute_ku_event_id(k: StoreKuEventKey) -> str {
+    let project_id = k.project_id
+    let period = k.period
+    let task_id = k.task_id
+    let action_kind = k.action_kind
+    let knowledge_id = k.knowledge_id
+    let knowledge_version = k.knowledge_version
+    let snippet_id = k.snippet_id
+    let case_id = k.case_id
+    let case_version = k.case_version
+    let run_id = k.run_id
     sha256_hex_str(canon_frame("ku_evt:v1", [
         project_id.clone(),
         period.clone(),
@@ -749,7 +761,24 @@ priv fn store_init_v2_schema(mut db: bsqlite.Database) -> bool needs { std.sys.F
     true
 }
 
-priv fn store_ensure_v2_meta_and_user_ver(mut db: bsqlite.Database, checkpoint_id: str, source_format: str, source_rev: u64, backup_path: str, backup_sha256: str, state_digest: str, now_iso: str) -> bool needs { std.sys.Fs } {
+priv struct StoreV2MetaInfo {
+    checkpoint_id: str
+    source_format: str
+    source_rev: u64
+    backup_path: str
+    backup_sha256: str
+    state_digest: str
+    now_iso: str
+}
+
+priv fn store_ensure_v2_meta_and_user_ver(mut db: bsqlite.Database, info: StoreV2MetaInfo) -> bool needs { std.sys.Fs } {
+    let checkpoint_id = info.checkpoint_id
+    let source_format = info.source_format
+    let source_rev = info.source_rev
+    let backup_path = info.backup_path
+    let backup_sha256 = info.backup_sha256
+    let state_digest = info.state_digest
+    let now_iso = info.now_iso
     let cp = checkpoint_id.trim()
     if cp == "" { return false }
     let params = [
@@ -854,7 +883,22 @@ priv fn store_v4_exec_many_tx(db_path: str, sqls: Vec<str>, params_list: Vec<Vec
 /// After a DEFINITIVE replay (verdict passed|failed) of a v4 case: mark it completed with
 /// that verdict, and mark the trie_plan placeholder + route-plan cluster of the SAME route
 /// as covered/completed. No-op when the case has no v4 row. Never touches other routes.
-priv fn store_mark_case_v4_replayed_tx(db_path: str, project_id: str, case_id: str, verdict: str, run_id: str, now_ms: i64) -> (bool, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+priv struct StoreV4Replayed {
+    db_path: str
+    project_id: str
+    case_id: str
+    verdict: str
+    run_id: str
+    now_ms: i64
+}
+
+priv fn store_mark_case_v4_replayed_tx(r: StoreV4Replayed) -> (bool, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+    let db_path = r.db_path
+    let project_id = r.project_id
+    let case_id = r.case_id
+    let verdict = r.verdict
+    let run_id = r.run_id
+    let now_ms = r.now_ms
     if !is_valid_id(project_id) || !is_valid_id(case_id) || (verdict != "passed" && verdict != "failed") {
         return (false, .Validation, "invalid_case_v4_result")
     }
@@ -874,7 +918,20 @@ priv fn store_mark_case_v4_replayed_tx(db_path: str, project_id: str, case_id: s
 }
 
 /// Binds an autopilot-enqueued v4 case to a (locked) route so its replay covers that route.
-priv fn store_set_case_v4_route_tx(db_path: str, project_id: str, case_id: str, route: str, now_ms: i64) -> (bool, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+priv struct StoreV4Route {
+    db_path: str
+    project_id: str
+    case_id: str
+    route: str
+    now_ms: i64
+}
+
+priv fn store_set_case_v4_route_tx(r: StoreV4Route) -> (bool, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+    let db_path = r.db_path
+    let project_id = r.project_id
+    let case_id = r.case_id
+    let route = r.route
+    let now_ms = r.now_ms
     if !is_valid_id(project_id) || !is_valid_id(case_id) || route.trim() == "" {
         return (false, .Validation, "invalid_case_v4_route")
     }
@@ -886,18 +943,30 @@ priv fn store_set_case_v4_route_tx(db_path: str, project_id: str, case_id: str, 
     )
 }
 
-priv fn store_upsert_path_locator_tx(
-    db_path: str,
-    project_id: str,
-    page_key: str,
-    locator_key: str,
-    primary_selector: str,
-    strategy: str,
-    fallback_selectors_json: str,
-    is_stable: bool,
-    lock_hash: str,
+priv struct StorePathLocatorRow {
+    db_path: str
+    project_id: str
+    page_key: str
+    locator_key: str
+    primary_selector: str
+    strategy: str
+    fallback_selectors_json: str
+    is_stable: bool
+    lock_hash: str
     now_ms: i64
-) -> (bool, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+}
+
+priv fn store_upsert_path_locator_tx(r: StorePathLocatorRow) -> (bool, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+    let db_path = r.db_path
+    let project_id = r.project_id
+    let page_key = r.page_key
+    let locator_key = r.locator_key
+    let primary_selector = r.primary_selector
+    let strategy = r.strategy
+    let fallback_selectors_json = r.fallback_selectors_json
+    let is_stable = r.is_stable
+    let lock_hash = r.lock_hash
+    let now_ms = r.now_ms
     if !is_valid_id(project_id) || page_key.trim() == "" || locator_key.trim() == "" || primary_selector.trim() == "" {
         return (false, .Validation, "invalid_path_locator")
     }
@@ -934,18 +1003,30 @@ priv fn store_count_path_locators(db_path: str, project_id: str) -> u64 needs { 
     if n > 0 { n.to_u64() } else { 0 }
 }
 
-priv fn store_upsert_prefix_cluster_tx(
-    db_path: str,
-    project_id: str,
-    cluster_id: str,
-    prefix_hash: str,
-    prefix_steps_json: str,
-    step_count: i64,
-    case_count: i64,
-    strategy: str,
-    status: str,
+priv struct StorePrefixClusterRow {
+    db_path: str
+    project_id: str
+    cluster_id: str
+    prefix_hash: str
+    prefix_steps_json: str
+    step_count: i64
+    case_count: i64
+    strategy: str
+    status: str
     now_ms: i64
-) -> (bool, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+}
+
+priv fn store_upsert_prefix_cluster_tx(r: StorePrefixClusterRow) -> (bool, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+    let db_path = r.db_path
+    let project_id = r.project_id
+    let cluster_id = r.cluster_id
+    let prefix_hash = r.prefix_hash
+    let prefix_steps_json = r.prefix_steps_json
+    let step_count = r.step_count
+    let case_count = r.case_count
+    let strategy = r.strategy
+    let status = r.status
+    let now_ms = r.now_ms
     let eff_status = if status == "stale" || status == "archived" { status } else { "active" }
     if !is_valid_id(project_id) || !is_valid_id(cluster_id) || prefix_hash.trim() == "" {
         return (false, .Validation, "invalid_prefix_cluster")
@@ -969,22 +1050,38 @@ priv fn store_upsert_prefix_cluster_tx(
     )
 }
 
-priv fn store_upsert_case_v4_tx(
-    db_path: str,
-    project_id: str,
-    case_id: str,
-    cluster_id: str,
-    prefix_hash: str,
-    source_kind: str,
-    status: str,
-    priority: i64,
-    ast_lint_ok: bool,
-    ast_lint_errors_json: str,
-    locator_lock_hash: str,
-    expected_revision: str,
-    last_run_id: str,
+priv struct StoreV4CaseRow {
+    db_path: str
+    project_id: str
+    case_id: str
+    cluster_id: str
+    prefix_hash: str
+    source_kind: str
+    status: str
+    priority: i64
+    ast_lint_ok: bool
+    ast_lint_errors_json: str
+    locator_lock_hash: str
+    expected_revision: str
+    last_run_id: str
     now_ms: i64
-) -> (bool, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+}
+
+priv fn store_upsert_case_v4_tx(r: StoreV4CaseRow) -> (bool, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+    let db_path = r.db_path
+    let project_id = r.project_id
+    let case_id = r.case_id
+    let cluster_id = r.cluster_id
+    let prefix_hash = r.prefix_hash
+    let source_kind = r.source_kind
+    let status = r.status
+    let priority = r.priority
+    let ast_lint_ok = r.ast_lint_ok
+    let ast_lint_errors_json = r.ast_lint_errors_json
+    let locator_lock_hash = r.locator_lock_hash
+    let expected_revision = r.expected_revision
+    let last_run_id = r.last_run_id
+    let now_ms = r.now_ms
     let eff_src = if source_kind == "recorded" || source_kind == "trie_plan" || source_kind == "autopilot" || source_kind == "migrated" { source_kind } else { "manual" }
     let eff_st = if status == "locked" || status == "running" || status == "passed" || status == "failed" || status == "blocked" || status == "archived" { status } else { "pending" }
     if !is_valid_id(project_id) || !is_valid_id(case_id) {
@@ -1149,18 +1246,30 @@ priv fn store_has_finalized_recording(db_path: str, project_id: str, case_id: st
     ) > 0
 }
 
-priv fn store_replace_trie_plan_route_tx(
-    db_path: str,
-    project_id: str,
-    route: str,
-    cluster_id: str,
-    prefix_hash: str,
-    steps_json: str,
-    step_count: i64,
-    strategy: str,
-    case_id: str,
+priv struct StoreTriePlanRoute {
+    db_path: str
+    project_id: str
+    route: str
+    cluster_id: str
+    prefix_hash: str
+    steps_json: str
+    step_count: i64
+    strategy: str
+    case_id: str
     now_ms: i64
-) -> (bool, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+}
+
+priv fn store_replace_trie_plan_route_tx(r: StoreTriePlanRoute) -> (bool, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+    let db_path = r.db_path
+    let project_id = r.project_id
+    let route = r.route
+    let cluster_id = r.cluster_id
+    let prefix_hash = r.prefix_hash
+    let steps_json = r.steps_json
+    let step_count = r.step_count
+    let strategy = r.strategy
+    let case_id = r.case_id
+    let now_ms = r.now_ms
     if !is_valid_id(project_id) || !is_valid_id(cluster_id) || !is_valid_id(case_id) || route.trim() == "" {
         return (false, .Validation, "invalid_trie_plan_row")
     }
@@ -2431,7 +2540,7 @@ priv fn store_write_recording_tx(mut db: bsqlite.Database, rec: RecordingSession
         bsqlite.OwnedVal.Int(now_ms)
     ]
     let _ = db.exec_params(
-        "INSERT INTO autoskill_recordings (id, project_id, case_id, title, status, browser_session, activity_revision, step_count, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, case_id = excluded.case_id, title = excluded.title, status = excluded.status, browser_session = excluded.browser_session, activity_revision = excluded.activity_revision, step_count = excluded.step_count, updated_at_ms = excluded.updated_at_ms",
+        "INSERT INTO autoskill_recordings (id, project_id, case_id, title, status, browser_session, activity_revision, step_count, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, case_id = excluded.case_id, title = excluded.title, status = excluded.status, browser_session = excluded.browser_session, activity_revision = excluded.activity_revision, step_count = excluded.step_count, updated_at_ms = CASE WHEN excluded.updated_at_ms > 0 AND (autoskill_recordings.updated_at_ms <= 0 OR autoskill_recordings.title != excluded.title OR autoskill_recordings.status != excluded.status OR autoskill_recordings.browser_session != excluded.browser_session OR autoskill_recordings.step_count != excluded.step_count) THEN excluded.updated_at_ms ELSE autoskill_recordings.updated_at_ms END",
         params
     ) ?? return false
     let _ = db.exec_params("DELETE FROM autoskill_recording_steps WHERE recording_id = ?", [bsqlite.OwnedVal.text(rec.id)]) ?? return false
@@ -2838,7 +2947,7 @@ priv fn store_bootstrap_hookless_v4_db(db_path: str) -> bool needs { std.sys.Fs,
         store_rollback_and_close(move db)
         return false
     }
-    if !store_ensure_v2_meta_and_user_ver(mut db, "cp_hookless_bootstrap", "hookless_v4", 0, "", "", "", "") {
+    if !store_ensure_v2_meta_and_user_ver(mut db, StoreV2MetaInfo { checkpoint_id: "cp_hookless_bootstrap", source_format: "hookless_v4", source_rev: 0, backup_path: "", backup_sha256: "", state_digest: "", now_iso: "" }) {
         store_rollback_and_close(move db)
         return false
     }
@@ -2933,6 +3042,7 @@ priv fn store_load_state_core(data_dir: str, store_mode: str, include_status: bo
     store_load_state_core_ex(data_dir, store_mode, include_status, true)
 }
 
+@derive(Copy)
 priv struct StoreCounts {
     revision: u64 = 0
     projects: u64 = 0
@@ -3196,7 +3306,7 @@ priv fn store_upsert_ui_assertions(mut db: bsqlite.Database, c: CaseItem, rec: R
 
 priv fn store_insert_ku_indexed_ignore(mut db: bsqlite.Database, kb: KnowledgeItem, recorded_at: str) -> bool needs { std.sys.Fs } {
     let kb_ver = canon_knowledge_version(kb)
-    let evt_id = store_compute_ku_event_id(kb.project_id, "", "", "indexed", kb.id, kb_ver, "", "", "", "")
+    let evt_id = store_compute_ku_event_id(StoreKuEventKey { project_id: kb.project_id.clone(), period: "", task_id: "", action_kind: "indexed", knowledge_id: kb.id.clone(), knowledge_version: kb_ver.clone(), snippet_id: "", case_id: "", case_version: "", run_id: "" })
     let params = [
         bsqlite.OwnedVal.text(evt_id),
         bsqlite.OwnedVal.text(""),
@@ -3251,7 +3361,7 @@ priv fn store_insert_ku_tx(mut db: bsqlite.Database, r: StoreKuRow) -> (bool, bo
     let eid = if r.event_id.trim() != "" {
         r.event_id.trim().clone()
     } else {
-        store_compute_ku_event_id(pid, per, tid, ak, kid, kver, sid, cid, cver, rid)
+        store_compute_ku_event_id(StoreKuEventKey { project_id: pid.clone(), period: per.clone(), task_id: tid.clone(), action_kind: ak.clone(), knowledge_id: kid.clone(), knowledge_version: kver.clone(), snippet_id: sid.clone(), case_id: cid.clone(), case_version: cver.clone(), run_id: rid.clone() })
     }
     let has_rs = store_table_has_column(mut db, "autoskill_knowledge_usage", "run_status")
     let ins_res: Option<bool> = try {
@@ -3309,15 +3419,22 @@ priv fn store_insert_ku_tx(mut db: bsqlite.Database, r: StoreKuRow) -> (bool, bo
 }
 
 // Terminal run linkage inside caller's active transaction (NO DDL changes, INSERT OR IGNORE).
-priv fn store_insert_executed_for_run_tx(
-    mut db: bsqlite.Database,
-    pid: str,
-    cid: str,
-    cver: str,
-    rid: str,
-    norm_status: str,
-    now_iso: str,
-) -> (bool, u64, str) needs { std.sys.Fs } {
+priv struct StoreExecutedRunRow {
+    project_id: str
+    case_id: str
+    case_version: str
+    run_id: str
+    norm_status: str
+    now_iso: str
+}
+
+priv fn store_insert_executed_for_run_tx(mut db: bsqlite.Database, row: StoreExecutedRunRow) -> (bool, u64, str) needs { std.sys.Fs } {
+    let pid = row.project_id
+    let cid = row.case_id
+    let cver = row.case_version
+    let rid = row.run_id
+    let norm_status = row.norm_status
+    let now_iso = row.now_iso
     let p = pid.trim()
     let c = cid.trim()
     let cv = cver.trim()
@@ -3357,7 +3474,7 @@ priv fn store_insert_executed_for_run_tx(
         let row_cver = (rows.cell(i, 5) ?? { i += 1; continue }).as_str() ?? ""
         let eff_cver = if row_cver != "" { row_cver } else { cv.clone() }
         let ku = StoreKuRow {
-            event_id: store_compute_ku_event_id(p, per, tid, "executed", kid, kver, sid, c, eff_cver, r),
+            event_id: store_compute_ku_event_id(StoreKuEventKey { project_id: p.clone(), period: per.clone(), task_id: tid.clone(), action_kind: "executed", knowledge_id: kid.clone(), knowledge_version: kver.clone(), snippet_id: sid.clone(), case_id: c.clone(), case_version: eff_cver.clone(), run_id: r.clone() }),
             task_id: tid,
             period: per,
             project_id: p.clone(),
@@ -3705,7 +3822,24 @@ priv fn store_query_projects_with_stats(data_dir: str, store_mode: str) -> (bool
     (true, out, .None, "")
 }
 
-priv fn store_query_cases_page(data_dir: str, store_mode: str, project_id: str, folder_id: str, kind: str, after_id: str, limit: u64) -> (bool, StoreCasesPage, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+priv struct StoreCasesQuery {
+    data_dir: str
+    store_mode: str
+    project_id: str
+    folder_id: str
+    kind: str
+    after_id: str
+    limit: u64
+}
+
+priv fn store_query_cases_page(q: StoreCasesQuery) -> (bool, StoreCasesPage, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+    let data_dir = q.data_dir
+    let store_mode = q.store_mode
+    let project_id = q.project_id
+    let folder_id = q.folder_id
+    let kind = q.kind
+    let after_id = q.after_id
+    let limit = q.limit
     let _ = normalize_store_mode(store_mode)
     let lim = store_clamp_limit(limit, 50, 200)
     let db_path = std.path.join(data_dir, "autoskill.db")
@@ -3799,7 +3933,26 @@ priv fn store_query_cases_page(data_dir: str, store_mode: str, project_id: str, 
     (true, StoreCasesPage { items: items, total: total, next_cursor: next_cursor }, .None, "")
 }
 
-priv fn store_query_runs_page(data_dir: str, store_mode: str, project_id: str, status_filter: str, cursor_ms: i64, cursor_id: str, has_cursor: bool, limit: u64) -> (bool, StoreRunsPage, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+priv struct StoreRunsQuery {
+    data_dir: str
+    store_mode: str
+    project_id: str
+    status_filter: str
+    cursor_ms: i64
+    cursor_id: str
+    has_cursor: bool
+    limit: u64
+}
+
+priv fn store_query_runs_page(q: StoreRunsQuery) -> (bool, StoreRunsPage, StoreError, str) needs { std.sys.Fs, std.sys.Clock } {
+    let data_dir = q.data_dir
+    let store_mode = q.store_mode
+    let project_id = q.project_id
+    let status_filter = q.status_filter
+    let cursor_ms = q.cursor_ms
+    let cursor_id = q.cursor_id
+    let has_cursor = q.has_cursor
+    let limit = q.limit
     let _ = normalize_store_mode(store_mode)
     let lim = store_clamp_limit(limit, 50, 200)
     let db_path = std.path.join(data_dir, "autoskill.db")
@@ -3970,7 +4123,7 @@ priv fn store_upsert_case_fast(data_dir: str, item: CaseItem, store_mode: str, n
     if !(beg_err is .None) { db.close(); return (false, beg_err, store_err_code(beg_err)) }
     if pre_fmt is .EmptyNew {
         if !store_init_v2_schema(mut db) { store_rollback_and_close(move db); return (false, .Io, "db_init_failed") }
-        let _ = store_ensure_v2_meta_and_user_ver(mut db, "init", "empty_new", 0, "", "", "", now_iso)
+        let _ = store_ensure_v2_meta_and_user_ver(mut db, StoreV2MetaInfo { checkpoint_id: "init", source_format: "empty_new", source_rev: 0, backup_path: "", backup_sha256: "", state_digest: "", now_iso: now_iso.clone() })
     }
     let old_kind = ""
     let crs_opt: Option<bsqlite.RowSet> = store_query_opt(mut db, "SELECT kind FROM autoskill_cases WHERE project_id = ? AND id = ? LIMIT 1", [bsqlite.OwnedVal.text(item.project_id), bsqlite.OwnedVal.text(item.id)])
@@ -4006,7 +4159,7 @@ priv fn store_insert_run_fast(data_dir: str, item: RunItem, store_mode: str, now
     if !(beg_err is .None) { db.close(); return (false, beg_err, store_err_code(beg_err)) }
     if pre_fmt is .EmptyNew {
         if !store_init_v2_schema(mut db) { store_rollback_and_close(move db); return (false, .Io, "db_init_failed") }
-        let _ = store_ensure_v2_meta_and_user_ver(mut db, "init", "empty_new", 0, "", "", "", now_iso)
+        let _ = store_ensure_v2_meta_and_user_ver(mut db, StoreV2MetaInfo { checkpoint_id: "init", source_format: "empty_new", source_rev: 0, backup_path: "", backup_sha256: "", state_digest: "", now_iso: now_iso.clone() })
     }
     let old_status = ""
     let rrs_opt: Option<bsqlite.RowSet> = store_query_opt(mut db, "SELECT status FROM autoskill_runs WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.text(item.id)])
@@ -4250,7 +4403,7 @@ priv fn store_upsert_project_fast_ex(data_dir: str, item: ProjectItem, store_mod
         return (false, .Io, "db_revision_write_failed")
     }
     if fmt is .EmptyNew {
-        if !store_ensure_v2_meta_and_user_ver(mut db, "init", "empty_new", 0, "", "", "", now_iso) {
+        if !store_ensure_v2_meta_and_user_ver(mut db, StoreV2MetaInfo { checkpoint_id: "init", source_format: "empty_new", source_rev: 0, backup_path: "", backup_sha256: "", state_digest: "", now_iso: now_iso.clone() }) {
             store_rollback_and_close(move db)
             return (false, .Io, "db_meta_write_failed")
         }
@@ -4577,7 +4730,7 @@ priv fn store_save_state_inner_ex(
     if fmt is .EmptyNew && is_v2 {
         let next_snap = state.clone()
         next_snap.revision = next_rev
-        if !store_ensure_v2_meta_and_user_ver(mut db, "init", "empty_new", 0, "", "", store_state_digest(next_snap), now_iso) {
+        if !store_ensure_v2_meta_and_user_ver(mut db, StoreV2MetaInfo { checkpoint_id: "init", source_format: "empty_new", source_rev: 0, backup_path: "", backup_sha256: "", state_digest: store_state_digest(next_snap), now_iso: now_iso.clone() }) {
             store_rollback_and_close(move db)
             return (false, .Io, "schema_meta_write_failed", 0u16)
         }
@@ -4650,7 +4803,7 @@ priv fn store_read_all_ku_rows(mut db: bsqlite.Database) -> Vec<StoreKuRow> need
             let ak = (rs.cell(i, 10) ?? { i += 1; continue }).as_str() ?? "indexed"
             let rst = (rs.cell(i, 11) ?? { i += 1; continue }).as_str() ?? ""
             let rat = (rs.cell(i, 12) ?? { i += 1; continue }).as_str() ?? ""
-            let eff_eid = if eid != "" { eid } else { store_compute_ku_event_id(pid, per, tid, ak, kid, kver, snip, cid, cver, rid) }
+            let eff_eid = if eid != "" { eid } else { store_compute_ku_event_id(StoreKuEventKey { project_id: pid.clone(), period: per.clone(), task_id: tid.clone(), action_kind: ak.clone(), knowledge_id: kid.clone(), knowledge_version: kver.clone(), snippet_id: snip.clone(), case_id: cid.clone(), case_version: cver.clone(), run_id: rid.clone() }) }
             out.push(StoreKuRow { event_id: eff_eid, task_id: tid, period: per, project_id: pid, knowledge_id: kid, knowledge_version: kver, snippet_id: snip, case_id: cid, case_version: cver, run_id: rid, action_kind: ak, run_status: rst, recorded_at: rat })
         } else if has_eid && has_per && has_snip && has_rec {
             let eid = (rs.cell(i, 0) ?? { i += 1; continue }).as_str() ?? ""
@@ -4665,7 +4818,7 @@ priv fn store_read_all_ku_rows(mut db: bsqlite.Database) -> Vec<StoreKuRow> need
             let rid = (rs.cell(i, 9) ?? { i += 1; continue }).as_str() ?? ""
             let ak = (rs.cell(i, 10) ?? { i += 1; continue }).as_str() ?? "indexed"
             let rat = (rs.cell(i, 11) ?? { i += 1; continue }).as_str() ?? ""
-            let eff_eid = if eid != "" { eid } else { store_compute_ku_event_id(pid, per, tid, ak, kid, kver, snip, cid, cver, rid) }
+            let eff_eid = if eid != "" { eid } else { store_compute_ku_event_id(StoreKuEventKey { project_id: pid.clone(), period: per.clone(), task_id: tid.clone(), action_kind: ak.clone(), knowledge_id: kid.clone(), knowledge_version: kver.clone(), snippet_id: snip.clone(), case_id: cid.clone(), case_version: cver.clone(), run_id: rid.clone() }) }
             out.push(StoreKuRow { event_id: eff_eid, task_id: tid, period: per, project_id: pid, knowledge_id: kid, knowledge_version: kver, snippet_id: snip, case_id: cid, case_version: cver, run_id: rid, action_kind: ak, run_status: "", recorded_at: rat })
         } else {
             let tid = (rs.cell(i, 0) ?? { i += 1; continue }).as_str() ?? ""
@@ -4676,7 +4829,7 @@ priv fn store_read_all_ku_rows(mut db: bsqlite.Database) -> Vec<StoreKuRow> need
             let cver = (rs.cell(i, 5) ?? { i += 1; continue }).as_str() ?? ""
             let rid = (rs.cell(i, 6) ?? { i += 1; continue }).as_str() ?? ""
             let ak = (rs.cell(i, 7) ?? { i += 1; continue }).as_str() ?? "indexed"
-            let eff_eid = store_compute_ku_event_id(pid, "", tid, ak, kid, kver, "", cid, cver, rid)
+            let eff_eid = store_compute_ku_event_id(StoreKuEventKey { project_id: pid.clone(), period: "", task_id: tid.clone(), action_kind: ak.clone(), knowledge_id: kid.clone(), knowledge_version: kver.clone(), snippet_id: "", case_id: cid.clone(), case_version: cver.clone(), run_id: rid.clone() })
             out.push(StoreKuRow { event_id: eff_eid, task_id: tid, period: "", project_id: pid, knowledge_id: kid, knowledge_version: kver, snippet_id: "", case_id: cid, case_version: cver, run_id: rid, action_kind: ak, run_status: "", recorded_at: "" })
         }
         i += 1
@@ -5347,7 +5500,7 @@ priv fn store_migrate_shadow(data_dir: str, checkpoint_id: str, now_iso: str) ->
         let _ = store_remove_if_exists(tmp_path)
         return (false, "{\"ok\":false,\"error\":\"shadow_revision_failed\"}")
     }
-    if !store_ensure_v2_meta_and_user_ver(mut tmp_db, cp, src_fmt_name, src_state.revision, backup_path, bak_sha, pre_digest, now_iso) {
+    if !store_ensure_v2_meta_and_user_ver(mut tmp_db, StoreV2MetaInfo { checkpoint_id: cp.clone(), source_format: src_fmt_name.clone(), source_rev: src_state.revision, backup_path: backup_path.clone(), backup_sha256: bak_sha.clone(), state_digest: pre_digest.clone(), now_iso: now_iso.clone() }) {
         store_rollback_and_close(move tmp_db)
         let _ = store_remove_if_exists(tmp_path)
         return (false, "{\"ok\":false,\"error\":\"shadow_meta_failed\"}")
@@ -5805,7 +5958,7 @@ priv struct CaseSummary {
     folder_id: str
 }
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 priv struct PreflightTotals {
     projects: u64
     cases: u64
@@ -5900,7 +6053,7 @@ priv fn project_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, 
     if args[1] == "add" && args.len() == 5 {
         let item = ProjectItem { id: args[2].clone(), name: args[3].clone(), base_url: args[4].clone() }
         if !upsert_project(mut state, item) {
-            let _ = write_json_line("{\"error\":\"invalid_project_args\"}")
+            let _ = write_json_line("{\"error\":\"invalid_project_args\",\"hint\":\"Project id must match ASCII [A-Za-z0-9._-]{1,64} (no CJK/spaces, not . or ..), name must be non-empty, and base_url must start with http:// or https://.\"}")
             return 2
         }
         if !save_state(data_dir, mut state) { let _ = write_json_line("{\"error\":\"db_write_failed\"}"); return 3 }

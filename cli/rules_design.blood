@@ -258,19 +258,8 @@ priv fn rule_spec_is_secret_safe_text(raw: str) -> bool {
     !rule_spec_contains_plaintext_secret_literal(raw)
 }
 
-priv fn rule_spec_push_issue(
-    mut issues: Vec<RuleValidationIssue>,
-    code: str,
-    severity: str,
-    field: str,
-    message: str
-) {
-    issues.push(RuleValidationIssue {
-        code: code.clone(),
-        severity: severity.clone(),
-        field: field.clone(),
-        message: message.clone()
-    })
+priv fn rule_spec_push_issue(mut issues: Vec<RuleValidationIssue>, move issue: RuleValidationIssue) {
+    issues.push(move issue)
 }
 
 priv fn rule_spec_contains_name(names: Vec<str>, target: str) -> bool {
@@ -291,44 +280,20 @@ priv fn rule_spec_validate_domain(
     let norm_name = std.text.ascii_lower_str(trimmed_name)
 
     if trimmed_name == "" {
-        rule_spec_push_issue(
-            mut issues,
-            "empty_factor_name",
-            "error",
-            "$field_prefix.name",
-            "Input domain factor name must not be empty"
-        )
+        rule_spec_push_issue(mut issues, RuleValidationIssue { code: "empty_factor_name", severity: "error", field: "$field_prefix.name", message: "Input domain factor name must not be empty" })
     } else if rule_spec_contains_name(seen_names, norm_name) {
-        rule_spec_push_issue(
-            mut issues,
-            "duplicate_factor_name",
-            "error",
-            "$field_prefix.name",
-            "Duplicate input domain factor name: $trimmed_name"
-        )
+        rule_spec_push_issue(mut issues, RuleValidationIssue { code: "duplicate_factor_name", severity: "error", field: "$field_prefix.name", message: "Duplicate input domain factor name: $trimmed_name" })
     } else {
         seen_names.push(norm_name)
     }
 
     let dtype = std.text.ascii_lower_str(d.data_type.trim())
     if d.has_min && d.has_max && d.min_value > d.max_value {
-        rule_spec_push_issue(
-            mut issues,
-            "invalid_numeric_range",
-            "error",
-            "$field_prefix",
-            "Numeric range inverted for $trimmed_name: min ($(d.min_value)) > max ($(d.max_value))"
-        )
+        rule_spec_push_issue(mut issues, RuleValidationIssue { code: "invalid_numeric_range", severity: "error", field: "$field_prefix", message: "Numeric range inverted for $trimmed_name: min ($(d.min_value)) > max ($(d.max_value))" })
     }
 
     if dtype == "enum" && d.enum_values.len() == 0 {
-        rule_spec_push_issue(
-            mut issues,
-            "empty_enum_values",
-            "error",
-            "$field_prefix.enum_values",
-            "Enum input domain $trimmed_name must declare at least one value"
-        )
+        rule_spec_push_issue(mut issues, RuleValidationIssue { code: "empty_enum_values", severity: "error", field: "$field_prefix.enum_values", message: "Enum input domain $trimmed_name must declare at least one value" })
     }
 
     let is_cred = dtype == "secret" || rule_spec_is_credential_name(trimmed_name)
@@ -337,22 +302,10 @@ priv fn rule_spec_validate_domain(
     for ev in d.enum_values {
         let ev_t = ev.trim()
         if ev_t == "" {
-            rule_spec_push_issue(
-                mut issues,
-                "empty_enum_value",
-                "error",
-                "$field_prefix.enum_values[$ei]",
-                "Enum value for $trimmed_name must not be blank"
-            )
+            rule_spec_push_issue(mut issues, RuleValidationIssue { code: "empty_enum_value", severity: "error", field: "$field_prefix.enum_values[$ei]", message: "Enum value for $trimmed_name must not be blank" })
         } else if (is_cred && !rule_spec_is_env_placeholder(ev_t))
             || rule_spec_contains_plaintext_secret_literal(ev_t) {
-            rule_spec_push_issue(
-                mut issues,
-                "plaintext_credential",
-                "error",
-                "$field_prefix.enum_values[$ei]",
-                "Plaintext credential detected in $trimmed_name; use $${ENV:VAR_NAME} placeholder"
-            )
+            rule_spec_push_issue(mut issues, RuleValidationIssue { code: "plaintext_credential", severity: "error", field: "$field_prefix.enum_values[$ei]", message: "Plaintext credential detected in $trimmed_name; use $${ENV:VAR_NAME} placeholder" })
         }
         ei += 1
     }
@@ -363,13 +316,7 @@ priv fn rule_spec_validate_domain(
         if sv_t != "" {
             if (is_cred && !rule_spec_is_env_placeholder(sv_t))
                 || rule_spec_contains_plaintext_secret_literal(sv_t) {
-                rule_spec_push_issue(
-                    mut issues,
-                    "plaintext_credential",
-                    "error",
-                    "$field_prefix.sample_values[$si]",
-                    "Plaintext credential detected in $trimmed_name; use $${ENV:VAR_NAME} placeholder"
-                )
+                rule_spec_push_issue(mut issues, RuleValidationIssue { code: "plaintext_credential", severity: "error", field: "$field_prefix.sample_values[$si]", message: "Plaintext credential detected in $trimmed_name; use $${ENV:VAR_NAME} placeholder" })
             }
         }
         si += 1
@@ -378,13 +325,7 @@ priv fn rule_spec_validate_domain(
     let ci: u64 = 0
     for c in d.constraints {
         if rule_spec_contains_plaintext_secret_literal(c) {
-            rule_spec_push_issue(
-                mut issues,
-                "plaintext_credential",
-                "error",
-                "$field_prefix.constraints[$ci]",
-                "Plaintext credential detected in constraint for $trimmed_name; use $${ENV:VAR_NAME} placeholder"
-            )
+            rule_spec_push_issue(mut issues, RuleValidationIssue { code: "plaintext_credential", severity: "error", field: "$field_prefix.constraints[$ci]", message: "Plaintext credential detected in constraint for $trimmed_name; use $${ENV:VAR_NAME} placeholder" })
         }
         ci += 1
     }
@@ -395,113 +336,47 @@ priv fn rule_spec_validate(spec: RuleSpec) -> Vec<RuleValidationIssue> {
     let rule_origin = std.text.ascii_lower_str(spec.origin.trim())
 
     if spec.requirement_id.trim() == "" {
-        rule_spec_push_issue(
-            mut issues,
-            "missing_requirement_id",
-            "error",
-            "requirement_id",
-            "requirement_id must not be empty"
-        )
+        rule_spec_push_issue(mut issues, RuleValidationIssue { code: "missing_requirement_id", severity: "error", field: "requirement_id", message: "requirement_id must not be empty" })
     }
 
     if spec.title.trim() == "" {
-        rule_spec_push_issue(
-            mut issues,
-            "missing_title",
-            "error",
-            "title",
-            "title must not be empty"
-        )
+        rule_spec_push_issue(mut issues, RuleValidationIssue { code: "missing_title", severity: "error", field: "title", message: "title must not be empty" })
     }
 
     if !rule_spec_is_valid_origin(rule_origin) {
-        rule_spec_push_issue(
-            mut issues,
-            "invalid_origin",
-            "error",
-            "origin",
-            "origin must be one of manual, file_import, or ai_proposed"
-        )
+        rule_spec_push_issue(mut issues, RuleValidationIssue { code: "invalid_origin", severity: "error", field: "origin", message: "origin must be one of manual, file_import, or ai_proposed" })
     }
 
     if spec.expected_outcomes.len() == 0 {
-        rule_spec_push_issue(
-            mut issues,
-            "empty_expected_outcomes",
-            "error",
-            "expected_outcomes",
-            "Rule must declare at least one expected outcome with an explicit source"
-        )
+        rule_spec_push_issue(mut issues, RuleValidationIssue { code: "empty_expected_outcomes", severity: "error", field: "expected_outcomes", message: "Rule must declare at least one expected outcome with an explicit source" })
     }
 
     let xi: u64 = 0
     for exp in spec.expected_outcomes {
         let ep = "expected_outcomes[$xi]"
         if exp.description.trim() == "" {
-            rule_spec_push_issue(
-                mut issues,
-                "empty_expected_description",
-                "error",
-                "$ep.description",
-                "Expected outcome description must not be empty"
-            )
+            rule_spec_push_issue(mut issues, RuleValidationIssue { code: "empty_expected_description", severity: "error", field: "$ep.description", message: "Expected outcome description must not be empty" })
         }
 
         let src = std.text.ascii_lower_str(exp.expected_source.trim())
         if src == "" {
-            rule_spec_push_issue(
-                mut issues,
-                "missing_expected_source",
-                "error",
-                "$ep.expected_source",
-                "Expected outcome must explicitly declare expected_source"
-            )
+            rule_spec_push_issue(mut issues, RuleValidationIssue { code: "missing_expected_source", severity: "error", field: "$ep.expected_source", message: "Expected outcome must explicitly declare expected_source" })
         } else if src == "observed_response" {
-            rule_spec_push_issue(
-                mut issues,
-                "forbidden_observed_response_source",
-                "error",
-                "$ep.expected_source",
-                "Deriving expected outcomes from observed_response is strictly forbidden"
-            )
+            rule_spec_push_issue(mut issues, RuleValidationIssue { code: "forbidden_observed_response_source", severity: "error", field: "$ep.expected_source", message: "Deriving expected outcomes from observed_response is strictly forbidden" })
         } else if !rule_spec_is_valid_expected_source(src) {
-            rule_spec_push_issue(
-                mut issues,
-                "invalid_expected_source",
-                "error",
-                "$ep.expected_source",
-                "expected_source must be one of requirement, spec, api_contract, business_rule, confirmed_kb, or manual"
-            )
+            rule_spec_push_issue(mut issues, RuleValidationIssue { code: "invalid_expected_source", severity: "error", field: "$ep.expected_source", message: "expected_source must be one of requirement, spec, api_contract, business_rule, confirmed_kb, or manual" })
         }
 
         if rule_spec_contains_plaintext_secret_literal(exp.description) {
-            rule_spec_push_issue(
-                mut issues,
-                "plaintext_credential",
-                "error",
-                "$ep.description",
-                "Plaintext credential detected in expected outcome description; use $${ENV:VAR_NAME} placeholder"
-            )
+            rule_spec_push_issue(mut issues, RuleValidationIssue { code: "plaintext_credential", severity: "error", field: "$ep.description", message: "Plaintext credential detected in expected outcome description; use $${ENV:VAR_NAME} placeholder" })
         }
         if rule_spec_contains_plaintext_secret_literal(exp.condition) {
-            rule_spec_push_issue(
-                mut issues,
-                "plaintext_credential",
-                "error",
-                "$ep.condition",
-                "Plaintext credential detected in expected outcome condition; use $${ENV:VAR_NAME} placeholder"
-            )
+            rule_spec_push_issue(mut issues, RuleValidationIssue { code: "plaintext_credential", severity: "error", field: "$ep.condition", message: "Plaintext credential detected in expected outcome condition; use $${ENV:VAR_NAME} placeholder" })
         }
 
         let exp_origin = std.text.ascii_lower_str(exp.origin.trim())
         if exp_origin != "" && !rule_spec_is_valid_origin(exp_origin) {
-            rule_spec_push_issue(
-                mut issues,
-                "invalid_expected_origin",
-                "error",
-                "$ep.origin",
-                "Expected outcome origin must be manual, file_import, or ai_proposed"
-            )
+            rule_spec_push_issue(mut issues, RuleValidationIssue { code: "invalid_expected_origin", severity: "error", field: "$ep.origin", message: "Expected outcome origin must be manual, file_import, or ai_proposed" })
         }
 
         // Protect confirmed business expectations from unconfirmed AI proposals.
@@ -511,38 +386,32 @@ priv fn rule_spec_validate(spec: RuleSpec) -> Vec<RuleValidationIssue> {
             || (spec.confirmed && exp_origin == "ai_proposed" && !exp.confirmed)
 
         if ai_unconfirmed_override {
-            rule_spec_push_issue(
-                mut issues,
-                "unconfirmed_ai_override",
-                "error",
-                ep,
-                "Unconfirmed ai_proposed rule/outcome cannot override a confirmed business expectation"
-            )
+            rule_spec_push_issue(mut issues, RuleValidationIssue { code: "unconfirmed_ai_override", severity: "error", field: ep, message: "Unconfirmed ai_proposed rule/outcome cannot override a confirmed business expectation" })
         }
 
         xi += 1
     }
 
     if rule_spec_contains_plaintext_secret_literal(spec.title) {
-        rule_spec_push_issue(mut issues, "plaintext_credential", "error", "title", "Plaintext credential detected in title")
+        rule_spec_push_issue(mut issues, RuleValidationIssue { code: "plaintext_credential", severity: "error", field: "title", message: "Plaintext credential detected in title" })
     }
     if rule_spec_contains_plaintext_secret_literal(spec.page_or_endpoint) {
-        rule_spec_push_issue(mut issues, "plaintext_credential", "error", "page_or_endpoint", "Plaintext credential detected in page_or_endpoint")
+        rule_spec_push_issue(mut issues, RuleValidationIssue { code: "plaintext_credential", severity: "error", field: "page_or_endpoint", message: "Plaintext credential detected in page_or_endpoint" })
     }
     if rule_spec_contains_plaintext_secret_literal(spec.knowledge_source) {
-        rule_spec_push_issue(mut issues, "plaintext_credential", "error", "knowledge_source", "Plaintext credential detected in knowledge_source")
+        rule_spec_push_issue(mut issues, RuleValidationIssue { code: "plaintext_credential", severity: "error", field: "knowledge_source", message: "Plaintext credential detected in knowledge_source" })
     }
     let pi: u64 = 0
     for pre in spec.preconditions {
         if rule_spec_contains_plaintext_secret_literal(pre) {
-            rule_spec_push_issue(mut issues, "plaintext_credential", "error", "preconditions[$pi]", "Plaintext credential detected in precondition")
+            rule_spec_push_issue(mut issues, RuleValidationIssue { code: "plaintext_credential", severity: "error", field: "preconditions[$pi]", message: "Plaintext credential detected in precondition" })
         }
         pi += 1
     }
     let sei: u64 = 0
     for se in spec.side_effects {
         if rule_spec_contains_plaintext_secret_literal(se) {
-            rule_spec_push_issue(mut issues, "plaintext_credential", "error", "side_effects[$sei]", "Plaintext credential detected in side_effect")
+            rule_spec_push_issue(mut issues, RuleValidationIssue { code: "plaintext_credential", severity: "error", field: "side_effects[$sei]", message: "Plaintext credential detected in side_effect" })
         }
         sei += 1
     }
@@ -566,13 +435,7 @@ priv fn rule_spec_validate_against(proposed: RuleSpec, existing: RuleSpec) -> Ve
         && existing.confirmed
         && proposed.requirement_id.trim() != ""
         && proposed.requirement_id.trim() == existing.requirement_id.trim() {
-        rule_spec_push_issue(
-            mut issues,
-            "unconfirmed_ai_override",
-            "error",
-            "origin",
-            "Unconfirmed ai_proposed rule cannot override confirmed rule $(existing.requirement_id)"
-        )
+        rule_spec_push_issue(mut issues, RuleValidationIssue { code: "unconfirmed_ai_override", severity: "error", field: "origin", message: "Unconfirmed ai_proposed rule cannot override confirmed rule $(existing.requirement_id)" })
     }
     issues
 }

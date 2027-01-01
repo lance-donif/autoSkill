@@ -421,14 +421,14 @@ priv fn serve_load_cached_counts(
         return (true, c, state_cache.status.clone(), .None, "")
     }
     if counts_cache.valid && now_ns >= counts_cache.loaded_ns && (now_ns - counts_cache.loaded_ns) < ttl_ns && cur_fp == counts_cache.fp {
-        return (true, counts_cache.counts.clone(), counts_cache.status.clone(), .None, "")
+        return (true, counts_cache.counts, counts_cache.status.clone(), .None, "")
     }
     let (ok, cnts, st_info, err, msg) = store_load_state_counts_and_status(data_dir, store_mode)
     if ok {
         counts_cache.valid = true
         counts_cache.fp = cur_fp
         counts_cache.loaded_ns = std.sys.Clock.now()
-        counts_cache.counts = cnts.clone()
+        counts_cache.counts = cnts
         counts_cache.status = st_info.clone()
     } else {
         counts_cache.valid = false
@@ -752,17 +752,21 @@ priv fn compute_project_verdict_summary_mode(state: PersistedState, pid: str, ve
             ""
         }
         let api_ver = if c.kind == "api" { canon_api_version(c.api) } else { "" }
-        vcases.push(verdict_case_from_store_cfg(c, case_ver, rec_ver, api_ver, cfg_ver))
+        vcases.push(verdict_case_from_store_cfg(c, VerdictVersions {
+            case_version: case_ver,
+            recording_version: rec_ver,
+            api_version: api_ver,
+            config_version: cfg_ver.clone(),
+        }))
     }
     for r in state.runs {
         if r.project_id != pid { continue }
-        vruns.push(verdict_run_from_store_cfg(
-            r,
-            r.case_version.clone(),
-            r.recording_version.clone(),
-            r.api_version.clone(),
-            r.config_version.clone()
-        ))
+        vruns.push(verdict_run_from_store_cfg(r, VerdictVersions {
+            case_version: r.case_version.clone(),
+            recording_version: r.recording_version.clone(),
+            api_version: r.api_version.clone(),
+            config_version: r.config_version.clone(),
+        }))
     }
     verdict_summarize_cases(pid, vcases, vruns, vrecs)
 }
@@ -1940,7 +1944,18 @@ priv fn build_run_detail_with_evidence(
     (404, "Not Found", "{\"error\":\"run_not_found\"}")
 }
 
-priv fn workbook_response_mode(data_dir: str, pid: str, version_mode: str, evidence_view_mode: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv struct WorkbookQuery {
+    data_dir: str
+    pid: str
+    version_mode: str
+    evidence_view_mode: str
+}
+
+priv fn workbook_response_mode(q: WorkbookQuery) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let data_dir = q.data_dir
+    let pid = q.pid
+    let version_mode = q.version_mode
+    let evidence_view_mode = q.evidence_view_mode
     if !is_valid_id(pid) { return http_json_response(400, "Bad Request", "{\"error\":\"invalid_project_id\"}") }
     let (l_ok, state, l_err, l_msg) = store_load_state_ex(data_dir, "auto")
     if !l_ok { return store_err_http_response(l_err, l_msg) }
@@ -1971,7 +1986,9 @@ priv fn workbook_response_mode(data_dir: str, pid: str, version_mode: str, evide
 priv fn workbook_response(data_dir: str, pid: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } {
     let version_mode = normalize_version_mode(std.sys.Env.var("AUTOSKILL_VERSION_READ_MODE") ?? "")
     let ev_mode = normalize_evidence_view_mode(std.sys.Env.var("AUTOSKILL_EVIDENCE_VIEW_MODE") ?? "")
-    workbook_response_mode(data_dir, pid, version_mode, ev_mode)
+    workbook_response_mode(WorkbookQuery {
+        data_dir: data_dir.clone(), pid: pid.clone(), version_mode: version_mode, evidence_view_mode: ev_mode,
+    })
 }
 
 priv fn store_err_http_response(err: StoreError, msg: str) -> str {
@@ -2456,7 +2473,9 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
                         } else {
                             let pid = extract_project_subpath(req.path, "/report/xlsx")
-                            resp_out = workbook_response_mode(data_dir, pid, version_mode, evidence_view_mode)
+                            resp_out = workbook_response_mode(WorkbookQuery {
+                                data_dir: data_dir.clone(), pid: pid, version_mode: version_mode.clone(), evidence_view_mode: evidence_view_mode.clone(),
+                            })
                         }
                     } else if req.method == "POST" && req.path == "/api/load-tests" {
                         if !validate_request_boundary_ex(req.host, req.origin, req.sec_fetch_site) {
@@ -2763,7 +2782,11 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                     }
                                 } else {
                                     let eff_ik = if hdr_ik != "" { hdr_ik.clone() } else { bdy_ik.clone() }
-                                    let (code, result) = tw_enqueue_task_job(data_dir, tid, eb.project_id, eff_ik, eb.source, eb.priority, eb.timeout_ms, eb.max_attempts)
+                                    let (code, result) = tw_enqueue_task_job(TwEnqueueReq {
+                                        data_dir: data_dir.clone(), task_id: tid, req_project_id: eb.project_id.clone(),
+                                        idem_key: eff_ik, source: eb.source.clone(), priority: eb.priority,
+                                        timeout_ms: eb.timeout_ms, max_attempts: eb.max_attempts,
+                                    })
                                     let reason = if code == 202 { "Accepted" } else if code == 200 { "OK" } else if code == 404 { "Not Found" } else if code == 409 { "Conflict" } else if code == 422 { "Unprocessable Entity" } else if code == 503 { "Service Unavailable" } else { "Error" }
                                     resp_out = http_json_response(code, reason, result)
                                 }
@@ -2863,7 +2886,10 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             let c_kind = url_decode(query_param(req.query, "kind"))
                             let c_after = url_decode(query_param(req.query, "after_id"))
                             let c_lim = parse_page_limit(query_param(req.query, "limit"), 50, 200)
-                            let (c_ok, c_page, c_err, c_msg) = store_query_cases_page(data_dir, store_mode, c_pid, c_fid, c_kind, c_after, c_lim)
+                            let (c_ok, c_page, c_err, c_msg) = store_query_cases_page(StoreCasesQuery {
+                                data_dir: data_dir.clone(), store_mode: store_mode.clone(), project_id: c_pid,
+                                folder_id: c_fid, kind: c_kind, after_id: c_after, limit: c_lim,
+                            })
                             if c_ok {
                                 let data_id = std.path.normalize(data_dir)
                                 resp_out = http_json_response(200, "OK", cases_response_from_v4(c_page, data_id))
@@ -2897,7 +2923,11 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             if bad_cursor {
                                 resp_out = http_json_response(400, "Bad Request", "{\"error\":\"invalid_cursor\"}")
                             } else {
-                                let (r_ok, r_page, r_err, r_msg) = store_query_runs_page(data_dir, store_mode, r_pid, r_status, cursor_ms, r_cid, has_cursor, r_lim)
+                                let (r_ok, r_page, r_err, r_msg) = store_query_runs_page(StoreRunsQuery {
+                                    data_dir: data_dir.clone(), store_mode: store_mode.clone(), project_id: r_pid,
+                                    status_filter: r_status, cursor_ms: cursor_ms, cursor_id: r_cid,
+                                    has_cursor: has_cursor, limit: r_lim,
+                                })
                                 if r_ok {
                                     let data_id = std.path.normalize(data_dir)
                                     resp_out = http_json_response(200, "OK", runs_response_from_v4(r_page, data_id))
@@ -3005,7 +3035,9 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                             resp_out = http_json_response(401, "Unauthorized", "{\"error\":\"invalid_or_missing_bearer_token\"}")
                         } else {
                             let dg_pid = url_decode(extract_project_subpath(req.path, "/design/generate"))
-                            let (dc, ds, dbody) = design_execute_io(data_dir, dg_pid, req.body, store_mode)
+                            let (dc, ds, dbody) = design_execute_io(DesignExecReq {
+                                data_dir: data_dir.clone(), project_id: dg_pid, raw_body: req.body.clone(), store_mode: store_mode.clone(),
+                            })
                             resp_out = http_json_response(dc, ds, dbody)
                         }
                     } else {
@@ -3013,7 +3045,9 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                         let (l_ok, fresh, st_info, l_err, l_msg) = serve_load_cached_state(mut state_cache, data_dir, store_mode, 2_000_000_000, is_get, true)
                         if l_ok {
                             let kb_store_mode = if is_get && st_info.format == "legacy_kv" { "readonly_legacy" } else { store_mode }
-                            let res = kb_live_route(req, fresh, token, data_dir, version_mode, kb_store_mode)
+                            let res = kb_live_route(req, fresh, KbLiveCtx {
+                                token: token.clone(), dir: data_dir.clone(), mode: version_mode.clone(), store_mode: kb_store_mode.clone(),
+                            })
                             resp_out = res.response.clone()
                             if res.dirty {
                                 state_cache.valid = false
@@ -3074,7 +3108,11 @@ priv fn serve_loopback(port: u16, max_requests: u64, data_dir: str) -> u8 needs 
                                         if target_rid_opt is .Some(target_rid) {
                                             if next_st.runs.find_index({ r => r.id == target_rid }) is .Some(ridx) {
                                                 let r = next_st.runs[ridx]
-                                                let (km_ok, _, km_err) = km_record_executed_for_run(data_dir, r.project_id, r.case_id, r.case_version, r.id, r.status, now_iso)
+                                                let (km_ok, _, km_err) = km_record_executed_for_run(KmExecutedRunReq {
+                                                    data_dir: data_dir.clone(), project_id: r.project_id.clone(),
+                                                    case_id: r.case_id.clone(), case_version: r.case_version.clone(),
+                                                    run_id: r.id.clone(), run_status: r.status.clone(), now_iso: now_iso.clone(),
+                                                })
                                                 resp_out = if !km_ok {
                                                     http_json_response(500, "Internal Server Error", "{\"ok\":false,\"error\":\"ku_executed_write_failed\",\"detail\":${std.json.encode(km_err)}}")
                                                 } else {

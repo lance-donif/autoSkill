@@ -148,7 +148,7 @@ priv struct design_eng_Transition {
     cleanup: Vec<str> = []
 }
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 priv struct design_eng_PairwiseStats {
     total_valid_pairs: u64 = 0
     covered_valid_pairs: u64 = 0
@@ -1360,16 +1360,16 @@ priv fn design_eng_pairwise_stats(
                         total_valid += 1
                         let target_a = factors[i].values[vi].trim()
                         let target_b = factors[j].values[vj].trim()
-                        let hit = false
-                        for cas in cases {
+                        let hit = for cas in cases {
                             let opt_ca = design_eng_find_kv_value(cas.test_data, factors[i].name)
                             let opt_cb = design_eng_find_kv_value(cas.test_data, factors[j].name)
                             if opt_ca is .Some(ca) && opt_cb is .Some(cb) {
                                 if ca.trim() == target_a && cb.trim() == target_b {
-                                    hit = true
-                                    break
+                                    break true
                                 }
                             }
+                        } else {
+                            false
                         }
                         if hit { covered_valid += 1 }
                     }
@@ -1567,15 +1567,19 @@ priv fn design_eng_is_valid_source(s: str) -> bool {
     s == "inventory_summary" || s == "rules_only" || s == "ai_assisted" || s == "rules_fallback"
 }
 
+priv struct DesignRespMeta {
+    ok: bool
+    error: str
+    project_id: str
+    design_task_id: str
+    period: str
+    source: str
+    fallback_reason: str
+    ai_error_detail: str
+}
+
 priv fn design_base_response(
-    ok: bool,
-    error: str,
-    project_id: str,
-    design_task_id: str,
-    period: str,
-    source: str,
-    fallback_reason: str,
-    ai_error_detail: str,
+    meta: DesignRespMeta,
     validation_issues: Vec<RuleValidationIssue>,
     errors: Vec<str>,
     kb_refs: Vec<DesignKnowledgeRef>,
@@ -1583,14 +1587,14 @@ priv fn design_base_response(
     forbidden_combos: Vec<DesignForbiddenCombo>
 ) -> DesignGenerateResponse {
     DesignGenerateResponse {
-        ok: ok,
-        error: error.clone(),
-        project_id: project_id.clone(),
-        design_task_id: design_task_id.clone(),
-        period: period.clone(),
-        source: source.clone(),
-        fallback_reason: fallback_reason.clone(),
-        ai_error_detail: ai_error_detail.clone(),
+        ok: meta.ok,
+        error: meta.error.clone(),
+        project_id: meta.project_id.clone(),
+        design_task_id: meta.design_task_id.clone(),
+        period: meta.period.clone(),
+        source: meta.source.clone(),
+        fallback_reason: meta.fallback_reason.clone(),
+        ai_error_detail: meta.ai_error_detail.clone(),
         validation_issues: validation_issues.clone(),
         errors: errors.clone(),
         knowledge_refs: kb_refs.clone(),
@@ -1650,9 +1654,12 @@ priv fn design_generate_core(
         for iss in issues { validation_issues.push(iss.clone()) }
         if rule_spec_has_errors(issues) {
             return design_base_response(
-                false, "rule_validation_failed", req.project_id.clone(), task_id, period,
-                eff_source, eff_fallback, eff_detail, validation_issues,
-                ["rule_validation_failed"], kb_refs.clone(), preconditions, forbidden
+                DesignRespMeta {
+                    ok: false, error: "rule_validation_failed", project_id: req.project_id.clone(),
+                    design_task_id: task_id.clone(), period: period.clone(),
+                    source: eff_source.clone(), fallback_reason: eff_fallback.clone(), ai_error_detail: eff_detail.clone(),
+                },
+                validation_issues, ["rule_validation_failed"], kb_refs, preconditions, forbidden
             )
         }
         if default_src == "" {
@@ -1886,9 +1893,12 @@ priv fn design_generate_core(
     }
     if errors.len() > 0 {
         let resp = design_base_response(
-            false, errors[0].clone(), req.project_id.clone(), task_id, period,
-            eff_source, eff_fallback, eff_detail, validation_issues,
-            errors, kb_refs.clone(), preconditions, forbidden
+            DesignRespMeta {
+                ok: false, error: errors[0].clone(), project_id: req.project_id.clone(),
+                design_task_id: task_id.clone(), period: period.clone(),
+                source: eff_source.clone(), fallback_reason: eff_fallback.clone(), ai_error_detail: eff_detail.clone(),
+            },
+            validation_issues, errors, kb_refs, preconditions, forbidden
         )
         resp.uncompletable_pairs = uncompletable
         resp.knowledge_summary = kb_summary
@@ -1898,9 +1908,12 @@ priv fn design_generate_core(
 
     // Re-number primary draft IDs deterministically if generated cases exist.
     let resp = design_base_response(
-        true, "", req.project_id.clone(), task_id, period,
-        eff_source, eff_fallback, eff_detail, validation_issues,
-        [], kb_refs.clone(), preconditions, forbidden
+        DesignRespMeta {
+            ok: true, error: "", project_id: req.project_id.clone(),
+            design_task_id: task_id.clone(), period: period.clone(),
+            source: eff_source.clone(), fallback_reason: eff_fallback.clone(), ai_error_detail: eff_detail.clone(),
+        },
+        validation_issues, [], kb_refs, preconditions, forbidden
     )
     resp.total = cases.len()
     resp.cases = cases

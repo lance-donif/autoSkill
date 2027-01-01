@@ -21,7 +21,7 @@
 - **核心技术栈**：Blood `0.0.28` + `clang` + `lld` + Node.js `>=24.15.0` + `agent-browser`（浏览器子进程，通过 `AUTOSKILL_BROWSER_CLI_BIN` 指定）
 - **环境变量**：若 `blood` 不在 `PATH`，使用 `BLOOD_HOME=/tmp/blood-home`、`BLOOD_CC=clang` 与 `/tmp/blood-home/bin/blood`；数据库目录通过 `AUTOSKILL_DATA_DIR` 指定（默认 `<tmp>/autoskill-blood-data`）
 - **拉取依赖**：`blood pkg fetch`（升级用 `blood pkg update` + `blood rewrite --to <ver>`）
-- **静态检查与门禁**：`blood check` / `blood lint`（或 `./scripts/check.sh gate`）
+- **静态检查与门禁**：`blood check` / `blood lint`（或 `./scripts/check.sh gate`；**`blood lint` 必须同时保持 `errors=0`、`warnings=0`、`advice=0`**，`./scripts/check.sh lint|gate` 已强制拦截非零建议数）
 - **单元测试**：`blood test --timeout 30`（默认自动命中 verdict 缓存；排查慢用例用 `--slowest 15` 与 `BLOOD_TEST_PROFILE=1`）
 - **50-seed 属性测试（PBT，质量不变且提速百倍）**：**默认用原生编译引擎** `BLOOD_TEST_TIMEOUT_MS=30000 blood test --engine native --seeds 0:50 -k "pbt:"`（`./scripts/check.sh pbt`，与 VM 相同的 39 项 × 50 seeds = 1,950 组用例，避免在字节码解释器里硬跑大循环；注意 `--seeds` 模式用环境变量 `BLOOD_TEST_TIMEOUT_MS` 设全局超时，不支持裸 `--timeout 30`；仅在需要 `--trace` 单步回放定位反例时改用 `--engine vm`）
 - **非 release 运行**：`blood run autoskill_bin.main -- <subcommand> ...`（**除非用户明确要求，不要自动跑 `blood build --release`**）

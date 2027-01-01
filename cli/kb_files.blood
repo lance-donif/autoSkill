@@ -415,7 +415,48 @@ priv fn kb_file_collect_md_files(root: str, cur_rel: str, mut out: Vec<str>, dep
 }
 
 // Scans active (non-archived) Markdown files for another document with the same `id`.
-priv fn kb_file_find_duplicate_id(data_dir: str, project_id: str, doc_id: str, exclude_rel_path: str) -> Option<str> needs { std.sys.Fs } {
+priv struct KbDupQuery {
+    data_dir: str
+    project_id: str
+    doc_id: str
+    exclude_rel_path: str
+}
+
+priv struct KbSaveReq {
+    data_dir: str
+    project_id: str
+    rel_path: str
+    content: str
+    expected_revision: str
+}
+
+priv struct KbRenameReq {
+    data_dir: str
+    project_id: str
+    old_rel_path: str
+    new_rel_path: str
+    expected_revision: str
+}
+
+priv struct KbArchiveReq {
+    data_dir: str
+    project_id: str
+    rel_path: str
+    expected_revision: str
+}
+
+priv struct KbRestoreReq {
+    data_dir: str
+    project_id: str
+    archive_rel_path: str
+    target_rel_path: str
+}
+
+priv fn kb_file_find_duplicate_id(q: KbDupQuery) -> Option<str> needs { std.sys.Fs } {
+    let data_dir = q.data_dir
+    let project_id = q.project_id
+    let doc_id = q.doc_id
+    let exclude_rel_path = q.exclude_rel_path
     let target_id = doc_id.trim()
     if target_id == "" { return .None }
     let .Some(root) = kb_file_root(data_dir, project_id) else { return .None }
@@ -459,13 +500,12 @@ priv fn kb_file_check_revision(cur_rev: str, expected_revision: str, path: str) 
 //   `content_revision` (or `"new"` when creating), returns HTTP-like `status: 409`.
 // - Rejects duplicate `id` across active docs with `status: 409`.
 // - Rejects non-`.md` paths, traversal paths, symlinks, and content > 2 MiB.
-priv fn kb_file_save_checked(
-    data_dir: str,
-    project_id: str,
-    rel_path: str,
-    content: str,
-    expected_revision: str,
-) -> KbFileResult needs { std.sys.Fs } {
+priv fn kb_file_save_checked(req: KbSaveReq) -> KbFileResult needs { std.sys.Fs } {
+    let data_dir = req.data_dir
+    let project_id = req.project_id
+    let rel_path = req.rel_path
+    let content = req.content
+    let expected_revision = req.expected_revision
     let .Some(clean_rel) = kb_file_validate_rel_path(rel_path) else {
         return kb_file_fail(400, "invalid_path", rel_path)
     }
@@ -480,7 +520,7 @@ priv fn kb_file_save_checked(
     }
     let parsed = kb_file_parse_doc(content)
     if !kb_file_is_archive_path(clean_rel) && parsed.meta.id != "" {
-        if kb_file_find_duplicate_id(data_dir, project_id, parsed.meta.id, clean_rel) is .Some(dup_rel) {
+        if kb_file_find_duplicate_id(KbDupQuery { data_dir: data_dir.clone(), project_id: project_id.clone(), doc_id: parsed.meta.id.clone(), exclude_rel_path: clean_rel.clone() }) is .Some(dup_rel) {
             return KbFileResult {
                 ok: false,
                 status: 409,
@@ -528,13 +568,12 @@ priv fn kb_file_save_checked(
 }
 
 // Renames a managed Markdown file while preserving its frontmatter `id`.
-priv fn kb_file_rename(
-    data_dir: str,
-    project_id: str,
-    old_rel_path: str,
-    new_rel_path: str,
-    expected_revision: str,
-) -> KbFileResult needs { std.sys.Fs } {
+priv fn kb_file_rename(req: KbRenameReq) -> KbFileResult needs { std.sys.Fs } {
+    let data_dir = req.data_dir
+    let project_id = req.project_id
+    let old_rel_path = req.old_rel_path
+    let new_rel_path = req.new_rel_path
+    let expected_revision = req.expected_revision
     let .Some(clean_old) = kb_file_validate_rel_path(old_rel_path) else {
         return kb_file_fail(400, "invalid_old_path", old_rel_path)
     }
@@ -582,7 +621,7 @@ priv fn kb_file_rename(
     }
     let parsed = kb_file_parse_doc(existing)
     if parsed.meta.id != "" {
-        if kb_file_find_duplicate_id(data_dir, project_id, parsed.meta.id, clean_old) is .Some(dup_rel) {
+        if kb_file_find_duplicate_id(KbDupQuery { data_dir: data_dir.clone(), project_id: project_id.clone(), doc_id: parsed.meta.id.clone(), exclude_rel_path: clean_old.clone() }) is .Some(dup_rel) {
             return KbFileResult {
                 ok: false,
                 status: 409,
@@ -634,12 +673,11 @@ priv fn kb_file_unique_archive_rel(data_dir: str, project_id: str, clean_rel: st
 }
 
 // Recoverable deletion: moves the Markdown file into `.archive/` instead of unlinking permanently.
-priv fn kb_file_archive_delete(
-    data_dir: str,
-    project_id: str,
-    rel_path: str,
-    expected_revision: str,
-) -> KbFileResult needs { std.sys.Fs } {
+priv fn kb_file_archive_delete(req: KbArchiveReq) -> KbFileResult needs { std.sys.Fs } {
+    let data_dir = req.data_dir
+    let project_id = req.project_id
+    let rel_path = req.rel_path
+    let expected_revision = req.expected_revision
     let .Some(clean_rel) = kb_file_validate_rel_path(rel_path) else {
         return kb_file_fail(400, "invalid_path", rel_path)
     }
@@ -691,12 +729,11 @@ priv fn kb_file_archive_delete(
 }
 
 // Restores an archived Markdown document back to an active path inside the knowledge root.
-priv fn kb_file_restore_archived(
-    data_dir: str,
-    project_id: str,
-    archive_rel_path: str,
-    target_rel_path: str,
-) -> KbFileResult needs { std.sys.Fs } {
+priv fn kb_file_restore_archived(req: KbRestoreReq) -> KbFileResult needs { std.sys.Fs } {
+    let data_dir = req.data_dir
+    let project_id = req.project_id
+    let archive_rel_path = req.archive_rel_path
+    let target_rel_path = req.target_rel_path
     let .Some(clean_arch) = kb_file_validate_rel_path(archive_rel_path) else {
         return kb_file_fail(400, "invalid_archive_path", archive_rel_path)
     }
@@ -732,7 +769,7 @@ priv fn kb_file_restore_archived(
     }
     let parsed = kb_file_parse_doc(content)
     if parsed.meta.id != "" {
-        if kb_file_find_duplicate_id(data_dir, project_id, parsed.meta.id, "") is .Some(dup_rel) {
+        if kb_file_find_duplicate_id(KbDupQuery { data_dir: data_dir.clone(), project_id: project_id.clone(), doc_id: parsed.meta.id.clone(), exclude_rel_path: "" }) is .Some(dup_rel) {
             return KbFileResult {
                 ok: false,
                 status: 409,

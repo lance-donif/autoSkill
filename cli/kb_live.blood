@@ -51,7 +51,7 @@ priv fn kb_prepare(dir: str, pid: str, legacy: Vec<KnowledgeItem>) -> bool needs
         let path = std.path.join(root, rel)
         let rev = kb_file_content_revision(item.content)
         if !kb_file_exists_any(path) {
-            if !kb_file_save_checked(dir, pid, rel, item.content, "new").ok { return false }
+            if !kb_file_save_checked(KbSaveReq { data_dir: dir.clone(), project_id: pid.clone(), rel_path: rel.clone(), content: item.content.clone(), expected_revision: "new" }).ok { return false }
         }
         let .Some(raw) = kb_file_read_checked(path) else { return false }
         let actual = kb_file_content_revision(raw)
@@ -106,12 +106,12 @@ priv fn kb_apply_one(dir: str, before: Vec<KnowledgeItem>, after: Vec<KnowledgeI
             rev = kb_file_content_revision(before[i].content)
         }
         if !kb_live_path(dir, k.project_id, k.id) || !kb_prepare(dir, k.project_id, before) { return kb_file_fail(400, "invalid_path", k.id) }
-        return kb_file_save_checked(dir, k.project_id, kb_rel(k.id), k.content, rev)
+        return kb_file_save_checked(KbSaveReq { data_dir: dir.clone(), project_id: k.project_id.clone(), rel_path: kb_rel(k.id), content: k.content.clone(), expected_revision: rev.clone() })
     }
     for k in before {
         if !after.any({ n => n.id == k.id && n.project_id == k.project_id }) {
             if !kb_live_path(dir, k.project_id, k.id) || !kb_safe_path(dir, "projects/${k.project_id}/knowledge/.archive/${kb_rel(k.id)}", false) { return kb_file_fail(400, "invalid_path", k.id) }
-            return kb_file_archive_delete(dir, k.project_id, kb_rel(k.id), kb_file_content_revision(k.content))
+            return kb_file_archive_delete(KbArchiveReq { data_dir: dir.clone(), project_id: k.project_id.clone(), rel_path: kb_rel(k.id), expected_revision: kb_file_content_revision(k.content) })
         }
     }
     KbFileResult { ok: true, status: 200 }
@@ -270,7 +270,18 @@ priv fn kb_live_search(dir: str, items: Vec<KnowledgeItem>, pid: str, query: str
     "$fields,\"route_used\":${std.json.encode(typed.route_used)},\"degraded\":${typed.degraded},\"reason\":${std.json.encode(typed.reason)},\"native\":${typed.native},\"supplemental\":${typed.supplemental}}"
 }
 
-priv fn kb_live_route(req: HttpRequest, stored: PersistedState, token: str, dir: str, mode: str, store_mode: str) -> RouteResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv struct KbLiveCtx {
+    token: str
+    dir: str
+    mode: str
+    store_mode: str
+}
+
+priv fn kb_live_route(req: HttpRequest, stored: PersistedState, ctx: KbLiveCtx) -> RouteResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let token = ctx.token
+    let dir = ctx.dir
+    let mode = ctx.mode
+    let store_mode = ctx.store_mode
     let p = req.path
     if !(p.starts_with("/api/knowledge") || p.starts_with("/api/project-materials/") || p.starts_with("/api/projects/") && p.contains("/knowledge")) {
         return route_request_with_mode(req, stored, token, dir, mode)

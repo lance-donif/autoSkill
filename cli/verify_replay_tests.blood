@@ -307,8 +307,8 @@ impl verify.Model<ReplayExitState, ReplayExitAct> for ReplayExitModel {
     }
     fn check(_m: Self, s: ReplayExitState, mut broken: Vec<verify.FailureId>) {
         let body = replay_exit_sample_body(s.body_kind)
-        let (out_code, triggered, out_body) = replay_exit_apply_report(s.code, body.clone(), s.exported)
-        let (alt_code, alt_triggered, _) = replay_exit_apply_report(s.code, body.clone(), !s.exported)
+        let (out_code, triggered, out_body) = replay_exit_apply_report(s.code, body, s.exported)
+        let (alt_code, alt_triggered, _) = replay_exit_apply_report(s.code, body, !s.exported)
 
         if out_code != s.code || alt_code != s.code {
             broken.push(verify.FailureId.invariant("mod_replay_exit", verify.FailureKind.Custom("exit_code_mutated")))

@@ -240,7 +240,7 @@ test "mod_kb: kb_upsert redacts secrets and neutralizes scripts" {
             title: "Hdr $secret",
             content: "Msg $secret$tail",
         })
-        let twice = kb_upsert(mut st, once.clone())
+        let twice = kb_upsert(mut st, once)
         let clean_ok = !once.title.contains("SECRET:A")
             && !once.title.contains("tok_secret_42")
             && !once.category.contains("SECRET:A")

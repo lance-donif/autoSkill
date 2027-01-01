@@ -233,7 +233,7 @@ priv fn ab_command_for_resolution(res: ab_BinResolution) -> std.sys.Command need
             return cmd
         }
     }
-    std.sys.command(res.bin.clone())
+    std.sys.command(res.bin)
 }
 
 priv fn ab_env() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -750,7 +750,22 @@ priv fn ab_force_close(session: str) needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     if code != 0 { ab_kill_stuck_daemon(session) }
 }
 
-priv fn ab_daemon_pid_candidates(session: str, socket_dir: str, xdg_runtime_dir: str, home: str, userprofile: str, windows: bool) -> Vec<str> {
+priv struct AbDaemonEnv {
+    session: str
+    socket_dir: str
+    xdg_runtime_dir: str
+    home: str
+    userprofile: str
+    windows: bool
+}
+
+priv fn ab_daemon_pid_candidates(env: AbDaemonEnv) -> Vec<str> {
+    let session = env.session
+    let socket_dir = env.socket_dir
+    let xdg_runtime_dir = env.xdg_runtime_dir
+    let home = env.home
+    let userprofile = env.userprofile
+    let windows = env.windows
     let safe_session = if session.trim() == "" { "default" } else { session.trim() }
     let candidates: Vec<str> = []
     if socket_dir.trim() != "" {
@@ -907,14 +922,14 @@ priv fn ab_run_signal_cmd(prog: str, args: Vec<str>) -> bool needs { std.sys.Pro
 priv fn ab_kill_stuck_daemon(session: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let trimmed_session = session.trim()
     if trimmed_session != "" && !is_valid_id(trimmed_session) { return }
-    let candidates = ab_daemon_pid_candidates(
-        session,
-        std.sys.Env.var_non_empty("AGENT_BROWSER_SOCKET_DIR") ?? "",
-        std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? "",
-        std.sys.Env.var_non_empty("HOME") ?? "",
-        std.sys.Env.var_non_empty("USERPROFILE") ?? "",
-        std.os.target() is .Windows,
-    )
+    let candidates = ab_daemon_pid_candidates(AbDaemonEnv {
+        session: session.clone(),
+        socket_dir: std.sys.Env.var_non_empty("AGENT_BROWSER_SOCKET_DIR") ?? "",
+        xdg_runtime_dir: std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? "",
+        home: std.sys.Env.var_non_empty("HOME") ?? "",
+        userprofile: std.sys.Env.var_non_empty("USERPROFILE") ?? "",
+        windows: std.os.target() is .Windows,
+    })
     for path in candidates {
         if !(std.sys.Fs.exists(path) ?? false) { continue }
         let raw = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => return, std.Malformed { .. } => return }
@@ -1438,7 +1453,7 @@ priv fn ab_ensure_private_state_dir(data_dir: str, project_id: str, run_id: str)
     .Some(d2)
 }
 
-priv fn ab_chmod_private_file(path: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn ab_chmod_private_file(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     if std.os.target() is .Windows { return true }
     if path.trim() == "" || !(std.sys.Fs.exists(path) ?? false) { return false }
     let cmd = std.sys.command("chmod")
@@ -1495,9 +1510,10 @@ priv fn ab_build_switch_role_commands(ctx: ab_FlowContext, target_role: str) -> 
 priv fn ab_commit_switch_role(mut ctx: ab_FlowContext, target_role: str, next_session: str) {
     let r = target_role.trim()
     if !is_valid_id(r) || !is_valid_id(next_session) { return }
-    let seen = false
-    for existing in ctx.active_roles {
-        if existing == next_session { seen = true; break }
+    let seen = for existing in ctx.active_roles {
+        if existing == next_session { break true }
+    } else {
+        false
     }
     if !seen { ctx.active_roles.push(next_session.clone()) }
     ctx.current_role = r.clone()
@@ -1794,7 +1810,20 @@ priv fn ab_multi_query_js(by: str, target: str) -> str {
     "[]"
 }
 
-priv fn ab_pre_action_probe_locator_js(by: str, target: str, action: str, expected_url: str, expected_gen: u64) -> str {
+priv struct AbProbeLocatorSpec {
+    by: str
+    target: str
+    action: str
+    expected_url: str
+    expected_gen: u64
+}
+
+priv fn ab_pre_action_probe_locator_js(spec: AbProbeLocatorSpec) -> str {
+    let by = spec.by
+    let target = spec.target
+    let action = spec.action
+    let expected_url = spec.expected_url
+    let expected_gen = spec.expected_gen
     let (frames, leaf) = ab_split_frame_chain(target)
     let multi_q = ab_multi_query_js(by, leaf)
     let loc_expr = if frames.len() > 0 {
@@ -1891,7 +1920,18 @@ priv fn ab_parse_pre_action_probe(raw: str) -> ab_PreCheckResult {
     ab_PreCheckResult { status: .StaleOrMissing, ok: false, code: "locator_not_found", detail: scrub_text(trimmed, 200u64) }
 }
 
-priv fn ab_logical_step_key(action: str, by: str, target: str, value: str) -> str {
+priv struct AbLogicalStep {
+    action: str
+    by: str
+    target: str
+    value: str
+}
+
+priv fn ab_logical_step_key(step: AbLogicalStep) -> str {
+    let action = step.action
+    let by = step.by
+    let target = step.target
+    let value = step.value
     let act = std.text.ascii_lower_str(action.trim())
     let b = std.text.ascii_lower_str(by.trim())
     let t_raw = target.trim()
@@ -2662,16 +2702,24 @@ priv fn ab_is_commit_action(act: str, tgt: str) -> bool {
         || lt.contains("buy") || lt.contains("checkout") || lt.contains("delete")
 }
 
-priv fn ab_np_record(
-    mut tracker: ab_NoProgressTracker,
-    action: str,
-    target: str,
-    url: str,
-    snap_hash: str,
-    business_changed: bool,
-    error_code: str,
-    is_wait_or_read: bool,
-) -> (bool, str, str) {
+priv struct AbNpEvent {
+    action: str
+    target: str
+    url: str
+    snap_hash: str
+    business_changed: bool
+    error_code: str
+    is_wait_or_read: bool
+}
+
+priv fn ab_np_record(mut tracker: ab_NoProgressTracker, ev: AbNpEvent) -> (bool, str, str) {
+    let action = ev.action
+    let target = ev.target
+    let url = ev.url
+    let snap_hash = ev.snap_hash
+    let business_changed = ev.business_changed
+    let error_code = ev.error_code
+    let is_wait_or_read = ev.is_wait_or_read
     tracker.total_ops += 1u64
     let act = std.text.ascii_lower_str(action.trim())
     let tgt = target.trim()
@@ -2754,6 +2802,7 @@ priv fn ab_np_record(
     if !is_wait_or_read {
         tracker.last_dead_locator = ""
         tracker.dead_locator_count = 0u64
+        tracker.idle_count = 0u64
     }
 
     let hlen = tracker.url_history.len()

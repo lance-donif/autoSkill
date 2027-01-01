@@ -358,31 +358,26 @@ priv fn verdict_run_from_store(
     }
 }
 
-priv fn verdict_case_from_store_cfg(
-    c: CaseItem,
-    case_version: str,
-    recording_version: str,
-    api_version: str,
+priv struct VerdictVersions {
+    case_version: str
+    recording_version: str
+    api_version: str
     config_version: str
-) -> VerdictCaseSnapshot {
+}
+
+priv fn verdict_case_from_store_cfg(c: CaseItem, vers: VerdictVersions) -> VerdictCaseSnapshot {
     VerdictCaseSnapshot {
         case_id: c.id.clone(),
         project_id: c.project_id.clone(),
         kind: c.kind.clone(),
-        case_version: case_version.clone(),
-        recording_version: recording_version.clone(),
-        api_version: api_version.clone(),
-        config_version: config_version.clone()
+        case_version: vers.case_version.clone(),
+        recording_version: vers.recording_version.clone(),
+        api_version: vers.api_version.clone(),
+        config_version: vers.config_version.clone()
     }
 }
 
-priv fn verdict_run_from_store_cfg(
-    r: RunItem,
-    case_version: str,
-    recording_version: str,
-    api_version: str,
-    config_version: str
-) -> VerdictRunEvidence {
+priv fn verdict_run_from_store_cfg(r: RunItem, vers: VerdictVersions) -> VerdictRunEvidence {
     VerdictRunEvidence {
         run_id: r.id.clone(),
         project_id: r.project_id.clone(),
@@ -391,10 +386,10 @@ priv fn verdict_run_from_store_cfg(
         reason: r.reason.clone(),
         kind: r.kind.clone(),
         recording_id: r.recording_id.clone(),
-        case_version: case_version.clone(),
-        recording_version: recording_version.clone(),
-        api_version: api_version.clone(),
-        config_version: config_version.clone()
+        case_version: vers.case_version.clone(),
+        recording_version: vers.recording_version.clone(),
+        api_version: vers.api_version.clone(),
+        config_version: vers.config_version.clone()
     }
 }
 

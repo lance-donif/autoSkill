@@ -645,8 +645,8 @@ test "verify: inventory control_id idempotent and snapshot isolated per project"
     verify.property(verify.TrialOptions { name: "inv_isolation", seed: 801u64, trials: 80u64 }) { mut t =>
         let sel = ["button.save", "#login", "input[name='email']"][t.pick(3)]
         let ctrl = InvControlInput { control_id: "", page_id: "", selector: sel.clone(), label: "Act", control_kind: "button" }
-        let id1 = inventory_control_id("home", ctrl.clone())
-        let id2 = inventory_control_id("home", ctrl.clone())
+        let id1 = inventory_control_id("home", ctrl)
+        let id2 = inventory_control_id("home", ctrl)
         let st = empty_state()
         let _ = upsert_project(mut st, ProjectItem { id: "ip1", name: "IP1", base_url: "http://127.0.0.1:8787" })
         let _ = upsert_project(mut st, ProjectItem { id: "ip2", name: "IP2", base_url: "http://127.0.0.1:8787" })

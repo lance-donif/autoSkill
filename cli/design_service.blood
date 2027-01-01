@@ -549,7 +549,18 @@ priv fn design_query_min_period(mut db: bsqlite.Database, sql: str, project_id: 
     if km_is_valid_period(p) { .Some(p.clone()) } else { .None }
 }
 
-priv fn design_resolve_adopted_period(mut db: bsqlite.Database, project_id: str, task_id: str, requested: str, fallback_iso: str) -> (bool, str, str) needs { std.sys.Fs } {
+priv struct DesignPeriodQuery {
+    project_id: str
+    task_id: str
+    requested: str
+    fallback_iso: str
+}
+
+priv fn design_resolve_adopted_period(mut db: bsqlite.Database, q: DesignPeriodQuery) -> (bool, str, str) needs { std.sys.Fs } {
+    let project_id = q.project_id
+    let task_id = q.task_id
+    let requested = q.requested
+    let fallback_iso = q.fallback_iso
     let req_p = requested.trim()
     if req_p != "" {
         if !km_is_valid_period(req_p) {
@@ -659,7 +670,10 @@ priv fn design_validate_and_insert_adopted_tx(
     if !store_table_exists(mut db, "autoskill_knowledge_usage") {
         return (false, 503u16, "ku_table_missing")
     }
-    let (per_ok, period, per_err) = design_resolve_adopted_period(mut db, project_id, task_id, meta.period, now_iso)
+    let (per_ok, period, per_err) = design_resolve_adopted_period(mut db, DesignPeriodQuery {
+        project_id: project_id.clone(), task_id: task_id.clone(),
+        requested: meta.period.clone(), fallback_iso: now_iso.clone(),
+    })
     if !per_ok {
         return (false, 400u16, per_err)
     }
@@ -689,7 +703,7 @@ priv fn design_validate_and_insert_adopted_tx(
             return (false, 422u16, "adoption_without_hit_snippet")
         }
         let row = StoreKuRow {
-            event_id: store_compute_ku_event_id(project_id.trim(), period, task_id, "adopted", kid, kver, sid, case_item.id.trim(), cver, ""),
+            event_id: store_compute_ku_event_id(StoreKuEventKey { project_id: project_id.trim(), period: period.clone(), task_id: task_id.clone(), action_kind: "adopted", knowledge_id: kid.clone(), knowledge_version: kver.clone(), snippet_id: sid.clone(), case_id: case_item.id.trim(), case_version: cver.clone(), run_id: "" }),
             task_id: task_id.clone(),
             period: period.clone(),
             project_id: project_id.trim().clone(),
@@ -893,12 +907,18 @@ priv fn design_build_legacy_summary_json(state: PersistedState, pid: str) -> str
 // Lock order: `.kb.lock` BEFORE `bsqlite`.
 // ----------------------------------------------------------------------------
 
-priv fn design_execute_io(
-    data_dir: str,
-    pid: str,
-    raw_body: str,
+priv struct DesignExecReq {
+    data_dir: str
+    project_id: str
+    raw_body: str
     store_mode: str
-) -> (u64, str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } {
+}
+
+priv fn design_execute_io(exec_req: DesignExecReq) -> (u64, str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } {
+    let data_dir = exec_req.data_dir
+    let pid = exec_req.project_id
+    let raw_body = exec_req.raw_body
+    let store_mode = exec_req.store_mode
     if !is_valid_id(pid) {
         return (400, "Bad Request", "{\"error\":\"invalid_project_id\"}")
     }
@@ -1022,7 +1042,7 @@ priv fn design_execute_io(
     let hit_n: u64 = 0
     for kr in kb_refs {
         ku_rows.push(StoreKuRow {
-            event_id: store_compute_ku_event_id(pid, req.period, req.design_task_id, "retrieved", kr.knowledge_id, kr.knowledge_version, kr.snippet_id, "", "", ""),
+            event_id: store_compute_ku_event_id(StoreKuEventKey { project_id: pid.clone(), period: req.period.clone(), task_id: req.design_task_id.clone(), action_kind: "retrieved", knowledge_id: kr.knowledge_id.clone(), knowledge_version: kr.knowledge_version.clone(), snippet_id: kr.snippet_id.clone(), case_id: "", case_version: "", run_id: "" }),
             task_id: req.design_task_id.clone(),
             period: req.period.clone(),
             project_id: pid.clone(),
@@ -1042,7 +1062,7 @@ priv fn design_execute_io(
             || (source == "ai_assisted" && out_refs.any({ cr => cr.knowledge_id == kr.knowledge_id && cr.snippet_id == kr.snippet_id }))
         if is_hit {
             ku_rows.push(StoreKuRow {
-                event_id: store_compute_ku_event_id(pid, req.period, req.design_task_id, "hit", kr.knowledge_id, kr.knowledge_version, kr.snippet_id, "", "", ""),
+                event_id: store_compute_ku_event_id(StoreKuEventKey { project_id: pid.clone(), period: req.period.clone(), task_id: req.design_task_id.clone(), action_kind: "hit", knowledge_id: kr.knowledge_id.clone(), knowledge_version: kr.knowledge_version.clone(), snippet_id: kr.snippet_id.clone(), case_id: "", case_version: "", run_id: "" }),
                 task_id: req.design_task_id.clone(),
                 period: req.period.clone(),
                 project_id: pid.clone(),
@@ -1154,7 +1174,10 @@ priv fn design_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Fs, std.
         if period != "" { req.period = period }
         if ai_mode != "" { req.ai_mode = ai_mode }
         if pid != "" {
-            let (code, _, body) = design_execute_io(data_dir, pid, std.json.encode(req), "auto")
+            let (code, _, body) = design_execute_io(DesignExecReq {
+                data_dir: data_dir.clone(), project_id: pid.clone(),
+                raw_body: std.json.encode(req), store_mode: "auto",
+            })
             let _ = write_json_line(body)
             return if code == 200 { 0 } else { 1 }
         }

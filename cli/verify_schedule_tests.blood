@@ -33,7 +33,7 @@ test "mod_schedule: next_task_time weekly Sunday and daily advance strictly" {
             let start = std.time.parse_rfc3339("2026-12-26T23:00:00Z") ?? return false
             let due = std.time.parse_rfc3339("2026-12-27T01:00:00Z") ?? return false
             let sunday_rule = TaskRule { kind: "weekly", time: "09:00", days: [6] }
-            let sunday_first = next_task_time(sunday_rule.clone(), start.ns) == .Some(due.ns)
+            let sunday_first = next_task_time(sunday_rule, start.ns) == .Some(due.ns)
             let sunday_next = next_task_time(sunday_rule, due.ns) == .Some(due.ns + 604_800_000_000_000)
 
             let daily_local_first = next_task_time(TaskRule { kind: "daily", timezone: "local", time: "01:00" }, start.ns) == .Some(due.ns)
@@ -42,7 +42,7 @@ test "mod_schedule: next_task_time weekly Sunday and daily advance strictly" {
             let tz = ["UTC", "Asia/Shanghai", "local"][t.pick(3)]
             let tm = ["00:00", "01:00", "12:30", "23:59"][t.pick(4)]
             let d_rule = TaskRule { kind: "daily", timezone: tz.clone(), time: tm.clone() }
-            let daily_strict = match next_task_time(d_rule.clone(), start.ns) {
+            let daily_strict = match next_task_time(d_rule, start.ns) {
                 .Some(n1) => {
                     n1 > start.ns && match next_task_time(d_rule, n1) {
                         .Some(n2) => n2 > n1,
@@ -256,7 +256,7 @@ impl verify.Model<BatchDedupState, BatchDedupAct> for BatchDedupModel {
             BatchDedupAct.RunBRc1 => ("p_b", 1u64),
             BatchDedupAct.RunBRc2 => ("p_b", 2u64),
         }
-        let (next, _pids, _added) = batch_step_apply(s, pid.clone(), rc)
+        let (next, _pids, _added) = batch_step_apply(s, pid, rc)
         Option.Some { value: next }
     }
     fn check(_m: Self, s: BatchDedupState, mut broken: Vec<verify.FailureId>) {
@@ -432,7 +432,7 @@ impl verify.Model<SchedRuleState, SchedRuleAct> for SchedRuleModel {
                 else { false }
             let expect_prepare_ok = is_manual || expect_next_some
 
-            let due_opt = next_task_time(rule.clone(), start.ns)
+            let due_opt = next_task_time(rule, start.ns)
             let due_ok = match due_opt {
                 .Some(ns) => expect_next_some && ns > start.ns,
                 .None => !expect_next_some,

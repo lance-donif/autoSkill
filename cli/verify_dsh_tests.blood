@@ -123,21 +123,21 @@ impl verify.Model<DshSecState, DshSecAct> for DshSecModel {
     fn check(_m: Self, s: DshSecState, mut broken: Vec<verify.FailureId>) {
         let method = dsh_sec_method(s.method_idx)
         let host = dsh_sec_host(s.host_idx)
-        let origin = dsh_sec_origin(host.clone(), s.origin_idx)
+        let origin = dsh_sec_origin(host, s.origin_idx)
         let expected_tok = "dsh_tok_0123456789abcdef"
         let auth = dsh_sec_auth(expected_tok, s.auth_idx)
         let asset_path = dsh_sec_asset_path(s.path_idx)
 
         let is_loop = s.host_idx < 2u8
         let same_origin_ok = s.origin_idx < 2u8
-        let boundary_ok = validate_request_boundary(host.clone(), origin.clone())
+        let boundary_ok = validate_request_boundary(host, origin)
         let is_write = method == "POST"
-        let bearer_ok = verify_host_bearer(expected_tok, auth.clone())
+        let bearer_ok = verify_host_bearer(expected_tok, auth)
         let auth_allowed = !is_write || bearer_ok
         let allow_req = boundary_ok && auth_allowed
-        let resolved = resolve_ui_asset_path("frontend", asset_path.clone())
+        let resolved = resolve_ui_asset_path("frontend", asset_path)
 
-        if is_loopback_host(host.clone()) != is_loop {
+        if is_loopback_host(host) != is_loop {
             broken.push(verify.FailureId.invariant("dsh_sec", verify.FailureKind.Custom("loopback_mismatch")))
         }
         if !is_loop && allow_req {
@@ -276,11 +276,11 @@ impl verify.Model<DshEntryState, DshEntryAct> for DshEntryModel {
     fn check(_m: Self, s: DshEntryState, mut broken: Vec<verify.FailureId>) {
         let entry = dsh_entry_name(s.platform_idx)
         let ws = dsh_workspace(s.ws_idx)
-        let args = dsh_build_spawn_args(s.launcher_idx, 8787u64, ws.clone())
+        let args = dsh_build_spawn_args(s.launcher_idx, 8787u64, ws)
         let base_len: u64 = if s.launcher_idx == 1u8 { 5u64 } else { 2u64 }
         let want_len: u64 = if ws != "" { base_len + 2u64 } else { base_len }
-        let quoted_entry = json_escape(entry.clone())
-        let quoted_ws = json_escape(ws.clone())
+        let quoted_entry = json_escape(entry)
+        let quoted_ws = json_escape(ws)
 
         if s.platform_idx == 0u8 && entry != "autoskill.exe" {
             broken.push(verify.FailureId.invariant("dsh_entry", verify.FailureKind.Custom("win_entry_mismatch")))
@@ -337,7 +337,7 @@ test "dsh: AUTOSKILL_DATA_DIR and AUTOSKILL_BLOOD_BIN precedence invariant" {
     verify.property(verify.TrialOptions { name: "dsh_env_precedence", seed: 9201u64, trials: 120u64 }) { mut t =>
         let ws = ["", "/ws/proj", "/ws/带空格 目录"][t.pick(3)]
         let env_dir = ["", "/env/data"][t.pick(2)]
-        let got = dsh_resolve_data_dir(ws.clone(), env_dir.clone(), "/tmp/autoskill-blood-data")
+        let got = dsh_resolve_data_dir(ws, env_dir, "/tmp/autoskill-blood-data")
         let ws_wins = if ws != "" { got == ws } else { true }
         let env_second = if ws == "" && env_dir != "" { got == env_dir } else { true }
         let fallback_last = if ws == "" && env_dir == "" { got == "/tmp/autoskill-blood-data" } else { true }
@@ -352,9 +352,9 @@ test "dsh: port bounds and loopback origin policy" {
         let host = ["127.0.0.1:$good_port", "localhost:$good_port"][t.pick(2)]
         dsh_is_valid_port(good_port)
             && !dsh_is_valid_port(bad_port)
-            && is_loopback_host(host.clone())
-            && validate_request_boundary(host.clone(), "http://$host")
-            && !validate_request_boundary(host.clone(), "https://$host")
+            && is_loopback_host(host)
+            && validate_request_boundary(host, "http://$host")
+            && !validate_request_boundary(host, "https://$host")
             && !validate_request_boundary("remote.invalid", "http://remote.invalid")
     }
 }
@@ -379,9 +379,9 @@ test "dsh: error code pass-through and json_escape safety" {
         let code = [0u64, 1u64, 2u64, 3u64, 5u64][t.pick(5)]
         let status = ["passed", "failed", "error"][t.pick(3)]
         let sample = ["a\"b", "c\\d", "line1\nline2", "/tmp/测试 目录/data"][t.pick(4)]
-        let esc = json_escape(sample.clone())
+        let esc = json_escape(sample)
         let no_raw_newline = !esc.contains("\n")
-        let exit_strict = dsh_cli_exit_ok(code, status.clone()) == (code == 0u64 && status == "passed")
+        let exit_strict = dsh_cli_exit_ok(code, status) == (code == 0u64 && status == "passed")
         no_raw_newline && exit_strict && esc.len() >= sample.len()
     }
 }

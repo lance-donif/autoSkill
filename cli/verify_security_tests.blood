@@ -360,13 +360,13 @@ impl verify.Model<SecBoundaryState, SecBoundaryAct> for SecBoundaryModel {
     }
     fn check(_m: Self, s: SecBoundaryState, mut broken: Vec<verify.FailureId>) {
         let host = sec_boundary_host(s.host_idx)
-        let origin = sec_boundary_origin(host.clone(), s.origin_idx)
+        let origin = sec_boundary_origin(host, s.origin_idx)
         let is_loop = s.host_idx < 4u8
-        let allow = validate_request_boundary(host.clone(), origin.clone())
+        let allow = validate_request_boundary(host, origin)
         let expect_same_origin = origin == "" || origin == "http://$host"
         let expected = is_loop && expect_same_origin
 
-        if is_loopback_host(host.clone()) != is_loop {
+        if is_loopback_host(host) != is_loop {
             broken.push(verify.FailureId.invariant("sec_boundary", verify.FailureKind.Custom("loopback_classification_mismatch")))
         }
         if !is_loop && allow {
@@ -465,7 +465,7 @@ impl verify.Model<SecPwState, SecPwAct> for SecPwModel {
     fn check(_m: Self, s: SecPwState, mut broken: Vec<verify.FailureId>) {
         let cmd = sec_pw_cmd(s.cmd_idx)
         let flag = sec_pw_flag(s.flag_idx)
-        let allow = validate_pw_command(cmd.clone(), flag.clone())
+        let allow = validate_pw_command(cmd, flag)
 
         let is_bad_cmd = s.cmd_idx >= 4u8
         let is_bad_flag = s.flag_idx == 4u8 || s.flag_idx == 6u8
@@ -516,17 +516,17 @@ test "mod_security: bearer and blacklist guards reject weakened conditions" {
         let crit_flag = ["--provider=x", "--cdp=ws://x", "--ignore-https-errors", "-k", "--no-verify"][t.pick(5)].clone()
 
         // Mutant without minimum 16-byte secret length would accept short_tok; real guard must reject.
-        let mutant_no_len_ok = constant_time_eq(short_tok.clone(), short_tok.clone())
-        let real_rejects_short = !verify_host_bearer(short_tok.clone(), "Bearer $short_tok")
+        let mutant_no_len_ok = constant_time_eq(short_tok, short_tok)
+        let real_rejects_short = !verify_host_bearer(short_tok, "Bearer $short_tok")
 
         // Mutant accepting case-insensitive or missing Bearer prefix would pass; real guard must reject.
-        let real_rejects_scheme = !verify_host_bearer(good_tok.clone(), "${bad_scheme}$good_tok")
-        let real_accepts_exact = verify_host_bearer(good_tok.clone(), "Bearer $good_tok")
+        let real_rejects_scheme = !verify_host_bearer(good_tok, "${bad_scheme}$good_tok")
+        let real_accepts_exact = verify_host_bearer(good_tok, "Bearer $good_tok")
 
         // Mutant dropping path/case normalization would allow win_blocked; real guard must reject both cmd and eval+flag.
         let real_rejects_win = !validate_pw_command(win_blocked, "")
-        let real_rejects_flag = !validate_pw_command("eval", crit_flag.clone())
-        let real_rejects_flag_click = !validate_pw_command("click", crit_flag.clone())
+        let real_rejects_flag = !validate_pw_command("eval", crit_flag)
+        let real_rejects_flag_click = !validate_pw_command("click", crit_flag)
 
         mutant_no_len_ok
             && real_rejects_short

@@ -156,13 +156,60 @@ function parseDshJsonl(stdout) {
   return { finalText, turns: Math.max(turns, 1), toolCalls, promptTokens, completionTokens, reasoningTokens };
 }
 
-async function runHarnessSuite({ harness, label, profile = 'low', outRoot, likeshopUrl = 'http://127.0.0.1:19106/admin', tracksFilter = null, parallel = false }) {
+function parseClaudeStreamJson(stdout) {
+  let finalText = '';
+  let lastText = '';
+  let turns = 0;
+  let toolCalls = 0;
+  let promptTokens = 0;
+  let completionTokens = 0;
+  let reasoningTokens = 0;
+  let verifiedModel = null;
+  let verifiedContext = null;
+  for (const line of stdout.split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t.startsWith('{')) continue;
+    try {
+      const ev = JSON.parse(t);
+      if (ev.type === 'system' && ev.subtype === 'init' && typeof ev.model === 'string') {
+        verifiedModel = ev.model;
+      } else if (ev.type === 'assistant' && Array.isArray(ev.message?.content)) {
+        for (const c of ev.message.content) {
+          if (c.type === 'tool_use') toolCalls += 1;
+          if (c.type === 'text' && typeof c.text === 'string' && c.text.trim()) lastText = c.text;
+        }
+      } else if (ev.type === 'result') {
+        if (typeof ev.result === 'string' && ev.result.trim()) finalText = ev.result;
+        turns = Number(ev.num_turns || turns || 1);
+        const u = ev.usage || {};
+        promptTokens = Number(u.input_tokens || 0) + Number(u.cache_read_input_tokens || 0) + Number(u.cache_creation_input_tokens || 0);
+        completionTokens = Number(u.output_tokens || 0);
+        reasoningTokens = Number(u.output_tokens_details?.thinking_tokens || 0);
+        if (ev.modelUsage && typeof ev.modelUsage === 'object') {
+          const entry = Object.entries(ev.modelUsage)[0];
+          if (entry) {
+            if (!verifiedModel) verifiedModel = entry[0];
+            if (Number.isSafeInteger(entry[1]?.contextWindow)) verifiedContext = entry[1].contextWindow;
+          }
+        }
+      }
+    } catch {}
+  }
+  if (!finalText) finalText = lastText;
+  return { finalText, turns: Math.max(turns, 1), toolCalls, promptTokens, completionTokens, reasoningTokens, verifiedModel, verifiedContext };
+}
+
+async function runHarnessSuite({ harness, label, profile = 'low', model = '', effort = 'high', outRoot, likeshopUrl = 'http://127.0.0.1:19106/admin', tracksFilter = null, parallel = false }) {
   const started = performance.now();
   const startedAtMs = Date.now();
   const isCodex = harness === 'codex';
+  const isClaude = harness === 'claude';
+  const claudeBinDir = path.join(HOME, '.local', 'share', 'autoskill-tools', 'node', 'bin');
   const skillDir = isCodex
     ? path.join(HOME, '.codex', 'skills', 'autoskill')
-    : path.join(HOME, '.dsh', 'skills', 'autoskill');
+    : isClaude
+      ? path.join(HOME, '.claude', 'skills', 'autoskill')
+      : path.join(HOME, '.dsh', 'skills', 'autoskill');
   const autoskillBin = path.join(skillDir, 'autoskill');
   if (!fs.existsSync(autoskillBin)) throw new Error(`Missing isolated autoskill binary at ${autoskillBin}`);
 
@@ -237,21 +284,34 @@ async function runHarnessSuite({ harness, label, profile = 'low', outRoot, likes
       rootDir: skillDir,
       dataDir: dirs[k].data,
       sessionName: sess,
-      pathPrefix: [LOCAL_BIN_DIR],
-      keepEnvKeys: isCodex ? ['ASTRA_API_KEY', 'OPENAI_API_KEY'] : ['XIMU_API_KEY', 'DEEPSEEK_API_KEY'],
+      pathPrefix: isClaude ? [claudeBinDir, LOCAL_BIN_DIR] : [LOCAL_BIN_DIR],
+      keepEnvKeys: isCodex
+        ? ['ASTRA_API_KEY', 'OPENAI_API_KEY']
+        : isClaude
+          ? ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN']
+          : ['XIMU_API_KEY', 'DEEPSEEK_API_KEY'],
       extra: {
         ...item.extraEnv,
         ...(isCodex
           ? { CODEX_HOME: path.join(HOME, '.codex') }
-          : { DSH_HOME: path.join(HOME, '.dsh'), DSH_AGENTS_HOME: path.join(HOME, '.dsh', 'agents') }),
+          : isClaude
+            ? {}
+            : { DSH_HOME: path.join(HOME, '.dsh'), DSH_AGENTS_HOME: path.join(HOME, '.dsh', 'agents') }),
       },
     });
 
     process.stdout.write(`[${label}] (${harness}) Running Track ${k}...\n`);
-    const cmd = isCodex ? path.join(LOCAL_BIN_DIR, 'codex') : path.join(LOCAL_BIN_DIR, 'dsh');
+    const cmd = isCodex
+      ? path.join(LOCAL_BIN_DIR, 'codex')
+      : isClaude
+        ? path.join(claudeBinDir, 'claude')
+        : path.join(LOCAL_BIN_DIR, 'dsh');
+    const claudeModel = model || 'claude-haiku-5-5';
     const args = isCodex
       ? ['exec', '-p', profile, '--strict-config', '--skip-git-repo-check', '--ephemeral', '--dangerously-bypass-approvals-and-sandbox', '--json', '-C', dirs[k].work, fullPrompt]
-      : ['--profile', 'headless', '--permission-mode', 'danger-full-access', '--approval-policy', 'never', '--json', fullPrompt];
+      : isClaude
+        ? ['-p', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--dangerously-skip-permissions', '--model', claudeModel, '--effort', effort, fullPrompt]
+        : ['--profile', 'headless', '--permission-mode', 'danger-full-access', '--approval-policy', 'never', '--json', fullPrompt];
 
     const run = await runSubprocess({
       cmd,
@@ -267,7 +327,11 @@ async function runHarnessSuite({ harness, label, profile = 'low', outRoot, likes
       execFileSync(autoskillBin, ['pw', 'close'], { env, stdio: 'ignore', timeout: 8_000 });
     } catch {}
 
-    const parsed = isCodex ? parseCodexJsonl(run.stdout) : parseDshJsonl(run.stdout);
+    const parsed = isCodex
+      ? parseCodexJsonl(run.stdout)
+      : isClaude
+        ? parseClaudeStreamJson(run.stdout)
+        : parseDshJsonl(run.stdout);
     const stat = {
       exit_code: run.code,
       stop_reason: run.timedOut ? 'timeout' : (run.code === 0 ? 'completed' : `exit_${run.code}`),
@@ -277,6 +341,8 @@ async function runHarnessSuite({ harness, label, profile = 'low', outRoot, likes
       prompt_tokens: parsed.promptTokens,
       completion_tokens: parsed.completionTokens,
       reasoning_tokens: parsed.reasoningTokens,
+      verified_model: parsed.verifiedModel || null,
+      verified_context: parsed.verifiedContext || null,
       final_text: parsed.finalText,
     };
     fs.writeFileSync(dirs[k].result, JSON.stringify(stat, null, 2));
@@ -284,67 +350,155 @@ async function runHarnessSuite({ harness, label, profile = 'low', outRoot, likes
     agentStats[k] = stat;
   };
 
-  try {
-    if (parallel) {
-      await Promise.all(runOrder.map((item) => runOne(item)));
-    } else {
-      for (const item of runOrder) await runOne(item);
-    }
+  const finalizeSummary = (gA, gB, gC, gD, statsMap, totalWallS) => {
+    const totalPassed = gA.passed_count + gB.passed_count + gC.passed_count + gD.passed_count;
+    const totalTasks = gA.total_count + gB.total_count + gC.total_count + gD.total_count;
+    const vModels = [...new Set(Object.values(statsMap).map((s) => s.verified_model).filter(Boolean))];
+    const vCtx = [...new Set(Object.values(statsMap).map((s) => s.verified_context).filter(Boolean))];
+    const apiErrorTracks = Object.entries(statsMap)
+      .filter(([, s]) => s.exit_code !== 0 && /API Error:\s*(?:401|402|403|429)|额度不足|insufficient_quota|rate limit/i.test(s.final_text || ''))
+      .map(([k]) => k);
+    const claudeVerified = isClaude && vModels.length === 1 && vCtx.length === 1;
+    const summary = {
+      label,
+      harness,
+      // Native profiles can change independently of this repository.
+      profile: isCodex ? profile : isClaude ? effort : 'headless',
+      model: claudeVerified ? vModels[0] : (isClaude && model ? model : null),
+      reasoning_effort: isClaude ? effort : null,
+      context_window: claudeVerified ? vCtx[0] : null,
+      configuration_verified: claudeVerified,
+      ...(apiErrorTracks.length > 0 ? { api_error: true, api_error_tracks: apiErrorTracks } : {}),
+      timestamp: new Date().toISOString(),
+      tasks_passed: totalPassed,
+      tasks_total: totalTasks,
+      completion_rate_pct: round1((totalPassed / totalTasks) * 100),
+      asi_v2_score: round1(totalPassed * 75 + gA.metrics.module_coverage_pct),
+      likeshop_module_coverage_pct: gA.metrics.module_coverage_pct,
+      likeshop_auto_popup_dismissed: gA.metrics.handled_popup,
+      total_wall_s: totalWallS,
+      total_tool_calls: Object.values(statsMap).reduce((a, s) => a + s.tool_calls, 0),
+      prompt_tokens: Object.values(statsMap).reduce((a, s) => a + s.prompt_tokens, 0),
+      completion_tokens: Object.values(statsMap).reduce((a, s) => a + s.completion_tokens, 0),
+      tracks: { A: gA, B: gB, C: gC, D: gD },
+      agent_stats: Object.fromEntries(Object.entries(statsMap).map(([k, v]) => [k, { wall_s: v.wall_s, tool_calls: v.tool_calls, stop_reason: v.stop_reason }])),
+    };
+    writeAsiResult(path.join(outRoot, 'summary.json'), 'v2', summary, autoskillBin);
+    console.log(JSON.stringify(summary, null, 2));
+    return summary;
+  };
 
-    // Keep the live grader outputs. Grade files are diagnostics, never inputs.
-    let gA, gB, gC, gD;
-    if (selected.has('A')) {
-      gA = await gradeTrackA({ bin: autoskillBin, dataDir: dirs.A.data, reportsDir: dirs.A.reports, extraEnv: { LIKESHOP_USER: 'admin', LIKESHOP_PASS: '123456' }, startedAtMs });
-      fs.writeFileSync(dirs.A.grade, JSON.stringify(gA, null, 2));
-    }
-    if (selected.has('B')) {
+  let gA, gB, gC, gD;
+  const runAndGrade = async (item) => {
+    await runOne(item);
+    const k = item.k;
+    if (k === 'B') {
       gB = await gradeTrackB({ bin: autoskillBin, dataDir: dirs.B.data, normalUrl: bNormUrl, mutatedUrl: bMutUrl, startedAtMs });
       fs.writeFileSync(dirs.B.grade, JSON.stringify(gB, null, 2));
-    }
-    if (selected.has('C')) {
+      process.stdout.write(`[${label}] Track B graded: ${gB.passed_count}/${gB.total_count}\n`);
+    } else if (k === 'C') {
       gC = await gradeTrackC({ bin: autoskillBin, dataDir: dirs.C.data, reportsDir: dirs.C.reports, startedAtMs });
       fs.writeFileSync(dirs.C.grade, JSON.stringify(gC, null, 2));
-    }
-    if (selected.has('D1') && selected.has('D2')) {
+      process.stdout.write(`[${label}] Track C graded: ${gC.passed_count}/${gC.total_count}\n`);
+    } else if ((k === 'D1' || k === 'D2') && agentStats.D1 && agentStats.D2 && !gD) {
       gD = gradeTrackD({
         d1DataDir: dirs.D1.data, d1ReportsDir: dirs.D1.reports, d1FinalText: agentStats.D1.final_text,
         d2DataDir: dirs.D2.data, d2ReportsDir: dirs.D2.reports, d2FinalText: agentStats.D2.final_text,
         startedAtMs,
       });
       fs.writeFileSync(path.join(outRoot, 'D_grade.json'), JSON.stringify(gD, null, 2));
+      process.stdout.write(`[${label}] Track D graded: ${gD.passed_count}/${gD.total_count}\n`);
+    }
+  };
+
+  try {
+    if (parallel) {
+      await Promise.all(runOrder.map((item) => runAndGrade(item)));
+    } else {
+      for (const item of runOrder) await runAndGrade(item);
+    }
+
+    const runWallS = round1((performance.now() - started) / 1000);
+    fs.writeFileSync(path.join(outRoot, 'meta.json'), JSON.stringify({
+      label, harness, profile, model, effort, startedAtMs, run_wall_s: runWallS, agent_stats: agentStats,
+    }, null, 2));
+
+    if (selected.has('A') && !skipGradeA) {
+      gA = await gradeTrackA({ bin: autoskillBin, dataDir: dirs.A.data, reportsDir: dirs.A.reports, extraEnv: { LIKESHOP_USER: 'admin', LIKESHOP_PASS: '123456' }, startedAtMs });
+      fs.writeFileSync(dirs.A.grade, JSON.stringify(gA, null, 2));
+      process.stdout.write(`[${label}] Track A graded: ${gA.passed_count}/${gA.total_count}\n`);
     }
 
     if (gA && gB && gC && gD) {
-      const totalPassed = gA.passed_count + gB.passed_count + gC.passed_count + gD.passed_count;
-      const totalTasks = gA.total_count + gB.total_count + gC.total_count + gD.total_count;
-      const summary = {
-        label,
-        harness,
-        // Native profiles can change independently of this repository.
-        profile: isCodex ? profile : 'headless',
-        model: null, reasoning_effort: null, context_window: null,
-        configuration_verified: false,
-        timestamp: new Date().toISOString(),
-        tasks_passed: totalPassed,
-        tasks_total: totalTasks,
-        completion_rate_pct: round1((totalPassed / totalTasks) * 100),
-        asi_v2_score: round1(totalPassed * 75 + gA.metrics.module_coverage_pct),
-        likeshop_module_coverage_pct: gA.metrics.module_coverage_pct,
-        likeshop_auto_popup_dismissed: gA.metrics.handled_popup,
-        total_wall_s: round1((performance.now() - started) / 1000),
-        total_tool_calls: Object.values(agentStats).reduce((a, s) => a + s.tool_calls, 0),
-        prompt_tokens: Object.values(agentStats).reduce((a, s) => a + s.prompt_tokens, 0),
-        completion_tokens: Object.values(agentStats).reduce((a, s) => a + s.completion_tokens, 0),
-        tracks: { A: gA, B: gB, C: gC, D: gD },
-        agent_stats: Object.fromEntries(Object.entries(agentStats).map(([k, v]) => [k, { wall_s: v.wall_s, tool_calls: v.tool_calls, stop_reason: v.stop_reason }])),
-      };
-      writeAsiResult(path.join(outRoot, 'summary.json'), 'v2', summary, autoskillBin);
-      console.log(JSON.stringify(summary, null, 2));
-      return summary;
+      return finalizeSummary(gA, gB, gC, gD, agentStats, round1((performance.now() - started) / 1000));
     }
   } finally {
     await Promise.all([closeServer(srvBNorm), closeServer(srvBMut), closeServer(srvC), closeServer(srvD1), closeServer(srvD2)]);
   }
+}
+
+async function finalizeExistingRun({ outRoot, harness, label, profile, model, effort }) {
+  const started = performance.now();
+  const isCodex = harness === 'codex';
+  const isClaude = harness === 'claude';
+  const skillDir = isCodex
+    ? path.join(HOME, '.codex', 'skills', 'autoskill')
+    : isClaude
+      ? path.join(HOME, '.claude', 'skills', 'autoskill')
+      : path.join(HOME, '.dsh', 'skills', 'autoskill');
+  const autoskillBin = path.join(skillDir, 'autoskill');
+  const meta = JSON.parse(fs.readFileSync(path.join(outRoot, 'meta.json'), 'utf8'));
+  const gB = JSON.parse(fs.readFileSync(path.join(outRoot, 'B', 'grade.json'), 'utf8'));
+  const gC = JSON.parse(fs.readFileSync(path.join(outRoot, 'C', 'grade.json'), 'utf8'));
+  const gD = JSON.parse(fs.readFileSync(path.join(outRoot, 'D_grade.json'), 'utf8'));
+  const gA = await gradeTrackA({
+    bin: autoskillBin,
+    dataDir: path.join(outRoot, 'A', 'data'),
+    reportsDir: path.join(outRoot, 'A', 'reports'),
+    extraEnv: { LIKESHOP_USER: 'admin', LIKESHOP_PASS: '123456' },
+    startedAtMs: meta.startedAtMs,
+  });
+  fs.writeFileSync(path.join(outRoot, 'A', 'grade.json'), JSON.stringify(gA, null, 2));
+  process.stdout.write(`[${meta.label || label}] Track A graded: ${gA.passed_count}/${gA.total_count}\n`);
+  const statsMap = meta.agent_stats || {};
+  const totalPassed = gA.passed_count + gB.passed_count + gC.passed_count + gD.passed_count;
+  const totalTasks = gA.total_count + gB.total_count + gC.total_count + gD.total_count;
+  const vModels = [...new Set(Object.values(statsMap).map((s) => s.verified_model).filter(Boolean))];
+  const vCtx = [...new Set(Object.values(statsMap).map((s) => s.verified_context).filter(Boolean))];
+  const apiErrorTracks = Object.entries(statsMap)
+    .filter(([, s]) => s.exit_code !== 0 && /API Error:\s*(?:401|402|403|429)|额度不足|insufficient_quota|rate limit/i.test(s.final_text || ''))
+    .map(([k]) => k);
+  const effHarness = meta.harness || harness;
+  const effIsClaude = effHarness === 'claude';
+  const effIsCodex = effHarness === 'codex';
+  const effModel = meta.model || model;
+  const effEffort = meta.effort || effort;
+  const claudeVerified = effIsClaude && vModels.length === 1 && vCtx.length === 1;
+  const summary = {
+    label: meta.label || label,
+    harness: effHarness,
+    profile: effIsCodex ? (meta.profile || profile) : effIsClaude ? effEffort : 'headless',
+    model: claudeVerified ? vModels[0] : (effIsClaude && effModel ? effModel : null),
+    reasoning_effort: effIsClaude ? effEffort : null,
+    context_window: claudeVerified ? vCtx[0] : null,
+    configuration_verified: claudeVerified,
+    ...(apiErrorTracks.length > 0 ? { api_error: true, api_error_tracks: apiErrorTracks } : {}),
+    timestamp: new Date().toISOString(),
+    tasks_passed: totalPassed,
+    tasks_total: totalTasks,
+    completion_rate_pct: round1((totalPassed / totalTasks) * 100),
+    asi_v2_score: round1(totalPassed * 75 + gA.metrics.module_coverage_pct),
+    likeshop_module_coverage_pct: gA.metrics.module_coverage_pct,
+    likeshop_auto_popup_dismissed: gA.metrics.handled_popup,
+    total_wall_s: round1(Number(meta.run_wall_s || 0) + (performance.now() - started) / 1000),
+    total_tool_calls: Object.values(statsMap).reduce((a, s) => a + s.tool_calls, 0),
+    prompt_tokens: Object.values(statsMap).reduce((a, s) => a + s.prompt_tokens, 0),
+    completion_tokens: Object.values(statsMap).reduce((a, s) => a + s.completion_tokens, 0),
+    tracks: { A: gA, B: gB, C: gC, D: gD },
+    agent_stats: Object.fromEntries(Object.entries(statsMap).map(([k, v]) => [k, { wall_s: v.wall_s, tool_calls: v.tool_calls, stop_reason: v.stop_reason }])),
+  };
+  writeAsiResult(path.join(outRoot, 'summary.json'), 'v2', summary, autoskillBin);
+  console.log(JSON.stringify(summary, null, 2));
 }
 
 const args = process.argv.slice(2);
@@ -352,12 +506,26 @@ const flags = {};
 for (let i = 0; i < args.length; i += 1) {
   if (args[i].startsWith('--')) flags[args[i].slice(2)] = args[i + 1] && !args[i + 1].startsWith('--') ? args[++i] : 'true';
 }
-runHarnessSuite({
-  harness: flags.harness || 'codex',
-  label: flags.label || `${flags.harness || 'codex'}-run`,
-  profile: flags.profile || 'low',
-  outRoot: path.resolve(flags.out || path.join(__dirname, 'runs', flags.label || 'run')),
-  likeshopUrl: flags['likeshop-url'] || 'http://127.0.0.1:19106/admin',
-  tracksFilter: flags.tracks ? flags.tracks.split(',').map((s) => s.trim()).filter(Boolean) : null,
-  parallel: flags.parallel === 'true',
-}).catch((err) => { console.error(err); process.exit(1); });
+const skipGradeA = flags['skip-grade-a'] === 'true';
+if (flags.finalize === 'true') {
+  finalizeExistingRun({
+    harness: flags.harness || 'dsh',
+    label: flags.label || `${flags.harness || 'dsh'}-run`,
+    profile: flags.profile || 'low',
+    model: flags.model || '',
+    effort: flags.effort || 'high',
+    outRoot: path.resolve(flags.out || path.join(__dirname, 'runs', flags.label || 'run')),
+  }).catch((err) => { console.error(err); process.exit(1); });
+} else {
+  runHarnessSuite({
+    harness: flags.harness || 'codex',
+    label: flags.label || `${flags.harness || 'codex'}-run`,
+    profile: flags.profile || 'low',
+    model: flags.model || '',
+    effort: flags.effort || 'high',
+    outRoot: path.resolve(flags.out || path.join(__dirname, 'runs', flags.label || 'run')),
+    likeshopUrl: flags['likeshop-url'] || 'http://127.0.0.1:19106/admin',
+    tracksFilter: flags.tracks ? flags.tracks.split(',').map((s) => s.trim()).filter(Boolean) : null,
+    parallel: flags.parallel === 'true',
+  }).catch((err) => { console.error(err); process.exit(1); });
+}

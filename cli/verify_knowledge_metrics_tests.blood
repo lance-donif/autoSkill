@@ -19,7 +19,7 @@ priv fn km_test_make_ku(
     rst: str,
 ) -> StoreKuRow {
     StoreKuRow {
-        event_id: store_compute_ku_event_id(pid, per, tid, ak, kid, kver, sid, cid, cver, rid),
+        event_id: store_compute_ku_event_id(StoreKuEventKey { project_id: pid.clone(), period: per.clone(), task_id: tid.clone(), action_kind: ak.clone(), knowledge_id: kid.clone(), knowledge_version: kver.clone(), snippet_id: sid.clone(), case_id: cid.clone(), case_version: cver.clone(), run_id: rid.clone() }),
         task_id: tid.clone(),
         period: per.clone(),
         project_id: pid.clone(),

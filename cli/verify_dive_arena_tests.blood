@@ -1071,7 +1071,7 @@ test "dive_arena_18: snapshot_gen staleness rejects stale commands and long repl
         std.test.assert_eq("da18 live_gen 3", p.live_gen, 3u64)
         std.test.assert_eq("da18 stale code", p.code, "locator_stale")
 
-        let probe_js = ab_pre_action_probe_locator_js("css", "#save", "click", "", 2u64)
+        let probe_js = ab_pre_action_probe_locator_js(AbProbeLocatorSpec { by: "css", target: "#save", action: "click", expected_url: "", expected_gen: 2u64 })
         let node_js = """
         globalThis.location = { href: 'http://127.0.0.1:8080/edit' };
         globalThis.window = { __autoskill_dom_gen: 3 };
@@ -1266,7 +1266,7 @@ test "dive_arena_21: failure diagnostics report remaining read-only assertion mi
 test "dive_arena_22: older passing recording cannot credit newer unrun recording and rec_finish preserves depends_on" {
     let st = empty_state()
     let proj = ProjectItem { id: "demo", name: "Demo", base_url: "http://127.0.0.1:8080" }
-    assert upsert_project(mut st, proj.clone())
+    assert upsert_project(mut st, proj)
     let (ok_c1, _) = upsert_case(mut st, CaseItem { id: "dep1", project_id: "demo", title: "Dep", kind: "ui" })
     let (ok_c2, _) = upsert_case(mut st, CaseItem { id: "c22", project_id: "demo", title: "Main", kind: "ui", depends_on: ["dep1"] })
     assert ok_c1 && ok_c2
@@ -1537,7 +1537,7 @@ test "dive_arena_27: untrusted host/origin blocked 403, traversal and symlink es
 
             std.test.assert_eq("da27 static traversal", resolve_ui_asset_path("/srv/ui", "/../etc/passwd"), "")
             std.test.assert_eq("da27 static enc traversal", resolve_ui_asset_path("/srv/ui", "/%2e%2e/secret"), "")
-            std.test.assert_eq("da27 kb traversal", kb_file_save_checked(d, "demo", "../escape.md", "x", "").status, 400u64)
+            std.test.assert_eq("da27 kb traversal", kb_file_save_checked(KbSaveReq { data_dir: d.clone(), project_id: "demo", rel_path: "../escape.md", content: "x", expected_revision: "" }).status, 400u64)
             let (enc_rc, _, _) = kb_md_call(mut st, "POST", "/api/project-materials/demo/knowledge", "{\"name\":\"..%2fescape.md\",\"content\":\"x\"}", d)
             std.test.assert_eq("da27 kb enc traversal", enc_rc, 400u64)
 
@@ -1547,7 +1547,7 @@ test "dive_arena_27: untrusted host/origin blocked 403, traversal and symlink es
             std.sys.Fs.make_dir_all(kb_dir)?
             let link = std.path.join(kb_dir, "escape_link")
             if kb_md_symlink(outside, link) {
-                std.test.assert_eq("da27 symlink blocked 400", kb_file_save_checked(d, "demo", "escape_link/pwn.md", "evil", "").status, 400u64)
+                std.test.assert_eq("da27 symlink blocked 400", kb_file_save_checked(KbSaveReq { data_dir: d.clone(), project_id: "demo", rel_path: "escape_link/pwn.md", content: "evil", expected_revision: "" }).status, 400u64)
                 assert !(std.sys.Fs.exists(std.path.join(outside, "pwn.md")) ?? false)
             }
 
@@ -1701,40 +1701,40 @@ test "dive_arena_30: two distinct add-to-cart clicks succeed while NoProgressTra
 
             // Tracker allows repeated add-to-cart with business_changed = true.
             let tr_ok = ab_np_new()
-            let (h1, _, _) = ab_np_record(mut tr_ok, "click", "#add-to-cart", "/cart", "s1", true, "", false)
-            let (h2, _, _) = ab_np_record(mut tr_ok, "click", "#add-to-cart", "/cart", "s2", true, "", false)
+            let (h1, _, _) = ab_np_record(mut tr_ok, AbNpEvent { action: "click", target: "#add-to-cart", url: "/cart", snap_hash: "s1", business_changed: true, error_code: "", is_wait_or_read: false })
+            let (h2, _, _) = ab_np_record(mut tr_ok, AbNpEvent { action: "click", target: "#add-to-cart", url: "/cart", snap_hash: "s2", business_changed: true, error_code: "", is_wait_or_read: false })
             assert !h1 && !h2
 
             // Tracker catches 3x identical no-op click.
             let tr_clk = ab_np_new()
-            let (c1, _, _) = ab_np_record(mut tr_clk, "click", "#noop", "/p", "same", false, "", false)
-            let (c2, _, _) = ab_np_record(mut tr_clk, "click", "#noop", "/p", "same", false, "", false)
-            let (c3, k3, _) = ab_np_record(mut tr_clk, "click", "#noop", "/p", "same", false, "", false)
+            let (c1, _, _) = ab_np_record(mut tr_clk, AbNpEvent { action: "click", target: "#noop", url: "/p", snap_hash: "same", business_changed: false, error_code: "", is_wait_or_read: false })
+            let (c2, _, _) = ab_np_record(mut tr_clk, AbNpEvent { action: "click", target: "#noop", url: "/p", snap_hash: "same", business_changed: false, error_code: "", is_wait_or_read: false })
+            let (c3, k3, _) = ab_np_record(mut tr_clk, AbNpEvent { action: "click", target: "#noop", url: "/p", snap_hash: "same", business_changed: false, error_code: "", is_wait_or_read: false })
             assert !c1 && !c2 && c3
             std.test.assert_eq("da30 same_click_noop", k3, "same_click_noop")
 
             // Tracker catches 4x identical snapshot loop.
             let tr_snp = ab_np_new()
-            let _ = ab_np_record(mut tr_snp, "fill", "#a", "/p", "h0", false, "", false)
-            let _ = ab_np_record(mut tr_snp, "fill", "#b", "/p", "h0", false, "", false)
-            let _ = ab_np_record(mut tr_snp, "fill", "#c", "/p", "h0", false, "", false)
-            let (sn4, sk4, _) = ab_np_record(mut tr_snp, "fill", "#d", "/p", "h0", false, "", false)
+            let _ = ab_np_record(mut tr_snp, AbNpEvent { action: "fill", target: "#a", url: "/p", snap_hash: "h0", business_changed: false, error_code: "", is_wait_or_read: false })
+            let _ = ab_np_record(mut tr_snp, AbNpEvent { action: "fill", target: "#b", url: "/p", snap_hash: "h0", business_changed: false, error_code: "", is_wait_or_read: false })
+            let _ = ab_np_record(mut tr_snp, AbNpEvent { action: "fill", target: "#c", url: "/p", snap_hash: "h0", business_changed: false, error_code: "", is_wait_or_read: false })
+            let (sn4, sk4, _) = ab_np_record(mut tr_snp, AbNpEvent { action: "fill", target: "#d", url: "/p", snap_hash: "h0", business_changed: false, error_code: "", is_wait_or_read: false })
             assert sn4
             std.test.assert_eq("da30 identical_snapshot_loop", sk4, "identical_snapshot_loop")
 
             // Tracker catches URL ping-pong A->B->A->B.
             let tr_pp = ab_np_new()
-            let _ = ab_np_record(mut tr_pp, "goto", "", "/a", "h1", false, "", false)
-            let _ = ab_np_record(mut tr_pp, "goto", "", "/b", "h2", false, "", false)
-            let _ = ab_np_record(mut tr_pp, "goto", "", "/a", "h3", false, "", false)
-            let (pp4, pk4, _) = ab_np_record(mut tr_pp, "goto", "", "/b", "h4", false, "", false)
+            let _ = ab_np_record(mut tr_pp, AbNpEvent { action: "goto", target: "", url: "/a", snap_hash: "h1", business_changed: false, error_code: "", is_wait_or_read: false })
+            let _ = ab_np_record(mut tr_pp, AbNpEvent { action: "goto", target: "", url: "/b", snap_hash: "h2", business_changed: false, error_code: "", is_wait_or_read: false })
+            let _ = ab_np_record(mut tr_pp, AbNpEvent { action: "goto", target: "", url: "/a", snap_hash: "h3", business_changed: false, error_code: "", is_wait_or_read: false })
+            let (pp4, pk4, _) = ab_np_record(mut tr_pp, AbNpEvent { action: "goto", target: "", url: "/b", snap_hash: "h4", business_changed: false, error_code: "", is_wait_or_read: false })
             assert pp4
             std.test.assert_eq("da30 page_ping_pong", pk4, "page_ping_pong")
 
             // Tracker catches 2x dead locator.
             let tr_dl = ab_np_new()
-            let _ = ab_np_record(mut tr_dl, "click", "#missing", "/p", "", false, "locator_not_found", false)
-            let (dl2, dk2, _) = ab_np_record(mut tr_dl, "click", "#missing", "/p", "", false, "locator_not_found", false)
+            let _ = ab_np_record(mut tr_dl, AbNpEvent { action: "click", target: "#missing", url: "/p", snap_hash: "", business_changed: false, error_code: "locator_not_found", is_wait_or_read: false })
+            let (dl2, dk2, _) = ab_np_record(mut tr_dl, AbNpEvent { action: "click", target: "#missing", url: "/p", snap_hash: "", business_changed: false, error_code: "locator_not_found", is_wait_or_read: false })
             assert dl2
             std.test.assert_eq("da30 dead_locator", dk2, "dead_locator")
         }

@@ -27,7 +27,7 @@ priv struct KmRatio {
     reason: str = ""
 }
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 priv struct KmRunOutcomes {
     passed: u64 = 0
     failed: u64 = 0
@@ -71,7 +71,7 @@ priv struct KmReconciliation {
     warnings: Vec<KmWarning> = []
 }
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 priv struct KmCounts {
     design_tasks: u64 = 0
     retrieved_tasks: u64 = 0
@@ -216,12 +216,19 @@ priv fn km_make_missing_response(project_id: str, period: str, reason: str, reco
     }
 }
 
-priv fn km_snippet_key(tid: str, kid: str, kver: str, sid: str) -> str {
-    "$tid\u{1f}$kid\u{1f}$kver\u{1f}$sid"
+priv struct KmKeyParts {
+    task_id: str
+    knowledge_id: str
+    knowledge_version: str
+    snippet_id: str
 }
 
-priv fn km_adopted_key(tid: str, kid: str, kver: str, sid: str, cid: str, cver: str) -> str {
-    "$tid\u{1f}$kid\u{1f}$kver\u{1f}$sid\u{1f}$cid\u{1f}$cver"
+priv fn km_snippet_key(p: KmKeyParts) -> str {
+    "${p.task_id}\u{1f}${p.knowledge_id}\u{1f}${p.knowledge_version}\u{1f}${p.snippet_id}"
+}
+
+priv fn km_adopted_key(p: KmKeyParts, cid: str, cver: str) -> str {
+    "${p.task_id}\u{1f}${p.knowledge_id}\u{1f}${p.knowledge_version}\u{1f}${p.snippet_id}\u{1f}$cid\u{1f}$cver"
 }
 
 priv fn km_case_key(cid: str, cver: str) -> str {
@@ -300,7 +307,7 @@ priv fn km_compute_core(
             continue
         }
 
-        let want_eid = store_compute_ku_event_id(pid, ev_per, ev_tid, ev_ak, ev_kid, ev_kver, ev_sid, ev_cid, ev_cver, ev_rid)
+        let want_eid = store_compute_ku_event_id(StoreKuEventKey { project_id: pid.clone(), period: ev_per.clone(), task_id: ev_tid.clone(), action_kind: ev_ak.clone(), knowledge_id: ev_kid.clone(), knowledge_version: ev_kver.clone(), snippet_id: ev_sid.clone(), case_id: ev_cid.clone(), case_version: ev_cver.clone(), run_id: ev_rid.clone() })
         if ev_eid != "" && ev_eid != want_eid {
             anomalies.push(KmAnomaly { code: "event_id_digest_mismatch", event_id: ev_eid.clone(), task_id: ev_tid.clone(), knowledge_id: ev_kid.clone(), detail: "stored event_id != ku_evt:v1 digest" })
         }
@@ -370,13 +377,13 @@ priv fn km_compute_core(
         }
         if ev.action_kind == "retrieved" {
             let _ = km_push_unique(mut r_tasks, ev.task_id)
-            let _ = km_push_unique(mut r_snips, km_snippet_key(ev.task_id, ev.knowledge_id, ev.knowledge_version, ev.snippet_id))
+            let _ = km_push_unique(mut r_snips, km_snippet_key(KmKeyParts { task_id: ev.task_id.clone(), knowledge_id: ev.knowledge_id.clone(), knowledge_version: ev.knowledge_version.clone(), snippet_id: ev.snippet_id.clone() }))
             if check_refs && ev.knowledge_id != "" && !km_str_in(refs.active_knowledge_ids, ev.knowledge_id) {
                 let _ = km_push_unique(mut deleted_kb_seen, ev.knowledge_id)
             }
         } else if ev.action_kind == "hit" {
             let _ = km_push_unique(mut h_tasks, ev.task_id)
-            let _ = km_push_unique(mut h_snips, km_snippet_key(ev.task_id, ev.knowledge_id, ev.knowledge_version, ev.snippet_id))
+            let _ = km_push_unique(mut h_snips, km_snippet_key(KmKeyParts { task_id: ev.task_id.clone(), knowledge_id: ev.knowledge_id.clone(), knowledge_version: ev.knowledge_version.clone(), snippet_id: ev.snippet_id.clone() }))
             if check_refs && ev.knowledge_id != "" && !km_str_in(refs.active_knowledge_ids, ev.knowledge_id) {
                 let _ = km_push_unique(mut deleted_kb_seen, ev.knowledge_id)
             }
@@ -397,7 +404,7 @@ priv fn km_compute_core(
                 let _ = km_push_unique(mut deleted_kb_seen, ev.knowledge_id)
             }
             let _ = km_push_unique(mut a_tasks, ev.task_id)
-            let _ = km_push_unique(mut a_snips, km_adopted_key(ev.task_id, ev.knowledge_id, ev.knowledge_version, ev.snippet_id, ev.case_id, ev.case_version))
+            let _ = km_push_unique(mut a_snips, km_adopted_key(KmKeyParts { task_id: ev.task_id.clone(), knowledge_id: ev.knowledge_id.clone(), knowledge_version: ev.knowledge_version.clone(), snippet_id: ev.snippet_id.clone() }, ev.case_id, ev.case_version))
         } else if ev.action_kind == "executed" {
             if ev.run_id == "" || ev.case_id == "" {
                 anomalies.push(KmAnomaly { code: "executed_missing_run_or_case", event_id: ev.event_id.clone(), task_id: ev.task_id.clone(), knowledge_id: ev.knowledge_id.clone(), detail: "executed row requires run_id and case_id" })
@@ -426,17 +433,17 @@ priv fn km_compute_core(
                 anomalies.push(KmAnomaly { code: "retrieved_without_design_task", event_id: ev.event_id.clone(), task_id: ev.task_id.clone(), knowledge_id: ev.knowledge_id.clone(), detail: "retrieved task missing from autoskill_design_tasks" })
             }
         } else if ev.action_kind == "hit" {
-            let sk = km_snippet_key(ev.task_id, ev.knowledge_id, ev.knowledge_version, ev.snippet_id)
+            let sk = km_snippet_key(KmKeyParts { task_id: ev.task_id.clone(), knowledge_id: ev.knowledge_id.clone(), knowledge_version: ev.knowledge_version.clone(), snippet_id: ev.snippet_id.clone() })
             if !km_str_in(r_snips, sk) {
                 anomalies.push(KmAnomaly { code: "hit_without_retrieved_snippet", event_id: ev.event_id.clone(), task_id: ev.task_id.clone(), knowledge_id: ev.knowledge_id.clone(), detail: "hit snippet missing matching retrieved event" })
             }
         } else if ev.action_kind == "adopted" {
-            let sk = km_snippet_key(ev.task_id, ev.knowledge_id, ev.knowledge_version, ev.snippet_id)
+            let sk = km_snippet_key(KmKeyParts { task_id: ev.task_id.clone(), knowledge_id: ev.knowledge_id.clone(), knowledge_version: ev.knowledge_version.clone(), snippet_id: ev.snippet_id.clone() })
             if !km_str_in(h_snips, sk) {
                 anomalies.push(KmAnomaly { code: "adopted_without_hit_snippet", event_id: ev.event_id.clone(), task_id: ev.task_id.clone(), knowledge_id: ev.knowledge_id.clone(), detail: "adopted snippet missing matching hit event" })
             }
         } else if ev.action_kind == "executed" {
-            let ak = km_adopted_key(ev.task_id, ev.knowledge_id, ev.knowledge_version, ev.snippet_id, ev.case_id, ev.case_version)
+            let ak = km_adopted_key(KmKeyParts { task_id: ev.task_id.clone(), knowledge_id: ev.knowledge_id.clone(), knowledge_version: ev.knowledge_version.clone(), snippet_id: ev.snippet_id.clone() }, ev.case_id, ev.case_version)
             if !km_str_in(a_snips, ak) {
                 anomalies.push(KmAnomaly { code: "executed_without_adopted_snippet", event_id: ev.event_id.clone(), task_id: ev.task_id.clone(), knowledge_id: ev.knowledge_id.clone(), detail: "executed event missing matching adopted link" })
             }
@@ -667,15 +674,24 @@ priv fn km_query_metrics_io(
 
 // Terminal run linkage: look up prior 'adopted' rows for (project_id, case_id, case_version)
 // and INSERT OR IGNORE corresponding 'executed' rows with run_id + run_status snapshot.
-priv fn km_record_executed_for_run(
-    data_dir: str,
-    project_id: str,
-    case_id: str,
-    case_version: str,
-    run_id: str,
-    run_status: str,
-    now_iso: str,
-) -> (bool, u64, str) needs { std.sys.Clock, std.sys.Fs } {
+priv struct KmExecutedRunReq {
+    data_dir: str
+    project_id: str
+    case_id: str
+    case_version: str
+    run_id: str
+    run_status: str
+    now_iso: str
+}
+
+priv fn km_record_executed_for_run(req: KmExecutedRunReq) -> (bool, u64, str) needs { std.sys.Clock, std.sys.Fs } {
+    let data_dir = req.data_dir
+    let project_id = req.project_id
+    let case_id = req.case_id
+    let case_version = req.case_version
+    let run_id = req.run_id
+    let run_status = req.run_status
+    let now_iso = req.now_iso
     let norm_status = km_normalize_run_status(run_status)
     if norm_status == "running" || norm_status == "queued" || norm_status == "claimed" {
         return (true, 0, "")
@@ -692,7 +708,10 @@ priv fn km_record_executed_for_run(
         .Ok(d) => d
         .Err(e) => return (false, 0, store_err_code(e))
     }
-    let (ins_ok, inserted_n, ins_err) = store_insert_executed_for_run_tx(mut db, pid, cid, cver, rid, norm_status, now_iso)
+    let (ins_ok, inserted_n, ins_err) = store_insert_executed_for_run_tx(mut db, StoreExecutedRunRow {
+        project_id: pid.clone(), case_id: cid.clone(), case_version: cver.clone(),
+        run_id: rid.clone(), norm_status: norm_status.clone(), now_iso: now_iso.clone(),
+    })
     if !ins_ok {
         store_rollback_and_close(move db)
         return (false, 0, ins_err)

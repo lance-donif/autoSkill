@@ -653,9 +653,10 @@ priv fn merge_no_proxy_loopback(raw: str) -> str {
         }
     }
     for lb in ["127.0.0.1", "localhost", "::1"] {
-        let has = false
-        for item in out {
-            if std.text.ascii_lower_str(item) == lb { has = true; break }
+        let has = for item in out {
+            if std.text.ascii_lower_str(item) == lb { break true }
+        } else {
+            false
         }
         if !has { out.push(lb.clone()) }
     }

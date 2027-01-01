@@ -510,9 +510,13 @@ priv fn record_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, s
     } else {
         (400, "{\"error\":\"invalid_recording_command\"}", false)
     }
-    if dirty && !save_state(data_dir, mut state) {
-        let _ = write_json_line("{\"error\":\"db_write_failed\"}")
-        return 3
+    if dirty {
+        let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+        let (s_ok, _, _) = store_save_state_ex(data_dir, mut state, "auto", now_iso)
+        if !s_ok {
+            let _ = write_json_line("{\"error\":\"db_write_failed\"}")
+            return 3
+        }
     }
     let _ = write_json_line(body)
     if status == 200 { 0 } else if status == 400 || status == 422 { 2 } else { 1 }

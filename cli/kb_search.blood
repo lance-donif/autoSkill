@@ -324,7 +324,7 @@ priv fn kb_search_migrate_legacy(
                     },
                     body: "# $title (Conflict Copy)\n\n${scrub_multiline(item.content, 65536)}\n",
                 })
-                let _ = kb_file_save_checked(data_dir, pid, conflict_rel, c_doc, "")
+                let _ = kb_file_save_checked(KbSaveReq { data_dir: data_dir.clone(), project_id: pid.clone(), rel_path: conflict_rel.clone(), content: c_doc.clone(), expected_revision: "" })
             }
             report.conflicted += 1
             report.conflicts.push(KbSearchMigrateConflict {
@@ -340,7 +340,7 @@ priv fn kb_search_migrate_legacy(
             continue
         }
         // Check duplicate ID in a different active file.
-        if kb_file_find_duplicate_id(data_dir, pid, raw_id, target_rel) is .Some(dup_rel) {
+        if kb_file_find_duplicate_id(KbDupQuery { data_dir: data_dir.clone(), project_id: pid.clone(), doc_id: raw_id.clone(), exclude_rel_path: target_rel.clone() }) is .Some(dup_rel) {
             let conflict_rel = "$subdir/$safe_id.conflict.${kb_search_short_rev(incoming_rev)}.md"
             if !dry_run {
                 let c_doc = kb_file_serialize_doc(KbFileDoc {
@@ -353,7 +353,7 @@ priv fn kb_search_migrate_legacy(
                     },
                     body: "# $title (Duplicate ID Copy)\n\n${scrub_multiline(item.content, 65536)}\n",
                 })
-                let _ = kb_file_save_checked(data_dir, pid, conflict_rel, c_doc, "")
+                let _ = kb_file_save_checked(KbSaveReq { data_dir: data_dir.clone(), project_id: pid.clone(), rel_path: conflict_rel.clone(), content: c_doc.clone(), expected_revision: "" })
             }
             report.conflicted += 1
             report.conflicts.push(KbSearchMigrateConflict {
@@ -369,7 +369,7 @@ priv fn kb_search_migrate_legacy(
             continue
         }
         if !dry_run {
-            let saved = kb_file_save_checked(data_dir, pid, target_rel, md_content, "new")
+            let saved = kb_file_save_checked(KbSaveReq { data_dir: data_dir.clone(), project_id: pid.clone(), rel_path: target_rel.clone(), content: md_content.clone(), expected_revision: "new" })
             if !saved.ok {
                 report.conflicted += 1
                 report.conflicts.push(KbSearchMigrateConflict {
@@ -394,14 +394,22 @@ priv fn kb_search_migrate_legacy(
 
 // Archives a failure fact keyed by `(project_id, case_version, run_id)` to
 // prevent same-name overwrites across runs or case versions.
-priv fn kb_search_archive_failure(
-    data_dir: str,
-    project_id: str,
-    case_id: str,
-    case_version: str,
-    run_id: str,
-    summary: str,
-) -> KbFileResult needs { std.sys.Fs } {
+priv struct KbFailureArchive {
+    data_dir: str
+    project_id: str
+    case_id: str
+    case_version: str
+    run_id: str
+    summary: str
+}
+
+priv fn kb_search_archive_failure(arc: KbFailureArchive) -> KbFileResult needs { std.sys.Fs } {
+    let data_dir = arc.data_dir
+    let project_id = arc.project_id
+    let case_id = arc.case_id
+    let case_version = arc.case_version
+    let run_id = arc.run_id
+    let summary = arc.summary
     if !is_valid_id(project_id) {
         return kb_file_fail(400, "invalid_project_id", "")
     }
@@ -445,9 +453,9 @@ priv fn kb_search_archive_failure(
                 }
             }
         }
-        return kb_file_save_checked(data_dir, project_id, rel_path, md_content, "new")
+        return kb_file_save_checked(KbSaveReq { data_dir: data_dir.clone(), project_id: project_id.clone(), rel_path: rel_path.clone(), content: md_content.clone(), expected_revision: "new" })
     }
-    kb_file_save_checked(data_dir, project_id, rel_path, md_content, "new")
+    kb_file_save_checked(KbSaveReq { data_dir: data_dir.clone(), project_id: project_id.clone(), rel_path: rel_path.clone(), content: md_content.clone(), expected_revision: "new" })
 }
 
 // ============================================================================
@@ -493,7 +501,7 @@ priv fn kb_search_fts_upsert(
     defer db.close()
     if !kb_search_fts_ensure_schema(mut db) { return false }
     let _ = db.exec("BEGIN IMMEDIATE") ?? return false
-    let del_params = [bsqlite.OwnedVal.text(clean_rel.clone())]
+    let del_params = [bsqlite.OwnedVal.text(clean_rel)]
     let _ = db.exec_params("DELETE FROM kb_fts WHERE rel_path = ?", del_params) ?? return false
     let ins_params = [
         bsqlite.OwnedVal.text(clean_rel),
@@ -540,7 +548,7 @@ priv fn kb_search_fts_rebuild(data_dir: str, project_id: str) -> bool needs { st
             let doc = kb_file_parse_doc(raw)
             let rev = kb_file_content_revision(raw)
             let params = [
-                bsqlite.OwnedVal.text(rel.clone()),
+                bsqlite.OwnedVal.text(rel),
                 bsqlite.OwnedVal.text(doc.meta.id),
                 bsqlite.OwnedVal.text(doc.meta.doc_type),
                 bsqlite.OwnedVal.text(doc.meta.status),
