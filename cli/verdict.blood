@@ -525,6 +525,19 @@ priv fn canon_api_version(spec: Option<ApiSpec>) -> str {
     canon_digest("api1", "api:v1", fields)
 }
 
+priv fn canon_encode_ordered_strs(items: Vec<str>) -> str {
+    let clean: Vec<str> = []
+    for raw in items {
+        let v = raw.trim().clone()
+        if v != "" { clean.push(v) }
+    }
+    let out = "${clean.len()}\n"
+    for s in clean {
+        canon_push_netstring(mut out, s)
+    }
+    out
+}
+
 priv fn canon_case_version(c: CaseItem) -> str {
     let fields: Vec<str> = [
         c.project_id.clone(),
@@ -535,6 +548,9 @@ priv fn canon_case_version(c: CaseItem) -> str {
         "${c.side_effects}",
         canon_api_version(c.api)
     ]
+    if c.depends_on.len() > 0 {
+        fields.push(canon_encode_ordered_strs(c.depends_on))
+    }
     canon_digest("cs1", "case:v1", fields)
 }
 
@@ -550,6 +566,9 @@ priv fn canon_case_edit_revision(c: CaseItem) -> str {
         c.folder_id.clone(),
         canon_api_version(c.api)
     ]
+    if c.depends_on.len() > 0 {
+        fields.push(canon_encode_ordered_strs(c.depends_on))
+    }
     canon_digest("cr1", "case_rev:v1", fields)
 }
 

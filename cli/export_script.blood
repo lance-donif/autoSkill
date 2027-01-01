@@ -759,6 +759,139 @@ priv fn export_case_script_selenium_js(title: str, steps: Vec<RecordedStep>) -> 
     buf.to_str() ?? ""
 }
 
+priv fn exp_resolve_api_url(project_base: str, spec: ApiSpec) -> str {
+    let raw = spec.url.trim()
+    if raw != "" {
+        if is_http_url(raw) { return raw.clone() }
+        let base = strip_trailing_slash(project_base.trim())
+        if base == "" { return raw.clone() }
+        return if raw.starts_with("/") { "$base$raw" } else { "$base/$raw" }
+    }
+    let base = strip_trailing_slash(project_base.trim())
+    let p = spec.path.trim()
+    if p == "" { return "" }
+    if p.starts_with("/") { "$base$p" } else { "$base/$p" }
+}
+
+priv fn exp_push_api_prereq_js(mut buf: std.bytes.Bytes, dep_cid: str, project_base: str, spec: ApiSpec, indent: str) {
+    let url = exp_resolve_api_url(project_base, spec)
+    let method = std.text.ascii_upper_str(spec.method.trim())
+    let has_body = spec.body.trim() != ""
+    buf.push_str("${indent}// Prerequisite API case: ${exp_clean_title(dep_cid)}\n")
+    buf.push_str("${indent}{\n")
+    buf.push_str("${indent}  const headers = {};\n")
+    for h in spec.headers {
+        buf.push_str("${indent}  headers[${exp_js_str(h.name)}] = ${exp_expr_js(h.value)};\n")
+    }
+    if has_body && (spec.body.trim().starts_with("{") || spec.body.trim().starts_with("[")) {
+        buf.push_str("${indent}  if (!headers['Content-Type'] && !headers['content-type']) headers['Content-Type'] = 'application/json';\n")
+    }
+    if has_body {
+        buf.push_str("${indent}  const resp = await fetch(${exp_expr_js(url)}, { method: ${exp_js_str(method)}, headers, body: ${exp_expr_js(spec.body)} });\n")
+    } else {
+        buf.push_str("${indent}  const resp = await fetch(${exp_expr_js(url)}, { method: ${exp_js_str(method)}, headers });\n")
+    }
+    buf.push_str("${indent}  const txt = await resp.text();\n")
+    buf.push_str("${indent}  if (resp.status !== ${spec.expect_status}) throw new Error(${exp_js_str("prerequisite_api_status_failed:${exp_clean_title(dep_cid)}:")} + resp.status + ':' + txt.slice(0, 120));\n")
+    for needle in spec.expect_contains {
+        if needle.trim() != "" {
+            buf.push_str("${indent}  if (!txt.includes(${exp_expr_js(needle)})) throw new Error(${exp_js_str("prerequisite_api_body_failed:${exp_clean_title(dep_cid)}")});\n")
+        }
+    }
+    buf.push_str("${indent}}\n")
+}
+
+priv fn exp_push_api_prereq_py(mut buf: std.bytes.Bytes, dep_cid: str, project_base: str, spec: ApiSpec, indent: str) {
+    let url = exp_resolve_api_url(project_base, spec)
+    let method = std.text.ascii_upper_str(spec.method.trim())
+    let has_body = spec.body.trim() != ""
+    buf.push_str("${indent}# Prerequisite API case: ${exp_clean_title(dep_cid)}\n")
+    buf.push_str("${indent}import urllib.request as _as_urlreq, urllib.error as _as_urlerr\n")
+    buf.push_str("${indent}_as_headers = {}\n")
+    for h in spec.headers {
+        buf.push_str("${indent}_as_headers[${exp_py_str(h.name)}] = ${exp_expr_py(h.value)}\n")
+    }
+    if has_body && (spec.body.trim().starts_with("{") || spec.body.trim().starts_with("[")) {
+        buf.push_str("${indent}if not any(k.lower() == 'content-type' for k in _as_headers): _as_headers['Content-Type'] = 'application/json'\n")
+    }
+    if has_body {
+        buf.push_str("${indent}_as_body = ${exp_expr_py(spec.body)}.encode('utf-8')\n")
+        buf.push_str("${indent}_as_req = _as_urlreq.Request(${exp_expr_py(url)}, data=_as_body, headers=_as_headers, method=${exp_py_str(method)})\n")
+    } else {
+        buf.push_str("${indent}_as_req = _as_urlreq.Request(${exp_expr_py(url)}, headers=_as_headers, method=${exp_py_str(method)})\n")
+    }
+    buf.push_str("${indent}try:\n")
+    buf.push_str("${indent}    with _as_urlreq.urlopen(_as_req, timeout=15) as _as_resp:\n")
+    buf.push_str("${indent}        _as_status, _as_txt = _as_resp.getcode(), _as_resp.read().decode('utf-8', 'replace')\n")
+    buf.push_str("${indent}except _as_urlerr.HTTPError as _as_err:\n")
+    buf.push_str("${indent}    _as_status, _as_txt = _as_err.code, _as_err.read().decode('utf-8', 'replace')\n")
+    buf.push_str("${indent}if _as_status != ${spec.expect_status}:\n")
+    buf.push_str("${indent}    raise AssertionError(f\"prerequisite_api_status_failed:${exp_clean_title(dep_cid)}:{_as_status}:{_as_txt[:120]}\")\n")
+    for needle in spec.expect_contains {
+        if needle.trim() != "" {
+            buf.push_str("${indent}if ${exp_expr_py(needle)} not in _as_txt:\n")
+            buf.push_str("${indent}    raise AssertionError(${exp_py_str("prerequisite_api_body_failed:${exp_clean_title(dep_cid)}")})\n")
+        }
+    }
+}
+
+priv fn exp_inject_prereq_block(script: str, is_js: bool, block: str) -> str {
+    if block == "" { return script.clone() }
+    let anchor = if is_js { "  try {\n" } else { "    try:\n" }
+    let idx = script.find(anchor) catch { std.NotFound { .. } => return "$block$script" }
+    let pos = idx + anchor.len()
+    "${script[0..pos]}$block${script[pos..script.len()]}"
+}
+
+priv fn export_case_script_with_deps(state: PersistedState, pid: str, cid: str, fw: str, lang: str, title: str, steps: Vec<RecordedStep>) -> (bool, str, str) {
+    let (dep_ok, prereqs, dep_err) = replay_resolve_dep_order(state.cases, pid, cid)
+    if !dep_ok {
+        return (false, "", dep_err)
+    }
+    let project_base = ""
+    for p in state.projects {
+        if p.id == pid { project_base = p.base_url.clone(); break }
+    }
+    let combined_steps: Vec<RecordedStep> = []
+    let api_buf = std.bytes.Bytes.with_capacity(1024u64)
+    let norm_fw = std.text.ascii_lower_str(fw.trim())
+    let norm_lg = std.text.ascii_lower_str(lang.trim())
+    let is_js = (norm_fw == "playwright" && (norm_lg == "" || norm_lg == "js" || norm_lg == "mjs"))
+        || (norm_fw == "selenium" && (norm_lg == "js" || norm_lg == "mjs"))
+    let indent = if is_js { "    " } else { "        " }
+    for dep_cid in prereqs {
+        let .Some(didx) = find_case_index(state.cases, pid, dep_cid) else {
+            return (false, "", "missing_dependency:$dep_cid")
+        }
+        let dc = state.cases[didx]
+        if dc.kind == "api" {
+            let .Some(spec) = dc.api else {
+                return (false, "", "prerequisite_api_spec_missing:$dep_cid")
+            }
+            if is_js {
+                exp_push_api_prereq_js(mut api_buf, dep_cid, project_base, spec, indent)
+            } else {
+                exp_push_api_prereq_py(mut api_buf, dep_cid, project_base, spec, indent)
+            }
+        } else {
+            let .Some(dep_rec) = latest_finalized_recording_for_case(state, pid, dep_cid) else {
+                return (false, "", "prerequisite_recording_missing:$dep_cid")
+            }
+            for ds in dep_rec.steps {
+                combined_steps.push(ds.clone())
+            }
+        }
+    }
+    for st in steps {
+        combined_steps.push(st.clone())
+    }
+    let .Some(base_code) = export_case_script(fw, lang, title, combined_steps) else {
+        return (false, "", "unsupported_export_format")
+    }
+    let api_block = api_buf.to_str() ?? ""
+    (true, exp_inject_prereq_block(base_code, is_js, api_block), "")
+}
+
 priv fn export_case_script(framework: str, lang: str, title: str, steps: Vec<RecordedStep>) -> Option<str> {
     let fw = std.text.ascii_lower_str(framework.trim())
     let lg = std.text.ascii_lower_str(lang.trim())
@@ -830,8 +963,9 @@ priv fn case_export_cli(args: Vec<str>, state: PersistedState) -> u8 needs { std
         let _ = write_json_line("{\"ok\":false,\"error\":\"recording_has_no_steps\"}")
         return 2
     }
-    let .Some(code) = export_case_script(fw, lang, rec.title, rec.steps) else {
-        let _ = write_json_line("{\"ok\":false,\"error\":\"unsupported_export_format\",\"framework\":${std.json.encode(fw)},\"lang\":${std.json.encode(lang)}}")
+    let (exp_ok, code, exp_err) = export_case_script_with_deps(state, pid, cid, fw, lang, rec.title, rec.steps)
+    if !exp_ok {
+        let _ = write_json_line("{\"ok\":false,\"error\":${std.json.encode(exp_err)},\"framework\":${std.json.encode(fw)},\"lang\":${std.json.encode(lang)}}")
         return 2
     }
     if out_file != "" {

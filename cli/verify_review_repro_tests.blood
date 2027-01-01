@@ -1,0 +1,527 @@
+namespace autoskill_bin
+
+// ============================================================================
+// Pure Blood reproduction tests for the 7 code-review findings on fea9df0.
+// Written with Blood testing layers (`std.test.TempDir`, `std.sys.Env.Test`,
+// `std.sys.Stdio.Capture`, `http.Client.Stub`, `std.test.assert_eq`).
+// Each test asserts the CORRECT expected behavior, so on unpatched code all 7
+// FAIL cleanly and become permanent regression guards once fixed.
+// ============================================================================
+
+test "review_repro: P1-1 rec_finish preserves depends_on across re-recording and reload" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("as-repro-p1-1")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+
+        let st = empty_state()
+        assert upsert_project(mut st, ProjectItem { id: "p1", name: "ReproP1", base_url: "http://127.0.0.1:9001" })
+        let (ok_api, _) = upsert_case(mut st, CaseItem {
+            id: "api_seed", project_id: "p1", title: "Seed", kind: "api", oracle_status: 201,
+            api: .Some(ApiSpec { method: "POST", url: "/api/items", expect_status: 201, expect_contains: ["ok"] })
+        })
+        assert ok_api
+        let (ok_ui, _) = upsert_case(mut st, CaseItem {
+            id: "ui_edit", project_id: "p1", title: "Edit v1", kind: "ui", depends_on: ["api_seed"]
+        })
+        assert ok_ui
+        let (s_code, _, _) = rec_start(mut st, StartRecBody { id: "rec_v2", project_id: "p1", case_id: "ui_edit", title: "Edit v2" })
+        std.test.assert_eq("rec_start status", s_code, 200u64)
+        let (st_code, _, _) = rec_step(mut st, "rec_v2", RecordedStep { action: "goto", value: "http://127.0.0.1:9001/edit" })
+        std.test.assert_eq("rec_step status", st_code, 200u64)
+        let (f_code, _, f_dirty) = rec_finish(mut st, "rec_v2")
+        assert f_code == 200 && f_dirty
+        assert save_state(root, mut st)
+
+        let .Some(reloaded) = load_state(root) else { std.test.fail_msg("reload failed"); return }
+        let .Some(cidx) = find_case_index(reloaded.cases, "p1", "ui_edit") else { std.test.fail_msg("ui_edit missing"); return }
+        std.test.assert_eq("depends_on len after re-record", reloaded.cases[cidx].depends_on.len(), 1u64)
+        std.test.assert_eq("depends_on[0] after re-record", reloaded.cases[cidx].depends_on[0], "api_seed")
+    }
+}
+
+test "review_repro: P1-2 depends_on participates in case_version, edit_revision, and PUT persistence" {
+    let base = CaseItem { id: "ui_edit", project_id: "p1", title: "Edit", kind: "ui", oracle_status: 200 }
+    let with_dep = CaseItem { id: "ui_edit", project_id: "p1", title: "Edit", kind: "ui", oracle_status: 200, depends_on: ["api_seed"] }
+    assert canon_case_version(base) != canon_case_version(with_dep)
+    assert canon_case_edit_revision(base) != canon_case_edit_revision(with_dep)
+
+    provide { std.sys.Host } {
+        let st = empty_state()
+        assert upsert_project(mut st, ProjectItem { id: "p1", name: "ReproP2", base_url: "http://127.0.0.1:9002" })
+        let (ok_c, _) = upsert_case(mut st, base)
+        assert ok_c
+        let put_raw = "PUT /api/projects/p1/cases/ui_edit HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nContent-Type: application/json\r\n\r\n{\"id\":\"ui_edit\",\"project_id\":\"p1\",\"title\":\"Edit\",\"kind\":\"ui\",\"oracle_status\":200,\"depends_on\":[\"api_seed\"]}"
+        let r = route_request(parse_http_request(put_raw), st, "", "/tmp/as-repro-p1-2")
+        assert r.response.starts_with("HTTP/1.1 200")
+        assert r.response.contains("\"changed\":true")
+        assert r.dirty
+        let .Some(idx) = find_case_index(r.state.cases, "p1", "ui_edit") else { std.test.fail_msg("ui_edit missing"); return }
+        std.test.assert_eq("depends_on len after PUT", r.state.cases[idx].depends_on.len(), 1u64)
+        std.test.assert_eq("depends_on[0] after PUT", r.state.cases[idx].depends_on[0], "api_seed")
+    }
+}
+
+test "review_repro: P1-3 env switch rewrites wait_url, assert_url, and absolute API urls" {
+    let steps: Vec<RecordedStep> = [
+        RecordedStep { action: "goto", value: "http://dev.local/items?tab=1" },
+        RecordedStep { action: "wait_url", value: "http://dev.local/items?tab=1" },
+        RecordedStep { action: "assert_url", value: "http://dev.local/items" },
+    ]
+    let rewritten = replay_rewrite_steps_for_env(steps, "http://dev.local", "http://test.local")
+    std.test.assert_eq("goto rewritten", rewritten[0].value, "http://test.local/items?tab=1")
+    std.test.assert_eq("wait_url rewritten", rewritten[1].value, "http://test.local/items?tab=1")
+    std.test.assert_eq("assert_url rewritten", rewritten[2].value, "http://test.local/items")
+
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("as-repro-p1-3")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+
+        let st = empty_state()
+        assert upsert_project(mut st, ProjectItem {
+            id: "p1",
+            name: "EnvSwitch",
+            base_url: "http://dev.local",
+            environments: [
+                EnvItem { id: "dev", name: "DEV", base_url: "http://dev.local", is_default: true },
+                EnvItem { id: "test", name: "TEST", base_url: "http://test.local", is_default: false }
+            ]
+        })
+        let (ok_api, _) = upsert_case(mut st, CaseItem {
+            id: "api_abs", project_id: "p1", title: "AbsURL", kind: "api", oracle_status: 201,
+            api: .Some(ApiSpec {
+                method: "POST",
+                url: "http://dev.local/api/items",
+                body: "{\"x\":1}",
+                expect_status: 201,
+                expect_contains: ["SEED_TEST"]
+            })
+        })
+        assert ok_api
+        assert save_state(root, mut st)
+
+        let dev_reply = http.StubReply.Ok { status: 500u16, body: std.bytes.of_str("{\"error\":\"wrong_env_dev\"}") }
+        let test_reply = http.StubReply.Ok { status: 201u16, body: std.bytes.of_str("{\"ok\":true,\"marker\":\"SEED_TEST\"}") }
+        let cfg = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.any(http.StubMatch.Url { url: "http://dev.local/api/items" }, dev_reply))
+            .with_route(http.StubRoute.any(http.StubMatch.Url { url: "http://test.local/api/items" }, test_reply))
+        provide { http.Client.Stub(move cfg) } {
+            let (rc, body) = execute_case_replay(root, ReplayTarget {
+                environment_id: "test", project_id: "p1", case_id: "api_abs", run_id: "run_env_api"
+            })
+            assert rc == 0 && body.contains("\"status\":\"passed\"")
+        }
+    }
+}
+
+test "review_repro: P1-4 prerequisite failure records non-passed run for main case" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("as-repro-p1-4")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+
+        let st = empty_state()
+        assert upsert_project(mut st, ProjectItem { id: "p1", name: "DepFail", base_url: "http://dev.local" })
+        let (ok_seed, _) = upsert_case(mut st, CaseItem {
+            id: "api_seed", project_id: "p1", title: "Seed", kind: "api", oracle_status: 201,
+            api: .Some(ApiSpec { method: "POST", url: "/api/items", expect_status: 201, expect_contains: ["ok"] })
+        })
+        assert ok_seed
+        let (ok_main, _) = upsert_case(mut st, CaseItem {
+            id: "api_main", project_id: "p1", title: "Main", kind: "api", oracle_status: 200,
+            depends_on: ["api_seed"],
+            api: .Some(ApiSpec { method: "GET", url: "/api/main", expect_status: 200, expect_contains: ["ok"] })
+        })
+        assert ok_main
+        assert save_state(root, mut st)
+
+        let ok_reply = http.StubReply.Ok { status: 201u16, body: std.bytes.of_str("{\"ok\":true}") }
+        let main_reply = http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("{\"ok\":true}") }
+        let cfg1 = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.any(http.StubMatch.Exact { path: "/api/items" }, ok_reply))
+            .with_route(http.StubRoute.any(http.StubMatch.Exact { path: "/api/main" }, main_reply))
+        provide { http.Client.Stub(move cfg1) } {
+            let (rc1, _) = execute_case_replay(root, ReplayTarget { project_id: "p1", case_id: "api_main", run_id: "run_main_pass1" })
+            std.test.assert_eq("initial pass run exit", rc1, 0u8)
+        }
+
+        let fail_reply = http.StubReply.Ok { status: 500u16, body: std.bytes.of_str("{\"error\":\"seed_down\"}") }
+        let main_reply2 = http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("{\"ok\":true}") }
+        let cfg2 = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.any(http.StubMatch.Exact { path: "/api/items" }, fail_reply))
+            .with_route(http.StubRoute.any(http.StubMatch.Exact { path: "/api/main" }, main_reply2))
+        provide { http.Client.Stub(move cfg2) } {
+            let (rc2, _) = execute_case_replay(root, ReplayTarget { project_id: "p1", case_id: "api_main", run_id: "run_main_fail2" })
+            assert rc2 != 0
+        }
+
+        let .Some(after) = load_state(root) else { std.test.fail_msg("reload failed"); return }
+        let .Some(mf_idx) = after.runs.find_index({ r => r.id == "run_main_fail2" && r.case_id == "api_main" }) else {
+            std.test.fail_msg("missing main run record run_main_fail2 after prerequisite failure")
+            return
+        }
+        assert after.runs[mf_idx].status != "passed"
+        assert after.runs[mf_idx].reason.contains("prerequisite_failed")
+    }
+}
+
+test "review_repro: P2-1 case export includes or references prerequisite depends_on" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let dir = std.test.TempDir.with_prefix("as-repro-p2-1")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let root = std.test.TempDir.path(dir)
+            let pw_out = std.path.join(root, "case.spec.mjs")
+            let sel_out = std.path.join(root, "case_test.py")
+
+            let st = empty_state()
+            assert upsert_project(mut st, ProjectItem { id: "p1", name: "ExpDep", base_url: "http://127.0.0.1:9003" })
+            let (ok_seed, _) = upsert_case(mut st, CaseItem {
+                id: "api_seed", project_id: "p1", title: "Seed", kind: "api", oracle_status: 201,
+                api: .Some(ApiSpec { method: "POST", url: "http://127.0.0.1:9003/api/items", expect_status: 201, expect_contains: ["ok"], body: "{\"a\":1}" })
+            })
+            assert ok_seed
+            let (ok_ui, _) = upsert_case(mut st, CaseItem {
+                id: "ui_edit", project_id: "p1", title: "Edit", kind: "ui", depends_on: ["api_seed"]
+            })
+            assert ok_ui
+            let (sc, _, _) = rec_start(mut st, StartRecBody { id: "rec_e", project_id: "p1", case_id: "ui_edit", title: "Edit" })
+            std.test.assert_eq("rec_start status", sc, 200u64)
+            let _ = rec_step(mut st, "rec_e", RecordedStep { action: "goto", value: "http://127.0.0.1:9003/edit" })
+            let _ = rec_step(mut st, "rec_e", RecordedStep { action: "assert_text", by: "css", target: "#status", value: "ok" })
+            let (fc, _, _) = rec_finish(mut st, "rec_e")
+            std.test.assert_eq("rec_finish status", fc, 200u64)
+
+            let pw_rc = case_export_cli(["case", "export", "p1", "ui_edit", "playwright", "--lang", "js", "--out", pw_out.clone()], st)
+            let sel_rc = case_export_cli(["case", "export", "p1", "ui_edit", "selenium", "--lang", "py", "--out", sel_out.clone()], st)
+            std.test.assert_eq("pw export rc", pw_rc, 0u8)
+            std.test.assert_eq("sel export rc", sel_rc, 0u8)
+            let pw_src = std.sys.Fs.read_text(pw_out) ?? ""
+            let sel_src = std.sys.Fs.read_text(sel_out) ?? ""
+            assert pw_src.contains("api_seed") || pw_src.contains("/api/items")
+            assert sel_src.contains("api_seed") || sel_src.contains("/api/items")
+        }
+    }
+}
+
+test "review_repro: P2-2 keep_session runs registered cleanup steps without closing session" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            let dir = std.test.TempDir.with_prefix("as-repro-p2-2")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let root = std.test.TempDir.path(dir)
+            let data_dir = std.path.join(root, "data")
+            let log_file = std.path.join(root, "ab.log")
+            let shim = std.path.join(root, "fake-ab.sh")
+            std.sys.Fs.make_dir_all(data_dir)?
+
+            std.sys.Fs.write_atomic(shim, "#!/bin/sh\necho \"ARGS:$$*\" >> '$log_file'\ncase \"$$*\" in *batch*) cat >> '$log_file'; echo '' ;; *eval*) echo 'autoskill:verified' ;; *get*url*) echo 'http://127.0.0.1:9004/page' ;; esac\nexit 0\n")?
+            assert repro_chmod_exec(shim)
+
+            std.sys.Env.Test.set("AUTOSKILL_BROWSER_CLI_BIN", shim)
+
+            let st = empty_state()
+            assert upsert_project(mut st, ProjectItem { id: "p1", name: "KeepClean", base_url: "http://127.0.0.1:9004" })
+            let (ok_c, _) = upsert_case(mut st, CaseItem { id: "ui_keep", project_id: "p1", title: "KeepClean", kind: "ui" })
+            assert ok_c
+            let (ok_r, _) = start_run_record(mut st, RunItem { id: "run_keep_1", project_id: "p1", case_id: "ui_keep", status: "running", reason: "", kind: "ui" })
+            assert ok_r
+            assert save_state(data_dir, mut st)
+
+            let steps: Vec<RecordedStep> = [
+                RecordedStep { action: "goto", value: "http://127.0.0.1:9004/page" },
+                RecordedStep { action: "cleanup", by: "css", target: "#cleanup-btn", value: "" },
+                RecordedStep { action: "wait", value: "50" },
+            ]
+            let (ui_err, _) = run_ui_replay_ex(data_dir, "p1", "run_keep_1", steps, false, "keep_s1")
+            std.test.assert_eq("run_ui_replay_ex err: $ui_err", ui_err, "")
+
+            let ab_log = std.sys.Fs.read_text(log_file) ?? ""
+            assert ab_log.contains("#cleanup-btn")
+            assert !ab_log.contains(" close")
+        }
+    }
+}
+
+test "review_repro: P2-3 ab_kill_stuck_daemon must not kill unrelated process matching stale pid" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            let dir = std.test.TempDir.with_prefix("as-repro-p2-3")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let root = std.test.TempDir.path(dir)
+            let sock_dir = std.path.join(root, "sock")
+            let pid_file = std.path.join(sock_dir, "repro_pid_sess.pid")
+            std.sys.Fs.make_dir_all(sock_dir)?
+
+            std.sys.Env.Test.set("AGENT_BROWSER_SOCKET_DIR", sock_dir)
+
+            // Harmless unrelated child process whose PID mimics a reused stale daemon PID
+            let victim = std.sys.command("sleep")
+            victim.args.push("30")
+            let child = std.sys.spawn_io(victim, ab_spawn_opts(false, true))?
+            let vpid = child.pid()
+            let wrote = try { std.sys.Fs.write_atomic(pid_file, "$vpid\n")?; true } catch { std.sys.IoError { .. } => false }
+            if !wrote {
+                child.abort()
+                std.test.fail_msg("failed to write pid file")
+                return
+            }
+
+            ab_kill_stuck_daemon("repro_pid_sess")
+
+            let still_alive = match child.wait_within(200_000_000) ?? .None {
+                .None => true,
+                .Some(_) => false,
+            }
+            if still_alive {
+                child.abort()
+            } else {
+                let _ = try { let _ = child.close()?; true } catch { std.sys.IoError { .. } => false }
+            }
+            assert still_alive
+        }
+    }
+}
+
+priv fn repro_chmod_exec(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("chmod")
+    cmd.args.push("+x")
+    cmd.args.push(path.clone())
+    let _ = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+test "review_e2e: chain 1 bind deps -> re-record -> save -> reload -> replay runs prerequisite" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("as-e2e-ch1")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+
+        let st = empty_state()
+        assert upsert_project(mut st, ProjectItem { id: "p1", name: "Chain1", base_url: "http://dev.local" })
+        let (ok_s, _) = upsert_case(mut st, CaseItem {
+            id: "api_seed", project_id: "p1", title: "Seed", kind: "api", oracle_status: 201,
+            api: .Some(ApiSpec { method: "POST", url: "/api/items", expect_status: 201, expect_contains: ["ok"] })
+        })
+        assert ok_s
+        let (ok_m, _) = upsert_case(mut st, CaseItem {
+            id: "api_main", project_id: "p1", title: "Main", kind: "api", oracle_status: 200,
+            depends_on: ["api_seed"],
+            api: .Some(ApiSpec { method: "GET", url: "/api/main", expect_status: 200, expect_contains: ["ok"] })
+        })
+        assert ok_m
+        // Re-record api_main metadata via rec_finish and persist to disk
+        let (sc, _, _) = rec_start(mut st, StartRecBody { id: "rec_ch1", project_id: "p1", case_id: "api_main", title: "Main v2" })
+        assert sc == 200
+        let _ = rec_step(mut st, "rec_ch1", RecordedStep { action: "goto", value: "http://dev.local/main" })
+        let (fc, _, _) = rec_finish(mut st, "rec_ch1")
+        assert fc == 200
+        assert save_state(root, mut st)
+
+        // Simulate restart: load fresh state from SQLite and replay
+        let .Some(reloaded) = load_state(root) else { std.test.fail_msg("reload failed"); return }
+        let .Some(mi) = find_case_index(reloaded.cases, "p1", "api_main") else { std.test.fail_msg("missing api_main"); return }
+        std.test.assert_eq("deps survived restart", reloaded.cases[mi].depends_on.len(), 1u64)
+
+        let cfg = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.any(http.StubMatch.Exact { path: "/api/items" }, http.StubReply.Ok { status: 201u16, body: std.bytes.of_str("{\"ok\":true}") }))
+            .with_route(http.StubRoute.any(http.StubMatch.Exact { path: "/api/main" }, http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("{\"ok\":true}") }))
+        provide { http.Client.Stub(move cfg) } {
+            let (rc, body) = execute_case_replay(root, ReplayTarget { project_id: "p1", case_id: "api_main", run_id: "run_ch1" })
+            std.test.assert_eq("chain 1 replay rc", rc, 0u8)
+            assert body.contains("\"prerequisites_executed\":[\"api_seed\"]")
+        }
+    }
+}
+
+test "review_e2e: chain 2 changing depends_on invalidates prior passed verdict until re-run" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("as-e2e-ch2")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+
+        let st = empty_state()
+        assert upsert_project(mut st, ProjectItem { id: "p1", name: "Chain2", base_url: "http://dev.local" })
+        let _ = upsert_case(mut st, CaseItem {
+            id: "api_seed", project_id: "p1", title: "Seed", kind: "api", oracle_status: 201,
+            api: .Some(ApiSpec { method: "POST", url: "/api/items", expect_status: 201, expect_contains: ["ok"] })
+        })
+        let _ = upsert_case(mut st, CaseItem {
+            id: "api_main", project_id: "p1", title: "Main", kind: "api", oracle_status: 200,
+            api: .Some(ApiSpec { method: "GET", url: "/api/main", expect_status: 200, expect_contains: ["ok"] })
+        })
+        assert save_state(root, mut st)
+
+        let cfg = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.any(http.StubMatch.Exact { path: "/api/items" }, http.StubReply.Ok { status: 201u16, body: std.bytes.of_str("{\"ok\":true}") }))
+            .with_route(http.StubRoute.any(http.StubMatch.Exact { path: "/api/main" }, http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("{\"ok\":true}") }))
+        provide { http.Client.Stub(move cfg) } {
+            let (rc1, _) = execute_case_replay(root, ReplayTarget { project_id: "p1", case_id: "api_main", run_id: "run_ch2_v1" })
+            std.test.assert_eq("run v1", rc1, 0u8)
+        }
+
+        let .Some(s1) = load_state(root) else { std.test.fail_msg("load s1 failed"); return }
+        let sum_v1 = compute_project_verdict_summary_mode(s1, "p1", "strict_v1")
+        std.test.assert_eq("passed before dep change", sum_v1.passed, 1u64)
+
+        // Bind depends_on via HTTP PUT
+        let put_raw = "PUT /api/projects/p1/cases/api_main HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nContent-Type: application/json\r\n\r\n{\"id\":\"api_main\",\"project_id\":\"p1\",\"title\":\"Main\",\"kind\":\"api\",\"oracle_status\":200,\"depends_on\":[\"api_seed\"],\"api\":{\"method\":\"GET\",\"url\":\"/api/main\",\"expect_status\":200,\"expect_contains\":[\"ok\"]}}"
+        let rr_put = route_request(parse_http_request(put_raw), s1, "", root)
+        assert rr_put.response.contains("\"changed\":true") && rr_put.dirty
+        let s2 = rr_put.state
+        assert save_state(root, mut s2)
+
+        // Old passed run MUST NOT satisfy new dependency version!
+        let sum_stale = compute_project_verdict_summary_mode(s2, "p1", "strict_v1")
+        std.test.assert_eq("passed invalidated after dep change", sum_stale.passed, 0u64)
+
+        // Re-running with new dep restores passed verdict
+        let cfg2 = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.any(http.StubMatch.Exact { path: "/api/items" }, http.StubReply.Ok { status: 201u16, body: std.bytes.of_str("{\"ok\":true}") }))
+            .with_route(http.StubRoute.any(http.StubMatch.Exact { path: "/api/main" }, http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("{\"ok\":true}") }))
+        provide { http.Client.Stub(move cfg2) } {
+            let (rc2, body2) = execute_case_replay(root, ReplayTarget { project_id: "p1", case_id: "api_main", run_id: "run_ch2_v2" })
+            std.test.assert_eq("run v2", rc2, 0u8)
+            assert body2.contains("\"prerequisites_executed\":[\"api_seed\"]")
+        }
+        let .Some(s3) = load_state(root) else { std.test.fail_msg("load s3 failed"); return }
+        let sum_v2 = compute_project_verdict_summary_mode(s3, "p1", "strict_v1")
+        std.test.assert_eq("passed after re-run", sum_v2.passed, 2u64)
+    }
+}
+
+test "review_e2e: chain 3 env switch routes prerequisite API seed and main case to test env" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("as-e2e-ch3")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+
+        let st = empty_state()
+        assert upsert_project(mut st, ProjectItem {
+            id: "p1", name: "Chain3", base_url: "http://dev.local",
+            environments: [
+                EnvItem { id: "dev", name: "DEV", base_url: "http://dev.local", is_default: true },
+                EnvItem { id: "test", name: "TEST", base_url: "http://test.local", is_default: false }
+            ]
+        })
+        let _ = upsert_case(mut st, CaseItem {
+            id: "api_seed", project_id: "p1", title: "Seed", kind: "api", oracle_status: 201,
+            api: .Some(ApiSpec { method: "POST", url: "http://dev.local/api/items", expect_status: 201, expect_contains: ["SEED_TEST"] })
+        })
+        let _ = upsert_case(mut st, CaseItem {
+            id: "api_main", project_id: "p1", title: "Main", kind: "api", oracle_status: 200,
+            depends_on: ["api_seed"],
+            api: .Some(ApiSpec { method: "GET", url: "http://dev.local/api/main", expect_status: 200, expect_contains: ["MAIN_TEST"] })
+        })
+        assert save_state(root, mut st)
+
+        let cfg = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.any(http.StubMatch.Url { url: "http://dev.local/api/items" }, http.StubReply.Ok { status: 500u16, body: std.bytes.of_str("dev_bad") }))
+            .with_route(http.StubRoute.any(http.StubMatch.Url { url: "http://dev.local/api/main" }, http.StubReply.Ok { status: 500u16, body: std.bytes.of_str("dev_bad") }))
+            .with_route(http.StubRoute.any(http.StubMatch.Url { url: "http://test.local/api/items" }, http.StubReply.Ok { status: 201u16, body: std.bytes.of_str("SEED_TEST") }))
+            .with_route(http.StubRoute.any(http.StubMatch.Url { url: "http://test.local/api/main" }, http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("MAIN_TEST") }))
+        provide { http.Client.Stub(move cfg) } {
+            let (rc, body) = execute_case_replay(root, ReplayTarget {
+                environment_id: "test", project_id: "p1", case_id: "api_main", run_id: "run_ch3_test"
+            })
+            std.test.assert_eq("env switch chain rc", rc, 0u8)
+            assert body.contains("\"prerequisites_executed\":[\"api_seed\"]")
+        }
+    }
+}
+
+test "review_e2e: chain 4 prerequisite failure flips verdict summary from passed to blocked" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("as-e2e-ch4")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+
+        let st = empty_state()
+        assert upsert_project(mut st, ProjectItem { id: "p1", name: "Chain4", base_url: "http://dev.local" })
+        let _ = upsert_case(mut st, CaseItem {
+            id: "api_seed", project_id: "p1", title: "Seed", kind: "api", oracle_status: 201,
+            api: .Some(ApiSpec { method: "POST", url: "/api/items", expect_status: 201, expect_contains: ["ok"] })
+        })
+        let _ = upsert_case(mut st, CaseItem {
+            id: "api_main", project_id: "p1", title: "Main", kind: "api", oracle_status: 200,
+            depends_on: ["api_seed"],
+            api: .Some(ApiSpec { method: "GET", url: "/api/main", expect_status: 200, expect_contains: ["ok"] })
+        })
+        assert save_state(root, mut st)
+
+        let cfg1 = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.any(http.StubMatch.Exact { path: "/api/items" }, http.StubReply.Ok { status: 201u16, body: std.bytes.of_str("{\"ok\":true}") }))
+            .with_route(http.StubRoute.any(http.StubMatch.Exact { path: "/api/main" }, http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("{\"ok\":true}") }))
+        provide { http.Client.Stub(move cfg1) } {
+            let (rc1, _) = execute_case_replay(root, ReplayTarget { project_id: "p1", case_id: "api_main", run_id: "run_ch4_ok" })
+            std.test.assert_eq("initial run passed", rc1, 0u8)
+        }
+        let .Some(after_ok) = load_state(root) else { std.test.fail_msg("load after_ok failed"); return }
+        std.test.assert_eq("summary passed before failure", compute_project_verdict_summary_mode(after_ok, "p1", "strict_v1").passed, 2u64)
+
+        let cfg2 = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.any(http.StubMatch.Exact { path: "/api/items" }, http.StubReply.Ok { status: 500u16, body: std.bytes.of_str("down") }))
+            .with_route(http.StubRoute.any(http.StubMatch.Exact { path: "/api/main" }, http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("{\"ok\":true}") }))
+        provide { http.Client.Stub(move cfg2) } {
+            let (rc2, body2) = execute_case_replay(root, ReplayTarget { project_id: "p1", case_id: "api_main", run_id: "run_ch4_blk" })
+            assert rc2 != 0 && body2.contains("\"status\":\"blocked\"")
+        }
+        let .Some(after_blk) = load_state(root) else { std.test.fail_msg("load after_blk failed"); return }
+        let sum_blk = compute_project_verdict_summary_mode(after_blk, "p1", "strict_v1")
+        std.test.assert_eq("summary passed drops to 0 after dep fail", sum_blk.passed, 0u64)
+        std.test.assert_eq("summary blocked reflects main case", sum_blk.blocked, 1u64)
+        std.test.assert_eq("summary failed reflects seed case", sum_blk.failed, 1u64)
+    }
+}
+
+test "review_e2e: chain 5 exported scripts with API prerequisite pass Node and Python syntax checks" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let dir = std.test.TempDir.with_prefix("as-e2e-ch5")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let root = std.test.TempDir.path(dir)
+            let pw_out = std.path.join(root, "case.spec.mjs")
+            let sel_out = std.path.join(root, "case_test.py")
+
+            let st = empty_state()
+            assert upsert_project(mut st, ProjectItem { id: "p1", name: "Chain5", base_url: "http://127.0.0.1:9009" })
+            let _ = upsert_case(mut st, CaseItem {
+                id: "api_seed", project_id: "p1", title: "Seed", kind: "api", oracle_status: 201,
+                api: .Some(ApiSpec { method: "POST", url: "/api/items", body: "{\"name\":\"SKU1\"}", expect_status: 201, expect_contains: ["SKU1"] })
+            })
+            let _ = upsert_case(mut st, CaseItem {
+                id: "ui_edit", project_id: "p1", title: "Edit", kind: "ui", depends_on: ["api_seed"]
+            })
+            let _ = rec_start(mut st, StartRecBody { id: "rec_c5", project_id: "p1", case_id: "ui_edit", title: "Edit" })
+            let _ = rec_step(mut st, "rec_c5", RecordedStep { action: "goto", value: "http://127.0.0.1:9009/items" })
+            let _ = rec_step(mut st, "rec_c5", RecordedStep { action: "assert_text", by: "css", target: "#list", value: "SKU1" })
+            let _ = rec_finish(mut st, "rec_c5")
+
+            std.test.assert_eq("pw export", case_export_cli(["case", "export", "p1", "ui_edit", "playwright", "--lang", "js", "--out", pw_out.clone()], st), 0u8)
+            std.test.assert_eq("sel export", case_export_cli(["case", "export", "p1", "ui_edit", "selenium", "--lang", "py", "--out", sel_out.clone()], st), 0u8)
+
+            let node_cmd = std.sys.command("node")
+            node_cmd.args.push("--check")
+            node_cmd.args.push(pw_out.clone())
+            let node_st = std.sys.Process.run_status(node_cmd)?
+            assert node_st.status is .Code { code: 0 }
+
+            let py_cmd = std.sys.command("python3")
+            py_cmd.args.push("-c")
+            py_cmd.args.push("import ast, sys; ast.parse(open(sys.argv[1], 'r', encoding='utf-8').read())")
+            py_cmd.args.push(sel_out.clone())
+            let py_st = std.sys.Process.run_status(py_cmd)?
+            assert py_st.status is .Code { code: 0 }
+        }
+    }
+}
+
+test "review_e2e: ab_is_agent_browser_pid_cmd rejects unrelated processes and mismatched sessions" {
+    assert !ab_is_agent_browser_pid_cmd("sleep 30", "s1")
+    assert !ab_is_agent_browser_pid_cmd("", "s1")
+    assert !ab_is_agent_browser_pid_cmd("/usr/bin/node /opt/agent-browser --session other_sess", "target_sess")
+    assert ab_is_agent_browser_pid_cmd("/usr/bin/agent-browser --session target_sess", "target_sess")
+    assert ab_is_agent_browser_pid_cmd("/home/u/agent_browser_daemon", "target_sess")
+}
+

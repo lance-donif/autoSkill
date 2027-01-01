@@ -930,18 +930,16 @@ priv fn run_ui_replay_ex(data_dir: str, project_id: str, run_id: str, steps: Vec
             break
         }
     }
-    if keep_session != "" && main_err == "" {
-        ctx.cleanup_executed = true
-    } else {
-        // Always execute registered cleanups in their original (role, session) and persist results (never swallow!).
-        let (cl_ok, cl_results) = ab_run_cleanup_detailed(mut ctx)
-        let (cl_rows_ok, cl_ws_ok) = persist_cleanup_results(data_dir, run_id, cl_results, mut next_db_idx, mut emitted_steps)
-        if main_err == "" {
-            if !cl_ws_ok {
-                main_err = "step_write_failed"
-            } else if !cl_ok || !cl_rows_ok {
-                main_err = "cleanup_failed"
-            }
+    // Always execute registered cleanups in their original (role, session) and persist results (never swallow!).
+    // When keep_session is requested on a passing run, keep the browser session open after cleanups run.
+    let close_sessions = !(keep_session != "" && main_err == "")
+    let (cl_ok, cl_results) = ab_run_cleanup_detailed_ex(mut ctx, close_sessions)
+    let (cl_rows_ok, cl_ws_ok) = persist_cleanup_results(data_dir, run_id, cl_results, mut next_db_idx, mut emitted_steps)
+    if main_err == "" {
+        if !cl_ws_ok {
+            main_err = "step_write_failed"
+        } else if !cl_ok || !cl_rows_ok {
+            main_err = "cleanup_failed"
         }
     }
     (ab_redact_runtime_secrets(ctx, main_err), i)
@@ -1198,19 +1196,33 @@ priv fn request_checked_with_steps(project_base: str, spec: ApiSpec, timeout: u6
     ("", step_rows)
 }
 
-priv fn replay_rewrite_steps_for_env(steps: Vec<RecordedStep>, from_base: str, to_base: str) -> Vec<RecordedStep> {
+priv fn replay_rewrite_url_for_env(raw_url: str, from_base: str, to_base: str) -> str {
     let from_clean = strip_trailing_slash(from_base.trim())
+    let to_clean = strip_trailing_slash(to_base.trim())
+    let v = raw_url.trim()
+    if to_clean == "" || from_clean == "" { return v.clone() }
+    if v == from_clean || v.starts_with("$from_clean/") || v.starts_with("$from_clean?") || v.starts_with("$from_clean#") {
+        return "$to_clean${v[from_clean.len()..v.len()]}"
+    }
+    v.clone()
+}
+
+priv fn replay_rewrite_api_spec_for_env(spec: ApiSpec, from_base: str, to_base: str) -> ApiSpec {
+    let out = spec.clone()
+    let raw_u = out.url.trim()
+    if raw_u != "" && is_http_url(raw_u) {
+        out.url = replay_rewrite_url_for_env(raw_u, from_base, to_base)
+    }
+    out
+}
+
+priv fn replay_rewrite_steps_for_env(steps: Vec<RecordedStep>, from_base: str, to_base: str) -> Vec<RecordedStep> {
     let to_clean = strip_trailing_slash(to_base.trim())
     let out: Vec<RecordedStep> = []
     for st in steps {
         let act = std.text.ascii_lower_str(st.action.trim())
-        if act == "goto" && to_clean != "" {
-            let v = st.value.trim()
-            let next_v = if from_clean != "" && (v == from_clean || v.starts_with("$from_clean/") || v.starts_with("$from_clean?") || v.starts_with("$from_clean#")) {
-                "$to_clean${v[from_clean.len()..v.len()]}"
-            } else {
-                v.clone()
-            }
+        if (act == "goto" || act == "wait_url" || act == "assert_url") && to_clean != "" {
+            let next_v = replay_rewrite_url_for_env(st.value, from_base, to_base)
             out.push(RecordedStep {
                 label: st.label.clone(), action: st.action.clone(), by: st.by.clone(),
                 target: st.target.clone(), value: next_v
@@ -1279,6 +1291,56 @@ priv struct ReplayTarget {
     run_id: str
 }
 
+priv fn replay_record_blocked_run(
+    data_dir: str,
+    project_id: str,
+    case_id: str,
+    run_id: str,
+    kind: str,
+    case_version: str,
+    api_version: str,
+    config_version: str,
+    reason: str
+) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let clean_reason = scrub_text(reason, 400)
+    let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+    let attempt: u64 = 0
+    while attempt < 8 {
+        let cur = load_state(data_dir) ?? return false
+        let q_opt = cur.runs.find_index({ r => r.id == run_id && r.project_id == project_id && r.status == "queued" })
+        if q_opt is .Some(q_idx) {
+            cur.runs[q_idx].status = "blocked"
+            cur.runs[q_idx].reason = clean_reason.clone()
+            cur.runs[q_idx].kind = kind.clone()
+            cur.runs[q_idx].case_version = case_version.clone()
+            cur.runs[q_idx].api_version = api_version.clone()
+            cur.runs[q_idx].config_version = config_version.clone()
+            cur.runs[q_idx].version_scheme = "AUTOSKILL_CANON_V1"
+        } else {
+            let (ok_s, _) = start_run_record(mut cur, RunItem {
+                id: run_id.clone(), project_id: project_id.clone(), case_id: case_id.clone(),
+                status: "running", reason: "", kind: kind.clone(),
+                case_version: case_version.clone(),
+                api_version: api_version.clone(),
+                config_version: config_version.clone(),
+                version_scheme: "AUTOSKILL_CANON_V1"
+            })
+            if !ok_s { return false }
+            let (ok_f, _) = finish_run_record(mut cur, run_id, "blocked", clean_reason)
+            if !ok_f { return false }
+        }
+        let (ok_save, save_err, _) = store_save_state_ex(data_dir, mut cur, "auto", now_iso)
+        if ok_save {
+            let _ = km_record_executed_for_run(data_dir, project_id, case_id, case_version, run_id, "blocked", now_iso)
+            return true
+        }
+        if !(save_err is .Busy) && !(save_err is .Conflict) { return false }
+        std.sys.Clock.sleep(std.time.millis(15))
+        attempt += 1
+    }
+    false
+}
+
 priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, http.Client } {
     let project_id = target.project_id
     let case_id = target.case_id
@@ -1295,37 +1357,6 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
             if !(r.status == "queued" && r.project_id == project_id && r.case_id == case_id) {
                 return (2, "{\"error\":\"duplicate_run_id\"}")
             }
-        }
-    }
-    let executed_deps: Vec<str> = []
-    if !target.skip_deps {
-        let (dep_ok, prereqs, dep_err) = replay_resolve_dep_order(state.cases, project_id, case_id)
-        if !dep_ok {
-            return (2, "{\"error\":${std.json.encode(dep_err)}}")
-        }
-        let di: u64 = 0
-        while di < prereqs.len() {
-            let dep_cid = prereqs[di].clone()
-            let dep_rid = replay_dep_run_id(run_id, di)
-            let (dep_rc, dep_body) = execute_case_replay(data_dir, ReplayTarget {
-                environment_id: target.environment_id.clone(),
-                account_id: target.account_id.clone(),
-                headed: target.headed,
-                keep_session: "",
-                skip_deps: true,
-                project_id: project_id.clone(),
-                case_id: dep_cid.clone(),
-                run_id: dep_rid
-            })
-            if dep_rc != 0 {
-                return (1, "{\"error\":\"prerequisite_failed\",\"failed_dependency\":${std.json.encode(dep_cid)},\"detail\":${std.json.encode(scrub_text(dep_body, 300))}}")
-            }
-            executed_deps.push(dep_cid)
-            di += 1
-        }
-        if prereqs.len() > 0 {
-            let .Some(reloaded) = load_state(data_dir) else { return (3, "{\"error\":\"db_read_failed\"}") }
-            state = reloaded
         }
     }
     let orig_project_base = ""
@@ -1346,15 +1377,60 @@ priv fn execute_case_replay(data_dir: str, target: ReplayTarget) -> (u8, str) ne
     }
     let api_spec: Option<ApiSpec> = .None
     let snap_case_ver = ""
+    let pre_kind = "ui"
     if find_case_index(state.cases, project_id, case_id) is .Some(cidx) {
         let c = state.cases[cidx]
         snap_case_ver = canon_case_version(c)
+        pre_kind = if c.kind == "api" { "api" } else { "ui" }
         if c.kind == "api" {
             if !validate_api_case_oracle(c) {
                 return (2, "{\"error\":\"api_oracle_status_only\"}")
             }
-            api_spec = c.api.clone()
+            api_spec = match c.api {
+                .Some(spec) => .Some(if target.environment_id != "" {
+                    replay_rewrite_api_spec_for_env(spec, orig_project_base, project_base)
+                } else {
+                    spec.clone()
+                })
+                .None => .None
+            }
             if api_spec is .None { return (2, "{\"error\":\"api_spec_missing\"}") }
+        }
+    }
+    let pre_api_ver = if api_spec is .Some(_) { canon_api_version(api_spec) } else { "" }
+    let pre_cfg_ver = canon_config_version(state.settings, selected_proj)
+    let executed_deps: Vec<str> = []
+    if !target.skip_deps {
+        let (dep_ok, prereqs, dep_err) = replay_resolve_dep_order(state.cases, project_id, case_id)
+        if !dep_ok {
+            let _ = replay_record_blocked_run(data_dir, project_id, case_id, run_id, pre_kind, snap_case_ver, pre_api_ver, pre_cfg_ver, "prerequisite_failed:$dep_err")
+            return (2, "{\"id\":${std.json.encode(run_id)},\"project_id\":${std.json.encode(project_id)},\"case_id\":${std.json.encode(case_id)},\"status\":\"blocked\",\"error\":${std.json.encode(dep_err)}}")
+        }
+        let di: u64 = 0
+        while di < prereqs.len() {
+            let dep_cid = prereqs[di].clone()
+            let dep_rid = replay_dep_run_id(run_id, di)
+            let (dep_rc, dep_body) = execute_case_replay(data_dir, ReplayTarget {
+                environment_id: target.environment_id.clone(),
+                account_id: target.account_id.clone(),
+                headed: target.headed,
+                keep_session: "",
+                skip_deps: true,
+                project_id: project_id.clone(),
+                case_id: dep_cid.clone(),
+                run_id: dep_rid
+            })
+            if dep_rc != 0 {
+                let block_reason = "prerequisite_failed:$dep_cid"
+                let _ = replay_record_blocked_run(data_dir, project_id, case_id, run_id, pre_kind, snap_case_ver, pre_api_ver, pre_cfg_ver, block_reason)
+                return (1, "{\"id\":${std.json.encode(run_id)},\"project_id\":${std.json.encode(project_id)},\"case_id\":${std.json.encode(case_id)},\"status\":\"blocked\",\"reason\":${std.json.encode(block_reason)},\"error\":\"prerequisite_failed\",\"failed_dependency\":${std.json.encode(dep_cid)},\"detail\":${std.json.encode(scrub_text(dep_body, 300))}}")
+            }
+            executed_deps.push(dep_cid)
+            di += 1
+        }
+        if prereqs.len() > 0 {
+            let .Some(reloaded) = load_state(data_dir) else { return (3, "{\"error\":\"db_read_failed\"}") }
+            state = reloaded
         }
     }
     let ui_steps: Vec<RecordedStep> = []

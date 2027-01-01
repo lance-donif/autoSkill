@@ -315,6 +315,7 @@ priv fn rec_finish(mut state: PersistedState, recording_id: str) -> (u64, str, b
             id: cid, project_id: pid, title: title, kind: ex.kind.clone(),
             oracle_status: ex.oracle_status, json_checks: ex.json_checks,
             side_effects: ex.side_effects, folder_id: ex.folder_id.clone(),
+            depends_on: ex.depends_on.clone(),
             api: ex.api.clone()
         }
     } else {

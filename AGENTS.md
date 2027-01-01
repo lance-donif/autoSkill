@@ -25,13 +25,15 @@
 - **单元测试**：`blood test --timeout 30`（默认自动命中 verdict 缓存；排查慢用例用 `--slowest 15` 与 `BLOOD_TEST_PROFILE=1`）
 - **50-seed 属性测试（PBT，质量不变且提速百倍）**：**默认用原生编译引擎** `BLOOD_TEST_TIMEOUT_MS=30000 blood test --engine native --seeds 0:50 -k "pbt:"`（`./scripts/check.sh pbt`，与 VM 相同的 39 项 × 50 seeds = 1,950 组用例，避免在字节码解释器里硬跑大循环；注意 `--seeds` 模式用环境变量 `BLOOD_TEST_TIMEOUT_MS` 设全局超时，不支持裸 `--timeout 30`；仅在需要 `--trace` 单步回放定位反例时改用 `--engine vm`）
 - **非 release 运行**：`blood run autoskill_bin.main -- <subcommand> ...`（**除非用户明确要求，不要自动跑 `blood build --release`**）
+- **编写 Blood 代码前必读 Blood Skill**：编写或修改任何 `.blood` 代码（含生产代码、测试与复现脚本）之前，**必须先阅读 `skills/blood/SKILL.md`**（按需查阅 `skills/blood/references/*.md` 与 `blood guide testing|packages|effects`），严禁凭猜测写 Blood 语法或手造 `std`/官方包已有的工具函数。
 - **Blood `0.0.28` 语法与特性铁律**：详见 `skills/blood/SKILL.md` 与 `skills/blood/references/packages.md`（仅 `//`/`///` 注释、无 `let mut`、无尾分号、显式 `pub`/`priv`、显式 `needs { ... } fails { ... }`；大字符串拼接优先用 `std.bytes.Bytes.with_capacity`，热路径高频扫描先做 O(N) 字节预门控再走复杂匹配，所有 `BEGIN IMMEDIATE` 写事务必须走带退避重试的 `tw_begin_immediate_tx` / `store_open_tx_retry` 防止高并发 `db_busy` 超时，单测按需用 `std.sys.MemFs`/`std.sys.Clock.Test`）
 
 ## 本地调试、日志与极速防死锁规范
 
 - **不动内核不重编**：改 `frontend/`、`plugin/`、`autoSkill/`、`skills/` 均无需重编 `autoskill-blood(.exe)`（0 秒编译，重启/刷新即可生效）；改 `cli/*.blood` 先跑局部 `blood check` + `blood test <file>`，确认通过后再编二进制。
 - **单进程防锁与超时兜底**：切勿同时并发运行多个 `blood` 进程（避免 compiler store 缓存锁竞争）；常规 `blood test` 带 `--timeout 30`，带 `--seeds` 的 PBT 统一通过 `BLOOD_TEST_TIMEOUT_MS=30000` 兜底，防止异常用例无限挂起。
-- **Node 回归并行与防竞态铁律**：
+- **新增测试与复现脚本必须用 Blood 编写（先查 Blood 技能）**：所有新增的复现脚本、单元测试、属性测试与回归校验一律使用 Blood（`cli/verify_*_tests.blood`，通过 `blood test --timeout 30 <file>` 执行）；编写前先查阅 `skills/blood/SKILL.md` 与 `blood guide testing`，优先用 `std.test.TempDir`、`std.sys.Env.Test`、`std.sys.MemFs`、`std.sys.Stdio.Capture`、`http.Client.Stub`、`std.test.assert_eq` 与 `pkg/verify` 原生进程内测试（避免硬编码外部二进制或新增 `.js`/`.mjs` 复现脚本；仅现有历史前端/契约校验脚本继续保留）。
+- **现有 Node 回归并行与防竞态铁律**：
   - 25 套 Node 回归均使用 `mkdtempSync` 独立数据目录 + `port: 0` 随机端口，统一用 **`node --test --test-concurrency=4`** 并行跑（比串行快 3～5 倍）；
   - 严禁在测试里用 `workspace: 'demo'` 等相对路径污染仓库根目录，严禁用盲目 `setTimeout(120)` 赌异步 worker 时序（必须用事件 Promise 门闩对齐状态），批量建库必须包在单次 `BEGIN ... COMMIT` 事务内。
 - **三层极速测试（替代旧版 8 分钟 VM 硬跑）**：

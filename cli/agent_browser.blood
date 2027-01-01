@@ -774,6 +774,55 @@ priv fn ab_daemon_socket_path(pid_path: str) -> Option<str> {
     .Some("${pid_path[0..pid_path.len() - 4]}.sock")
 }
 
+priv fn ab_cmdline_bytes_to_str(raw: Vec<u8>) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b == 0u8 { out.push_byte(32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn ab_is_agent_browser_pid_cmd(cmdline: str, session: str) -> bool {
+    let low = std.text.ascii_lower_str(cmdline.trim())
+    if low == "" { return false }
+    let is_ab = low.contains("agent-browser") || low.contains("agent_browser")
+    if !is_ab { return false }
+    let s = std.text.ascii_lower_str(session.trim())
+    if s != "" && s != "default" && low.contains("--session") {
+        return low.contains(s)
+    }
+    true
+}
+
+priv fn ab_read_live_process_cmd(pid: u64) -> str needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .Windows {
+        let cmd = std.sys.command("powershell")
+        cmd.args.push("-NoProfile")
+        cmd.args.push("-Command")
+        cmd.args.push("(Get-CimInstance Win32_Process -Filter 'ProcessId=$pid').CommandLine")
+        let out = std.sys.Process.run(cmd) catch {
+            std.sys.IoError { .. } => return "",
+            std.sys.Nonzero { .. } => return "",
+        }
+        return out.stdout
+    }
+    let proc_path = "/proc/$pid/cmdline"
+    if std.sys.Fs.exists(proc_path) ?? false {
+        let raw = std.sys.Fs.read(proc_path) catch { std.sys.IoError { .. } => return "" }
+        return ab_cmdline_bytes_to_str(raw)
+    }
+    let cmd = std.sys.command("ps")
+    cmd.args.push("-p")
+    cmd.args.push("$pid")
+    cmd.args.push("-o")
+    cmd.args.push("command=")
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "",
+        std.sys.Nonzero { .. } => return "",
+    }
+    out.stdout
+}
+
 priv fn ab_run_signal_cmd(prog: str, args: Vec<str>) -> bool needs { std.sys.Process } {
     let command = std.sys.command(prog)
     for arg in args { command.args.push(arg.clone()) }
@@ -796,23 +845,26 @@ priv fn ab_kill_stuck_daemon(session: str) needs { std.sys.Env, std.sys.Fs, std.
         if !(std.sys.Fs.exists(path) ?? false) { continue }
         let raw = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => return, std.Malformed { .. } => return }
         let .Some(pid) = ab_parse_daemon_pid(raw) else { return }
-        if std.os.target() is .Windows {
-            let c = std.sys.command("taskkill")
-            c.args.push("/F")
-            c.args.push("/T")
-            c.args.push("/PID")
-            c.args.push("$pid")
-            let child = std.sys.spawn_io(c, ab_spawn_opts(false, true)) catch { std.sys.IoError { .. } => return }
-            let waited = child.wait_within(1_000_000_000) catch { std.sys.IoError { .. } => { child.abort(); return } }
-            if waited is .None { child.abort(); return }
-            let _ = child.close() catch { std.sys.IoError { .. } => return }
-        } else {
-            let term_args: Vec<str> = ["-TERM", "$pid"]
-            let _ = ab_run_signal_cmd("kill", term_args)
-            let children_args: Vec<str> = ["-KILL", "-P", "$pid"]
-            let _ = ab_run_signal_cmd("pkill", children_args)
-            let force_args: Vec<str> = ["-KILL", "$pid"]
-            let _ = ab_run_signal_cmd("kill", force_args)
+        let live_cmd = ab_read_live_process_cmd(pid)
+        if ab_is_agent_browser_pid_cmd(live_cmd, trimmed_session) {
+            if std.os.target() is .Windows {
+                let c = std.sys.command("taskkill")
+                c.args.push("/F")
+                c.args.push("/T")
+                c.args.push("/PID")
+                c.args.push("$pid")
+                let child = std.sys.spawn_io(c, ab_spawn_opts(false, true)) catch { std.sys.IoError { .. } => return }
+                let waited = child.wait_within(1_000_000_000) catch { std.sys.IoError { .. } => { child.abort(); return } }
+                if waited is .None { child.abort(); return }
+                let _ = child.close() catch { std.sys.IoError { .. } => return }
+            } else {
+                let term_args: Vec<str> = ["-TERM", "$pid"]
+                let _ = ab_run_signal_cmd("kill", term_args)
+                let children_args: Vec<str> = ["-KILL", "-P", "$pid"]
+                let _ = ab_run_signal_cmd("pkill", children_args)
+                let force_args: Vec<str> = ["-KILL", "$pid"]
+                let _ = ab_run_signal_cmd("kill", force_args)
+            }
         }
         let _ = store_remove_if_exists(path)
         if ab_daemon_socket_path(path) is .Some(sock_path) { let _ = store_remove_if_exists(sock_path) }
@@ -1506,7 +1558,7 @@ priv fn ab_force_close_all_sessions(mut ctx: ab_FlowContext) needs { std.sys.Env
     ctx.cleanup_executed = true
 }
 
-priv fn ab_run_cleanup_detailed(mut ctx: ab_FlowContext) -> (bool, Vec<ab_CleanupResult>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn ab_run_cleanup_detailed_ex(mut ctx: ab_FlowContext, close_sessions: bool) -> (bool, Vec<ab_CleanupResult>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let all_ok = true
     let results: Vec<ab_CleanupResult> = []
     let i: u64 = 0
@@ -1547,12 +1599,18 @@ priv fn ab_run_cleanup_detailed(mut ctx: ab_FlowContext) -> (bool, Vec<ab_Cleanu
         }
         i += 1
     }
-    let sessions = ab_cleanup_sessions(ctx)
-    for s in sessions {
-        ab_force_close(s)
+    if close_sessions {
+        let sessions = ab_cleanup_sessions(ctx)
+        for s in sessions {
+            ab_force_close(s)
+        }
     }
     ctx.cleanup_executed = true
     (all_ok, results)
+}
+
+priv fn ab_run_cleanup_detailed(mut ctx: ab_FlowContext) -> (bool, Vec<ab_CleanupResult>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    ab_run_cleanup_detailed_ex(mut ctx, true)
 }
 
 priv fn ab_run_cleanup(mut ctx: ab_FlowContext) -> (bool, u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
