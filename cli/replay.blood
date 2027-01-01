@@ -44,8 +44,10 @@ priv fn format_ui_failure(step_idx: u64, step: RecordedStep, code: str, raw_err:
     let tgt = if step.by != "" && step.target != "" { "${step.by}=${step.target}" } else if step.target != "" { step.target.clone() } else { step.by.clone() }
     let tgt_clean = scrub_text(tgt, 80)
     let where_str = if tgt_clean != "" { "step ${step_idx + 1} (${step.action} $tgt_clean)" } else { "step ${step_idx + 1} (${step.action})" }
+    let prefix = "$code: $where_str"
     let detail = extract_pw_error_line(raw_err)
-    if detail != "" { "$code: $where_str: $detail" } else { "$code: $where_str" }
+    if detail.starts_with(prefix) { return detail }
+    if detail != "" { "$prefix: $detail" } else { prefix }
 }
 
 priv fn dismiss_modal_js(st: RecordedStep) -> str {

@@ -389,7 +389,43 @@ priv fn rec_cli_finish(mut state: PersistedState, rec_id: str) -> (u64, str, boo
     if state.recordings[ridx].status == "recording" && state.recordings[ridx].steps.len() == 0 {
         return (400, "{\"error\":\"recording_empty\"}", false)
     }
-    rec_finish(mut state, rec_id)
+    let (st_code, body, dirty) = rec_finish(mut state, rec_id)
+    if st_code != 200 { return (st_code, body, dirty) }
+    if replay_valid_steps(state.recordings[ridx]) { return (st_code, body, dirty) }
+    let rec = state.recordings[ridx]
+    let hint = if rec.steps.len() < 2 {
+        "Recording needs at least 2 steps: initial goto http(s)://... and a final assertion."
+    } else {
+        let first_idx: u64 = 0
+        while first_idx < rec.steps.len() && std.text.ascii_lower_str(rec.steps[first_idx].action.trim()) == "setup" {
+            first_idx += 1
+        }
+        let last_idx = rec.steps.len()
+        while last_idx > 0 && std.text.ascii_lower_str(rec.steps[last_idx - 1].action.trim()) == "cleanup" {
+            last_idx -= 1
+        }
+        if first_idx >= rec.steps.len() || std.text.ascii_lower_str(rec.steps[first_idx].action.trim()) != "goto" {
+            "First non-setup step must be goto http(s)://... or '$${ENV:BASE_URL}/...'."
+        } else if last_idx == 0 {
+            "Last non-cleanup step must be assert_visible, assert_text, assert_text_exact, or assert_url."
+        } else {
+            let last_act = std.text.ascii_lower_str(rec.steps[last_idx - 1].action.trim())
+            if last_act == "screenshot" {
+                "Last step cannot be screenshot; place screenshot BEFORE the final assert_visible/assert_text/assert_text_exact/assert_url step."
+            } else if last_act != "assert_visible" && !is_text_assertion(last_act) && last_act != "assert_url" {
+                "Last step must be assert_visible, assert_text, assert_text_exact, or assert_url (got $last_act)."
+            } else {
+                "Recording contains an invalid step or goto URL template."
+            }
+        }
+    }
+    let trimmed = body.trim()
+    let patched = if trimmed.ends_with("}") {
+        "${trimmed[0..trimmed.len() - 1]},\"replay_ready\":false,\"replay_hint\":${std.json.encode(hint)}}"
+    } else {
+        body
+    }
+    (st_code, patched, dirty)
 }
 
 priv fn record_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {

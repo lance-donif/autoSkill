@@ -154,6 +154,12 @@ test('skills formal: every documented autoskill CLI subcommand in SKILL.md and s
     const dispatched = new RegExp(`verb\\s*==\\s*"${verb}"`).test(mainBlood);
     assert.ok(dispatched, `Documented autoskill verb "${verb}" missing dispatch in cli/main.blood`);
   }
+  const skillMdDoc = readFileSync(join(AUTOSKILL_DIR, 'SKILL.md'), 'utf8');
+  const skillsDocSrc = readFileSync(join(ROOT, 'cli', 'skills_doc.blood'), 'utf8');
+  for (const [label, text] of [['SKILL.md', skillMdDoc], ['cli/skills_doc.blood', skillsDocSrc]]) {
+    assert.ok(!/\bautoskill\s+kb\s+add\b/.test(text), `${label} must use 'kb upsert', not invalid 'kb add'`);
+    assert.ok(!/\bautoskill\s+report\b[^\n`]*--out\b/.test(text), `${label} must use positional 'report <ID> <dir>', not invalid '--out'`);
+  }
 });
 
 test('skills formal: validate_pw_command blacklist matches built-in troubleshoot skill documentation', () => {

@@ -204,3 +204,52 @@ exit 0
         }
     }
 }
+
+test "asi_rule_07: validate_pw_command allows CSS > / >> combinators while blocking shell metachars and redirects" {
+    assert validate_pw_command("get", "iframe#detail-frame >> #frame-stock")
+    assert validate_pw_command("click", "ul.nav > li > .active")
+    assert validate_pw_command("find", "div >> button")
+    assert !validate_pw_command("get", "iframe >> #x; rm -rf /")
+    assert !validate_pw_command("get", "a | cat /etc/passwd")
+    assert !validate_pw_command("click", "btn > /tmp/pwn")
+    assert !validate_pw_command("click", "btn >~pwn")
+    assert !validate_pw_command("click", "--config=/tmp/evil")
+    assert has_shell_metachar("a > b")
+}
+
+test "asi_rule_08: rec_cli_finish warns when last step is screenshot instead of assertion" {
+    let st = empty_state()
+    assert upsert_project(mut st, ProjectItem { id: "p", name: "P", base_url: "http://127.0.0.1:9999" })
+    let (ok_c, _) = upsert_case(mut st, CaseItem { id: "c_bad", project_id: "p", title: "Bad", kind: "ui" })
+    assert ok_c
+    let (_, _, ok_s) = rec_start(mut st, StartRecBody { id: "r_bad", project_id: "p", case_id: "c_bad", title: "Bad" })
+    assert ok_s
+    let (_, _, s1) = rec_step(mut st, "r_bad", RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1:9999/" })
+    let (_, _, s2) = rec_step(mut st, "r_bad", RecordedStep { action: "screenshot", by: "css", target: "body", value: "" })
+    assert s1 && s2
+    let (code_bad, body_bad, dirty_bad) = rec_cli_finish(mut st, "r_bad")
+    std.test.assert_eq("record stop last screenshot still exits 200", code_bad, 200u64)
+    assert dirty_bad
+    assert body_bad.contains("\"replay_ready\":false")
+    assert body_bad.contains("screenshot")
+
+    let (_, _, ok_s2) = rec_start(mut st, StartRecBody { id: "r_ok", project_id: "p", case_id: "c_bad", title: "Ok" })
+    assert ok_s2
+    let (_, _, o1) = rec_step(mut st, "r_ok", RecordedStep { action: "goto", by: "", target: "", value: "http://127.0.0.1:9999/" })
+    let (_, _, o2) = rec_step(mut st, "r_ok", RecordedStep { action: "screenshot", by: "css", target: "body", value: "" })
+    let (_, _, o3) = rec_step(mut st, "r_ok", RecordedStep { action: "assert_visible", by: "css", target: "#main", value: "" })
+    assert o1 && o2 && o3
+    let (code_ok, body_ok, _) = rec_cli_finish(mut st, "r_ok")
+    std.test.assert_eq("record stop valid assertion exits 200", code_ok, 200u64)
+    assert !body_ok.contains("\"replay_ready\":false")
+}
+
+test "asi_rule_09: format_ui_failure never double-wraps already-formatted poll errors" {
+    let st = RecordedStep { action: "assert_visible", by: "css", target: ".admin", value: "" }
+    let once = format_ui_failure(5, st, "agent_browser_timeout", "agent_browser_timeout")
+    let twice = format_ui_failure(5, st, "agent_browser_timeout", once)
+    let thrice = format_ui_failure(5, st, "agent_browser_timeout", twice)
+    std.test.assert_eq("twice equals once", twice, once)
+    std.test.assert_eq("thrice equals once", thrice, once)
+}
+

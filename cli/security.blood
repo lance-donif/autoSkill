@@ -622,7 +622,18 @@ priv fn validate_pw_command(cmd: str, flag_arg: str) -> bool {
             base == "eval" || base == "run-code" || base == "fill" || base == "type"
             || base == "select" || base == "open" || base == "goto" || base == "dialog-accept"
         )
-        if !allows_data_chars && has_shell_metachar(low) { return false }
+        let allows_css_gt = !is_flag && (
+            base == "get" || base == "click" || base == "dblclick" || base == "check"
+            || base == "uncheck" || base == "hover" || base == "focus" || base == "blur"
+            || base == "snapshot" || base == "is" || base == "wait" || base == "find"
+            || base == "scrollintoview"
+        )
+        let bad_redirect = low.contains(">/") || low.contains("> /") || low.contains(">~") || low.contains("> ~")
+        if !allows_data_chars && has_shell_metachar(low) {
+            if !(allows_css_gt && !bad_redirect && !has_shell_metachar(low.replace(">", ""))) {
+                return false
+            }
+        }
         if is_flag {
             let eq = low.find("=") ?? low.len()
             let col = low.find(":") ?? low.len()
