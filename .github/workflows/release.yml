@@ -262,12 +262,12 @@ jobs:
               $capObj = $cap | ConvertFrom-Json
               if (-not $capObj.ok -or -not $capObj.text) { throw "captcha result invalid: $cap" }
             }
-            foreach ($v in @('project', 'db', 'task', 'skills')) {
+            foreach ($v in @('project', 'db', 'task', 'skills', 'pw')) {
               $helpOut = & "$standaloneSkill\autoskill.exe" $v --help
               if ($LASTEXITCODE -ne 0) { throw "$v --help failed with ${LASTEXITCODE}: $helpOut" }
             }
-            $pwHelp = & "$standaloneSkill\autoskill.exe" pw --help
-            if ($LASTEXITCODE -ne 126) { throw "expected pw --help exit 126 (denied_playwright_command), got ${LASTEXITCODE}: $pwHelp" }
+            $pwGuard = & "$standaloneSkill\autoskill.exe" pw cookies
+            if ($LASTEXITCODE -ne 126) { throw "expected pw cookies exit 126 (denied_playwright_command), got ${LASTEXITCODE}: $pwGuard" }
             $global:LASTEXITCODE = 0
             Write-Host "STANDALONE_SKILL_AND_PW_GUARD_OK"
           } finally {
@@ -585,15 +585,15 @@ jobs:
                 if (!c.ok || !c.text) throw new Error('captcha invalid: ' + process.argv[1]);
               " "$cap"
             fi
-            for v in project db task skills; do
+            for v in project db task skills pw; do
               "$standalone_skill/autoskill" "$v" --help >/dev/null
             done
             set +e
-            "$standalone_skill/autoskill" pw --help >/dev/null 2>&1
+            "$standalone_skill/autoskill" pw cookies >/dev/null 2>&1
             pw_exit=$?
             set -e
             if [ "$pw_exit" -ne 126 ]; then
-              echo "ERROR: expected pw --help exit 126, got $pw_exit" >&2
+              echo "ERROR: expected pw cookies exit 126, got $pw_exit" >&2
               exit 1
             fi
             echo "STANDALONE HOST CLI_HELP_AND_PW_GUARD_OK"
@@ -630,11 +630,11 @@ jobs:
                     if (!c.ok || !c.text) process.exit(1);
                   " "$cap"
                 fi
-                for v in project db task skills; do
+                for v in project db task skills pw; do
                   /autoSkill/autoskill "$v" --help >/dev/null
                 done
                 set +e
-                /autoSkill/autoskill pw --help >/dev/null 2>&1
+                /autoSkill/autoskill pw cookies >/dev/null 2>&1
                 pw_exit=$?
                 set -e
                 if [ "$pw_exit" -ne 126 ]; then exit 1; fi
