@@ -7,7 +7,7 @@ priv fn record_usage() -> str {
     s.push("  record step <id> wait_url <pattern> | assert_url <substring>\n")
     s.push("  record step <id> click|assert_visible|wait_hidden <by> <target>\n")
     s.push("  record step <id> screenshot css <selector> (saved to screenshots/<run_id>/step-<number>.png)\n")
-    s.push("  record step <id> fill|select|assert_text <by> <target> <value>\n")
+    s.push("  record step <id> fill|select|assert_text|assert_text_exact <by> <target> <value>\n")
     s.push("  record step <id> dialog accept|dismiss [prompt]   (record BEFORE the action that opens the dialog)\n")
     s.push("  record step <id> press <key> | dismiss_modal [<by> <target>]\n")
     s.push("  record steps <id> <steps.json> (JSON array: action, by, target, value, optional public label)\n")
@@ -29,6 +29,10 @@ priv fn parse_bounded_wait_ms(raw: str) -> Option<i64> {
     let v = std.num.parse_i64(t) ?? return .None
     if v < 50 || v > 10000 { return .None }
     .Some(v)
+}
+
+priv fn is_text_assertion(act: str) -> bool {
+    act == "assert_text" || act == "assert_text_exact"
 }
 
 priv fn validate_recorded_step(step: RecordedStep) -> bool {
@@ -86,12 +90,13 @@ priv fn validate_recorded_step(step: RecordedStep) -> bool {
         return by_ok && !is_sensitive_upload(step.target)
     }
     let is_loc = act == "click" || act == "assert_visible" || act == "wait_hidden"
-    let is_val = act == "fill" || act == "select" || act == "assert_text"
+    let is_val = act == "fill" || act == "select" || is_text_assertion(act)
     if !is_loc && !is_val { return false }
     let by = std.text.ascii_lower_str(step.by.trim())
     let by_ok = by == "ref" || by == "css" || by == "xpath" || by == "testid"
         || by == "role" || by == "label" || by == "placeholder" || by == "text"
     if !by_ok || step.target.trim() == "" { return false }
+    if act == "assert_text_exact" && step.value.trim() == "" { return false }
     if is_val && step.value == "" { return false }
     if is_sensitive_upload(step.target) { return false }
     true
@@ -170,7 +175,7 @@ priv fn compile_recording_script(title: str, steps: Vec<RecordedStep>) -> str {
             let expr = url_assert_js(st.value)
             let js = "(async () => { const result = await ($expr)(); if (result !== 'autoskill:verified') throw Error('assert_url: ' + result); return result; })()"
             out.push("agent-browser eval ${command_arg(js)}\n")
-        } else if act == "assert_text" {
+        } else if is_text_assertion(act) {
             let expr = text_js(st)
             let js = "(async () => { const result = await ($expr)(); if (result !== 'autoskill:verified') throw Error('assert_text: ' + result); return result; })()"
             out.push("agent-browser eval ${command_arg(js)}\n")
@@ -356,7 +361,7 @@ priv fn record_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, s
     } else if op == "step" && args.len() >= 4 {
         let act = std.text.ascii_lower_str(args[3].trim())
         let is_loc = act == "click" || act == "assert_visible" || act == "screenshot" || act == "wait_hidden"
-        let is_val = act == "fill" || act == "select" || act == "assert_text"
+        let is_val = act == "fill" || act == "select" || is_text_assertion(act)
         if act == "dialog" && (args.len() == 5 || args.len() == 6) {
             rec_step(mut state, args[2], RecordedStep {
                 action: "dialog", by: "",

@@ -196,8 +196,9 @@ priv fn exp_push_pw_step_js(mut buf: std.bytes.Bytes, st: RecordedStep, step_num
         buf.push_str("${indent}await $loc.first().waitFor({ state: 'hidden', timeout: 8000 });\n")
     } else if act == "assert_visible" {
         buf.push_str("${indent}await $loc.first().waitFor({ state: 'visible', timeout: 3000 });\n")
-    } else if act == "assert_text" {
-        buf.push_str("${indent}await assertLocatorText($loc.first(), ${exp_expr_js(st.value)}, 3000);\n")
+    } else if is_text_assertion(act) {
+        let suffix = if act == "assert_text_exact" { ", true" } else { "" }
+        buf.push_str("${indent}await assertLocatorText($loc.first(), ${exp_expr_js(st.value)}, 3000$suffix);\n")
     } else if act == "screenshot" {
         buf.push_str("${indent}await safeScreenshot(page, $loc.first(), 'step-$step_num.png');\n")
     } else if act == "extract_var" {
@@ -245,11 +246,11 @@ priv fn export_case_script_playwright_js(title: str, steps: Vec<RecordedStep>) -
     buf.push_str("    if (matchesUrlPattern(page.url(), pattern)) return;\n")
     buf.push_str("    await page.waitForTimeout(200);\n  }\n")
     buf.push_str("  throw new Error(`assert_url_failed: expected $${pattern}, actual $${page.url()}`);\n}\n")
-    buf.push_str("async function assertLocatorText(locator, expected, timeoutMs) {\n")
+    buf.push_str("async function assertLocatorText(locator, expected, timeoutMs, exact = false) {\n")
     buf.push_str("  const deadline = Date.now() + timeoutMs;\n  let last = '';\n")
     buf.push_str("  while (Date.now() < deadline) {\n")
     buf.push_str("    last = String(await locator.innerText().catch(() => ''));\n")
-    buf.push_str("    if (last.includes(expected)) return;\n")
+    buf.push_str("    if (exact ? expected.trim() && last.trim() === expected.trim() : last.includes(expected)) return;\n")
     buf.push_str("    await new Promise((r) => setTimeout(r, 200));\n  }\n")
     buf.push_str("  throw new Error(`assert_text_failed: expected \"$${expected}\", actual \"$${last.slice(0, 140)}\"`);\n}\n")
     buf.push_str("async function safeScreenshot(page, locator, outPath) {\n")
@@ -336,8 +337,9 @@ priv fn exp_push_pw_step_py(mut buf: std.bytes.Bytes, st: RecordedStep, step_num
         buf.push_str("${indent}$loc.first.wait_for(state=\"hidden\", timeout=8000)\n")
     } else if act == "assert_visible" {
         buf.push_str("${indent}$loc.first.wait_for(state=\"visible\", timeout=3000)\n")
-    } else if act == "assert_text" {
-        buf.push_str("${indent}assert_locator_text($loc.first, ${exp_expr_py(st.value)}, 3.0)\n")
+    } else if is_text_assertion(act) {
+        let suffix = if act == "assert_text_exact" { ", True" } else { "" }
+        buf.push_str("${indent}assert_locator_text($loc.first, ${exp_expr_py(st.value)}, 3.0$suffix)\n")
     } else if act == "screenshot" {
         buf.push_str("${indent}safe_screenshot(page, $loc.first, \"step-$step_num.png\")\n")
     } else if act == "extract_var" {
@@ -383,11 +385,11 @@ priv fn export_case_script_playwright_py(title: str, steps: Vec<RecordedStep>) -
     buf.push_str("        if matches_url_pattern(page.url, pattern): return\n")
     buf.push_str("        time.sleep(0.2)\n")
     buf.push_str("    raise AssertionError(f\"assert_url_failed: expected {pattern}, actual {page.url}\")\n")
-    buf.push_str("def assert_locator_text(loc, expected: str, timeout_s: float) -> None:\n")
+    buf.push_str("def assert_locator_text(loc, expected: str, timeout_s: float, exact: bool = False) -> None:\n")
     buf.push_str("    end = time.time() + timeout_s\n    last = \"\"\n")
     buf.push_str("    while time.time() < end:\n")
     buf.push_str("        try: last = loc.inner_text()\n        except Exception: last = \"\"\n")
-    buf.push_str("        if expected in last: return\n")
+    buf.push_str("        if ((expected.strip() and last.strip() == expected.strip()) if exact else expected in last): return\n")
     buf.push_str("        time.sleep(0.2)\n")
     buf.push_str("    raise AssertionError(f\"assert_text_failed: expected {expected!r}, actual {last[:140]!r}\")\n")
     buf.push_str("def safe_screenshot(page, loc, path: str) -> None:\n")
@@ -475,8 +477,9 @@ priv fn exp_push_sel_step_py(mut buf: std.bytes.Bytes, st: RecordedStep, step_nu
         buf.push_str("${inner_indent}WebDriverWait(driver, 8).until(EC.invisibility_of_element_located($loc))\n")
     } else if act == "assert_visible" {
         buf.push_str("${inner_indent}wait_visible(driver, $loc, timeout=3)\n")
-    } else if act == "assert_text" {
-        buf.push_str("${inner_indent}assert_element_text(driver, $loc, ${exp_expr_py(st.value)}, 3.0)\n")
+    } else if is_text_assertion(act) {
+        let suffix = if act == "assert_text_exact" { ", True" } else { "" }
+        buf.push_str("${inner_indent}assert_element_text(driver, $loc, ${exp_expr_py(st.value)}, 3.0$suffix)\n")
     } else if act == "screenshot" {
         buf.push_str("${inner_indent}safe_screenshot(driver, $loc, \"step-$step_num.png\")\n")
     } else if act == "extract_var" {
@@ -554,12 +557,12 @@ priv fn export_case_script_selenium_py(title: str, steps: Vec<RecordedStep>) -> 
     buf.push_str("        if matches_url_pattern(driver.current_url, pattern): return\n")
     buf.push_str("        time.sleep(0.2)\n")
     buf.push_str("    raise AssertionError(f\"assert_url_failed: expected {pattern}, actual {driver.current_url}\")\n")
-    buf.push_str("def assert_element_text(driver, loc, expected: str, timeout_s: float) -> None:\n")
+    buf.push_str("def assert_element_text(driver, loc, expected: str, timeout_s: float, exact: bool = False) -> None:\n")
     buf.push_str("    end = time.time() + timeout_s\n    last = \"\"\n")
     buf.push_str("    while time.time() < end:\n")
     buf.push_str("        els = driver.find_elements(*loc)\n")
     buf.push_str("        last = (els[0].text or els[0].get_attribute(\"textContent\") or \"\") if els else \"\"\n")
-    buf.push_str("        if expected in last: return\n")
+    buf.push_str("        if ((expected.strip() and last.strip() == expected.strip()) if exact else expected in last): return\n")
     buf.push_str("        time.sleep(0.2)\n")
     buf.push_str("    raise AssertionError(f\"assert_text_failed: expected {expected!r}, actual {last[:140]!r}\")\n")
     buf.push_str("def safe_screenshot(driver, loc, path: str) -> None:\n")
@@ -643,8 +646,9 @@ priv fn exp_push_sel_step_js(mut buf: std.bytes.Bytes, st: RecordedStep, step_nu
         "await waitHidden(driver, $loc, 8000);"
     } else if act == "assert_visible" {
         "await waitVisible(driver, $loc, 3000);"
-    } else if act == "assert_text" {
-        "await assertElementText(driver, $loc, ${exp_expr_js(st.value)}, 3000);"
+    } else if is_text_assertion(act) {
+        let suffix = if act == "assert_text_exact" { ", true" } else { "" }
+        "await assertElementText(driver, $loc, ${exp_expr_js(st.value)}, 3000$suffix);"
     } else if act == "screenshot" {
         "await safeScreenshot(driver, $loc, 'step-$step_num.png');"
     } else if act == "extract_var" {
@@ -727,12 +731,12 @@ priv fn export_case_script_selenium_js(title: str, steps: Vec<RecordedStep>) -> 
     buf.push_str("    if (matchesUrlPattern(await driver.getCurrentUrl(), pattern)) return;\n")
     buf.push_str("    await driver.sleep(200);\n  }\n")
     buf.push_str("  throw new Error(`assert_url_failed: expected $${pattern}, actual $${await driver.getCurrentUrl()}`);\n}\n")
-    buf.push_str("async function assertElementText(driver, loc, expected, timeoutMs) {\n")
+    buf.push_str("async function assertElementText(driver, loc, expected, timeoutMs, exact = false) {\n")
     buf.push_str("  const deadline = Date.now() + timeoutMs;\n  let last = '';\n")
     buf.push_str("  while (Date.now() < deadline) {\n")
     buf.push_str("    const els = await driver.findElements(loc);\n")
     buf.push_str("    last = els.length ? String(await els[0].getText().catch(() => '')) : '';\n")
-    buf.push_str("    if (last.includes(expected)) return;\n")
+    buf.push_str("    if (exact ? expected.trim() && last.trim() === expected.trim() : last.includes(expected)) return;\n")
     buf.push_str("    await driver.sleep(200);\n  }\n")
     buf.push_str("  throw new Error(`assert_text_failed: expected \"$${expected}\", actual \"$${last.slice(0, 140)}\"`);\n}\n")
     buf.push_str("async function safeScreenshot(driver, loc, outPath) {\n")

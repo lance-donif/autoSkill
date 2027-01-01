@@ -3131,8 +3131,8 @@ priv fn store_upsert_ui_assertions(mut db: bsqlite.Database, c: CaseItem, rec: R
     let a_idx: i64 = 0
     for st in rec.steps {
         let act = std.text.ascii_lower_str(st.action.trim())
-        if act != "assert_visible" && act != "assert_text" { continue }
-        let exp = if act == "assert_text" { scrub_text(st.value, 240) } else { scrub_text(st.target, 240) }
+        if act != "assert_visible" && !is_text_assertion(act) { continue }
+        let exp = if is_text_assertion(act) { scrub_text(st.value, 240) } else { scrub_text(st.target, 240) }
         let a_params = [
             bsqlite.OwnedVal.text(c.project_id),
             bsqlite.OwnedVal.text(c.id),

@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="902" viewBox="0 0 1200 902" role="img" aria-labelledby="title desc">
+<title id="title">autoSkill 实测爬坡图</title>
+<desc id="desc">R0 得分 15 / 16，R1 得分 16 / 16，R2 得分 16 / 16，R3 得分 16 / 16</desc>
+<rect width="1200" height="902" fill="#FCFCF9"/>
+<text x="62" y="54" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="16" fill="#007A69" text-anchor="start" letter-spacing="2">autoSkill    /    UI BENCHMARK     •     01</text>
+<text x="1138" y="54" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="18" fill="#122E43" text-anchor="end" letter-spacing="0">GPT-6 Luna    /    High</text>
+<text x="60" y="118" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="44" fill="#122E43" text-anchor="start" letter-spacing="0">网页测试判对率</text>
+<text x="62" y="161" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="400" font-size="21" fill="#4D6677" text-anchor="start" letter-spacing="0">8 组正常与异常页面配对测试，每个页面判对得 1 分。</text>
+<text x="1138" y="118" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="32" fill="#007A69" text-anchor="end" letter-spacing="0">+6.25 个百分点</text>
+<text x="1138" y="159" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="400" font-size="18" fill="#4D6677" text-anchor="end" letter-spacing="0">末轮与基点相比</text>
+<path d="M62 190 L1138 190" fill="none" stroke="#B8C8CE" stroke-width="1" stroke-dasharray="none" stroke-linecap="round"/>
+<text x="62" y="226" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="16" fill="#4D6677" text-anchor="start" letter-spacing="0">判对项数  /  16</text>
+<rect x="381.83333333333337" y="241" width="736.1666666666666" height="213" rx="6" fill="#ECF5F1"/>
+<text x="116" y="452.0" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="500" font-size="18" fill="#4D6677" text-anchor="end" letter-spacing="0">14</text>
+<path d="M139 445.0 L1118 445.0" fill="none" stroke="#C4D6D4" stroke-width="1" stroke-dasharray="4 6" stroke-linecap="round"/>
+<text x="116" y="370.5" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="500" font-size="18" fill="#4D6677" text-anchor="end" letter-spacing="0">15</text>
+<path d="M139 363.5 L1118 363.5" fill="none" stroke="#C4D6D4" stroke-width="1" stroke-dasharray="4 6" stroke-linecap="round"/>
+<text x="116" y="289.0" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="500" font-size="18" fill="#4D6677" text-anchor="end" letter-spacing="0">16</text>
+<path d="M139 282.0 L1118 282.0" fill="none" stroke="#C4D6D4" stroke-width="1" stroke-dasharray="4 6" stroke-linecap="round"/>
+<path d="M249.0 363.5 L514.6666666666667 282.0" fill="none" stroke="#007A69" stroke-width="4" stroke-dasharray="none" stroke-linecap="round"/>
+<path d="M514.6666666666667 282.0 L780.3333333333334 282.0" fill="none" stroke="#007A69" stroke-width="4" stroke-dasharray="none" stroke-linecap="round"/>
+<path d="M780.3333333333334 282.0 L1046.0 282.0" fill="none" stroke="#007A69" stroke-width="4" stroke-dasharray="none" stroke-linecap="round"/>
+<circle cx="249.0" cy="363.5" r="12" fill="#FCFCF9"/>
+<circle cx="249.0" cy="363.5" r="9" fill="#122E43"/>
+<circle cx="249.0" cy="363.5" r="3" fill="#FCFCF9"/>
+<text x="249.0" y="339.5" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="22" fill="#122E43" text-anchor="middle" letter-spacing="0">15 / 16</text>
+<text x="249.0" y="405.5" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="500" font-size="18" fill="#122E43" text-anchor="middle" letter-spacing="0">93.75%</text>
+<text x="249.0" y="491" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="20" fill="#122E43" text-anchor="middle" letter-spacing="0">R0  基点</text>
+<circle cx="514.6666666666667" cy="282.0" r="12" fill="#FCFCF9"/>
+<circle cx="514.6666666666667" cy="282.0" r="9" fill="#007A69"/>
+<circle cx="514.6666666666667" cy="282.0" r="3" fill="#FCFCF9"/>
+<text x="514.6666666666667" y="258.0" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="22" fill="#007A69" text-anchor="middle" letter-spacing="0">16 / 16</text>
+<text x="514.6666666666667" y="324.0" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="500" font-size="18" fill="#007A69" text-anchor="middle" letter-spacing="0">100%</text>
+<text x="514.6666666666667" y="491" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="20" fill="#122E43" text-anchor="middle" letter-spacing="0">R1  复测</text>
+<circle cx="780.3333333333334" cy="282.0" r="12" fill="#FCFCF9"/>
+<circle cx="780.3333333333334" cy="282.0" r="9" fill="#007A69"/>
+<circle cx="780.3333333333334" cy="282.0" r="3" fill="#FCFCF9"/>
+<text x="780.3333333333334" y="258.0" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="22" fill="#007A69" text-anchor="middle" letter-spacing="0">16 / 16</text>
+<text x="780.3333333333334" y="324.0" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="500" font-size="18" fill="#007A69" text-anchor="middle" letter-spacing="0">100%</text>
+<text x="780.3333333333334" y="491" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="20" fill="#122E43" text-anchor="middle" letter-spacing="0">R2  复测</text>
+<circle cx="1046.0" cy="282.0" r="12" fill="#FCFCF9"/>
+<circle cx="1046.0" cy="282.0" r="9" fill="#007A69"/>
+<circle cx="1046.0" cy="282.0" r="3" fill="#FCFCF9"/>
+<text x="1046.0" y="258.0" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="22" fill="#007A69" text-anchor="middle" letter-spacing="0">16 / 16</text>
+<text x="1046.0" y="324.0" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="500" font-size="18" fill="#007A69" text-anchor="middle" letter-spacing="0">100%</text>
+<text x="1046.0" y="491" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="20" fill="#122E43" text-anchor="middle" letter-spacing="0">R3  复测</text>
+<path d="M62 521 L1138 521" fill="none" stroke="#B8C8CE" stroke-width="1" stroke-dasharray="none" stroke-linecap="round"/>
+<text x="62" y="561" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="24" fill="#122E43" text-anchor="start" letter-spacing="0">分项结果</text>
+<circle cx="847" cy="554" r="6.5" fill="#007A69"/>
+<text x="862" y="561" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="400" font-size="16" fill="#4D6677" text-anchor="start" letter-spacing="0">判对</text>
+<circle cx="953" cy="554" r="6.5" fill="#BC4D2C"/>
+<text x="968" y="561" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="400" font-size="16" fill="#4D6677" text-anchor="start" letter-spacing="0">漏报</text>
+<circle cx="1059" cy="554" r="6.5" fill="#2459B2"/>
+<text x="1074" y="561" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="400" font-size="16" fill="#4D6677" text-anchor="start" letter-spacing="0">误报</text>
+<text x="62" y="612" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="500" font-size="18" fill="#122E43" text-anchor="start" letter-spacing="0">正常页面</text>
+<rect x="177.0" y="587" width="144" height="36" rx="5" fill="#E5F3ED"/>
+<text x="249.0" y="612" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="18" fill="#007A69" text-anchor="middle" letter-spacing="0">8 / 8</text>
+<rect x="442.66666666666674" y="587" width="144" height="36" rx="5" fill="#E5F3ED"/>
+<text x="514.6666666666667" y="612" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="18" fill="#007A69" text-anchor="middle" letter-spacing="0">8 / 8</text>
+<rect x="708.3333333333334" y="587" width="144" height="36" rx="5" fill="#E5F3ED"/>
+<text x="780.3333333333334" y="612" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="18" fill="#007A69" text-anchor="middle" letter-spacing="0">8 / 8</text>
+<rect x="974.0" y="587" width="144" height="36" rx="5" fill="#E5F3ED"/>
+<text x="1046.0" y="612" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="18" fill="#007A69" text-anchor="middle" letter-spacing="0">8 / 8</text>
+<text x="62" y="661" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="500" font-size="18" fill="#122E43" text-anchor="start" letter-spacing="0">商城缺陷</text>
+<rect x="177.0" y="636" width="144" height="36" rx="5" fill="#E5F3ED"/>
+<text x="249.0" y="661" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="18" fill="#007A69" text-anchor="middle" letter-spacing="0">7 / 7</text>
+<rect x="442.66666666666674" y="636" width="144" height="36" rx="5" fill="#E5F3ED"/>
+<text x="514.6666666666667" y="661" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="18" fill="#007A69" text-anchor="middle" letter-spacing="0">7 / 7</text>
+<rect x="708.3333333333334" y="636" width="144" height="36" rx="5" fill="#E5F3ED"/>
+<text x="780.3333333333334" y="661" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="18" fill="#007A69" text-anchor="middle" letter-spacing="0">7 / 7</text>
+<rect x="974.0" y="636" width="144" height="36" rx="5" fill="#E5F3ED"/>
+<text x="1046.0" y="661" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="18" fill="#007A69" text-anchor="middle" letter-spacing="0">7 / 7</text>
+<text x="62" y="710" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="500" font-size="18" fill="#122E43" text-anchor="start" letter-spacing="0">否定文案</text>
+<rect x="177.0" y="685" width="144" height="36" rx="5" fill="#FBE8DE"/>
+<text x="249.0" y="710" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="18" fill="#BC4D2C" text-anchor="middle" letter-spacing="0">0 / 1</text>
+<rect x="442.66666666666674" y="685" width="144" height="36" rx="5" fill="#E5F3ED"/>
+<text x="514.6666666666667" y="710" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="18" fill="#007A69" text-anchor="middle" letter-spacing="0">1 / 1</text>
+<rect x="708.3333333333334" y="685" width="144" height="36" rx="5" fill="#E5F3ED"/>
+<text x="780.3333333333334" y="710" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="18" fill="#007A69" text-anchor="middle" letter-spacing="0">1 / 1</text>
+<rect x="974.0" y="685" width="144" height="36" rx="5" fill="#E5F3ED"/>
+<text x="1046.0" y="710" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="18" fill="#007A69" text-anchor="middle" letter-spacing="0">1 / 1</text>
+<path d="M62 747 L1138 747" fill="none" stroke="#B8C8CE" stroke-width="1" stroke-dasharray="none" stroke-linecap="round"/>
+<text x="62" y="786" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="18" fill="#122E43" text-anchor="start" letter-spacing="0">用例改动</text>
+<text x="222" y="786" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="400" font-size="18" fill="#4D6677" text-anchor="start" letter-spacing="0">提交状态从查关键词改为核对完整文字，预期仍为“提交成功”。</text>
+<text x="62" y="823" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="700" font-size="18" fill="#122E43" text-anchor="start" letter-spacing="0">复测条件</text>
+<text x="222" y="823" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="400" font-size="18" fill="#4D6677" text-anchor="start" letter-spacing="0">同一改进版逐轮重新录制和回放，每轮使用独立的本地数据和浏览器会话。</text>
+<text x="62" y="866" font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" font-weight="400" font-size="16" fill="#4D6677" text-anchor="start" letter-spacing="0">结果仅代表这 16 项固定测试。纵轴从 14 分起，便于分辨 1 分的变化。</text>
+</svg>

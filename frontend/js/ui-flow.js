@@ -10,7 +10,7 @@ const stages = {
 };
 const actions = {
   goto: '打开页面', click: '点击控件', fill: '填写内容', select: '选择选项', reload: '刷新页面',
-  assert_text: '核对页面文字', assert_visible: '检查目标是否可见', screenshot: '保存区域截图',
+  assert_text: '核对页面关键词', assert_text_exact: '核对完整文字', assert_visible: '检查目标是否可见', screenshot: '保存区域截图',
   dialog: '处理对话框', press: '按键', dismiss_modal: '关闭提示框',
 };
 

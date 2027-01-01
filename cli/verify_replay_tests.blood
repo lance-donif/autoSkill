@@ -466,3 +466,16 @@ test "mod_replay: FSM exhaustive API assertion, URL resolution, and UI failure f
     assert space.is_exhausted() && space.states_len() == 36u64
 }
 
+
+test "exact text checks the whole result while keyword assertions allow substrings" {
+    let act = "assert_text_exact"
+    let st = RecordedStep { action: act.clone(), by: "css", target: ".status", value: "提交成功" }
+    assert validate_recorded_step(st)
+    assert replay_text_matches(act, "  提交成功\n", st.value)
+    assert !replay_text_matches(act, "未提交成功", st.value)
+    assert !replay_text_matches(act, "112", "12")
+    assert !replay_text_matches(act, "A  B", "A B")
+    assert !replay_text_matches(act, "", " ")
+    assert replay_text_matches("assert_text", "保温咖啡杯 450ml", "保温咖啡杯")
+    assert text_js(st).contains("t.trim() ===")
+}

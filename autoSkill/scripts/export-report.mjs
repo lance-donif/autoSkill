@@ -159,6 +159,7 @@ function humanizeStep(step, idx, controlMap) {
   const direct = {
     reload: '刷新当前页面', screenshot: '保存目标区域截图', click: `点击${who}`, select: `在${who}选择“${val}”`,
     fill: `在${who}输入 ${/\$\{ENV:[^}]+\}/.test(val) ? '对应测试凭据（由环境变量注入）' : `“${val}”`}`,
+    assert_text_exact: `校验${who}完整文字为“${val}”`,
     assert_visible: `确认${who}正常显示`, assert_text: `校验${who}包含文字“${val}”`,
     setup: `初始化变量「${scrubSecrets(step.target || '')}」`, switch_role: `切换角色「${val || '默认角色'}」`,
     extract_var: `从${who}提取变量「${val || '变量'}」`, bounded_branch: '执行有界条件分支',
@@ -167,9 +168,9 @@ function humanizeStep(step, idx, controlMap) {
   return p + (direct[act] || `执行操作 ${act}`);
 }
 const humanizeExpected = (rec) => {
-  const asserts = (rec?.steps || []).filter((s) => s.action === 'assert_visible' || s.action === 'assert_text');
+  const asserts = (rec?.steps || []).filter((s) => s.action === 'assert_visible' || ['assert_text', 'assert_text_exact'].includes(s.action));
   if (!asserts.length) return rec ? '页面加载正常，无报错' : '页面与业务状态符合预期';
-  return asserts.slice(-3).map((s) => (s.action === 'assert_text' ? `页面显示“${scrubSecrets(s.value)}”` : '目标区域正常可见')).join('；');
+  return asserts.slice(-3).map((s) => (['assert_text', 'assert_text_exact'].includes(s.action) ? `页面显示“${scrubSecrets(s.value)}”` : '目标区域正常可见')).join('；');
 };
 const humanizeReason = (reason) => {
   if (!reason) return '执行结果与预期一致';

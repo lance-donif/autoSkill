@@ -18,7 +18,7 @@ priv fn replay_valid_steps(rec: RecordingSession) -> bool {
     }
     if last_idx == 0 { return false }
     let last = rec.steps[last_idx - 1].action
-    if last != "assert_visible" && last != "assert_text" && last != "assert_url" { return false }
+    if last != "assert_visible" && !is_text_assertion(last) && last != "assert_url" { return false }
     for step in rec.steps {
         if !validate_recorded_step(step) { return false }
         let a = std.text.ascii_lower_str(step.action.trim())
@@ -119,10 +119,16 @@ priv fn hidden_js(st: RecordedStep) -> str {
     "async () => { const deadline = Date.now() + 4000; let last = 'wait_hidden_failed'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (!res || !res.el) { return 'autoskill:verified'; } else { const el = res.el; const r = el.getBoundingClientRect(); const cs = (el.ownerDocument.defaultView || window).getComputedStyle(el); if (r.width <= 0 || r.height <= 0 || cs.visibility === 'hidden' || cs.display === 'none' || !!el.closest('[hidden],[inert],[aria-hidden=true]')) return 'autoskill:verified'; last = 'wait_hidden_failed'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
 }
 
+priv fn replay_text_matches(act: str, actual: str, expected: str) -> bool {
+    if act == "assert_text_exact" { return expected.trim() != "" && actual.trim() == expected.trim() }
+    actual.contains(expected)
+}
+
 priv fn text_js(st: RecordedStep) -> str {
     let loc = pw_locator_js(st.by, st.target)
     let expected = std.json.encode(st.value)
-    "async () => { const deadline = Date.now() + 4000; let last = 'element_not_found'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (res && res.el) { const el = res.el; const t = (el.innerText || el.textContent || ''); if (t.includes($expected)) return 'autoskill:verified'; last = 'text_mismatch'; } else { last = 'element_not_found'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
+    let match_expr = if st.action == "assert_text_exact" { "t.trim() === ($expected).trim()" } else { "t.includes($expected)" }
+    "async () => { const deadline = Date.now() + 4000; let last = 'element_not_found'; while (Date.now() < deadline) { const res = $loc; if (res && res.frame_missing > 0) { last = 'frame_not_ready:' + res.frame_missing; } else if (res && res.el) { const el = res.el; const t = (el.innerText || el.textContent || ''); if ($match_expr) return 'autoskill:verified'; last = 'text_mismatch'; } else { last = 'element_not_found'; } await new Promise(r => setTimeout(r, 120)); } return last; }"
 }
 
 priv fn url_assert_js(expected: str) -> str {
@@ -146,7 +152,7 @@ priv fn classify_ui_error_code(act: str, timed_out: bool, r_out: str, r_err: str
         return "locator_not_found"
     }
     if act == "assert_visible" { return "assert_visible_failed" }
-    if act == "assert_text" { return "assert_text_failed" }
+    if is_text_assertion(act) { return "assert_text_failed" }
     "step_${act}_failed"
 }
 
@@ -295,7 +301,7 @@ priv fn replay_exec_with_frame_fallback(
 ) -> (bool, bool, str, str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     // For iframe >> reads/assertions, evaluate directly inside the target frame document so
     // a trailing `frame main` reset command never overwrites stdout.
-    if (act == "assert_text" || act == "assert_visible" || act == "wait_hidden") && expanded_step.target.contains(">>") {
+    if (is_text_assertion(act) || act == "assert_visible" || act == "wait_hidden") && expanded_step.target.contains(">>") {
         if try_frame_eval_fallback(act, expanded_step, session, timeout_ns) is .Some((fb_ok, fb_to, fb_out, fb_err)) {
             return (fb_ok, fb_to, fb_out, fb_err, true)
         }
@@ -332,7 +338,7 @@ priv fn try_frame_eval_fallback(
         ab_visible_bool_js(expanded_step.by, expanded_step.target)
     } else if act == "wait_hidden" {
         ab_hidden_bool_js(expanded_step.by, expanded_step.target)
-    } else if act == "assert_text" {
+    } else if is_text_assertion(act) {
         ab_get_text_js(expanded_step.by, expanded_step.target)
     } else if act == "click" || act == "fill" || act == "select" {
         ab_interaction_iife(expanded_step, expanded_step.target, expanded_step.value)
@@ -474,11 +480,11 @@ priv fn run_ui_leaf_step(
         let detail = if r_err.trim() != "" { r_err } else { r_out }
         return (false, fc.clone(), format_ui_failure(step_num, st, fc, detail), "")
     }
-    if act == "assert_visible" || act == "assert_text" || act == "assert_url" || act == "wait_url" || act == "wait_hidden" {
+    if act == "assert_visible" || is_text_assertion(act) || act == "assert_url" || act == "wait_url" || act == "wait_hidden" {
         let timeout_ns: u64 = 15_000_000_000
         let is_url = act == "assert_url" || act == "wait_url"
-        let err_code = if act == "wait_url" { "wait_url_failed" } else if act == "assert_url" { "assert_url_failed" } else if act == "assert_text" { "assert_text_failed" } else if act == "wait_hidden" { "wait_hidden_failed" } else { "assert_visible_failed" }
-        if (act == "assert_text" || is_url) && step_val.trim() == "" {
+        let err_code = if act == "wait_url" { "wait_url_failed" } else if act == "assert_url" { "assert_url_failed" } else if is_text_assertion(act) { "assert_text_failed" } else if act == "wait_hidden" { "wait_hidden_failed" } else { "assert_visible_failed" }
+        if (is_text_assertion(act) || is_url) && step_val.trim() == "" {
             let msg = if is_url { "expected url pattern is empty" } else { "expected text is empty after expansion" }
             return (false, err_code.clone(), format_ui_failure(step_num, st, err_code, msg), "")
         }
@@ -496,7 +502,7 @@ priv fn run_ui_leaf_step(
         let max_polls: u64 = if act == "wait_url" || act == "wait_hidden" { 32 } else { 12 }
         let attempt: u64 = 0
         let last_fc = err_code.clone()
-        let last_detail = if is_url { "expected url not matched" } else if act == "assert_text" { "expected text not found" } else if act == "wait_hidden" { "element still visible" } else { "element not visible" }
+        let last_detail = if is_url { "expected url not matched" } else if is_text_assertion(act) { "expected text not found" } else if act == "wait_hidden" { "element still visible" } else { "element not visible" }
         while attempt < max_polls {
             let (r_ok, r_to, r_out, r_err, used_frame_fb) = if is_url {
                 let (ok, to, out, err) = ab_exec_commands(ctx.session, cmds, timeout_ns)
@@ -516,17 +522,18 @@ priv fn run_ui_leaf_step(
                         last_fc = err_code.clone()
                         last_detail = if act == "wait_hidden" { "element still visible: $bool_val" } else { "element not visible: $bool_val" }
                     }
-                } else if act == "assert_text" {
+                } else if is_text_assertion(act) {
                     if used_frame_fb && (actual_raw == "element_not_found" || actual_raw.starts_with("frame_not_ready")) {
                         last_fc = classify_ui_error_code(act, false, actual_raw, "")
                         last_detail = actual_raw
-                    } else if actual_raw.contains(step_val) {
+                    } else if replay_text_matches(act, actual_raw, step_val) {
                         return (true, "", "", "")
                     } else {
                         last_fc = "assert_text_failed"
                         let exp_snip = scrub_text(step_val, 80)
                         let act_snip = scrub_text(actual_raw.trim(), 140)
-                        last_detail = "expected text not found (expected: \"$exp_snip\", actual: \"$act_snip\")"
+                        let why = if act == "assert_text_exact" { "text mismatch" } else { "expected text not found" }
+                        last_detail = "$why (expected: \"$exp_snip\", actual: \"$act_snip\")"
                     }
                 } else {
                     let actual_url = actual_raw.trim()
@@ -645,7 +652,7 @@ priv fn run_ui_replay(data_dir: str, project_id: str, run_id: str, steps: Vec<Re
         let step_target = st.target.clone()
         let expand_err = ""
         if act != "cleanup" && act != "bounded_branch" {
-            let step_val_raw = if act == "fill" || act == "select" || act == "setup" || act == "assert_text" || act == "goto" {
+            let step_val_raw = if act == "fill" || act == "select" || act == "setup" || is_text_assertion(act) || act == "goto" {
                 let (e_ok, e_val, e_err) = expand_env_placeholders_tracking_checked(st.value, mut ctx)
                 if !e_ok { expand_err = e_err; "" } else { e_val }
             } else {
@@ -805,7 +812,7 @@ priv fn run_ui_replay(data_dir: str, project_id: str, run_id: str, steps: Vec<Re
                                 let sub_target = sub_st.target.clone()
                                 let sub_exp_err = ""
                                 if sub_act != "cleanup" {
-                                    let sub_val_raw = if sub_act == "fill" || sub_act == "select" || sub_act == "setup" || sub_act == "assert_text" || sub_act == "goto" {
+                                    let sub_val_raw = if sub_act == "fill" || sub_act == "select" || sub_act == "setup" || is_text_assertion(sub_act) || sub_act == "goto" {
                                         let (se_ok, se_val, se_err) = expand_env_placeholders_tracking_checked(sub_st.value, mut ctx)
                                         if !se_ok { sub_exp_err = se_err; "" } else { se_val }
                                     } else {
