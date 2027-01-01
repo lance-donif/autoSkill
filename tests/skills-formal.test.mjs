@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +11,7 @@ const AUTOSKILL_DIR = join(ROOT, 'autoSkill');
 const SKILL_SPECS = [
   { name: 'autoskill', dir: AUTOSKILL_DIR },
   { name: 'blood', dir: join(ROOT, 'skills', 'blood') },
+  { name: 'asi-climb', dir: join(ROOT, 'skills', 'asi-climb') },
 ];
 
 function parseFrontmatter(content) {
@@ -243,4 +245,54 @@ test('skills formal: zero plaintext secrets or hardcoded personal home paths', (
     }
   }
   assert.ok(scanned >= 15, `Expected >=15 skill files scanned, got ${scanned}`);
+});
+
+test('skills formal: asi-climb chart script enforces Gate 0, plateau pivot detection, stability, and SVG/HTML rendering', (t) => {
+  const chartScript = join(ROOT, 'skills', 'asi-climb', 'scripts', 'climb-chart.mjs');
+  assert.ok(existsSync(chartScript), 'Missing skills/asi-climb/scripts/climb-chart.mjs');
+  execFileSync(process.execPath, ['--check', chartScript], { stdio: 'pipe' });
+
+  // Verify workspace discovery manifest registers skills/
+  const manifestPath = join(ROOT, '.agents', 'skills.json');
+  assert.ok(existsSync(manifestPath), 'Missing .agents/skills.json');
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  assert.ok(Array.isArray(manifest.entries) && manifest.entries.some((e) => e.path === 'skills'));
+
+  const dir = mkdtempSync(join(tmpdir(), 'autoskill-asi-climb-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const run = (args) => JSON.parse(execFileSync(process.execPath, [chartScript, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
+  run(['init', dir, '--title', 'Parser Climb', '--metric', 'Throughput', '--unit', 'ops/s']);
+  run(['log', dir, '--run', 'r0', '--label', 'Base', '--score', '100', '--status', 'baseline', '--correctness', 'pass', '--wall-s', '12']);
+
+  // Gate 0 fail-closed: failed correctness forces score=0 and status=discard even with high raw score
+  const bad = run(['log', dir, '--run', 'r1', '--label', 'BadCache', '--score', '999', '--status', 'keep', '--correctness', 'fail']);
+  assert.equal(bad.entry.score, 0);
+  assert.equal(bad.entry.status, 'discard');
+  assert.equal(bad.summary.best_score, 100);
+  assert.equal(bad.summary.plateau_streak, 1);
+
+  // Second non-improving run triggers recommend_pivot
+  const flat = run(['log', dir, '--run', 'r2', '--label', 'Tweak', '--score', '98', '--status', 'discard', '--correctness', 'pass']);
+  assert.equal(flat.summary.plateau_streak, 2);
+  assert.equal(flat.summary.recommend_pivot, true);
+
+  // Duplicate run_id must be rejected
+  assert.throws(() => execFileSync(process.execPath, [chartScript, 'log', dir, '--run', 'r2', '--score', '120', '--status', 'keep'], { stdio: 'pipe' }));
+
+  // Bold pivot beats frontier & resets plateau; 3 consistent runs reach stability
+  const piv = run(['log', dir, '--run', 'r3', '--label', 'Rewrite', '--score', '180', '--status', 'pivot', '--correctness', 'pass']);
+  assert.equal(piv.summary.best_score, 180);
+  assert.equal(piv.summary.plateau_streak, 0);
+  assert.equal(piv.summary.recommend_pivot, false);
+
+  run(['log', dir, '--run', 'r4', '--label', 'Stab-2', '--score', '182', '--status', 'keep', '--correctness', 'pass']);
+  const s3 = run(['log', dir, '--run', 'r5', '--label', 'Stab-3', '--score', '179', '--status', 'keep', '--correctness', 'pass']);
+  assert.equal(s3.summary.stability.ready, true);
+  assert.equal(s3.summary.stability.stable, true);
+
+  const svg = readFileSync(join(dir, 'curve.svg'), 'utf8');
+  const html = readFileSync(join(dir, 'dashboard.html'), 'utf8');
+  assert.ok(svg.startsWith('<?xml') && svg.includes('<svg') && svg.includes('Parser Climb') && svg.includes('3-Run Stable'));
+  assert.ok(html.includes('<!doctype html>') && html.includes('BadCache') && html.includes('Rewrite'));
 });
