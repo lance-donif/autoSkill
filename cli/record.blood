@@ -240,6 +240,33 @@ priv fn rec_start(mut state: PersistedState, req: StartRecBody) -> (u64, str, bo
     (200, std.json.encode(rec), true)
 }
 
+priv fn rec_is_whole_env_placeholder(raw: str) -> bool {
+    let t = raw.trim()
+    if !t.starts_with("$${") || !t.ends_with("}") || t.len() < 4 { return false }
+    let inner = t[2..t.len() - 1]
+    let body = if inner.starts_with("ENV:") { inner[4..inner.len()] } else { inner }
+    if body == "" { return false }
+    let i: u64 = 0
+    while i < body.len() {
+        let b = body.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn rec_is_plaintext_password_step(step: RecordedStep) -> bool {
+    let act = std.text.ascii_lower_str(step.action.trim())
+    if act != "fill" { return false }
+    let t_low = std.text.ascii_lower_str(step.target)
+    let is_pwd = t_low.contains("password") || t_low.contains("passwd") || t_low.contains("pwd")
+        || step.target.contains("密码") || step.target.contains("口令")
+    if !is_pwd { return false }
+    if step.value == "" { return false }
+    !rec_is_whole_env_placeholder(step.value)
+}
+
 priv fn rec_step(mut state: PersistedState, recording_id: str, step: RecordedStep) -> (u64, str, bool) {
     let .Some(idx) = state.recordings.find_index({ r => r.id == recording_id }) else {
         return (404, "{\"error\":\"recording_not_found\"}", false)
@@ -249,6 +276,9 @@ priv fn rec_step(mut state: PersistedState, recording_id: str, step: RecordedSte
     }
     if !validate_recorded_step(step) {
         return (422, "{\"error\":\"invalid_recorded_step\"}", false)
+    }
+    if rec_is_plaintext_password_step(step) {
+        return (422, "{\"error\":\"plaintext_password_forbidden\",\"hint\":\"Use '$${ENV:VAR}' placeholder (or omit the fill step for blank-password validation) instead of plaintext password literals.\"}", false)
     }
     let clean = RecordedStep {
         label: scrub_text(step.label, 160),
@@ -515,6 +545,7 @@ priv fn record_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, s
                 (409, "{\"error\":\"recording_not_active\"}", false)
             } else {
                 let bad_idx: i64 = -1
+                let pw_bad_idx: i64 = -1
                 let clean_list: Vec<RecordedStep> = []
                 let k: u64 = 0
                 while k < parsed.len() {
@@ -523,11 +554,17 @@ priv fn record_cli(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Clock, s
                         bad_idx = k.to_i64()
                         break
                     }
+                    if rec_is_plaintext_password_step(norm) {
+                        pw_bad_idx = k.to_i64()
+                        break
+                    }
                     clean_list.push(norm)
                     k += 1
                 }
                 if bad_idx >= 0 {
                     (400, "{\"error\":\"invalid_step_in_batch\",\"index\":$bad_idx}", false)
+                } else if pw_bad_idx >= 0 {
+                    (422, "{\"error\":\"plaintext_password_forbidden\",\"index\":$pw_bad_idx,\"hint\":\"Use '$${ENV:VAR}' placeholder (or omit the fill step for blank-password validation) instead of plaintext password literals.\"}", false)
                 } else {
                     state.recordings[ridx].activity_revision = state.revision
                     for cs in clean_list {

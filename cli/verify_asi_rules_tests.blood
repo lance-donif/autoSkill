@@ -253,3 +253,58 @@ test "asi_rule_09: format_ui_failure never double-wraps already-formatted poll e
     std.test.assert_eq("thrice equals once", thrice, once)
 }
 
+test "asi_rule_10: rec_step rejects plaintext password fill literals while allowing empty and ENV placeholders" {
+    let st = empty_state()
+    assert upsert_project(mut st, ProjectItem { id: "p", name: "P", base_url: "http://127.0.0.1:9999" })
+    let (ok_c, _) = upsert_case(mut st, CaseItem { id: "c_login", project_id: "p", title: "Login", kind: "ui" })
+    assert ok_c
+    let (_, _, ok_s) = rec_start(mut st, StartRecBody { id: "r_pwd", project_id: "p", case_id: "c_login", title: "Login" })
+    assert ok_s
+    let (c_bad, b_bad, d_bad) = rec_step(mut st, "r_pwd", RecordedStep { action: "fill", by: "css", target: "input[placeholder='请输入密码']", value: "123456" })
+    std.test.assert_eq("plaintext password rejected 422", c_bad, 422u64)
+    assert !d_bad && b_bad.contains("plaintext_password_forbidden")
+    let (c_empty, b_empty, d_empty) = rec_step(mut st, "r_pwd", RecordedStep { action: "fill", by: "css", target: "input[type='password']", value: "" })
+    std.test.assert_eq("empty fill stays rejected 422 by validate_recorded_step", c_empty, 422u64)
+    assert !d_empty && b_empty.contains("invalid_recorded_step")
+    let (c_env, _, d_env) = rec_step(mut st, "r_pwd", RecordedStep { action: "fill", by: "css", target: "#password", value: r"${ENV:LIKESHOP_PASS}" })
+    std.test.assert_eq("env placeholder password allowed", c_env, 200u64)
+    assert d_env
+    let (c_user, _, d_user) = rec_step(mut st, "r_pwd", RecordedStep { action: "fill", by: "css", target: "#account", value: "demo_user" })
+    std.test.assert_eq("non-password input allowed", c_user, 200u64)
+    assert d_user
+    // Also verify batch file ingestion via record_cli rejects plaintext password literals.
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("asi-r10-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let ddir = td.path()
+        let st_disk = empty_state()
+        assert upsert_project(mut st_disk, ProjectItem { id: "p", name: "P", base_url: "http://127.0.0.1:9999" })
+        let (ok_c2, _) = upsert_case(mut st_disk, CaseItem { id: "c_login", project_id: "p", title: "Login", kind: "ui" })
+        assert ok_c2
+        let (_, _, ok_s2) = rec_start(mut st_disk, StartRecBody { id: "r_batch", project_id: "p", case_id: "c_login", title: "Batch" })
+        assert ok_s2
+        let (saved, _, _) = store_save_state_ex(ddir, mut st_disk, "auto", "2027-01-01T00:00:00Z")
+        assert saved
+        let bad_file = std.path.join(ddir, "bad_steps.json")
+        std.sys.write_text(bad_file, "{\"steps\":[{\"action\":\"goto\",\"value\":\"http://127.0.0.1/\"},{\"action\":\"fill\",\"by\":\"css\",\"target\":\"input[placeholder='请输入密码']\",\"value\":\"123456\"}]}")?
+        let out = ""
+        let rc: u8 = 0
+        provide { std.sys.Stdio.Capture } {
+            rc = record_cli(["record", "steps", "r_batch", bad_file], ddir)
+            out = std.sys.Stdio.Capture.stdout_text()?
+        }
+        std.test.assert_eq("batch plaintext password exits 2", rc, 2u8)
+        assert out.contains("plaintext_password_forbidden")
+    }
+}
+
+test "asi_rule_11: AST_E03 allows screenshot on body while still rejecting body assertions" {
+    let (ok_shot, errs_shot) = trie_StaticAstLintV2("{\"steps\":[{\"action\":\"goto\",\"value\":\"http://127.0.0.1/\"},{\"action\":\"screenshot\",\"by\":\"css\",\"target\":\"body\"},{\"action\":\"assert_visible\",\"by\":\"css\",\"target\":\"#ok\"}],\"standalone_expanded_steps\":[{\"action\":\"goto\",\"value\":\"http://127.0.0.1/\"}]}")
+    assert ok_shot && errs_shot.len() == 0
+    let (ok_arr, errs_arr) = trie_StaticAstLintV2("[{\"action\":\"goto\",\"value\":\"http://127.0.0.1/\"},{\"action\":\"screenshot\",\"by\":\"css\",\"target\":\"body\"}]")
+    assert ok_arr && errs_arr.len() == 0
+    let (ok_assert, errs_assert) = trie_StaticAstLintV2("{\"steps\":[{\"action\":\"assert_visible\",\"by\":\"css\",\"target\":\"body\"}],\"standalone_expanded_steps\":[{\"action\":\"goto\",\"value\":\"http://127.0.0.1/\"}]}")
+    assert !ok_assert && std.json.encode(errs_assert).contains("AST_E03")
+}
+
+

@@ -65,7 +65,21 @@ priv fn trie_StaticAstLintV2(source: str) -> (bool, Vec<str>) {
     if low.contains("\"by\":\"ref\"") || low.contains("\"by\": \"ref\"") {
         errors.push("AST_E02:by_ref_forbidden")
     }
-    if low.contains("\"target\":\"body\"") || low.contains("\"target\": \"body\"") {
+    let body_assertion = if low.contains("\"target\":\"body\"") || low.contains("\"target\": \"body\"") {
+        match rec_decode_batch_steps(trimmed) {
+            .Ok(steps) => {
+                steps.find_index({ s =>
+                    let act = std.text.ascii_lower_str(s.action.trim())
+                    let tgt = std.text.ascii_lower_str(s.target.trim())
+                    tgt == "body" && act != "screenshot"
+                }).is_some()
+            }
+            .Err(_) => true
+        }
+    } else {
+        false
+    }
+    if body_assertion {
         errors.push("AST_E03:bare_body_assertion")
     }
     if low.contains("1==1") || low.contains("1 == 1") || low.contains("true==true") {
